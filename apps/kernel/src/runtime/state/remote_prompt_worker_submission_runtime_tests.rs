@@ -506,6 +506,245 @@ async fn connected_held_prompt_response_does_not_block_remote_manifest_sync() {
     );
 }
 
+/// A prompt on its way to a worker that has no room for another request (row 1858).
+struct NoRoomWorker {
+    runtime: KernelRuntimeState,
+    requests: tokio::sync::mpsc::Receiver<RelayEnvelope>,
+    home_public_key: String,
+    worker: crate::config::DaemonConfig,
+    session_id: String,
+    agent_id: String,
+    submission: tokio::task::JoinHandle<Result<Option<String>, DaemonError>>,
+    _events: Box<dyn std::any::Any + Send>,
+}
+
+impl NoRoomWorker {
+    async fn new() -> Self {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.relay_url = Some(CANCELLATION_GUARD_RELAY_URL.to_string());
+        config.relay_token = Some("no-room-test-token".to_string());
+        let home_public_key = config.relay_public_key.clone();
+        let worker = crate::config::DaemonConfig::for_tests();
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new("no-room", "no-room"))
+            .unwrap();
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "no-room-client",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        app.agents
+            .bind_remote_execution(
+                agent.id(),
+                crate::agent::RemoteAgentBinding {
+                    worker_kernel_id: CANCELLATION_GUARD_WORKER_ID.to_string(),
+                    worker_machine_id: "worker-machine-no-room".to_string(),
+                    execution_lease_id: "lease-no-room".to_string(),
+                    leased_agent_id: CANCELLATION_GUARD_LEASED_AGENT_ID.to_string(),
+                    active_worker_provider_run_id: None,
+                    relay_url: None,
+                    relay_token: None,
+                    relay_peer_protocol_version: Some(
+                        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                    ),
+                    worker_worktree_id: None,
+                },
+            )
+            .unwrap();
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let mut dispatch = runtime
+            .owned
+            .submit_remote_prepared_prompt(&KernelPreparedPromptSubmission {
+                session_id: session.id().to_string(),
+                prompt: PromptQueueItem::new(
+                    "pending:no-room",
+                    attachment.id(),
+                    agent.id(),
+                    "say hello",
+                    PromptStatus::Queued,
+                ),
+                force_queue: false,
+                refresh_projection: true,
+            })
+            .unwrap()
+            .unwrap()
+            .remote_dispatch
+            .take()
+            .unwrap();
+        let (outgoing, requests, events) =
+            crate::transport::relay_client::RelayOutgoingSender::channel(8);
+        {
+            let mut relay = runtime.owned.relay_state.write().await;
+            relay.test_set_connected_sender(outgoing, CANCELLATION_GUARD_RELAY_URL);
+            relay.remember_peer_public_key(
+                CANCELLATION_GUARD_WORKER_ID,
+                worker.relay_public_key.clone(),
+            );
+        }
+        let submit = runtime.clone();
+        let submission = tokio::spawn(async move {
+            let prompt = dispatch.prompt.clone();
+            submit_remote_prompt_to_worker_with_binding_refresh(
+                &submit,
+                &mut dispatch,
+                prompt,
+                Vec::new(),
+            )
+            .await
+        });
+        Self {
+            runtime,
+            requests,
+            home_public_key,
+            worker,
+            session_id: session.id().to_string(),
+            agent_id: agent.id().to_string(),
+            submission,
+            _events: Box::new(events),
+        }
+    }
+
+    async fn request(&mut self) -> (String, RelayPeerRequest) {
+        receive_fake_worker_request(&mut self.requests, &self.worker.relay_private_key).await
+    }
+
+    async fn refuse(&self, request_id: String) {
+        crate::transport::relay_client::resolve_pending_peer_error_for_test(
+            &self.runtime.owned.relay_state,
+            request_id,
+            CANCELLATION_GUARD_WORKER_ID.to_string(),
+            chariox_relay::protocol::RelayError {
+                code: "peer_dedup_capacity_exhausted".into(),
+                message: "peer replay window is at capacity; retry shortly".into(),
+                retryable: true,
+            },
+        )
+        .await;
+    }
+
+    fn active_prompt(&self) -> Option<PromptQueueItem> {
+        let session = self
+            .runtime
+            .owned
+            .session_store
+            .get_session(&self.session_id)
+            .unwrap();
+        self.runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &self.agent_id)
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_refused_for_lack_of_room_is_sent_again_and_arrives_once() {
+    let mut world = NoRoomWorker::new().await;
+    for _ in 0..3 {
+        let (id, request) = world.request().await;
+        assert!(
+            matches!(&request, RelayPeerRequest::SubmitLeasedPrompt { prompt, .. } if prompt.contains("say hello")),
+            "a refused prompt must be sent again, not asked about: {request:?}"
+        );
+        assert!(
+            !world
+                .active_prompt()
+                .unwrap()
+                .durable_delivery_reconciliation_pending(),
+            "a refused prompt is not in doubt"
+        );
+        world.refuse(id).await;
+    }
+    let (id, request) = world.request().await;
+    let RelayPeerRequest::SubmitLeasedPrompt { prompt, .. } = request else {
+        panic!("a refused prompt must be sent again: {request:?}");
+    };
+    let response = RelayPeerResponse::LeasedPromptSubmitted {
+        provider_run_id: "run-with-room".into(),
+        outcome: crate::session::PromptSubmissionOutcome::Started {
+            prompt: PromptQueueItem::new(
+                "worker-prompt",
+                "worker-attachment",
+                CANCELLATION_GUARD_LEASED_AGENT_ID,
+                prompt,
+                PromptStatus::Running,
+            ),
+        },
+    };
+    let encrypted = crate::transport::relay_crypto::encrypt_payload_for_peer(
+        &world.worker.relay_private_key,
+        &world.home_public_key,
+        &serde_json::to_vec(&response).unwrap(),
+    )
+    .unwrap();
+    crate::transport::relay_client::resolve_pending_peer_response_for_test(
+        &world.runtime.owned.relay_state,
+        id,
+        CANCELLATION_GUARD_WORKER_ID.to_string(),
+        encrypted,
+    )
+    .await;
+    let run = world.submission.await.unwrap().unwrap();
+    assert_eq!(run.as_deref(), Some("run-with-room"));
+    assert!(world.requests.try_recv().is_err(), "sent once more");
+}
+
+/// Every other request, here the question for a prompt's receipt, waits for room by itself.
+#[tokio::test]
+async fn a_question_refused_for_lack_of_room_is_asked_again_in_its_time() {
+    let mut world = NoRoomWorker::new().await;
+    let _ = world.request().await;
+    let relay = Arc::clone(&world.runtime.owned.relay_state);
+    let config = world.runtime.config_snapshot().await;
+    let key = world.worker.relay_public_key.clone();
+    let asked = tokio::spawn(async move {
+        crate::transport::relay_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
+            &config,
+            &relay,
+            ClientTarget {
+                daemon_id: Some(CANCELLATION_GUARD_WORKER_ID.into()),
+                daemon_alias: None,
+            },
+            &key,
+            RelayPeerRequest::Ping {
+                value: "room?".into(),
+            },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+    });
+    let (id, _) = world.request().await;
+    world.refuse(id).await;
+    let (id, request) = world.request().await;
+    assert!(matches!(request, RelayPeerRequest::Ping { .. }));
+    let encrypted = crate::transport::relay_crypto::encrypt_payload_for_peer(
+        &world.worker.relay_private_key,
+        &world.home_public_key,
+        &serde_json::to_vec(&RelayPeerResponse::Pong {
+            value: "room?".into(),
+            daemon_id: CANCELLATION_GUARD_WORKER_ID.into(),
+            relay_peer_protocol_version: None,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    crate::transport::relay_client::resolve_pending_peer_response_for_test(
+        &world.runtime.owned.relay_state,
+        id,
+        CANCELLATION_GUARD_WORKER_ID.to_string(),
+        encrypted,
+    )
+    .await;
+    assert!(matches!(
+        asked.await.unwrap(),
+        Ok(RelayPeerResponse::Pong { .. })
+    ));
+    world.submission.abort();
+}
+
 // MP-08/MP-10/MP-11: shared PromptOrigin is also part of the peer contract.
 #[tokio::test]
 async fn trigger_origins_cross_only_the_versioned_peer_boundary() {
