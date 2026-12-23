@@ -47,6 +47,15 @@ test('L3 only an unprotected auto frame with no protected target anywhere offers
  assert.equal((await autoFrame(targeted)).lease.current(),false,'a protected target elsewhere on the page refuses the grant');
 });
 
+test('row 1518 records follow the clock the worker reads, also after the phone slept or its clock was set',async t=>{
+ const r=rig(),real=Date.now;
+ t.mock.method(Date,'now',()=>real()+13_000);
+ const {lease}=await autoFrame(r);lease.renew();
+ const records=r.writes.filter(entry=>entry.state).map(entry=>entry.state.until_ms-Date.now());
+ assert.ok(records.length>=2);
+ assert.ok(records.every(left=>left>0&&left<=250),`the records end in ${records} ms`);
+});
+
 test('MP-11 every retire event writes the retire pipe synchronously and spends the grant',async()=>{
  const a=rig(),b=rig();const offer=(await autoFrame(a)).lease;await autoFrame(b);
  assert.ok(a.bridge.grant({generation:1,sequence:1,chain:2,template:{kind:'video'}}));

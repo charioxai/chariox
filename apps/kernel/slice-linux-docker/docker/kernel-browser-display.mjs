@@ -103,7 +103,8 @@ export class PortableEncoder {
           if(!rekeyed){raw.nativeRetireState?.(this.nativeSession);return this.nativeEncode(raw,bitrate,true,stripes,true);}
           throw Object.assign(Error('MD-DISPLAY: native chain gap'),{busy:true});}
         this.chainSequence=row.sequence;
-        if(unprotected&&raw.nativeArm){const now=performance.timeOrigin+performance.now();if(fromAuto||!record||record.encoder!==this.nativeSession||record.bitrate!==bitrate||record.reduced!==reduced||record.until_ms-now<125)raw.nativeArm({encoder:this.nativeSession,bitrate,reduced,until_ms:now+250});}this.nativeRevision=reply.revision;return {key:reply.stripes[0].key,packet:reply.packet,...(fromAuto&&unprotected&&raw.nativeGrant?{lease:this.leaseOffer(raw,row.sequence,bitrate,reduced)}:{}),native_revision:reply.revision,native_deliver:raw.nativeDelivered,reduced:reply.reduced===true};}
+        // The worker reads the wall clock; performance.now() stands still while a phone sleeps, and every record would come expired.
+        if(unprotected&&raw.nativeArm){const now=Date.now();if(fromAuto||!record||record.encoder!==this.nativeSession||record.bitrate!==bitrate||record.reduced!==reduced||record.until_ms-now<125)raw.nativeArm({encoder:this.nativeSession,bitrate,reduced,until_ms:now+250});}this.nativeRevision=reply.revision;return {key:reply.stripes[0].key,packet:reply.packet,...(fromAuto&&unprotected&&raw.nativeGrant?{lease:this.leaseOffer(raw,row.sequence,bitrate,reduced)}:{}),native_revision:reply.revision,native_deliver:raw.nativeDelivered,reduced:reply.reduced===true};}
       this.nativeRevision=reply.revision;return {stripes:reply.stripes,native_revision:reply.revision,native_deliver:raw.nativeDelivered,...(reply.packet?{packet:reply.packet}:{})};
     }
   async hash(png) { return this.exchange({png,operation:'fingerprint'}); }
@@ -228,7 +229,7 @@ export class PortableEncoder {
     const generation=raw.auto.generation,encoder=this.nativeSession;
     return {generation,chain,grant:lease=>raw.nativeGrant(lease),
       current:()=>raw.nativeAutoCurrent?.()?.generation===generation&&raw.nativeUntargeted?.()===true,
-      renew:()=>raw.nativeArm({encoder,bitrate,reduced,until_ms:performance.timeOrigin+performance.now()+250})};
+      renew:()=>raw.nativeArm({encoder,bitrate,reduced,until_ms:Date.now()+250})};
   }
   retire(){this.nativeRetireState?.(this.nativeSession);this.chainSequence=undefined;this.nativeRetire?.(this.nativeSession);this.nativeRevision=undefined;this.nativeDeliveredRevision=undefined;}
   handedOff(encoded){if(encoded?.packet)this.packets.delete(encoded.packet.name);if(Number.isSafeInteger(encoded?.native_revision)){encoded.native_deliver?.(this.nativeSession,encoded.native_revision);this.nativeDeliveredRevision=encoded.native_revision;}}
