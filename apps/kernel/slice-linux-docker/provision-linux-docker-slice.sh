@@ -553,10 +553,14 @@ refresh_slice_support_files() {
     fi
   ' || fail "could not prepare desktop services in the existing slice image"
   # About 200 copies under one guard: a guard for each reads every process of the machine each time.
-  local status=0 last_file
-  last_file="$(CHARIOX_SLICE_NAME="$SLICE_NAME" CHARIOX_SLICE_VIEWER_BACKEND="$SLICE_VIEWER_BACKEND" \
+  # Its lines go to a file, not a pipe: the guard ends with its parent, which has to be this script.
+  local status=0 progress_file last_file
+  progress_file="$(mktemp "${TMPDIR:-/tmp}/chariox-slice-copies.XXXXXX")" || fail "could not create a temporary file"
+  CHARIOX_SLICE_NAME="$SLICE_NAME" CHARIOX_SLICE_VIEWER_BACKEND="$SLICE_VIEWER_BACKEND" \
     python3 "$SCRIPT_DIR/slice-command-guard.py" progress 30 -- "$BASH" -p "${BASH_SOURCE[0]}" copy-support-files \
-    | tail -n 1)" || status=$?
+    > "$progress_file" || status=$?
+  last_file="$(tail -n 1 "$progress_file")"
+  rm -f "$progress_file"
   case "$status" in
     0) ;;
     1) exit 1 ;; # The step named what failed.
