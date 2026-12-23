@@ -86,6 +86,7 @@ const CREDIT_BYTES = 96 * 1024 // wire bytes one window of typical packets may h
 const BULK_ACK_BYTES = 24 * 1024 // conservative threshold below the kernel's 32 KB bulk gate
 const IMAGE_HOLD_MS = 3000 // resource-quiet time after which a missing visible image stops holding the handover
 const FONT_HOLD_MS = 6000 // the same for fonts: a face that never materializes must not keep the native preview forever (MIRROR-ROBUST-ADOPT)
+const FIRST_FONTS_MS = 1000 // with no picture of the page on screen, its text waits at most this long for the page's own fonts
 const FONT_CHECK_MS = 3000 // one readiness check never waits longer than this on a face that is loading
 function mirror2ElementInViewport(frame: HTMLIFrameElement, doc: Document, element: Element, allowUnsizedImg: boolean): boolean {
   if (typeof element.getBoundingClientRect !== 'function') return true
@@ -3428,6 +3429,7 @@ export class BrowserMirror2Renderer {
   private documentAt = 0
   private resourceAt = 0
   private fontsAt = 0
+  private firstView?: { documentId: string | undefined; until: number }
   private nativeFontFailures = new Set<string>()
   private nativeFontFailureKey = '[]'
   private fontRequirements = new Map<string, string[] | null>()
@@ -3461,12 +3463,34 @@ export class BrowserMirror2Renderer {
     }
     this.kept.clear()
   }
-  /** `progressive`: with no picture of the page on screen, a navigation's handover shows it as soon as its DOM text and sheets are applied;
-   * images, fonts and resource slices keep arriving into the live copy (fallback fonts swap when theirs come), as they do in the native page. */
+  private documentFonts(id: string, document: Document, ms: number): ReturnType<typeof mirror2FontsWithin> {
+    const required = this.fontRequirements.get(id) ?? (this.fontRequirementsNegotiated || this.fontRequirements.size ? null : undefined)
+    return mirror2FontsWithin(mirror2DocumentFontsReady(document, required, document === this.doc ? this.nativeFontFailures : new Set()), ms)
+  }
+  /** Until the fonts the page has are here too, FIRST_FONTS_MS per page at most. */
+  private async firstFonts(doc: Document): Promise<void> {
+    const documentId = this.documentId
+    if (this.firstView?.documentId !== documentId) this.firstView = { documentId, until: performance.now() + FIRST_FONTS_MS }
+    const { until } = this.firstView, id = [...this.records.keys()].find(key => this.dom.get(key) === doc)
+    if (id === undefined) return
+    while (!this.disposed && this.doc === doc && this.documentId === documentId && performance.now() < until) {
+      const sequence = this.sequence, fonts = await this.documentFonts(id, doc, until - performance.now())
+      if (fonts.ready) return
+      this.handoverDiagnostic(`wait_fonts_${fonts.why ?? 'loading'}`)
+      // A missing face, or the list of faces, comes with a packet.
+      while (!this.disposed && this.sequence === sequence && performance.now() < until) await new Promise(resolve => setTimeout(resolve, 16))
+    }
+  }
+  /** `progressive`: with no picture of the page on screen, a navigation's handover shows it as soon as its DOM text and sheets are applied
+   * and the fonts the page has are here, those for at most FIRST_FONTS_MS: the page itself never showed the text in the fallback font, so the swap
+   * would be a jump only the viewer sees. Images, resource slices and later fonts keep arriving into the live copy. */
   async readyForHandover(progressive = false): Promise<boolean> {
     const doc = this.doc, documentId = this.documentId, proofSequence = this.sequence
     if (!doc || !this.navigation.readyToPresent) { this.handoverDiagnostic('wait_content'); return false }
-    if (progressive) { this.handoverDiagnostic('ready'); return !this.disposed && this.doc === doc }
+    if (progressive) {
+      await this.firstFonts(doc)
+      this.handoverDiagnostic('ready'); return !this.disposed && this.doc === doc && this.documentId === documentId
+    }
     // The quiet windows below re-arm on every arriving resource: a page that never stops loading would hold forever.
     const overdue = mirror2HandoverOverdue(performance.now(), this.documentAt)
     // An image the page never loads (failed or never fetched, <img> or CSS) holds the switch only
@@ -3484,8 +3508,7 @@ export class BrowserMirror2Renderer {
       const document = this.dom.get(id) as Document | undefined
       if (document?.nodeType !== 9) continue
       if (document.fonts?.status === 'loading') this.handoverDiagnostic('wait_fonts')
-      const required = this.fontRequirements.get(id) ?? (this.fontRequirementsNegotiated || this.fontRequirements.size ? null : undefined)
-      const fonts = await mirror2FontsWithin(mirror2DocumentFontsReady(document, required, document === doc ? nativeFailures : new Set()), FONT_CHECK_MS)
+      const fonts = await this.documentFonts(id, document, FONT_CHECK_MS)
       if (!fonts.ready) { this.handoverDiagnostic(`wait_fonts_${fonts.why ?? 'loading'}`); return false }
       if (fonts.checkRendered) legacyChecks.add(document)
     }
