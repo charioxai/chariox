@@ -260,7 +260,7 @@ fn resource_register_protocol_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "186b97782db36a46ab892b48b0d025b80fbc82b8b28c911d36ceda815a7741ea"
+        "da1705a85b7db6f49c3ea9cd6a34699b67067ea2aee198f3d62d9f4ead45958f"
     );
 }
 

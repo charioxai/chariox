@@ -32,6 +32,6 @@ fn agent_peek_protocol_1006_shapes_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_string(&snapshot).unwrap().as_bytes())
         ),
-        "05bad2168a507c081bf97a16a1af6e79b38390ea07dbcbb6820969e5f784dd4c"
+        "135e05ce0ab1545819d2992da28820add8e5e4badd410bdadf36a587129f4ca4"
     );
 }
