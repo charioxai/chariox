@@ -26,6 +26,7 @@ import { Mirror2Wheel } from './browser-mirror2-wheel.js'
 import { WheelScrollAccumulator } from '../screenshot/wheel-scroll.js'
 import { Mirror2Navigation, documentModeOf, pressesMirrorLink, writeDocumentMode, type Mirror2HistorySave } from './browser-mirror2-navigation.js'
 import { browserLayoutDeltaProtocolVersion, webFeatureMinimumProtocolVersion } from '@chariox/kernel-transport/web-feature-protocol'
+import { notePageFrame, notePageSite, pageOfFrame, staysOnSite } from './mirror-input-page.js'
 import { Mirror2InputStale, aimOf, reaim, staleMirrorInput, type Aim } from './browser-mirror2-reaim.js'
 import type { HeldAction, NodeLocator, Pin } from './mirror-typing-hold.js'
 import { findNode, locateNode } from './mirror-locator.js'
@@ -566,7 +567,7 @@ export class BrowserMirror2Renderer {
   }
   // Keys typed while a navigation holds the previous page (inert, or waiting for the next one: nothing takes them) wait
   // for the new copy and go to its focus in order, as typing ahead of a page load does natively.
-  private typeAhead: Array<{ action: Mirror2Action; at: number }> = []
+  private typeAhead: Array<{ action: Mirror2Action; at: number; page: string | undefined }> = []
   private paintedAt = -Infinity
   private typedAhead(event: KeyboardEvent): boolean {
     if (this.disposed || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return false
@@ -576,7 +577,7 @@ export class BrowserMirror2Renderer {
     const action = keyAction(event.key, event.shiftKey)
     if (!action) return false
     event.preventDefault()
-    if (this.typeAhead.length < 64) this.typeAhead.push({ action, at: performance.now() })
+    if (this.typeAhead.length < 64) this.typeAhead.push({ action, at: performance.now(), page: pageOfFrame(this.navigation.shownFrame) })
     this.flushTypeAhead()
     return true
   }
@@ -598,7 +599,7 @@ export class BrowserMirror2Renderer {
     this.typeAhead = fresh
     if (!this.acceptsInput || this.typeAheadGate?.()) return
     this.typeAhead = []
-    for (const key of fresh) this.enqueue(key.action)
+    for (const key of fresh) if (staysOnSite(key.page, this.documentId)) this.enqueue(key.action); else this.onInputDropped?.('other_site')
   }
   // first visible navigation paint, after a paint opportunity.
   // Keep identity local; diagnostics contain only the fixed stage and durations.
@@ -1383,6 +1384,7 @@ export class BrowserMirror2Renderer {
         if (this.sequence <= next.epoch.sequence) { this.onInputDropped?.('no_newer_copy'); throw error }
         const epoch = { sequence: this.sequence, document_id: this.documentId }
         let action = next.action
+        if (!staysOnSite(next.epoch.document_id, epoch.document_id)) { this.onInputDropped?.('other_site'); throw error }
         // A click is aimed at what the person saw: nothing proves a look-alike in another document is that link.
         if (next.aim && next.action.kind === 'click' && epoch.document_id !== next.epoch.document_id) { this.onInputDropped?.('document'); throw error }
         if (next.aim) {
@@ -3566,6 +3568,8 @@ export class BrowserMirror2Renderer {
       this.clearEditableCaret()
       this.selectionDoc = null; this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false
     }
+    if (packet.reset) notePageFrame(this.frame, packet.document_id)
+    if (packet.reset || packet.url) notePageSite(packet.document_id, packet.url)
     if (packet.reset) { this.clearRangeSync(); this.slices.clear() }
     else if (packet.document_id === this.documentId) this.flushRangeSync()
     const complete: Mirror2Resource[] = []
@@ -3964,7 +3968,7 @@ export class BrowserMirror2Renderer {
    * focus changes they depend on, each pinned to its place in this replica (ids restart in the replacement mirror).
    * In-flight inputs stay with their original transport identity; scrolls are discarded. A click or range already written
    * has no outcome yet: `awaiting` carries it, so the edits handed over behind it follow its outcome (they are never aimed). */
-  holdPendingTyping(hold: (action: Extract<Mirror2Action,{kind:'text'|'key'|'selection'|'click'|'focus'|'blur'}>, pin?: Pin) => void, awaiting?: (outcome: Promise<void>) => void): void {
+  holdPendingTyping(hold: (action: Extract<Mirror2Action,{kind:'text'|'key'|'selection'|'click'|'focus'|'blur'}>, page: string, pin?: Pin) => void, awaiting?: (outcome: Promise<void>) => void): void {
     const queued = this.queue; this.queue = []
     this.pendingInputs -= queued.filter(item => !pointerOnly(item.action)).length; this.progressed()
     const outstanding = [...this.focusOutcomes], latest = outstanding.at(-1)?.[1]
@@ -3985,7 +3989,7 @@ export class BrowserMirror2Renderer {
       const action=mirrorTransportAction(entry.action); if(!action||!['text','key','selection','click','focus','blur'].includes(action.kind))continue
       if (unaddressed(entry.action)) { if (orphaned || this.focusBoundary && entry.serial <= this.focusBoundary.refusedThrough) { this.onInputDropped?.('focus_refused'); continue } }
       else orphaned = false
-      hold(action as Parameters<typeof hold>[0], this.pin(action))
+      hold(action as Parameters<typeof hold>[0], entry.epoch.document_id, this.pin(action))
     }
   }
   /** Where the nodes an action addresses sit in this replica; the pin finds them in a replacement mirror. */
@@ -4081,7 +4085,7 @@ const FAILING_MS = 15_000
 const BUSY_FAILING_MS = 120_000
 // Both are a kernel that answers late: its renderer timed out, or its serialized credits outlast the viewer's own request timeout.
 const cdpTimeout = (error: unknown): boolean => /browser_cdp_timeout|kernel request timed out/.test(String((error as Error | undefined)?.message ?? error))
-export async function attachBrowserMirror2(transport: Mirror2Transport, container: HTMLElement, binding: Binding, handlers: { failure(error: unknown): void; preparing?(packet: Mirror2Packet): void; beforeApply?(packet: Mirror2Packet): Promise<void> | undefined; prepareReset?(packet: Mirror2Packet): boolean; inputFailure?(error: unknown): void; heldTyping?(action:Mirror2Action,pin?:Pin):void; regions?(slots: Mirror2RegionSlot[]): void; regionInput?(id: string, action: Mirror2Action): Mirror2RegionSend | false; packet?(packet: Mirror2Packet): void; presented?(packet: Mirror2Packet): void; linkPress?(): void; timing?(sample:Mirror2Timing):void; diagnostic?(stage:string,error:unknown,sequence?:number):void }, { credits = CREDIT_WINDOW, liveCredits = undefined as (() => number) | undefined, waitMs = 2000, idleWaitMs = undefined as number | undefined, failingMs = FAILING_MS, busyFailingMs = BUSY_FAILING_MS, preserveFrameOnFailure=false, retention = undefined as Mirror2Retention | undefined, preattachedSubscription = undefined as Record<string, unknown> | undefined, renderer: createRenderer = (container: HTMLElement, send: ConstructorParameters<typeof BrowserMirror2Renderer>[1], retained?: Mirror2Retention): Renderer => new BrowserMirror2Renderer(container, send, undefined, retained) } = {}) {
+export async function attachBrowserMirror2(transport: Mirror2Transport, container: HTMLElement, binding: Binding, handlers: { failure(error: unknown): void; preparing?(packet: Mirror2Packet): void; beforeApply?(packet: Mirror2Packet): Promise<void> | undefined; prepareReset?(packet: Mirror2Packet): boolean; inputFailure?(error: unknown): void; heldTyping?(action:Mirror2Action,page:string,pin?:Pin):void; regions?(slots: Mirror2RegionSlot[]): void; regionInput?(id: string, action: Mirror2Action): Mirror2RegionSend | false; packet?(packet: Mirror2Packet): void; presented?(packet: Mirror2Packet): void; linkPress?(): void; timing?(sample:Mirror2Timing):void; diagnostic?(stage:string,error:unknown,sequence?:number):void }, { credits = CREDIT_WINDOW, liveCredits = undefined as (() => number) | undefined, waitMs = 2000, idleWaitMs = undefined as number | undefined, failingMs = FAILING_MS, busyFailingMs = BUSY_FAILING_MS, preserveFrameOnFailure=false, retention = undefined as Mirror2Retention | undefined, preattachedSubscription = undefined as Record<string, unknown> | undefined, renderer: createRenderer = (container: HTMLElement, send: ConstructorParameters<typeof BrowserMirror2Renderer>[1], retained?: Mirror2Retention): Renderer => new BrowserMirror2Renderer(container, send, undefined, retained) } = {}) {
   if (!Number.isInteger(transport.protocolVersion) || transport.protocolVersion < browserMirror2MinimumProtocolVersion) throw Error('DOM mirror v2 requires protocol 550')
   const request = async (command: unknown, onWritten?:()=>void): Promise<any> => { const response = await transport.request({ KernelBrowser: { command } },onWritten?{onWritten}:undefined) as { KernelBrowser?: { result?: unknown } }; if (!response.KernelBrowser?.result) throw Error('invalid mirror response'); return response.KernelBrowser.result }
   const releaseHold = transport.prioritize?.() ?? (() => {})
@@ -4302,7 +4306,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
         wantReset = true
         failingSince ||= performance.now()
         if (fatal(error) || terminal(error) || performance.now() - failingSince > (cdpTimeout(error) ? busyFailingMs : failingMs)) {
-          closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? 'mirror_fatal' : terminal(error) ? 'mirror_binding_retired' : 'mirror_failing_streak', error, applied); inflater?.close(); renderer.close({ preserveFrame: preserveFrameOnFailure, holdTyping: (action, pin) => { const held = mirrorTransportAction(action); if (held) handlers.heldTyping?.(held, pin) } }); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote()
+          closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? 'mirror_fatal' : terminal(error) ? 'mirror_binding_retired' : 'mirror_failing_streak', error, applied); inflater?.close(); renderer.close({ preserveFrame: preserveFrameOnFailure, holdTyping: (action, page, pin) => { const held = mirrorTransportAction(action); if (held) handlers.heldTyping?.(held, page, pin) } }); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote()
         } else setTimeout(fill, Math.min(4000, 250 * 2 ** (failures - 1)))
       })
   } else {

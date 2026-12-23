@@ -2,7 +2,12 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { JSDOM } from "jsdom"
-import { captureHeldClick, heldClickState, replayHeldClick } from "./held-click.js"
+import { captureHeldClick, captureWindowClick, heldClickState, replayHeldClick } from "./held-click.js"
+import { notePageFrame, notePageSite } from "../kernel/mirror-input-page.js"
+
+notePageSite("old", "https://a.example/one")
+notePageSite("new", "https://a.example/two")
+notePageSite("other", "https://b.example/one")
 
 function rect(left: number, top: number, width: number, height: number): DOMRect {
   return { left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON: () => ({}) } as DOMRect
@@ -10,6 +15,7 @@ function rect(left: number, top: number, width: number, height: number): DOMRect
 
 function makeFrame(hostDoc: Document, pageDom: JSDOM, inert: boolean): HTMLIFrameElement {
   const frame = hostDoc.createElement("iframe")
+  notePageFrame(frame, inert ? "old" : "new")
   frame.inert = inert
   frame.style.visibility = "visible"
   Object.defineProperty(frame, "contentDocument", { configurable: true, get: () => pageDom.window.document })
@@ -120,6 +126,37 @@ test("slotted interactive target resolves shadow button and distinguishes swappe
     oldPage.dom.window.close()
     swappedPage.dom.window.close()
     matchingPage.dom.window.close()
+  } finally {
+    hostDom.window.close()
+  }
+})
+
+test("a held click presses the same button on another page of its site and nothing on another site", () => {
+  const hostDom = new JSDOM("<!doctype html><html><body><div id='host'></div></body></html>")
+  const host = hostDom.window.document.getElementById("host")!
+  const buildPage = () => {
+    const dom = new JSDOM("<!doctype html><html><body><button id='next'>Next</button></body></html>")
+    const button = dom.window.document.getElementById("next")!
+    let clicks = 0
+    button.addEventListener("click", () => { clicks++ })
+    button.getBoundingClientRect = () => rect(80, 40, 100, 40)
+    ;(dom.window.document as unknown as { elementFromPoint: () => Element }).elementFromPoint = () => button
+    return { dom, clicks: () => clicks }
+  }
+  const press = new hostDom.window.MouseEvent("click", { button: 0, clientX: 120, clientY: 60 })
+  host.getBoundingClientRect = () => rect(0, 0, 400, 300)
+  try {
+    host.append(makeFrame(hostDom.window.document, buildPage().dom, true))
+    const next = buildPage(), frame = makeFrame(hostDom.window.document, next.dom, false)
+    for (const held of [captureHeldClick(host, press, 100)!, captureWindowClick(host, press, 100, "old")!, captureWindowClick(host, press, 100, undefined)!]) {
+      notePageFrame(frame, "other")
+      assert.equal(replayHeldClick(frame, held, 150), false)
+      assert.equal(next.clicks(), 0)
+    }
+    notePageFrame(frame, "new")
+    assert.equal(replayHeldClick(frame, captureHeldClick(host, press, 100)!, 150), true)
+    assert.equal(next.clicks(), 1)
+    next.dom.window.close()
   } finally {
     hostDom.window.close()
   }

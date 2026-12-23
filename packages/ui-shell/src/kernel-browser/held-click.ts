@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { pageOfFrame, staysOnSite } from '../kernel/mirror-input-page.js'
+
 // while a navigation holds the previous page on screen it is inert (its node ids die with
 // its document), so a click on it reaches nothing. Keep that click as a fingerprint of what the user aimed at
 // and replay it into the new document at handover through the normal mirror click path (node-addressed, kernel
@@ -32,7 +34,7 @@ const text = (element: Element): string => {
   collectComposedText(element, parts)
   return parts.join('').replace(/\s+/g, ' ').trim().slice(0, 80)
 }
-export type HeldClick = { x: number; y: number; tag: string; text: string; href: string | null; label: string | null; id: string | null; at: number; src?: 'incoming' | 'shown'; point?: true }
+export type HeldClick = { x: number; y: number; tag: string; text: string; href: string | null; label: string | null; id: string | null; at: number; src?: 'incoming' | 'shown'; point?: true; page?: string }
 const composedParent = (el: Element): Element | null => {
   const root = el.getRootNode?.() as (Node & { host?: Element }) | undefined
   return el.assignedSlot ?? el.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null)
@@ -93,16 +95,16 @@ function captureClickOn(frame: HTMLIFrameElement | undefined, event: MouseEvent,
   const x = (event.clientX - rect.left) * frame.offsetWidth / rect.width, y = (event.clientY - rect.top) * frame.offsetHeight / rect.height
   const element = aimed(deepElementFromPoint(frame.contentDocument, x, y))
   if (!element) return null
-  return { x, y, tag: element.localName, text: text(element), href: element.getAttribute('href'), label: element.getAttribute('aria-label'), id: element.getAttribute('id'), at: now }
+  return { x, y, tag: element.localName, text: text(element), href: element.getAttribute('href'), label: element.getAttribute('aria-label'), id: element.getAttribute('id'), at: now, page: pageOfFrame(frame) }
 }
 
 // native window pixels can show a new page while every mirror below is still old.
 // Keep the visible point; only the painted replacement can resolve what was clicked.
-export function captureWindowClick(layers: HTMLElement, event: MouseEvent, now: number): HeldClick | null {
+export function captureWindowClick(layers: HTMLElement, event: MouseEvent, now: number, page: string | undefined): HeldClick | null {
   if (!plainClick(event)) return null
   const box = layers.getBoundingClientRect()
   return box.width > 0 && box.height > 0 && event.clientX >= box.left && event.clientX < box.right && event.clientY >= box.top && event.clientY < box.bottom
-    ? { x: event.clientX, y: event.clientY, at: now, tag: '', text: '', href: null, label: null, id: null, point: true } : null
+    ? { x: event.clientX, y: event.clientY, at: now, tag: '', text: '', href: null, label: null, id: null, point: true, page } : null
 }
 
 // Why a held click cannot be delivered (counts only, no page text): where it was aimed and what the live page offers.
@@ -130,7 +132,7 @@ export function liveFrame(layers: HTMLElement): HTMLIFrameElement | undefined {
 // True when the click reached an element of the new document that matches what the user aimed at.
 export function replayHeldClick(frame: HTMLIFrameElement | undefined, held: HeldClick, now: number): boolean {
   const doc = frame?.contentDocument, view = doc?.defaultView
-  if (!doc || !view || now - held.at > (held.point ? WINDOW_CLICK_MAX_AGE_MS : MAX_AGE_MS)) return false
+  if (!doc || !view || now - held.at > (held.point ? WINDOW_CLICK_MAX_AGE_MS : MAX_AGE_MS) || !staysOnSite(held.page, pageOfFrame(frame))) return false
   if (held.point) {
     const aimed = captureClickOn(frame, { button: 0, clientX: held.x, clientY: held.y, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false } as MouseEvent, now)
     return !!aimed && replayHeldClick(frame, aimed, now)
