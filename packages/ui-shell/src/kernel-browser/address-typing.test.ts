@@ -18,15 +18,16 @@ async function browser(name: string, kind: "copy" | "video", first: string | und
   const { document } = dom.window, section = document.querySelector("section")!, container = document.querySelector("div")!, canvas = document.querySelector("canvas")!
   canvas.hidden = true
   const tab_id = `address-${name}`, got: string[] = [], lost: string[] = [], frames: ((changed: boolean) => void)[] = []
-  let sequence = 0, handlers: any, video: string | undefined
+  let sequence = 0, handlers: any, video: string | undefined, refusing = false
   const note = (page: string | undefined, action: { text?: string; key?: string }) => { got.push(`${page} ${action.text ?? action.key}`) }
-  const renderer = { frame: document.createElement("iframe"), painted: true, documentId: first, typeFor: note }
+  const frame = document.createElement("iframe"); container.append(frame)
+  const renderer = { frame, painted: true, acceptsInput: true, documentId: first, typeFor: note }
   const runtime = startBrowserPage(
     { client: { localDaemonProtocolVersion: kind === "copy" ? 1040 : 432, send: async <T>() => ({} as T) }, binding: { tab_id, generation: 1, device_scale_factor: 1 }, container, canvas, videoFallback: kind === "video" || undefined, shownPage: shownPageOfTab(tab_id), onMode() {}, onError: message => { if (message) lost.push(message) }, onMirror() {} },
     {
       mirror: async () => assert.fail("not used"),
       mirror2: (async (_t: any, _c: any, _b: any, h: any) => { handlers ??= h; return { renderer, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } }) as any,
-      display: (async () => ({ tabDisplay: true, viewport: { width: 910, height: 460 }, get documentId() { return video }, park: async () => {}, next: () => new Promise<boolean>(resolve => { frames.push(resolve) }), input: async (action: object) => { note(video, action) }, close: async () => {} })) as any,
+      display: (async () => ({ tabDisplay: true, viewport: { width: 910, height: 460 }, get documentId() { return video }, park: async () => {}, next: () => new Promise<boolean>(resolve => { frames.push(resolve) }), input: async (action: object) => { if (refusing) throw Object.assign(Error("refused"), { code: "user_domain_stale_reference" }); note(video, action) }, close: async () => {} })) as any,
     },
   )
   await settle()
@@ -44,7 +45,9 @@ async function browser(name: string, kind: "copy" | "video", first: string | und
     got, lost, show, end, tab_id, document,
     type: (text: string, target: Element = section) => { for (const key of text) target.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })) },
     answer: async (document_id: string | undefined) => { answer(document_id ? { tab_id, document_id } : undefined); await settle() },
-    answerNewTab: async () => { answer({ tab_id }); await settle() },
+    answerNewTab: async (document_id?: string, url?: string) => { answer({ tab_id, document_id, url }); await settle() },
+    input: (text: string) => { runtime.input({ kind: "text", text }) },
+    refuse: (value: boolean) => { refusing = value },
     close: async () => { end(); const closing = runtime.close(); for (const resolve of frames) resolve(false); await closing; dom.window.close() },
   }
 }
@@ -64,6 +67,15 @@ for (const kind of ["copy", "video"] as const) {
     try {
       b.type("ab"); await b.show("new"); b.type("c"); assert.deepEqual(b.got, [])
       await b.answer("new"); assert.deepEqual(b.got, ["new a", "new b", "new c"])
+    } finally { await b.close() }
+  })
+  test(`row 1698, page shown as ${kind}: the window keeps the focus until its letters are out, then the page takes it`, async () => {
+    const b = await browser(`${kind}-focus`, kind, "old"), section = b.document.querySelector("section")!
+    try {
+      section.focus(); b.type("a"); await b.show("new")
+      assert.ok(b.document.activeElement === section, "the next letter still goes behind the first one"); b.type("b")
+      await b.answer("new"); assert.deepEqual(b.got, ["new a", "new b"])
+      assert.ok(b.document.activeElement === b.document.querySelector(kind === "copy" ? "iframe" : "canvas"))
     } finally { await b.close() }
   })
   test(`row 1698, page shown as ${kind}: a page of a third site gets nothing, and the person is told`, async () => {
@@ -100,6 +112,25 @@ test("row 1698: an address that opens no page, Escape and the next address drop 
 test("row 1698: keys typed anywhere else are not taken", async () => {
   const b = await browser("elsewhere", "copy", "old")
   try { const field = b.document.querySelector("input")!; let seen = 0; field.addEventListener("keydown", event => { if (!event.defaultPrevented) seen++ }); b.type("ab", field); await b.answer("new"); await b.show("new"); assert.equal(seen, 2); assert.deepEqual(b.got, []) } finally { await b.close() }
+})
+
+for (const [name, then, arrives] of [["the same page gets it again, in order", "new", true], ["another page of the site does not", "new-next", false]] as const) test(`row 1698: a letter the ended video refused: ${name}`, async () => {
+  const b = await browser(`refused-${then}`, "video", "new")
+  try {
+    b.input("a"); await settle(); b.refuse(true); b.input("b"); b.input("c"); await settle(); b.input("d")
+    assert.deepEqual(b.got, ["new a"]); assert.deepEqual(b.lost, [])
+    if (then !== "new") await b.show(then)
+    b.refuse(false); await new Promise(resolve => setTimeout(resolve, 250))
+    assert.deepEqual(b.got, arrives ? ["new a", "new b", "new c", "new d"] : ["new a"]); assert.equal(b.lost.length, arrives ? 0 : 1)
+  } finally { await b.close() }
+})
+
+for (const [then, arrives] of [["new", true], ["third", false]] as const) test(`row 1698: a slow new tab still names its blank page: its letters ${arrives ? "reach the site of its address" : "do not reach a third site"}`, async () => {
+  const b = await browser(`slow-${then}`, "copy", undefined)
+  try {
+    b.type("ab"); await b.answerNewTab("blank", "https://bank.example/in"); await b.show("blank"); assert.deepEqual(b.got, [])
+    await b.show(then); assert.deepEqual(b.got, arrives ? ["new a", "new b"] : []); assert.equal(b.lost.length, arrives ? 0 : 1)
+  } finally { await b.close() }
 })
 
 for (const [what, holder] of [["the Browser window", "section"], ["the video", "canvas"]] as const) test(`row 1698: a page without a field of its own takes the keys from ${what} when the video hands over to its copy`, async () => {

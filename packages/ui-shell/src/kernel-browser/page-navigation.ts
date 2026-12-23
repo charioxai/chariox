@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { addressTypingWaits } from "./address-typing.js"
 import type { Mirror2Packet } from '../kernel/browser-mirror2.js'
 import { regionNeverBinds, tabVideoIsOff } from '../kernel/browser-mirror2-regions.js'
 import type { KernelBrowserInput } from '../kernel/kernel-types-kernel-browser.js'
@@ -37,6 +38,7 @@ const REBIND_INPUT_MS = 5_000
 export function browserChromeFocus(canvas:HTMLCanvasElement, includeSelectedTab=false, includeBand=false):HTMLElement|null{
  const active=canvas.ownerDocument?.activeElement as HTMLElement|null|undefined
  const browser=canvas.closest?.('[data-room-browser]')
+ if(addressTypingWaits(browser))return null // its letters go out first, then the page takes the focus
  const selectedTab=includeSelectedTab&&active?.matches?.('.kernel-browser-tabs [role="tab"][aria-selected="true"]')&&browser?.contains(active)
  const band=includeBand&&active?.matches?.('.kernel-browser-band')&&browser?.contains(active)
  return active&&(active===browser||active.matches?.('[data-feature="browser"]')||selectedTab||band)?active:null
