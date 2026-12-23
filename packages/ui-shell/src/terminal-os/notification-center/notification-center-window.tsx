@@ -8,6 +8,7 @@ import type { RoomBrowserPage } from "@chariox/terminal-os-model"
 import { navigatorOutline, personInboxResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 import { useNotificationPreferences } from "../data/use-notification-preferences.js"
 
+import { PersonNoticesContext } from "../data/person-notices.js"
 import { useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
 import {
   inboxEntries,
@@ -288,6 +289,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   const appRules = usePersonInboxAppRules(kernels, machineFilter)
   const [notificationPrefs] = useNotificationPreferences(storage, principal)
   const openAccounts = useContext(OpenAccountsContext)
+  const personNotices = useContext(PersonNoticesContext)
   const openMessages = useContext(OpenMessagesContext)
   const openPhone = useContext(OpenPhoneContext)
   const openApp = useContext(OpenAppContext)
@@ -524,9 +526,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   const targetHandlers = { openRoom, openAssistant, openPhone, openMessages, openApp, openAccounts }
   const openTargetAndMarkRead = (entry: InboxEntry) => {
     const opened = openInboxTarget(entry, targetHandlers)
-    if (opened && entry.card.kind === "notice" && !entry.card.notice.read && entry.answerable) {
-      void change.run([entry], { read: true })
-    }
+    if (opened) personNotices?.opened(entry)
   }
   const cardActionsRef = useRef<NotificationCenterCardActions>({ change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead })
   cardActionsRef.current = { change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead }

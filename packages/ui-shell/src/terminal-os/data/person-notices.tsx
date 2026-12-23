@@ -11,10 +11,12 @@ import { unreadNotices, type InboxEntry } from "./use-person-inbox.js"
 export interface PersonNotices {
   /** The unread notices of every listed machine. */
   readonly unread: readonly InboxEntry[]
-  /** Latest notice timestamp dismissed in each agent pane so older unread notices remain in Notification center instead of cascading. */
+  /** Latest notice timestamp dismissed or opened for each agent pane so older unread notices remain in Notification center instead of cascading. */
   readonly dismissedUpToMs?: Readonly<Record<string, number>>
   /** Dismiss the notice everywhere (agent/assistant pane, Notification Center, and badge count). */
   readonly dismiss: (entry: InboxEntry) => void
+  /** The person opened what a notice is about: it is read, and its agent's pane shows no older one in its place. */
+  readonly opened: (entry: InboxEntry) => void
 }
 
 export const PersonNoticesContext = createContext<PersonNotices | null>(null)
@@ -52,18 +54,24 @@ export function selectAgentPaneNotices(
 }
 
 /** Shared unread notices and per-agent pane dismissal watermarks for TerminalOs. */
-export function usePersonNotices(inbox: readonly InboxEntry[], markRead: (entry: InboxEntry) => Promise<boolean>): PersonNotices {
+export function usePersonNotices(inbox: readonly InboxEntry[], dismissCard: (entry: InboxEntry) => Promise<boolean>, readCard: (entry: InboxEntry) => Promise<boolean>): PersonNotices {
   const [dismissedUpToMs, setDismissedUpToMs] = useState<Readonly<Record<string, number>>>({})
+  const hideUpTo = useCallback((entry: InboxEntry) => {
+    if (entry.card.kind !== "notice") return
+    const key = agentNoticeScopeKey(entry.kernel.id, entry.card.roomId, entry.card.notice.agentId)
+    const at = entry.card.notice.createdAtMs
+    setDismissedUpToMs(current => (current[key] ?? Number.NEGATIVE_INFINITY) >= at ? current : { ...current, [key]: at })
+  }, [])
   const dismiss = useCallback((entry: InboxEntry) => {
-    void markRead(entry).then(confirmed => {
-      if (!confirmed || entry.card.kind !== "notice") return
-      const key = agentNoticeScopeKey(entry.kernel.id, entry.card.roomId, entry.card.notice.agentId)
-      const at = entry.card.notice.createdAtMs
-      setDismissedUpToMs(current => (current[key] ?? Number.NEGATIVE_INFINITY) >= at ? current : { ...current, [key]: at })
-    })
-  }, [markRead])
+    void dismissCard(entry).then(confirmed => { if (confirmed) hideUpTo(entry) })
+  }, [dismissCard, hideUpTo])
+  // At once, not after the machine's answer: the Room opens meanwhile and would show the next older notice.
+  const opened = useCallback((entry: InboxEntry) => {
+    hideUpTo(entry)
+    if (entry.card.kind === "notice" && !entry.card.notice.read && entry.answerable) void readCard(entry)
+  }, [readCard, hideUpTo])
   const unread = useMemo(() => unreadNotices(inbox), [inbox])
-  return useMemo(() => ({ unread, dismissedUpToMs, dismiss }), [unread, dismissedUpToMs, dismiss])
+  return useMemo(() => ({ unread, dismissedUpToMs, dismiss, opened }), [unread, dismissedUpToMs, dismiss, opened])
 }
 
 /** At most the single current unread notice an agent sent. */

@@ -95,6 +95,22 @@ test("a call agent's notice on the lock screen opens its Room", async t => {
   assert.equal(inboxOpen(phone.doc), false)
 })
 
+test("the Room of a tapped notice shows no older notice of the same agent in its place", async t => {
+  const phone = await lockedPhone(t, callAgent, "notice")
+  await phone.tap()
+  const older = { ...callAgent, card_id: "call-agent-2", body: { notice: { ...callAgent.body.notice, card_id: "call-agent-2", title: "The call before", created_at_ms: 1_699_999_000_000 } } }
+  await fullInbox(phone.kernel, [callAgent, older])
+  await until(() => phone.doc.querySelector("[data-focused='true'] [data-room-view]") !== null, "the Room is in front")
+  // The machine has marked the tapped one as read.
+  await fullInbox(phone.kernel, [{ ...callAgent, body: { notice: { ...callAgent.body.notice, read: true } } }, older])
+  await settle(200)
+  const shown = (cardId: string) => phone.doc.querySelector(`[data-focused='true'] [data-notice-card-id='${cardId}']`) !== null
+  assert.equal(shown("call-agent-2"), false, "the older one waits in the Notification center")
+  const newer = { ...older, card_id: "call-agent-4", body: { notice: { ...older.body.notice, card_id: "call-agent-4", created_at_ms: 1_700_000_500_000 } } }
+  await fullInbox(phone.kernel, [older, newer])
+  await until(() => shown("call-agent-4"), "one that comes later is shown")
+})
+
 test("a text's notice on the lock screen opens its own thread, not only Messages", async t => {
   const phone = await lockedPhone(t, text, "message")
   await phone.tap()

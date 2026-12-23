@@ -327,7 +327,8 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   const notificationsBadgeCount = waitingCount(inbox)
   const badges = useMemo(() => ({ notifications: notificationsBadgeCount, settings: settingsUpdateBadgeCount, messages: messagesUnread }), [notificationsBadgeCount, settingsUpdateBadgeCount, messagesUnread])
   const dismissNotice = useCallback((entry: InboxEntry) => inboxCardState.change.run([entry], { dismiss: true }), [inboxCardState.change])
-  const personNotices = usePersonNotices(inbox, dismissNotice)
+  const readNotice = useCallback((entry: InboxEntry) => inboxCardState.change.run([entry], { read: true }), [inboxCardState.change])
+  const personNotices = usePersonNotices(inbox, dismissNotice, readNotice)
   const browserLinkNonce = useRef(Date.now())
   const openKioskWebLinkRef = useRef<(url: URL) => boolean>(() => false)
   const openKioskWebLink = useCallback((url: URL) => openKioskWebLinkRef.current(url), [])
@@ -1055,11 +1056,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
           if (focusCardId) setFocusedInboxCardId(focusCardId)
           actions.openApp("notifications")
         },
-        onMarkRead: entry => {
-          if (entry.card.kind === "notice" && !entry.card.notice.read && entry.answerable) {
-            void inboxCardState.change.run([entry], { read: true })
-          }
-        },
+        onMarkRead: personNotices.opened,
       })
     }).catch(error => {
       if (cancelled) return
@@ -1250,8 +1247,8 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
         openProject={onPanelOpenProject} toggleProjectPin={onPanelToggleProjectPin} />
       : null
   ), [shellPrincipal, providerUsageState, focusedAgentKey, showPanel, onPanelOpenArchive, panelChoice, onPanelChoiceApplied, navigator, layout, openRoomByPerson, startButton, setPanelUsageOpen, assistantRows, assistantMachines, panelSelectedAssistant, openAssistant, createAssistant, onPanelNewRoom, roomFavorites, onPanelToggleFavorite, pinnedProjects, onPanelOpenProject, onPanelToggleProjectPin])
-  const bannerTargetsRef = useRef({ openMessages, openPhone, openAssistantForInbox, openAccounts, openRoom, actions, inboxCardState })
-  bannerTargetsRef.current = { openMessages, openPhone, openAssistantForInbox, openAccounts, openRoom, actions, inboxCardState }
+  const bannerTargetsRef = useRef({ openMessages, openPhone, openAssistantForInbox, openAccounts, openRoom, actions, personNotices })
+  bannerTargetsRef.current = { openMessages, openPhone, openAssistantForInbox, openAccounts, openRoom, actions, personNotices }
   const bannerTargets = useMemo<BannerTargets>(() => ({
     openMessages: (kernelId, threadId) => bannerTargetsRef.current.openMessages(kernelId, threadId),
     openPhone: (kernelId, tab) => bannerTargetsRef.current.openPhone(kernelId, tab),
@@ -1264,11 +1261,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     openAccounts: kernelId => bannerTargetsRef.current.openAccounts(kernelId),
     openRoom: room => bannerTargetsRef.current.openRoom(room),
     openNotifications: () => bannerTargetsRef.current.actions.openApp("notifications"),
-    onMarkRead: entry => {
-      if (entry.card.kind === "notice" && !entry.card.notice.read && entry.answerable) {
-        void bannerTargetsRef.current.inboxCardState.change.run([entry], { read: true })
-      }
-    },
+    onMarkRead: entry => bannerTargetsRef.current.personNotices.opened(entry),
   }), [])
   const onPhoneStatusDesk = useCallback(() => shellChromeHandlersRef.current.onDesk(), [])
   const onPhoneStatusSettings = useCallback((section: SettingsRequest["section"], kernelId: KernelId | null) => shellChromeHandlersRef.current.onSettingsSection(section, kernelId), [])
