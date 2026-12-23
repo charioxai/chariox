@@ -2511,7 +2511,7 @@ export class BrowserMirror2Renderer {
             const od = ownerEl.ownerDocument, ownerDoc = ownerEl === od.scrollingElement || ownerEl === od.documentElement || ownerEl === od.body ? od : null
             const owner: Node = ownerDoc ?? ownerEl
             this.localScrollByTarget.set(owner, this.localScrollAt)
-            this.applied.delete(owner)
+            this.applied.delete(owner); this.sentPosition.delete(owner)
             if (ownerDoc === this.doc) {
               this.localRootScrollAt = this.localScrollAt
               this.deferredRoot = null
@@ -2726,6 +2726,7 @@ export class BrowserMirror2Renderer {
   }
   // Viewer scrolls (documents and shadow roots: element scroll events do not cross a shadow boundary).
   private scrollTargets = new Set<Node>()
+  private sentPosition = new WeakMap<Node, [number, number]>() // where the viewer's last sent scroll put each scroller, until the next wheel step
   private scrollFrame = 0
   private scrollFlushQueued = false
   private flushScrollTargets(): void {
@@ -2764,36 +2765,39 @@ export class BrowserMirror2Renderer {
     }
     this.regionSlots?.suspendForScroll?.(target)
   }
+  private scrollPosition(target: Node): [number, number] {
+    if (target.nodeType !== 9) return [(target as Element).scrollLeft, (target as Element).scrollTop]
+    const view = (target as Document).defaultView
+    return [view?.scrollX ?? 0, view?.scrollY ?? 0]
+  }
   private sendScrollPosition(target: Node): void {
     const doc = target.nodeType === 9 ? target as Document : null, id = this.ids.get(target)
-    if (doc) this.enqueue({ kind: 'scroll_to', node_id: doc === this.doc ? null : id ?? null, x: doc.defaultView?.scrollX ?? 0, y: doc.defaultView?.scrollY ?? 0 })
-    else if (id) this.enqueue({ kind: 'scroll_to', node_id: id, x: (target as Element).scrollLeft, y: (target as Element).scrollTop })
+    const [x, y] = this.scrollPosition(target)
+    this.sentPosition.set(target, [x, y])
+    if (doc) this.enqueue({ kind: 'scroll_to', node_id: doc === this.doc ? null : id ?? null, x, y })
+    else if (id) this.enqueue({ kind: 'scroll_to', node_id: id, x, y })
   }
 
   // A wheel step the kernel's page takes (an opaque region) must add to the scroll the steps before it began: the viewer's
   // eased scroll finishes now and its position goes out ahead of the step, so no later position write takes the step back.
   private settleLocalScroll(): void {
     // The kernel's page scrolls from here: its positions reach the viewer at once, the next step aims at the page as it moves.
-    const prev = this.applying
+    const prev = this.applying, targets = new Set<Node>(this.scrollTargets)
     this.applying = true
-    let settled: Element[] = []
     try {
-      settled = this.wheel.settle()
-      for (const el of settled) {
+      for (const el of this.wheel.settle()) {
         const doc = el.ownerDocument, target: Node = el === doc.scrollingElement || el === doc.documentElement || el === doc.body ? doc : el
-        this.scrollTargets.delete(target)
-        this.applied.set(target, target === doc ? [doc.defaultView!.scrollX, doc.defaultView!.scrollY] : [el.scrollLeft, el.scrollTop])
+        // A glide that just ended may have sent its last position already, or the kernel moved the scroller since. Only the very
+        // same position counts: on a dense display the last frame may move less than one pixel.
+        const at = this.scrollPosition(target), known = this.applied.get(target) ?? this.sentPosition.get(target)
+        if (known?.[0] === at[0] && known[1] === at[1]) this.applied.set(target, at) // its scroll event may still be on its way
+        else targets.add(target)
       }
     } finally { this.applying = prev }
     if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
-    const targets = new Set<Node>(this.scrollTargets)
     this.scrollTargets = new Set()
-    for (const el of settled) {
-      const doc = el.ownerDocument, target: Node = el === doc.scrollingElement || el === doc.documentElement || el === doc.body ? doc : el
-      this.sendScrollPosition(target)
-    }
     for (const target of targets) {
-      this.applied.set(target, target.nodeType === 9 ? [(target as Document).defaultView?.scrollX ?? 0, (target as Document).defaultView?.scrollY ?? 0] : [(target as Element).scrollLeft, (target as Element).scrollTop])
+      this.applied.set(target, this.scrollPosition(target)) // nor may its late scroll event go out behind the step
       this.sendScrollPosition(target)
     }
     this.clearScrollOwnership()
