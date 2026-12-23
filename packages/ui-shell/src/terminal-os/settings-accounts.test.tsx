@@ -14,7 +14,7 @@ const kernel = { id: "k1", name: "Machine", connectivity: { state: "connected", 
 
 async function show(t: { after: (fn: () => Promise<void>) => void }, preferred: string | undefined) {
   setProviderRegistry([{ id: "claude", display_name: "Claude", backends: [], hosts_third_party_models: false }])
-  const profile = { provider: "claude", profile_id: "default", label: "Default", is_default: true, auth_state: "unauthenticated", ...(preferred ? { preferred_login_method: preferred } : {}) }
+  const profile = { owner_user_id: "owner", provider: "claude", profile_id: "default", label: "Studio login", origin: "default", is_default: true, auth_state: "not_configured", ...(preferred ? { preferred_login_method: preferred } : {}) }
   const sent: Record<string, unknown>[] = []
   const registry = new ProviderAccountsRegistry({
     kernels: createStore({ byId: { k1: { link: { state: "ready", protocol: 1080 } } } }) as never,
@@ -26,8 +26,8 @@ async function show(t: { after: (fn: () => Promise<void>) => void }, preferred: 
     }) as never,
     requestKernel: (async (_kernel: unknown, request: Record<string, unknown>) => {
       sent.push(request)
-      if ("CreateProviderAccountProfile" in request) return { ProviderAccountProfile: { profile: { ...profile, profile_id: "second", label: "Second", is_default: false } } }
-      if ("ListProviderAccountProfiles" in request) return { ProviderAccountProfiles: { profiles: [profile] } }
+      if ("CreateProviderAccountProfile" in request) return { ProviderAccountProfile: { profile: { ...profile, profile_id: "second", label: "Second", origin: "chariox_created", is_default: false } } }
+      if ("ListProviderAccountProfiles" in request) return { ProviderAccountProfilesListed: { profiles: [profile] } }
       return new Promise(() => {})
     }) as never,
   })
@@ -35,6 +35,7 @@ async function show(t: { after: (fn: () => Promise<void>) => void }, preferred: 
   const root = createRoot(host)
   await act(async () => { root.render(<Accounts services={{ registry, openVault: () => {}, notify: () => {} }} kernels={[kernel]} kernel={kernel} />) })
   await settle()
+  assert.match(host.textContent!, /Studio login/, "the machine's account is listed, so its preference was read")
   t.after(async () => { await act(async () => { root.unmount() }); registry.close(); host.remove() })
   return { host, sent }
 }
