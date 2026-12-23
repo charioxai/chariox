@@ -193,6 +193,7 @@ const keptChord = ({ key, modifiers }: Chord): Mirror2Action | Chord | null => {
   if (modifiers & 1) return null
   if (/^z$/i.test(key)) return HISTORY[shift ? 'historyRedo' : 'historyUndo']!
   if (shift) return null
+  if (key === 'Backspace' || key === 'Delete') return { kind: 'key', key: `Ctrl+${key}` }
   return /^y$/i.test(key) ? HISTORY.historyRedo! : /^k$/i.test(key) ? { kind: 'key', key: 'k', modifiers: 2 } : key === 'Enter' ? { kind: 'key', key, modifiers: 2 } : null
 }
 // Controls whose state the viewer's own UI commits (its popup or picker); protocol 492 `set` carries the result.

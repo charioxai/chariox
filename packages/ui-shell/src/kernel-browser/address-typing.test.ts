@@ -207,6 +207,6 @@ test("row 1698: a key kept with Ctrl for the video is no undo on the page's copy
   const press = (key: string, modifiers: number) => BrowserMirror2Renderer.prototype.typeFor.call(copy as never, "new", { kind: "key", key, modifiers })
   press("a", 2); press("ArrowLeft", 2); press("ArrowLeft", 10); press("x", 4); press("Tab", 1)
   assert.deepEqual(copy.typeAhead, []); assert.equal(dropped.length, 5)
-  press("z", 2); press("Z", 10); press("y", 2); press("k", 2); press("Enter", 2); press("Enter", 0)
-  assert.deepEqual(copy.typeAhead.map(({ action }) => action), [{ kind: "key", key: "z", modifiers: 2 }, { kind: "key", key: "z", modifiers: 10 }, { kind: "key", key: "z", modifiers: 10 }, { kind: "key", key: "k", modifiers: 2 }, { kind: "key", key: "Enter", modifiers: 2 }, { kind: "key", key: "Enter" }])
+  press("z", 2); press("Z", 10); press("y", 2); press("k", 2); press("Enter", 2); press("Enter", 0); press("Backspace", 2); press("Delete", 2)
+  assert.deepEqual(copy.typeAhead.map(({ action }) => action), [{ kind: "key", key: "z", modifiers: 2 }, { kind: "key", key: "z", modifiers: 10 }, { kind: "key", key: "z", modifiers: 10 }, { kind: "key", key: "k", modifiers: 2 }, { kind: "key", key: "Enter", modifiers: 2 }, { kind: "key", key: "Enter" }, { kind: "key", key: "Ctrl+Backspace" }, { kind: "key", key: "Ctrl+Delete" }])
 })
