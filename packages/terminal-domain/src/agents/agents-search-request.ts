@@ -19,6 +19,31 @@ const pageSize = 500
 /** The events that are the conversation: what the person (or another agent) asked, and what the agent answered. */
 const conversationKinds = new Set(["user_prompt", "prompt_input", "provider_output"])
 
+const parsed = (value: string): unknown => { try { return JSON.parse(value) } catch { return null } }
+const wordsIn = (value: unknown): readonly string[] =>
+  typeof value === "string" ? [value] : Array.isArray(value) ? value.flatMap(wordsIn) : isRecord(value) ? Object.values(value).flatMap(wordsIn) : []
+/** What an agent answered at the end of a workflow step: its summary and what it hands on. */
+const stepAnswer = (value: unknown): readonly string[] | null =>
+  isRecord(value) && typeof value.summary === "string" && "output" in value ? [value.summary, ...wordsIn(value.output)] : null
+
+/**
+ * The words of a message as a person or an agent wrote them. A step of a workflow is asked and answered in the kernel's own data format
+ * (the hand-over of the step before, and an answer as JSON); its ids, field names and escapes are nobody's words.
+ */
+function writtenWords(content: string): string {
+  const bare = content.replace(/<\/?(?:endpoint-prompt|workflow-handoff-payloads)>/g, "")
+    .replace(/```json\s*([\s\S]*?)\s*```/g, (fence, data: string) => stepAnswer(parsed(data))?.join("\n") ?? fence).trim()
+  if (bare[0] !== "[" && bare[0] !== "{") return bare
+  const data = parsed(bare), answer = stepAnswer(data)
+  if (answer) return answer.join("\n")
+  if (!Array.isArray(data) || data.length === 0 || !data.every(each => isRecord(each) && typeof each.handoff_payload === "string")) return bare
+  return data.flatMap((each: { readonly handoff_payload: string }) => {
+    const payload = parsed(each.handoff_payload)
+    if (!isRecord(payload)) return [each.handoff_payload]
+    return [...wordsIn(payload.invocation_prompt), ...stepAnswer(payload.completion) ?? wordsIn(payload.completion)]
+  }).join("\n")
+}
+
 /** The match's line: the message's line that holds the text, trimmed to a readable length around it. */
 export function matchLine(content: string, query: string): string | null {
   const needle = query.trim().toLowerCase()
@@ -49,7 +74,7 @@ export function conversationHits(reply: unknown, query: string): readonly AgentS
     if (!isRecord(event) || !conversationKinds.has(String(event.kind))) return []
     const room = text(event.session_id), agent = text(event.agent_id), content = text(event.content)
     if (!room || !agent || !content || typeof event.sequence !== "number" || typeof event.timestamp_ms !== "number") return []
-    const line = matchLine(content, query)
+    const line = matchLine(writtenWords(content), query)
     return line ? [{ room_id: room, agent_id: agent, sequence: event.sequence, timestamp_ms: event.timestamp_ms, line }] : []
   }).sort(newestFirst)
 }
