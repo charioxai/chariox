@@ -190,7 +190,7 @@ export const prototypeStyles = `
 .terminal-os .agent-dot.unreachable { border: 1.5px solid var(--muted); background: transparent; }
 .terminal-os .agent-dot.waiting { background: var(--status-waiting); }
 .terminal-os .agent-dot.error { display: grid; width: 10px; height: 12px; place-items: center; border-radius: 0; background: transparent; color: var(--danger); line-height: 1; }
-.terminal-os .agent-dot.working { width: 9px; height: 9px; border: 1.5px solid color-mix(in srgb, var(--ink) 22%, transparent); border-top-color: var(--ink); background: transparent; animation: room-card-spin 720ms linear infinite; }
+.terminal-os .agent-dot.working { display: inline-block; width: 9px; height: 9px; border: 1.5px solid color-mix(in srgb, var(--ink) 22%, transparent); border-top-color: var(--ink); background: transparent; animation: room-card-spin 720ms linear infinite; }
 .terminal-os .agent-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .agent-config { position: static; display: flex; flex: 0 0 auto; align-items: center; gap: var(--density-gap); margin-left: auto; color: var(--muted); }
 .terminal-os .agent-option-choices { display: grid; gap: calc(var(--density-pad-block) / 2); padding: var(--density-pad-block); }
@@ -448,7 +448,7 @@ export const prototypeStyles = `
 .terminal-os .room-card-state { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--status-idle); }
 .terminal-os .room-card-state.unread { background: var(--status-unread); }
 .terminal-os .room-card-state.waiting { background: var(--status-waiting); }
-.terminal-os .room-card-state.working { width: 9px; height: 9px; border: 1.5px solid color-mix(in srgb, var(--muted) 48%, transparent); border-top-color: var(--muted); background: transparent; animation: room-card-spin 720ms linear infinite; }
+.terminal-os .room-card-state.working { display: inline-block; width: 9px; height: 9px; border: 1.5px solid color-mix(in srgb, var(--muted) 48%, transparent); border-top-color: var(--muted); background: transparent; animation: room-card-spin 720ms linear infinite; }
 .terminal-os .room-agent-summary-item.zero strong { color: var(--muted); }
 .terminal-os .room-agent-summary-item.zero .room-card-state.working { animation: none; }
 .terminal-os .room-card-time { grid-area: 1 / 1; }

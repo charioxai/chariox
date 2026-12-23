@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room's strip of agent panes, its handles, the Overview and the footer controls that move the view.
-// An agent row under the pointer, focused or with its menu open hides its state for the ⋮ and stops a working spinner there: one turning while
-// hidden leaves the compositor and re-layers the whole page every frame (a pinned agents panel keeps the clicked row focused, which put Room
-// switches over their budget).
+// An agent row with a visible ⋮ menu trigger hides its state under the pointer, focus or open menu and pauses its hidden spinner there:
+// one turning while hidden leaves the compositor and re-layers the whole page every frame (a pinned agents panel keeps the clicked row
+// focused, which put Room switches over their budget). Rows without a visible ⋮ trigger (Assistants, pending rows, and collapsed Room
+// sidebars) keep their state visible and their working spinner running.
 export const paneStripStyles = `
 .terminal-os .workspace-surface > .room-strip { width: 100%; height: 100%; }
 .terminal-os .room-strip { position: relative; overflow: hidden; background: var(--desktop); overscroll-behavior: contain; touch-action: pan-y; }
@@ -65,8 +66,8 @@ export const paneStripStyles = `
 .terminal-os .room-agent-menu-trigger { position: absolute; top: calc(var(--px) * 3); right: var(--density-pad-inline); display: grid; width: calc(var(--px) * 20); height: calc(var(--px) * 20); padding: 0; place-items: center; border: 0; border-radius: var(--density-radius); background: transparent; color: var(--muted); opacity: 0; pointer-events: none; cursor: var(--cursor-pointer); }
 .terminal-os .room-agent-menu-trigger .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
 .terminal-os .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-menu-trigger { opacity: 1; pointer-events: auto; }
-.terminal-os .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state { visibility: hidden; }
-.terminal-os .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state .agent-dot { animation-play-state: paused; }
+.terminal-os .room-agent-item.has-agent-menu:is(:hover, :focus-within, .menu-open) .room-agent-state { visibility: hidden; }
+.terminal-os .room-agent-item.has-agent-menu:is(:hover, :focus-within, .menu-open) .room-agent-state .agent-dot { animation-play-state: paused; }
 .terminal-os .room-agent-menu-trigger:hover, .terminal-os .room-agent-menu-trigger[aria-expanded="true"] { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .room-agent-item.menu-open > .room-agent-row { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .inner-panel-collapsed .room-agent-row { position: relative; width: 100%; min-height: var(--touch-target); height: var(--touch-target); grid-template-rows: auto auto; align-content: center; justify-items: center; gap: calc(var(--density-pad-block) / 2); padding: var(--density-pad-block) 0; border: var(--rule); border-color: color-mix(in srgb, var(--line) 58%, transparent); border-radius: var(--density-radius); background: color-mix(in srgb, var(--panel) 65%, transparent); transition: background calc(var(--ms) * 120) ease, border-color calc(var(--ms) * 120) ease; }
@@ -77,7 +78,8 @@ export const paneStripStyles = `
 .terminal-os .inner-panel-collapsed .room-agent-primary > strong, .terminal-os .inner-panel-collapsed .room-agent-state time, .terminal-os .inner-panel-collapsed .room-agent-worktree, .terminal-os .inner-panel-collapsed .room-agent-route, .terminal-os .inner-panel-collapsed .room-agent-menu-trigger { display: none; }
 .terminal-os .inner-panel-collapsed .room-agent-state { position: absolute; top: var(--density-pad-block); right: var(--density-pad-block); width: auto; height: auto; display: grid; grid-template-columns: auto; place-items: center; }
 .terminal-os .inner-panel-collapsed .room-agent-state .agent-dot { grid-area: 1 / 1; outline: calc(var(--px) * 2) solid var(--paper); }
-.terminal-os .inner-panel-collapsed .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state { visibility: visible; }
+.terminal-os .inner-panel-collapsed .room-agent-item.has-agent-menu:is(:hover, :focus-within, .menu-open) .room-agent-state { visibility: visible; }
+.terminal-os .inner-panel-collapsed .room-agent-item.has-agent-menu:is(:hover, :focus-within, .menu-open) .room-agent-state .agent-dot { animation-play-state: running; }
 .terminal-os .inner-panel-collapsed .room-agent-secondary { display: grid; grid-template-columns: auto; justify-content: center; }
 .terminal-os .room-agent-menu .agent-option-row { grid-template-columns: minmax(0, 1fr) var(--nav-compact-icon-size); cursor: var(--cursor-pointer); text-align: left; }
 .terminal-os .room-agent-menu .agent-option-row > span { color: var(--ink); }
