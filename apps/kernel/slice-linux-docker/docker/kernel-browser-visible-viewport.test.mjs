@@ -83,6 +83,22 @@ test('MP-08/MP-10/MP-11 a Tab display lease follows the committed document and u
  assert.equal(await stream.regionCurrent(),false);
  await stream.close();
 });
+// Row 1448: the page committed its next document after the source was attested and before the display listened. The video
+// showed the new page while the binding stayed on the old document, and every click on it was refused as region_retired.
+test('MP-08/MP-10/MP-11 a document committed while the Tab display is being built is followed too',async()=>{
+ const f=fixture();let committed={document_id:'doc',sessionId:'page'},follow=null;
+ f.host.browser.committedPageDocument=()=>({connection:f.host.browser.connection,...committed});
+ class Capture extends f.Capture{
+  async start(){const source=await super.start();committed={document_id:'doc2',sessionId:'page'};this.tab={...this.tab,document_id:'doc2'};return source;}
+  onDocument(fn){follow=fn;return()=>{};}
+ }
+ const result=await subscribeVisiblePage(f.host,{...f.command,tab_display:true},'terminal:a',undefined,{Capture});
+ const stream=f.host.displays.get(result.subscription_id);
+ assert.equal(stream.regionLease.document_id,'doc2','clicks name the document the pictures show');
+ assert.equal(await stream.regionCurrent(),true);assert.equal(stream.parked,false);
+ committed={document_id:'doc3',sessionId:'page'};follow('doc3');assert.equal(stream.regionLease.document_id,'doc3');
+ await stream.close();
+});
 // Review (PR 1219): the pump's pause of an unwatched display is its own hold; a navigation commit clears only the
 // viewer's park, so native capture stays paused through redirects and reloads.
 test('MP-08/MP-10/MP-11 a document commit during an unwatched interval keeps native capture paused',async()=>{
