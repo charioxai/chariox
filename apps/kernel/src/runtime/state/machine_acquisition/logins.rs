@@ -44,7 +44,7 @@ impl KernelRuntimeState {
             return Err(acquisition_error(
                 "invalid_request",
                 &format!(
-                    "One order copies at most {MAX_PROVIDER_ACCOUNTS} logins; this one names {}. Nothing was rented",
+                    "One order copies at most {MAX_PROVIDER_ACCOUNTS} logins; this one names {}. Nothing was ordered",
                     named.len()
                 ),
             ));
@@ -70,7 +70,7 @@ impl KernelRuntimeState {
         Err(acquisition_error(
             "invalid_request",
             &format!(
-                "This kernel has no signed-in login {}: {known}. Nothing was rented",
+                "This kernel has no signed-in login {}: {known}. Nothing was ordered",
                 login_reference(unknown)
             ),
         ))

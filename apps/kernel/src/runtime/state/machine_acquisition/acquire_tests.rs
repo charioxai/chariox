@@ -2213,7 +2213,7 @@ async fn an_unknown_login_is_refused_with_the_names_that_exist() {
         error.contains(&format!("claude/{}", known[0].account_profile)),
         "{error}"
     );
-    assert!(error.contains("Nothing was rented"), "{error}");
+    assert!(error.contains("Nothing was ordered"), "{error}");
     assert!(service.acquires.lock().unwrap().is_empty());
 }
 
