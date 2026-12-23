@@ -2495,6 +2495,68 @@ mod receipt_tests {
         );
     }
 
+    // Only a turn that can no longer start, run or write is over for certain.
+    #[test]
+    fn a_turn_that_may_still_run_is_never_called_over() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, session, agent, running, _) =
+            submit_cancellable_prompt(&mut app, "still-running");
+        let leased_agent = app.leased_agents.get(&leased).cloned().unwrap();
+        let lease = app
+            .execution_leases
+            .get(&leased_agent.lease_id)
+            .cloned()
+            .unwrap();
+        let (queued, _, outcome) =
+            offer_home_prompt(&mut app, &lease, &leased_agent, "still-queued");
+        assert!(matches!(outcome, PromptSubmissionOutcome::Queued { .. }));
+        let over = |app: &mut crate::app::DaemonApp, home_prompt: &str| {
+            let leased_agent = app.leased_agents.get(&leased).cloned().unwrap();
+            RemoteLeaseRuntime::new(app)
+                .leased_turn_is_certainly_over(&leased_agent, home_prompt)
+                .unwrap()
+        };
+        assert!(!over(&mut app, &running), "it is the agent's turn");
+        assert!(!over(&mut app, &queued), "it waits in the queue");
+        // The worker names another home prompt, but its own turn is still the first one.
+        app.leased_agents
+            .get_mut(&leased)
+            .unwrap()
+            .active_home_prompt_id = Some("another-home-prompt".into());
+        assert!(!over(&mut app, &running), "its own prompt is active");
+        app.leased_agents
+            .get_mut(&leased)
+            .unwrap()
+            .active_home_prompt_id = None;
+
+        // The turn is taken out while its end is written, and its end is not published at once.
+        let runtime_session = app.sessions.get_session(&session).unwrap();
+        let owner = app.prompt_state_owner.clone();
+        let removal = owner
+            .begin_turn_removal(
+                &runtime_session,
+                &agent,
+                None,
+                crate::runtime::prompt_state::TurnTake::Any,
+                |taken| crate::durable_prompt_state::EndedTurnSettlement {
+                    prompt: taken.clone(),
+                    provider_run_id: None,
+                    workflow_step: None,
+                    failure: None,
+                    failed_thread: None,
+                    provider_termination: None,
+                },
+            )
+            .unwrap();
+        let ended = removal.commit();
+        assert!(!over(&mut app, &running), "its end is not published yet");
+        owner.release_ended_turn(&session, &agent, ended.prompt.id());
+        assert!(over(&mut app, &running));
+        assert!(!over(&mut app, &queued), "it still waits in the queue");
+    }
+
     #[test]
     fn repeated_leased_cancellation_retains_exact_prompt_until_worker_completion() {
         let mut config = crate::config::DaemonConfig::for_tests();
