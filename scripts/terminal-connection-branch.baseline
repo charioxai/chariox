@@ -1,0 +1,23 @@
+# Windows that read the connection to a machine themselves (connection-branch in lint-terminal-boundaries.mjs), as "<file> <name>".
+# The list only shrinks: a window that waits for its data instead loses its line here.
+packages/ui-shell/src/terminal-os/environment-window.tsx .connectivity
+packages/ui-shell/src/terminal-os/index.tsx .connectivity
+packages/ui-shell/src/terminal-os/kernel-setup.ts link.status()
+packages/ui-shell/src/terminal-os/machines/machine-tree.tsx .connectivity
+packages/ui-shell/src/terminal-os/machines/process-tree.ts .connectivity
+packages/ui-shell/src/terminal-os/machines/process-tree.ts KernelConnectivity
+packages/ui-shell/src/terminal-os/machines/use-process-samples.ts .connectivity
+packages/ui-shell/src/terminal-os/new-room.tsx kernelConnectivity
+packages/ui-shell/src/terminal-os/passkey-hub.ts link.status()
+packages/ui-shell/src/terminal-os/prompt-bar.tsx kernelConnectivity
+packages/ui-shell/src/terminal-os/prompt-settings.tsx .connectivity
+packages/ui-shell/src/terminal-os/room-audit-channel.ts link.status()
+packages/ui-shell/src/terminal-os/room-contents-flyout.tsx .connectivity
+packages/ui-shell/src/terminal-os/room-window.tsx kernelConnectivity
+packages/ui-shell/src/terminal-os/settings-accounts.tsx .connectivity
+packages/ui-shell/src/terminal-os/sub-agent-feed.ts link.status()
+packages/ui-shell/src/terminal-os/system-bar.tsx kernelConnectivity
+packages/ui-shell/src/terminal-os/use-environment-models.ts link.status()
+packages/ui-shell/src/terminal-os/use-room-collaborators.ts link.status()
+packages/ui-shell/src/terminal-os/use-startup-target.ts .connectivity
+packages/ui-shell/src/terminal-os/workflows/workflow-session.ts link.status()

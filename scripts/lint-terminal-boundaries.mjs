@@ -1,13 +1,22 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared models reach the browser and account services through their platform ports.
+//
+// Windows show the connection to a machine only through <KernelStatus> and never branch on it: a window that waits for its data
+// also works while a machine is away. `connection-branch` flags a window that reads the connection state itself; the status
+// indicator, the kernel choosers, terminal-os/data and tests may. Reads that existed before the rule are listed in
+// terminal-connection-branch.baseline as "<file> <name>". A line whose read is gone fails too, so the list only shrinks.
 import { readFileSync, readdirSync } from "node:fs"
-import { dirname, join, resolve, sep } from "node:path"
+import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import ts from "typescript"
 
 const script = fileURLToPath(import.meta.url)
-const apps = resolve(dirname(script), "../apps") + sep
+const repo = resolve(dirname(script), "..")
+const apps = join(repo, "apps") + sep
+const windows = join(repo, "packages/ui-shell/src/terminal-os") + sep
+const baselinePath = join(dirname(script), "terminal-connection-branch.baseline")
+const connectionReaders = new Set(["kernel-status.tsx", "sidebar-kernel-chooser.tsx", "kernel-choices.tsx", "files-kernel-picker.tsx"])
 const pageGlobals = new Set(["location", "localStorage", "sessionStorage"])
 const globalObjects = new Set(["window", "document", "globalThis", "self", "top", "parent"])
 const serviceRoute = /^\/(?:dashboard|browser\/relay[^/]*)(?:\/|$)/
@@ -37,6 +46,56 @@ export function violations(fileName, sourceText) {
   }
   visit(source)
   return errors
+}
+
+function isWindow(fileName) {
+  const path = resolve(repo, fileName)
+  return path.startsWith(windows) && !path.startsWith(join(windows, "data") + sep) && !connectionReaders.has(basename(path))
+    && !/\.test\.tsx?$/.test(path) && !/^(?:[a-z-]*test-support|test-dom)\.tsx?$/.test(basename(path))
+}
+
+/** Where a window reads the connection state of a machine, as `{ line, column, name }`. */
+export function connectionReads(fileName, sourceText) {
+  if (!isWindow(fileName)) return []
+  const source = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true)
+  const reads = []
+  function visit(node) {
+    const name = connectionRead(node, source)
+    if (name) {
+      const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source))
+      reads.push({ line: line + 1, column: character + 1, name })
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  return reads
+}
+
+function connectionRead(node, source) {
+  if (ts.isCallExpression(node)) {
+    const callee = node.expression
+    if (ts.isIdentifier(callee) && callee.text === "kernelConnectivity") return "kernelConnectivity"
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === "status" && /(?:Link|^link)$/i.test(callee.expression.getText(source).split(".").at(-1))) return "link.status()"
+    return null
+  }
+  if (ts.isPropertyAccessExpression(node) && node.name.text === "connectivity") return ".connectivity"
+  if (ts.isBindingElement(node) && (node.propertyName ?? node.name).getText(source) === "connectivity") return ".connectivity"
+  if (ts.isIdentifier(node) && node.text === "KernelConnectivity" && !ts.isImportSpecifier(node.parent)) return "KernelConnectivity"
+  return null
+}
+
+/** The new reads in `files` ([path, text] pairs), and the lines of `known` whose read is gone. */
+export function connectionErrors(files, known) {
+  const left = new Set(known)
+  const errors = []
+  for (const [file, text] of files) {
+    const path = relative(repo, resolve(repo, file)).split(sep).join("/")
+    for (const { line, column, name } of connectionReads(file, text)) {
+      left.delete(`${path} ${name}`)
+      if (!known.has(`${path} ${name}`)) errors.push(`${path}:${line}:${column} connection-branch: a window does not read ${name}; it shows the connection through <KernelStatus> and waits for its data`)
+    }
+  }
+  return [...errors, ...[...left].map(entry => `scripts/${basename(baselinePath)}: "${entry}" is no longer read; delete the line`)]
 }
 
 function isGlobalMember(object, member) {
@@ -70,7 +129,10 @@ function sourceFiles(dir) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === script) {
-  const errors = sourceFiles(process.argv[2] ?? "src").flatMap(file => violations(file, readFileSync(file, "utf8")))
+  const root = resolve(process.argv[2] ?? "src")
+  const files = sourceFiles(root).map(file => [file, readFileSync(file, "utf8")])
+  const known = readFileSync(baselinePath, "utf8").split("\n").filter(line => line && !line.startsWith("#") && resolve(repo, line.split(" ")[0]).startsWith(root + sep))
+  const errors = [...files.flatMap(([file, text]) => violations(file, text)), ...connectionErrors(files, new Set(known))]
   if (errors.length) {
     console.error(errors.join("\n"))
     process.exitCode = 1
