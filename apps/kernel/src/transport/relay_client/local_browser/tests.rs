@@ -24,7 +24,8 @@ pub(super) fn large_stack(test: impl std::future::Future<Output = ()> + Send + '
         .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
-                .thread_stack_size(32 * 1024 * 1024)
+                // The connection runs here, so it gets the stack a real kernel gives it.
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
                 .build()
                 .unwrap()
                 .block_on(test)
