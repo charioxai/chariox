@@ -168,7 +168,9 @@ fn launch_workflow_provider_run_for_agent(
         // A run of another kernel's agent offers the workflow actions from its start. A second
         // run beside it would take the turn away from the one the home kernel follows.
         if run.workflow_tools_enabled()
-            || app.provider_run_projection.is_leased_provider_run(run.id())
+            || app
+                .provider_run_projection_store()
+                .is_leased_provider_run(run.id())
         {
             let run = app.start_prompt_provider_run_for_agent(session_id, agent_id)?;
             // A started run becomes the session's active run once its handshake is applied.
