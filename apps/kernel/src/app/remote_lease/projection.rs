@@ -135,7 +135,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
             })?;
         // A relaunch after a provider sign-in retains the home turn on a successor run; the home
         // still names the ended one, so answer for the run that now carries the turn.
-        let requested_provider_run_id = provider_run_id;
         let provider_run_id = self.successor_provider_run_id(&leased_agent, provider_run_id);
         let provider_run_id = provider_run_id.as_str();
         let active_home_prompt_id = leased_agent.active_home_prompt_id.clone();
@@ -183,12 +182,15 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     if record.receipt.worker_provider_run_id.as_deref() == Some(provider_run_id) {
                         return true;
                     }
-                    // Admission retains the original run even when a successor
-                    // completes the same home turn and backing prompt.
+                    // Admission retains the original run even when a successor completes the same
+                    // home turn and backing prompt. Which of them the home asked about does not
+                    // matter: it names the original until it has seen the successor.
+                    let Some(admitted_run_id) = record.receipt.worker_provider_run_id.as_deref()
+                    else {
+                        return false;
+                    };
                     if record.receipt.phase
                         != crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted
-                        || record.receipt.worker_provider_run_id.as_deref()
-                            != Some(requested_provider_run_id)
                     {
                         return false;
                     }
@@ -199,7 +201,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                                     == Some(leased_agent.backing_agent_id.as_str())
                         })
                     };
-                    owns_run(requested_provider_run_id)
+                    owns_run(admitted_run_id)
                         .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
                         && owns_run(provider_run_id).is_some()
                 })
@@ -2919,6 +2921,113 @@ mod explicit_completion_tests {
                 .successor_provider_run_id(&settled_lease, "unrelated-run"),
             "unrelated-run",
             "a different request cannot reuse the completion"
+        );
+    }
+
+    /// The provider was started again during a turn, for example for a new model, and the home saw
+    /// that before the turn ended. From then on it asks about the newer run and must still get
+    /// the ending, also when the provider is started once more before it asks again.
+    #[test]
+    fn a_home_that_followed_to_the_successor_run_gets_the_ending_of_the_turn() {
+        for started_once_more in [false, true] {
+            the_ending_reaches_a_home_that_names_a_successor(started_once_more);
+        }
+    }
+
+    fn the_ending_reaches_a_home_that_names_a_successor(started_once_more: bool) {
+        let mut config = DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease(
+                "home-kernel",
+                "session-1",
+                "agent-home-1",
+                false,
+                "user-home",
+            )
+            .unwrap();
+        let leased = RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (admitted, outcome) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt(&leased.id, "go on after a new model", Vec::new())
+            .unwrap();
+        assert!(matches!(outcome, PromptSubmissionOutcome::Started { .. }));
+        correlate_home_prompt(&mut app, &leased, &admitted, "home-prompt");
+        // Ends the run that carries the turn and starts the next one, as a new model does.
+        let start_again = |app: &mut crate::app::DaemonApp, from: &str, to: &str| {
+            let mut ended = app.providers.get_run(from).unwrap();
+            ended.mark_ended();
+            app.providers_mut().insert_run_for_test(ended);
+            let mut run = provider_run(
+                to,
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+                "managed-dev-stub",
+                "managed-dev-stub",
+                ProviderClientInterface::Chariox,
+            );
+            run.mark_running();
+            app.providers_mut().insert_run_for_test(run);
+        };
+        start_again(&mut app, &admitted, "successor-run");
+        let drain = |app: &mut crate::app::DaemonApp, run: &str| {
+            let (_, event) = RemoteLeaseRuntime::new(app)
+                .drain_leased_runtime_projection(&leased.id, run, false)
+                .unwrap()
+                .expect("the drain should answer");
+            let RelayPeerEvent::LeasedRuntimeProjection {
+                provider_run_id,
+                completions,
+                ..
+            } = event;
+            (provider_run_id, completions)
+        };
+        let (answered, completions) = drain(&mut app, &admitted);
+        assert_eq!(
+            answered, "successor-run",
+            "the home learns of the newer run"
+        );
+        assert!(
+            completions.is_empty(),
+            "the turn still runs: {completions:?}"
+        );
+
+        let last = if started_once_more {
+            start_again(&mut app, "successor-run", "third-run");
+            "third-run"
+        } else {
+            "successor-run"
+        };
+        let settled = app
+            .complete_active_prompt(
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+                Some(last),
+            )
+            .unwrap();
+        let (answered, completions) = drain(&mut app, "successor-run");
+        assert_eq!(answered, last);
+        assert_eq!(completions.len(), 1, "{completions:?}");
+        assert_eq!(
+            completions[0].message_id,
+            format!("prompt-complete:{}", settled.completed.id())
+        );
+        assert_eq!(
+            completions[0].home_prompt_id.as_deref(),
+            Some("home-prompt")
         );
     }
 
