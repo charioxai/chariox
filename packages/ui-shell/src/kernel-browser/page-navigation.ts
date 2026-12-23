@@ -64,7 +64,6 @@ export class BrowserNavigationTransition {
  private running: Promise<void> | undefined
  private warming: Promise<void> | undefined
  private warmRefused = false
- private warmOthers = 0
  private closed = false
  private presented: {documentId:string;viewport:BrowserViewport;cropped:boolean} | undefined
  private restart = false
@@ -249,10 +248,7 @@ export class BrowserNavigationTransition {
   if(this.warming)return true
   this.warming=this.options.attach().then(async display=>{
    if(this.closed||this.display){await display.close({preserveFrame:true}).catch(()=>{});return}
-   if(!display.tabDisplay||!display.park){
-    // The kernel answers like this for a page it can never keep as a Tab display, but also for one that is opening its next document right now.
-    this.warmRefused=++this.warmOthers>=3
-    await display.close({preserveFrame:true}).catch(()=>{});return}
+   if(!display.tabDisplay||!display.park){this.warmRefused=true;await display.close({preserveFrame:true}).catch(()=>{});return}
    this.display=display
    if(!this.active||this.showingHistory){await display.park(true).catch(()=>{});if(!this.closed&&this.display===display&&(!this.active||this.showingHistory)&&!this.running&&!this.pending){this.noteParked();this.watch(display)}}
   },error=>{this.warmRefused=regionNeverBinds(error)||tabVideoIsOff(error)/* else asked again; an actual navigation attaches by itself */}).finally(()=>{this.warming=undefined})
