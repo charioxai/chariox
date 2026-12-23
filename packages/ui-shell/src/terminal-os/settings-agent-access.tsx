@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo } from "react"
 import {
   providerFamilyName,
@@ -78,16 +79,15 @@ export const SettingsAgentAccess = memo(function SettingsAgentAccess({ kernels, 
                 ))}
               </small>
             </span>
-            <button
-              type="button"
-              className="button-danger"
+            <ActionButton
+              kind="danger"
               disabled={isBusy}
               data-agent-access-revoke
               aria-label={`Revoke ${name} on ${grant.kernelName}`}
               onClick={() => { void revoke(grant.kernelId, grant.grantId, name) }}
             >
               Revoke
-            </button>
+            </ActionButton>
           </div>
         )
       })}
@@ -96,16 +96,15 @@ export const SettingsAgentAccess = memo(function SettingsAgentAccess({ kernels, 
           <span className="kernel-choice-name">
             <small>{showKernelName ? `End all external agent access on ${info.name}` : "End all external agent access"}</small>
           </span>
-          <button
-            type="button"
-            className="button-danger"
+          <ActionButton
+            kind="danger"
             disabled={busyKeys.has(`${kernelId}:*`)}
             data-agent-access-revoke-all={kernelId}
             aria-label={showKernelName ? `Revoke all on ${info.name}` : "Revoke all"}
             onClick={() => { void revoke(kernelId, null, showKernelName ? `all grants on ${info.name}` : "all grants") }}
           >
             Revoke all
-          </button>
+          </ActionButton>
         </div>
       ))}
       {revokeFailure ? <p role="status">{revokeFailure}</p> : null}

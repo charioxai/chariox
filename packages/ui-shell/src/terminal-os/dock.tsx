@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { OpenArea } from "../design-system/OpenArea.js"
+import { MenuRow } from "../design-system/MenuRow.js"
 import { useAppVisibility } from "./data/use-messages-unread.js"
 // The dock down the left side: the apps the person keeps, as small Desktop tiles in the person's order, then the open apps
 // that are not kept after a divider, and Settings and Start at its foot. A tile opens its app; its menu (right click) keeps or
@@ -115,11 +117,11 @@ export const Dock = memo(function Dock({ list, element, kept, open, badges, audi
   const prefetchSettings = useCallback(() => { preloadPhoneFeatureChunk(settingsApp.id) }, [])
   const updates = badges[settingsApp.id] ?? 0
   const settings = <li className="dock-row">
-          <button type="button" className="dock-tile" data-dock-item="settings" data-open={open.has(settingsApp.id) ? "true" : undefined} aria-label={tileLabel(settingsApp, updates)} data-tooltip={settingsApp.label} data-tooltip-placement="right" onPointerEnter={prefetchSettings} onFocus={prefetchSettings} onClick={onSettings}>
+          <OpenArea className="dock-tile" data-dock-item="settings" data-open={open.has(settingsApp.id) ? "true" : undefined} aria-label={tileLabel(settingsApp, updates)} data-tooltip={settingsApp.label} data-tooltip-placement="right" onPointerEnter={prefetchSettings} onFocus={prefetchSettings} onClick={onSettings}>
             <AppTile app={settingsApp} />
             <TileBadge count={updates} />
             {open.has(settingsApp.id) ? <span className="dock-open-mark" aria-hidden="true" /> : null}
-          </button>
+          </OpenArea>
         </li>
   return (
     <aside ref={element} className={`dock${hidden ? " auto-hidden" : ""}${revealed ? " revealed" : ""}`} aria-label="Dock" data-dock data-dock-hidden={hidden} data-dock-revealed={revealed} {...cachedViewMarks("dock", true)} onPointerEnter={onEnter} onPointerLeave={onLeave}>
@@ -154,7 +156,7 @@ const InstalledDockTile = memo(function InstalledDockTile({ dockId, app, open, g
   return <>
     <li className={`dock-drop-gap${gapBefore ? " open" : ""}`} aria-hidden="true" />
     <li className={`dock-row${transient ? " transient" : ""}`}>
-      <ActionControl action="app.open"><button type="button" className="dock-tile" data-dock-item={dockId} data-dock-app={app.installationId} data-kept={!transient} data-open={open ? "true" : undefined} aria-label={app.name} data-tooltip={app.name} data-tooltip-placement="right"
+      <ActionControl action="app.open"><OpenArea className="dock-tile" data-dock-item={dockId} data-dock-app={app.installationId} data-kept={!transient} data-open={open ? "true" : undefined} aria-label={app.name} data-tooltip={app.name} data-tooltip-placement="right"
         onClick={() => { if (!press.consumeClick()) onOpen(app) }}
         onPointerDown={press.onPointerDown}
         onPointerMove={press.onPointerMove}
@@ -164,7 +166,7 @@ const InstalledDockTile = memo(function InstalledDockTile({ dockId, app, open, g
         onContextMenu={press.onContextMenu}>
         <InstalledAppIcon icon={app.icon} />
         {open ? <span className="dock-open-mark" aria-hidden="true" /> : null}
-      </button></ActionControl>
+      </OpenArea></ActionControl>
     </li>
   </>
 })
@@ -189,7 +191,7 @@ const DockTile = memo(function DockTile({ app, badge, playingAudio = false, open
   return <>
     <li className={`dock-drop-gap${gapBefore ? " open" : ""}`} aria-hidden="true" />
     <li className={`dock-row${transient ? " transient" : ""}`}>
-      <ActionControl action="app.open"><button type="button" className="dock-tile" data-dock-item={app.id} data-kept={!transient} data-open={open ? "true" : undefined} aria-label={tileLabel(app, badge, playingAudio)} data-tooltip={playingAudio ? `${app.label} · Playing audio` : app.label} data-tooltip-placement="right"
+      <ActionControl action="app.open"><OpenArea className="dock-tile" data-dock-item={app.id} data-kept={!transient} data-open={open ? "true" : undefined} aria-label={tileLabel(app, badge, playingAudio)} data-tooltip={playingAudio ? `${app.label} · Playing audio` : app.label} data-tooltip-placement="right"
         onPointerEnter={prefetch}
         onFocus={prefetch}
         onClick={() => { if (!held.current) onOpen(app); held.current = false }}
@@ -209,7 +211,7 @@ const DockTile = memo(function DockTile({ app, badge, playingAudio = false, open
         <TileBadge count={badge} />
         {playingAudio ? <span className="dock-audio-badge" data-dock-audio="playing" aria-hidden="true"><Icon name="speaker" /></span> : null}
         {open ? <span className="dock-open-mark" aria-hidden="true" /> : null}
-      </button></ActionControl>
+      </OpenArea></ActionControl>
     </li>
   </>
 })
@@ -255,12 +257,12 @@ export const TileMenu = memo(function TileMenu({ menu, host, kept, removable, op
   const choose = (action: () => void) => () => { onClose(); action() }
   return createPortal(<div ref={panel} className="provider-menu agent-options-menu agent-row-options-menu dock-tile-menu" role="menu" aria-label={`${label} options`} style={place}>
     <div className="agent-option-list">
-      <ActionControl action="app.open"><button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="tile-open" onClick={choose(onOpen)}><span>{open ? "Show" : "Open"}</span><Icon name="popout" /></button></ActionControl>
+      <ActionControl action="app.open"><MenuRow className="agent-management-option" role="menuitem" data-action="tile-open" onClick={choose(onOpen)}><span>{open ? "Show" : "Open"}</span><Icon name="popout" /></MenuRow></ActionControl>
       {kept
-        ? removable ? <ActionControl action="dock.remove"><button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="tile-remove" onClick={choose(onRemove)}><span>Remove from dock</span><Icon name="minus" /></button></ActionControl> : null
-        : <ActionControl action="dock.keep"><button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="tile-keep" onClick={choose(onKeep)}><span>Keep in dock</span><Icon name="pin" /></button></ActionControl>}
-      {compact && move && order && index >= 0 && [-1, 1].map(step => <ActionControl key={step} action="dock.reorder"><button type="button" className="agent-option-row" role="menuitem" disabled={index + step < 0 || index + step >= order.length} onClick={choose(() => move(id, index + step))}>{step < 0 ? "Move earlier" : "Move later"}</button></ActionControl>)}
-      {canDelete ? <button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="tile-delete" onClick={choose(onDelete)}><span>Uninstall</span><Icon name="trash" /></button> : null}
+        ? removable ? <ActionControl action="dock.remove"><MenuRow className="agent-management-option" role="menuitem" data-action="tile-remove" onClick={choose(onRemove)}><span>Remove from dock</span><Icon name="minus" /></MenuRow></ActionControl> : null
+        : <ActionControl action="dock.keep"><MenuRow className="agent-management-option" role="menuitem" data-action="tile-keep" onClick={choose(onKeep)}><span>Keep in dock</span><Icon name="pin" /></MenuRow></ActionControl>}
+      {compact && move && order && index >= 0 && [-1, 1].map(step => <ActionControl key={step} action="dock.reorder"><MenuRow role="menuitem" disabled={index + step < 0 || index + step >= order.length} onClick={choose(() => move(id, index + step))}>{step < 0 ? "Move earlier" : "Move later"}</MenuRow></ActionControl>)}
+      {canDelete ? <MenuRow className="agent-management-option" role="menuitem" data-action="tile-delete" onClick={choose(onDelete)}><span>Uninstall</span><Icon name="trash" /></MenuRow> : null}
     </div>
   </div>, host)
 })

@@ -6,6 +6,9 @@
 // button, restart note, and "Update on all machines"); providers (Codex, Claude, Antigravity, OpenCode) follow in a
 // "Providers" list with Update all / Update all machines at the top and Update + "Update on all machines" on each line.
 // Uses the shared SettingsRow component.
+import { MenuChoice } from "../design-system/MenuChoice.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 
@@ -30,31 +33,28 @@ const UpdateRowMenu = memo(function UpdateRowMenu({ line, onSkip }: { readonly l
   useFastTouchTap(panel, compact && open, 'button[role="menuitem"]:not(:disabled)', ".machines-menu, .agent-option-choices")
   return (
     <>
-      <button
+      <ToolbarButton
         ref={trigger}
-        type="button"
         className="window-action"
         data-update-menu={line.entry.installId}
-        aria-label={`More actions for ${name}`}
+        label={`More actions for ${name}`}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen(value => !value)}
       >
         <Icon name="more-vertical" />
-      </button>
+      </ToolbarButton>
       {open && trigger.current ? createPortal(
         <div ref={panel} className="provider-menu machines-menu" role="menu" aria-label={`More actions for ${name}`} data-update-menu-panel={line.entry.installId}>
           <PhoneSheet back={() => setOpen(false)} opener={trigger.current} deferFocus={compact} />
           <div className="agent-option-choices">
-            <button
-              type="button"
+            <MenuChoice
               role="menuitem"
-              className="agent-option-choice"
               data-action="skip-component-update"
               onClick={() => { setOpen(false); onSkip() }}
             >
               Skip this version
-            </button>
+            </MenuChoice>
           </div>
         </div>,
         trigger.current.closest(".shell") ?? trigger.current.ownerDocument.body,
@@ -214,14 +214,13 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
             </div>
             <div className="software-update-actions">
               {onOpenMachines ? (
-                <button
-                  type="button"
-                  className="button-secondary"
+                <ActionButton
+                  kind="secondary"
                   data-action="open-machines-settings"
                   onClick={onOpenMachines}
                 >
                   Open Machines
-                </button>
+                </ActionButton>
               ) : null}
               {renderOutdatedUpgrade ? renderOutdatedUpgrade(selectedKernel) : null}
             </div>
@@ -277,15 +276,14 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
                       </button>
                     ) : null}
                     {charioxHasPrimary ? (
-                      <button
-                        type="button"
-                        className="button-inverted"
+                      <ActionButton
+                        kind="inverted"
                         data-action={charioxFailure ? "retry-component-update" : "update-component"}
                         aria-label={charioxFailure ? "Update Chariox again" : "Update Chariox"}
                         onClick={() => apply([charioxLine])}
                       >
                         {charioxFailure ? "Retry" : "Update"}
-                      </button>
+                      </ActionButton>
                     ) : null}
                   </div>
                 )}

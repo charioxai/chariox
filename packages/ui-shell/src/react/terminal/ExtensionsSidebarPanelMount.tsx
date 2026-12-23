@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { Checkbox } from "../../design-system/Checkbox.js"
 import { memo, type ReactElement } from "react"
 import { IconMinus, IconPlus, IconRefresh } from "@tabler/icons-react"
 import { Button, Input, Select, Textarea, PanelShell } from "../../design-system/index.js"
@@ -219,7 +220,7 @@ function McpComposerFields({ credentials }: { readonly credentials: ExtensionsSi
       <label>Vault credential<Select name="credential"><option value="">none</option>{credentials.map((credential) => <option value={credential.id} key={credential.id}>{credential.label}</option>)}</Select></label>
       <label>Credential env<Input name="credentialEnv" placeholder="GITHUB_TOKEN" /></label>
       <label>Tool timeout<Input name="toolTimeoutSec" inputMode="numeric" placeholder="30" /></label>
-      <label className="extension-inline">{/* ds-allowlist: type="checkbox" */}<input type="checkbox" name="required" /> Required</label>
+      <label className="extension-inline">{/* ds-allowlist: type="checkbox" */}<Checkbox name="required" /> Required</label>
     </>
   )
 }
@@ -239,7 +240,7 @@ function ConnectorComposerFields({ composer }: { readonly composer: ExtensionsSi
       <label>Query JSON<Textarea data-chariox-observation-protected name="query" rows={3} placeholder={'{"q":"${query}"}'} /></label>
       <label>Input schema JSON<Textarea name="inputSchema" rows={5} placeholder={'{"type":"object","properties":{},"additionalProperties":true}'} /></label>
       <label>Safety<Select name="safety" defaultValue="read"><option value="read">read</option><option value="write">write</option><option value="destructive">destructive</option></Select></label>
-      <label className="extension-inline">{/* ds-allowlist: type="checkbox" */}<input type="checkbox" name="credentialRequired" /> Requires credential</label>
+      <label className="extension-inline">{/* ds-allowlist: type="checkbox" */}<Checkbox name="credentialRequired" /> Requires credential</label>
     </>
   )
 }

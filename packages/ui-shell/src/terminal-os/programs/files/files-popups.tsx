@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The menus and popups of the Files window. None has a header, a title or a close button: a click outside or Escape closes it.
+import { MenuChoice } from "../../../design-system/MenuChoice.js"
 import { memo, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import type { FileConflict } from "@chariox/terminal-domain"
@@ -26,7 +27,7 @@ export const FilesContextMenu = memo(function FilesContextMenu({ host, at, label
   useFastTouchTap(panel, phone && Boolean(anchor), 'button[role="menuitem"]:not(:disabled)', ".files-menu, .agent-option-choices")
   return createPortal(<>
     <span ref={setAnchor} className="files-menu-anchor" style={{ left: at.x, top: at.y }} />
-    {anchor ? <div ref={panel} className="provider-menu files-menu" role="menu" aria-label={label}><PhoneSheet back={close} opener={opener.current} deferFocus={phone} /><div className="agent-option-choices">{items.map(item => <ActionControl key={item.id} action="files.entry"><button type="button" role="menuitem" className="agent-option-choice" data-files-menu={item.id} disabled={item.disabled} onClick={() => { close(); item.run() }}>{item.label}</button></ActionControl>)}</div></div> : null}
+    {anchor ? <div ref={panel} className="provider-menu files-menu" role="menu" aria-label={label}><PhoneSheet back={close} opener={opener.current} deferFocus={phone} /><div className="agent-option-choices">{items.map(item => <ActionControl key={item.id} action="files.entry"><MenuChoice role="menuitem" data-files-menu={item.id} disabled={item.disabled} onClick={() => { close(); item.run() }}>{item.label}</MenuChoice></ActionControl>)}</div></div> : null}
   </>, hostOf(host))
 })
 
@@ -42,8 +43,8 @@ export const FilesConflictPopup = memo(function FilesConflictPopup({ anchor, nam
   return createPortal(<div ref={panel} className="provider-menu files-menu" role="menu" aria-label={name}>
     <PhoneSheet back={close} opener={anchor} deferFocus={phone} /><span className="files-phone-conflict-name">{name}</span>
     <div className="agent-option-choices">
-      {conflictChoices.map(choice => <ActionControl key={choice.id} action="files.conflict"><button type="button" role="menuitem" className="agent-option-choice" data-files-conflict={choice.id} onClick={() => choose(choice.id, all)}>{choice.label}</button></ActionControl>)}
-      {several ? <ActionControl action="files.conflict"><button type="button" role="menuitemcheckbox" aria-checked={all} className={`agent-option-choice${all ? " selected" : ""}`} data-files-conflict-all onClick={() => setAll(value => !value)}>Apply to all</button></ActionControl> : null}
+      {conflictChoices.map(choice => <ActionControl key={choice.id} action="files.conflict"><MenuChoice role="menuitem" data-files-conflict={choice.id} onClick={() => choose(choice.id, all)}>{choice.label}</MenuChoice></ActionControl>)}
+      {several ? <ActionControl action="files.conflict"><MenuChoice role="menuitemcheckbox" aria-checked={all} className={`${all ? " selected" : ""}`} data-files-conflict-all onClick={() => setAll(value => !value)}>Apply to all</MenuChoice></ActionControl> : null}
     </div>
   </div>, hostOf(anchor))
 })

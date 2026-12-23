@@ -3,6 +3,9 @@
 // Full-screen iOS-style Chariox lock screen (Row 1013 + Row 1156).
 // Lazy-loaded only when a connected >= 1040 kernel reports `locked && enforced_for_client`.
 // PIN digits live only in component memory while mounted and are cleared immediately on submit/unlock.
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent, type TouchEvent } from "react"
 import { useOnGlass } from "./glass-mark.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
@@ -779,8 +782,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                 >
                   {items.length >= 3 ? <span className="device-lock-notif-peek device-lock-notif-peek-2" aria-hidden="true" /> : null}
                   <span className="device-lock-notif-peek device-lock-notif-peek-1" aria-hidden="true" />
-                  <button
-                    type="button"
+                  <OpenArea
                     className="device-lock-notif-card device-lock-notif-stack-top"
                     data-action="lock-expand-notifications"
                     aria-expanded="false"
@@ -798,7 +800,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                         {`${totalNotificationCount} ${totalNotificationCount === 1 ? "notification" : "notifications"} · Tap to view`}
                       </small>
                     </span>
-                  </button>
+                  </OpenArea>
                 </div>
               ) : (
                 <div
@@ -822,9 +824,8 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                   {items.map(item => {
                     const stamp = formatSummaryTime(item.timeMs, nowMs)
                     return (
-                      <button
+                      <OpenArea
                         key={item.id}
-                        type="button"
                         className="device-lock-notif-card"
                         data-action="lock-open-notification"
                         data-lock-card={item.cardId}
@@ -845,7 +846,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                           </span>
                           <small className="device-lock-notif-sub">{item.subline}</small>
                         </span>
-                      </button>
+                      </OpenArea>
                     )
                   })}
                 </div>
@@ -857,15 +858,14 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 
           <footer className="device-lock-cover-bottom">
             <div className="device-lock-shortcuts">
-              <button
-                type="button"
+              <ToolbarButton
                 className="device-lock-shortcut device-lock-shortcut-left"
                 data-action="lock-open-emergency"
-                aria-label="Emergency call"
+                label="Emergency call"
                 onClick={openEmergency}
               >
                 <IconUrgent size={20} stroke={1.8} aria-hidden="true" />
-              </button>
+              </ToolbarButton>
 
               {!shellOnlyLock ? (
                 <button
@@ -882,15 +882,14 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
               ) : <span />}
 
               {onOpenCamera ? (
-                <button
-                  type="button"
+                <ToolbarButton
                   className="device-lock-shortcut device-lock-shortcut-right"
                   data-action="lock-open-camera"
-                  aria-label="Camera"
+                  label="Camera"
                   onClick={onOpenCamera}
                 >
                   <IconCamera size={20} stroke={1.8} aria-hidden="true" />
-                </button>
+                </ToolbarButton>
               ) : (
                 <span className="device-lock-shortcut-slot device-lock-shortcut-right" data-lock-camera-slot aria-hidden="true" />
               )}
@@ -1046,19 +1045,17 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 
           {emergency.activeCall ? (
             <div className="device-lock-emergency-controls" data-lock-emergency-active>
-              <button
-                type="button"
+              <ToolbarButton
                 className="device-lock-shortcut"
                 data-action="lock-emergency-mute"
                 aria-pressed={emergency.muted}
-                aria-label={emergency.muted ? "Unmute" : "Mute"}
+                label={emergency.muted ? "Unmute" : "Mute"}
                 onClick={() => { void toggleEmergencyAudio(!emergency.muted, emergency.speaker) }}
               >
                 <IconMicrophone size={20} stroke={1.8} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="button-danger device-lock-call-btn"
+              </ToolbarButton>
+              <ActionButton
+                kind="danger" className="device-lock-call-btn"
                 data-solid="true"
                 data-action="lock-emergency-hangup"
                 aria-label="End emergency call"
@@ -1066,17 +1063,16 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                 onClick={() => { void hangupEmergencyCall() }}
               >
                 <IconPhoneOff size={24} stroke={1.9} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
+              </ActionButton>
+              <ToolbarButton
                 className="device-lock-shortcut"
                 data-action="lock-emergency-speaker"
                 aria-pressed={emergency.speaker}
-                aria-label={emergency.speaker ? "Handset" : "Speaker"}
+                label={emergency.speaker ? "Handset" : "Speaker"}
                 onClick={() => { void toggleEmergencyAudio(emergency.muted, !emergency.speaker) }}
               >
                 <IconVolume size={20} stroke={1.8} aria-hidden="true" />
-              </button>
+              </ToolbarButton>
             </div>
           ) : (
             <>
@@ -1101,9 +1097,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 
               <div className="device-lock-emergency-controls">
                 <span />
-                <button
-                  type="button"
-                  className="button-success device-lock-call-btn"
+                <ActionButton kind="success" className="device-lock-call-btn"
                   data-solid="true"
                   data-action="lock-emergency-call"
                   aria-label="Place emergency call"
@@ -1111,7 +1105,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                   onClick={() => { void placeEmergencyCall() }}
                 >
                   <IconPhone size={24} stroke={1.9} aria-hidden="true" />
-                </button>
+                </ActionButton>
                 <button
                   type="button"
                   className="device-lock-key device-lock-key-action"

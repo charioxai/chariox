@@ -3,6 +3,7 @@
 // Shared neutral bottom-row live audio waveform for active dictation (phone & desktop).
 // Renders a flat dotted line when silent and neutral vertical level bars driven strictly by real mic audio.
 // No font-size declarations (TS1), no red/danger tokens, no opaque solid fills, registry tokens only.
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo } from "react"
 import { Icon } from "./icon.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
@@ -80,17 +81,16 @@ export const DictationInlineControls = memo(function DictationInlineControls({
   return (
     <div className="dictation-inline" data-dictation-inline={phase}>
       {cancelAction && onCancel ? (
-        <button
-          type="button"
+        <ToolbarButton
           className="dictation-inline-cancel"
           data-action={cancelAction}
-          aria-label="Cancel dictation"
+          label="Cancel dictation"
           onMouseDown={event => event.preventDefault()}
           onPointerDown={event => event.preventDefault()}
           onClick={onCancel}
         >
           <Icon name="close" />
-        </button>
+        </ToolbarButton>
       ) : null}
       <DictationWaveform phase={phase} levels={levels} />
       {phase === "listening" ? (

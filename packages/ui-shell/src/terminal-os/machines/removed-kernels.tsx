@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useEffect, useRef } from "react"
 import { pendingKernelRemovalsResource, type Navigator, type PendingKernelRemoval } from "@chariox/terminal-domain"
 import { kernelUndoUntilText } from "../../ui/kernel-removal-copy.js"
@@ -42,7 +43,7 @@ export const RemovedKernels = memo(function RemovedKernels({navigator, notify}: 
   return <div ref={rootRef} className="machines-removed" data-removed-kernels role="status">
     {removed.data.map(entry => <div key={entry.targetId} className="machines-removed-row" data-removed-kernel={entry.targetId}>
       <span>Removed {entry.kernelName}<small> · {kernelUndoUntilText(entry.undoUntil)}</small></span>
-      <ActionControl action="kernel.undo_remove"><button type="button" className="button-secondary" aria-label={`Undo Remove ${entry.kernelName}`} onClick={() => { void undo.run(entry) }}>Undo</button></ActionControl>
+      <ActionControl action="kernel.undo_remove"><ActionButton kind="secondary" aria-label={`Undo Remove ${entry.kernelName}`} onClick={() => { void undo.run(entry) }}>Undo</ActionButton></ActionControl>
     </div>)}
   </div>
 })

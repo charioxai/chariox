@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { Slider } from "../design-system/Slider.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { IconAntennaBars5, IconBluetooth, IconMoon, IconMapPin, IconUsers, IconPlane, IconSun, IconVolume, IconWifi } from "@tabler/icons-react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
@@ -109,7 +111,7 @@ const Level = memo(function Level({ name, icon, value, min, change }: {
   }
   return <label className="quick-level">{icon}
     <span>{name}</span><span>{draft ?? value}%</span>
-    <input type="range" min={min} max="100" aria-label={name} value={draft ?? value} disabled={action.busy}
+    <Slider min={min} max="100" aria-label={name} value={draft ?? value} disabled={action.busy}
       onKeyDown={clearSuppress}
       onPointerDown={event => {
         if (!event.isPrimary || (event.pointerType === "mouse" && event.button !== 0)) return
@@ -328,15 +330,14 @@ export const QuickSettings = memo(function QuickSettings({ navigator, kernel, st
             <p role="alert">{locationState.issue}</p>
             {/* Either Off command saves both switches. Never replay a grant from a stale view. */}
             {locationSaveFailed(locationState.issue) && (!locationState.enabled || !locationState.allow_agents) && (
-              <button
-                type="button"
-                className="button-secondary"
+              <ActionButton
+                kind="secondary"
                 data-retry-off
                 disabled={locationRetryDevice.busy || locationRetryAgents.busy}
                 onClick={() => void (locationState.enabled ? locationRetryAgents : locationRetryDevice).run(false)}
               >
                 {locationState.enabled ? "Keep agent access off" : "Keep Location off"}
-              </button>
+              </ActionButton>
             )}
           </div>
         )}

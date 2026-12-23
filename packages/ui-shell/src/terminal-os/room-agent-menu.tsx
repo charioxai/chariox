@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The menu of a Room panel row, opened by the row's dots: Configuration (a second menu with the agent's settings), Hide and Delete.
+import { MenuRow } from "../design-system/MenuRow.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 
@@ -129,9 +130,9 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
   return createPortal(<>
     <div ref={menu} className="provider-menu agent-options-menu agent-row-options-menu room-agent-menu" role="menu" aria-label={`${agent.name} options`}>
       <div className="agent-option-list">
-        <ActionControl action="agent.setting"><button ref={configuration} type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="agent-configuration" aria-haspopup="menu" aria-expanded={opened} autoFocus={!compact} onClick={() => setOpened(true)} onPointerEnter={() => setOpened(true)}><span>Configuration</span><Icon name="chevron" /></button></ActionControl>
-        {hide ? <ActionControl action="room.agent_hide"><button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="hide-agent" onPointerEnter={() => { setOpened(false); controls.close() }} onClick={() => { hide(); onClose() }}><span>Hide</span><Icon name="eye-closed" /></button></ActionControl> : null}
-        <ActionControl action="room.agent_delete"><button type="button" role="menuitem" className="agent-option-row agent-management-option agent-delete-option" data-action="delete-agent" onPointerEnter={() => { setOpened(false); controls.close() }} onClick={remove}><span>Delete</span><Icon name="trash" /></button></ActionControl>
+        <ActionControl action="agent.setting"><MenuRow className="agent-management-option" ref={configuration} role="menuitem" data-action="agent-configuration" aria-haspopup="menu" aria-expanded={opened} autoFocus={!compact} onClick={() => setOpened(true)} onPointerEnter={() => setOpened(true)}><span>Configuration</span><Icon name="chevron" /></MenuRow></ActionControl>
+        {hide ? <ActionControl action="room.agent_hide"><MenuRow className="agent-management-option" role="menuitem" data-action="hide-agent" onPointerEnter={() => { setOpened(false); controls.close() }} onClick={() => { hide(); onClose() }}><span>Hide</span><Icon name="eye-closed" /></MenuRow></ActionControl> : null}
+        <ActionControl action="room.agent_delete"><MenuRow className="agent-management-option agent-delete-option" role="menuitem" data-action="delete-agent" onPointerEnter={() => { setOpened(false); controls.close() }} onClick={remove}><span>Delete</span><Icon name="trash" /></MenuRow></ActionControl>
       </div>
     </div>
     {opened && configuration.current ? <ConfigurationMenu navigator={navigator} target={target} anchor={configuration.current} reference={submenu} name={agent.name} controls={controls} /> : null}

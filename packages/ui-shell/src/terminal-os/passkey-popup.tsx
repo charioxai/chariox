@@ -4,6 +4,9 @@
 // kernel sends it to every client of the person; the first answer closes it
 // everywhere. It opens by itself because a run is waiting, and closing it only
 // hides it: the agent pane keeps a stripe that brings it back.
+import { TextField } from "../design-system/TextField.js"
+import { SelectField } from "../design-system/SelectField.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 
@@ -83,7 +86,7 @@ export const PasskeyPopup = memo(function PasskeyPopup({ state, machineName }: {
           <div className="app-popup-body">
             <p className="interaction-message" role="alert">{failure.reason}</p>
             <p className="passkey-popup-meta">{failure.heading}</p>
-            <div className="dialog-actions"><button type="button" className="button-inverted" data-app-install-failure-ok onClick={dismiss}>OK</button></div>
+            <div className="dialog-actions"><ActionButton kind="inverted" data-app-install-failure-ok onClick={dismiss}>OK</ActionButton></div>
           </div>
         </div>
       </Overlay>
@@ -286,8 +289,7 @@ const PasskeyPopupActive = memo(function PasskeyPopupActive({
                 ) : matchingVoiceProviders.length > 0 ? (
                   <label className="work-editor-field">
                     <span>Voice provider</span>
-                    <select
-                      className="ui-select"
+                    <SelectField
                       disabled={pending}
                       value={selectedVoiceProvider}
                       data-app-install-voice-provider
@@ -297,7 +299,7 @@ const PasskeyPopupActive = memo(function PasskeyPopupActive({
                       }}
                     >
                       {matchingVoiceProviders.map(provider => <option key={provider.id} value={provider.id}>{provider.displayName}</option>)}
-                    </select>
+                    </SelectField>
                   </label>
                 ) : <p className="passkey-popup-meta" role="alert" data-app-install-voice-missing>No configured voice provider on this machine supports the required capability.</p>}
               </div>
@@ -332,9 +334,9 @@ const PasskeyPopupActive = memo(function PasskeyPopupActive({
           <PasskeyForm key={entry.key} id={formId} entry={entry} pending={pending} onOverLimit={over => setOverLimit(over ? entry.key : null)} onMissing={() => setError({ key: entry.key, text: refusals.PASSKEY_REQUIRED! })} onAnswer={(choiceId, proof) => void answer(choiceId, proof)} />
           {shownError ? <p role="alert" data-passkey-popup-error>{shownError}</p> : <p role="status" className="passkey-popup-meta" data-passkey-popup-status>{pending ? "Sending approval…" : open.length > 1 ? `Request ${index + 1} of ${open.length}` : ""}</p>}
           <div className="dialog-actions">
-            {open.length > 1 ? <button type="button" className="button-secondary dialog-actions-lead" disabled={pending} onClick={() => setShown(open[(index + 1) % open.length]!.key)}>Next</button> : null}
+            {open.length > 1 ? <ActionButton kind="secondary" className="dialog-actions-lead" disabled={pending} onClick={() => setShown(open[(index + 1) % open.length]!.key)}>Next</ActionButton> : null}
             <button type="button" className={prompt.kind === "vault_secret" || install ? "button-secondary" : "button-danger"} disabled={pending || !entry.confirmed} data-passkey-popup-refuse onClick={() => { (document.getElementById(formId) as HTMLFormElement | null)?.reset(); void answer(prompt.refuseChoiceId) }}>{prompt.kind === "vault_secret" || install ? "Cancel" : "Refuse"}</button>
-            <button type="submit" form={formId} className="button-inverted" disabled={pending || !entry.confirmed || Boolean(prompt.approvalUnavailable) || overLimit === entry.key || voiceSetupBlocked} data-passkey-popup-approve>{prompt.kind === "vault_secret" ? "Send" : install ? install.heading.split(" ")[0] : "Approve"}</button>
+            <ActionButton kind="inverted" type="submit" form={formId} disabled={pending || !entry.confirmed || Boolean(prompt.approvalUnavailable) || overLimit === entry.key || voiceSetupBlocked} data-passkey-popup-approve>{prompt.kind === "vault_secret" ? "Send" : install ? install.heading.split(" ")[0] : "Approve"}</ActionButton>
           </div>
         </div>
       </div>
@@ -378,16 +380,16 @@ const PasskeyForm = memo(function PasskeyForm({ id, entry, pending, onOverLimit,
       if (!passkey && (access || sudo || payment)) { onMissing(); return }
       onAnswer(prompt.approveChoiceId, passkey ? duration ? { passkey, accessLifetime: lifetime } : sudo || payment ? { passkey } : { passkey, rememberMinutes: remember || null } : undefined)
     }}>
-      <label className="work-editor-field"><span>{secret ? "Secret" : "Chariox passkey"}</span><input ref={input} className="ui-input" type="password" autoComplete="off" maxLength={secret ? undefined : 512} disabled={pending} data-autofocus data-passkey-popup-input onChange={secret ? event => onOverLimit(exceedsVaultSecretLimit(event.currentTarget.value)) : undefined} /></label>
+      <label className="work-editor-field"><span>{secret ? "Secret" : "Chariox passkey"}</span><TextField ref={input} type="password" autoComplete="off" maxLength={secret ? undefined : 512} disabled={pending} data-autofocus data-passkey-popup-input onChange={secret ? event => onOverLimit(exceedsVaultSecretLimit(event.currentTarget.value)) : undefined} /></label>
       {secret ? null : duration ? <label className="work-editor-field"><span>{window ? "Sudo window" : "Access lifetime"}</span>
-        <select className="ui-select" value={lifetime} disabled={pending} onChange={event => setLifetime(event.currentTarget.value === UNTIL_AGENT_EXITS ? UNTIL_AGENT_EXITS : Number(event.currentTarget.value))} data-passkey-popup-lifetime>
+        <SelectField value={lifetime} disabled={pending} onChange={event => setLifetime(event.currentTarget.value === UNTIL_AGENT_EXITS ? UNTIL_AGENT_EXITS : Number(event.currentTarget.value))} data-passkey-popup-lifetime>
           {terms.map(term => <option key={term} value={term}>{term === UNTIL_AGENT_EXITS ? "Until the agent exits" : window ? `${term / 60} ${term === 60 ? "hour" : "hours"}` : `${term} minutes`}</option>)}
-        </select></label>
+        </SelectField></label>
         : payment ? null
         : !sudo ? <label className="work-editor-field"><span>Remember for</span>
-          <select className="ui-select" value={remember} disabled={pending} onChange={event => setRemember(Number(event.currentTarget.value))} data-passkey-popup-remember>
+          <SelectField value={remember} disabled={pending} onChange={event => setRemember(Number(event.currentTarget.value))} data-passkey-popup-remember>
             <option value={0}>Off</option><option value={5}>5 minutes</option><option value={15}>15 minutes</option>
-          </select></label>
+          </SelectField></label>
           : !window ? <p className="passkey-popup-meta">Authority ends when this turn yields or is revoked.</p> : null}
     </form>
   )

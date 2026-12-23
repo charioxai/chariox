@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { createContext, memo, type ReactNode } from "react"
 import { formatSentAt, formatTurnDuration, lastActivityText, liveActivityStep, runningStepWaitNote, type KernelId, type RoomLiveness, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
@@ -53,7 +54,7 @@ export const PaneTurnInfo = memo(function PaneTurnInfo({ turn, steered = false, 
       {/* A running turn says what it does in its status at its end; this line only says when it was sent. */}
       <span className="ap-meta-text" data-tooltip={settled ? `${sent}, ${settled}` : sent} data-tooltip-overflow="">{sent}</span>
       {settled ? <span className="ap-meta-text">{settled}</span> : null}
-      {onEdit ? <button type="button" className="ap-edit" data-action="edit-prompt" aria-label="Edit and resend" data-tooltip="Edit and resend" onClick={event => { event.stopPropagation(); onEdit() }}><Icon name="edit" /></button> : null}
+      {onEdit ? <ToolbarButton className="ap-edit" data-action="edit-prompt" label="Edit and resend" data-tooltip="Edit and resend" onClick={event => { event.stopPropagation(); onEdit() }}><Icon name="edit" /></ToolbarButton> : null}
     </div>
   </div>
 })

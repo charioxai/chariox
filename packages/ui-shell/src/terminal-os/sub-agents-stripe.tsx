@@ -3,6 +3,7 @@
 // The one stripe for every sub-agent of a room agent, at the top of the stack under its panel, and the lazy card it opens:
 // the sub-agents as a list, status only. Both reuse the other stripes and the navigator's tree rows. A decision a
 // sub-agent holds for the person is an ordinary question card of the room agent, never shown here.
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, memo, useSyncExternalStore } from "react"
 import { ActionControl } from "./action-control.js"
 import { useAgentPaneCommands } from "./agent-pane-commands.js"
@@ -63,9 +64,9 @@ export const SubAgentsStripe = memo(function SubAgentsStripe({ navigator, room, 
     <>
       <article ref={row} className="agent-work-item ap-enter" data-sub-agents-stripe data-needs-you={!unreachable && stripe.needsYou ? "" : undefined}>
         <span className="work-kind">Agents</span>
-        <ActionControl action="agent.sub_agents"><button type="button" className="work-copy" data-action="open-sub-agents" data-tooltip={text} data-tooltip-overflow="span" aria-label={`Sub-agents: ${text}. Open the list`} aria-haspopup="dialog" onPointerEnter={warm} onFocus={warm} onClick={() => setOpen(true)}><span>{text}</span></button></ActionControl>
+        <ActionControl action="agent.sub_agents"><ToolbarButton className="work-copy" data-action="open-sub-agents" data-tooltip={text} data-tooltip-overflow="span" label={`Sub-agents: ${text}. Open the list`} aria-haspopup="dialog" onPointerEnter={warm} onFocus={warm} onClick={() => setOpen(true)}><span>{text}</span></ToolbarButton></ActionControl>
         {!readOnly && !unreachable
-          ? <ActionControl action="agent.sub_agents"><button type="button" className="work-icon-action" data-action="hide-sub-agents" aria-label="Hide sub-agents" data-tooltip="Hide sub-agents" disabled={hideAll.busy} onClick={() => { void hideAll.run(room, tree.rev) }}><Icon name="close" /></button></ActionControl>
+          ? <ActionControl action="agent.sub_agents"><ToolbarButton className="work-icon-action" data-action="hide-sub-agents" label="Hide sub-agents" data-tooltip="Hide sub-agents" disabled={hideAll.busy} onClick={() => { void hideAll.run(room, tree.rev) }}><Icon name="close" /></ToolbarButton></ActionControl>
           : null}
       </article>
       {open ? <SubAgentsCardHost navigator={navigator} room={room} tree={tree} unreachable={unreachable} onOpenSubAgent={onOpenSubAgent} onClose={() => setOpen(false)} /> : null}

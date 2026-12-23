@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { MenuChoice } from "../../design-system/MenuChoice.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { Fragment, createContext, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import type { OutlineKernel, VaultEntry } from "@chariox/terminal-domain"
@@ -22,8 +24,8 @@ const RowActions = memo(function RowActions({ entry, choose }: { readonly entry:
   useChoiceMenu(open ? trigger.current : null, panel, () => setOpen(false))
   useFastTouchTap(panel, compact && open, 'button[role="menuitem"]:not(:disabled)', ".vault-row-actions, .agent-option-choices")
   return <>
-    <button ref={trigger} type="button" className="window-action" data-vault-menu={entry.id} aria-label={`Actions for ${entry.name}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><Icon name="more-vertical" /></button>
-    {open && trigger.current ? createPortal(<div ref={panel} className="provider-menu vault-row-actions" role="menu" aria-label={`Actions for ${entry.name}`}><PhoneSheet back={() => setOpen(false)} opener={trigger.current} deferFocus={compact} /><div className="agent-option-choices">{(entry.paymentCard || entry.wifiSsid ? ["activity", "delete"] as const : ["activity", "replace", "delete"] as const).map(action => <button type="button" key={action} role="menuitem" className={`agent-option-choice${action === "delete" ? " vault-danger" : ""}`} data-vault-entry-action={action} disabled={action === "replace" && !entry.vaultKey && !entry.ownerCreated} onClick={() => { setOpen(false); choose(action) }}>{action === "activity" ? "Activity" : action === "replace" ? "Replace" : "Delete"}</button>)}</div></div>, trigger.current.closest(".shell") ?? trigger.current.ownerDocument.body) : null}
+    <ToolbarButton ref={trigger} className="window-action" data-vault-menu={entry.id} label={`Actions for ${entry.name}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><Icon name="more-vertical" /></ToolbarButton>
+    {open && trigger.current ? createPortal(<div ref={panel} className="provider-menu vault-row-actions" role="menu" aria-label={`Actions for ${entry.name}`}><PhoneSheet back={() => setOpen(false)} opener={trigger.current} deferFocus={compact} /><div className="agent-option-choices">{(entry.paymentCard || entry.wifiSsid ? ["activity", "delete"] as const : ["activity", "replace", "delete"] as const).map(action => <MenuChoice key={action} role="menuitem" className={`${action === "delete" ? " vault-danger" : ""}`} data-vault-entry-action={action} disabled={action === "replace" && !entry.vaultKey && !entry.ownerCreated} onClick={() => { setOpen(false); choose(action) }}>{action === "activity" ? "Activity" : action === "replace" ? "Replace" : "Delete"}</MenuChoice>)}</div></div>, trigger.current.closest(".shell") ?? trigger.current.ownerDocument.body) : null}
   </>
 })
 

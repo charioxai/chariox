@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
+import { Checkbox } from "../../../design-system/Checkbox.js"
+import { CardActionButton } from "../../../design-system/CardActionButton.js"
 import { ChoiceRow } from "../../choice-row.js"
 import { memo, useRef, useState } from "react"
 import type { ContactDetail, ContactDraft, ContactEmailLabel, ContactPhoneLabel } from "@chariox/terminal-domain"
@@ -168,24 +171,21 @@ export const ContactEditorView = memo(function ContactEditorView({
                   )
                 }
               />
-              <button
-                type="button"
+              <ToolbarButton
                 className="contacts-remove-row-btn"
-                aria-label={`Remove phone ${index + 1}`}
+                label={`Remove phone ${index + 1}`}
                 onClick={() => setPhones(prev => prev.filter((_, idx) => idx !== index))}
               >
                 <Icon name="minus" />
-              </button>
+              </ToolbarButton>
             </div>
           ))}
-          <button
-            type="button"
-            className="contacts-card-action-btn"
+          <CardActionButton
             data-action="contact-add-phone"
             onClick={() => setPhones(prev => [...prev, { number: "", label: "mobile" }])}
           >
             + add phone
-          </button>
+          </CardActionButton>
         </section>
 
         <section className="contacts-card" aria-label="Email addresses">
@@ -212,24 +212,21 @@ export const ContactEditorView = memo(function ContactEditorView({
                   )
                 }
               />
-              <button
-                type="button"
+              <ToolbarButton
                 className="contacts-remove-row-btn"
-                aria-label={`Remove email ${index + 1}`}
+                label={`Remove email ${index + 1}`}
                 onClick={() => setEmails(prev => prev.filter((_, idx) => idx !== index))}
               >
                 <Icon name="minus" />
-              </button>
+              </ToolbarButton>
             </div>
           ))}
-          <button
-            type="button"
-            className="contacts-card-action-btn"
+          <CardActionButton
             data-action="contact-add-email"
             onClick={() => setEmails(prev => [...prev, { address: "", label: "home" }])}
           >
             + add email
-          </button>
+          </CardActionButton>
         </section>
 
         <section className="contacts-card" aria-label="Notes">
@@ -246,8 +243,7 @@ export const ContactEditorView = memo(function ContactEditorView({
         <section className="contacts-card" aria-label="Contact options">
           <label className="contacts-toggle-row">
             <span>Favourite</span>
-            <input
-              type="checkbox"
+            <Checkbox
               data-contact-field="favorite"
               checked={favorite}
               onChange={event => setFavorite(event.target.checked)}
@@ -255,8 +251,7 @@ export const ContactEditorView = memo(function ContactEditorView({
           </label>
           <label className="contacts-toggle-row">
             <span>My Card</span>
-            <input
-              type="checkbox"
+            <Checkbox
               data-contact-field="is_me"
               checked={isMe}
               onChange={event => setIsMe(event.target.checked)}

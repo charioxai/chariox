@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone Settings > Display (GNOME Mobile structure in Chariox patterns, row 1041).
 // Brightness is an inline slider; per-row "Apply to all machines" appears right after changing it.
+import { Slider } from "../../design-system/Slider.js"
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
@@ -46,7 +48,7 @@ export const DisplayPanel = memo(function DisplayPanel({
       {!state ? (
         <div className="status-row settings-kernel">
           <span className="settings-kernel-name">Loading display state…</span>
-          <button type="button" className="button-secondary" data-action="display-refresh" disabled={display.busy} onClick={() => { void display.refresh() }}>Try again</button>
+          <ActionButton kind="secondary" data-action="display-refresh" disabled={display.busy} onClick={() => { void display.refresh() }}>Try again</ActionButton>
         </div>
       ) : (
         <div className="device-slider-row">
@@ -54,9 +56,8 @@ export const DisplayPanel = memo(function DisplayPanel({
             <label htmlFor="device-display-brightness" className="settings-kernel-name">Screen brightness</label>
             <span className="device-slider-value" data-slider-value>{shown}%</span>
           </div>
-          <input
+          <Slider
             id="device-display-brightness"
-            type="range"
             className="device-slider"
             min={1}
             max={100}

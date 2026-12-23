@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The text of a file as pages in one scrolling element: the next page is read near the bottom, the previous one at the top, and
 // the pages the person left far behind are let go. Syntax colours come from the lazy highlighter the transcript's code uses.
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
+import { ActionButton } from "../../../design-system/ActionButton.js"
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import type { FileInfo, KernelFiles, TextPage } from "@chariox/terminal-domain"
 
@@ -235,8 +237,8 @@ export const TextPane = memo(function TextPane({ paged, info, name, language, li
     </div>
     {total > 1 || error !== null ? <div className="files-viewer-status">
       {error !== null ? <span role="alert" className="files-viewer-error">{error}</span> : <span data-files-position>{byteLabel(shown.startOffset)} of {byteLabel(info.size)}</span>}
-      {current !== null ? <ActionControl action="files.viewer"><button type="button" className="button-ghost button-compact" data-files-goto-line onClick={() => { paged.clearError(); setSeek({ state: "going", line: current }) }}>Go to line {current.number}</button></ActionControl> : null}
-      {total > 1 && !(lastLoaded && atBottom) ? <ActionControl action="files.viewer"><button type="button" className="window-action" data-files-goto-end aria-label="Go to end" data-tooltip="Go to end" onClick={goToEnd}><Icon name="down" /></button></ActionControl> : null}
+      {current !== null ? <ActionControl action="files.viewer"><ActionButton kind="ghost" compact data-files-goto-line onClick={() => { paged.clearError(); setSeek({ state: "going", line: current }) }}>Go to line {current.number}</ActionButton></ActionControl> : null}
+      {total > 1 && !(lastLoaded && atBottom) ? <ActionControl action="files.viewer"><ToolbarButton className="window-action" data-files-goto-end label="Go to end" data-tooltip="Go to end" onClick={goToEnd}><Icon name="down" /></ToolbarButton></ActionControl> : null}
     </div> : null}
   </>
 })

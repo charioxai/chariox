@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
+import { SheetRow } from "../design-system/SheetRow.js"
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createPortal } from "react-dom"
 import {
@@ -302,18 +304,18 @@ const WorkspaceSubView = memo(function WorkspaceSubView({ editor, onDone }: { re
       {canCreate || options.length > 0 ? (
         <div role="menu" aria-label="Workspace directories">
           {canCreate ? (
-            <button type="button" role="menuitem" className="phone-model-sheet-row" data-sheet-choice={createDirectory} onClick={() => apply(path, true)}>
+            <SheetRow role="menuitem" data-sheet-choice={createDirectory} onClick={() => apply(path, true)}>
               <span className="phone-model-sheet-row-copy">
                 <span className="phone-model-sheet-model-name"><Icon name="folder" /><strong>{`Create directory: ${path}`}</strong></span>
               </span>
-            </button>
+            </SheetRow>
           ) : null}
           {options.map(option => (
-            <button key={option} type="button" role="menuitemradio" className={`phone-model-sheet-row${option === editor.currentPath ? " selected" : ""}`} data-sheet-choice={option} aria-checked={option === editor.currentPath} onClick={() => apply(option, false)}>
+            <SheetRow key={option} role="menuitemradio" className={`${option === editor.currentPath ? " selected" : ""}`} data-sheet-choice={option} aria-checked={option === editor.currentPath} onClick={() => apply(option, false)}>
               <span className="phone-model-sheet-row-copy">
                 <span className="phone-model-sheet-model-name"><Icon name="folder" /><strong>{option}</strong></span>
               </span>
-            </button>
+            </SheetRow>
           ))}
         </div>
       ) : null}
@@ -559,13 +561,13 @@ const SheetBody = memo(function SheetBody({
             onLostPointerCapture={dragRef.current.onLostPointerCapture}
           >
             {activeSetting ? (
-              <button type="button" className="phone-model-sheet-close phone-model-sheet-back" data-action="back-phone-model-sheet" aria-label="Back" onClick={() => setSubKey(null)}>
+              <ToolbarButton className="phone-model-sheet-close phone-model-sheet-back" data-action="back-phone-model-sheet" label="Back" onClick={() => setSubKey(null)}>
                 <Icon name="chevron" />
-              </button>
+              </ToolbarButton>
             ) : (
-              <button type="button" className="phone-model-sheet-close" data-action="close-phone-model-sheet" aria-label="Close" onClick={onClose}>
+              <ToolbarButton className="phone-model-sheet-close" data-action="close-phone-model-sheet" label="Close" onClick={onClose}>
                 <Icon name="close" />
-              </button>
+              </ToolbarButton>
             )}
             <span className="phone-model-sheet-title">{activeSetting ? activeSetting.label : "Select model"}</span>
             <span aria-hidden="true" />
@@ -582,13 +584,12 @@ const SheetBody = memo(function SheetBody({
                   ) : (
                     <>
                       {activeSetting.choices?.map(option => (
-                        <button
+                        <SheetRow
                           key={option.value}
-                          type="button"
                           role="menuitemradio"
                           aria-checked={option.selected}
                           data-sheet-choice={option.value}
-                          className={`phone-model-sheet-row${option.selected ? " selected" : ""}`}
+                          className={`${option.selected ? " selected" : ""}`}
                           disabled={option.disabled}
                           onClick={() => {
                             activeSetting.onChoose?.(option.value)
@@ -603,14 +604,12 @@ const SheetBody = memo(function SheetBody({
                             </span>
                             {option.caption ? <small className="phone-model-sheet-caption">{option.caption}</small> : null}
                           </span>
-                        </button>
+                        </SheetRow>
                       ))}
                       {activeSetting.footerAction ? (
-                        <button
-                          type="button"
+                        <SheetRow
                           role="menuitem"
                           data-action={activeSetting.footerAction.action}
-                          className="phone-model-sheet-row"
                           onClick={activeSetting.footerAction.onClick}
                         >
                           <span className="phone-model-sheet-row-copy">
@@ -620,7 +619,7 @@ const SheetBody = memo(function SheetBody({
                             </span>
                             {activeSetting.footerAction.caption ? <small className="phone-model-sheet-caption">{activeSetting.footerAction.caption}</small> : null}
                           </span>
-                        </button>
+                        </SheetRow>
                       ) : null}
                     </>
                   )}
@@ -641,16 +640,15 @@ const SheetBody = memo(function SheetBody({
                           const isSelected = choice.provider === selectedBackend && (choice.model === selectedModel || choice.catalogId === selectedModel)
                           const caption = modelCaption(choice)
                           return (
-                            <button
+                            <SheetRow
                               key={choice.key}
-                              type="button"
                               role="menuitemradio"
                               aria-checked={isSelected}
                               data-sheet-model={choice.model}
                               data-provider={choice.provider}
                               data-service={choice.serviceId}
                               data-catalog-id={choice.catalogId}
-                              className={`phone-model-sheet-row${isSelected ? " selected" : ""}`}
+                              className={`${isSelected ? " selected" : ""}`}
                               onMouseDown={event => event.preventDefault()}
                               onClick={() => {
                                 onChooseModel({ provider: choice.provider, model: choice.model, catalogId: choice.catalogId })
@@ -664,7 +662,7 @@ const SheetBody = memo(function SheetBody({
                                 </span>
                                 {caption ? <small className="phone-model-sheet-caption">{caption}</small> : null}
                               </span>
-                            </button>
+                            </SheetRow>
                           )
                         })}
                       </div>
@@ -674,20 +672,20 @@ const SheetBody = memo(function SheetBody({
                 {primarySettings.length > 0 ? (
                   <div className="phone-model-sheet-card">
                     {primarySettings.map(row => (
-                      <button key={row.key} type="button" className="phone-model-sheet-row" data-sheet-setting={row.key} disabled={row.disabled} onClick={() => openSetting(row)}>
+                      <SheetRow key={row.key} data-sheet-setting={row.key} disabled={row.disabled} onClick={() => openSetting(row)}>
                         <span>{row.label}</span>
                         <span className="phone-model-sheet-setting-right"><span className="phone-model-sheet-value">{row.value}</span><Icon name="chevron" /></span>
-                      </button>
+                      </SheetRow>
                     ))}
                   </div>
                 ) : null}
                 {contextSettings.length > 0 ? (
                   <div className="phone-model-sheet-card">
                     {contextSettings.map(row => (
-                      <button key={row.key} type="button" className="phone-model-sheet-row" data-sheet-setting={row.key} disabled={row.disabled} onClick={() => openSetting(row)}>
+                      <SheetRow key={row.key} data-sheet-setting={row.key} disabled={row.disabled} onClick={() => openSetting(row)}>
                         <span>{row.label}</span>
                         <span className="phone-model-sheet-setting-right"><span className="phone-model-sheet-value">{row.value}</span><Icon name="chevron" /></span>
-                      </button>
+                      </SheetRow>
                     ))}
                   </div>
                 ) : null}

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Start / Agents status button: the person's agent totals with the product's own state marks
 // (working ring and waiting, blocked and done dots). Reused by both the Dock and the phone overview.
+import { OpenArea } from "../design-system/OpenArea.js"
 import { memo } from "react"
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
 
@@ -40,7 +41,7 @@ export const StartButton = memo(function StartButton({ totals, open, onClick, va
   }
   return (
     <ActionControl action="panel.open">
-      <button type="button" className={`dock-tile dock-start${open ? " active" : ""}`} data-dock-start aria-label={label} aria-expanded={open} data-tooltip={label} data-tooltip-placement="right" onClick={onClick}>
+      <OpenArea className={`dock-tile dock-start${open ? " active" : ""}`} data-dock-start aria-label={label} aria-expanded={open} data-tooltip={label} data-tooltip-placement="right" onClick={onClick}>
         {variant === "phone" ? <AgentTotalsMarks totals={totals} className="dock-totals" /> : <span className="dock-totals" aria-hidden="true">
           {hasTotals ? <>
             {totals.working > 0 && <span className="room-agent-summary-item" data-total="working"><span className="room-card-state working" aria-hidden="true" /><strong>{totals.working}</strong></span>}
@@ -49,7 +50,7 @@ export const StartButton = memo(function StartButton({ totals, open, onClick, va
             {totals.done > 0 && <span className="room-agent-summary-item" data-total="done"><span className="room-agent-summary-dot done" aria-hidden="true" /><strong>{totals.done}</strong></span>}
           </> : <Icon name="agent" />}
         </span>}
-      </button>
+      </OpenArea>
     </ActionControl>
   )
 })

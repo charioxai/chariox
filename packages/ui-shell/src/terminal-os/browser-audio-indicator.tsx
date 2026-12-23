@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1264: System bar & phone bar speaker indicator when Room Browser audio is playing, with 1-click mute and jump-to-desk.
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 
@@ -62,11 +63,10 @@ export const BrowserAudioPill = memo(function BrowserAudioPill({
         {compact ? null : <span className="browser-audio-label">{summary}</span>}
       </button>
       {compact ? null : (
-        <button
-          type="button"
+        <ToolbarButton
           className="browser-audio-pill-mute"
           data-action="mute-browser-audio"
-          aria-label={sources.length === 1 ? `Mute ${sources[0]!.entry.title}` : "Mute all browser audio"}
+          label={sources.length === 1 ? `Mute ${sources[0]!.entry.title}` : "Mute all browser audio"}
           title={sources.length === 1 ? "Mute tab" : "Mute all playing tabs"}
           onClick={event => {
             event.stopPropagation()
@@ -75,7 +75,7 @@ export const BrowserAudioPill = memo(function BrowserAudioPill({
           }}
         >
           <Icon name="speaker-off" />
-        </button>
+        </ToolbarButton>
       )}
       {open && portalHost ? createPortal(
         <div ref={menu} className="provider-menu browser-audio-menu" role="menu" aria-label="Playing browser audio">

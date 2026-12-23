@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone calls policy & modem status inside Settings -> Voice.
+import { ActionButton } from "../design-system/ActionButton.js"
+import { NavRowButton } from "../design-system/NavRowButton.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
@@ -189,12 +192,11 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
                 <span className="settings-kernel-name">{call.number ?? "Unknown caller"}</span>
                 <small style={{ color: "var(--muted)", whiteSpace: "nowrap" }}>{call.direction} · {call.state}</small>
               </div>
-              <button
-                type="button"
+              <ToolbarButton
                 className="nav-row-trailing-action"
                 style={{ opacity: 1, pointerEvents: "auto" }}
                 data-action="hangup-call"
-                aria-label={`Hang up ${call.number ?? "Unknown caller"}`}
+                label={`Hang up ${call.number ?? "Unknown caller"}`}
                 disabled={busy}
                 onClick={() => {
                   if (busy) return
@@ -210,7 +212,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
                 }}
               >
                 <Icon name="close" />
-              </button>
+              </ToolbarButton>
             </div>
           ))}
         </div>
@@ -226,24 +228,22 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
         />
       </div>
 
-      <button
-        type="button"
+      <NavRowButton
         role="switch"
         aria-checked={policy.outbound_requires_confirmation}
-        className="inner-list-row nav-row nav-row-compact"
+        className="inner-list-row nav-row-compact"
         data-calls-outbound-confirm
         disabled={busy}
         onClick={() => { void savePolicy({ ...policy, outbound_requires_confirmation: !policy.outbound_requires_confirmation }) }}
       >
         <span className="settings-kernel-name">Confirm outbound calls</span>
         <small className="nav-row-count">{policy.outbound_requires_confirmation ? "On" : "Off"}</small>
-      </button>
+      </NavRowButton>
 
-      <button
-        type="button"
+      <NavRowButton
         role="switch"
         aria-checked={policy.quiet_hours !== null}
-        className="inner-list-row nav-row nav-row-compact"
+        className="inner-list-row nav-row-compact"
         data-calls-quiet-hours-toggle
         disabled={busy}
         onClick={() => {
@@ -257,7 +257,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
             ? `${formatTime(policy.quiet_hours.start_hour, policy.quiet_hours.start_minute)}–${formatTime(policy.quiet_hours.end_hour, policy.quiet_hours.end_minute)}`
             : "Off"}
         </small>
-      </button>
+      </NavRowButton>
 
       {policy.quiet_hours ? (
         <form onSubmit={onQuietHoursSubmit} data-calls-quiet-hours-form>
@@ -373,7 +373,7 @@ const NumberListEditor = memo(function NumberListEditor({ kind, title, placehold
             onChange={event => { setDraft(event.currentTarget.value); setError(null) }}
           />
         </label>
-        <button type="submit" className="button-secondary" disabled={busy || !draft.trim()} data-calls-add={kind}>+ Add</button>
+        <ActionButton kind="secondary" type="submit" disabled={busy || !draft.trim()} data-calls-add={kind}>+ Add</ActionButton>
       </form>
       {error ? <div className="inner-list-row nav-row nav-row-compact" role="alert" data-calls-list-error={kind}>{error}</div> : null}
       {numbers.length > 0 ? (
@@ -383,17 +383,16 @@ const NumberListEditor = memo(function NumberListEditor({ kind, title, placehold
               <div className="inner-list-row nav-row nav-row-compact">
                 <span className="settings-kernel-name">{formatDialNumber(number)}</span>
               </div>
-              <button
-                type="button"
+              <ToolbarButton
                 className="nav-row-trailing-action"
                 style={{ opacity: 1, pointerEvents: "auto" }}
                 data-calls-remove={kind}
-                aria-label={`Remove ${formatDialNumber(number)} from ${title.toLowerCase()}`}
+                label={`Remove ${formatDialNumber(number)} from ${title.toLowerCase()}`}
                 disabled={busy}
                 onClick={() => onRemove(number)}
               >
                 <Icon name="trash" />
-              </button>
+              </ToolbarButton>
             </div>
           ))}
         </div>

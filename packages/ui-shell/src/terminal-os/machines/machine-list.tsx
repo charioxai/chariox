@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { MenuChoice } from "../../design-system/MenuChoice.js"
 import { memo } from "react"
 import { KernelStatusLine } from "../kernel-status.js"
 import { MachineRowMenu } from "./row-menu.js"
@@ -24,8 +25,8 @@ function RowMenuImpl<Action extends string>({ label, actions, busy, onPick, labe
 }) {
   if (!actions.length) return <span className="machines-menu-slot" aria-hidden="true"/>
   return <MachineRowMenu label={`Actions for ${label}`}>{close => actions.map(action =>
-    <ActionControl key={action} action="machine.action"><button key={action} type="button" role="menuitem" className="agent-option-choice" data-machine-action={action}
-      disabled={busy} onClick={() => { close(); onPick(action) }}>{labels?.[action] ?? action[0]!.toUpperCase() + action.slice(1)}</button></ActionControl>
+    <ActionControl key={action} action="machine.action"><MenuChoice key={action} role="menuitem" data-machine-action={action}
+      disabled={busy} onClick={() => { close(); onPick(action) }}>{labels?.[action] ?? action[0]!.toUpperCase() + action.slice(1)}</MenuChoice></ActionControl>
   )}</MachineRowMenu>
 }
 

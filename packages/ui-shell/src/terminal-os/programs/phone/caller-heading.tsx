@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../../../design-system/ActionButton.js"
 import { ContactAvatar } from "../contacts/contact-avatar.js"
 import { contactAvatarStyles } from "../contacts/contacts-styles.js"
 import { Icon } from "../../icon.js"
@@ -94,9 +95,8 @@ export const CallerAvatar = memo(function CallerAvatar({ name, photo }: { readon
 
 export const HangUpButton = memo(function HangUpButton({ busy, onHangup }: { readonly busy: boolean; readonly onHangup: () => void }) {
   return (
-    <button
-      type="button"
-      className="button-danger"
+    <ActionButton
+      kind="danger"
       data-solid="true"
       data-choice-id="hangup"
       data-action="phone-hangup"
@@ -105,6 +105,6 @@ export const HangUpButton = memo(function HangUpButton({ busy, onHangup }: { rea
       onClick={onHangup}
     >
       <Icon name="phone" />
-    </button>
+    </ActionButton>
   )
 })

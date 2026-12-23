@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The files on a prompt draft: one square tile each in a row above the Prompt box, with a thumbnail, the note mark or the extension, and a way to remove it.
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo } from "react"
 import { noteMime, type PromptAttachment } from "@chariox/terminal-domain"
 
@@ -41,7 +42,7 @@ export const PromptAttachmentTiles = memo(function PromptAttachmentTiles({ attac
                 : content
               : content}
             <span className="prompt-file-name">{displayName}</span>
-            <button type="button" className="prompt-file-remove" data-action="remove-attachment" aria-label={`Remove ${name}`} title={`Remove ${name}`} onClick={() => onRemove(index)}><Icon name="close" /></button>
+            <ToolbarButton className="prompt-file-remove" data-action="remove-attachment" label={`Remove ${name}`} title={`Remove ${name}`} onClick={() => onRemove(index)}><Icon name="close" /></ToolbarButton>
           </span>
         )
       })}

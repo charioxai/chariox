@@ -3,6 +3,8 @@
 // Built-in Phone window (rows 1038, 1145): iOS-style floating bottom pill (Calls / Contacts / Keypad
 // + Search), shared iOS Contacts view on the kernel Contacts service (`Device.Contacts`), keypad
 // dialing, call log with missed badge, and live in-call screen (mute, speaker, DTMF, hang up, take over).
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
+import { ActionButton } from "../../../design-system/ActionButton.js"
 import { memo, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
@@ -389,11 +391,11 @@ export const PhoneWindow = memo(function PhoneWindow({
     return (
       <div className="phone-window" data-phone-window>
         <PlaceholderView icon="phone" title="Phone" line={line} data-phone-unavailable>
-          {canReturn && handset && <button type="button" className="button-inverted" onClick={() => machine.select(handset)}>Use Mobile</button>}
+          {canReturn && handset && <ActionButton kind="inverted" onClick={() => machine.select(handset)}>Use Mobile</ActionButton>}
           {!canReturn && machine && calling.machines.map(kernel => (
-            <button key={kernel.id} type="button" className="button-inverted" data-phone-use-machine={kernel.id} onClick={() => machine.select(kernel.id)}>
+            <ActionButton key={kernel.id} kind="inverted" data-phone-use-machine={kernel.id} onClick={() => machine.select(kernel.id)}>
               Use {kernel.name}
-            </button>
+            </ActionButton>
           ))}
         </PlaceholderView>
       </div>
@@ -424,15 +426,14 @@ export const PhoneWindow = memo(function PhoneWindow({
       {error ? (
         <div className="phone-error" role="alert" data-phone-error>
           <span className="phone-error-text">{error}</span>
-          <button
-            type="button"
+          <ToolbarButton
             className="phone-error-dismiss"
             data-action="dismiss-phone-error"
-            aria-label="Dismiss"
+            label="Dismiss"
             onClick={() => { setActionError(null); if (ended) setAttempt(null); clearReadError() }}
           >
             <Icon name="close" />
-          </button>
+          </ToolbarButton>
         </div>
       ) : null}
 
@@ -583,16 +584,15 @@ export const PhoneWindow = memo(function PhoneWindow({
             </button>
           </div>
 
-          <button
-            type="button"
+          <ToolbarButton
             className="phone-bottom-search"
             data-action="phone-search-contacts"
-            aria-label="Search contacts"
+            label="Search contacts"
             aria-pressed={tab === "contacts" && contactSearchOpen}
             onClick={handleSearchButton}
           >
             <Icon name="search" />
-          </button>
+          </ToolbarButton>
         </nav>
       ) : null}
     </div>

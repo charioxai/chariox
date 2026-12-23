@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // A refused or lost request of one agent, said in its pane and logged. Loaded with this agent's first failure (lazy-surfaces.tsx),
 // so the failure wording and the signed-out provider parsing are not in the first paint.
+import { PaneButton } from "../design-system/PaneButton.js"
 import type { AgentRef, PromptFailure, PromptService } from "@chariox/terminal-domain"
 // Not in the package index: the index is on the first paint, and every file it reaches loads with it.
 import { promptFailureText, unauthenticatedProviderRefusal } from "@chariox/terminal-domain/dist/prompt/prompt-failure-text.js"
@@ -42,8 +43,8 @@ export const SendFailure = memo(function SendFailure({ prompts, agent }: { reado
   const action = unauthenticated ? (unauthenticated.provider ? `Sign in to ${unauthenticated.provider}` : "Sign in") : reason !== null && /\bsign in\b/i.test(reason) ? "Sign in" : "Open Accounts"
   return <div className="ap-error-final" role="alert" data-submit-failure>
     <p>{unauthenticated ? text.what : what.split(/`([^`]+)`/).map((part, index) => index % 2 ? <code key={index} className="inline">{part}</code> : part)}</p><p className="ap-why">{text.todo}</p>
-    {toAccounts && openAccounts ? <div className="ap-actions"><button type="button" className="ap-btn primary" onClick={() => openAccounts(agent.kernelId)}>{action}</button></div> : null}
-    {failure.cause.kind === "unsaved" && failure.retry ? <div className="ap-actions"><button type="button" className="ap-btn primary" data-send-retry onClick={failure.retry}>Try again</button></div> : null}
+    {toAccounts && openAccounts ? <div className="ap-actions"><PaneButton className="primary" onClick={() => openAccounts(agent.kernelId)}>{action}</PaneButton></div> : null}
+    {failure.cause.kind === "unsaved" && failure.retry ? <div className="ap-actions"><PaneButton className="primary" data-send-retry onClick={failure.retry}>Try again</PaneButton></div> : null}
   </div>
 })
 

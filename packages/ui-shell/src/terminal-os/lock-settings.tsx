@@ -3,6 +3,8 @@
 // Settings → Lock screen page (Row 1013 / plan 3c).
 // Lazy-loaded when a connected >= 1035 kernel exists and the person opens Lock screen.
 // PIN inputs are uncontrolled refs cleared immediately on submit — never stored in React state, DataStore, or browser storage.
+import { TextField } from "../design-system/TextField.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState, type FormEvent } from "react"
 import type { ClientStorage, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { ChoiceRow } from "./choice-row.js"
@@ -180,9 +182,9 @@ export const LockSettingsPage = memo(function LockSettingsPage({
             <span className="settings-kernel-name">Lock status unavailable</span>
             <span className="device-lock-settings-meta">{lock.error}</span>
           </div>
-          <button type="button" className="button-secondary" disabled={lock.busy} onClick={() => { void lock.refresh() }}>
+          <ActionButton kind="secondary" disabled={lock.busy} onClick={() => { void lock.refresh() }}>
             Try again
-          </button>
+          </ActionButton>
         </div>
       ) : null}
 
@@ -204,35 +206,32 @@ export const LockSettingsPage = memo(function LockSettingsPage({
         <div className="device-lock-settings-actions">
           {pinConfigured ? (
             <>
-              <button
-                type="button"
-                className="button-secondary"
+              <ActionButton
+                kind="secondary"
                 data-action="lock-change-pin"
                 disabled={lock.busy}
                 onClick={() => setSheet("change")}
               >
                 Change PIN
-              </button>
-              <button
-                type="button"
-                className="button-danger"
+              </ActionButton>
+              <ActionButton
+                kind="danger"
                 data-action="lock-clear-pin"
                 disabled={lock.busy}
                 onClick={() => setSheet("clear")}
               >
                 Remove PIN
-              </button>
+              </ActionButton>
             </>
           ) : (
-            <button
-              type="button"
-              className="button-inverted"
+            <ActionButton
+              kind="inverted"
               data-action="lock-set-pin"
               disabled={lock.busy || lock.loading}
               onClick={() => setSheet("set")}
             >
               Set PIN
-            </button>
+            </ActionButton>
           )}
         </div>
       </div>
@@ -254,15 +253,14 @@ export const LockSettingsPage = memo(function LockSettingsPage({
               : "Locks this device's screen now. Swipe up to unlock, or set a PIN above."}
           </span>
         </div>
-        <button
-          type="button"
-          className="button-secondary"
+        <ActionButton
+          kind="secondary"
           data-action="lock-now"
           disabled={lock.busy || lock.loading}
           onClick={() => { void handleLockNow() }}
         >
           Lock now
-        </button>
+        </ActionButton>
       </div>
 
       {statusNote ? <p className="settings-note" role="status" data-lock-settings-note>{statusNote}</p> : null}
@@ -279,13 +277,12 @@ export const LockSettingsPage = memo(function LockSettingsPage({
             {sheet !== "set" ? (
               <label className="work-editor-field">
                 <span>Current PIN</span>
-                <input
+                <TextField
                   ref={currentPinRef}
                   type="password"
                   inputMode="numeric"
                   pattern="[0-9]*"
                   autoComplete="off"
-                  className="ui-input"
                   data-lock-current-pin
                   disabled={lock.busy}
                 />
@@ -296,26 +293,24 @@ export const LockSettingsPage = memo(function LockSettingsPage({
               <>
                 <label className="work-editor-field">
                   <span>New PIN (4–12 digits)</span>
-                  <input
+                  <TextField
                     ref={newPinRef}
                     type="password"
                     inputMode="numeric"
                     pattern="[0-9]*"
                     autoComplete="off"
-                    className="ui-input"
                     data-lock-new-pin
                     disabled={lock.busy}
                   />
                 </label>
                 <label className="work-editor-field">
                   <span>Confirm new PIN</span>
-                  <input
+                  <TextField
                     ref={confirmPinRef}
                     type="password"
                     inputMode="numeric"
                     pattern="[0-9]*"
                     autoComplete="off"
-                    className="ui-input"
                     data-lock-confirm-pin
                     disabled={lock.busy}
                   />
@@ -330,9 +325,9 @@ export const LockSettingsPage = memo(function LockSettingsPage({
             </p>
 
             <div className="dialog-actions">
-              <button type="button" className="button-secondary" disabled={lock.busy} onClick={closeSheet}>
+              <ActionButton kind="secondary" disabled={lock.busy} onClick={closeSheet}>
                 Cancel
-              </button>
+              </ActionButton>
               <button
                 type="submit"
                 className={sheet === "clear" ? "button-danger" : "button-inverted"}

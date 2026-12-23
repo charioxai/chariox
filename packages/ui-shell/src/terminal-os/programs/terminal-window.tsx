@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Terminal program: one window that shows the terminals of the selected machine.
+import { WindowTabButton } from "../../design-system/WindowTabButton.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { memo, useEffect, useState, useSyncExternalStore } from "react"
 import { kernelTerminalsResource, type KernelLinkStatus, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 
@@ -32,13 +34,13 @@ export const RememberedTerminalShell = memo(function RememberedTerminalShell({ n
     <header className="workspace-related-header room-view-header">
       <div className="room-view-tabs" role="tablist" aria-label="Terminals">
         {entries.map(entry => <div key={entry.key} className={`window-tab${entry.key === active?.key ? " active" : ""}`} role="presentation">
-          <button type="button" className="window-tab-main" role="tab" aria-selected={entry.key === active?.key} data-terminal-tab={entry.terminal.terminal_id} data-terminal-kernel={entry.kernel.id}>
+          <WindowTabButton role="tab" aria-selected={entry.key === active?.key} data-terminal-tab={entry.terminal.terminal_id} data-terminal-kernel={entry.kernel.id}>
             <Icon name="code" /><span className="kernel-browser-tab-title">{entry.terminal.title}</span>
-          </button>
+          </WindowTabButton>
         </div>)}
       </div>
       <span className="room-view-header-actions">
-        <button type="button" className="pane-action" data-terminal-new aria-label="New terminal" disabled><Icon name="plus" /></button>
+        <ToolbarButton className="pane-action" data-terminal-new label="New terminal" disabled><Icon name="plus" /></ToolbarButton>
       </span>
     </header>
     <div className="room-terminal-screens" />

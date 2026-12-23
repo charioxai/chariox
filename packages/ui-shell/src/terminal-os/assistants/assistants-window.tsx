@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // One Assistants window: left list of assistants, right single thread reusing Room's AgentPane directly.
 // Clicking any assistant switches the entire window to that assistant's thread (no multiple panels).
+import { OpenArea } from "../../design-system/OpenArea.js"
+import { SettingButton } from "../../design-system/SettingButton.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import {
   assistantKey, assistantStatusDot, defaultAssistantOf, formatElapsed,
@@ -140,10 +144,9 @@ export const AssistantsWindow = memo(function AssistantsWindow({
           <aside className="inner-panel assistants-panel" aria-label="Assistants list">
             <div className="inner-panel-head assistants-panel-head">
               {machineChoices.length > 1 ? (
-                <button
+                <SettingButton
                   ref={filterTrigger}
-                  type="button"
-                  className={`prompt-setting assistants-machine-chip${activeMachineFilter ? " set" : ""}`}
+                  className={`assistants-machine-chip${activeMachineFilter ? " set" : ""}`}
                   data-assistants-window-machine-filter
                   aria-haspopup="menu"
                   aria-expanded={filterOpen}
@@ -152,7 +155,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                 >
                   <span className="assistants-machine-chip-value">{activeMachineLabel ?? "All machines"}</span>
                   <Icon name="chevron" />
-                </button>
+                </SettingButton>
               ) : null}
               {filterOpen && filterTrigger.current ? (
                 <OptionChooser
@@ -168,25 +171,23 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                 />
               ) : null}
               <span className="inner-panel-head-actions">
-                <button
-                  type="button"
+                <ToolbarButton
                   data-action="create-assistant"
-                  aria-label="New assistant"
+                  label="New assistant"
                   data-tooltip="New assistant"
                   onClick={() => onCreate((activeMachineFilter as KernelId | null) ?? selectedAssistant?.kernel_id ?? kernels[0]?.id ?? null)}
                 >
                   <Icon name="plus" />
-                </button>
-                <button
-                  type="button"
+                </ToolbarButton>
+                <ToolbarButton
                   data-action="toggle-assistants-panel"
-                  aria-label="Hide assistants list"
+                  label="Hide assistants list"
                   aria-pressed="true"
                   data-tooltip="Hide assistants list"
                   onClick={togglePanel}
                 >
                   <Icon name="panel" />
-                </button>
+                </ToolbarButton>
               </span>
             </div>
 
@@ -203,9 +204,8 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                   const settled = row.last_active_ms
                   const reach = row.unreachable ? "unreachable" : "reachable"
                   return (
-                    <button
+                    <OpenArea
                       key={key}
-                      type="button"
                       className={`assistant-window-row${active ? " selected" : ""}`}
                       data-assistant-item={key}
                       aria-current={active ? "true" : undefined}
@@ -231,7 +231,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                           <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
                         </span>
                       </span>
-                    </button>
+                    </OpenArea>
                   )
                 })
               )}
@@ -275,17 +275,16 @@ export const AssistantsWindow = memo(function AssistantsWindow({
           <>
             <div className="room-footer-context">
               {!panelVisible ? (
-                <button
-                  type="button"
+                <ToolbarButton
                   className="assistants-footer-icon-button"
                   data-action="toggle-assistants-panel"
-                  aria-label="Show assistants list"
+                  label="Show assistants list"
                   aria-pressed="false"
                   data-tooltip="Show assistants list"
                   onClick={togglePanel}
                 >
                   <Icon name="panel" />
-                </button>
+                </ToolbarButton>
               ) : null}
               <span className="room-footer-field" data-assistant-footer-name>
                 <Icon name="agent" />
@@ -329,21 +328,19 @@ export const AssistantsWindow = memo(function AssistantsWindow({
               {selectedAssistant.is_default ? (
                 <small className="assistants-footer-default-badge" data-assistant-default-badge>Default assistant</small>
               ) : (
-                <button
-                  type="button"
-                  className="button-secondary button-compact"
+                <ActionButton
+                  kind="secondary" compact
                   data-action="set-default-assistant"
                   onClick={() => onSetDefault(assistantKey(selectedAssistant))}
                 >
                   Set as default
-                </button>
+                </ActionButton>
               )}
               {onRename ? (
-                <button
-                  type="button"
+                <ToolbarButton
                   className="assistants-footer-icon-button"
                   data-action="rename-assistant"
-                  aria-label="Rename assistant"
+                  label="Rename assistant"
                   data-tooltip="Rename assistant"
                   onClick={() => {
                     setRenamingKey(assistantKey(selectedAssistant))
@@ -351,36 +348,34 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                   }}
                 >
                   <Icon name="edit" />
-                </button>
+                </ToolbarButton>
               ) : null}
               {onDelete ? (
-                <button
-                  type="button"
+                <ToolbarButton
                   className="assistants-footer-icon-button"
                   data-action="delete-assistant"
-                  aria-label="Delete assistant"
+                  label="Delete assistant"
                   data-tooltip="Delete assistant"
                   onClick={() => onDelete(assistantKey(selectedAssistant))}
                 >
                   <Icon name="trash" />
-                </button>
+                </ToolbarButton>
               ) : null}
             </div>
           </>
         ) : (
           <div className="room-footer-context">
             {!panelVisible ? (
-              <button
-                type="button"
+              <ToolbarButton
                 className="assistants-footer-icon-button"
                 data-action="toggle-assistants-panel"
-                aria-label="Show assistants list"
+                label="Show assistants list"
                 aria-pressed="false"
                 data-tooltip="Show assistants list"
                 onClick={togglePanel}
               >
                 <Icon name="panel" />
-              </button>
+              </ToolbarButton>
             ) : null}
             <span className="room-footer-field">
               <Icon name="agent" />

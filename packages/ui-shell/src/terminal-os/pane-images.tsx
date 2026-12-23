@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useContext, useEffect, useRef, useState } from "react"
 import { ActionControl } from "./action-control.js"
 import { useAgentPaneCommands } from "./agent-pane-commands.js"
@@ -69,8 +71,8 @@ export const PaneImage = memo(function PaneImage({ src, caption, drawn = false, 
     {picture ? <Overlay label="Image preview" className="app-popup ap-image-preview" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={close}>
       <div onKeyDown={event => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); move(event.key === "ArrowLeft" ? -1 : 1) } }}>
         <div className="ap-preview-actions">
-          {preview!.pictures.length > 1 ? <><ActionControl action="pane.image_preview"><button type="button" className="window-action" aria-label="Previous image" onClick={() => move(-1)}><span style={{ display: "inline-flex", transform: "rotate(180deg)" }}><Icon name="chevron" /></span></button></ActionControl><span>{preview!.index + 1} / {preview!.pictures.length}</span><ActionControl action="pane.image_preview"><button type="button" className="window-action" aria-label="Next image" onClick={() => move(1)}><Icon name="chevron" /></button></ActionControl></> : null}
-          <ActionControl action="pane.image_preview"><button type="button" className="button-secondary button-compact" aria-pressed={actual} onClick={() => setActual(value => !value)}>{actual ? "Fit to window" : "100%"}</button></ActionControl>
+          {preview!.pictures.length > 1 ? <><ActionControl action="pane.image_preview"><ToolbarButton className="window-action" label="Previous image" onClick={() => move(-1)}><span style={{ display: "inline-flex", transform: "rotate(180deg)" }}><Icon name="chevron" /></span></ToolbarButton></ActionControl><span>{preview!.index + 1} / {preview!.pictures.length}</span><ActionControl action="pane.image_preview"><ToolbarButton className="window-action" label="Next image" onClick={() => move(1)}><Icon name="chevron" /></ToolbarButton></ActionControl></> : null}
+          <ActionControl action="pane.image_preview"><ActionButton kind="secondary" compact aria-pressed={actual} onClick={() => setActual(value => !value)}>{actual ? "Fit to window" : "100%"}</ActionButton></ActionControl>
         </div>
         <div className={`ap-preview-body${actual ? " actual" : ""}`}><img key={picture.src} src={picture.src} alt={picture.caption} /></div>
       </div>

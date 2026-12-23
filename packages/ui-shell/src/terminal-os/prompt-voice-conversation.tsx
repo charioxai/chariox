@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Prompt bar live voice conversation entry and floating voice pill (row 1248).
 // Lazy-loaded from prompt-bar.tsx so browser live audio and PCM framing stay in a deferred chunk.
+import { PromptIconButton } from "../design-system/PromptIconButton.js"
 import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react"
 import { createPortal } from "react-dom"
 import type { AgentRef, Navigator } from "@chariox/terminal-domain"
@@ -166,9 +167,8 @@ export default function PromptVoiceConversation({
 
   return (
     <>
-      <button
-        type="button"
-        className={`prompt-icon-button${active ? " active" : ""}`}
+      <PromptIconButton
+        className={`${active ? " active" : ""}`}
         data-action="toggle-voice-conversation"
         data-voice-state={active?.state}
         data-tooltip={tooltip}
@@ -183,7 +183,7 @@ export default function PromptVoiceConversation({
         <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
           <path d="M4 10v4M8 6v12M12 4v16M16 7v10M20 10v4" />
         </svg>
-      </button>
+      </PromptIconButton>
       {pill}
     </>
   )

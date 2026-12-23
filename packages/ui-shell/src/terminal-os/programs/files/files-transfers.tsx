@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../../../design-system/ActionButton.js"
 import { memo } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import { finishedTransferStates, type FileTransfer, type FileTransferState } from "@chariox/terminal-domain/files"
@@ -59,7 +60,7 @@ export const FilesTransferList = memo(function FilesTransferList({ rows, cancel 
       const finished = finishedStates.has(row.state)
       const percent = finished ? null : percentOf(row)
       return <div key={row.id} className="files-transfer" data-files-transfer={row.id} data-files-transfer-state={row.state}>
-        <div className="files-transfer-line"><span className="files-name" data-tooltip={`${row.name} → ${row.target}`} data-tooltip-overflow="">{row.name} → {row.target}</span><span className="files-transfer-state">{stateLabel[row.state]}{percent === null ? null : <> <span data-files-transfer-percent>{percent}</span></>}</span>{finished ? null : <ActionControl action="files.transfers"><button type="button" className="button-secondary button-compact" data-files-transfer-cancel aria-label={`Cancel ${row.name}`} onClick={() => cancel(row)}>Cancel</button></ActionControl>}</div>
+        <div className="files-transfer-line"><span className="files-name" data-tooltip={`${row.name} → ${row.target}`} data-tooltip-overflow="">{row.name} → {row.target}</span><span className="files-transfer-state">{stateLabel[row.state]}{percent === null ? null : <> <span data-files-transfer-percent>{percent}</span></>}</span>{finished ? null : <ActionControl action="files.transfers"><ActionButton kind="secondary" compact data-files-transfer-cancel aria-label={`Cancel ${row.name}`} onClick={() => cancel(row)}>Cancel</ActionButton></ActionControl>}</div>
         {finished ? null : <><progress value={row.done} max={Math.max(row.total, 1)} aria-label={`Progress of ${row.name}`} /><div className="files-transfer-detail"><span>{byteLabel(row.done)} of {byteLabel(row.total)}</span>{row.files ? <span>{row.files.done}/{row.files.total} files</span> : null}</div></>}
         {row.error ? <p className="files-refusal" role="alert">{row.error}</p> : null}
       </div>

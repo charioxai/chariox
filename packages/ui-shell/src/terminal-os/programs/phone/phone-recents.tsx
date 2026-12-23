@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
+import { ActionButton } from "../../../design-system/ActionButton.js"
 import { memo } from "react"
 import { type CallSnapshot, type CallTranscriptLine, type PhoneContact } from "@chariox/terminal-domain"
 import { formatCallDuration, formatDialNumber, matchContactForNumber } from "@chariox/terminal-domain/phone"
@@ -100,15 +102,14 @@ export const PhoneRecents = memo(function PhoneRecents({
                   </span>
                   <small className="phone-row-meta" data-call-log-time>{timestamp}</small>
                 </button>
-                <button
-                  type="button"
+                <ToolbarButton
                   className="phone-recent-info"
                   data-action="phone-recent-info"
-                  aria-label={`Information about ${title}`}
+                  label={`Information about ${title}`}
                   onClick={() => onInfo(call)}
                 >
                   <Icon name="info" />
-                </button>
+                </ToolbarButton>
               </div>
             )
           })}
@@ -169,9 +170,9 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
   return (
     <div className="phone-surface phone-recent-detail" data-recent-number-info>
       <div className="phone-list-toolbar">
-        <button type="button" className="button-secondary" data-phone-page-back onClick={onBack}>Back to Recents</button>
+        <ActionButton kind="secondary" data-phone-page-back onClick={onBack}>Back to Recents</ActionButton>
         {onViewContact ? (
-          <button type="button" className="button-secondary" data-action="phone-recent-view-contact" onClick={onViewContact}>View contact</button>
+          <ActionButton kind="secondary" data-action="phone-recent-view-contact" onClick={onViewContact}>View contact</ActionButton>
         ) : null}
       </div>
       <div className="phone-incall-head">

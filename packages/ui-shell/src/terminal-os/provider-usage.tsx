@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { BarButton } from "../design-system/BarButton.js"
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
 import type { ClientStorage, Navigator } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
@@ -59,7 +60,7 @@ function KnownProviderUsage({ compact, navigator, storage, principal, onOpenChan
   return <div ref={root} className={`system-providers${stale ? " stale" : ""}`}>{orderedGroups.map(group => {
     const { provider, label } = group
     return <span className={`provider-slot${open === provider ? " open" : ""}`} key={provider}>
-      <ActionControl action="provider.usage"><button type="button" className={`bar-button provider-button${open === provider ? " open" : ""}`} data-provider-usage={provider} aria-label={`${label} usage`} data-tooltip={`${label} usage`} data-tooltip-placement="bottom" aria-haspopup="true" aria-expanded={open === provider} onClick={() => setOpen(open === provider ? null : provider)}>{compact ? <Icon name="bolt" /> : <ProviderIcon provider={provider} />}</button></ActionControl>
+      <ActionControl action="provider.usage"><BarButton className={`provider-button${open === provider ? " open" : ""}`} data-provider-usage={provider} aria-label={`${label} usage`} data-tooltip={`${label} usage`} data-tooltip-placement="bottom" aria-haspopup="true" aria-expanded={open === provider} onClick={() => setOpen(open === provider ? null : provider)}>{compact ? <Icon name="bolt" /> : <ProviderIcon provider={provider} />}</BarButton></ActionControl>
       {open === provider ? <div className="provider-menu provider-usage-menu" role="menu" aria-label={`${label} accounts`}>
         <div className="provider-account-list">{group.accounts.map(account => {
           const meters = account.meters

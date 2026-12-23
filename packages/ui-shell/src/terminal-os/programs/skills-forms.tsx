@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The forms that change the catalog: install or update from a source, import a public repository, import a provider's skill, make a package.
+import { Checkbox } from "../../design-system/Checkbox.js"
+import { TextField } from "../../design-system/TextField.js"
+import { SelectField } from "../../design-system/SelectField.js"
+import { TextAreaField } from "../../design-system/TextAreaField.js"
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useState } from "react"
 import type { RepositoryListing, SkillCatalogAction, SkillCatalogView, SkillCollisionAction, SkillInstallSource, SkillProjection, SkillScope, SkillSelection } from "@chariox/terminal-domain"
 
@@ -33,24 +38,24 @@ export const InstallForm = memo(function InstallForm({ catalog, scope, disabled,
       : { action: "install", source: source(), collision: collisionAction(collision, replacement), package_id: packageId }])
   }}>
     <div className="skills-form-title">{preset.kind === "update" ? `Update ${preset.skill.skill.name}` : "Install a skill"}</div>
-    <select className="ui-select" aria-label="Source" value={sourceKind} onChange={event => { setSourceKind(event.target.value as typeof sourceKind); setValue("") }}>
+    <SelectField aria-label="Source" value={sourceKind} onChange={event => { setSourceKind(event.target.value as typeof sourceKind); setValue("") }}>
       <option value="folder">Folder on the machine</option><option value="url">Web address</option><option value="content">Pasted SKILL.md</option>
-    </select>
-    {sourceKind === "content" ? <textarea className="ui-textarea" aria-label="SKILL.md" required rows={4} spellCheck={false} value={value} onChange={event => setValue(event.target.value)} />
-      : <input className="ui-input" aria-label={sourceKind === "url" ? "Source URL" : "Absolute folder on the machine"} required value={value} onChange={event => setValue(event.target.value)} />}
+    </SelectField>
+    {sourceKind === "content" ? <TextAreaField aria-label="SKILL.md" required rows={4} spellCheck={false} value={value} onChange={event => setValue(event.target.value)} />
+      : <TextField aria-label={sourceKind === "url" ? "Source URL" : "Absolute folder on the machine"} required value={value} onChange={event => setValue(event.target.value)} />}
     {preset.kind === "install" ? <>
-      <select className="ui-select" aria-label="If the name is taken" value={collision} onChange={event => { setCollision(event.target.value); setReplacement("") }}>
+      <SelectField aria-label="If the name is taken" value={collision} onChange={event => { setCollision(event.target.value); setReplacement("") }}>
         <option value="reject">Refuse a name that is taken</option><option value="rename">Install under another name</option><option value="replace">Replace the installed skill</option>
-      </select>
-      {collision === "rename" ? <input className="ui-input" aria-label="New name" required value={replacement} onChange={event => setReplacement(event.target.value)} /> : null}
-      {collision === "replace" ? <select className="ui-select" aria-label="Installed skill to replace" required value={replacement} onChange={event => setReplacement(event.target.value)}>
+      </SelectField>
+      {collision === "rename" ? <TextField aria-label="New name" required value={replacement} onChange={event => setReplacement(event.target.value)} /> : null}
+      {collision === "replace" ? <SelectField aria-label="Installed skill to replace" required value={replacement} onChange={event => setReplacement(event.target.value)}>
         <option value="">Choose a skill</option>{catalog.skills.map(found => <option key={found.skill.id} value={found.skill.id}>{found.skill.name} · {found.skill.scope.kind === "project" ? "Project" : "Chariox"}</option>)}
-      </select> : null}
-      <select className="ui-select" aria-label="Package" value={packageId ?? ""} onChange={event => setPackageId(event.target.value || null)}>
+      </SelectField> : null}
+      <SelectField aria-label="Package" value={packageId ?? ""} onChange={event => setPackageId(event.target.value || null)}>
         <option value="">Ungrouped</option>{packages.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
-      </select>
+      </SelectField>
     </> : null}
-    <span className="skills-form-actions"><ActionControl action="skills.manage"><button type="submit" className="button-inverted" disabled={disabled}>{preset.kind === "update" ? "Review update" : "Review install"}</button></ActionControl></span>
+    <span className="skills-form-actions"><ActionControl action="skills.manage"><ActionButton kind="inverted" type="submit" disabled={disabled}>{preset.kind === "update" ? "Review update" : "Review install"}</ActionButton></ActionControl></span>
   </form>
 })
 
@@ -69,19 +74,19 @@ export const RepositoryImport = memo(function RepositoryImport({ listing, disabl
     ])
   }}>
     <div className="skills-form-title">Import a public repository</div>
-    <input className="ui-input" aria-label="Repository URL" required value={url} readOnly={listing !== null} placeholder="https://github.com/owner/skills" onChange={event => setUrl(event.target.value)} />
+    <TextField aria-label="Repository URL" required value={url} readOnly={listing !== null} placeholder="https://github.com/owner/skills" onChange={event => setUrl(event.target.value)} />
     {listing ? <>
       <div className="skills-note">{listing.locator} · commit {listing.revision.slice(0, 12)} · {listing.skills.length} skill(s). The install keeps this commit.</div>
-      <input className="ui-input" aria-label="Package name" value={name} placeholder={packageNameFor(listing.locator)} onChange={event => setName(event.target.value)} />
+      <TextField aria-label="Package name" value={name} placeholder={packageNameFor(listing.locator)} onChange={event => setName(event.target.value)} />
       <ul className="skills-checks" aria-label="Skills in this repository">{listing.skills.map(skill => <li key={skill.path}><label>
-        <input type="checkbox" checked={!excluded.has(skill.path)} onChange={event => setExcluded(previous => { const next = new Set(previous); if (event.target.checked) next.delete(skill.path); else next.add(skill.path); return next })} />
+        <Checkbox checked={!excluded.has(skill.path)} onChange={event => setExcluded(previous => { const next = new Set(previous); if (event.target.checked) next.delete(skill.path); else next.add(skill.path); return next })} />
         <span>${skill.name}</span><small>{skill.path || "repository root"}</small><em>{skill.description}</em>
       </label></li>)}</ul>
       {listing.skipped.map(skip => <div key={skip.path} className="skills-note">Skipped {skip.path || "the repository root"}: {skip.reason}</div>)}
     </> : null}
     <span className="skills-form-actions">
-      <ActionControl action="skills.manage"><button type="submit" className="button-inverted" disabled={disabled || (listing !== null && chosen.length === 0)}>{listing ? "Review install" : "Find skills"}</button></ActionControl>
-      {listing ? <ActionControl action="skills.manage"><button type="button" className="button-secondary" onClick={clear}>Choose another repository</button></ActionControl> : null}
+      <ActionControl action="skills.manage"><ActionButton kind="inverted" type="submit" disabled={disabled || (listing !== null && chosen.length === 0)}>{listing ? "Review install" : "Find skills"}</ActionButton></ActionControl>
+      {listing ? <ActionControl action="skills.manage"><ActionButton kind="secondary" onClick={clear}>Choose another repository</ActionButton></ActionControl> : null}
     </span>
   </form>
 })
@@ -96,12 +101,12 @@ export const NativeImport = memo(function NativeImport({ selection, catalog, pro
     stage(target === "project" && projectId ? { kind: "project", project_id: projectId } : { kind: "chariox" }, [{ action: "install", source: { kind: "native", selection }, collision: collisionAction(collision, name), package_id: null }])
   }}>
     <div className="skills-form-title">Import ${selection.name}</div>
-    <select className="ui-select" aria-label="Import into" value={target} onChange={event => setTarget(event.target.value as typeof target)}><option value="chariox">Chariox</option>{projectId ? <option value="project">This Project</option> : null}</select>
-    <select className="ui-select" aria-label="If the name is taken" value={collision} onChange={event => setCollision(event.target.value)}><option value="reject">Refuse a name that is taken</option><option value="rename">Install under another name</option><option value="replace">Replace the installed skill</option></select>
-    {collision !== "reject" ? <input className="ui-input" aria-label={collision === "rename" ? "New name" : "Installed skill to replace"} required value={name} onChange={event => setName(event.target.value)} /> : null}
+    <SelectField aria-label="Import into" value={target} onChange={event => setTarget(event.target.value as typeof target)}><option value="chariox">Chariox</option>{projectId ? <option value="project">This Project</option> : null}</SelectField>
+    <SelectField aria-label="If the name is taken" value={collision} onChange={event => setCollision(event.target.value)}><option value="reject">Refuse a name that is taken</option><option value="rename">Install under another name</option><option value="replace">Replace the installed skill</option></SelectField>
+    {collision !== "reject" ? <TextField aria-label={collision === "rename" ? "New name" : "Installed skill to replace"} required value={name} onChange={event => setName(event.target.value)} /> : null}
     <span className="skills-form-actions">
-      <ActionControl action="skills.manage"><button type="submit" className="button-inverted" disabled={disabled || !current}>Review import</button></ActionControl>
-      <ActionControl action="skills.manage"><button type="button" className="button-secondary" onClick={done}>Cancel</button></ActionControl>
+      <ActionControl action="skills.manage"><ActionButton kind="inverted" type="submit" disabled={disabled || !current}>Review import</ActionButton></ActionControl>
+      <ActionControl action="skills.manage"><ActionButton kind="secondary" onClick={done}>Cancel</ActionButton></ActionControl>
     </span>
   </form>
 })
@@ -109,7 +114,7 @@ export const NativeImport = memo(function NativeImport({ selection, catalog, pro
 export const PackageForm = memo(function PackageForm({ scope, disabled, stage }: { readonly scope: SkillScope; readonly disabled: boolean; readonly stage: Stage }) {
   const [name, setName] = useState("")
   return <form className="skills-form skills-inline" aria-label="Create a package" onSubmit={event => { event.preventDefault(); stage(scope, [{ action: "create_package", package_id: crypto.randomUUID(), name }]) }}>
-    <input className="ui-input" aria-label="Package name" required value={name} placeholder="New package" onChange={event => setName(event.target.value)} />
-    <ActionControl action="skills.manage"><button type="submit" className="button-inverted" disabled={disabled}>Create package</button></ActionControl>
+    <TextField aria-label="Package name" required value={name} placeholder="New package" onChange={event => setName(event.target.value)} />
+    <ActionControl action="skills.manage"><ActionButton kind="inverted" type="submit" disabled={disabled}>Create package</ActionButton></ActionControl>
   </form>
 })

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { NavRowButton } from "../../design-system/NavRowButton.js"
 import { memo } from "react"
 import type { Edge } from "@xyflow/react"
 import { ActionControl } from "../action-control.js"
@@ -33,10 +34,10 @@ const WorkflowPhonePicker = memo(function WorkflowPhonePicker({nodes, edges, cho
     })
   }
   return <Overlay className="phone-workflow-picker short-sheet" label="Select by name" deferFocus="after-transition" onClose={close}>
-    {targets.map(target => <ActionControl key={`${target.type}\u0000${target.id}`} action="workflow.inspect"><button type="button" className="nav-row" data-phone-graph-target={target.id} onClick={event => {
+    {targets.map(target => <ActionControl key={`${target.type}\u0000${target.id}`} action="workflow.inspect"><NavRowButton data-phone-graph-target={target.id} onClick={event => {
       event.currentTarget.focus({preventScroll: true})
       choose(target)
-    }}>{target.label}</button></ActionControl>)}
+    }}>{target.label}</NavRowButton></ActionControl>)}
   </Overlay>
 })
 

@@ -4,6 +4,9 @@
 // Volume is an inline slider; Mute is a switch named "Mute"; single/missing devices state why plainly.
 // Per-setting "Apply to all machines" appears ONLY on a Volume or Mute row right after changing it
 // (never on Output/Input device pickers, which are hardware-specific).
+import { Switch } from "../../design-system/Switch.js"
+import { Slider } from "../../design-system/Slider.js"
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState, type ReactNode } from "react"
 import type { RingerState, SoundDevice, SoundTarget } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
@@ -48,9 +51,8 @@ const VolumeSlider = memo(function VolumeSlider({
         <label htmlFor={id} className="settings-kernel-name">{label}</label>
         <span className="device-slider-value" data-slider-value>{shown}%</span>
       </div>
-      <input
+      <Slider
         id={id}
-        type="range"
         className="device-slider"
         min={0}
         max={100}
@@ -137,10 +139,8 @@ const SoundGroup = memo(function SoundGroup({
               <div className="notification-exit-switch device-switch-row">
                 <label htmlFor={muteId}>
                   <span className="settings-kernel-name">Mute</span>
-                  <input
+                  <Switch
                     id={muteId}
-                    type="checkbox"
-                    role="switch"
                     className="device-switch"
                     checked={active.muted}
                     disabled={busy}
@@ -193,10 +193,8 @@ const RingerGroup = memo(function RingerGroup({
           <div className="notification-exit-switch device-switch-row">
             <label htmlFor={muteId}>
               <span className="settings-kernel-name">Mute</span>
-              <input
+              <Switch
                 id={muteId}
-                type="checkbox"
-                role="switch"
                 className="device-switch"
                 checked={ringer.muted}
                 disabled={busy}
@@ -239,7 +237,7 @@ export const SoundPanel = memo(function SoundPanel({
       {!state ? (
         <div className="status-row settings-kernel">
           <span className="settings-kernel-name">Loading sound state…</span>
-          <button type="button" className="button-secondary" data-action="sound-refresh" disabled={sound.busy} onClick={() => { void sound.refresh() }}>Try again</button>
+          <ActionButton kind="secondary" data-action="sound-refresh" disabled={sound.busy} onClick={() => { void sound.refresh() }}>Try again</ActionButton>
         </div>
       ) : (
         <>

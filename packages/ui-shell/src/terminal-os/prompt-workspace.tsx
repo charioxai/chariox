@@ -3,6 +3,8 @@
 // The agent's workspace in the Prompt bar's setting line. A click edits the path in place, as New Room's Workspace row does,
 // with the directories the kernel suggests; choosing one moves the agent there at once (UI-OPTIMISTIC-01), and a refusal is said in the
 // agent's pane.
+import { SettingButton } from "../design-system/SettingButton.js"
+import { MenuChoice } from "../design-system/MenuChoice.js"
 import { memo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { AgentRef, Navigator } from "@chariox/terminal-domain"
@@ -37,7 +39,7 @@ export const PromptWorkspace = memo(function PromptWorkspace({ navigator, agent,
   // The chip keeps its place and width while the field is open: the field floats over it, so no other chip moves.
   const chip = (placeholder: boolean) => placeholder
     ? <span className="prompt-setting prompt-setting-workspace" aria-hidden="true"><Icon name="folder" /><span>{name}</span></span>
-    : <button type="button" className="prompt-setting prompt-setting-workspace" data-prompt-config-field="workspace" data-tooltip={label} aria-label={label} disabled={disabled} onClick={() => { opened(); setTyped(workspace) }}><Icon name="folder" /><span>{name}</span></button>
+    : <SettingButton className="prompt-setting-workspace" data-prompt-config-field="workspace" data-tooltip={label} aria-label={label} disabled={disabled} onClick={() => { opened(); setTyped(workspace) }}><Icon name="folder" /><span>{name}</span></SettingButton>
   if (!editing) return <span className="prompt-setting-slot prompt-workspace-slot">{chip(false)}</span>
   return <span className="prompt-setting-slot prompt-workspace-slot">
   {chip(true)}
@@ -54,8 +56,8 @@ export const PromptWorkspace = memo(function PromptWorkspace({ navigator, agent,
         else if (checked && status.exists) move(path, false)
       }} />
     {options.length ? createPortal(<div ref={menu} className="provider-menu agent-option-submenu prompt-option-submenu" role="menu" aria-label="Choose workspace"><div className="agent-option-choices">
-      {options.map(option => <button key={option.value} type="button" role="menuitemradio" aria-checked={option.value === workspace} data-value={option.value} data-tooltip={option.label} data-tooltip-overflow="span" className={`agent-option-choice${option.value === workspace ? " selected" : ""}`}
-        onClick={() => move(option.value === createDirectory ? path : option.value, option.value === createDirectory)}><span>{option.label}</span></button>)}
+      {options.map(option => <MenuChoice key={option.value} role="menuitemradio" aria-checked={option.value === workspace} data-value={option.value} data-tooltip={option.label} data-tooltip-overflow="span" className={`${option.value === workspace ? " selected" : ""}`}
+        onClick={() => move(option.value === createDirectory ? path : option.value, option.value === createDirectory)}><span>{option.label}</span></MenuChoice>)}
     </div></div>, field.current?.closest(".shell") ?? document.body) : null}
   </span>
   </span>

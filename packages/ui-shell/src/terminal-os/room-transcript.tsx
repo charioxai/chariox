@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The classic headless renderer supplies markdown, tool-display and diffs.
 // React owns the turns and paging; no classic pane controller or DOM is reused.
+import { PaneButton } from "../design-system/PaneButton.js"
 import { memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
@@ -284,7 +285,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
     {/* A running line shows its own time; the turn's clock stands in only while no line runs, or to say what it waits on. */}
     {turn.lifecycle === "open" && !compacting && !hideClock && (status !== undefined || !lastPart || lastPart.kind === "single" && lastPart.item.source === null) ? <TurnClock turn={turn} step={step} sinceMs={status !== undefined ? statusSinceMs : undefined} liveness={liveness} /> : null}
     {outcome && failed ? <TurnFailure outcome={outcome} kernelId={session.kernelId} /> : null}
-    {outcome && failed && outcome.retryable && onContinue ? <ActionControl action="agent.continue"><button type="button" className="ap-btn" disabled={continuing} onClick={() => { if (continuePending.current) return; continuePending.current = true; setContinuing(true); void onContinue().catch(error => reportUiError("turn.continue", error)).finally(() => { continuePending.current = false; setContinuing(false) }) }}>Continue</button></ActionControl> : null}
+    {outcome && failed && outcome.retryable && onContinue ? <ActionControl action="agent.continue"><PaneButton disabled={continuing} onClick={() => { if (continuePending.current) return; continuePending.current = true; setContinuing(true); void onContinue().catch(error => reportUiError("turn.continue", error)).finally(() => { continuePending.current = false; setContinuing(false) }) }}>Continue</PaneButton></ActionControl> : null}
   </article>
 }, roomTurnPropsEqual)
 
@@ -293,7 +294,7 @@ const TurnFailure = memo(function TurnFailure({ outcome, kernelId }: { readonly 
   const { headline, reason } = turnOutcomeExplanation(outcome)
   const openAccounts = useContext(OpenAccountsContext)
   return <div className="ap-error-final" role="alert"><p>{headline}</p>{reason ? <p className="ap-why">{reason}</p> : null}
-    {outcome.kind === "sign_in_required" && openAccounts ? <div className="ap-actions"><ActionControl action="settings.open"><button type="button" className="ap-btn primary" onClick={() => openAccounts(kernelId)}>Sign in</button></ActionControl></div> : null}
+    {outcome.kind === "sign_in_required" && openAccounts ? <div className="ap-actions"><ActionControl action="settings.open"><PaneButton className="primary" onClick={() => openAccounts(kernelId)}>Sign in</PaneButton></ActionControl></div> : null}
   </div>
 })
 

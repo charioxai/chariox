@@ -3,6 +3,8 @@
 // Built-in Messages App window (row 1039): cellular SMS threads per contact/number,
 // Contacts picker via Device.Contacts (o#2105), unread badges, inline "Sent by <Agent>"
 // attribution, failed-send inline retry, and incoming-SMS rules.
+import { OpenArea } from "../../../design-system/OpenArea.js"
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
 import {
   dictationSetupKey,
@@ -487,9 +489,8 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
               </div>
             ) : (
               threads.map(thread => (
-                <button
+                <OpenArea
                   key={thread.thread_id}
-                  type="button"
                   className="messages-thread-row"
                   disabled={!client}
                   data-thread-id={thread.thread_id}
@@ -511,7 +512,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                       </span>
                     ) : null}
                   </div>
-                </button>
+                </OpenArea>
               ))
             )}
           </aside>
@@ -560,9 +561,8 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                     <div className="messages-label">Contacts</div>
                     <div className="messages-contact-list" data-messages-contacts-picker>
                       {filteredContacts.map(item => (
-                        <button
+                        <OpenArea
                           key={item.id}
-                          type="button"
                           className="messages-contact-item"
                           data-contact-number={item.number}
                           onClick={() => {
@@ -572,7 +572,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                         >
                           <span>{item.name}</span>
                           <span className="messages-time">{formatPeer(item.number)}</span>
-                        </button>
+                        </OpenArea>
                       ))}
                     </div>
                   </div>
@@ -602,20 +602,19 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                 {dictationBanner}
 
                 <div className="messages-compose-actions">
-                  <button
+                  <ToolbarButton
                     ref={composeMicRef}
-                    type="button"
                     className={`messages-btn messages-mic-btn${dictation.phase === "idle" ? "" : " active"}`}
                     data-action="messages-compose-mic"
                     data-dictation-phase={dictation.phase}
-                    aria-label={micLabel}
+                    label={micLabel}
                     aria-pressed={dictation.phase === "listening"}
                     aria-busy={dictation.phase === "transcribing" || undefined}
                     disabled={sending}
                     onClick={() => toggleFieldDictation(composeBodyRef.current, composeBody.length)}
                   >
                     <Icon name={dictation.phase === "listening" ? "stop" : "mic"} />
-                  </button>
+                  </ToolbarButton>
                   <button
                     type="button"
                     className="messages-btn messages-btn-primary"
@@ -718,20 +717,19 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                         setReplyText(e.target.value)
                       }}
                     />
-                    <button
+                    <ToolbarButton
                       ref={replyMicRef}
-                      type="button"
                       className={`messages-btn messages-mic-btn${dictation.phase === "idle" ? "" : " active"}`}
                       data-action="messages-reply-mic"
                       data-dictation-phase={dictation.phase}
-                      aria-label={micLabel}
+                      label={micLabel}
                       aria-pressed={dictation.phase === "listening"}
                       aria-busy={dictation.phase === "transcribing" || undefined}
                       disabled={sending}
                       onClick={() => toggleFieldDictation(replyInputRef.current, replyText.length)}
                     >
                       <Icon name={dictation.phase === "listening" ? "stop" : "mic"} />
-                    </button>
+                    </ToolbarButton>
                     <button
                       type="submit"
                       className="messages-btn messages-btn-primary"

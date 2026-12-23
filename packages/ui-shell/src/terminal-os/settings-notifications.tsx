@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Notifications (lazy-loaded chunk): per-App and per-agent-kind notification delivery switches (Allow, Banner, Sound).
+import { Switch } from "../design-system/Switch.js"
 import { memo, useMemo } from "react"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
@@ -59,9 +60,7 @@ function NotificationSwitchRow({
   return (
     <label className="settings-notif-switch-row" data-disabled={disabled ? "true" : undefined}>
       <span>{label}</span>
-      <input
-        type="checkbox"
-        role="switch"
+      <Switch
         className="device-switch"
         aria-label={`${controlName}: ${label}`}
         data-rule-toggle={toggle}

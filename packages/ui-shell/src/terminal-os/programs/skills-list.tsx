@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The rows of one scope: grouped by package, each with the state the kernel resolved and one menu of what can be done to it.
+import { OpenArea } from "../../design-system/OpenArea.js"
 import { memo, useMemo } from "react"
 import { skillGroups, providerLabel, type NativeSkillEntry, type SkillCatalogAction, type SkillCatalogView, type SkillProjection, type SkillScope, type SkillSelection, type SkillState } from "@chariox/terminal-domain"
 
@@ -53,10 +54,10 @@ const SkillRow = memo(function SkillRow({ projection, scope, other, actions }: {
     { label: "Remove", danger: true, choose: () => change([{ action: "remove", skill_id: skill.id }]) },
   ] : []
   return <li className="skills-row" data-skill-id={skill.id} data-skill-state={projection.effective_state}>
-    <ActionControl action="skills.view"><button type="button" className="skills-row-main" onClick={event => {event.currentTarget.focus(); actions.inspect(skill.id)}}>
+    <ActionControl action="skills.view"><OpenArea className="skills-row-main" onClick={event => {event.currentTarget.focus(); actions.inspect(skill.id)}}>
       <strong>${skill.name}</strong>
       <span className="skills-note">{skill.short_description ?? skill.description}</span>
-    </button></ActionControl>
+    </OpenArea></ActionControl>
     {editable ? <StateSelect label={`State of ${skill.name}`} value={shown} inherited={own === null} disabled={actions.disabled}
       set={state => change([{ action: "set_state", skill_id: skill.id, state }])} /> : <span />}
     <ActionMenu label={`Actions for ${skill.name}`} disabled={actions.disabled} groups={[[{ label: "Details", choose: () => actions.inspect(skill.id) }, ...ownItems]]} />
@@ -145,7 +146,7 @@ export const ProviderList = memo(function ProviderList({ entries, inspect, impor
 
 const NativeRow = memo(function NativeRow({ entry, selection, inspect, importEntry }: { readonly entry: NativeSkillEntry; readonly selection: Extract<SkillSelection, { source: "native" }>; readonly inspect: (selection: SkillSelection) => void; readonly importEntry: (selection: Extract<SkillSelection, { source: "native" }>) => void }) {
   return <li className="skills-row" data-native-skill={selection.entry_id}>
-    <ActionControl action="skills.view"><button type="button" className="skills-row-main" onClick={event => {event.currentTarget.focus(); inspect(selection)}}><strong>${selection.name}</strong><span className="skills-note">{entry.description}</span></button></ActionControl>
+    <ActionControl action="skills.view"><OpenArea className="skills-row-main" onClick={event => {event.currentTarget.focus(); inspect(selection)}}><strong>${selection.name}</strong><span className="skills-note">{entry.description}</span></OpenArea></ActionControl>
     <span className="skills-state-text">{exposureText[entry.exposure]}</span>
     <ActionMenu label={`Actions for ${selection.name}`} groups={[[{ label: "Details", choose: () => inspect(selection) }, { label: "Import to Chariox", choose: () => importEntry(selection) }]]} />
   </li>

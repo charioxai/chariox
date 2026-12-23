@@ -3,6 +3,7 @@
 // Pick from screen (row 928 + phone B3a): while picking, the Settings window steps aside so the person can outline and pick any part of the UI
 // underneath on desktop or phone. Completing the pick on click (while the pick layer still owns the viewport) consumes touch tap clicks
 // before Settings restores, preventing tap-through; Esc or Cancel on phone brings Settings back unchanged.
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type MouseEvent, type PointerEvent } from "react"
 import { createPortal } from "react-dom"
 import { lookKit, type Token } from "@chariox/terminal-os-model"
@@ -111,7 +112,7 @@ export const PickFromScreen = memo(function PickFromScreen({ phone: phoneProp = 
       </> : null}
       {phone ? <div className="customize-pick-bar" data-pick-bar role="status" onPointerDown={event => event.stopPropagation()}>
         <span>Tap a part to change</span>
-        <button type="button" className="button-secondary" data-action="pick-cancel" onClick={onCancel}>Cancel</button>
+        <ActionButton kind="secondary" data-action="pick-cancel" onClick={onCancel}>Cancel</ActionButton>
       </div> : null}
     </>, root) : null}
   </>

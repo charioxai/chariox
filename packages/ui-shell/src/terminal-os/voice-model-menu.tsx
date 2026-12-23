@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // First-use voice setup menu anchored above the Prompt bar mute control, mirroring DictationModelMenu.
+import { NavRowButton } from "../design-system/NavRowButton.js"
 import { memo, useEffect, useRef, useState } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import { followVoiceModel, type KernelVoice, type VoiceModelView } from "@chariox/terminal-domain/voice"
@@ -75,9 +76,8 @@ export const VoiceModelMenu = memo(function VoiceModelMenu({ voice, kernelId, cl
     <DictationMenu trigger={trigger} label="Voice setup" close={close} busy={view.kind === "checking" || view.kind === "downloading"}>
       {view.kind === "downloading" ? <p className="menu-status-note" role="status">Downloading local voice {view.percent}%</p> : null}
       {view.kind !== "downloading" ? <>
-        {localSupported ? <button
-          type="button"
-          className="nav-row nav-row-primary"
+        {localSupported ? <NavRowButton
+          className="nav-row-primary"
           role="menuitem"
           data-action="download-voice-model"
           disabled={sizeBytes === null || view.kind === "checking"}
@@ -90,10 +90,9 @@ export const VoiceModelMenu = memo(function VoiceModelMenu({ voice, kernelId, cl
           }}
         >
           <span>Download local voice{sizeLabel}</span>
-        </button> : null}
-        <button
-          type="button"
-          className="nav-row nav-row-primary"
+        </NavRowButton> : null}
+        <NavRowButton
+          className="nav-row-primary"
           role="menuitem"
           data-action="voice-settings"
           onClick={() => {
@@ -102,11 +101,11 @@ export const VoiceModelMenu = memo(function VoiceModelMenu({ voice, kernelId, cl
           }}
         >
           <span>Voice settings</span>
-        </button>
+        </NavRowButton>
       </> : null}
-      <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="close-voice-model" onClick={close}>
+      <NavRowButton className="nav-row-primary" role="menuitem" data-action="close-voice-model" onClick={close}>
         <span>{view.kind === "downloading" ? "Hide" : "Not now"}</span>
-      </button>
+      </NavRowButton>
     </DictationMenu>
   )
 })

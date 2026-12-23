@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { SearchInput } from "../design-system/SearchInput.js"
 import { useAppVisibility } from "./data/use-messages-unread.js"
 // The Apps tile's sheet: everything on the selected machine, as the Desktop's tiles: the built-in apps, then the Chariox Apps
 // installed on that machine. The search field on top filters by name as the person types. A tile opens its app the
@@ -93,7 +94,7 @@ export const AppsLauncher = memo(function AppsLauncher({ kernel, kept, badges, o
   const openInstalled = useCallback((app: MachineAppEntry) => onClose({ kernelId: app.kernelId, installationId: app.installationId, name: app.name }), [onClose])
   const menuId = menu ? dockMenuId(menu) : null
   return <Overlay label="Apps" className="shortcut-sheet apps-launcher-sheet" layer="apps-launcher" deferFocus={compact ? "after-transition" : false} onClose={() => { if (!menu && !modalOpen) onClose(null) }}>
-    <label className="command-search"><Icon name="search" /><input data-autofocus type="search" aria-label="Search apps" placeholder="Search apps" value={query} onInput={event => setQuery(event.currentTarget.value)} /></label>
+    <label className="command-search"><Icon name="search" /><SearchInput data-autofocus aria-label="Search apps" placeholder="Search apps" value={query} onInput={event => setQuery(event.currentTarget.value)} /></label>
     <div ref={grid} className="desktop-icon-grid apps-launcher-grid" aria-label="Apps">
       {builtins.map(app => <div key={app.id} className="desktop-tile desktop-app-tile desktop-builtin-tile" data-launcher-builtin={app.id} data-kept={app.id === settingsApp.id || kept.includes(app.id)} role="button" tabIndex={0} aria-label={`Open ${tileLabel(app, badges[app.id] ?? 0, false, app.shortLabel ?? app.label)}`}
         onClick={() => choose(app)}

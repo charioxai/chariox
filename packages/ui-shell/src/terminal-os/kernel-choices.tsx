@@ -1,5 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { MenuChoice } from "../design-system/MenuChoice.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
+import { TextField } from "../design-system/TextField.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { MachineContributionsContext } from "./machine-contributions.js"
 import { PhoneSheet } from "./phone-sheet.js"
 import { memo, useContext, useEffect, useRef, useState } from "react"
@@ -66,24 +70,24 @@ export const KernelRows = memo(function KernelRows({ kernels, selected, choose, 
       const isEditing = editing === kernel.id
       const canChoose = kernel.availability.listed || (allowOutdated && outdated)
       return <div key={kernel.id} className={`nav-row-action settings-kernel${selected === kernel.id ? " selected" : ""}${rename ? " machine-rename-row" : ""}`} data-settings-kernel={kernel.id} data-kernel-needs-update={outdated ? "true" : undefined} data-machine-rename={isEditing ? kernel.id : undefined}>
-        <ActionControl action="kernel.select"><button type="button" role="menuitemradio" aria-checked={selected === kernel.id} disabled={!canChoose} data-value={kernel.id} tabIndex={isEditing ? -1 : 0} aria-hidden={isEditing ? true : undefined} className={`agent-option-choice${selected === kernel.id ? " selected" : ""}`} onClick={() => choose(kernel.id)}>{contents}</button></ActionControl>
-        {rename ? <ActionControl action="machine.action"><button type="button" className="nav-row-trailing-action machine-row-edit" role="menuitem" data-action="edit-machine-name" data-machine-edit={kernel.id} aria-label={`Edit name of ${kernel.name}`} data-tooltip={`Rename ${kernel.name}`} tabIndex={isEditing ? -1 : 0} aria-hidden={isEditing ? true : undefined} onClick={() => setEditing(kernel.id)}><Icon name="edit" /></button></ActionControl> : null}
+        <ActionControl action="kernel.select"><MenuChoice role="menuitemradio" aria-checked={selected === kernel.id} disabled={!canChoose} data-value={kernel.id} tabIndex={isEditing ? -1 : 0} aria-hidden={isEditing ? true : undefined} className={`${selected === kernel.id ? " selected" : ""}`} onClick={() => choose(kernel.id)}>{contents}</MenuChoice></ActionControl>
+        {rename ? <ActionControl action="machine.action"><ToolbarButton className="nav-row-trailing-action machine-row-edit" role="menuitem" data-action="edit-machine-name" data-machine-edit={kernel.id} label={`Edit name of ${kernel.name}`} data-tooltip={`Rename ${kernel.name}`} tabIndex={isEditing ? -1 : 0} aria-hidden={isEditing ? true : undefined} onClick={() => setEditing(kernel.id)}><Icon name="edit" /></ToolbarButton></ActionControl> : null}
         {isEditing ? <form className="room-name-form" onSubmit={event => {
           event.preventDefault()
           const next = (event.currentTarget.elements.namedItem("name") as HTMLInputElement).value.trim()
           if (!next || busy) return
           setBusy(true)
           void rename!(kernel.id, next).then(saved => { setBusy(false); if (saved) setEditing(null) })
-        }}><input className="ui-input ui-input-compact" name="name" defaultValue={kernel.name} aria-label={`Machine name for ${kernel.name}`} maxLength={80} autoFocus disabled={busy} /></form> : null}
+        }}><TextField compact name="name" defaultValue={kernel.name} aria-label={`Machine name for ${kernel.name}`} maxLength={80} autoFocus disabled={busy} /></form> : null}
         {restart ? <KernelRestartButton kernel={kernel} restart={restart} /> : null}
-        {forget ? <ActionControl action="kernel.remove"><button type="button" className="nav-row-trailing-action" role="menuitem" aria-label={`Unlink ${kernel.name}`} title={`Unlink ${kernel.name}`} disabled={removing.includes(kernel.id)} onClick={() => setUnlinking(kernel)}><Icon name="trash" /></button></ActionControl> : null}
+        {forget ? <ActionControl action="kernel.remove"><ToolbarButton className="nav-row-trailing-action" role="menuitem" label={`Unlink ${kernel.name}`} title={`Unlink ${kernel.name}`} disabled={removing.includes(kernel.id)} onClick={() => setUnlinking(kernel)}><Icon name="trash" /></ToolbarButton></ActionControl> : null}
       </div>
     }
     return <div key={kernel.id} className="status-row settings-kernel settings-kernel-management-row" data-settings-kernel={kernel.id}>
       {contents}
       <span className="status-row-actions">
         {restart ? <KernelRestartButton kernel={kernel} restart={restart} /> : null}
-        {forget ? <ActionControl action="kernel.remove"><button type="button" className="button-danger" aria-label={`Unlink ${kernel.name}`} disabled={removing.includes(kernel.id)} onClick={() => setUnlinking(kernel)}>Unlink</button></ActionControl> : null}
+        {forget ? <ActionControl action="kernel.remove"><ActionButton kind="danger" aria-label={`Unlink ${kernel.name}`} disabled={removing.includes(kernel.id)} onClick={() => setUnlinking(kernel)}>Unlink</ActionButton></ActionControl> : null}
       </span>
     </div>
   })
@@ -93,7 +97,7 @@ export const KernelRows = memo(function KernelRows({ kernels, selected, choose, 
     {unlinking ? <Overlay label="Confirm unlink" className="app-popup" layer="app-popup-layer" host={confirmationHost.current ?? undefined} deferFocus={compact ? "after-transition" : false} onClose={() => setUnlinking(null)}>
       <div className="app-popup-body">
         <p>Unlink {unlinking.name}? Access from this account will end. You will need to link it again to reconnect.</p>
-        <div className="dialog-actions"><ActionControl action="kernel.remove"><button type="button" className="button-secondary" data-action="cancel-unlink-kernel" onClick={() => setUnlinking(null)}>Cancel</button></ActionControl><ActionControl action="kernel.remove"><button type="button" className="button-danger" data-solid="true" data-action="confirm-unlink-kernel" onClick={() => { const kernel = unlinking; setUnlinking(null); void remove(kernel) }}>Unlink</button></ActionControl></div>
+        <div className="dialog-actions"><ActionControl action="kernel.remove"><ActionButton kind="secondary" data-action="cancel-unlink-kernel" onClick={() => setUnlinking(null)}>Cancel</ActionButton></ActionControl><ActionControl action="kernel.remove"><ActionButton kind="danger" data-solid="true" data-action="confirm-unlink-kernel" onClick={() => { const kernel = unlinking; setUnlinking(null); void remove(kernel) }}>Unlink</ActionButton></ActionControl></div>
       </div>
     </Overlay> : null}
   </>
@@ -108,5 +112,5 @@ export const KernelChooser = memo(function KernelChooser({ anchor, kernels: inve
   useChoiceMenu(anchor, panel, close, kernels)
   useFastTouchTap(panel, compact, ".agent-option-choice", ".provider-menu, .agent-option-choices")
   const host = anchor.closest<HTMLElement>(".shell-overlay") ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
-  return createPortal(<div ref={panel} data-new-room-choices className="provider-menu agent-option-submenu" role="menu" aria-label="Choose machine" tabIndex={-1}><PhoneSheet back={close} opener={anchor} deferFocus={compact} /><div className="agent-option-choices"><KernelRows kernels={kernels} selected={selected} choose={id => { choose(id); anchor.focus() }} forget={forget} note={note} badge={badge} rename={rename} allowOutdated={allowOutdated} />{create ? <><hr /><button type="button" role="menuitem" className="agent-option-choice" data-action="new-managed-machine" onClick={() => { close(); create() }}><Icon name="plus" /><span className="kernel-choice-name"><span>New managed machine…</span><small>{setupDescription}</small></span></button></> : null}</div></div>, host)
+  return createPortal(<div ref={panel} data-new-room-choices className="provider-menu agent-option-submenu" role="menu" aria-label="Choose machine" tabIndex={-1}><PhoneSheet back={close} opener={anchor} deferFocus={compact} /><div className="agent-option-choices"><KernelRows kernels={kernels} selected={selected} choose={id => { choose(id); anchor.focus() }} forget={forget} note={note} badge={badge} rename={rename} allowOutdated={allowOutdated} />{create ? <><hr /><MenuChoice role="menuitem" data-action="new-managed-machine" onClick={() => { close(); create() }}><Icon name="plus" /><span className="kernel-choice-name"><span>New managed machine…</span><small>{setupDescription}</small></span></MenuChoice></> : null}</div></div>, host)
 })

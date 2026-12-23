@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { IconMoon, IconPlane } from "@tabler/icons-react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
@@ -357,7 +358,7 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
         renderCard={({ onRead, pending }) => (
           <div key={vault.key} className="phone-vault-request" role="status">
             <span>{runtimeCardCopy.vault_unlock.phone_locked}</span>
-            <button type="button" className="button-inverted" data-action="phone-unlock-vault" disabled={pending} onClick={onRead}>{runtimeCardCopy.vault_unlock.phone_unlock}</button>
+            <ActionButton kind="inverted" data-action="phone-unlock-vault" disabled={pending} onClick={onRead}>{runtimeCardCopy.vault_unlock.phone_unlock}</ActionButton>
           </div>
         )} />
     ) : null}

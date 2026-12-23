@@ -1,5 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { Checkbox } from "../../design-system/Checkbox.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
+import { TextField } from "../../design-system/TextField.js"
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { ServiceSection } from "../service-section.js"
 // NC-13 / NC-18: making or changing a source. A utility agent in a Room of its own on the chosen machine
 // writes the watcher with the chariox.watcher tools; the left side is that conversation, the right
@@ -112,11 +116,11 @@ export const SourcePrompt = memo(function SourcePrompt({ navigator, outline, sta
   return <div ref={root} className="center-create" role="tabpanel" data-source-create>
     <h2>What do you want to watch?</h2>
     <div className="prompt-box center-prompt"><textarea className="prompt-composer" data-create-prompt rows={2} placeholder="Describe it in your own words…" value={text} onChange={event => setText(event.currentTarget.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void begin() } }} />
-      <span className="prompt-toolbar"><ActionControl action="notifications.source"><button type="button" className="send-button" data-action="create-send" aria-label="Start" disabled={!text.trim() || unready !== null || progress === "Starting…"} onClick={() => void begin()}><Icon name="send" /></button></ActionControl></span></div>
+      <span className="prompt-toolbar"><ActionControl action="notifications.source"><ToolbarButton className="send-button" data-action="create-send" label="Start" disabled={!text.trim() || unready !== null || progress === "Starting…"} onClick={() => void begin()}><Icon name="send" /></ToolbarButton></ActionControl></span></div>
     {kernel ? <span className="center-runs-on">Runs on <FilesKernelPicker kernels={kernels} selected={kernel} choose={setChosen} label={`Runs on ${kernel.name}`} /></span> : null}
     {progress ?? unready ? <p className="center-text workflow-settings-muted" data-create-status>{progress ?? unready}</p> : null}
     <div className="center-examples">{sourceExamples.map(([icon, title, prompt]) => <ActionControl key={title} action="notifications.source"><button type="button" className="center-example" data-example={title} onClick={() => setText(prompt)}><Icon name={icon} /><strong>{title}</strong><small>{prompt}</small></button></ActionControl>)}</div>
-    <ActionControl action="notifications.source"><button type="button" className="button-secondary" data-action="create-cancel" onClick={cancel}>Back to sources</button></ActionControl>
+    <ActionControl action="notifications.source"><ActionButton kind="secondary" data-action="create-cancel" onClick={cancel}>Back to sources</ActionButton></ActionControl>
   </div>
 })
 
@@ -206,12 +210,12 @@ export const SourceBuild = memo(function SourceBuild({ navigator, outline, inven
   })
   // A new source can be thrown away with its Room; a source being changed keeps both.
   const leave = building.watcherId
-    ? <ActionControl action="notifications.source"><button type="button" className="button-secondary" data-action="create-back" disabled={busy} onClick={done}>Back to sources</button></ActionControl>
-    : <ActionControl action="notifications.source"><button type="button" className="button-secondary" data-action="create-discard" disabled={busy} onClick={() => void discard()}>Discard</button></ActionControl>
+    ? <ActionControl action="notifications.source"><ActionButton kind="secondary" data-action="create-back" disabled={busy} onClick={done}>Back to sources</ActionButton></ActionControl>
+    : <ActionControl action="notifications.source"><ActionButton kind="secondary" data-action="create-discard" disabled={busy} onClick={() => void discard()}>Discard</ActionButton></ActionControl>
   return <div ref={root} className="center-build" role="tabpanel" data-source-build>
     <section className="center-talk" aria-label="Conversation">
       {session ? <BuilderTalk session={session} agentId={building.agentId} /> : null}
-      <div className="prompt-box center-prompt"><textarea className="prompt-composer" data-change-prompt rows={1} placeholder="Change it: “only on weekdays”, “check less often”…" value={change} onChange={event => setChange(event.currentTarget.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void say() } }} /><span className="prompt-toolbar"><ActionControl action="notifications.source"><button type="button" className="send-button" aria-label="Send" disabled={!change.trim()} onClick={() => void say()}><Icon name="send" /></button></ActionControl></span></div>
+      <div className="prompt-box center-prompt"><textarea className="prompt-composer" data-change-prompt rows={1} placeholder="Change it: “only on weekdays”, “check less often”…" value={change} onChange={event => setChange(event.currentTarget.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void say() } }} /><span className="prompt-toolbar"><ActionControl action="notifications.source"><ToolbarButton className="send-button" label="Send" disabled={!change.trim()} onClick={() => void say()}><Icon name="send" /></ToolbarButton></ActionControl></span></div>
     </section>
     <ServiceSection label="Preview"><section className="center-preview" aria-label="Preview" data-source-preview>
       {watcher && dry ? <>
@@ -219,11 +223,11 @@ export const SourceBuild = memo(function SourceBuild({ navigator, outline, inven
         <section className="workflow-settings-section"><header><span>Current reading</span></header><p className="center-text" data-reading>{dry.reading ?? watcher.reading ?? "Nothing to read yet"}</p></section>
         <section className="workflow-settings-section"><header><span>{dry.history ? dry.events.length === 0 ? "Would not have fired in the last 24 hours" : `Would have fired ${dry.events.length === 1 ? "once" : `${dry.events.length} times`} in the last 24 hours` : "Last 24 hours"}</span></header>
           <ol className="center-dry" data-dry-run>{dry.history ? null : <li>What it watches keeps no history, so it can only be read as it is now.</li>}{dry.events.map((event, index) => <li key={index}>{event.text}</li>)}{!dry.history && dry.events.length === 0 ? <li>Now it would not fire.</li> : null}</ol></section>
-        <section className="workflow-settings-section"><header><span>Name</span></header><input className="ui-input" data-create-name aria-label="Name" value={name ?? watcher.manifest.name} onChange={event => setName(event.currentTarget.value)} /></section>
+        <section className="workflow-settings-section"><header><span>Name</span></header><TextField data-create-name aria-label="Name" value={name ?? watcher.manifest.name} onChange={event => setName(event.currentTarget.value)} /></section>
         <section className="workflow-settings-section"><header><span>Who should hear about it?</span></header>
-          {people.length === 0 ? <p className="center-text workflow-settings-muted">No agents on {machine} yet.</p> : people.map(person => <label key={person.agentId} className="workflow-inspector-check"><input type="checkbox" data-hear={person.agentId} checked={hear.has(person.agentId)} onChange={event => { const checked = event.currentTarget.checked; const next = new Set(hear); if (checked) next.add(person.agentId); else next.delete(person.agentId); setPicked(next) }} /><span>{person.name}</span><small className="workflow-settings-muted">{person.where}</small></label>)}
+          {people.length === 0 ? <p className="center-text workflow-settings-muted">No agents on {machine} yet.</p> : people.map(person => <label key={person.agentId} className="workflow-inspector-check"><Checkbox data-hear={person.agentId} checked={hear.has(person.agentId)} onChange={event => { const checked = event.currentTarget.checked; const next = new Set(hear); if (checked) next.add(person.agentId); else next.delete(person.agentId); setPicked(next) }} /><span>{person.name}</span><small className="workflow-settings-muted">{person.where}</small></label>)}
         </section>
-        <div className="workflow-settings-actions">{leave}<ActionControl action="notifications.source"><button type="button" className="button-inverted" data-action="create-accept" disabled={busy} onClick={() => void turnOn(watcher)}>{watcher.state === "active" ? "Keep it" : "Turn on"}</button></ActionControl></div>
+        <div className="workflow-settings-actions">{leave}<ActionControl action="notifications.source"><ActionButton kind="inverted" data-action="create-accept" disabled={busy} onClick={() => void turnOn(watcher)}>{watcher.state === "active" ? "Keep it" : "Turn on"}</ActionButton></ActionControl></div>
       </> : <div className="placeholder-view"><Icon name="search" /><h2>Building your source</h2><p>The preview shows what it reads and when it would have fired.</p>
         <div className="workflow-settings-actions">{leave}</div></div>}
     </section></ServiceSection>

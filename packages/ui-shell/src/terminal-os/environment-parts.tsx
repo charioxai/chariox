@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The pieces of the Environment window's sections: a row of the grid, the in-place rows that add a Secret or a file, and a text field that saves when it loses the focus.
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
+import { TextField } from "../design-system/TextField.js"
+import { SelectField } from "../design-system/SelectField.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState, type ReactNode } from "react"
 
 import type { EnvironmentProposal, VaultEntry } from "@chariox/terminal-domain"
@@ -17,7 +21,7 @@ export const EnvironmentSection = memo(function EnvironmentSection({ label, acti
 })
 
 export const RemoveButton = memo(function RemoveButton({ name, remove, disabled }: { readonly name: string; readonly remove: () => void; readonly disabled?: boolean }) {
-  return <span className="env-cell-remove"><ActionControl action="environment.entry"><button type="button" className="window-action" aria-label={`Remove ${name}`} data-tooltip="Remove" data-tooltip-placement="bottom" disabled={disabled} onClick={remove}><Icon name="close" /></button></ActionControl></span>
+  return <span className="env-cell-remove"><ActionControl action="environment.entry"><ToolbarButton className="window-action" label={`Remove ${name}`} data-tooltip="Remove" data-tooltip-placement="bottom" disabled={disabled} onClick={remove}><Icon name="close" /></ToolbarButton></ActionControl></span>
 })
 
 /** Only a problem takes the warning colour. `importHere` puts the icon that brings the entry from another machine right after the status. */
@@ -27,7 +31,7 @@ export const EnvironmentRow = memo(function EnvironmentRow({ name, size, status,
   return <div className="env-row" role="listitem">
     <span className="env-cell-name">{name}{size ? <span className="env-size">{size}</span> : null}</span>
     <span className={`env-cell-status${missing ? " env-missing" : ""}`}>{status}
-      {importHere ? <ActionControl action="environment.entry"><button type="button" className="window-action env-import" aria-label={`Import ${name} here`} data-tooltip="Import here" data-tooltip-placement="bottom" onClick={importHere}><Icon name="logout" /></button></ActionControl> : null}
+      {importHere ? <ActionControl action="environment.entry"><ToolbarButton className="window-action env-import" label={`Import ${name} here`} data-tooltip="Import here" data-tooltip-placement="bottom" onClick={importHere}><Icon name="logout" /></ToolbarButton></ActionControl> : null}
     </span>
     {remove ? <RemoveButton name={name} remove={remove} disabled={disabled} /> : null}
   </div>
@@ -39,9 +43,9 @@ export const ProposalRow = memo(function ProposalRow({ proposal, accept, dismiss
   return <div className="env-row env-proposal" role="listitem" title={proposal.evidence.excerpt}>
     <span className={`env-cell-name${line ? " env-proposal-line" : ""}`}>{sign} {proposal.text}</span>
     <span className="env-cell-status">Proposed · {proposal.evidence.path}
-      <ActionControl action="environment.proposal"><button type="button" className="window-action env-import" aria-label={`Accept ${proposal.text}`} data-tooltip="Accept" data-tooltip-placement="bottom" disabled={disabled} onClick={accept}><Icon name="check" /></button></ActionControl>
+      <ActionControl action="environment.proposal"><ToolbarButton className="window-action env-import" label={`Accept ${proposal.text}`} data-tooltip="Accept" data-tooltip-placement="bottom" disabled={disabled} onClick={accept}><Icon name="check" /></ToolbarButton></ActionControl>
     </span>
-    <span className="env-cell-remove"><ActionControl action="environment.proposal"><button type="button" className="window-action" aria-label={`Dismiss ${proposal.text}`} data-tooltip="Dismiss" data-tooltip-placement="bottom" disabled={disabled} onClick={dismiss}><Icon name="close" /></button></ActionControl></span>
+    <span className="env-cell-remove"><ActionControl action="environment.proposal"><ToolbarButton className="window-action" label={`Dismiss ${proposal.text}`} data-tooltip="Dismiss" data-tooltip-placement="bottom" disabled={disabled} onClick={dismiss}><Icon name="close" /></ToolbarButton></ActionControl></span>
   </div>
 })
 
@@ -51,7 +55,7 @@ export const EnvironmentEmpty = memo(function EnvironmentEmpty({ project, drafti
 }) {
   return <div className="env-empty" aria-label="No Environment">
     <span className="env-empty-line">{drafting ? "Drafting with agent" : `No Environment for ${project} yet.`}</span>
-    <ActionControl action="environment.operation"><button type="button" className="button-secondary" disabled={disabled} onClick={drafting ? stop : draft}>{drafting ? "Stop" : "Draft with agent"}</button></ActionControl>
+    <ActionControl action="environment.operation"><ActionButton kind="secondary" disabled={disabled} onClick={drafting ? stop : draft}>{drafting ? "Stop" : "Draft with agent"}</ActionButton></ActionControl>
     {note && !drafting ? <span className="env-empty-note">{note}</span> : null}
   </div>
 })
@@ -98,13 +102,13 @@ export const AddSecretRow = memo(function AddSecretRow({ add, addFromVault, entr
     if (added) cancel()
   }
   return <form className="env-row env-add-row" aria-label="Add secret" onSubmit={event => { event.preventDefault(); void submit() }} onKeyDown={cancelOnEscape(cancel)}>
-    <span className="env-cell-name"><input className="ui-input ui-input-compact" aria-label="Secret name" placeholder="Name" autoFocus spellCheck={false} autoComplete="off" value={name} readOnly={busy} onChange={event => setName(event.target.value)} /></span>
+    <span className="env-cell-name"><TextField compact aria-label="Secret name" placeholder="Name" autoFocus spellCheck={false} autoComplete="off" value={name} readOnly={busy} onChange={event => setName(event.target.value)} /></span>
     <span className="env-cell-status">
-      {entries.length > 0 ? <select className="ui-select ui-select-compact" aria-label="Vault entry" value={entryId} disabled={busy} onChange={event => setEntryId(event.target.value)}><option value="">Type a value</option>{entries.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select> : null}
-      {entryId ? null : <input className="ui-input ui-input-compact" ref={value} type="password" aria-label="Secret value" placeholder="Value" autoComplete="new-password" data-1p-ignore readOnly={busy} />}
-      <ActionControl action="environment.entry"><button type="submit" className="button-secondary button-compact" disabled={!valid || busy || disabled}>Add</button></ActionControl>
+      {entries.length > 0 ? <SelectField compact aria-label="Vault entry" value={entryId} disabled={busy} onChange={event => setEntryId(event.target.value)}><option value="">Type a value</option>{entries.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</SelectField> : null}
+      {entryId ? null : <TextField compact ref={value} type="password" aria-label="Secret value" placeholder="Value" autoComplete="new-password" data-1p-ignore readOnly={busy} />}
+      <ActionControl action="environment.entry"><ActionButton kind="secondary" compact type="submit" disabled={!valid || busy || disabled}>Add</ActionButton></ActionControl>
     </span>
-    <span className="env-cell-remove"><ActionControl action="environment.entry"><button type="button" className="window-action" aria-label="Cancel" data-tooltip="Cancel" data-tooltip-placement="bottom" onClick={cancel}><Icon name="close" /></button></ActionControl></span>
+    <span className="env-cell-remove"><ActionControl action="environment.entry"><ToolbarButton className="window-action" label="Cancel" data-tooltip="Cancel" data-tooltip-placement="bottom" onClick={cancel}><Icon name="close" /></ToolbarButton></ActionControl></span>
   </form>
 })
 
@@ -119,9 +123,9 @@ export const AddFileRow = memo(function AddFileRow({ add, cancel, disabled }: { 
     if (added) cancel()
   }
   return <form className="env-row env-add-row" aria-label="Add file" onSubmit={event => { event.preventDefault(); void submit() }} onKeyDown={cancelOnEscape(cancel)}>
-    <span className="env-cell-name"><input className="ui-input ui-input-compact" aria-label="File path" placeholder="Path" autoFocus spellCheck={false} autoComplete="off" value={path} readOnly={busy} onChange={event => setPath(event.target.value)} /></span>
-    <span className="env-cell-status"><ActionControl action="environment.entry"><button type="submit" className="button-secondary button-compact" disabled={!valid || busy || disabled}>Add</button></ActionControl></span>
-    <span className="env-cell-remove"><ActionControl action="environment.entry"><button type="button" className="window-action" aria-label="Cancel" data-tooltip="Cancel" data-tooltip-placement="bottom" onClick={cancel}><Icon name="close" /></button></ActionControl></span>
+    <span className="env-cell-name"><TextField compact aria-label="File path" placeholder="Path" autoFocus spellCheck={false} autoComplete="off" value={path} readOnly={busy} onChange={event => setPath(event.target.value)} /></span>
+    <span className="env-cell-status"><ActionControl action="environment.entry"><ActionButton kind="secondary" compact type="submit" disabled={!valid || busy || disabled}>Add</ActionButton></ActionControl></span>
+    <span className="env-cell-remove"><ActionControl action="environment.entry"><ToolbarButton className="window-action" label="Cancel" data-tooltip="Cancel" data-tooltip-placement="bottom" onClick={cancel}><Icon name="close" /></ToolbarButton></ActionControl></span>
   </form>
 })
 

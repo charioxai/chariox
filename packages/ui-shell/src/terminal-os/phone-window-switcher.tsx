@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { OpenArea } from "../design-system/OpenArea.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
 import { activeTabForFrame, visibleDeskWindows, type Desk, type WindowTab } from "@chariox/terminal-os-model"
@@ -271,7 +272,7 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
             </header>
             <div className="phone-card-screen">
               <div className="phone-card-preview" inert aria-hidden="true"><Icon name={windowIcon(tab)} /><div data-preview-window={win.id} /></div>
-              <ActionControl action="window.focus"><button type="button" className="phone-card-open" data-autofocus={win.id === desk.focusedWindowId || undefined} data-reveal-window={win.id} aria-label={detail ? `${title}, ${detail}` : title} aria-current={win.id === selected || undefined}
+              <ActionControl action="window.focus"><OpenArea className="phone-card-open" data-autofocus={win.id === desk.focusedWindowId || undefined} data-reveal-window={win.id} aria-label={detail ? `${title}, ${detail}` : title} aria-current={win.id === selected || undefined}
                 onClick={event => chooseCard(win.id, tab.id, event.currentTarget.closest<HTMLElement>("[data-phone-card]"))}
                 onKeyDown={event => { if (event.key === "Delete" || event.key === "Backspace") { event.preventDefault(); closeWindow(win.id) } }} /></ActionControl>
             </div>

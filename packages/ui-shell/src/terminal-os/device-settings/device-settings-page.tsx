@@ -3,6 +3,7 @@
 // Lazy-loaded Phone Settings detail dispatcher (row 1041).
 // Implements Debian / GNOME Mobile's 9 settings sections in Chariox patterns without adding bytes to the initial bundle.
 // Wi-Fi pages (including join/password/details/forget) are owned by row 1040 (c#1051) and plugged in via `renderWifi`.
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useRef, type ReactNode } from "react"
 import type { DeviceArea, DeviceAvailability } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
@@ -54,7 +55,7 @@ const AreaUnavailable = memo(function AreaUnavailable({ title, reason, onRetry }
       <h2 className="settings-window-title" data-owner-view-row>{title}</h2>
       <div className="status-row settings-kernel">
         <span className="settings-kernel-name">{reason}</span>
-        <button type="button" className="button-secondary" data-action="device-area-retry" onClick={onRetry}>Try again</button>
+        <ActionButton kind="secondary" data-action="device-area-retry" onClick={onRetry}>Try again</ActionButton>
       </div>
     </div>
   )
@@ -69,7 +70,7 @@ const WifiServiceFallback = memo(function WifiServiceFallback({ availability, on
           <span>{availability?.state === "available" ? `Wi-Fi (${availability.service})` : "Wi-Fi"}</span>
           <small>Wi-Fi pages are provided by the Wi-Fi settings module (row 1040).</small>
         </span>
-        <button type="button" className="button-secondary" data-action="device-area-retry" onClick={onRetry}>Refresh</button>
+        <ActionButton kind="secondary" data-action="device-area-retry" onClick={onRetry}>Refresh</ActionButton>
       </div>
     </div>
   )
