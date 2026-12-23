@@ -493,13 +493,8 @@ impl KernelRuntimeState {
             .ok_or_else(|| refusal("call_not_ringing", "That call is not ringing."))?;
         // The person's instruction: the prompt this agent works on was the person's, sent while the call rang.
         let asked_while_ringing = self
-            .owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&agent.session, &agent.agent_id)
-            .is_some_and(|prompt| {
-                prompt.prompt_origin() == crate::session::PromptOrigin::Chariox
-                    && prompt.created_at_ms() >= call.started_at_ms
-            });
+            .person_asked_at(&agent.session, &agent.agent_id)
+            .is_some_and(|asked_at| asked_at >= call.started_at_ms);
         if !asked_while_ringing {
             return Err(refusal(
                 "call_answer_not_asked",

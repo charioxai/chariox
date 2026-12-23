@@ -36,6 +36,10 @@ pub struct KernelCommand {
     pub(crate) terminal_lifetime: Option<TerminalLifetime>,
     #[serde(skip)]
     pub(crate) same_computer: bool,
+    /// An agent on another of the owner's kernels sent this through its gateway, and whether that kernel vouches
+    /// that the person asked in the agent's current turn. `None`: not forwarded for an agent.
+    #[serde(skip)]
+    pub(crate) forwarded_for_agent: Option<bool>,
     pub session_id: Option<String>,
     pub attachment_id: Option<String>,
     pub agent_id: Option<String>,
@@ -147,6 +151,7 @@ impl KernelCommand {
             caller,
             terminal_lifetime: None,
             same_computer: false,
+            forwarded_for_agent: None,
             session_id: metadata.session_id,
             attachment_id: metadata.attachment_id,
             agent_id: metadata.agent_id,

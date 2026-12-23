@@ -43,6 +43,7 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "agent_deadline_v1",
             "outside_steer_events_v1",
             "framed_plaintext_v1",
+            "person_asked_v1",
             "provider_account_copy_v1",
             "provider_account_copy_pull_v1",
             "provider_account_copy_opencode_v1",

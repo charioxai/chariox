@@ -11,6 +11,8 @@ struct PhoneSurfaceRoom {
     app: Arc<Mutex<DaemonApp>>,
     router: CommandRouter,
     auth: String,
+    session_id: String,
+    agent_id: String,
 }
 
 fn setup_room(label: &str) -> PhoneSurfaceRoom {
@@ -38,6 +40,8 @@ fn setup_room(label: &str) -> PhoneSurfaceRoom {
     PhoneSurfaceRoom {
         _env: env,
         auth: run.runtime_mcp_auth_token().unwrap().to_string(),
+        session_id: session.id().to_string(),
+        agent_id: actor.id().to_string(),
         router: CommandRouter::with_interactive_capacity(Arc::clone(&app), 4),
         app,
     }
@@ -625,4 +629,164 @@ async fn leased_agent_room_run_command_routes_phone_surfaces_for_owner_and_forei
         "foreign worker must route through sudo check, not fall through to meta_command_request: {:?}",
         without_sudo.payload
     );
+}
+
+/// Row 1936: a call with words in every place that can hold them.
+async fn keep_a_call_with_words(room: &PhoneSurfaceRoom) {
+    let call: crate::local::CallSnapshot = serde_json::from_value(serde_json::json!({
+        "call_id": "call-1936", "direction": "incoming", "number": "+15550100142", "contact_name": "Mia Berg",
+        "state": { "phase": "ended", "reason": "remote_ended" },
+        "handler": { "kind": "agent", "session_id": "s", "agent_id": "a", "instruction": "WORDS in the handler" },
+        "audio": { "muted": false, "speaker": false },
+        "started_at_ms": 1_797_260_000_000_u64, "answered_at_ms": 1_797_260_002_000_u64, "ended_at_ms": 1_797_260_062_000_u64,
+        "audit": {
+            "instruction": "WORDS of the instruction", "voice_mode": "cascade", "voice_services": [],
+            "disclosure_played": true, "tools_used": [], "summary": "WORDS of the summary", "audio_kept": false,
+            "guidance": ["WORDS of the guidance"]
+        },
+    }))
+    .unwrap();
+    let line = crate::local::CallTranscriptLine {
+        seq: 1,
+        at_ms: 1_797_260_003_000,
+        speaker: crate::local::CallTranscriptSpeaker::Caller,
+        text: "WORDS of the caller".into(),
+        is_final: true,
+    };
+    let store = room.app.lock().await.durable_state_store();
+    store.save_call(&call, &[line]).unwrap();
+}
+
+/// The person writes to the Room's agent: its turn is theirs from now on.
+async fn the_person_asks(room: &PhoneSurfaceRoom, text: &str) {
+    let send = |request: LocalDaemonRequest| {
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            format!("person-{}", rand::random::<u64>()),
+            None,
+            None,
+            &request,
+        );
+        room.router.dispatch(command, request)
+    };
+    let attached = send(LocalDaemonRequest::AttachToSession(
+        crate::local::AttachToSessionRequest {
+            session_id: room.session_id.clone(),
+            client_id: "the-person".into(),
+            capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+        },
+    ))
+    .await
+    .unwrap();
+    let LocalDaemonResponse::SessionAttached { attachment } = attached else {
+        panic!("attached: {attached:?}");
+    };
+    let submitted = send(LocalDaemonRequest::SubmitPrompt(
+        crate::local::SubmitPromptRequest {
+            session_id: room.session_id.clone(),
+            attachment_id: attachment.id().to_string(),
+            target_agent_id: Some(room.agent_id.clone()),
+            prompt: text.into(),
+            attachments: Vec::new(),
+        },
+    ))
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            submitted,
+            LocalDaemonResponse::PromptSubmitted {
+                outcome: crate::session::PromptSubmissionOutcome::Started { .. },
+                ..
+            }
+        ),
+        "{submitted:?}"
+    );
+}
+
+#[tokio::test]
+async fn row_1936_an_agent_gets_the_words_of_a_call_only_when_the_person_asked_and_never_while_locked(
+) {
+    let room = setup_room("r1936-asked");
+    keep_a_call_with_words(&room).await;
+
+    // Nobody asked: the call is in the list, without a word of it, and reading it is refused.
+    let list = room.run_cmd("calls history").await;
+    assert!(list.ok, "{:?}", list.payload);
+    let text = list.payload.to_string();
+    assert!(
+        text.contains("Mia Berg") && text.contains("call-1936"),
+        "{text}"
+    );
+    assert!(!text.contains("WORDS"), "{text}");
+    let read = room.run_cmd("calls read call-1936").await;
+    let text = read.payload.to_string();
+    assert!(!read.ok && !text.contains("WORDS"), "{text}");
+    assert!(text.contains("the person's own question"), "{text}");
+
+    the_person_asks(&room, "What did Mia say?").await;
+    let read = room.run_cmd("calls read call-1936").await;
+    assert!(read.ok, "{:?}", read.payload);
+    let text = read.payload.to_string();
+    for words in ["WORDS of the caller", "WORDS of the summary"] {
+        assert!(text.contains(words), "{words}: {text}");
+    }
+    let list = room.run_cmd("calls history").await;
+    assert!(list.payload.to_string().contains("WORDS of the summary"));
+
+    // The same turn, the phone locked meanwhile: no words, no names, no times.
+    let device = room.router.runtime_state().device_services_arc();
+    device.set_shell_lock_for_test(true);
+    for command in ["calls read call-1936", "calls history"] {
+        let refused = room.run_cmd(command).await;
+        let text = refused.payload.to_string();
+        assert!(
+            !refused.ok && text.contains("The phone is locked"),
+            "{command}: {text}"
+        );
+        assert!(
+            !text.contains("WORDS") && !text.contains("Mia Berg"),
+            "{command}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn row_1936_an_agent_of_another_kernel_needs_its_kernels_word_that_the_person_asked() {
+    let room = setup_room("r1936-forwarded");
+    keep_a_call_with_words(&room).await;
+    let device = room.router.runtime_state().device_services_arc();
+    let read = |forwarded_for_agent: Option<bool>| {
+        let request = LocalDaemonRequest::Call(CallRequest {
+            command: CallCommand::Read {
+                call_id: "call-1936".into(),
+                after_seq: 0,
+            },
+        });
+        let mut command = crate::runtime::command::KernelCommand::from_local_request(
+            format!("forwarded-{}", rand::random::<u64>()),
+            None,
+            None,
+            &request,
+        );
+        command.forwarded_for_agent = forwarded_for_agent;
+        let answered = room.router.dispatch(command, request);
+        async move {
+            answered
+                .await
+                .map(|answer| serde_json::to_string(&answer).unwrap())
+                .map_err(|error| error.to_string())
+        }
+    };
+    assert!(read(Some(true))
+        .await
+        .unwrap()
+        .contains("WORDS of the caller"));
+    let refused = read(Some(false)).await.unwrap_err();
+    assert!(refused.contains("the person's own question"), "{refused}");
+    // The person's own client is not asked for a reason.
+    assert!(read(None).await.unwrap().contains("WORDS of the caller"));
+
+    device.set_shell_lock_for_test(true);
+    let refused = read(Some(true)).await.unwrap_err();
+    assert!(refused.contains("The phone is locked"), "{refused}");
 }

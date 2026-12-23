@@ -301,6 +301,10 @@ pub(super) fn reads_framed_plaintext(kernel: &RelayKernelPresence) -> bool {
     advertises(kernel, crate::transport::framed_plaintext::CAPABILITY)
 }
 
+pub(super) fn reads_person_asked(kernel: &RelayKernelPresence) -> bool {
+    advertises(kernel, crate::local::PERSON_ASKED_CAPABILITY)
+}
+
 /// A kernel that runs the Room terminal service says so; an older one would only answer
 /// that it cannot read the request.
 const ROOM_TERMINAL_CAPABILITY: &str = "room_terminal_v1";

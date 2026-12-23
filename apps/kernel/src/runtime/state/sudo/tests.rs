@@ -1722,6 +1722,8 @@ fn remote_origin() -> OnBehalfOf {
         grant_id: "access-1".into(),
         harness: "codex".into(),
         assistant: false,
+        person_asked: false,
+        person_asked: false,
     }
 }
 

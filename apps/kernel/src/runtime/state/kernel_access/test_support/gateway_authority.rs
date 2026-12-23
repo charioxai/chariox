@@ -119,6 +119,7 @@ async fn the_target_refuses_the_human_only_set_without_knowing_the_origin_grant(
         grant_id: "grant-that-lives-only-at-the-origin".into(),
         harness: "claude".into(),
         assistant: false,
+        person_asked: false,
     };
     state
         .authorize_on_behalf_of_request(&on_behalf_of, &answer(false))
@@ -144,6 +145,8 @@ fn gateway_origin(grant: String) -> crate::local::OnBehalfOf {
         grant_id: grant,
         harness: "test".into(),
         assistant: false,
+        person_asked: false,
+        person_asked: false,
     }
 }
 

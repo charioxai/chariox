@@ -1214,7 +1214,7 @@ async fn dispatch_on_behalf_of(
             false,
         ));
     };
-    let command = KernelCommand::from_local_request_with_caller(
+    let mut command = KernelCommand::from_local_request_with_caller(
         command_id.clone(),
         KernelCommandSource::RelayClient,
         caller.clone(),
@@ -1222,6 +1222,7 @@ async fn dispatch_on_behalf_of(
         None,
         &request,
     );
+    command.forwarded_for_agent = (!from_the_person).then_some(on_behalf_of.person_asked);
     let fingerprint = CommandFingerprint::for_app_control(&command, &request)
         .with_gateway_grant(&on_behalf_of.grant_id);
     let key = ledger::key(gateway_public_key, &command_id);

@@ -103,6 +103,8 @@ impl CommandRouter {
             LocalDaemonRequest::Call(request) => boxed_handler(|| async move {
                 let locked_screen =
                     self.is_device_screen_locked(&command.caller, command.same_computer);
+                let texts = self.runtime_state.call_texts_for(&command);
+                texts.admit(&request.command)?;
                 let mut result = self
                     .runtime_state
                     .call_request(&command, &command_caller_user_id(&command), request.command)
@@ -110,6 +112,7 @@ impl CommandRouter {
                 if locked_screen {
                     redact_call_result_for_lock(&mut result);
                 }
+                texts.redact(&mut result);
                 Ok(LocalDaemonResponse::Call { result })
             }),
             LocalDaemonRequest::Dictation(request) => boxed_handler(|| async move {
@@ -1200,19 +1203,43 @@ impl CommandRouter {
     }
 }
 
+fn scrub_snapshot(call: &mut crate::local::CallSnapshot) {
+    if let crate::local::CallHandler::Agent { instruction, .. } = &mut call.handler {
+        instruction.clear();
+    }
+    call.audit.instruction = None;
+    call.audit.summary = None;
+    call.audit.guidance.clear();
+    call.audit.tools_used.clear();
+}
+
+/// Row 1936: the calls without anything that was said or agreed on them, for an agent the person did not ask. The
+/// call list stays: who, when, how long.
+pub(crate) fn redact_call_words(result: &mut crate::local::CallResult) {
+    match result {
+        crate::local::CallResult::Status { status } => {
+            for open in &mut status.open_calls {
+                open.lines.clear();
+                scrub_snapshot(&mut open.call);
+            }
+        }
+        crate::local::CallResult::Call { call, lines, .. } => {
+            lines.clear();
+            scrub_snapshot(call);
+        }
+        crate::local::CallResult::History { calls } => calls.iter_mut().for_each(scrub_snapshot),
+        // The agent's own request comes back to it with its own words.
+        crate::local::CallResult::CallRequested { .. }
+        | crate::local::CallResult::EmergencyNumber { .. }
+        | crate::local::CallResult::AudioAttached { .. }
+        | crate::local::CallResult::AudioAccepted { .. } => {}
+    }
+}
+
 /// Scrubs private call policy, call-agent settings, agent guidance/instructions, and live
 /// transcript lines from any call response returned to a locked device screen while preserving
 /// active-call controls.
 pub(crate) fn redact_call_result_for_lock(result: &mut crate::local::CallResult) {
-    fn scrub_snapshot(call: &mut crate::local::CallSnapshot) {
-        if let crate::local::CallHandler::Agent { instruction, .. } = &mut call.handler {
-            instruction.clear();
-        }
-        call.audit.instruction = None;
-        call.audit.summary = None;
-        call.audit.guidance.clear();
-        call.audit.tools_used.clear();
-    }
     match result {
         crate::local::CallResult::Status { status } => {
             status.policy = crate::calls::CallPolicy::default();

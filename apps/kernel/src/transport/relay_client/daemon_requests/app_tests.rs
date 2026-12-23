@@ -217,6 +217,7 @@ pub(crate) async fn forwarded_answer(
             grant_id: grant_id.into(),
             harness: "claude".into(),
             assistant: false,
+            person_asked: false,
         },
         "paired-gateway-key",
     )
@@ -1840,6 +1841,7 @@ async fn a_decision_answered_through_the_gateway_is_the_external_agents() {
         grant_id: "grant-that-lives-at-the-origin".into(),
         harness: "claude".into(),
         assistant: false,
+        person_asked: false,
     };
     let outcome = dispatch_on_behalf_of(
         &router,
@@ -1889,6 +1891,7 @@ async fn the_persons_app_views_forwarded_for_an_agent_are_the_agents() {
             grant_id: grant_id.into(),
             harness: "codex".into(),
             assistant: false,
+            person_asked: false,
         };
         // The paired gateway's terminal class, as a forwarded request arrives.
         let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
@@ -1952,6 +1955,7 @@ async fn the_persons_app_views_forwarded_for_an_assistant_are_the_assistants() {
             grant_id: grant_id.into(),
             harness: "codex".into(),
             assistant,
+            person_asked: false,
         };
         let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
         terminal.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
@@ -2019,6 +2023,7 @@ async fn a_remote_assistants_app_call_is_one_receipt_in_the_gateway_ledger() {
         grant_id: "reach:provider-run-1".into(),
         harness: "codex".into(),
         assistant: true,
+        person_asked: false,
     };
     let forward = |command_id: &str, request: LocalDaemonRequest| {
         let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
@@ -2142,6 +2147,7 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
             grant_id: grant_id.into(),
             harness: "claude".into(),
             assistant: false,
+            person_asked: false,
         };
         for (label, req) in [
             ("send", send_req.clone()),
@@ -2203,6 +2209,7 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
             grant_id: grant_id.into(),
             harness: "claude".into(),
             assistant: false,
+            person_asked: false,
         };
         for attempt in ["first", "retry"] {
             let outcome = dispatch_on_behalf_of(
@@ -2246,6 +2253,7 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
             grant_id: grant_id.into(),
             harness: "claude".into(),
             assistant: false,
+            person_asked: false,
         };
         let status_outcome = dispatch_on_behalf_of(
             &router,

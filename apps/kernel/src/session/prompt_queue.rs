@@ -1379,6 +1379,15 @@ impl PromptQueueItem {
         self.prompt_origin
     }
 
+    /// The person wrote this message themselves. `PromptOrigin::Chariox` alone does not say so: a turn that another
+    /// agent's message or an outside event began, a spawning agent's first prompt and a workflow's step carry it too.
+    pub(crate) fn is_the_persons_own(&self) -> bool {
+        self.prompt_origin == PromptOrigin::Chariox
+            && self.prompt_author.is_none()
+            && self.workflow_run_id.is_none()
+            && !super::is_internal_prompt_echo_id(&self.id)
+    }
+
     pub fn is_external(&self) -> bool {
         self.prompt_origin == PromptOrigin::External
     }
@@ -1501,6 +1510,46 @@ pub struct PromptCancellation<T = PromptQueueItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_1936_only_the_persons_own_message_counts_as_the_person_asking() {
+        let prompt = |id: &str| {
+            PromptQueueItem::new(id, "attachment", "agent", "text", PromptStatus::Running)
+        };
+        assert!(prompt("prompt-1").is_the_persons_own());
+        for (what, other) in [
+            (
+                "another agent's message or an event",
+                prompt("agent-event-agent-1-42"),
+            ),
+            (
+                "a workflow's follow-up",
+                prompt("workflow-output-follow-up-1"),
+            ),
+            (
+                "a spawning agent's prompt",
+                prompt("prompt-2").with_prompt_author("lead"),
+            ),
+            (
+                "a workflow's step",
+                prompt("prompt-3").with_workflow_context("run", "node"),
+            ),
+            (
+                "a schedule",
+                prompt("prompt-4").with_prompt_origin(PromptOrigin::Schedule),
+            ),
+            (
+                "a notification",
+                prompt("prompt-5").with_prompt_origin(PromptOrigin::Notification),
+            ),
+            (
+                "a local trigger",
+                prompt("prompt-6").with_prompt_origin(PromptOrigin::Http),
+            ),
+        ] {
+            assert!(!other.is_the_persons_own(), "{what}");
+        }
+    }
 
     #[test]
     fn skills_v2_typed_sources_survive_private_restore_without_public_prompt_authority() {
