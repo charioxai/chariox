@@ -907,6 +907,15 @@ test("Row 1419: the Store install ring fills from the kernel's measured bytes an
     assert.fail(`the ring never showed ${what}: ${JSON.stringify(ringState())}`)
   }
 
+  const markup = () => shell.doc.querySelector("[data-store-window]")!.outerHTML
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-store-card='com.chariox.mail'] [data-store-card-action='install']"); i++) await settle()
+  const listGet = markup()
+  await shell.click("[data-store-card='com.chariox.mail']")
+  await settle()
+  const detailInstall = markup()
+  await shell.click("[data-store-back]")
+  await settle()
+
   // 1) Click Get: nothing is measured yet, so the ring turns and claims no fraction.
   await shell.click("[data-store-card='com.chariox.mail'] [data-store-card-action='install']")
   await settle()
@@ -970,6 +979,10 @@ test("Row 1419: the Store install ring fills from the kernel's measured bytes an
   }
   assert.ok(!shell.doc.querySelector("[data-store-install-progress]"), "progress ring clears on completion")
   assert.equal(shell.doc.querySelector("[data-store-detail='com.chariox.mail'] [data-store-action='open']")?.textContent?.trim(), "Open")
+  const detailOpen = markup()
+  await shell.click("[data-store-back]")
+  await settle()
+  const listOpen = markup()
 
   // 6) Real Chromium rendering verification at 360x780 (phone compact) and 1280x800 (desktop) across opal-light & opal-dark.
   const fs = await import("node:fs")
@@ -1030,6 +1043,25 @@ test("Row 1419: the Store install ring fills from the kernel's measured bytes an
           text: document.querySelector("[data-store-detail] [data-store-install-progress]")?.textContent?.trim() ?? "missing",
           overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
         }))
+
+        // The button, the ring and Open take turns in one place: nothing around them moves or changes size.
+        const boxes = async (state: string, parts: string) => {
+          await page.setContent(wrapHtml(state, look, vp.compact))
+          // A phone card has a stand-in height until its first drawn frame (content-visibility).
+          await page.evaluate(() => new Promise(drawn => requestAnimationFrame(() => requestAnimationFrame(drawn))))
+          return await page.evaluate(parts => [...document.querySelectorAll(parts)].map(part => {
+            const { x, y, width, height } = part.getBoundingClientRect()
+            return `${part.className} ${[x, y, width, height].map(Math.round).join()}`
+          }), parts)
+        }
+        for (const [view, parts, button, ...later] of [
+          ["list", "[data-store-card='com.chariox.mail'], [data-store-card='com.chariox.mail'] > *", listGet, markupBusy, listOpen],
+          ["App page", ".store-detail-top, .store-detail-top > *, .store-detail-section", detailInstall, detailBusyMarkup, detailOpen],
+        ] as const) {
+          const place = await boxes(button, parts)
+          assert.ok(place.length > 2, `${view}: found its parts`)
+          for (const state of later) assert.deepEqual(await boxes(state, parts), place, `${vp.width}x${vp.height} ${look}: the ${view} keeps its places`)
+        }
 
         const expectedWrap = vp.compact ? 44 : 36
         assert.equal(m10.wrapW, expectedWrap, `${vp.width}x${vp.height} ${look}: ring slot width`)
