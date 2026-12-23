@@ -164,9 +164,7 @@ impl KernelRuntimeState {
                     state.is_locked()
                         && state.speech_rest(on_call) == crate::speech_rest::Rest::Kept
                 });
-                async {
-                    let _ = loads.await;
-                }
+                async { loads.await.unwrap_or(true) }
             },
             // A call needs it now.
             || {
@@ -353,7 +351,7 @@ impl KernelRuntimeState {
         &self,
         check: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
         wanted: impl Fn() -> bool + Send + 'static,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> tokio::task::JoinHandle<bool> {
         let (dictation, voice) = (self.dictation_service(), Arc::clone(&self.owned.voice));
         let owner = self.kernel_owner_user_id();
         tokio::task::spawn_blocking(move || {
@@ -370,7 +368,7 @@ impl KernelRuntimeState {
                     }
                 },
                 || voice.prepare_to_speak(&owner),
-            );
+            )
         })
     }
 
