@@ -3,6 +3,7 @@
 //! restart finds it again on the agent. No agent has to be awake, or on another account, for it.
 
 use super::agent_task_owner_resolution::OwnerTaskAction;
+use super::usage_limit_pace::ResumePace;
 use super::usage_limit_stop_transitions::{
     next_resume_at, transition, AfterLimit, LimitHit, StopEvent, StopOrigin,
 };
@@ -13,8 +14,6 @@ use crate::config::UsageLimitResume;
 use crate::durable_state::agent_lifecycle::ExecutionState;
 use crate::local::UsageLimitStopAction as UsageLimitAction;
 
-/// Between two resumes the kernel sends, so a team on one account does not reach the provider at once.
-pub(crate) const RESUME_STAGGER_MS: u64 = 20_000;
 /// How long an urgent message waits for a resume that is already being sent, such as one that
 /// starts its provider, before its sender gets the answer that it is still pending.
 const RESUME_SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -123,6 +122,29 @@ impl KernelRuntimeOwnedState {
         self.provider_account_profiles
             .get(&owner, agent.provider(), profile)
             .ok()
+    }
+
+    /// Reads or moves the pace of the account an agent's stop names. An account the registry does
+    /// not know keeps a pace under the name the stop has for it.
+    pub(super) fn resume_pace<T>(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        account_profile: &str,
+        with: impl FnOnce(&mut ResumePace) -> T,
+    ) -> T {
+        let account = self
+            .usage_limit_profile(agent, account_profile)
+            .map_or_else(
+                || (agent.provider().to_string(), account_profile.to_string()),
+                |profile| (profile.provider, profile.profile_id),
+            );
+        with(
+            self.usage_limit_paces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(account)
+                .or_default(),
+        )
     }
 
     pub(super) fn usage_limit_capacity_is_back(
@@ -295,6 +317,7 @@ impl KernelRuntimeState {
             },
         )
         .await?;
+        owned.resume_pace(&agent, run.account_profile(), ResumePace::limited_again);
         Ok(())
     }
 
@@ -367,7 +390,8 @@ impl KernelRuntimeState {
         self.sync_usage_limit_interaction(updated).await
     }
 
-    /// The one-second scheduler: resumes every agent whose armed time has come, one per stagger.
+    /// The one-second scheduler: resumes every agent whose armed time has come, at its account's
+    /// pace.
     /// Each send runs on its own task, since a provider that cannot start (a locked Vault) waits
     /// for the person and the scheduler must not wait with it; the handles are for tests.
     pub(super) async fn tick_usage_limit_stops(
@@ -691,12 +715,12 @@ impl KernelRuntimeState {
             return Ok(None);
         }
         if matches!(reason, ResumeReason::Due(_)) {
-            let last = *self
+            if !self
                 .owned
-                .usage_limit_resumes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if now < last.saturating_add(RESUME_STAGGER_MS) {
+                .resume_pace(agent, &current.account_profile, |pace| {
+                    pace.lets_next_go(now)
+                })
+            {
                 return Ok(None);
             }
         }
@@ -709,11 +733,8 @@ impl KernelRuntimeState {
         else {
             return Ok(None);
         };
-        *self
-            .owned
-            .usage_limit_resumes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+        self.owned
+            .resume_pace(agent, &current.account_profile, |pace| pace.claimed(now));
         crate::logging::info_with_fields(
             "daemon.usage_limit",
             "resuming a stopped agent",
@@ -831,15 +852,21 @@ impl KernelRuntimeState {
 
     /// Records that the resume claimed at `since_ms` was admitted, so a restart finds it sent.
     async fn mark_resume_sent(&self, agent: &crate::agent::AgentInstance, since_ms: u64) {
-        if let Err(error) = self
+        match self
             .apply_stop_event(agent.id(), &StopEvent::Sent { since_ms })
             .await
         {
-            crate::logging::warn_with_fields(
+            Ok(Some(AppliedStop { before: Some(stop) })) => {
+                self.owned
+                    .resume_pace(agent, &stop.account_profile, |pace| pace.went_on(since_ms))
+            }
+            // The turn met a new limit, or ended, before this was written.
+            Ok(_) => {}
+            Err(error) => crate::logging::warn_with_fields(
                 "daemon.usage_limit",
                 "could not record a sent resume",
                 serde_json::json!({"agent_id": agent.id(), "error": error.to_string()}),
-            );
+            ),
         }
     }
 
@@ -1041,7 +1068,7 @@ impl KernelRuntimeState {
             .ok_or_else(|| refused("the stop changed while the decision was made; read it again"))
     }
 
-    /// Resumes without the stagger: a person asked for it.
+    /// Resumes without waiting for the pace: a person asked for it.
     pub(super) async fn resume_stopped_agent_now(
         &self,
         agent: &crate::agent::AgentInstance,

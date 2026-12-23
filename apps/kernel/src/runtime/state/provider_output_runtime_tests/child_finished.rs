@@ -1631,7 +1631,11 @@ async fn an_urgent_message_starts_a_stopped_agent_at_once_when_usage_is_back() {
             &team,
             crate::agent::UsageLimitStopState::Armed { at_ms: now },
         );
-        *runtime.owned.usage_limit_resumes.lock().unwrap() = now;
+        let stopped = runtime.owned.agent_store.get_agent(&team.child).unwrap();
+        let account = &stopped.usage_limit_stop().unwrap().account_profile;
+        runtime
+            .owned
+            .resume_pace(&stopped, account, |pace| pace.claimed(now));
         if waits_already {
             for send in runtime.tick_usage_limit_stops(now).await.unwrap() {
                 send.await.unwrap();

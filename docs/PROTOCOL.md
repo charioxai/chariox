@@ -1164,7 +1164,7 @@ the reset one decision, `...-back`, titled **Usage is back** ("<agent>: usage is
 (**Resume**) and `not_now` (**Leave paused**, the stop becomes `declined` and the row still says paused, with
 `agent resume` to go on). `automatic` arms the stop at the reset time and never raises a card.
 The kernel alone resumes: its one-second scheduler fires an armed stop at its time,
-one agent per 20 seconds (an agent an urgent message waits for goes on at once), so nothing depends on an agent that may sit on the same exhausted account,
+the first agent of an account alone for 20 seconds, then one every 5 seconds until the account is limited again (an agent an urgent message waits for goes on at once), so nothing depends on an agent that may sit on the same exhausted account,
 and a restart finds the stop on the agent again. A task that was blocked by the stop goes on as the same
 task; otherwise the agent gets one kernel prompt in the same conversation. The stop follows the turn that
 failed last, so a resumed task that stops again is found again. `sent` is set once the resume turn was

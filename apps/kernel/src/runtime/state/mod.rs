@@ -559,8 +559,9 @@ struct KernelRuntimeOwnedState {
         crate::runtime::workspace_identity_monitor::WorkspaceIdentityMonitor,
     pending_agent_context_handoffs: PendingAgentContextHandoffStore,
     pending_settings_notices: agent_settings_change::PendingSettingsNotices,
-    /// When the kernel last sent a usage-limit resume, to stagger the next one.
-    usage_limit_resumes: Arc<std::sync::Mutex<u64>>,
+    /// How fast the stopped agents of each account go on, by provider family and profile id.
+    usage_limit_paces:
+        Arc<std::sync::Mutex<std::collections::HashMap<(String, String), usage_limit_pace::ResumePace>>>,
     /// Which accounts were blocked at the last look, to see one come back.
     usage_reset_watch: Arc<std::sync::Mutex<usage_reset_runtime::UsageResetWatch>>,
     /// The agents whose claimed resume this kernel is still sending.
@@ -735,6 +736,7 @@ mod owner_action_notifications;
 mod person_card_notifications;
 mod run_finished_notifications;
 mod usage_limit_interactions;
+mod usage_limit_pace;
 mod usage_limit_runtime;
 mod usage_limit_stop_transitions;
 mod usage_reset_runtime;
@@ -1665,7 +1667,7 @@ impl KernelRuntimeState {
                     crate::runtime::workspace_identity_monitor::WorkspaceIdentityMonitor::default(),
                 pending_agent_context_handoffs,
                 pending_settings_notices: Default::default(),
-                usage_limit_resumes: Default::default(),
+                usage_limit_paces: Default::default(),
                 usage_reset_watch: Default::default(),
                 usage_limit_sends: Default::default(),
                 usage_limit_send_ended: Default::default(),
