@@ -303,6 +303,7 @@ jobs:
           if [ "$(claude --version 2>/dev/null || true)" != "2.1.296 (Claude Code)" ] || \
              [ "$(codex --version 2>/dev/null || true)" != "codex-cli 0.159.3" ] || \
              [ "$(opencode --version 2>/dev/null || true)" != "opencode v2.6.7" ]; then
+            npm uninstall --global opencode-ai # version 1 has the same command
             npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 @opencode/cli@2.6.7
           fi
           test "$(claude --version)" = "2.1.296 (Claude Code)"
@@ -497,6 +498,7 @@ jobs:
           if [ "$(claude --version 2>/dev/null || true)" != "2.1.296 (Claude Code)" ] || \
              [ "$(codex --version 2>/dev/null || true)" != "codex-cli 0.159.3" ] || \
              [ "$(opencode --version 2>/dev/null || true)" != "opencode v2.6.7" ]; then
+            npm uninstall --global opencode-ai # version 1 has the same command
             npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 @opencode/cli@2.6.7
           fi
           test "$(claude --version)" = "2.1.296 (Claude Code)"

@@ -175,6 +175,12 @@ fn opencode_1_gets_the_command_that_brings_it_to_version_2() {
             .join("homebrew/Cellar/opencode/1.19.0/bin/opencode"),
         "",
     );
+    let cask = file(
+        &temp
+            .path()
+            .join("homebrew/Caskroom/opencode-beta/1.19.0/opencode"),
+        "",
+    );
     let own = file(&temp.path().join(".opencode/bin/opencode"), "");
     for (executable, command) in [
         (
@@ -182,6 +188,7 @@ fn opencode_1_gets_the_command_that_brings_it_to_version_2() {
             "npm uninstall -g opencode-ai && npm install -g @opencode/cli@latest",
         ),
         (brew, "brew upgrade opencode"),
+        (cask, "brew upgrade --cask opencode-beta"),
         (own, "curl -fsSL https://opencode.ai/install | bash"),
     ] {
         assert_eq!(super::opencode_2_command(&executable), command);

@@ -266,3 +266,26 @@ fn a_new_account_is_set_up_before_two_programs_start_in_it() {
         assert!(started.status.success(), "{said}");
     }
 }
+
+#[test]
+fn an_account_check_with_an_old_opencode_says_how_to_update() {
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let home = Home::new("opencode-sign-ins-old");
+    let program = home.root.path().join("opencode-1");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.19.6 && exit\necho usage >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("CHARIOX_OPENCODE_BIN", &program);
+    let told = refresh_opencode_sign_ins(&home.environment)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        told.contains("needs OpenCode 2, and this machine has OpenCode 1.19.6. Update it with"),
+        "{told}"
+    );
+}

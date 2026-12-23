@@ -304,6 +304,8 @@ fn a_failure_without_a_reply_is_typed_and_keeps_its_words() {
             true,
         ),
     ] {
+        // A stopped turn is no failure: it shows no words.
+        let words = if expected == Cancelled { "" } else { message };
         let mut error = serde_json::json!({"type": kind, "message": message});
         if let Some(status) = status {
             error["status"] = status.into();
@@ -316,7 +318,7 @@ fn a_failure_without_a_reply_is_typed_and_keeps_its_words() {
         };
         assert_eq!(
             TurnOutcome::classify("opencode", told),
-            TurnOutcome::new(expected, retryable, message),
+            TurnOutcome::new(expected, retryable, words),
             "{kind} {status:?}"
         );
     }

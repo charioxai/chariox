@@ -205,9 +205,11 @@ const OPENCODE_1_PACKAGE: &str = "opencode-ai";
 
 /// The command that brings the OpenCode of `executable` to version 2.
 pub(super) fn opencode_2_command(executable: &Path) -> String {
-    match install_of(ComponentId::Opencode, executable).update_path("latest") {
-        UpdatePath::Person(Some(command)) => command,
-        UpdatePath::Kernel(Installer::OpencodeOfficial { .. }) => "brew upgrade opencode".into(),
+    let install = install_of(ComponentId::Opencode, executable);
+    match (&install.ownership, install.update_path("latest")) {
+        (Ownership::HomebrewFormula { name }, _) => format!("brew upgrade {name}"),
+        (Ownership::HomebrewCask { name }, _) => format!("brew upgrade --cask {name}"),
+        (_, UpdatePath::Person(Some(command))) => command,
         _ => "curl -fsSL https://opencode.ai/install | bash".into(),
     }
 }

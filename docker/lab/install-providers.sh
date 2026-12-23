@@ -22,6 +22,7 @@ docker_exec+=("$worker" sh -lc)
 
 "${docker_exec[@]}" '
   set -eu
+  npm uninstall -g opencode-ai # version 1 has the same command
   npm install -g @openai/codex @opencode/cli
   echo "installed provider CLIs:"
   command -v codex && codex --version || true

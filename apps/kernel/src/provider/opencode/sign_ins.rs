@@ -73,8 +73,10 @@ fn with_account<T>(
     environment: &BTreeMap<String, String>,
     work: impl FnOnce(&Account) -> Result<T, DaemonError>,
 ) -> Result<T, DaemonError> {
+    let executable = super::resolve_opencode_executable()?;
+    super::require_opencode_2(&executable)?;
     let account = Account {
-        executable: super::resolve_opencode_executable()?,
+        executable,
         data_home: data_home(environment)?,
         environment,
     };

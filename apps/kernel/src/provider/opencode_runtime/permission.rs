@@ -644,7 +644,7 @@ mod tests {
     #[test]
     fn a_setup_turn_without_the_bridge_still_rejects() {
         let reply = permission_reply_of_a_setup_turn(None);
-        assert!(reply.contains("\"response\":\"reject\""), "{reply}");
+        assert!(reply.contains("\"decision\":\"reject\""), "{reply}");
     }
 
     fn request(
