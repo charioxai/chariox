@@ -20,6 +20,7 @@ import { useKeyedAction } from "../../data/use-action.js"
 import { LoadingMark } from "../../loading-mark.js"
 import { inventoryTableStyles } from "../../table-styles.js"
 import { FilesColumns } from "./files-columns.js"
+import { useRowsAfterWindow } from "./use-rows-after-window.js"
 import type { DetectFormat } from "./files-format.js"
 import { abortDeviceTransfer, type DeviceTransfer } from "./files-device-transfers.js"
 import type { EntryContext, PickEvent } from "./files-entry.js"
@@ -83,6 +84,7 @@ const emptyFolderSyncs: readonly FolderSync[] = []
 export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picker, names, peerMachines = [], resolvePeer, state, dispatch, device, start, request, detect = detectFormat, split, ownWindow = false }: FilesBrowserProps) {
   useHeadStyle("files-browser", filesHeadStyles)
   const phone = useCompact()
+  const rowsDrawn = useRowsAfterWindow()
   const [locations, setLocations] = useState(false)
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null)
   const files = useMemo(() => registry.forKernel(kernel.id), [registry, kernel.id])
@@ -430,7 +432,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
         <div className="files-viewer-pane">{viewer}</div>
       </div>
     </div>
-    : state.mode === "columns" ? <FilesColumns chain={columns} reads={reads} active={machine.active} context={context} viewer={viewer} />
+    : state.mode === "columns" ? <FilesColumns chain={columns} reads={reads} active={machine.active} context={context} viewer={viewer} drawn={rowsDrawn} />
     : <div ref={splitHost} className="files-split" style={viewer ? { "--files-list-share": `${listShare * 100}%` } as CSSProperties : undefined}>
       <div className="files-split-list">{state.mode === "list" ? <FilesList current={current} context={context} /> : <FilesIcons current={current} context={context} />}</div>
       {viewer ? <><FilesSplitter host={splitHost} ratio={listShare} change={setDragged} commit={ratio => { split?.set(ratio); setDragged(null) }} /><div className="files-viewer-pane">{viewer}</div></> : null}

@@ -17,7 +17,7 @@ const columnStateKey = (path: string, context: EntryContext): string => {
   return key
 }
 
-const Column = memo(function Column({ path, trail, read, contextRef }: { readonly path: string; /** The entry the next column continues from. */ readonly trail: string | null; readonly read: FolderRead; readonly stateKey: string; readonly contextRef: RefObject<EntryContext> }) {
+const Column = memo(function Column({ path, trail, read, drawn, contextRef }: { readonly path: string; /** The entry the next column continues from. */ readonly trail: string | null; readonly read: FolderRead; readonly drawn: boolean; readonly stateKey: string; readonly contextRef: RefObject<EntryContext> }) {
   const { listing, refusal } = read
   const context = contextRef.current
   const order = useMemo(() => listing?.entries.map(entry => entry.path) ?? [], [listing])
@@ -41,7 +41,7 @@ const Column = memo(function Column({ path, trail, read, contextRef }: { readonl
     },
   }), [context.selected, context.cut, context.drag.dragging, context.drag.over, context.drag.hint, contextRef])
   return <div className="files-column" role="listbox" aria-multiselectable="true" aria-label={path} data-files-column={path} tabIndex={0}>
-    {listing?.entries.map(entry => <div key={entry.path} role="option" className={`files-row${trail === entry.path ? " trail" : ""}`} {...entryProps(entry, delegating, order)}><EntryGlyph entry={entry} /><span className="files-name">{entry.name}</span>{entry.kind === "directory" ? <Icon name="chevron" className="files-chevron" /> : null}</div>)}
+    {drawn && listing?.entries.map(entry => <div key={entry.path} role="option" className={`files-row${trail === entry.path ? " trail" : ""}`} {...entryProps(entry, delegating, order)}><EntryGlyph entry={entry} /><span className="files-name">{entry.name}</span>{entry.kind === "directory" ? <Icon name="chevron" className="files-chevron" /> : null}</div>)}
     {folderLoading(read) ? <LoadingMark /> : null}
     {refusal && !listing ? <p className="files-refusal" role="alert">{refusal}</p> : null}
   </div>
@@ -50,7 +50,7 @@ const Column = memo(function Column({ path, trail, read, contextRef }: { readonl
 const columnWidth = 232, previewWidth = 340
 
 /** One column per folder from the root to the folder shown, and the viewer as the last column when a file is open. */
-export const FilesColumns = memo(function FilesColumns({ chain, reads, active, context, viewer }: { readonly chain: readonly string[]; readonly reads: ReadonlyMap<string, FolderRead>; readonly active: string | null; readonly context: EntryContext; readonly viewer: ReactNode }) {
+export const FilesColumns = memo(function FilesColumns({ chain, reads, active, context, viewer, drawn = true }: { readonly chain: readonly string[]; readonly reads: ReadonlyMap<string, FolderRead>; readonly active: string | null; readonly context: EntryContext; readonly viewer: ReactNode; /** False while the window stands without its rows. */ readonly drawn?: boolean }) {
   const folder = chain.at(-1)
   const strip = useRef<HTMLDivElement>(null)
   const contextRef = useRef(context)
@@ -79,7 +79,7 @@ export const FilesColumns = memo(function FilesColumns({ chain, reads, active, c
     return () => watch.disconnect()
   }, [])
   return <div ref={strip} className="files-columns">
-    {chain.map((path, index) => <Column key={path} path={path} trail={chain[index + 1] ?? active} read={reads.get(path)!} stateKey={columnStateKey(path, context)} contextRef={contextRef} />)}
+    {chain.map((path, index) => <Column key={path} path={path} trail={chain[index + 1] ?? active} read={reads.get(path)!} drawn={drawn} stateKey={columnStateKey(path, context)} contextRef={contextRef} />)}
     {active ? <div className="files-column files-preview">{viewer}</div> : null}
   </div>
 })
