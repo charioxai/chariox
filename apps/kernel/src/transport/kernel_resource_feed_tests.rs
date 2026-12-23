@@ -1520,8 +1520,8 @@ mod device {
     use crate::device::test_services::{
         modem, modem_gains, modem_leaves, properties_changed, ModemTexts, ObjectsWorld,
         UPowerWorld, DISCHARGING, DISPLAY_DEVICE, LEVEL_NONE, LOCK_NONE, MESSAGING_INTERFACE,
-        MODEM_3GPP_INTERFACE, MODEM_MANAGER, MODEM_MANAGER_PATH, MODEM_PATH, REGISTERED_HOME,
-        UPOWER_DEVICE,
+        MODEM_3GPP_INTERFACE, MODEM_INTERFACE, MODEM_MANAGER, MODEM_MANAGER_PATH, MODEM_PATH,
+        REGISTERED_HOME, UPOWER_DEVICE,
     };
     use crate::device::{DeviceEnvironment, DeviceServices};
     use std::sync::atomic::Ordering;
@@ -1891,11 +1891,20 @@ mod device {
         let bus = bus.unwrap();
         let modems = ObjectsWorld::default();
         let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
-        let (_inbox, mut events) = watching(&kernel, area("modem", None)).await;
+        // ModemManager runs and has no modem yet: the watch is refused, and still followed.
+        let (inbox, mut events) = kernel.feed();
+        let refused = submit_watch_set(&inbox, vec![area("modem", None)], owner())
+            .await
+            .unwrap();
+        let codes: Vec<_> = refused.iter().map(|refusal| &refusal.code).collect();
+        assert_eq!(codes, ["mobile_absent"]);
+        no_change(&mut events, Duration::from_secs(1)).await;
+
+        modem(&modems, LOCK_NONE, None);
+        modem_gains(&modems, &manager, MODEM_INTERFACE).await;
         let (_, body) = next_change(&mut events).await;
         let early = body["snapshot"]["data"]["result"]["mobile"].clone();
-        // The first reading may come from before the follower had its signals.
-        no_change(&mut events, Duration::from_secs(1)).await;
+        assert!(early.is_object(), "{body}");
 
         modem(&modems, LOCK_NONE, Some(REGISTERED_HOME));
         modem_gains(&modems, &manager, MODEM_3GPP_INTERFACE).await;

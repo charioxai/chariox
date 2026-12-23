@@ -441,7 +441,23 @@ impl Feed {
                     );
                 }
                 Err(error) => {
-                    self.following.remove(&resource);
+                    if modem_is_absent(&resource, &error) {
+                        // ModemManager runs before it has its modem: the follower says when it comes.
+                        self.watched.insert(
+                            resource,
+                            Watched {
+                                resource: watch.resource.clone(),
+                                params: watch.params.clone(),
+                                revision: String::new(),
+                                lease_ends_at_ms: None,
+                                lease_refreshed_at_ms: None,
+                                vault_unlocked: false,
+                                retry: false,
+                            },
+                        );
+                    } else {
+                        self.following.remove(&resource);
+                    }
                     let error = crate::runtime::kernel_access::Refusal::exact(&error)
                         .map(crate::runtime::kernel_access::Refusal::transport_error)
                         .unwrap_or_else(|| map_kernel_error(&error));
@@ -543,6 +559,7 @@ impl Feed {
         for resource in resources {
             let (data, revision) = match self.read_revised(&resource, &mut events).await {
                 Ok(read) => read,
+                Err(error) if modem_is_absent(&resource, &error) => continue,
                 Err(error) => {
                     if let Some(watched) = self.watched.get_mut(&resource) {
                         watched.retry = true;
@@ -1008,6 +1025,20 @@ impl Feed {
             other => other,
         })
     }
+}
+
+/// ModemManager answers and has no modem now. Its follower says when one comes, so nothing asks again meanwhile.
+fn modem_is_absent(resource: &FeedResource, error: &DaemonError) -> bool {
+    matches!(
+        resource,
+        FeedResource::DeviceArea {
+            area: DeviceArea::Modem
+        }
+    ) && matches!(
+        error,
+        DaemonError::MachineRequest { code, .. } | DaemonError::RelayTransport { code, .. }
+            if code == "mobile_absent"
+    )
 }
 
 fn refusal(watch: KernelResourceWatch, code: String, message: String) -> KernelResourceRefusal {
