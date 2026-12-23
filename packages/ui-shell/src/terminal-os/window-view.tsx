@@ -138,7 +138,9 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
     if (!revealed || !control?.isConnected) return
     const restoreFocus = () => {
       if (!control.isConnected || control.closest("[inert]")) return
-      if (!control.closest("[data-window-id]")?.contains(control.ownerDocument.activeElement)) control.focus({ preventScroll: true })
+      const frame = control.closest("[data-window-id]"), at = control.ownerDocument.activeElement
+      // The frame alone only keeps the keyboard in the window until the control the person was in has it again.
+      if (at === frame || !frame?.contains(at)) control.focus({ preventScroll: true })
     }
     const view = control.ownerDocument.defaultView
     if (phone && typeof view?.requestAnimationFrame === "function") {
@@ -227,7 +229,7 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
     <section ref={frameRef} hidden={hidden} inert={hidden} className={`window-frame tiled-window window-${windowKind(active)}${actions.returnWindow ? " browser-popout-window" : ""}${focused ? " focused" : ""}`} data-window-id={frame.id} data-window-feature={activeFeature} data-has-app-view={preserveAppLayout ? "" : undefined} data-floating={frame.float ? true : undefined} data-put-away={putAway ? "true" : undefined} data-focused={deskActive && focused} data-desktop-drop={splitting ? "split" : undefined} data-desktop-drop-axis={splitting?.axis} tabIndex={-1} aria-label={`Window ${windowTitle(frame)}`}
       style={{ display: hidden && !preserveAppLayout && !phone ? "none" : undefined, left: `calc(${rect.x * 100}% + var(--desktop-tile-gap, 4px))`, top: `calc(${rect.y * 100}% + var(--desktop-tile-gap, 4px))`, width: `calc(${rect.w * 100}% - var(--desktop-tile-gap, 4px) * 2)`, height: `calc(${rect.h * 100}% - var(--desktop-tile-gap, 4px) * 2)`, zIndex: hidden && (preserveAppLayout || phone) ? -1 : placed.z }}
       onPointerDown={() => { if (!focused) actions.focusWindow(frame.id) }}
-      onFocus={event => { if (phone) lastControl.current = event.target; if (!focused) actions.focusWindow(frame.id) }}>
+      onFocus={event => { if (phone && event.target !== event.currentTarget) lastControl.current = event.target; if (!focused) actions.focusWindow(frame.id) }}>
       {!phone && <header className={`window-header${receiving ? " window-drop-target" : ""}`} data-drag-window={frame.id} onPointerDown={event => frame.float ? beginFloat(event) : beginSwap(frame.id, event)}>
         {/* A Room always reads as a tab, with its All agents and close controls, even when it is the window's only one. */}
         {tabs.length > 1 || receiving || active.kind === "room" ? (

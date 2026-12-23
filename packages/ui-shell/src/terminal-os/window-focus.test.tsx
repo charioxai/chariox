@@ -94,3 +94,52 @@ test("a pressed row that goes away inside an open menu leaves the keyboard in th
   await act(async () => { await new Promise(done => setTimeout(done, 200)) })
   assert.ok(shell.doc.activeElement === menu)
 })
+
+test("a field that puts the keyboard down by itself does not get it back, with a key or with a finger", async t => {
+  const shell = await mount(t)
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 572 }) })
+  await shell.click("[data-dock-item='files']")
+  const field = shell.doc.createElement("input"); field.dataset.field = ""
+  field.addEventListener("keydown", event => { if (event.key === "Escape") field.blur() })
+  shell.doc.querySelector("[data-window-feature='files'] .window-body")!.append(field)
+  const later = (run: () => void) => act(async () => { run(); await new Promise(done => setTimeout(done, 450)) })
+  field.focus()
+  await later(() => field.dispatchEvent(new shell.doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true })))
+  assert.ok(shell.doc.activeElement !== field, "Escape put the keyboard down")
+  field.focus()
+  // A swipe is neither a click nor a key: only the tap before it is a press.
+  await later(() => { field.click(); field.blur() })
+  assert.ok(shell.doc.activeElement !== field, "a swipe put the keyboard down")
+})
+
+test("a press that switches its own control off does not bring a window behind forward again", async t => {
+  const shell = await mount(t)
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 572 }) })
+  await shell.click("[data-dock-item='files']")
+  await shell.click("[data-dock-item='settings']")
+  await shell.click("[data-dock-item='files']")
+  const opener = shell.doc.createElement("button")
+  opener.addEventListener("click", () => { opener.disabled = true; opener.blur(); shell.doc.querySelector<HTMLElement>("[data-dock-item='settings']")!.click() })
+  shell.doc.querySelector("[data-window-feature='files'] .window-body")!.append(opener)
+  opener.focus()
+  await act(async () => { opener.click(); await new Promise(done => setTimeout(done, 450)) })
+  assert.equal(shell.doc.querySelector("[data-window-id][data-focused='true']")?.getAttribute("data-window-feature"), "settings")
+})
+
+test("on a phone a window that comes back has the keyboard in the field the person was in", async t => {
+  const shell = await mount(t, { compact: true })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 572 }) })
+  const tap = async (selector: string) => {
+    (shell.doc.activeElement as HTMLElement | null)?.blur()
+    await shell.click(selector)
+    await act(async () => { await new Promise(done => setTimeout(done, 450)) })
+  }
+  await tap("[data-dock-item='files']")
+  const field = shell.doc.createElement("input")
+  shell.doc.querySelector("[data-window-feature='files'] .window-body")!.append(field)
+  await act(async () => { field.focus() })
+  await tap("[data-dock-item='settings']")
+  assert.ok(shell.doc.activeElement !== field)
+  await tap("[data-dock-item='files']")
+  assert.ok(shell.doc.activeElement === field, `the keyboard is on ${shell.doc.activeElement?.className}`)
+})
