@@ -32,18 +32,12 @@ export function readUsageLimit(value: unknown): RoomUsageLimit | undefined {
   return { provider: text(stop.provider), accountProfile: text(stop.account_profile), accountLabel: text(stop.account_label), resumesAtMs: typeof stop.resumes_at_ms === "number" ? stop.resumes_at_ms : null, decision }
 }
 
-let utcMonthDayFormatter: Intl.DateTimeFormat | null = null
-const formatUtcMonthDay = (ms: number) => (utcMonthDayFormatter ??= new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" })).format(ms)
-
-const clock = (ms: number) => `${new Date(ms).toISOString().slice(11, 16)} UTC`
-/** The reset with its date, so it reads the same on every client and day: "Nov 24 16:00 UTC". */
-const dateClock = (ms: number) => `${formatUtcMonthDay(ms)} ${clock(ms)}`
-
-export function usageLimitWording(limit: RoomUsageLimit, nowMs = Date.now()): string {
-  if (limit.decision.state === "armed" && limit.decision.atMs <= nowMs) return "Paused, usage is back: goes on in a moment"
-  if (limit.decision.state === "armed") return `Paused, resets ${dateClock(limit.decision.atMs)}`
+/** What the stripe says. `time` writes a moment the way the client shows times: the person's own time zone and form. */
+export function usageLimitWording(limit: RoomUsageLimit, time: (atMs: number) => string, nowMs = Date.now()): string {
+  if (limit.decision.state === "armed" && limit.decision.atMs <= nowMs) return "Usage back: goes on soon"
+  if (limit.decision.state === "armed") return `Resets ${time(limit.decision.atMs)}`
   if (limit.decision.state === "declined") return "Paused, left paused: resume with `agent resume`"
-  return `Paused, ${limit.accountLabel} hit its usage limit${limit.resumesAtMs === null ? "" : `, resets ${dateClock(limit.resumesAtMs)}`}`
+  return `Paused, ${limit.accountLabel} hit its usage limit${limit.resumesAtMs === null ? "" : `, resets ${time(limit.resumesAtMs)}`}`
 }
 
 /** The other signed-in accounts of the stopped provider that have room, by the test the account picker applies before a run. */

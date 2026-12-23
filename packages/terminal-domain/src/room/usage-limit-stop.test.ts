@@ -25,13 +25,14 @@ test("a stop the person left paused still says paused; a resuming one, a missing
 
 const limit = (decision: RoomUsageLimit["decision"], resumesAtMs: number | null = Date.UTC(2026, 10, 15, 14, 5)): RoomUsageLimit => ({ provider: "codex", accountProfile: "work", accountLabel: "Work", resumesAtMs, decision })
 
-test("the row says paused and when usage resets, in UTC with the date when it is not today", () => {
-  assert.equal(usageLimitWording(limit({ state: "asking" })), "Paused, Work hit its usage limit, resets Nov 15 14:05 UTC")
-  assert.equal(usageLimitWording(limit({ state: "asking" }, null)), "Paused, Work hit its usage limit")
+test("the row says paused and when usage resets, in the time form the client gives it", () => {
+  const time = (atMs: number) => `<${atMs}>`
+  assert.equal(usageLimitWording(limit({ state: "asking" }, 5), time), "Paused, Work hit its usage limit, resets <5>")
+  assert.equal(usageLimitWording(limit({ state: "asking" }, null), time), "Paused, Work hit its usage limit")
   const at = Date.UTC(2026, 10, 16, 0, 7)
-  assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }), at - 1), "Paused, resets Nov 16 00:07 UTC")
-  assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }), at), "Paused, usage is back: goes on in a moment", "an account renewed early shows no old date")
-  assert.equal(usageLimitWording(limit({ state: "declined" })), "Paused, left paused: resume with `agent resume`")
+  assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }), time, at - 1), `Resets <${at}>`)
+  assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }), time, at), "Usage back: goes on soon", "an account renewed early shows no old date")
+  assert.equal(usageLimitWording(limit({ state: "declined" }), time), "Paused, left paused: resume with `agent resume`")
 })
 
 const profile = (profile_id: string, label: string, extra: Partial<ProviderAccountProfile> = {}): ProviderAccountProfile => ({ owner_user_id: "u", provider: "codex", profile_id, label, origin: "linked", is_default: false, auth_state: "authenticated", ...extra })

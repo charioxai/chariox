@@ -5,7 +5,6 @@ import test from "node:test"
 
 import type { KernelId } from "../platform/kernel-link.js"
 import { agentContextView, providerUsageView, type NamedUsageAccount } from "../usage-view.js"
-import { usageLimitWording, type RoomUsageLimit } from "./usage-limit-stop.js"
 import { waitReasonText, type RoomLiveness } from "./wait-reason.js"
 
 test("waitReasonText caches Intl.DateTimeFormat per timeZone", () => {
@@ -35,31 +34,6 @@ test("waitReasonText caches Intl.DateTimeFormat per timeZone", () => {
     assert.ok(constructed <= 2, `expected <= 2 cached Intl.DateTimeFormat instances, got ${constructed}`)
   } finally {
     Intl.DateTimeFormat = OriginalDTF
-  }
-})
-
-
-test("usageLimitWording avoids Date.prototype.toLocaleString per call", () => {
-  const realToLocaleString = Date.prototype.toLocaleString
-  let localeCalls = 0
-  Date.prototype.toLocaleString = function (...args: Parameters<Date["toLocaleString"]>) {
-    localeCalls += 1
-    return realToLocaleString.apply(this, args)
-  }
-  const limit: RoomUsageLimit = {
-    provider: "claude",
-    accountProfile: "default",
-    accountLabel: "Default",
-    resumesAtMs: null,
-    decision: { state: "armed", atMs: Date.UTC(2026, 10, 24, 16, 0, 0) },
-  }
-  try {
-    let wording = ""
-    for (let i = 0; i < 20; i += 1) wording = usageLimitWording(limit, 0)
-    assert.equal(wording, "Paused, resets Nov 24 16:00 UTC")
-    assert.equal(localeCalls, 0, `expected 0 Date.prototype.toLocaleString calls, got ${localeCalls}`)
-  } finally {
-    Date.prototype.toLocaleString = realToLocaleString
   }
 })
 
