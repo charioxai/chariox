@@ -747,7 +747,7 @@ export class Mirror2 {
   unparkForFallback(tabId, scope) {
     for (const display of this.host.displays?.values?.() ?? []) {
       if (!display.tabDisplay || display.tab_id !== tabId || display.observed_by !== scope || !display.viewParked) continue;
-      display.revealNext = true; // before the first picture is made
+      display.revealNext = true; display.revealedAt = performance.now(); // before the first picture is made
       display.park(false);
       this.host.cpuGovernor?.setParked?.(display.subscription_id, Boolean(display.parked));
       display.lastCreditAt = Date.now(); display.expires = Date.now() + 60_000;
