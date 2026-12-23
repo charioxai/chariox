@@ -10,11 +10,12 @@ import { constants, inflateRawSync } from "node:zlib";
 import { KernelBrowserHost } from "./kernel-browser-host.mjs";
 
 const page = `<!doctype html><html style="--text: italic 700 31px/1.5 serif; --edge: 3px solid rgb(1, 2, 3); --back: rgb(255, 0, 0)"><style id="s"></style><style id="print" media="print"></style>
-<p class="title">a</p><p class="title loud">b</p><p class="title">c</p><p class="note">d</p><p class="narrow twice printed">f</p><p class="fade">i</p><div class="outer">g<p class="inner">h</p></div><script>
+<p class="title">a</p><p class="title loud">b</p><p class="title">c</p><p class="note">d</p><p class="narrow twice printed">f</p><p class="fade">i</p><div class="around">j<p class="point">k</p></div><div class="outer">g<p class="inner">h</p></div><script>
 const add = (id, rules) => { for (const rule of rules) document.getElementById(id).sheet.insertRule(rule, document.getElementById(id).sheet.cssRules.length); };
 add('s', ['.title{font:var(--text);line-height:2}', '.title.loud{font-size:50px}', '.note::before{content:"x";border-left:var(--edge);border-left-style:dotted}',
   '@media (min-width: 1px){.note{padding:var(--gap, 7px 9px);padding-top:0}}', '@media (max-width: 1px){.narrow{font:var(--text);line-height:9}}', '.late{font:var(--text);line-height:3}',
-  '.fade{transition:background-color .3s;background:var(--back);background-size:cover}', '@page{margin:var(--gap, 3px);margin-top:0}',
+  '.fade{transition:background-color 60s;background:var(--back);background-size:cover}',
+  '.around{background:var(--back);background-size:cover}', '.point{background:var(--back);background-size:cover}', '.point:hover{background-color:rgb(0, 128, 0)}', '@page{margin:var(--gap, 3px);margin-top:0}',
   '@supports (display: block){@media (max-width: 1px){.twice{font:var(--text);line-height:4}} .twice{font:var(--text);line-height:4}}',
   '.outer{font:var(--text);line-height:5; .inner{padding:var(--gap, 7px 9px);padding-top:1px} margin:var(--gap, 3px 4px);margin-top:2px}']);
 add('print', ['.printed{font:var(--text);line-height:6}']);
@@ -31,6 +32,7 @@ test("rules added by script keep what Chrome does not tell of them", async t => 
     const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(opened.tab_id).target_id);
     const reply = await connection.send("Runtime.evaluate", { expression }, sessionId);
     assert(!reply.exceptionDetails, reply.exceptionDetails?.exception?.description);
+    return reply.result.value;
   };
   const { subscription_id } = await host.request({ op: "mirror_subscribe", tab_id: opened.tab_id, generation: opened.generation, device_scale_factor: 1, wire: 2 });
   let sequence = 0, stream = Buffer.alloc(0);
@@ -78,8 +80,21 @@ test("rules added by script keep what Chrome does not tell of them", async t => 
   await evaluate(`document.adoptedStyleSheets = []; document.head.insertAdjacentHTML('beforeend', '<style id="theme">p{}</style>')`);
   await evaluate(`document.getElementById('theme').textContent = ':root{--text:italic 700 37px/1.5 serif !important}'`);
   await until("the variable from an edited sheet", shows(37));
-  const back = color => text => new RegExp(`background-color:\\s*rgb\\(${color}\\)`).test(rule(text, ".fade"));
-  await until("the colour before", back("255, ?0, ?0"));
+  const back = (selector, color) => text => new RegExp(`background-color:\\s*rgb\\(${color.join(", ?")}\\)`).test(rule(text, selector));
+  await until("the colour before", back(".fade", [255, 0, 0]));
   await evaluate(`document.documentElement.style.setProperty('--back', 'rgb(0, 0, 255)')`);
-  await until("the colour a transition ends at", back("0, ?0, ?255"));
+  await until("the colour a transition ends at, while it runs", back(".fade", [0, 0, 255]));
+  // Under the pointer an element shows what its rule for that state sets: that is not the value of the rule without it.
+  const point = async (x, y) => {
+    const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(opened.tab_id).target_id);
+    await connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sessionId);
+  };
+  const { x, y } = JSON.parse(await evaluate(`document.querySelector('.point').scrollIntoView({ block: 'center' }); JSON.stringify(document.querySelector('.point').getBoundingClientRect())`));
+  await point(x + 5, y + 5);
+  assert.equal(await evaluate(`getComputedStyle(document.querySelector('.point')).backgroundColor`), "rgb(0, 128, 0)");
+  await evaluate(`document.documentElement.style.setProperty('--back', 'rgb(9, 8, 7)')`);
+  await until("a new colour around the pointer", back(".around", [9, 8, 7]));
+  assert(back(".point", [0, 0, 255])(texts.at(-1)), rule(texts.at(-1), ".point"));
+  await point(1, 1);
+  await until("the new colour once the pointer left", back(".point", [9, 8, 7]));
 });

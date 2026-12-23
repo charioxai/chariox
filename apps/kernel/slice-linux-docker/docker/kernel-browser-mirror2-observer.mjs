@@ -934,14 +934,54 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const shownSheets = new WeakSet();
     const EMPTY = /(?<=^|;\s*)(-?[a-z][a-z-]*):\s*;/g;
     const PSEUDO_ELEMENT = /::?(?:before|after|marker|placeholder|first-line|first-letter|backdrop|file-selector-button)\s*$/;
+    const members = selector => split(selector, c => c === ',').map(member => {
+      const pseudo = PSEUDO_ELEMENT.exec(member)?.[0].trim() ?? null;
+      return { plain: (pseudo ? member.replace(PSEUDO_ELEMENT, '') : member).trim() || '*', pseudo: pseudo && `::${pseudo.replace(/^:+/, '')}` };
+    });
+    // The page's rules for a pointed at, pressed or focused element that apply somewhere now, collected once per read.
+    const STATE = /:(?:hover|active|focus)\b/;
+    const stateRules = new WeakMap(), rulesForState = root => {
+      const known = stateRules.get(root); if (known && performance.now() - known.at < 50) return known.rules;
+      const rules = [], add = (selector, style) => {
+        for (const member of members(selector)) try { if (STATE.test(member.plain) && root.querySelector(member.plain)) rules.push({ ...member, names: [...style] }); } catch {}
+      };
+      const walk = (list, parent) => {
+        for (const rule of list) {
+          const selector = rule.selectorText && parent ? resolveNestedSelector(parent, rule.selectorText) : rule.selectorText ?? parent;
+          if (rule.style?.length && selector && STATE.test(selector)) add(selector, rule.style);
+          if (rule.cssRules?.length) walk(rule.cssRules, selector);
+        }
+      };
+      for (const sheet of [...root.styleSheets ?? [], ...root.adoptedStyleSheets ?? []]) try { walk(sheet.cssRules, null); } catch {} // not readable
+      stateRules.set(root, { at: performance.now(), rules });
+      return rules;
+    };
+    // `byState`: such a rule sets the value now, on the element or through a variable it takes over. `value`: what a running
+    // transition ends at; until then the element still shows its old value.
     const shownStyles = (selector, root) => {
-      const view = (root.ownerDocument ?? root).defaultView, styles = [];
-      for (const member of split(selector, c => c === ',')) {
-        const pseudo = PSEUDO_ELEMENT.exec(member)?.[0].trim() ?? null;
-        let elements = []; try { elements = root.querySelectorAll((pseudo ? member.replace(PSEUDO_ELEMENT, '') : member).trim() || '*'); } catch {}
-        for (let i = 0; i < elements.length && styles.length < 8; i++) styles.push(view.getComputedStyle(elements[i], pseudo));
+      const view = viewOf(root), styles = [];
+      for (const { plain, pseudo } of members(selector)) {
+        let elements = []; try { elements = root.querySelectorAll(plain); } catch {}
+        for (const element of elements) {
+          if (styles.length >= 8) return styles;
+          const style = view.getComputedStyle(element, pseudo), ends = new Map();
+          const states = rulesForState(root).filter(rule => element.closest(rule.plain));
+          const variable = states.some(({ names }) => names.some(name => name.startsWith('--')));
+          const own = new Set(states.filter(rule => rule.pseudo === pseudo && element.matches(rule.plain)).flatMap(({ names }) => names));
+          for (const { transitionProperty: name, effect } of element.getAnimations({ subtree: Boolean(pseudo) })) {
+            if (name && effect.target === element && (effect.pseudoElement ?? null) === pseudo) ends.set(name, effect.getKeyframes().at(-1)?.[name.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())]);
+          }
+          styles.push({ byState: name => variable || own.has(name), value: name => ends.get(name) || style.getPropertyValue(name) });
+        }
       }
       return styles;
+    };
+    const settledValues = new WeakMap(); // root -> selector and property -> the last value no such rule set
+    const shownValue = (styles, selector, name, root) => {
+      if (!settledValues.has(root)) settledValues.set(root, new Map());
+      const settled = settledValues.get(root), at = `${selector}\n${name}`, free = styles.filter(({ byState }) => !byState(name));
+      if (free.length) settled.set(at, mostCommon(free.map(({ value }) => value(name)))); else shownHeld = true;
+      return settled.get(at) ?? mostCommon(styles.map(({ value }) => value(name)));
     };
     const mostCommon = values => { const count = new Map(); let best = ''; for (const value of values) { count.set(value, (count.get(value) ?? 0) + 1); if (count.get(value) > (count.get(best) ?? 0)) best = value; } return best; };
     const viewOf = root => (root.ownerDocument ?? root).defaultView;
@@ -952,7 +992,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const shownDeclarations = (own, selector, root) => {
       if (!selector || !LOSSY.test(`;${own}`)) return own;
       const styles = shownStyles(selector, root);
-      return styles.length ? own.replace(EMPTY, (_, name) => `${name}: ${mostCommon(styles.map(style => style.getPropertyValue(name)))};`) : own;
+      return styles.length ? own.replace(EMPTY, (_, name) => `${name}: ${shownValue(styles, selector, name, root)};`) : own;
     };
     const withShownValues = (rule, keep, root, parent = null) => {
       const text = serializedRule(rule, keep);
@@ -1045,7 +1085,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         listened.add(root);
         if (root.nodeType === 9) for (const type of ['loading', 'loadingdone', 'loadingerror']) root.fonts.addEventListener(type, wake, { signal: listening.signal });
         const listen = (type, fn) => root.addEventListener(type, fn, { capture: true, passive: true, signal: listening.signal });
-        for (const type of ['transitionend', 'transitioncancel']) listen(type, shownSettled);
+        for (const type of ['pointerout', 'pointerup', 'focusout']) listen(type, () => shownReleased());
         if (root.nodeType === 9) { listen('readystatechange', wake); listen('fullscreenchange', wake); listen('webkitfullscreenchange', wake); }
         // Row 486: media events do not bubble; the capture listener sees play, pause and end of every mirrored element.
         for (const type of ['playing', 'pause', 'ended', 'emptied']) listen(type, wake);
@@ -1736,9 +1776,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const imports = sheet => { try { const LayerRule = sheet?.ownerNode?.ownerDocument?.defaultView?.CSSLayerStatementRule ?? CSSLayerStatementRule; for (const rule of sheet?.cssRules ?? []) { if (rule.type === 3) return true; if (!(rule instanceof LayerRule)) return false; } } catch {} return false; };
     // Values read from the page's elements (see withShownValues) follow a new element, a theme or a new width: read again after
     // such a change, at most five times a second.
-    let shownStale = false, shownAt = 0, shownWidth = window.innerWidth, shownTimer = 0;
-    // During a transition an element still shows its old value; what it ends at is read when it is over.
-    const shownSettled = () => { shownStale = true; if (shownOutdated()) wake(); };
+    let shownStale = false, shownAt = 0, shownWidth = window.innerWidth, shownTimer = 0, shownHeld = false;
+    // A value that only a pointed at, pressed or focused element could tell is read again when that is over.
+    const shownReleased = () => { if (!shownHeld) return; shownHeld = false; shownStale = true; if (shownOutdated()) wake(); };
     const shownOutdated = () => (shownStale || shownWidth !== window.innerWidth) && [...styleNodes.values()].some(entry => shownSheets.has(entry.node.sheet));
     const shownValuesDue = () => {
       if (adoptedDirty || [dirty.attrs, dirty.children, dirty.replace, dirty.sheets, dirty.cssom].some(set => set.size > 0)) shownStale = true;
