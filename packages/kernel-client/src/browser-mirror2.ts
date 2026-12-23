@@ -1119,6 +1119,7 @@ export class BrowserMirror2Renderer {
     if (!node) return // removed earlier in this packet
     switch (op.op) {
       case 'fonts': this.fontRequirements.set(op.id, op.required); this.fontRequirementsVersion++; this.shadowFonts(node as Document, op.absent ?? []); break
+      case 'gutter': break // the view of the app lays the page out with it; this copy keeps its own bars
       case 'children': {
         const frames: Array<{ frame: HTMLIFrameElement; id: string }> = []
         // A frame's child is its document: rebuild the frame's own document.

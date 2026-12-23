@@ -619,7 +619,7 @@ fn browser_mirror2_scrollbar_room_1083_shape_is_pinned() {
     let bytes = include_bytes!("browser-mirror2-scrollbar-room-1083.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "992b06d4d5f42ae8046d90f8d37ffe454c04407203c3700fede0e09ca1f71913"
+        "83702a3787311abfb24a0752c39a8e2db51f2a08444edec7fa1c476a041478e4"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

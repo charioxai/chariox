@@ -25,6 +25,7 @@ export type Mirror2Op =
   | { op: 'fragment'; id: string; fragment: string | null }
   /** Unreleased539: native loaded-font descriptors for this document; null while pending. */
   | { op: 'fonts'; id: string; required: string[] | null; absent?: string[] }
+  | { op: 'gutter'; id: string; width: number; hidden: [boolean, boolean] }
 // A slice carries `offset`/`total` (base64 characters); slices of a key arrive in order.
 // `retained`: a font this subscription already holds (named by resource_id, no bytes).
 export type Mirror2Resource = { key: string; resource_id: string; mime_type: string; data_base64: string; offset?: number; total?: number; retained?: true }

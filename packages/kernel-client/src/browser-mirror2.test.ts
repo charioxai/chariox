@@ -832,6 +832,12 @@ test('MP-08/MP-10/MP-11 source font failure metadata is bounded and authenticate
  for(const font_failures of [null,'x',[valid,valid],['not-a-digest'],Array(129).fill(valid)])assert.throws(()=>validateMirror2Packet(base(tree(element('p')),{font_failures} as unknown as Partial<Mirror2Packet>),new Map()),/unsafe mirror header/)
 })
 
+test('Row 1449: the scrollbar room of a document is known, bounded, and only of a document',()=>{
+ const nodes:Mirror2Record[]=[{id:'n1',parent:null,kind:'document'},{id:'n2',parent:'n1',kind:'element',tag:'p'}]
+ const check=(op:object)=>validateMirror2Packet(base(nodes,{ops:[{op:'gutter',id:'n1',width:15,hidden:[false,true],...op}]}as any),new Map())
+ check({});check({width:0})
+ for(const op of [{id:'n2'},{width:-1},{width:257},{width:'15'},{hidden:[true]},{hidden:[0,1]}])assert.throws(()=>check(op),/unsafe mirror/)
+})
 test('MP-08/MP-10/MP-11 native font requirements are bounded and target a known document only',()=>{
  const nodes:Mirror2Record[]=[{id:'n1',parent:null,kind:'document'},{id:'n2',parent:'n1',kind:'element',tag:'p'}]
  const hashes=Array.from({length:129},(_,i)=>i.toString(16).padStart(64,'0'))
