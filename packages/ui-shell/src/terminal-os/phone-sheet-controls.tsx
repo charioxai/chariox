@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useEffect, useLayoutEffect, useRef } from "react"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
+import { leaveMoving } from "./phone-leave.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
 import { ActionControl } from "./action-control.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
@@ -75,7 +76,6 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
     ensureHeadStyle(doc, "phone-work-sheet", phoneWorkSheetStyles)
     const overlay = sheet.parentElement?.matches(".shell-overlay") ? sheet.parentElement : null
     const modal = sheet.matches(".ds-modal-inner") ? sheet.closest<HTMLElement>("dialog.ds-modal") : null
-    const isShortSheet = Boolean(overlay && sheet.matches(".short-sheet, .phone-machine-detail"))
     const layer = sheet.matches("[aria-modal=true]") && overlay ? overlay : sheet
     const viewport = doc.defaultView?.visualViewport
     // Rely on CSS fallback (calc(100dvh - var(--phone-status-height, 0px))) on Frame 1; sync visualViewport on rAF and resize/scroll
@@ -118,7 +118,6 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
     }
     if (overlay) {
       overlay.dataset.hasPhoneSheet = "true"
-      if (isShortSheet) overlay.dataset.hasShortPhoneSheet = "true"
     }
     if (modal) modal.dataset.hasPhoneSheet = "true"
     // A nested picker may be a sibling portal. Its layer belongs above its caller's overlay.
@@ -166,6 +165,18 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
       dragRef.current?.cancel()
       scrimRef.current = null
       if (fitFrame) view?.cancelAnimationFrame(fitFrame)
+      const leaves = !modal && sheet.dataset.sheetGone === undefined
+      if (leaves) {
+        leaveMoving(overlay ?? sheet, sheet)
+        if (scrim) leaveMoving(scrim)
+        // The sheet keeps its look while it goes down.
+        queueMicrotask(() => {
+          const gone = overlay ?? sheet
+          if (gone.dataset.leaving === undefined) return
+          sheet.dataset.phoneSheet = ""
+          if (overlay) overlay.dataset.hasPhoneSheet = "true"
+        })
+      }
       scrim?.remove()
       shellObserver?.disconnect()
       sheets.splice(sheets.indexOf(sheet), 1)
@@ -174,7 +185,6 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
       delete sheet.dataset.phoneWindowSheet
       if (overlay) {
         delete overlay.dataset.hasPhoneSheet
-        if (isShortSheet) delete overlay.dataset.hasShortPhoneSheet
       }
       if (modal) delete modal.dataset.hasPhoneSheet
       layer.style.removeProperty("--phone-sheet-level")

@@ -7,6 +7,7 @@ import { Button } from "../design-system/Button.js"
 import { useAction } from "./data/use-action.js"
 import { locationSaveFailed, usePhoneControls, type usePhoneStatus } from "./data/use-phone-status.js"
 import type { QuickSettingsSection } from "./settings-window.js"
+import { leaveMoving } from "./phone-leave.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { PhoneBattery } from "./phone-battery.js"
 import { KioskWifiContext } from "./shell-link.js"
@@ -270,6 +271,7 @@ export const QuickSettings = memo(function QuickSettings({ navigator, kernel, st
     return () => {
       if (frame && typeof view?.cancelAnimationFrame === "function") view.cancelAnimationFrame(frame)
       element.close()
+      leaveMoving(element, null, true)
     }
   }, [])
   return <dialog ref={dialog} className="phone-quick" aria-label="Quick settings" onCancel={close}

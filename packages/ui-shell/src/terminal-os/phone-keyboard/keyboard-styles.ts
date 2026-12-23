@@ -61,6 +61,7 @@ dialog.ds-modal[data-phone-kbd-open="true"] > .ds-modal-inner[data-phone-sheet] 
   contain: layout paint style;
   will-change: transform, opacity;
   transform: translate3d(0, 0, 0);
+  transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1);
 }
 /* Avoid toggling inherited pointer-events across all ~135 keyboard key nodes; transform + clip-path keep the hidden deck unclickable. */
 .phone-inapp-kbd[hidden] {
@@ -68,6 +69,7 @@ dialog.ds-modal[data-phone-kbd-open="true"] > .ds-modal-inner[data-phone-sheet] 
   opacity: 0;
   clip-path: inset(100% 0 0 0);
   transform: translate3d(0, 100%, 0);
+  transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1), opacity 0s linear var(--move-duration), clip-path 0s linear var(--move-duration);
 }
 .phone-inapp-kbd-strip {
   display: flex;

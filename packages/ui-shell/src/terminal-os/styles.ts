@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { batteryModeStyles } from "./battery-mode.js"
 import { materialStyles } from "./material-styles.js"
 import { notificationStyles } from "./notification-styles.js"
 import { responsibleStyles } from "./responsible-styles.js"
@@ -202,10 +203,10 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .desktop[data-desk-active] { z-index: 0; }
 .terminal-os .desktop[data-desk-active="true"] { z-index: 1; }
 .terminal-os .desktop[data-desk-active="false"] { will-change: opacity; pointer-events: none; }
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)),
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *,
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::before,
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::after { animation-play-state: paused !important; }
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert]:not([data-leaving]), .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)),
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert]:not([data-leaving]), .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *,
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert]:not([data-leaving]), .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::before,
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert]:not([data-leaving]), .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::after { animation-play-state: paused !important; }
 @keyframes m-sw-a { from { opacity: 0.78; } }
 @keyframes m-sw-b { from { opacity: 0.78; } }
 .terminal-os .window-layer[data-machine-switch="a"] { animation: m-sw-a calc(150 * var(--ms)) ease-out; }
@@ -410,9 +411,9 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .signed-out-status .placeholder-view { min-height: 0; pointer-events: auto; }
 .terminal-os .signed-out-status .placeholder-view p:empty { display: none; }
 .terminal-os .kernel-status-dot.connecting, .terminal-os .kernel-status-dot.reconnecting { position: relative; background: transparent; color: var(--muted); }
-.terminal-os .kernel-status-dot:is(.connecting, .reconnecting):empty { width: calc(var(--px) * 11); height: calc(var(--px) * 11); flex: 0 0 calc(var(--px) * 11); border: calc(var(--px) * 1.5) solid color-mix(in srgb, currentColor 24%, transparent); border-top-color: currentColor; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) steps(8, end) infinite; }
+.terminal-os .kernel-status-dot:is(.connecting, .reconnecting):empty { width: calc(var(--px) * 11); height: calc(var(--px) * 11); flex: 0 0 calc(var(--px) * 11); border: calc(var(--px) * 1.5) solid color-mix(in srgb, currentColor 24%, transparent); border-top-color: currentColor; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) linear infinite; }
 @keyframes kernel-dot-spin { to { transform: rotate(360deg); } }
-.terminal-os .kernel-status-dot svg { position: absolute; width: calc(var(--px) * 12); height: calc(var(--px) * 12); left: calc(var(--px) * -2.5); top: calc(var(--px) * -2.5); overflow: visible; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) steps(8, end) infinite; }
+.terminal-os .kernel-status-dot svg { position: absolute; width: calc(var(--px) * 12); height: calc(var(--px) * 12); left: calc(var(--px) * -2.5); top: calc(var(--px) * -2.5); overflow: visible; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) linear infinite; }
 .terminal-os .kernel-status-dot line { stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; opacity: .25; }
 .terminal-os .kernel-status-dot line:first-child { opacity: 1; }
 @media (prefers-reduced-motion: reduce) { .terminal-os .kernel-status-dot svg, .terminal-os .kernel-status-dot:is(.connecting, .reconnecting):empty { animation: none; will-change: auto; } }
@@ -451,5 +452,5 @@ html[data-route-shell="terminal"] { line-height: normal; }
 
 // The Workflows window's own rules sit between these two parts once its code loads (shell-sheets.ts).
 export const terminalOsStylesBeforeWorkflows = shellFontFaces + "\n" + prototypeStyles + dockStyles + roomViewStyles + workflowStyles
-export const terminalOsStylesAfterWorkflows = shellStyles + paneStyles + buttonStyles + notificationStyles + responsibleStyles + paneStripStyles + agentsPanelStyles + materialStyles
+export const terminalOsStylesAfterWorkflows = shellStyles + paneStyles + buttonStyles + notificationStyles + responsibleStyles + paneStripStyles + agentsPanelStyles + materialStyles + batteryModeStyles
 export const terminalOsStyles = terminalOsStylesBeforeWorkflows + terminalOsStylesAfterWorkflows

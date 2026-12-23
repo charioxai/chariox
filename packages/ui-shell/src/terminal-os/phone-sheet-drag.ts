@@ -124,6 +124,7 @@ export function createSheetDrag(getTargets: () => SheetDragTargets, onDismiss: (
         dismissing = false
         clearSettle()
         clearInline(sheet, scrim)
+        sheet.dataset.sheetGone = ""
         onDismiss()
       }
       const onEnd = (e: TransitionEvent) => { if (e.target === sheet && e.propertyName === "transform") done() }

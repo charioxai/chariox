@@ -55,8 +55,15 @@ export const phoneQuickStyles = `
   .terminal-os .quick-grip::after { width: var(--touch-target); }
 }
 @media (max-width: 700px) and (prefers-reduced-motion: no-preference) {
-  .terminal-os dialog.phone-quick::backdrop { transition: opacity calc(var(--desk-slide-duration) * 0.18) ease-out; }
-  .terminal-os .quick-panel { transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1); }
+  .terminal-os dialog.phone-quick::backdrop { transition: opacity var(--move-duration) ease-out; }
+  .terminal-os .quick-panel { transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1); }
+  .terminal-os dialog.phone-quick[data-leaving], .terminal-os dialog.phone-quick[data-leaving]::backdrop, .terminal-os dialog.phone-quick[data-leaving] .quick-panel { transition: none; }
+  .terminal-os dialog.phone-quick[data-leaving] { pointer-events: none; animation: phone-quick-stays var(--move-duration) forwards; }
+  .terminal-os dialog.phone-quick[data-leaving]::backdrop { animation: phone-quick-shade-leaves var(--move-duration) ease-out forwards; }
+  .terminal-os dialog.phone-quick[data-leaving] .quick-panel { animation: phone-quick-leaves var(--move-duration) cubic-bezier(.32, .72, 0, 1) forwards; }
+  @keyframes phone-quick-stays { from, to { opacity: 1; } }
+  @keyframes phone-quick-shade-leaves { to { opacity: 0; } }
+  @keyframes phone-quick-leaves { to { transform: translate3d(0, -100%, 0); } }
   @starting-style {
     .terminal-os dialog.phone-quick::backdrop { opacity: 0; }
     .terminal-os .quick-panel { transform: translate3d(0, -100%, 0); }

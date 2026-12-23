@@ -85,7 +85,7 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
       }
       const onEnd = (event: TransitionEvent) => { if (event.target === overlayLayer && event.propertyName === "opacity") settle() }
       overlayLayer.addEventListener("transitionend", onEnd)
-      focusTimer = setTimeout(settle, 180)
+      focusTimer = setTimeout(settle, 400)
       focusTransitionCleanup = () => {
         overlayLayer.removeEventListener("transitionend", onEnd)
         if (focusTimer !== null) { clearTimeout(focusTimer); focusTimer = null }

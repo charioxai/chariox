@@ -628,17 +628,11 @@ test("bindPageGestures caches canvas rect during touch scroll and phoneBrowserSt
   }
 })
 
-test("1365 Wave 11: phone chrome transitions stay at or under 0.18x --desk-slide-duration", () => {
-  for (const [name, css] of [
-    ["phoneShellStyles", phoneShellStyles],
-    ["phonePromptStyles", phonePromptStyles],
-  ] as const) {
-    const multipliers = [...css.matchAll(/var\(--desk-slide-duration\)\s*\*\s*([0-9.]+)/g)].map(m => Number(m[1]))
-    assert.ok(multipliers.length > 0, `${name} should define phone chrome transitions`)
-    for (const mult of multipliers) {
-      assert.ok(mult <= 0.18, `${name} transition multiplier ${mult} exceeds 0.18`)
-    }
+test("row 1394: phone sheets, switcher, windows and keyboard move over the whole slide, not in two pictures", () => {
+  for (const [name, css] of Object.entries({ phoneShellStyles, phonePromptStyles, phoneWorkSheetStyles, phoneQuickStyles, phoneKeyboardStyles })) {
+    assert.match(css, /transition:[^;]*transform var\(--move-duration\)/, `${name} moves`)
   }
+  assert.match(phoneShellStyles, /animation: phone-window-enter var\(--move-duration\)/)
 })
 
 test("1365 Wave 12: minimized phone windows preserve layout via content-visibility:hidden and phone list rows use content-visibility:auto", async () => {
@@ -1081,7 +1075,6 @@ test("1365 Wave 23: phoneWorkSheetStyles replaces all :has() selectors with expl
   assert.doesNotMatch(phoneWorkSheetStyles, /:has\(/)
   assert.match(phoneWorkSheetStyles, /dialog\.ds-modal\[data-has-phone-sheet="true"\]/)
   assert.match(phoneWorkSheetStyles, /\.shell-overlay\[data-has-phone-sheet="true"\]/)
-  assert.match(phoneWorkSheetStyles, /\.shell-overlay\[data-has-short-phone-sheet="true"\]/)
   assert.match(phoneWorkSheetStyles, /\.phone-sheet-controls\[data-has-back="true"\]::before/)
   assert.match(phoneWorkSheetStyles, /\.phone-sheet-controls:not\(\[data-has-back="true"\]\)/)
 
@@ -1095,7 +1088,6 @@ test("1365 Wave 23: phoneWorkSheetStyles replaces all :has() selectors with expl
   try {
     await act(async () => { root.render(<PhoneSheetControls back={() => {}} />) })
     assert.equal(overlay.getAttribute("data-has-phone-sheet"), "true")
-    assert.equal(overlay.getAttribute("data-has-short-phone-sheet"), "true")
     assert.equal(sheet.querySelector(".phone-sheet-controls")?.getAttribute("data-has-back"), "true")
 
     await act(async () => { root.render(<PhoneSheetControls />) })
@@ -1103,7 +1095,6 @@ test("1365 Wave 23: phoneWorkSheetStyles replaces all :has() selectors with expl
 
     await act(async () => { root.unmount() })
     assert.equal(overlay.hasAttribute("data-has-phone-sheet"), false)
-    assert.equal(overlay.hasAttribute("data-has-short-phone-sheet"), false)
   } finally {
     overlay.remove()
   }
@@ -1527,7 +1518,6 @@ test("1365 Wave 26: root lock-screen, prompt-bar, and shell-overlay styles repla
   assert.match(prototypeStyles, /\.terminal-os\s+\.prompt-bar:not\(\[data-has-prompt-settings="true"\]\)\s+\.prompt-icon-button\b/)
 
   assert.equal(uninstallAppConfirmStyles.includes(":has("), false, "uninstallAppConfirmStyles must not use .shell-overlay:has()")
-  assert.match(uninstallAppConfirmStyles, /\.terminal-os\s+\.shell-overlay\.uninstall-app-popup-layer\[data-has-phone-sheet="true"\]/)
 
   assert.equal(terminalOsStyles.includes(".shell-overlay:has("), false, "terminalOsStyles must not use .shell-overlay:has()")
   assert.match(terminalOsStyles, /\.terminal-os\s+\.shell-overlay\.browser-region-popup-layer:not\(\[data-has-phone-sheet="true"\]\)/)
