@@ -113,6 +113,8 @@ impl CommandRouter {
                     redact_call_result_for_lock(&mut result);
                 }
                 texts.redact(&mut result);
+                self.runtime_state
+                    .show_calls_read_by_request(&command.caller.caller_id, &result);
                 Ok(LocalDaemonResponse::Call { result })
             }),
             LocalDaemonRequest::Dictation(request) => boxed_handler(|| async move {
@@ -1217,7 +1219,7 @@ impl CommandRouter {
     }
 }
 
-fn scrub_snapshot(call: &mut crate::local::CallSnapshot) {
+pub(crate) fn scrub_snapshot(call: &mut crate::local::CallSnapshot) {
     if let crate::local::CallHandler::Agent { instruction, .. } = &mut call.handler {
         instruction.clear();
     }

@@ -2,6 +2,7 @@
 //! with a watched voice modem; the call agent lists its in-call tools even while idle. `place` dials when the person or
 //! the agent's instructions ask (no confirmation: the call shows on every client with Hang up and Take over);
 //! `answer` needs a prompt the person sent while that call rang. Emergency numbers are never an agent's to call.
+use super::call_texts::CallTexts;
 use super::*;
 use crate::calls::agent_call::{AgentConversation, Heard};
 use crate::calls::{AgentBinding, AgentHangUp, PlaceOutcome};
@@ -19,6 +20,7 @@ pub(crate) const CALL_SEND_DTMF: &str = "chariox.call.send_dtmf";
 pub(crate) const CALL_HAND_OVER: &str = "chariox.call.hand_over";
 pub(crate) const CALL_NOTE: &str = "chariox.call.note";
 pub(crate) const CALL_REQUEST: &str = "chariox.call.request";
+pub(crate) const CALL_READ: &str = "chariox.call.read";
 const IN_CALL: [&str; 5] = [
     CALL_SPEAK,
     CALL_HANG_UP,
@@ -26,8 +28,9 @@ const IN_CALL: [&str; 5] = [
     CALL_HAND_OVER,
     CALL_NOTE,
 ];
-const ALL: [&str; 9] = [
+const ALL: [&str; 10] = [
     CALL_STATUS,
+    CALL_READ,
     CALL_REQUEST,
     CALL_PLACE,
     CALL_ANSWER,
@@ -72,6 +75,7 @@ fn spec(name: &str, description: &str, schema: serde_json::Value) -> RuntimeTool
 /// For every agent of the owner on this phone's kernel.
 fn phone_specs() -> Vec<RuntimeToolSpec> {
     vec![
+        spec(CALL_READ, "What was said on one of the person's phone calls: who said what, with times. Only when the person asks about a call. Without arguments: the last call. Or give a name, a number or a day; when several calls fit you get a list.", super::call_read::schema()),
         spec(CALL_STATUS, "This kernel's phone: its modem, its call agent, its open calls, and the call you are on with what was said.", serde_json::json!({"type":"object","properties":{},"additionalProperties":false})),
         spec(CALL_REQUEST, "Ask this phone's call agent to call a number with a goal. It places the call (never an emergency number) and you get one message with the outcome and the summary when the call ends. Agents on another kernel of the owner send the same as the Call request `request_call` to this kernel, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string"},"goal":{"type":"string","description":"What the call is for"}},"additionalProperties":false})),
     ]
@@ -339,9 +343,22 @@ impl KernelRuntimeState {
                             "ended": conversation.ended().is_some(),
                         })
                     });
+                let mut open_calls = self.owned.calls.open_calls();
+                // What somebody asked of the call agent on another call is that call's text (row 1936).
+                if self.call_texts_for_agent(&agent.session, &agent.agent_id) != CallTexts::Open {
+                    let own = self
+                        .owned
+                        .calls
+                        .agent_call_of(agent.session.id(), &agent.agent_id)
+                        .map(|(call_id, _)| call_id);
+                    open_calls
+                        .iter_mut()
+                        .filter(|call| own.as_ref() != Some(&call.call_id))
+                        .for_each(crate::runtime::router::priority_dispatch::scrub_snapshot);
+                }
                 serde_json::json!({
                     "modem": self.owned.calls.modem_state(),
-                    "open_calls": self.owned.calls.open_calls(),
+                    "open_calls": open_calls,
                     "your_call": bound,
                 })
             }
@@ -358,6 +375,17 @@ impl KernelRuntimeState {
                     "call_agent_unavailable",
                     super::calls_runtime::call_agent_warming(),
                 ))
+            }
+            CALL_READ => {
+                let arguments = args(arguments)?;
+                self.call_texts_for_agent(&agent.session, &agent.agent_id)
+                    .admit_reading()?;
+                self.read_call_for_agent(
+                    agent.session.id(),
+                    &agent.agent_id,
+                    &agent.run_id,
+                    arguments,
+                )?
             }
             CALL_PLACE => self.agent_place(&agent, args(arguments)?).await?,
             CALL_ANSWER => self.agent_answer(&agent, args(arguments)?).await?,

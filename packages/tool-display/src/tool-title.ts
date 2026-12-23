@@ -78,6 +78,12 @@ export function toolDisplayTitle(update: ToolTranscriptUpdate, patchFiles: reado
       return verb("Showed a page", "Showing a page")
     case "charioxwait":
       return verb("Waited", "Waiting")
+    case "charioxcallread":
+    case "callread":
+      return verb("Looked for the call", "Looking for the call")
+    // The kernel's own row, whichever way the agent got the words of a call.
+    case "charioxcalltext":
+      return toolTitleCallText(input)
     case "charioxvisualpreview":
     case "visualpreview":
     case "charioxcharioxvisualpreview":
@@ -328,6 +334,22 @@ function toolTitlePatchObject(files: readonly ApplyPatchFile[], active = false) 
 }
 
 // The Room's own question to the person: its row keeps what was asked and, once answered, the choice.
+let callClock: Intl.DateTimeFormat | undefined
+let callDay: Intl.DateTimeFormat | undefined
+
+/** "Read the call with Mia Berg, 2:03 PM"; with the day when it was not today. */
+function toolTitleCallText(input: Record<string, unknown> | null, now = new Date()) {
+  const title = `Read the call with ${toolTitleShort(toolTitleString(input, "with")) ?? "a person"}`
+  const stamp = input?.call_started_at_ms
+  if (typeof stamp !== "number" || !Number.isFinite(stamp)) return title
+  const at = new Date(stamp)
+  callClock ??= new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
+  const time = callClock.format(at)
+  if (at.toDateString() === now.toDateString()) return `${title}, ${time}`
+  callDay ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })
+  return `${title}, ${callDay.format(at)}, ${time}`
+}
+
 function toolTitlePopup(update: ToolTranscriptUpdate, input: Record<string, unknown> | null, verb: (done: string, running: string) => string) {
   const question = toolTitleShort(toolTitleString(input, "title", "message"), 60)
   const output = typeof update.output === "string" ? update.output : JSON.stringify(update.output ?? "")

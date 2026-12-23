@@ -132,10 +132,11 @@ export function formatCallInstruction(raw: string | null | undefined): string | 
 }
 
 function callHandlerLabel(call: CallSnapshot): string | null {
+  const did = call.direction === "outbound" ? "made" : "took"
   switch (call.handler.kind) {
-    case "agent": return "Handled by Agent"
-    case "message_taker": return "Handled by Message taker"
-    case "person": return "Handled by You"
+    case "agent": return `Your agent ${did} this call`
+    case "message_taker": return "The message taker took this call"
+    case "person": return `You ${did} this call`
     default: return null
   }
 }
@@ -164,7 +165,6 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
   const summary = entry.summary?.trim() || null
   const voiceFallback = entry.voice_fallback?.trim() || null
   const instruction = formatCallInstruction(entry.instruction?.trim() || (entry.handler.kind === "agent" ? entry.handler.instruction.trim() : ""))
-  const hasContext = Boolean(summary || instruction || voiceFallback || lines.length > 0)
 
   return (
     <div className="phone-surface phone-recent-detail" data-recent-number-info>
@@ -199,12 +199,12 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
       ) : null}
       {lines.length > 0 ? (
         <div className="phone-detail-section">
-          <small className="phone-detail-label">Transcript</small>
-          <CallTranscript lines={lines} label="Call transcript" />
+          <small className="phone-detail-label">Text of the call</small>
+          <CallTranscript lines={lines} label="Text of the call" />
         </div>
       ) : null}
-      {loaded && !hasContext ? (
-        <p className="phone-empty" data-call-detail-empty>No transcript or summary was saved for this call.</p>
+      {loaded && lines.length === 0 ? (
+        <p className="phone-empty" data-call-detail-empty>No text was kept of this call.</p>
       ) : null}
     </div>
   )

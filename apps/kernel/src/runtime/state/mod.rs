@@ -164,6 +164,7 @@ mod visual;
 mod visual_preview;
 pub(crate) mod voice_slices_tools;
 pub(crate) use agent_process_watch::{WatchedHandover, WatchedProcessTransfer};
+pub(crate) use call_read::CALL_TEXT_ROW;
 pub(crate) use card_action_state::APPROVE_CHOICE_ID;
 #[cfg(test)]
 pub(crate) use critical_approval_passkey::critical_approval_audit_payload;
@@ -934,6 +935,7 @@ mod owner_handoff_runtime;
 pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGATION_KIND};
 mod call_agent_failure;
 mod call_agent_stall;
+mod call_read;
 mod call_texts;
 mod call_tools;
 pub(crate) mod calls_runtime;

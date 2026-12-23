@@ -1028,14 +1028,15 @@ test("row 1371: Recents call detail displays handler, summary, instructions, and
   const detail = host.querySelector("[data-recent-number-info]")!
   assert.ok(detail, "renders call detail view")
   assert.ok(client.log.includes("read:h-agent-1371"), "reads persisted call detail from kernel")
-  assert.match(detail.querySelector("[data-call-detail-handler]")?.textContent ?? "", /Agent/)
+  assert.match(detail.querySelector("[data-call-detail-handler]")?.textContent ?? "", /^Your agent made this call$/)
   assert.match(detail.querySelector("[data-call-detail-summary]")?.textContent ?? "", /Tuesday at 3 PM for the walkthrough/)
   assert.match(detail.querySelector("[data-call-detail-instruction]")?.textContent ?? "", /Confirm Tuesday at 3 PM/)
   const transcript = detail.querySelector("[data-call-transcript]")
   assert.ok(transcript, "renders persisted spoken transcript inside CallTranscript")
   assert.match(transcript.textContent ?? "", /Alex's automated assistant/)
   assert.match(transcript.textContent ?? "", /Tuesday at 3 PM works great/)
-  assert.doesNotMatch(transcript.textContent ?? "", /Ask about Tuesday/, "keeps internal steering notes out of spoken transcript")
+  assert.match(transcript.textContent ?? "", /To agentAsk about Tuesday/, "row 1802: what the person told the agent is part of the text, marked as not said on the call")
+  assert.match(detail.textContent ?? "", /Text of the call/)
   assert.ok(!detail.querySelector("[data-call-detail-empty]"))
   assert.ok(!detail.querySelector("[data-action=phone-recent-view-contact]"), "omits View contact for unsaved numbers")
 })
@@ -1051,7 +1052,7 @@ test("row 1371: Recents call detail shows plain-words empty note once read confi
   assert.ok(detail, "renders call detail view for known contact manual call")
   assert.ok(detail.querySelector("[data-action=phone-recent-view-contact]"), "shows View contact button for saved contact")
   assert.match(detail.querySelector("[data-call-detail-handler]")?.textContent ?? "", /You/)
-  assert.match(detail.querySelector("[data-call-detail-empty]")?.textContent ?? "", /No transcript or summary/)
+  assert.match(detail.querySelector("[data-call-detail-empty]")?.textContent ?? "", /^No text was kept of this call\.$/)
 })
 
 test("row 1371: failed call detail read stays silent without empty claim and recovers on client resync without navigating away", async t => {

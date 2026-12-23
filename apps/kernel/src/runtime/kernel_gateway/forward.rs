@@ -104,6 +104,11 @@ pub(crate) async fn forward_audited(
     // Authorization and audit keep the sudo identity; reach events belong to its live run.
     if let Ok(response) = &mut answered {
         gateway.note_forwarded(kernel, origin, request, response);
+        if matches!(request, LocalDaemonRequest::Call(_)) {
+            router
+                .runtime_state()
+                .show_calls_read_there(&caller.grant_id, response);
+        }
         gateway
             .follow_forwarded(follow_origin, kernel, request, response)
             .await;

@@ -48,6 +48,14 @@ impl CallTexts {
         })
     }
 
+    /// For the tool that reads a call's text.
+    pub(crate) fn admit_reading(self) -> Result<(), DaemonError> {
+        self.admit(&CallCommand::Read {
+            call_id: String::new(),
+            after_seq: 0,
+        })
+    }
+
     pub(crate) fn redact(self, result: &mut CallResult) {
         use crate::runtime::router::priority_dispatch::{
             redact_call_result_for_lock, redact_call_words,
@@ -167,6 +175,21 @@ impl KernelRuntimeState {
                     }
                 }
             }
+        }
+    }
+
+    /// For a tool of an agent of this phone.
+    pub(super) fn call_texts_for_agent(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+    ) -> CallTexts {
+        if self.device_services().is_locked() {
+            CallTexts::Locked
+        } else if self.person_asked_at(session, agent_id).is_some() {
+            CallTexts::Open
+        } else {
+            CallTexts::NotAsked
         }
     }
 

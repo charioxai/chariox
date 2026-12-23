@@ -22,7 +22,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "kernel owner access",
         routed: true,
-        description: "Read the phone's recent calls (Recents / call history), one call's transcript, or modem/call status. Pass `kernel` in JSON for another machine. Active call actions use chariox.call.* tools.",
+        description: "Read the phone's recent calls (Recents / call history), one call's transcript, or modem/call status. On the phone itself `chariox.call.read` finds a call by name, number or day and reads what was said. Pass `kernel` in JSON for another machine. Active call actions use chariox.call.* tools.",
     },
     MetaCommandDoc {
         name: "contacts",

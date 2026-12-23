@@ -11,6 +11,8 @@ const transcriptStyles = `
 `
 warmHeadStyle("phone-call-transcript", transcriptStyles)
 
+const speakerLabel: Readonly<Record<CallTranscriptLine["speaker"], string>> = { caller: "Caller", agent: "Agent", person_instruction: "To agent", note: "Note" }
+
 export const CallTranscript = memo(function CallTranscript({ lines, label = "Live call transcript" }: { readonly lines: readonly CallTranscriptLine[]; readonly label?: string }) {
   useHeadStyle("phone-call-transcript", transcriptStyles)
   const log = useRef<HTMLDivElement>(null)
@@ -35,7 +37,7 @@ export const CallTranscript = memo(function CallTranscript({ lines, label = "Liv
     <div ref={log} className="phone-transcript" role="log" aria-label={label} data-call-transcript>
       {lines.map(line => (
         <div key={line.seq} className="phone-transcript-line">
-          <span className="phone-transcript-speaker">{line.speaker === "caller" ? "Caller" : "Agent"}</span>
+          <span className="phone-transcript-speaker">{speakerLabel[line.speaker]}</span>
           <span>{line.text}</span>
         </div>
       ))}

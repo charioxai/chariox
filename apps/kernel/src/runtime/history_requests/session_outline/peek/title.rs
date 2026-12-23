@@ -20,6 +20,13 @@ pub(super) fn tool_title(snapshot: &Map<String, Value>, running: bool) -> String
     if raw_name == super::WAIT_TOOL {
         return wait_title(snapshot);
     }
+    if raw_name == crate::runtime::state::CALL_TEXT_ROW {
+        let with = input
+            .and_then(|input| input.get("with"))
+            .and_then(Value::as_str)
+            .map_or_else(|| "a person".into(), short);
+        return format!("Read the call with {with}");
+    }
     let name = compact_tool_name(raw_name);
     let field = |keys: &[&str]| {
         keys.iter().find_map(|key| {

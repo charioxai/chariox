@@ -1,0 +1,151 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+use super::*;
+
+fn call(name: Option<&str>, number: Option<&str>) -> CallSnapshot {
+    serde_json::from_value(serde_json::json!({
+        "call_id": "call-1", "direction": "incoming", "number": number, "contact_name": name,
+        "state": { "phase": "ended", "reason": "remote_ended" },
+        "handler": { "kind": "agent", "session_id": "s", "agent_id": "a", "instruction": "" },
+        "audio": { "muted": false, "speaker": false },
+        "started_at_ms": 1_797_260_000_000_u64, "answered_at_ms": 1_797_260_002_000_u64,
+        "ended_at_ms": 1_797_260_062_000_u64,
+        "audit": {
+            "voice_mode": "cascade", "voice_services": [], "disclosure_played": true, "tools_used": [],
+            "audio_kept": false
+        },
+    }))
+    .unwrap()
+}
+
+fn line(seq: u64, speaker: CallTranscriptSpeaker, text: &str) -> CallTranscriptLine {
+    CallTranscriptLine {
+        seq,
+        at_ms: 1_797_260_003_000 + seq,
+        speaker,
+        text: text.into(),
+        is_final: true,
+    }
+}
+
+#[test]
+fn row_1802_a_call_is_found_by_name_or_by_a_number_in_any_form() {
+    let mia = call(Some("Mía Berg-Olsen"), Some("+1 (202) 555-0123"));
+    for who in [
+        "mia",
+        "Mia Berg",
+        "BERG",
+        "olsen",
+        "2025550123",
+        "+1 202 555 0123",
+    ] {
+        assert!(is_with(&mia, who), "{who}");
+    }
+    for who in ["Mia Kohl", "ia", "2025550124", "-", "0123"] {
+        assert!(!is_with(&mia, who), "{who}");
+    }
+    let withheld = call(None, None);
+    assert!(!is_with(&withheld, "Mia") && !is_with(&withheld, "2025550123"));
+    assert_eq!(other_side(&withheld), "a withheld number");
+}
+
+#[test]
+fn row_1802_a_day_is_written_out_or_today_or_yesterday() {
+    let today = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+    for (day, expected) in [
+        ("today", "2027-01-01"),
+        ("Yesterday", "2026-12-31"),
+        ("2026-12-23", "2026-12-23"),
+    ] {
+        assert_eq!(day_of(day, today).unwrap().to_string(), expected);
+    }
+    assert!(day_of("last week", today).is_err());
+}
+
+#[test]
+fn row_1802_the_answer_says_who_said_what_and_says_so_when_no_text_was_kept() {
+    let mut mia = call(Some("Mia Berg"), Some("+12025550123"));
+    let empty = answer(&mia, &[line(1, CallTranscriptSpeaker::Caller, " ")], 0);
+    assert_eq!(empty["note"], NO_TEXT);
+    assert_eq!(empty["call"]["with"], "Mia Berg");
+    assert_eq!(empty["call"]["length_seconds"], 60);
+    assert!(empty.get("said").is_none() && !holds_words(&mia, &[]));
+
+    mia.audit.summary = Some("She comes on Friday.".into());
+    let lines = [
+        line(1, CallTranscriptSpeaker::Agent, "Hello."),
+        line(2, CallTranscriptSpeaker::Caller, "I come on Friday."),
+        line(3, CallTranscriptSpeaker::PersonInstruction, "Ask when."),
+    ];
+    let read = answer(&mia, &lines, 0);
+    assert_eq!(read["summary"], "She comes on Friday.");
+    let said = |index: usize| {
+        (
+            read["said"][index]["who"].as_str().unwrap(),
+            read["said"][index]["text"].as_str().unwrap(),
+        )
+    };
+    assert_eq!(said(0), ("the call agent", "Hello."));
+    assert_eq!(said(1), ("Mia Berg", "I come on Friday."));
+    assert_eq!(said(2), ("the person, to the call agent only", "Ask when."));
+    assert!(read.get("more_after_line").is_none());
+}
+
+#[test]
+fn row_1802_a_long_call_comes_in_parts_without_losing_or_repeating_a_line() {
+    let mia = call(Some("Mia Berg"), None);
+    let long = "w".repeat(MAX_TEXT_CHARS / 3);
+    let mut lines: Vec<_> = (1..=7)
+        .map(|seq| line(seq, CallTranscriptSpeaker::Caller, &long))
+        .collect();
+    // One line longer than an answer still comes, alone.
+    lines.push(line(
+        8,
+        CallTranscriptSpeaker::Caller,
+        &"w".repeat(MAX_TEXT_CHARS + 1),
+    ));
+    let (mut after, mut parts) = (0, Vec::new());
+    loop {
+        let part = answer(&mia, &lines, after);
+        parts.push(part["said"].as_array().unwrap().len());
+        match part["more_after_line"].as_u64() {
+            Some(next) => after = next,
+            None => break,
+        }
+    }
+    assert_eq!(parts, [3, 3, 1, 1]);
+}
+
+#[test]
+fn row_1802_only_an_answer_with_words_leaves_a_row_also_from_a_newer_phone() {
+    let answer = |lines: serde_json::Value, summary: serde_json::Value| {
+        serde_json::json!({
+            "event": "call", "next_seq": 1, "something_new": true, "lines": lines,
+            "call": {
+                "call_id": "call-1", "contact_name": null, "number": "+12025550123",
+                "started_at_ms": 5, "audit": { "summary": summary }, "something_new": true
+            }
+        })
+    };
+    let words = serde_json::json!([{ "text": "Hello" }]);
+    let row = ReadCall {
+        call_id: "call-1".into(),
+        with: "+12025550123".into(),
+        started_at_ms: 5,
+    };
+    let none = serde_json::Value::Null;
+    assert_eq!(
+        calls_read(&answer(words.clone(), none.clone())),
+        [row.clone()]
+    );
+    assert_eq!(
+        calls_read(&answer(serde_json::json!([]), "Friday".into())),
+        [row.clone()]
+    );
+    assert!(calls_read(&answer(serde_json::json!([]), none.clone())).is_empty());
+    let open = answer(words, none);
+    let status = serde_json::json!({ "event": "status", "status": { "open_calls": [open] } });
+    assert_eq!(calls_read(&status), [row]);
+    let history = serde_json::json!({ "event": "history", "calls": [{ "call_id": "call-1" }] });
+    assert!(calls_read(&history).is_empty());
+}

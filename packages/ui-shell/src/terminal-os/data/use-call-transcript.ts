@@ -8,16 +8,20 @@ type Lines = readonly CallTranscriptLine[]
 const empty: Lines = []
 
 // The initial read can finish after several live lines. A final line replaces a partial with the same sequence.
-function mergeSpeech(older: Lines, newer: Lines): Lines {
+// A live call shows speech only; the text of an ended call also shows what the person told the agent, and its notes.
+function mergeLines(older: Lines, newer: Lines, speechOnly: boolean): Lines {
   const spoken = new Map<number, CallTranscriptLine>()
   for (const lines of [older, newer]) {
     for (const line of lines) {
-      if (line.speaker !== "caller" && line.speaker !== "agent") continue
+      if (speechOnly && line.speaker !== "caller" && line.speaker !== "agent") continue
       if (line.final || !spoken.get(line.seq)?.final) spoken.set(line.seq, line)
     }
   }
   return [...spoken.values()].sort((a, b) => a.seq - b.seq)
 }
+
+const mergeSpeech = (older: Lines, newer: Lines) => mergeLines(older, newer, true)
+const mergeAll = (older: Lines, newer: Lines) => mergeLines(older, newer, false)
 
 export function useCallTranscript(client: KernelPhoneClient | null, call: CallSnapshot | null): Lines {
   const callId = call?.call_id
@@ -80,7 +84,7 @@ export function useRecentCallDetail(client: KernelPhoneClient | null, entry: Cal
           if (closed || current !== attempt) return
           const detail = result?.detail
           if (detail?.call?.call_id !== callId) return
-          const nextLines = Array.isArray(detail.lines) ? mergeSpeech(empty, detail.lines) : empty
+          const nextLines = Array.isArray(detail.lines) ? mergeAll(empty, detail.lines) : empty
           setFetched({ client, callId, call: detail.call, lines: nextLines })
         },
         error => {
@@ -99,7 +103,7 @@ export function useRecentCallDetail(client: KernelPhoneClient | null, entry: Cal
   const matched = fetched !== null && fetched.client === client && fetched.callId === callId
   const call = matched ? fetched.call : entry
   const lines = useMemo(
-    () => mergeSpeech(entry?.lines ?? empty, matched ? fetched.lines : empty),
+    () => mergeAll(entry?.lines ?? empty, matched ? fetched.lines : empty),
     [entry?.lines, matched, fetched],
   )
   return { call, lines, loaded: matched }
