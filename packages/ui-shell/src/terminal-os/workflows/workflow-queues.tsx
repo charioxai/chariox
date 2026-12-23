@@ -30,13 +30,13 @@ export const WorkflowQueues = memo(function WorkflowQueues({ session, workflowId
         <input className="ui-input ui-input-compact" value={priority} aria-label="New queue priority" type="number" step="1" onChange={event => setPriority(event.target.value)} />
         <ActionControl action="workflow.queue"><button type="button" className="button-inverted button-compact" disabled={!alias.trim() || !priorityValue(priority)} onClick={() => { const name = alias.trim(); setAlias(""); void actions.add(name, Number(priority)).then(added => { if (!added) setAlias(now => now || name) }) }}><Icon name="plus" /><span>Add</span></button></ActionControl>
       </div>
-      <div className="workflow-queue-list">{queues.map(queue => <QueueRow key={queue.id} queue={queue} actions={actions} />)}</div>
+      <div className="workflow-queue-list">{queues.map(queue => <QueueRow key={queue.id} queue={queue} hasPrompts={prompts.some(prompt => prompt.queue_id === queue.id)} actions={actions} />)}</div>
     </section>
     <section className="workflow-settings-section workflow-queued-prompts"><header><span>Queued prompts</span></header>{prompts.length ? prompts.map(prompt => <article key={prompt.id}><span>{prompt.prompt}</span><small>{(prompt.queue_id ? queueAliasById.get(prompt.queue_id) : undefined) || prompt.queue_id}</small></article>) : <p className="workflow-settings-muted">No queued prompts</p>}</section>
   </>
 })
 
-const QueueRow = memo(function QueueRow({ queue, actions }: { readonly queue: RuntimeWorkflowPromptQueueDefinition; readonly actions: WorkflowQueueActions }) {
+const QueueRow = memo(function QueueRow({ queue, hasPrompts, actions }: { readonly queue: RuntimeWorkflowPromptQueueDefinition; readonly hasPrompts: boolean; readonly actions: WorkflowQueueActions }) {
   const disabled = isAdding(queue)
   const [alias, setAlias] = useState(queue.alias ?? queue.id)
   const [priority, setPriority] = useState(String(queue.priority ?? 0))
@@ -52,7 +52,7 @@ const QueueRow = memo(function QueueRow({ queue, actions }: { readonly queue: Ru
       <span>
         <ActionControl action="workflow.queue"><button type="button" className="button-inverted button-compact" disabled={disabled || !alias.trim() || !priorityValue(priority)} onClick={() => void actions.edit(queue, { alias: alias.trim(), priority: Number(priority) })}>Save</button></ActionControl>
         <ActionControl action="workflow.queue"><button type="button" className="button-secondary button-compact" disabled={disabled} onClick={() => void actions.clear(queue)}>Clear</button></ActionControl>
-        {queue.id !== "default" && queue.alias !== "default" ? <ActionControl action="workflow.queue"><button type="button" className="button-danger button-compact" disabled={disabled} aria-label={`Delete ${name} queue`} onClick={() => void actions.remove(queue)}><Icon name="trash" /></button></ActionControl> : null}
+        {queue.id !== "default" && queue.alias !== "default" ? <ActionControl action="workflow.queue"><button type="button" className="button-danger button-compact" disabled={disabled} aria-label={`Delete ${name} queue`} onClick={() => void actions.remove(queue, hasPrompts)}><Icon name="trash" /></button></ActionControl> : null}
       </span>
     </div>
   </article>

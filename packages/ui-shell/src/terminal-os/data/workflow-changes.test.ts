@@ -30,7 +30,7 @@ const rest = { run: "Running", schedules: ["s-1 on", "s-2 on"], trigger: true, s
 test("a change of a workflow shows with the press and goes back when the machine refuses", async () => {
   for (const [name, request, shown] of [
     ["PauseWorkflowRun", pauseWorkflowRunRequest("r", "run-1"), { ...rest, run: "Paused" }],
-    ["CancelWorkflowRun", cancelWorkflowRunRequest("r", "run-1"), { ...rest, run: "Cancelled" }],
+    ["CancelWorkflowRun", cancelWorkflowRunRequest("r", "run-1"), { ...rest, run: "Stopped" }],
     ["SetWorkflowScheduleEnabled", setWorkflowScheduleEnabledRequest("r", "s-1", false), { ...rest, schedules: ["s-1 off", "s-2 on"] }],
     ["RemoveWorkflowSchedule", removeWorkflowScheduleRequest("r", "s-1"), { ...rest, schedules: ["s-2 on"] }],
     ["DisableWorkflowPublication", disableWorkflowPublicationRequest("r", "p-1"), { ...rest, trigger: false }],

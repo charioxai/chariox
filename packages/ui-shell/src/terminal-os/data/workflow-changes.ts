@@ -13,7 +13,7 @@ const withRun = (status: string): Apply => (session, { workflow_run_ref: id }) =
 const effects: Readonly<Record<string, Apply>> = {
   PauseWorkflowRun: withRun("Paused"),
   ResumeWorkflowRun: withRun("Running"),
-  CancelWorkflowRun: withRun("Cancelled"),
+  CancelWorkflowRun: withRun("Stopped"),
   SetWorkflowScheduleEnabled: (session, { schedule_ref: id, enabled }) =>
     ({ ...session, workflow_schedules: (session.workflow_schedules ?? []).map(schedule => schedule.id === id ? { ...schedule, enabled: enabled === true } : schedule) }),
   RemoveWorkflowSchedule: (session, { schedule_ref: id }) =>

@@ -25,15 +25,48 @@ async function list(t: TestContext) {
   return { host, said, sent, press, answer: (run: () => void) => act(async () => { run() }), machineSays: (next: typeof queues) => { queues = next; return show() }, names: () => [...host.querySelectorAll("[data-workflow-queue]")].map(row => row.getAttribute("data-workflow-queue")) }
 }
 
-test("a removed queue and its waiting prompts go with the press and come back when the machine refuses", async t => {
+test("an emptied queue goes with the press on Delete and comes back when the machine refuses", async t => {
   const at = await list(t)
+  await at.press("Clear", '[data-workflow-queue="q-1"]')
+  assert.doesNotMatch(at.host.textContent!, /Water the plants/)
   await at.press("Delete night queue")
   assert.deepEqual(at.names(), ["default"])
-  assert.doesNotMatch(at.host.textContent!, /Water the plants/)
   assert.equal(at.host.querySelectorAll("button:disabled").length, 1, "only Add, which has no name yet: nothing else waits for the machine")
-  await at.answer(() => at.sent[0]!.no("The queue is in use."))
+  await at.answer(() => at.sent[0]!.yes())
+  await at.answer(() => at.sent[1]!.no("The queue is in use."))
   assert.deepEqual(at.names(), ["default", "q-1"])
   assert.match(at.said[0]!, /in use/)
+})
+
+test("a queue with waiting prompts stays until the machine answers, because the machine keeps it", async t => {
+  const at = await list(t)
+  await at.press("Delete night queue")
+  assert.deepEqual(at.names(), ["default", "q-1"])
+  assert.match(at.host.textContent!, /Water the plants/)
+  await at.answer(() => at.sent[0]!.no("The workflow prompt queue has queued prompts."))
+  assert.deepEqual(at.names(), ["default", "q-1"])
+  assert.match(at.said[0]!, /queued prompts/)
+})
+
+test("a refused change is told although another control of the same queue was pressed after it", async t => {
+  const at = await list(t), field = () => at.host.querySelector<HTMLInputElement>('[data-workflow-queue="q-1"] input:not([type])')!, on = () => at.host.querySelector<HTMLInputElement>('[data-workflow-queue="q-1"] input[type=checkbox]')!.checked
+  await act(async () => { Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(field(), "default"); field().dispatchEvent(new window.Event("input", { bubbles: true })) })
+  await at.press("Save", '[data-workflow-queue="q-1"]')
+  await act(async () => { at.host.querySelector<HTMLInputElement>('[data-workflow-queue="q-1"] input[type=checkbox]')!.click() })
+  assert.deepEqual([field().value, on()], ["default", false])
+  await at.answer(() => at.sent[0]!.no("A queue with this name exists."))
+  assert.deepEqual([field().value, on()], ["night", false], "only the refused name goes back")
+  assert.match(at.said[0]!, /this name exists/)
+  await at.answer(() => at.sent[1]!.yes())
+  assert.equal(at.said.length, 1)
+})
+
+test("a new queue the machine lists in small letters does not stand there twice", async t => {
+  const at = await list(t), field = at.host.querySelector<HTMLInputElement>('[aria-label="New queue alias"]')!
+  await act(async () => { Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(field, "Day"); field.dispatchEvent(new window.Event("input", { bubbles: true })) })
+  await at.press("Add")
+  await at.machineSays([{ id: "default", workflow_id: "w", alias: "default", priority: 0, enabled: true }, { id: "q-2", workflow_id: "w", alias: "day", priority: 0, enabled: true }])
+  assert.deepEqual(at.names(), ["default", "q-2"])
 })
 
 test("a switched queue shows its new state at once, also when it is switched twice before the machine answers", async t => {
