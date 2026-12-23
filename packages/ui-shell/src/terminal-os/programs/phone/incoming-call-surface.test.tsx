@@ -218,12 +218,14 @@ for (const locked of [false, true]) {
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)) })
     }
     await show(incomingCallInteraction("c1"))
+    await appears(() => reports.length > 0 ? reports : null, "the phone tells that the ringing screen is drawn")
     assert.equal(shell.doc.querySelector("[data-incoming-call-fullscreen]")?.getAttribute("data-over-lock") ?? null, locked ? "true" : null)
     assert.deepEqual(reports, ["call-ring-c1"])
     await show(incomingCallInteraction("c1", "+491705550101", "Anna"))
     assert.deepEqual(reports, ["call-ring-c1"], "the name is no new screen")
     await show()
     await show(incomingCallInteraction("c2"))
+    await appears(() => reports.length > 1 ? reports : null, "the phone tells that the next ringing screen is drawn")
     assert.deepEqual(reports, ["call-ring-c1", "call-ring-c2"])
   })
 }
@@ -1779,8 +1781,8 @@ test("Row 1248: IncomingCallSurface guidance dictation matches c#1664 r4 (no pho
     hostPhone.querySelector<HTMLButtonElement>("[data-phone-call-prompt] [data-action='toggle-microphone']")!.click()
   })
   await settle()
+  await appears(() => hostPhone.querySelector("[data-phone-call-prompt] [data-dictation-waveform='listening']"), "phone call prompt shows neutral waveform while listening")
   assert.ok(document.activeElement !== guidanceInput, "tapping call dictation mic on phone must blur input (no OSK popup)")
-  assert.ok(hostPhone.querySelector("[data-phone-call-prompt] [data-dictation-waveform='listening']"), "phone call prompt shows neutral waveform while listening")
   assert.ok(hostPhone.querySelector("[data-phone-call-prompt] [data-action='cancel-call-dictation']"), "phone call prompt shows X cancel button while listening")
   assert.equal(
     hostPhone.querySelector("[data-phone-call-prompt] [data-action='toggle-microphone']")?.getAttribute("data-dictation-phase"),
@@ -1792,7 +1794,7 @@ test("Row 1248: IncomingCallSurface guidance dictation matches c#1664 r4 (no pho
     onLevelCb?.(0.6)
     onPcmCb?.(new Uint8Array(16_000).fill(9))
   })
-  await settle()
+  await appears(() => guidanceInput.value === "Tell Anna" ? null : guidanceInput, "the live text follows what was typed")
   assert.equal(guidanceInput.value, "Tell Anna ask about Thursday")
 
   await act(async () => {
@@ -1808,6 +1810,7 @@ test("Row 1248: IncomingCallSurface guidance dictation matches c#1664 r4 (no pho
     hostPhone.querySelector<HTMLButtonElement>("[data-phone-call-prompt] [data-action='toggle-microphone']")!.click()
   })
   await settle()
+  await appears(() => hostPhone.querySelector("[data-phone-call-prompt] [data-dictation-waveform='listening']"), "the second dictation listens")
   await act(async () => {
     onPcmCb?.(new Uint8Array(16_000).fill(9))
   })
@@ -1815,6 +1818,7 @@ test("Row 1248: IncomingCallSurface guidance dictation matches c#1664 r4 (no pho
   await act(async () => {
     hostPhone.querySelector<HTMLButtonElement>("[data-phone-call-prompt] [data-action='send-call-guidance']")!.click()
   })
+  await appears(() => guided.length > 0 ? guided : null, "Send while dictating submits the guidance")
   await settle()
   assert.deepEqual(guided, ["Tell Anna ask about Thursday at four"], "Send while dictating flushes buffered trailing speech before submitting")
   assert.equal(listening, false)
@@ -1825,8 +1829,7 @@ test("Row 1248: IncomingCallSurface guidance dictation matches c#1664 r4 (no pho
     hostPhone.querySelector<HTMLButtonElement>("[data-phone-call-prompt] [data-action='toggle-microphone']")!.click()
   })
   await settle()
-  const problem = hostPhone.querySelector("[data-phone-call-prompt] [data-dictation-problem]")
-  assert.ok(problem, "call dictation error renders inside shared DictationBanner")
+  const problem = await appears(() => hostPhone.querySelector("[data-phone-call-prompt] [data-dictation-problem]"), "call dictation error renders inside shared DictationBanner")
   assert.match(problem.textContent ?? "", /microphone.*blocked/i)
   await act(async () => {
     hostPhone.querySelector<HTMLButtonElement>("[data-phone-call-prompt] [data-action='dismiss-dictation-error']")!.click()

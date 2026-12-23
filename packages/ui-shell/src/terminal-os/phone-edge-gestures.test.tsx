@@ -4,6 +4,7 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
+import { appears } from "./appears-test-support.js"
 import { codexConfigured, id, mount } from "./shell-test-support.js"
 
 const kiosk = {
@@ -27,7 +28,7 @@ test("1090 only deliberate swipes from the kiosk edges open Quick settings or re
   const { doc, openRoom, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
   await openRoom()
-  const bar = doc.querySelector(".phone-status-bar")!
+  const bar = await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const panel = () => doc.querySelector("dialog[aria-label='Quick settings']")
   const frame = doc.querySelector("[data-window-id]")!
   const inWindow = () => doc.querySelector(".shell")!.getAttribute("data-phone-window")
@@ -41,7 +42,7 @@ test("1090 only deliberate swipes from the kiosk edges open Quick settings or re
   assert.ok(panel() === null)
   assert.equal(inWindow(), "true")
   await act(async () => { swipe(bar, 10, 112) })
-  assert.ok(panel(), "down from the status bar opens Quick settings")
+  await appears(panel, "down from the status bar opens Quick settings")
   await act(async () => { swipe(panel()!, 190, 60) })
   assert.ok(panel() === null)
   assert.equal(inWindow(), "true")
@@ -53,6 +54,7 @@ test("1090 only deliberate swipes from the kiosk edges open Quick settings or re
 test("1090 Quick settings and status share live device areas and send one typed command per tap", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const push = async (area: string, result: unknown) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: area ? "device_area" : "device_areas",
       params: area ? { area } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -71,8 +73,7 @@ test("1090 Quick settings and status share live device areas and send one typed 
   await push("sound", { op: "sound", sound: { outputs: [{ id: 1, name: "Speaker", default: true, volume_percent: 40, muted: false }], inputs: [] } })
   await push("display", { op: "display", display: { brightness_percent: 60 } })
   await act(async () => { swipe(doc.querySelector(".phone-status-bar")!, 8, 105) })
-  const panel = doc.querySelector("dialog[aria-label='Quick settings']")
-  assert.ok(panel)
+  const panel = await appears(() => doc.querySelector("dialog[aria-label='Quick settings']"), "down from the status bar opens Quick settings")
   const sent: unknown[] = []
   const send = kernel.send.bind(kernel)
   kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
@@ -107,6 +108,7 @@ test("1090 Quick settings and status share live device areas and send one typed 
 test("1090 the bar and Quick settings show the same battery fill and charging bolt as power changes", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const publish = async (result: unknown, area?: string) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: area ? "device_area" : "device_areas",
       params: area ? { area } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -131,6 +133,7 @@ for (const [source, draft] of [["room", ""], ["room", "Room draft"], ["files", "
     const shell = await mount(t, { ...kiosk, beforeStart: codexConfigured })
     const { doc, kernel } = shell
     await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+    await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
     const field = () => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
     const type = (value: string) => act(async () => {
       field().value = value
@@ -154,6 +157,7 @@ for (const [source, draft] of [["room", ""], ["room", "Room draft"], ["files", "
     const text = `Desk check after ${source} ${draft ? "with draft" : "without draft"}`
     await type(text)
     await shell.click("[data-action=send-prompt]")
+    await appears(() => kernel.requests.slice(start).find(request => "SubmitPrompt" in request), "the prompt goes to the assistant")
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
     const requests = kernel.requests.slice(start)
     assert.equal(requests.filter(request => "Assistants" in request).length, 1)
@@ -170,6 +174,7 @@ for (const [area, label] of [["airplane", "Airplane mode"], ["notifications", "D
   test("1090 " + label + " opens a live Settings switch without toggling and follows capability loss", async t => {
     const { doc, kernel } = await mount(t, kiosk)
     await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+    await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
     const publish = async (result: unknown, detail = false) => act(async () => {
       kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
         params: detail ? { area } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -210,6 +215,7 @@ for (const [area, label] of [["airplane", "Airplane mode"], ["notifications", "D
 test("the local Wi-Fi shortcut opens without waiting for any radio feed", async t => {
   const { doc, kernel, click } = await mount(t, { ...kiosk, url: kiosk.url + "&local_wifi=1" })
   await act(async () => kernel.setStatus({ state: "reconnecting", reason: "USB unplugged" }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   await act(async () => { swipe(doc.querySelector(".phone-status-bar")!, 8, 105) })
   assert.ok(doc.querySelector("#chariox-wifi-quick"), "Wi-Fi must remain reachable while disconnected")
   await click("#chariox-wifi-quick")
@@ -219,6 +225,7 @@ test("the local Wi-Fi shortcut opens without waiting for any radio feed", async 
 test("Quick settings keeps stable tile grid slots during hydration and transient radio toggles", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const push = async (area: string, result: unknown) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: area ? "device_area" : "device_areas",
       params: area ? { area } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -267,6 +274,7 @@ test("Quick settings keeps stable tile grid slots during hydration and transient
 test("Location and agent access share two switches across Control Center and Settings", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const publish = async (result: unknown, detail = false) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
       params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -297,6 +305,7 @@ test("Location and agent access share two switches across Control Center and Set
   await act(async () => {
     tile("Agent location").dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }))
   })
+  await appears(() => doc.querySelector("[data-device-panel=location]"), "Settings shows the Location panel")
   assert.match(doc.querySelector("[data-device-panel=location]")!.textContent!, /Receiver disconnected/)
   await publish({ op: "areas", areas: [{ area: "location", availability: { state: "available", service: "ModemManager" } }] })
   const switches = doc.querySelectorAll<HTMLInputElement>("[data-device-panel=location] [role=switch]")
@@ -353,6 +362,7 @@ test("Location and agent access share two switches across Control Center and Set
 test("Location settings actions surface a visible reason when a request fails without a feed update", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const publish = async (result: unknown, detail = false) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
       params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -372,6 +382,7 @@ test("Location settings actions surface a visible reason when a request fails wi
       .dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }))
   })
   const panel = () => doc.querySelector("[data-device-panel=location]")!
+  await appears(panel, "Settings shows the Location panel")
   const toast = () => doc.querySelector<HTMLElement>(".toast")
   const switches = () => panel().querySelectorAll<HTMLInputElement>("[role=switch]")
   const stopButton = () => Array.from(panel().querySelectorAll<HTMLButtonElement>("button")).find(btn => btn.textContent === "Stop")!
@@ -414,6 +425,7 @@ test("Location settings actions surface a visible reason when a request fails wi
 test("Location Quick Settings tiles surface failure notices and save/retry issues", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const publish = async (result: unknown, detail = false) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
       params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -485,7 +497,7 @@ test("Location Quick Settings tiles surface failure notices and save/retry issue
 test("1365 Wave 10: edge swipes trigger on touchmove threshold without waiting for touchend", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
-  const bar = doc.querySelector(".phone-status-bar")!
+  const bar = await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const panel = () => doc.querySelector("dialog[aria-label='Quick settings']")
   const fire = (el: Element, type: string, clientX: number, clientY: number) => {
     const event = new el.ownerDocument.defaultView!.Event(type, { bubbles: true, cancelable: true })
@@ -579,6 +591,7 @@ test("1394 Wave 24: PhoneStatusBar bottom home-edge drag targets the active Desk
 test("Location settings offers the keep-off retry only for a failed save, never under a GPS issue", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const publish = async (result: unknown, detail = false) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
       params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -599,6 +612,7 @@ test("Location settings offers the keep-off retry only for a failed save, never 
       .dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }))
   })
   const panel = () => doc.querySelector("[data-device-panel=location]")!
+  await appears(panel, "Settings shows the Location panel")
   const retry = () => panel().querySelector<HTMLButtonElement>("button[data-retry-off]")
   const alert = () => panel().querySelector<HTMLElement>("[role=alert]")
 
@@ -623,6 +637,7 @@ test("Location settings offers the keep-off retry only for a failed save, never 
 test("Location Quick Settings offers the keep-off retry only for a failed save, never under a GPS issue", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const publish = async (result: unknown, detail = false) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
       params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)

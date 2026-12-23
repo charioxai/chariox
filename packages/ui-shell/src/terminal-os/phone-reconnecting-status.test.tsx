@@ -4,6 +4,7 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { act } from "react"
+import { appears } from "./appears-test-support.js"
 import { arrangement, id, mount } from "./shell-test-support.js"
 
 const kioskUrl = "https://app.test/terminal?kiosk=1&top_inset=32&machine=k1"
@@ -23,6 +24,8 @@ async function pushDevice(kernel: { emit: (event: never) => void }, area: string
 test("row 1309: phone shows plain Reconnecting… instead of a silent grey dot during transient drops, hides stale Wi-Fi, and restores cleanly on recovery", async t => {
   const shell = await mount(t, { compact: true, url: kioskUrl, entries: [...phoneEntries] })
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await appears(() => shell.doc.querySelector(".phone-status-bar"), "the phone status bar shows")
+  await appears(() => shell.doc.querySelector("[data-machine-chip]"), "the phone shows its machine chip")
   await pushDevice(shell.kernel, "", { op: "areas", areas: [{ area: "network", availability: { state: "available", service: "test" } }] })
   await pushDevice(shell.kernel, "network", { op: "wifi", wifi: { enabled: true, radio_available: true, networks: [{ ssid: "Home", connected: true, saved: true, security: "password", strength: 89 }] } })
 
@@ -88,6 +91,7 @@ async function settleOffline(t: TestContext, deviceOnline: boolean) {
 
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
   const chip = () => shell.doc.querySelector<HTMLElement>(".phone-controls [data-machine-chip]")!
+  await appears(chip, "the phone shows its machine chip")
   assert.equal(chip().textContent, "mobian")
 
   // Transient drop past grace window -> Reconnecting…
@@ -174,7 +178,7 @@ test("row 1309: non-kiosk phone browser keeps Offline · Check connection pill v
   })
 
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
-  assert.equal(shell.doc.querySelector("[data-machine-chip]")?.textContent, "mobian")
+  assert.equal((await appears(() => shell.doc.querySelector("[data-machine-chip]"), "the phone shows its machine chip")).textContent, "mobian")
 
   await act(async () => { shell.kernel.setStatus({ state: "reconnecting", reason: "connection lost" }) })
   await act(async () => { shell.kernel.setStatus({ state: "reconnecting", reason: "disconnected", attemptFailed: true }) })

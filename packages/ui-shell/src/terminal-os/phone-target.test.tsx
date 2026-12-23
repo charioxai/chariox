@@ -7,6 +7,7 @@ import { act } from "react"
 import { saveSelectedMachine, type KernelRequest } from "@chariox/terminal-domain"
 import { FakePersonDocKernel } from "@chariox/terminal-domain/dist/person-doc/fake-person-doc-kernel.testing.js"
 import { initialShellState } from "@chariox/terminal-os-model"
+import { appears } from "./appears-test-support.js"
 import { openProgram } from "./programs/open-program.js"
 import { kioskPhone } from "./kiosk-links.js"
 import { FakeKernel, id, memoryStorage, mount } from "./shell-test-support.js"
@@ -90,15 +91,16 @@ async function desk(t: Parameters<typeof mount>[0], remembered: string, options:
   await settle()
   const select = async (target: string) => {
     await shell.click("[data-machine-chip]")
-    const local = shell.doc.querySelector("[data-new-room-choices] [data-value='handset']")
-    assert.match(local?.textContent ?? "", /This phone/)
+    const local = await appears(() => shell.doc.querySelector("[data-new-room-choices] [data-value='handset']"), "the machine menu lists the handset")
+    assert.match(local.textContent ?? "", /This phone/)
     await shell.click(`[data-new-room-choices] [data-value='${target}']`)
     await settle()
   }
   const open = async () => {
+    await appears(() => shell.doc.querySelector("[data-desktop-builtin='phone']"), "Home shows the Phone app")
     await shell.click("[data-desktop-builtin='phone']")
+    await appears(() => shell.doc.querySelector("[data-phone-window]"), "the Phone app opens")
     await settle()
-    assert.ok(shell.doc.querySelector("[data-phone-window]"))
   }
   return { open, select, modem, doc: shell.doc, chip: () => shell.doc.querySelector("[data-machine-chip]")?.textContent,
     dialer: () => Boolean(shell.doc.querySelector("[data-dial-key='1']")),
@@ -122,7 +124,7 @@ test("1237: the machine chip makes an explicit choice visible and switches back 
 test("1237: compact web without a local phone keeps the selected machine", async t => {
   const phone = await desk(t, "laptop", { url: "https://app.test/terminal", restored: true })
   assert.equal(phone.chip(), "Laptop")
-  assert.ok(phone.unavailable())
+  await appears(() => phone.doc.querySelector("[data-phone-unavailable]"), "the Phone app says this machine has no phone")
   // Row 1238 (c#1757): without a local handset, no "Use Mobile" kiosk recovery button appears,
   // while the connected modem machine ("Use Mobian") is offered explicitly.
   const buttons = [...phone.doc.querySelectorAll("[data-phone-unavailable] button")]

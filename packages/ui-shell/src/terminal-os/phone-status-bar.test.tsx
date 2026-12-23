@@ -5,6 +5,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { deviceMobileResource } from "@chariox/terminal-domain"
+import { appears } from "./appears-test-support.js"
 import { FakeKernel, id, mount } from "./shell-test-support.js"
 
 const url = "https://app.test/terminal?kiosk=1&top_inset=32&machine=k1"
@@ -13,8 +14,7 @@ const entries = [{ kernelId: id("k1"), machineId: "machine-1", displayName: "Pho
 test("the kiosk follows its own machine's device feed across windows and hides missing areas", async t => {
   const { doc, kernel, openRoom } = await mount(t, { compact: true, url, entries: [...entries] })
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1040 }))
-  const bar = doc.querySelector(".phone-status-bar")
-  assert.ok(bar)
+  const bar = await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   assert.match(bar.querySelector("time")!.textContent!, /^\d\d:\d\d$/)
   const push = async (area: string, result: unknown) => {
     const data = { result }
@@ -56,14 +56,14 @@ for (const [name, compact, address] of [
 
 test("the kiosk ignores a different machine even when it is the only one", async t => {
   const { doc, kernel } = await mount(t, { compact: true, url: url.replace("machine=k1", "machine=other"), entries: [...entries] })
-  assert.ok(doc.querySelector(".phone-status-bar time"))
+  await appears(() => doc.querySelector(".phone-status-bar time"), "the phone status bar shows")
   assert.ok(!kernel.resourceWatches.some(w => w.resource.startsWith("device_")))
 })
 
 for (const gap of [false, true]) test(`SIM removal and insertion update the phone status bar ${gap ? "across modem restarts" : "immediately"}`, async t => {
   const { doc, kernel, navigator } = await mount(t, { compact: true, url, entries: [...entries] })
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
-  const bar = doc.querySelector(".phone-status-bar")!
+  const bar = await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const push = async (area: string, result: unknown) => {
     const data = { result }
     await act(async () => kernel.emit({

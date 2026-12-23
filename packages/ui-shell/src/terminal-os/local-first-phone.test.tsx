@@ -7,6 +7,7 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
+import { appears } from "./appears-test-support.js"
 import { kioskPhone } from "./kiosk-links.js"
 import { FakeKernel, id, mount } from "./shell-test-support.js"
 
@@ -68,7 +69,7 @@ test("row 1124: Mode A kiosk phone mounts status bar, lock screen, and SIM PIN p
   await act(async () => phone.setStatus({ state: "ready", protocol: 1041 }))
 
   // Kiosk phone status bar mounts from localKernelId even when &machine= was omitted from the URL.
-  assert.ok(doc.querySelector(".phone-status-bar"), "PhoneStatusBar mounts for Mode A kiosk phone without &machine=")
+  await appears(() => doc.querySelector(".phone-status-bar"), "PhoneStatusBar mounts for Mode A kiosk phone without &machine=")
   assert.equal(doc.querySelector("[data-settings-window]"), null, "never opens Settings/sign-in on start when local phone is present")
 
   await push("", {
@@ -104,10 +105,7 @@ test("row 1124: Mode A kiosk phone mounts status bar, lock screen, and SIM PIN p
     },
   })
 
-  for (let i = 0; i < 8 && !doc.querySelector("[data-device-lock-screen]"); i += 1) {
-    await act(async () => { await Promise.resolve() })
-  }
-  assert.ok(doc.querySelector("[data-device-lock-screen]"), "locked Mode A phone boots straight into lock screen")
+  await appears(() => doc.querySelector("[data-device-lock-screen]"), "locked Mode A phone boots straight into lock screen")
   assert.equal(doc.querySelector("[data-sim-pin-sheet]"), null, "SIM PIN prompt waits behind device lock screen")
 
   // Unlocking device transitions straight to proactive SIM PIN prompt over Phone Home (no sign-in page).
@@ -125,9 +123,7 @@ test("row 1124: Mode A kiosk phone mounts status bar, lock screen, and SIM PIN p
       do_not_disturb: false,
     },
   })
-  for (let i = 0; i < 8 && !doc.querySelector("[data-sim-pin-sheet]"); i += 1) {
-    await act(async () => { await Promise.resolve() })
-  }
+  await appears(() => doc.querySelector("[data-sim-pin-sheet]"), "SIM PIN prompt appears after unlock")
   assert.equal(doc.querySelector("[data-device-lock-screen]"), null, "lock screen clears on unlock")
   assert.ok(doc.querySelector("[data-sim-pin-sheet][data-sim-unlock-mode='pin']"), "SIM PIN prompt appears after unlock")
   assert.equal(locked, true)
@@ -208,10 +204,7 @@ for (const kiosk of [true, false]) test(kiosk
     await act(async () => { [...armed.values()][0]!() })
   }
   assert.equal(locks, 1, "the kernel is asked to lock once")
-  for (let i = 0; i < 8 && !doc.querySelector("[data-device-lock-screen]"); i += 1) {
-    await act(async () => { await Promise.resolve() })
-  }
-  assert.ok(doc.querySelector("[data-device-lock-screen]"), "the lock screen shows without a PIN")
+  await appears(() => doc.querySelector("[data-device-lock-screen]"), "the lock screen shows without a PIN")
 })
 
 test("row 1124: Settings -> Machines hides Remove on local phone and omits Last seen unknown on Mode A", async t => {
@@ -227,16 +220,10 @@ test("row 1124: Settings -> Machines hides Remove on local phone and omits Last 
   await act(async () => phone.setStatus({ state: "ready", protocol: 1041 }))
 
   await click("[data-dock-item='settings']")
-  for (let i = 0; i < 8 && !doc.querySelector("[data-settings-section='machines']"); i += 1) {
-    await act(async () => { await Promise.resolve() })
-  }
+  await appears(() => doc.querySelector("[data-settings-section='machines']"), "Settings lists its Machines section")
   await click("[data-settings-section='machines']")
-  for (let i = 0; i < 8 && !doc.querySelector("[data-settings-kernel='phone-1']"); i += 1) {
-    await act(async () => { await Promise.resolve() })
-  }
 
-  const row = doc.querySelector<HTMLElement>("[data-settings-kernel='phone-1']")!
-  assert.ok(row, "local phone row renders in Settings -> Machines")
+  const row = await appears(() => doc.querySelector<HTMLElement>("[data-settings-kernel='phone-1']"), "local phone row renders in Settings -> Machines")
   assert.doesNotMatch(row.textContent ?? "", /Last seen unknown/i, "Mode A local phone never shows 'Last seen unknown'")
   assert.match(row.textContent ?? "", /Connected/)
   assert.equal(row.querySelector("button[aria-label^='Remove ']"), null, "Mode A local phone has no broken Remove button")
@@ -266,13 +253,9 @@ test("row 1124: Settings -> Machines never offers Remove for localKernelId even 
     remote.setStatus({ state: "ready", protocol: 1041 })
   })
   await mixed.click("[data-dock-item='settings']")
-  for (let i = 0; i < 8 && !mixed.doc.querySelector("[data-settings-section='machines']"); i += 1) {
-    await act(async () => { await Promise.resolve() })
-  }
+  await appears(() => mixed.doc.querySelector("[data-settings-section='machines']"), "Settings lists its Machines section")
   await mixed.click("[data-settings-section='machines']")
-  for (let i = 0; i < 8 && !mixed.doc.querySelector("[data-settings-kernel='desk-1']"); i += 1) {
-    await act(async () => { await Promise.resolve() })
-  }
+  await appears(() => mixed.doc.querySelector("[data-settings-kernel='desk-1']"), "the Cloud machine's row renders in Settings -> Machines")
   const phoneRow = mixed.doc.querySelector<HTMLElement>("[data-settings-kernel='phone-1']")!
   const remoteRow = mixed.doc.querySelector<HTMLElement>("[data-settings-kernel='desk-1']")!
   assert.equal(phoneRow.querySelector("button[aria-label^='Remove ']"), null, "local phone never offers Remove even with Cloud machines")

@@ -9,6 +9,7 @@ import { act } from "react"
 import type { KernelEventRecord } from "@chariox/terminal-domain"
 import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
 
+import { appears } from "./appears-test-support.js"
 import { mount } from "./shell-test-support.js"
 
 const ready = { state: "ready", protocol: uiSurfaceMinimumProtocolVersion } as const
@@ -29,15 +30,13 @@ test("Phone Start See archive opens Settings pushed to Archived Rooms, Restore r
   await settle()
 
   await shell.click("[data-dock-start]")
-  await settle(80)
-  const seeArchive = shell.doc.querySelector<HTMLButtonElement>("[data-phone-start-panel] [data-action='see-archive']")
-  assert.ok(seeArchive, "phone Start shows See archive")
+  const seeArchive = await appears(() => shell.doc.querySelector<HTMLButtonElement>("[data-phone-start-panel] [data-action='see-archive']"), "phone Start shows See archive")
   assert.equal(seeArchive.getAttribute("data-ui-action"), "settings.open")
 
   await shell.click("[data-phone-start-panel] [data-action='see-archive']")
-  await settle(80)
+  await appears(() => shell.doc.querySelector("[data-archived-rooms]"), "Settings pushed directly to Archived Rooms")
+  await appears(() => shell.doc.querySelector("[data-archived-room='room-old'] button"), "the archived Room is listed with Restore")
   assert.ok(!shell.doc.querySelector("[data-phone-start-panel]"), "phone Start closes when opening Archived Rooms")
-  assert.ok(shell.doc.querySelector("[data-archived-rooms]"), "Settings pushed directly to Archived Rooms")
   assert.equal(shell.doc.querySelector(".settings-shell .inner-panel")?.hasAttribute("hidden"), true, "section list is hidden while detail screen is pushed")
   assert.equal(shell.doc.querySelector("[data-archived-room='room-old'] button")?.getAttribute("data-ui-action"), "room.restore")
 
