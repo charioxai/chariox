@@ -1,11 +1,46 @@
 // MP-08/MP-10/MP-11: one worker, eight repair chains and a <=3 video queue.
+/** Row 1448: without a graphics card the browser turns a video picture into RGB only with the help of the page's main thread,
+ * and right after a click that is busy replacing the page copy. This does it in the worker alone. Pages are mostly flat:
+ * four pixels like the four before them are copied. */
+class OwnColours {
+ constructor(){this.raw=null;this.pixels=null;}
+ accepts(frame,width,height){
+  const part=frame.visibleRect,colour=frame.colorSpace;
+  return frame.format==='I420'&&width%4===0&&height%2===0&&part?.width===width&&part.height===height&&!part.x&&!part.y&&colour?.fullRange===false&&colour.matrix==='smpte170m';
+ }
+ async convert(frame,width,height){
+  const luma=width*height,chroma=width/2;
+  if(this.pixels?.width!==width||this.pixels.height!==height){
+   this.raw=new Uint8Array(luma*3/2);this.fours=new Uint32Array(this.raw.buffer,0,luma/4);this.twos=new Uint16Array(this.raw.buffer);
+   this.pixels=new ImageData(width,height);this.words=new Uint32Array(this.pixels.data.buffer);
+   const table=(from,by,add=0)=>Int32Array.from({length:256},(_,i)=>Math.round((i-from)*by*65536)+add);
+   this.y=table(16,1.164384,32768);this.rv=table(128,1.596027);this.gu=table(128,-.391762);this.gv=table(128,-.812968);this.bu=table(128,2.017232);
+   this.clamp=Uint8Array.from({length:1024},(_,i)=>Math.max(0,Math.min(255,i-384)));
+  }
+  const {raw,fours,twos,words,y,rv,gu,gv,bu,clamp}=this;
+  await frame.copyTo(raw,{layout:[{offset:0,stride:width},{offset:luma,stride:chroma},{offset:luma*5/4,stride:chroma}]});
+  for(let row=0;row<height;row++){
+   let at=row*width,u=luma+(row>>1)*chroma,v=u+luma/4,four=0,us=-1,vs=0;
+   for(const end=at+width;at<end;at+=4,u+=2,v+=2){
+    const nextFour=fours[at>>2],nextUs=twos[u>>1],nextVs=twos[v>>1];
+    if(nextFour===four&&nextUs===us&&nextVs===vs){words[at]=words[at-4];words[at+1]=words[at-3];words[at+2]=words[at-2];words[at+3]=words[at-1];continue;}
+    four=nextFour;us=nextUs;vs=nextVs;
+    for(let pair=0;pair<2;pair++){
+     const red=rv[raw[v+pair]],green=gu[raw[u+pair]]+gv[raw[v+pair]],blue=bu[raw[u+pair]];
+     for(let i=at+pair*2,to=i+2;i<to;i++){const light=y[raw[i]];words[i]=0xff000000|clamp[(light+blue>>16)+384]<<16|clamp[(light+green>>16)+384]<<8|clamp[(light+red>>16)+384];}
+    }
+   }
+  }
+  return this.pixels;
+ }
+}
 const inWorker=typeof WorkerGlobalScope!=='undefined'&&globalThis instanceof WorkerGlobalScope;
 if(inWorker){
  const channels=new Map();let writer=null,offscreen=null,offscreenCtx=null,writing=Promise.resolve(),lastTimestamp=0,lastSinkFrame=null,lastWriteAt=-Infinity;
  const recentWrites=[];
  // Row 1448: the front canvas lies over the page copy for a moment after a click, empty. The first picture the kernel sends
  // for its own switch to video goes there straight from here; the page takes over with the sink canvas a little later.
- let front=null,frontOn=false,frontShown=false;
+ let front=null,frontOn=false,frontShown=false,own=null,drawing=Promise.resolve();
  const toFront=(reveal,width,height)=>{
   if(!frontOn||!front||!(frontShown||reveal))return;
   frontShown=true;
@@ -21,7 +56,11 @@ if(inWorker){
   if(data.op==='sink'){lastSinkFrame?.close();lastSinkFrame=null;lastWriteAt=-Infinity;recentWrites.length=0;offscreen=null;offscreenCtx=null;writer=data.writable.getWriter();return;}
   if(data.op==='canvas'){lastSinkFrame?.close();lastSinkFrame=null;writer=null;offscreen=data.canvas??null;offscreenCtx=offscreen?offscreen.getContext('2d',data.options??{alpha:false}):null;return;}
   if(data.op==='front'){
-   if(data.canvas)front=data.canvas.getContext('2d');
+   if(data.canvas){
+    front=data.canvas.getContext('2d');
+    // With a graphics card drawImage is the fast way and waits for nobody.
+    try{const gl=new OffscreenCanvas(1,1).getContext('webgl',{failIfMajorPerformanceCaveat:true});own=gl?null:new OwnColours();gl?.getExtension('WEBGL_lose_context')?.loseContext();}catch{own=null;}
+   }
    frontOn=data.on===true;frontShown=false;
    if(front&&!data.canvas){
     // Its full size now, while the click is still on its way: a canvas that grows with its first picture reaches the screen a frame later.
@@ -29,7 +68,11 @@ if(inWorker){
     if(canvas.width!==full.width)canvas.width=full.width;
     if(canvas.height!==full.height)canvas.height=full.height;
     front.clearRect(0,0,canvas.width,canvas.height);
+    // The first run is the slow one: it goes over the picture that is already there, before the new one arrives.
+    const shown=frontOn&&own&&lastSinkFrame;
+    if(shown)drawing=drawing.then(async()=>{if(shown===lastSinkFrame&&own.accepts(shown,full.width,full.height))await own.convert(shown,full.width,full.height);}).catch(()=>{});
    }
+   if(!frontOn&&own)drawing=drawing.then(()=>{if(!frontOn)own=new OwnColours();});
    return;
   }
   if(data.op==='last'){const f=lastSinkFrame?lastSinkFrame.clone():null;if(f)self.postMessage({id:data.id,frame:f},[f]);else self.postMessage({id:data.id,frame:null});return;}
@@ -60,7 +103,12 @@ if(inWorker){
        if(job.sink&&offscreenCtx&&!writer){
         if(offscreen.width!==job.width)offscreen.width=job.width;
         if(offscreen.height!==job.height)offscreen.height=job.height;
-        offscreenCtx.drawImage(frame,0,0,job.width,job.height);
+        const context=offscreenCtx;let rgb=null;
+        if(frontOn&&own?.accepts(frame,job.width,job.height)){
+         rgb=await own.convert(frame,job.width,job.height).catch(()=>null);
+         if(channels.get(channel)!==current||offscreenCtx!==context){frame.close();return;}
+        }
+        if(rgb)context.putImageData(rgb,0,0);else context.drawImage(frame,0,0,job.width,job.height);
         toFront(job.reveal,job.width,job.height);
         const committedAt=now();
         lastSinkFrame?.close();lastSinkFrame=frame.clone();
@@ -98,7 +146,9 @@ if(inWorker){
       finally{if(job.noReturn||image!==frame)frame.close();}
      };
      // Track writes remain source-ordered even when writable backpressure waits.
-     if(job.sink&&writer){writing=writing.then(deliver,deliver);}else void deliver();
+     if(job.sink&&writer){writing=writing.then(deliver,deliver);}
+     // A picture that is still being turned into RGB is not overtaken by the next one.
+     else if(job.sink&&own)drawing=drawing.then(deliver,deliver);else void deliver();
     },error:()=>{if(channels.get(channel)===current){if(current.pending.size===0)self.postMessage({id:null,error:'MD-DISPLAY: worker decode failed'});fail(channel);}}});
     state.decoder.configure({codec,codedWidth:width,codedHeight:height,optimizeForLatency:true,...(codec.startsWith('avc1.')?{colorSpace:{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false}}:{})});
    }
@@ -145,3 +195,4 @@ export class WorkerVideoDecoder {
  }
  close(){if(this.closed)return;this.closed=true;for(const p of this.jobs.values()){clearTimeout(p.timer);p.reject(Error('MD-DISPLAY: decoder worker closed'))}this.jobs.clear();this.channels.clear();this.worker.terminate()}
 }
+export{OwnColours};
