@@ -6,6 +6,7 @@
 import { memo, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
+  callHandOverUnavailable,
   type CallSnapshot,
   type ContactSummary,
   type KernelContactsClient,
@@ -66,8 +67,14 @@ export interface PhoneWindowProps {
   readonly onClaimRemoteCall?: (claim: RemoteCallClaim) => void
   readonly onReleaseRemoteCall?: (kernelId: KernelId, callId: string) => void
   readonly onOpenVoiceSettings?: ((kernelId: KernelId) => void) | undefined
+  /** Makes a full-screen or expanded call small, so the settings page behind it can be used. */
+  readonly onLeaveCall?: (() => void) | undefined
+  /** The phone's screen is locked: the call goes on, handing it over waits for the person. */
+  readonly locked?: boolean | undefined
   readonly now?: () => number
 }
+
+const handOverLocked = { reason: "Unlock the phone to let your agent take over." }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -95,6 +102,8 @@ export const PhoneWindow = memo(function PhoneWindow({
   onClaimRemoteCall,
   onReleaseRemoteCall,
   onOpenVoiceSettings,
+  onLeaveCall,
+  locked = false,
   now = Date.now,
 }: PhoneWindowProps) {
   useHeadStyle("phone-program", phoneProgramStyles)
@@ -481,12 +490,14 @@ export const PhoneWindow = memo(function PhoneWindow({
               })
             }}
             onTakeOver={() => runClaimedAction(activeCall.call_id, () => client.takeOver(activeCall.call_id))}
-            canHandToAgent={Boolean(status?.policy?.call_agent || status?.call_agent)}
-            onHandToAgent={() => {
+            kernelId={client.kernelId}
+            handOverUnavailable={locked ? handOverLocked : callHandOverUnavailable(status)}
+            onLeaveCall={onLeaveCall}
+            onHandToAgent={instruction => {
               const callId = activeCall.call_id
               const kernelId = client.kernelId
               void runAction(async () => {
-                const outcome = await client.handToAgent(callId)
+                const outcome = await client.handToAgent(callId, instruction || undefined)
                 if (outcome.detail.call.handler.kind === "agent") onReleaseRemoteCall?.(kernelId, callId)
                 return outcome
               })

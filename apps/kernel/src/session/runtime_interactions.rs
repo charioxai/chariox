@@ -1087,6 +1087,11 @@ impl RuntimeInteraction {
         self
     }
 
+    pub(crate) fn with_choice(mut self, choice: RuntimeInteractionChoice) -> Self {
+        self.choices.push(choice);
+        self
+    }
+
     pub(crate) fn retain_choices(&mut self, keep: impl FnMut(&RuntimeInteractionChoice) -> bool) {
         self.choices.retain(keep);
     }

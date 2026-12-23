@@ -403,7 +403,10 @@ pub(super) const PANEL: &[Watched] = &[
                     "UnlockRetries",
                 ],
             ),
-            (MODEM_3GPP, &["OperatorName", "RegistrationState"]),
+            (
+                MODEM_3GPP,
+                &["OperatorName", "PacketServiceState", "RegistrationState"],
+            ),
         ],
         levels: &[(MODEM, "SignalQuality")],
         signals: &[],

@@ -7,12 +7,14 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::KernelRuntimeState;
-use crate::device::{DeviceEvent, DeviceSignal};
+use crate::device::{DeviceEvent, DeviceSignal, Followed};
 use crate::durable_state::workflow_notifications::{
     error, NotificationOperation, NotificationOutcome, SourceAdmission,
 };
 use crate::error::DaemonError;
-use crate::local::{NotificationSourceKind, NotificationSourceOption, WorkflowNotificationSource};
+use crate::local::{
+    DeviceArea, NotificationSourceKind, NotificationSourceOption, WorkflowNotificationSource,
+};
 use crate::session::{unix_epoch_ms, WorkflowOutputPayload};
 
 /// Signals the watcher may be ahead of the notification store by.
@@ -112,6 +114,7 @@ impl KernelRuntimeState {
                 calls.changes().wait_for_change_after(seen).await;
             }
         };
+        let call_internet = self.follow_call_internet();
         tokio::join!(
             watch,
             calls_watch,
@@ -119,8 +122,39 @@ impl KernelRuntimeState {
             lock_watch,
             lock_cleanup,
             call_hold,
+            call_internet,
             connectivity_recovery
         );
+    }
+
+    /// While a call is open, says when its internet goes or comes back (Wi-Fi joined, mobile data back): what the
+    /// person can hand to the call agent changes with it.
+    async fn follow_call_internet(&self) {
+        let calls = &self.owned.calls;
+        loop {
+            let seen = calls.changes().sequence();
+            if !calls.call_open() {
+                calls.changes().wait_for_change_after(seen).await;
+                continue;
+            }
+            let device = self.device_services();
+            let mut network = device.follow(Followed::Area(DeviceArea::Network));
+            let mut modem = device.follow(Followed::Area(DeviceArea::Modem));
+            let mut cut = device.mobile_data_cut().await;
+            while calls.call_open() {
+                let seen = calls.changes().sequence();
+                tokio::select! {
+                    () = calls.changes().wait_for_change_after(seen) => {}
+                    () = network.changed() => {}
+                    () = modem.changed() => {}
+                }
+                let now = device.mobile_data_cut().await;
+                if now != cut {
+                    cut = now;
+                    calls.changes().record_change();
+                }
+            }
+        }
     }
 
     /// Puts one report of the device services where it belongs.

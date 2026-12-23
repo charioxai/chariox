@@ -13,6 +13,7 @@
 //     - On every other device: floating banner with live guidance, Hang up and desktop audio takeover
 //       + one compact prompt line with dictation mic directly beneath.
 import { CallerAvatar, CallerHeading, HangUpButton, conversationMaterial, displayParty } from "./caller-heading.js"
+import { CallAgentWhy, callAgentWhyStyles } from "./call-agent-why.js"
 import { CallVoiceFallbackBanner, callVoiceFallbackStyles } from "./call-voice-fallback-banner.js"
 import { useMachinePhoneClient } from "../../data/use-phone-client.js"
 import { useCallTranscript } from "../../data/use-call-transcript.js"
@@ -31,7 +32,10 @@ import {
   type Navigator,
   type OutlineKernel,
   type PersonDocDevice,
+  type RoomInteraction,
+  type RoomInteractionChoice,
 } from "@chariox/terminal-domain"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { formatCallDuration, formatDialNumber, kernelSupportsRemoteCallAudio } from "@chariox/terminal-domain/phone"
 import { agentCallAudioPendingKey, type ActiveAgentCallEntry, type ActivePersonCallEntry, type ActiveRemoteCallEntry } from "../../data/use-active-agent-calls.js"
 import type { InboxEntry } from "../../data/use-person-inbox.js"
@@ -78,6 +82,12 @@ export function isRingingOnThisDevice({
 const offersCallAgent = (interaction: { readonly choices: readonly { readonly id: string }[] }) =>
   interaction.choices.some(choice => choice.id === "agent_answers")
 
+/** The card's choices; "Let agent answer" keeps its place, greyed out, while the machine says the agent cannot. */
+const callChoices = (interaction: RoomInteraction): readonly RoomInteractionChoice[] =>
+  interaction.call?.agentUnavailable && !offersCallAgent(interaction)
+    ? [...interaction.choices, { id: "agent_answers", label: runtimeCardCopy.incoming_call.agent_answers, style: null, requiresPasskey: false, unlock: null }]
+    : interaction.choices
+
 /** Extract the call id from an `incoming_call` interaction id (`call-ring-<call_id>`), when present. */
 export function callIdFromIncomingInteraction(interactionId: string): string | null {
   const match = /^call-ring-(.+)$/.exec(interactionId.trim())
@@ -86,9 +96,11 @@ export function callIdFromIncomingInteraction(interactionId: string): string | n
 
 function agentCallHeading({ call, agentName }: ActiveAgentCallEntry, nowMs: number) {
   const primary = displayParty(call.contact_name, call.number)
+  // The phone names the agent it set up "Call agent"; on a call it is "your agent", as in every other sentence.
+  const who = agentName.toLowerCase() === "call agent" ? "Your agent" : agentName
   const status = call.state === "active"
-    ? `${agentName} on call · ${formatCallDuration(call.answered_at_ms ?? call.started_at_ms, nowMs)}`
-    : `${agentName} is calling`
+    ? `${who} on call · ${formatCallDuration(call.answered_at_ms ?? call.started_at_ms, nowMs)}`
+    : `${who} is calling`
   return { primary, status }
 }
 
@@ -100,6 +112,7 @@ const noopActions: InteractionActions = {
 
 export const incomingCallStyles = `
 .terminal-os dialog.call-layer { position: fixed; inset: 0 auto auto 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; color: var(--ink); background: var(--paper); }
+.terminal-os dialog.call-layer:focus { outline: none; }
 .terminal-os dialog.call-layer.incoming-call-screen[open] { display: flex; flex-direction: column; align-items: center; justify-content: space-between; box-sizing: border-box; padding: calc(var(--density-gap) * 2 + env(safe-area-inset-top, 0px)) calc(var(--density-gap) * 2.5) calc(var(--density-gap) * 2 + env(safe-area-inset-bottom)); background: var(--paper); color: var(--ink); }
 .terminal-os .incoming-call-screen-top { flex: 0 1 46%; min-height: 0; overflow: auto; width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); align-content: safe center; gap: calc(var(--density-gap) * 2.5); justify-items: center; text-align: center; }
 .terminal-os .incoming-call-screen-badge { display: grid; place-items: center; width: calc(var(--px) * 64); height: calc(var(--px) * 64); border-radius: calc(var(--px) * 999); border: var(--rule); background: var(--panel); color: var(--ink); }
@@ -548,7 +561,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
         <CallGuidanceComposer
           variant="phone"
           targetKey={`agent-phone:${entry.key}`}
-          placeholder="Guide the call agent…"
+          placeholder="Guide your agent…"
           disabled={pending}
           kernelId={entry.kernel.id}
           navigator={dictationNavigator}
@@ -561,7 +574,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
   )
 })
 
-const incomingCallSurfaceStyles = notificationCenterStyles + incomingCallStyles + conversationMaterial + personCallBannerStyles + callVoiceFallbackStyles
+const incomingCallSurfaceStyles = notificationCenterStyles + incomingCallStyles + conversationMaterial + personCallBannerStyles + callVoiceFallbackStyles + callAgentWhyStyles
 warmHeadStyle("incoming-call-surface", incomingCallSurfaceStyles)
 
 export const IncomingCallSurface = memo(function IncomingCallSurface({
@@ -696,6 +709,12 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
       setMinimizedAgentCallId(null)
     }
   }, [minimizedAgentCallId, activeAgentCallIdsKey])
+  // A ringing call whose reason led to a settings page rings on as a banner above it.
+  const [minimizedIncomingKey, setMinimizedIncomingKey] = useState<string | null>(null)
+  const incomingKeys = entries.map(entry => entry.key).join("\n")
+  useEffect(() => {
+    if (minimizedIncomingKey && !incomingKeys.split("\n").includes(minimizedIncomingKey)) setMinimizedIncomingKey(null)
+  }, [minimizedIncomingKey, incomingKeys])
   const allAnsweredCallIdsKey = answered.map(entry => entry.callId).join("\n")
   useEffect(() => {
     if (!minimizedPersonCallId) return
@@ -734,7 +753,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   const fullScreenIncoming: InboxEntry[] = []
   const bannerIncoming: InboxEntry[] = []
   for (const entry of entries) {
-    if (onThisDevice(entry.kernel)) {
+    if (onThisDevice(entry.kernel) && (locked || minimizedIncomingKey !== entry.key)) {
       fullScreenIncoming.push(entry)
     } else {
       const cid = entry.card.kind === "needs_you" ? callIdFromIncomingInteraction(entry.card.interaction.id) : null
@@ -840,6 +859,8 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
             initial={answeredHere.kernel.id}
             kernels={[answeredHere.kernel]}
             liveCallId={answeredHere.callId}
+            locked={locked}
+            onLeaveCall={() => setMinimizedPersonCallId(answeredHere.callId)}
             onOpenVoiceSettings={onOpenDictationSettings ? kernelId => {
               setMinimizedPersonCallId(answeredHere.callId)
               onOpenDictationSettings(kernelId)
@@ -852,7 +873,8 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
         const pending = pendingKeys.has(activeFullIncoming.key) || !activeFullIncoming.answerable
         const decline = interaction.choices.find(choice => choice.id === "decline" || choice.style === "danger")
         const answer = interaction.choices.find(choice => choice.id === "answer" || choice.style === "primary")
-        const extras = interaction.choices.filter(choice =>
+        const why = interaction.call?.agentUnavailable
+        const extras = callChoices(interaction).filter(choice =>
           choice.id !== decline?.id
           && choice.id !== answer?.id
           && (!locked || choice.id === "agent_answers"),
@@ -893,7 +915,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                       className={`${isDanger ? "button-danger" : isPrimary ? "button-success" : "button-secondary"}${isWide ? " incoming-call-choice-wide" : ""}`}
                       data-solid={isDanger || isPrimary ? "true" : undefined}
                       data-choice-id={choice.id}
-                      disabled={pending}
+                      disabled={pending || (choice.id === "agent_answers" && Boolean(why))}
                       onClick={() => onAnswer(activeFullIncoming, choice.id, true)}
                     >
                       {choice.label}
@@ -905,7 +927,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                 <CallGuidanceComposer
                   variant="phone"
                   targetKey={`incoming-phone:${activeFullIncoming.key}`}
-                  placeholder="Tell the call agent…"
+                  placeholder="Tell your agent…"
                   disabled={pending}
                   kernelId={activeFullIncoming.kernel.id}
                   navigator={dictationNavigator}
@@ -918,6 +940,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                   }
                 />
               ) : null}
+              {why ? <CallAgentWhy unavailable={why} kernelId={activeFullIncoming.kernel.id} onLeave={() => setMinimizedIncomingKey(activeFullIncoming.key)} /> : null}
             </div>
           </CallScreen>
         )
@@ -987,17 +1010,18 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
             const caller = displayParty(interaction.call?.contactName, interaction.call?.number)
             const machine = interaction.call?.machineName ?? entry.kernel.name
             const status = `${interaction.message} on ${machine}`
+            const why = interaction.call?.agentUnavailable
             const pending = pendingKeys.has(entry.key) || !entry.answerable
             return (
               <div key={entry.key} className="incoming-call-banner-wrap" data-incoming-call-banner={interaction.id}>
                 {renderCenterInteractionCard(
                   {
-                    interaction: { ...interaction, title: caller, customChoice: null },
+                    interaction: { ...interaction, choices: callChoices(interaction), title: caller, customChoice: null },
                     failed: null,
                     now: currentMs,
                     pending,
                     onRead: () => {},
-                    onSend: choice => onAnswer(entry, choice.id, false),
+                    onSend: choice => onAnswer(entry, choice.id, onThisDevice(entry.kernel)),
                     onChooseFiles: () => {},
                   },
                   {
@@ -1006,6 +1030,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                     menu: () => null,
                     useDangerButton: true,
                     useSuccessButton: true,
+                    ...(why ? { unavailableChoices: ["agent_answers"] } : {}),
                     summary: (
                       <span className="call-banner-caller">
                         <strong className="call-banner-primary">{caller}</strong>
@@ -1016,7 +1041,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                       <CallGuidanceComposer
                         variant="banner"
                         targetKey={`incoming-banner:${entry.key}`}
-                        placeholder="Tell the call agent…"
+                        placeholder="Tell your agent…"
                         disabled={pending}
                         kernelId={entry.kernel.id}
                         navigator={dictationNavigator}
@@ -1028,7 +1053,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                             : onAnswer(entry, "agent_answers", false)
                         }
                       />
-                    ) : null,
+                    ) : why ? <CallAgentWhy unavailable={why} kernelId={entry.kernel.id} /> : null,
                   },
                 )}
               </div>
@@ -1082,7 +1107,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                 <CallGuidanceComposer
                   variant="banner"
                   targetKey={`agent-banner:${entry.key}`}
-                  placeholder="Guide the call agent…"
+                  placeholder="Guide your agent…"
                   disabled={controlsDisabled}
                   kernelId={entry.kernel.id}
                   navigator={dictationNavigator}

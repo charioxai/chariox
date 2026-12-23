@@ -953,18 +953,18 @@ impl CallService {
             (CallState::Active, CallHandler::Agent { .. } | CallHandler::AutoAnswer) => {
                 Err(refuse(
                     "call_already_agent",
-                    "The assistant is already handling this call.",
+                    "Your agent is already on this call.",
                     false,
                 ))
             }
             (CallState::Dialing | CallState::RingingOut, _) => Err(refuse(
                 "call_not_active",
-                "Wait until the call connects before handing it to the assistant.",
+                "Wait until the call connects, then your agent can take over.",
                 false,
             )),
             _ => Err(refuse(
                 "call_not_active",
-                "Only an active call can be handed to the assistant.",
+                "Your agent can only take over a call that is connected.",
                 false,
             )),
         })?;
@@ -1037,7 +1037,7 @@ impl CallService {
             self.finish_action(call_id, None);
             return Err(refuse(
                 "call_hand_to_agent_failed",
-                "Could not switch the call audio to the assistant; try again.",
+                "Your agent could not take over the sound of the call; try again.",
                 true,
             ));
         }
@@ -1062,7 +1062,7 @@ impl CallService {
                 return Err(error);
             }
         };
-        conversation.note("The person handed the call to the assistant.");
+        conversation.note("The person let the agent take over.");
         let mut snapshot = tracked.snapshot;
         snapshot.audit.handler_chosen_by = Some(actor);
         snapshot.audit.disclosure_played = true;

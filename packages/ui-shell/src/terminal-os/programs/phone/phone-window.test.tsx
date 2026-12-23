@@ -3,7 +3,7 @@
 import "../../test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
-import { act } from "react"
+import { act, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import {
   createDataStore,
@@ -27,6 +27,7 @@ import {
   type PhoneStatus,
 } from "@chariox/terminal-domain"
 import { DataProvider } from "../../data/data-context.js"
+import { OpenCallAgentRemedyContext } from "../../pane-turn-info.js"
 import { SelectedMachineContext } from "../../selected-machine.js"
 import { PhoneWindow } from "./phone-window.js"
 import { phoneProgramStyles } from "./phone-styles.js"
@@ -83,6 +84,7 @@ class FakePhoneClient implements KernelPhoneClient {
   readonly kernelId = "phone-1" as KernelId
   voiceCapable = true
   policy: PhoneStatus["policy"] = undefined
+  callAgent: PhoneStatus["call_agent"] = undefined
   openCalls: CallSnapshot[] = []
   transcriptLines: CallTranscriptLine[] = []
   historyTranscripts = new Map<string, readonly CallTranscriptLine[]>()
@@ -111,6 +113,7 @@ class FakePhoneClient implements KernelPhoneClient {
       open_calls: this.openCalls,
       missed_count: this.historyCalls.filter(c => c.missed).length,
       ...(this.policy ? { policy: this.policy } : {}),
+      ...(this.callAgent !== undefined ? { call_agent: this.callAgent } : {}),
     }
   }
   async history(): Promise<readonly CallSnapshot[]> {
@@ -205,7 +208,7 @@ class FakePhoneClient implements KernelPhoneClient {
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
 
-async function mountPhone(t: test.TestContext, client: FakePhoneClient, nowMs = 52_000, store?: ReturnType<typeof createDataStore>, handset = false) {
+async function mountPhone(t: test.TestContext, client: FakePhoneClient, nowMs = 52_000, store?: ReturnType<typeof createDataStore>, handset = false, wrap: (phone: ReactNode) => ReactNode = phone => phone) {
   const host = document.createElement("div")
   document.body.appendChild(host)
   const root = createRoot(host)
@@ -218,7 +221,7 @@ async function mountPhone(t: test.TestContext, client: FakePhoneClient, nowMs = 
     const view = handset
       ? <SelectedMachineContext.Provider value={{ kernel: phoneKernel, handset: phoneKernel.id, select: () => {} }}>{phone}</SelectedMachineContext.Provider>
       : phone
-    root.render(store ? <DataProvider store={store}>{view}</DataProvider> : view)
+    root.render(wrap(store ? <DataProvider store={store}>{view}</DataProvider> : view))
   })
   await settle()
   return {
@@ -1182,7 +1185,7 @@ test("Outgoing person call enables Speaker during dialing and ringing_out and up
   assert.equal(client.log.at(-1), "route:live-1:m=false:s=false")
 })
 
-test("row 1425: active person call offers Assistant takes over when Call Agent is configured and round-trips with Take over", async t => {
+test("row 1425: active person call offers Let agent take over when Call Agent is configured and round-trips with Take over", async t => {
   const client = new FakePhoneClient()
   client.policy = {
     mode: "ask_first",
@@ -1193,14 +1196,14 @@ test("row 1425: active person call offers Assistant takes over when Call Agent i
   }
   const { host, click } = await mountPhone(t, client)
 
-  // Dialing state must NOT offer Assistant takes over until active.
+  // Dialing state must NOT offer Let agent take over until active.
   client.initialPlaceState = "dialing"
   await click("[data-dial-key='1']")
   await click("[data-dial-key='2']")
   await click("[data-action='phone-place-call']")
   assert.ok(!host.querySelector("[data-action='phone-hand-to-agent']"), "hidden while dialing")
 
-  // Active person call with configured Call Agent shows Assistant takes over.
+  // Active person call with configured Call Agent shows Let agent take over.
   await click("[data-action='phone-hangup']")
   client.initialPlaceState = "active"
   await click("[data-dial-key='1']")
@@ -1208,8 +1211,8 @@ test("row 1425: active person call offers Assistant takes over when Call Agent i
   await click("[data-action='phone-place-call']")
 
   const handBtn = host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")
-  assert.ok(handBtn, "active person call with Call Agent shows Assistant takes over")
-  assert.equal(handBtn.textContent, "Assistant takes over")
+  assert.ok(handBtn, "active person call with Call Agent shows Let agent take over")
+  assert.equal(handBtn.textContent, "Let agent take over")
 
   // Hand to agent -> view switches to agent-handled with Take over.
   await click("[data-action='phone-hand-to-agent']")
@@ -1217,13 +1220,13 @@ test("row 1425: active person call offers Assistant takes over when Call Agent i
   assert.ok(!host.querySelector("[data-action='phone-hand-to-agent']"), "hidden once agent handles call")
   assert.ok(host.querySelector("[data-action='phone-take-over']"), "agent-handled call offers Take over")
 
-  // Take over -> returns to person with Assistant takes over available again.
+  // Take over -> returns to person with Let agent take over available again.
   await click("[data-action='phone-take-over']")
   assert.ok(client.log.includes("take_over:live-1"))
-  assert.ok(host.querySelector("[data-action='phone-hand-to-agent']"), "returning to person restores Assistant takes over")
+  assert.ok(host.querySelector("[data-action='phone-hand-to-agent']"), "returning to person restores Let agent take over")
 })
 
-test("row 1425: Assistant takes over is hidden without a configured Call Agent and surfaces plain inline errors on refusal", async t => {
+test("row 1425: Let agent take over is hidden without a configured Call Agent and surfaces plain inline errors on refusal", async t => {
   const client = new FakePhoneClient()
   const { host, click } = await mountPhone(t, client)
   await click("[data-dial-key='5']")
@@ -1246,6 +1249,77 @@ test("row 1425: Assistant takes over is hidden without a configured Call Agent a
   await click2("[data-action='phone-hand-to-agent']")
   assert.match(host2.querySelector("[data-phone-error] .phone-error-text")?.textContent ?? "", /already on another call/)
   assert.ok(host2.querySelector("[data-action='phone-hand-to-agent']"), "stays on active person call after refusal")
+})
+
+test("row 1801: a call the agent cannot take over says why and leads to the settings page, in place of the button", async t => {
+  const client = new FakePhoneClient()
+  const opened: string[] = []
+  const wrap = (children: ReactNode) =>
+    <OpenCallAgentRemedyContext.Provider value={(kernelId, remedy) => { opened.push(`${kernelId}:${remedy}`) }}>{children}</OpenCallAgentRemedyContext.Provider>
+  const reason = "Your agent can’t take over: this call cuts the phone’s internet. On Wi-Fi it can."
+  const agent = { provider: "openai", model: "demo-model", account_id: null }
+  const cases: readonly (readonly [PhoneStatus["policy"], PhoneStatus["call_agent"], string, string | null])[] = [
+    [{ call_agent: null }, null, "Choose a call agent in Phone settings.", "call_agent"],
+    [{ call_agent: agent }, { ...agent, availability: { state: "unavailable", reason, remedy: "wifi" } }, reason, "wifi"],
+    [{ call_agent: agent }, { ...agent, availability: { state: "busy" } }, "Your agent is working on something else.", null],
+  ]
+  for (const [policy, callAgent, words, remedy] of cases) {
+    client.policy = policy
+    client.callAgent = callAgent
+    client.openCalls = []
+    const { host, click } = await mountPhone(t, client, 52_000, undefined, false, wrap)
+    await click("[data-dial-key='5']")
+    await click("[data-action='phone-place-call']")
+    assert.equal(host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")?.disabled, true, `the button stays, greyed out: ${words}`)
+    assert.ok(!host.querySelector("[data-hand-over-instruction]"), "nothing to tell an agent that cannot take over")
+    const why = host.querySelector<HTMLElement>("[data-call-agent-why]")
+    assert.equal(why?.textContent, words)
+    if (remedy) {
+      await click("[data-call-agent-why]")
+      assert.equal(opened.at(-1), `phone-1:${remedy}`)
+    } else assert.equal(why?.tagName, "P", "no page helps, so the sentence is no button")
+    assert.ok(host.querySelector("[data-action='phone-hangup']"))
+  }
+  assert.ok(!client.log.some(entry => entry.startsWith("hand_to_agent")))
+})
+
+test("row 1801: the optional line goes to the agent with the hand-over, and the button works without it", async t => {
+  const client = new FakePhoneClient()
+  client.policy = { call_agent: { provider: "openai", model: "demo-model", account_id: null } }
+  const { host, click } = await mountPhone(t, client)
+  await click("[data-dial-key='5']")
+  await click("[data-action='phone-place-call']")
+  const line = host.querySelector<HTMLInputElement>("[data-hand-over-instruction]")!
+  assert.equal(line.maxLength, 500)
+  const setValue = Object.getOwnPropertyDescriptor(line.ownerDocument.defaultView!.HTMLInputElement.prototype, "value")!.set!
+  await act(async () => {
+    setValue.call(line, "  Ask for a callback number ")
+    line.dispatchEvent(new line.ownerDocument.defaultView!.Event("input", { bubbles: true }))
+  })
+  await click("[data-action='phone-hand-to-agent']")
+  assert.equal(client.log.at(-1), "hand_to_agent:live-1:Ask for a callback number")
+  assert.ok(!host.querySelector("[data-hand-over-instruction]"), "the line leaves with the hand-over")
+  await click("[data-action='phone-take-over']")
+  assert.equal(host.querySelector<HTMLInputElement>("[data-hand-over-instruction]")?.value, "", "the next hand-over starts empty")
+  await click("[data-action='phone-hand-to-agent']")
+  assert.equal(client.log.at(-1), "hand_to_agent:live-1")
+})
+
+test("row 1801: over the lock screen the call says that handing it over waits for the unlock", async t => {
+  const client = new FakePhoneClient()
+  client.openCalls = [{ call_id: "live-1", direction: "inbound", number: "0305550199", state: "active", handler: { kind: "person" }, voice_mode: "none", muted: false, speaker: false, started_at_ms: 1_000, missed: false }]
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+  await act(async () => { root.render(<PhoneWindow client={client} initial={phoneKernel.id} kernels={[phoneKernel]} liveCallId="live-1" locked now={() => 52_000} />) })
+  // A running call's page is fed by the shell; the resync stands in for that feed.
+  await act(async () => { client.emit({ kind: "resync" }) })
+  await settle()
+  // The locked screen gets no word about the agent from the machine; the page must not say that none is chosen.
+  assert.equal(host.querySelector("[data-call-agent-why]")?.textContent, "Unlock the phone to let your agent take over.")
+  assert.equal(host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")?.disabled, true)
+  assert.ok(host.querySelector("[data-action='phone-hangup']"))
 })
 
 function statusLink(kernelId: KernelId, voiceCapable: boolean | "fails", asked: KernelId[], closed: KernelId[]): KernelLink {

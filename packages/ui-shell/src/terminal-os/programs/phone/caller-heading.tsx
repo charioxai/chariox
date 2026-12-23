@@ -79,6 +79,7 @@ ${contactAvatarStyles}
 .terminal-os .phone-conversation-actions .icon-phone {
   transform: rotate(135deg); width: calc(30 * var(--px)); height: calc(30 * var(--px));
 }
+.terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-secondary,
 .terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-inverted {
   flex: none; width: auto; height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding-inline: calc(24 * var(--px)); border-radius: calc(999 * var(--px)); corner-shape: round;
 }

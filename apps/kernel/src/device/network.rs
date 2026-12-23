@@ -58,7 +58,15 @@ pub(super) const PANEL: &[Watched] = &[Watched {
     service: super::NETWORK,
     objects: Place::Under(MANAGER),
     properties: &[
-        (SERVICE, &["WirelessEnabled", "WirelessHardwareEnabled"]),
+        (
+            SERVICE,
+            // The primary connection: whether a call may take the internet away (`mobile::data_cut`).
+            &[
+                "PrimaryConnectionType",
+                "WirelessEnabled",
+                "WirelessHardwareEnabled",
+            ],
+        ),
         (
             "org.freedesktop.NetworkManager.Device",
             &["ActiveConnection", "State"],

@@ -1192,7 +1192,7 @@ async fn row_1425_hand_to_agent_cuts_handset_mic_switches_handler_and_round_trip
         "I'm taking over from here.",
         "First segment note: caller asked for callback.",
         "The person took over the call.",
-        "The person handed the call to the assistant.",
+        "The person let the agent take over.",
         "I'm back on the line.",
         "Second segment note: confirmed callback number.",
     ] {

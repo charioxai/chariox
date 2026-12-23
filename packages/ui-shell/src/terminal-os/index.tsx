@@ -5,7 +5,7 @@ import { mountLandscape } from "../landscape.js"
 import { DownloadAnnouncementContext, useDownloadQueue } from "./download-announcement.js"
 import { RemoteJobsContext, type RemoteJobsHost } from "./data/remote-jobs-context.js"
 import type { MachinesFocus } from "./machines/machines-window.js"
-import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenContactsContext, OpenMachinesRowContext, OpenMessagesContext, OpenPhoneContext } from "./pane-turn-info.js"
+import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenCallAgentRemedyContext, OpenContactsContext, OpenMachinesRowContext, OpenMessagesContext, OpenPhoneContext } from "./pane-turn-info.js"
 import { PlaceholderView } from "./programs/program-window.js"
 import { MachineContributionsContext, type MachineContributions } from "./machine-contributions.js"
 import { useWindowPopouts, windowPopoutTarget } from "./use-window-popouts.js"
@@ -19,7 +19,7 @@ import { Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, use
 import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 
-import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type CallAgentRemedy, type PersonAssistantRow } from "@chariox/terminal-domain"
 import {
   deskName, activeDesk, activeTabForFrame, bringTabForward, forgetRoomPlaces, savePanePlace, tabsForFrame, addDesk, favoriteRoomKey, arrangeRoomViewTiles, arrangeWindowTabs, closeRoomViewTile, closeRoomWindows, moveRoomView, removeRoomView, resizeRoomViews, selectRoomView, selectRoomSubAgent, setRoomSubAgents, toggleRoomViewsFullScreen, closeWindowTab, detachWindowTab, focusWindow, minimizeWindow, moveWindowTab, mostRecentlyFocused, openOrRevealRoomWindow, openRoomView, openWindow, removeDesk, retitleWindowTab, resizeSplit, setFloatRect, revealWindow, selectRoomWorkflow, setWorkflowSurface, takeRoomBrowserPage, takeRoomRevealHit, showWorkflowRun, selectWindowPromptTarget, selectWindowTab, shellPromptContext, switchDesk, switchShellMachine, isFrameVisibleOnDesk, isTabPutAway,
   loadHeadersHidden, saveHeadersHidden, loadTopBarAutoHide, saveTopBarAutoHide, type Desk, type ShellState, type WindowFrame, type WindowTab,
@@ -488,6 +488,10 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     openSettings({ section, kernelId, sequence: ++settingsRequestSequence.current }), [openSettings])
   const openDictationSettings = useCallback((kernelId: KernelId | null) => openSettingsSection("dictation", kernelId), [openSettingsSection])
   const openAccounts = useCallback((kernelId: KernelId) => openSettingsSection("accounts", kernelId), [openSettingsSection])
+  const openCallAgentRemedy = useCallback((kernelId: KernelId, remedy: CallAgentRemedy) => {
+    if (remedy === "call_agent") openSettings({ section: "dictation", kernelId, callAgent: true, sequence: ++settingsRequestSequence.current })
+    else openSettingsSection(remedy, kernelId)
+  }, [openSettings, openSettingsSection])
   const openMessages = useCallback((kernelId: KernelId, threadId?: string, peer?: string) => {
     setOverlay(null)
     change?.(state => openProgram(state, { programId: "messages", kernelId, ...(threadId ? { threadId } : {}), ...(peer ? { peer } : {}) }))
@@ -1307,7 +1311,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     <CreatingMachineContext.Provider value={cancelCreatingMachine}>
     <PersonNoticesContext.Provider value={personNotices}>
     <RemoteJobsContext.Provider value={remoteJobs ?? null}>
-    <OpenAccountsContext.Provider value={openAccounts}><OpenAssistantContext.Provider value={openAssistantForInbox}><OpenPhoneContext.Provider value={openPhone}><OpenContactsContext.Provider value={openContacts}><OpenMessagesContext.Provider value={openMessages}><StoreAvailable.Provider value={stores.length > 0}><SmsKernels.Provider value={capable}><NonSmsKernels.Provider value={nonSms}><OpenMachinesRowContext.Provider value={openMachinesRow}>
+    <OpenAccountsContext.Provider value={openAccounts}><OpenCallAgentRemedyContext.Provider value={openCallAgentRemedy}><OpenAssistantContext.Provider value={openAssistantForInbox}><OpenPhoneContext.Provider value={openPhone}><OpenContactsContext.Provider value={openContacts}><OpenMessagesContext.Provider value={openMessages}><StoreAvailable.Provider value={stores.length > 0}><SmsKernels.Provider value={capable}><NonSmsKernels.Provider value={nonSms}><OpenMachinesRowContext.Provider value={openMachinesRow}>
     <DownloadAnnouncementContext.Provider value={downloadAnnouncements}>
     <CarryProvider key={session.status === "ready" ? session.principal : identity.lastPrincipal() ?? "loading"} state={session.status === "ready" ? session.state : null} change={change ?? undefined} navigator={navigator} controlsRef={carryRef}>
     {compact && topInset && !popouts.child ? <Suspense fallback={null}><PhoneStatusBar navigator={navigator} kernel={phoneKernel}
@@ -1435,7 +1439,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     {screenLocked ? incomingCallSurface : null}
     </CarryProvider>
     </DownloadAnnouncementContext.Provider>
-    </OpenMachinesRowContext.Provider></NonSmsKernels.Provider></SmsKernels.Provider></StoreAvailable.Provider></OpenMessagesContext.Provider></OpenContactsContext.Provider></OpenPhoneContext.Provider></OpenAssistantContext.Provider></OpenAccountsContext.Provider>
+    </OpenMachinesRowContext.Provider></NonSmsKernels.Provider></SmsKernels.Provider></StoreAvailable.Provider></OpenMessagesContext.Provider></OpenContactsContext.Provider></OpenPhoneContext.Provider></OpenAssistantContext.Provider></OpenCallAgentRemedyContext.Provider></OpenAccountsContext.Provider>
     </RemoteJobsContext.Provider>
     </PersonNoticesContext.Provider>
     </CreatingMachineContext.Provider>

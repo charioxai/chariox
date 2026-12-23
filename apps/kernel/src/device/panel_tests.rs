@@ -249,6 +249,18 @@ async fn the_wifi_panel_hears_its_switch_its_networks_and_strength_by_five_point
     .await;
     assert_eq!(phone.connections().await, 2, "one follower");
 
+    // Row 1801: Wi-Fi took over from mobile data; what a call offers changes with it.
+    tokio::time::sleep(SETTLED).await;
+    says(
+        NETWORK_MANAGER_PATH,
+        NETWORK_MANAGER,
+        "PrimaryConnectionType",
+        Value::from("802-11-wireless"),
+    )
+    .await;
+    assert!(hears(&mut watch).await, "the primary connection changed");
+    tokio::time::sleep(SETTLED).await;
+
     strength(60).await;
     assert!(hears(&mut watch).await, "a strength first heard counts");
     tokio::time::sleep(SETTLED).await;
@@ -419,6 +431,16 @@ async fn the_mobile_panel_hears_the_modem_its_data_connection_and_signal_by_five
     )
     .await;
     assert!(hears(&mut watch).await);
+    tokio::time::sleep(SETTLED).await;
+
+    // Row 1801: whether a call takes away the internet; what a call offers changes with it.
+    modem_says(
+        MODEM_3GPP_INTERFACE,
+        "PacketServiceState",
+        Value::from(1u32),
+    )
+    .await;
+    assert!(hears(&mut watch).await, "mobile data came or went");
     tokio::time::sleep(SETTLED).await;
 
     // SIM removal/insertion & dual-SIM slot changes wake the panel immediately.
