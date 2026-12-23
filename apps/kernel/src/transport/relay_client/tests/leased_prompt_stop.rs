@@ -714,7 +714,8 @@ impl StopWorld {
                     ClientCapabilityLevel::InteractiveStructured,
                 ))
                 .expect("home attachment should be created");
-            app.agents()
+            let agent = app
+                .agents()
                 .bind_remote_execution(
                     agent.id(),
                     crate::agent::RemoteAgentBinding {
@@ -732,6 +733,14 @@ impl StopWorld {
                     },
                 )
                 .expect("home agent should bind to worker");
+            // As in the product: a home that starts again still knows where its agent runs.
+            app.durable_state_store()
+                .append_event(
+                    "agent.updated",
+                    Some(agent.id().to_string()),
+                    serde_json::json!({"agent": &agent, "source": "remote_agent_binding_refreshed"}),
+                )
+                .expect("the binding should be stored");
             (
                 session.id().to_string(),
                 agent.id().to_string(),
@@ -794,17 +803,10 @@ impl StopWorld {
         }
     }
 
-    /// The window that sent the messages closes, and the person goes on in another one.
+    /// The person goes on in another window: attaching again closes the one that sent the messages.
     async fn person_takes_another_window(&mut self) {
-        let next = attach_window(&mut *self.app.lock().await, &self.session_id);
-        let closed = std::mem::replace(&mut self.attachment_id, next);
-        self.dispatch(LocalDaemonRequest::DetachFromSession(
-            crate::local::DetachFromSessionRequest {
-                attachment_id: closed,
-            },
-        ))
-        .await
-        .expect("the window should close");
+        let mut app = self.app.lock().await;
+        self.attachment_id = attach_window(&mut app, &self.session_id);
     }
 
     async fn press_stop(&self, prompt_id: &str) -> Result<(), crate::error::DaemonError> {
