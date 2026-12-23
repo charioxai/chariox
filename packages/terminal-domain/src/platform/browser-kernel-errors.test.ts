@@ -33,7 +33,7 @@ for (const code of ["transport_error", "steer_unconfirmed", "prompt_steer_event_
   const error = new BrowserKernelRequestError({ code, message: code === "prompt_steer_rejected" ? "queued prompts cannot steer a human-authorized sudo turn" : "the worker may have taken the steer" })
   const kernelId = "k" as KernelId
   const room = recordedSessionStateReply({
-    session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: [{ id: "q", prompt: "q" }] } } },
+    session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { active_prompt: { id: "running-now" }, queued_prompts: [{ id: "q", prompt: "q" }] } } },
   })
   const link: KernelLink = {
     kernelId, status: () => ({ state: "ready", protocol: 1017 }), onStatus: () => () => {}, onEvent: () => () => {},

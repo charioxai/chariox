@@ -21,6 +21,7 @@ struct RemoteQueueFixture {
     shutdown_worker: watch::Sender<bool>,
     connector_home: tokio::task::JoinHandle<()>,
     connector_worker: tokio::task::JoinHandle<()>,
+    registry: Arc<tokio::sync::RwLock<chariox_relay::server::RelayRegistry>>,
     server_shutdown: oneshot::Sender<()>,
     server_task: tokio::task::JoinHandle<()>,
 }
@@ -90,7 +91,7 @@ impl RemoteQueueFixture {
             Arc::clone(&state_home),
             shutdown_home_rx,
         ));
-        wait_for_daemon_registration(registry, &config_home.daemon_id).await;
+        wait_for_daemon_registration(registry.clone(), &config_home.daemon_id).await;
         refresh_remote_inventory_projection_for_app_with_relay_state(&app_home)
             .await
             .expect("home remote inventory should refresh");
@@ -145,6 +146,7 @@ impl RemoteQueueFixture {
             shutdown_worker,
             connector_home,
             connector_worker,
+            registry,
             server_shutdown,
             server_task,
         }
@@ -470,3 +472,4 @@ fn remote_cancel_reconciles_a_prompt_the_worker_never_started() {
 }
 
 mod leased_popup;
+mod steer_refused_by_worker;

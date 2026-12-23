@@ -96,6 +96,16 @@ impl KernelRuntimeOwnedState {
         entry: SessionHistoryEntry,
         recipient_attachment_ids: Vec<String>,
     ) {
+        self.record_notice_entry_in_turn(entry, recipient_attachment_ids, None);
+    }
+
+    /// `turn_prompt_id` keeps the notice in that turn when the turn may already be over.
+    pub(super) fn record_notice_entry_in_turn(
+        &self,
+        entry: SessionHistoryEntry,
+        recipient_attachment_ids: Vec<String>,
+        turn_prompt_id: Option<&str>,
+    ) {
         let session_id = entry.session_id.as_str();
         let provider_run_id = entry.provider_run_id.as_deref();
         let agent_id = entry.agent_id.as_deref();
@@ -128,7 +138,7 @@ impl KernelRuntimeOwnedState {
                 }),
             );
         } else {
-            self.append_operational_history_entry(&entry, None, None, None);
+            self.append_operational_history_entry(&entry, turn_prompt_id, None, None);
         }
         self.terminal_stream.record_notice(
             session_id,

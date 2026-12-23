@@ -308,39 +308,43 @@ impl KernelRuntimeOwnedState {
         Ok(!self.run_has_running_background_calls(session_id, run.id())?)
     }
 
-    fn terminate_stale_idle_local_run(
+    pub(super) fn terminate_stale_idle_local_run(
         &self,
         session: &crate::session::RuntimeSession,
         agent_id: &str,
         stale_run_id: &str,
     ) -> Result<Option<String>, DaemonError> {
-        self.prompt_state_owner
-            .with_active_prompt(session, agent_id, |active| {
-                if active.is_some() {
-                    return Ok(None);
-                }
-                let agent = self.agent_store.get_agent(agent_id)?;
-                let Some(run) = self
-                    .provider_store
-                    .get_run_for_agent(session.id(), agent_id)
-                    .filter(|run| {
-                        run.id() == stale_run_id
-                            && super::agent_settings_change::run_profile_is_stale_for_agent(
-                                run, &agent,
-                            )
-                    })
-                else {
-                    return Ok(None);
-                };
-                let outcome = self
-                    .provider_store
-                    .terminate_run_provider_only(session.id(), run.id())?;
-                self.clear_active_provider_run_session_pointer(session.id(), outcome.run().id())?;
-                let ended = outcome.into_run();
-                let ended_id = ended.id().to_string();
-                self.provider_run_projection.update(ended);
-                Ok(Some(ended_id))
-            })
+        let ended_run_id =
+            self.prompt_state_owner
+                .with_active_prompt(session, agent_id, |active| {
+                    if active.is_some() {
+                        return Ok(None);
+                    }
+                    let agent = self.agent_store.get_agent(agent_id)?;
+                    let Some(run) = self
+                        .provider_store
+                        .get_run_for_agent(session.id(), agent_id)
+                        .filter(|run| {
+                            run.id() == stale_run_id
+                                && super::agent_settings_change::run_profile_is_stale_for_agent(
+                                    run, &agent,
+                                )
+                        })
+                    else {
+                        return Ok(None);
+                    };
+                    let outcome = self
+                        .provider_store
+                        .terminate_run_provider_only(session.id(), run.id())?;
+                    let ended = outcome.into_run();
+                    let ended_id = ended.id().to_string();
+                    self.provider_run_projection.update(ended);
+                    Ok(Some(ended_id))
+                })?;
+        if let Some(ended_run_id) = &ended_run_id {
+            self.clear_active_provider_run_session_pointer(session.id(), ended_run_id)?;
+        }
+        Ok(ended_run_id)
     }
 
     pub(super) fn persist_agent_profile_record(

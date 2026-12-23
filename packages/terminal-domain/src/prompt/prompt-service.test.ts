@@ -86,7 +86,7 @@ test("MP-08 Send now steers the exact queued prompt through the Room attachment 
 })
 test("Send now confirms a refused steer is still queued before reporting deferred delivery", async () => {
   const h = harness()
-  h.snapshot({ session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: [{ id: "q", prompt: "reach the agent" }] } } } })
+  h.snapshot({ session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { active_prompt: { id: "running-now" }, queued_prompts: [{ id: "q", prompt: "reach the agent" }] } } } })
   let refuse = (_error: Error) => {}
   h.hold.queue = new Promise<void>((_resolve, reject) => { refuse = reject })
   const sending = h.service.sendQueued(agent, "q")
@@ -97,6 +97,18 @@ test("Send now confirms a refused steer is still queued before reporting deferre
   assert.equal(h.service.queueChanges.get().length, 0, "the queued row remains visible")
   assert.equal(h.requests.filter(request => "SteerQueuedPrompt" in request).length, 1, "no duplicate delivery attempt")
   assert.ok(h.requests.some(request => "GetSessionState" in request), "the machine confirms the retained queue row")
+  await h.service.close()
+})
+
+for (const after of ["the message is already the next turn", "the message is about to be the next turn"]) test(`Send now reports nothing when the turn ended behind a refused message and ${after}`, async () => {
+  const h = harness()
+  const row = { id: "q", prompt: "reach the agent" }
+  h.snapshot({ session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: after.includes("already") ? { active_prompt: row, queued_prompts: [] } : { queued_prompts: [row] } } } })
+  h.failNextQueue(Object.assign(new KernelRefusal("active turn settled before steering delivery"), { code: "prompt_steer_rejected" }))
+  await h.service.sendQueued(agent, "q")
+  assert.equal(h.service.settingRefusals.get().length, 0, "neither a warning nor a promise about a step that is over")
+  assert.equal(h.service.queueChanges.get().length, 0, "no row is left as being sent")
+  assert.equal(h.requests.filter(request => "SteerQueuedPrompt" in request).length, 1, "no duplicate delivery attempt")
   await h.service.close()
 })
 
@@ -142,7 +154,7 @@ for (const borrowed of [false, true]) test(`Send now recovers an expired ${borro
 
 for (const outcome of ["delivered", "cancelled"]) test(`a deferred queue notice clears when its exact prompt is ${outcome}`, async () => {
   const h = harness()
-  const room = (ids: string[], active = false) => ({ SessionState: { session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: ids.map(id => ({ id, prompt: id })), ...(active ? { active_prompt: { id: "q", status: "running" } } : {}) } } } } })
+  const room = (ids: string[], active = false) => ({ SessionState: { session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: ids.map(id => ({ id, prompt: id })), ...(ids.length > 0 || active ? { active_prompt: { id: active ? "q" : "running-now", status: "running" } } : {}) } } } } })
   h.snapshot(room(["q", "other"]).SessionState)
   h.held(room(["q", "other"]))
   h.failNextQueue(Object.assign(new KernelRefusal("The provider cannot steer during this step."), { code: "prompt_steer_rejected" }))
@@ -157,7 +169,7 @@ for (const outcome of ["delivered", "cancelled"]) test(`a deferred queue notice 
 
 test("a deferred queue notice clears on a fresh queue read when no Room is held", async () => {
   const h = harness()
-  h.snapshot({ session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: [{ id: "q", prompt: "q" }] } } } })
+  h.snapshot({ session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { active_prompt: { id: "running-now" }, queued_prompts: [{ id: "q", prompt: "q" }] } } } })
   h.failNextQueue(Object.assign(new KernelRefusal("The provider cannot steer during this step."), { code: "prompt_steer_rejected" }))
   await h.service.sendQueued(agent, "q")
   assert.equal(h.service.settingRefusals.get().length, 1)
@@ -180,7 +192,7 @@ test("Send now keeps a structured transport error unconfirmed even while its blo
 
 for (const outcome of ["delivered", "cancelled"]) test(`a deferred queue notice stays cleared when ${outcome} arrives during confirmation`, async () => {
   const h = harness()
-  const room = (queued: boolean) => ({ SessionState: { session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: queued ? [{ id: "q", prompt: "q" }] : [], ...(outcome === "delivered" && !queued ? { active_prompt: { id: "q", status: "running" } } : {}) } } } } })
+  const room = (queued: boolean) => ({ SessionState: { session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: queued ? [{ id: "q", prompt: "q" }] : [], ...(queued ? { active_prompt: { id: "running-now", status: "running" } } : outcome === "delivered" ? { active_prompt: { id: "q", status: "running" } } : {}) } } } } })
   h.held(room(true))
   h.snapshot(room(true).SessionState)
   h.failNextQueue(Object.assign(new KernelRefusal("current step cannot steer"), { code: "prompt_steer_rejected" }))

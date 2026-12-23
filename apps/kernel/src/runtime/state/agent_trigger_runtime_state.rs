@@ -1278,6 +1278,624 @@ pub(super) mod tests {
             .is_none_or(|prompts| prompts.is_empty()));
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum StopWhile {
+        AnotherWriteHoldsTheProvider,
+        TheMessageIsPrepared,
+        TheProviderTakesIt,
+        ClaudeWaits(&'static str),
+        ClaudeHasTheText,
+    }
+
+    const PERMISSION_OPEN: &str = "permission:open-question";
+    const TRUST_QUESTION_OPEN: &str = "startup-workspace-trust:open-question";
+
+    struct WaitingMessage {
+        _worktree: crate::test_support::TestWorktree,
+        runtime: KernelRuntimeState,
+        session_id: String,
+        agent_id: String,
+        attachment_id: String,
+        run_id: String,
+        prompt_id: String,
+    }
+
+    /// A running turn on `provider`, and a person's message waiting behind it.
+    async fn with_a_waiting_message(tag: &str, provider: &str) -> WaitingMessage {
+        let (worktree, runtime, session_id, agent_id, attachment_id, _, run_id) =
+            super::super::local_prompt_dispatch_runtime::tests::runtime_with_active_prompt_and_config(
+                durable_state_config(tag), &[],
+            ).await;
+        install_structured_run(
+            &runtime,
+            &session_id,
+            &agent_id,
+            &run_id,
+            provider,
+            "slow-ack",
+        );
+        runtime
+            .submit_prepared_prompt_with_queue_policy(
+                crate::app::KernelPreparedPromptSubmission {
+                    session_id: session_id.clone(),
+                    prompt: crate::session::PromptQueueItem::new(
+                        runtime.owned.session_store.reserve_prompt_id(),
+                        &attachment_id,
+                        &agent_id,
+                        "a person's waiting message",
+                        crate::session::PromptStatus::Queued,
+                    ),
+                    force_queue: true,
+                    refresh_projection: false,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        let session = runtime.owned.session_snapshot(&session_id).unwrap();
+        let (_, queued) = runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &agent_id);
+        let prompt_id = queued[0].id().to_string();
+        WaitingMessage {
+            _worktree: worktree,
+            runtime,
+            session_id,
+            agent_id,
+            attachment_id,
+            run_id,
+            prompt_id,
+        }
+    }
+
+    /// "Send now" on a person's message, then Chariox stops: while the message still waits
+    /// for the provider, while it is prepared for it, or inside the write itself.
+    async fn stop_while_a_person_sends_now(
+        at: StopWhile,
+    ) -> (KernelRuntimeState, String, String, String) {
+        let WaitingMessage {
+            _worktree,
+            runtime,
+            session_id,
+            agent_id,
+            attachment_id,
+            run_id,
+            prompt_id,
+        } = with_a_waiting_message("send-now-stop", "slow-structured").await;
+        let claude = match at {
+            StopWhile::ClaudeWaits(question) => {
+                Some(install_claude_run(&runtime, &session_id, &agent_id, &run_id, question).await)
+            }
+            StopWhile::ClaudeHasTheText => {
+                Some(install_claude_run(&runtime, &session_id, &agent_id, &run_id, "").await)
+            }
+            _ => None,
+        };
+        let lane = runtime.provider_runtime_lanes.acquire(&run_id).await;
+        // The last step of the preparation waits for this Room's barrier.
+        let barrier = runtime
+            .owned
+            .room_secret_observations
+            .barrier(&session_id)
+            .unwrap();
+        let preparation = barrier.clone().write_owned().await;
+        let waiters = Arc::strong_count(&barrier);
+        let sending = tokio::spawn({
+            let (runtime, session, agent) = (runtime.clone(), session_id.clone(), agent_id.clone());
+            let prompt = prompt_id.clone();
+            async move {
+                runtime
+                    .steer_queued_prompt_with_external_authority(
+                        &session,
+                        &agent,
+                        &attachment_id,
+                        &prompt,
+                        None,
+                    )
+                    .await
+            }
+        });
+        if at == StopWhile::TheMessageIsPrepared {
+            drop(lane);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while Arc::strong_count(&barrier) == waiters {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the message must be in its preparation");
+            assert!(!runtime
+                .owned
+                .provider_store
+                .structured_prompt_io_in_flight(&run_id));
+        } else if at == StopWhile::TheProviderTakesIt {
+            drop(preparation);
+            drop(lane);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !runtime
+                    .owned
+                    .provider_store
+                    .structured_prompt_io_in_flight(&run_id)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the message must be in the provider write");
+        } else if let Some(claude) = &claude {
+            drop(preparation);
+            drop(lane);
+            claude.wait_for_attempt(&runtime).await;
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!sending.is_finished(), "nothing is confirmed yet");
+        let events = runtime
+            .owned
+            .durable_state_store
+            .load_events_after(0)
+            .unwrap();
+        sending.abort();
+        let _ = sending.await;
+        if claude.is_some() {
+            end_claude_run(&runtime, &run_id).await;
+        }
+        let (restarted, _) = restart_from_log_cut(&events, events.len(), "send-now-restored").await;
+        restarted.owned.reconcile_inactive_local_steers();
+        (restarted, session_id, agent_id, prompt_id)
+    }
+
+    fn queued_and_shown(
+        runtime: &KernelRuntimeState,
+        session_id: &str,
+        agent_id: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let session = runtime.owned.session_snapshot(session_id).unwrap();
+        let (_, queued) = runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, agent_id);
+        let shown = runtime
+            .owned
+            .operational_history_store
+            .load_session_events(session_id, Some(agent_id))
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| event.content)
+            .collect();
+        (
+            queued
+                .iter()
+                .map(|prompt| prompt.id().to_string())
+                .collect(),
+            shown,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_the_provider_write_leaves_the_persons_message_queued() {
+        for at in [
+            StopWhile::AnotherWriteHoldsTheProvider,
+            StopWhile::TheMessageIsPrepared,
+            StopWhile::ClaudeWaits(PERMISSION_OPEN),
+            StopWhile::ClaudeWaits(TRUST_QUESTION_OPEN),
+        ] {
+            let (runtime, session_id, agent_id, prompt_id) =
+                stop_while_a_person_sends_now(at).await;
+            let (queued, shown) = queued_and_shown(&runtime, &session_id, &agent_id);
+            assert_eq!(queued, vec![prompt_id]);
+            assert!(
+                !shown.iter().any(|text| text.contains("waiting message")),
+                "an unsent message must not read as sent: {shown:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_inside_the_provider_write_shows_the_persons_message_and_sends_no_second() {
+        for at in [StopWhile::TheProviderTakesIt, StopWhile::ClaudeHasTheText] {
+            let (runtime, session_id, agent_id, _) = stop_while_a_person_sends_now(at).await;
+            let (queued, shown) = queued_and_shown(&runtime, &session_id, &agent_id);
+            assert!(queued.is_empty(), "the agent may already have it");
+            assert!(
+                shown.iter().any(|text| text.contains("waiting message")),
+                "the person must still find the text: {shown:?}"
+            );
+            assert!(
+                shown
+                    .iter()
+                    .any(|text| text.contains("may not have reached the agent")),
+                "the person must be told: {shown:?}"
+            );
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Meanwhile {
+        ThePersonStopsTheTurn,
+        TheTurnEnds,
+        TheTerminalIsGone,
+    }
+
+    /// "Send now" on a Claude that shows `question` (or none), with something in between.
+    /// Returns whether it counts as sent, where the message is, the notes, and Claude's marker.
+    async fn send_now_to_claude(
+        question: &str,
+        meanwhile: Meanwhile,
+    ) -> (bool, Vec<String>, Vec<String>, String) {
+        let waiting = with_a_waiting_message("send-now-claude", "slow-structured").await;
+        let runtime = &waiting.runtime;
+        let (session_id, agent_id) = (&waiting.session_id, &waiting.agent_id);
+        let claude =
+            install_claude_run(runtime, session_id, agent_id, &waiting.run_id, question).await;
+        let session = runtime.owned.session_snapshot(session_id).unwrap();
+        let sending = runtime.steer_queued_prompt_with_external_authority(
+            session_id,
+            agent_id,
+            &waiting.attachment_id,
+            &waiting.prompt_id,
+            None,
+        );
+        let between = async {
+            claude.wait_for_attempt(runtime).await;
+            let turns = &runtime.owned.prompt_state_owner;
+            match meanwhile {
+                Meanwhile::ThePersonStopsTheTurn => {
+                    turns
+                        .begin_cancelling_prompt_if_matches(&session, agent_id, None)
+                        .expect("the running turn is stopped");
+                }
+                Meanwhile::TheTurnEnds => {
+                    turns
+                        .complete_active_prompt_only(&session, agent_id)
+                        .expect("the running turn ends");
+                }
+                Meanwhile::TheTerminalIsGone => {
+                    let mut app = runtime.app.lock().await;
+                    app.pty_mut()
+                        .remove_process_retrying(&waiting.run_id)
+                        .unwrap();
+                }
+            }
+        };
+        let (sent, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(sending, between)
+        })
+        .await
+        .expect("the person gets an answer");
+        let (mut waits, shown) = queued_and_shown(runtime, session_id, agent_id);
+        // After the turn's end the kept message goes out as the next turn.
+        let (active, _) = runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, agent_id);
+        waits.extend(
+            active
+                .map(|prompt| prompt.id().to_string())
+                .filter(|id| *id == waiting.prompt_id),
+        );
+        let kept = waits.iter().filter(|id| **id == waiting.prompt_id).count();
+        assert_eq!(
+            kept,
+            usize::from(sent.is_err()),
+            "{waits:?}, {:?}",
+            sent.err()
+        );
+        let marker = claude.marker();
+        end_claude_run(runtime, &waiting.run_id).await;
+        (sent.is_ok(), waits, shown, marker)
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_is_over_while_claude_waits_leaves_the_persons_message_waiting() {
+        for question in [PERMISSION_OPEN, TRUST_QUESTION_OPEN] {
+            for meanwhile in [Meanwhile::ThePersonStopsTheTurn, Meanwhile::TheTurnEnds] {
+                let (sent, _, shown, marker) = send_now_to_claude(question, meanwhile).await;
+                assert!(!sent, "{question} {meanwhile:?}: Claude never got it");
+                assert_eq!(marker, question, "nothing was typed");
+                assert!(
+                    !shown
+                        .iter()
+                        .any(|text| text.contains("confirmed this message")
+                            || text.contains("confirm this message")),
+                    "{question} {meanwhile:?}: no note about a message that waits: {shown:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_typed_into_claude_is_not_sent_again_when_the_rest_fails() {
+        for (meanwhile, note) in [
+            (
+                Meanwhile::ThePersonStopsTheTurn,
+                steer_delivery_notes::TURN_ENDED_FIRST,
+            ),
+            (
+                Meanwhile::TheTerminalIsGone,
+                steer_delivery_notes::NOT_CONFIRMED_IN_TIME,
+            ),
+        ] {
+            let (sent, _, shown, _) = send_now_to_claude("", meanwhile).await;
+            assert!(sent, "{meanwhile:?}: Claude may have it");
+            let count = |text: &str| shown.iter().filter(|shown| shown.contains(text)).count();
+            assert_eq!(count("a person's waiting message"), 1, "{shown:?}");
+            assert_eq!(count(note), 1, "{meanwhile:?}: {shown:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mark_is_stored_before_the_first_text_goes_to_claude() {
+        let waiting = with_a_waiting_message("send-now-mark", "slow-structured").await;
+        let runtime = &waiting.runtime;
+        let claude = install_claude_run(
+            runtime,
+            &waiting.session_id,
+            &waiting.agent_id,
+            &waiting.run_id,
+            "",
+        )
+        .await;
+        // Two steps of the sending wait for the Room's barrier: fetching Claude's output, then
+        // the attempt that types the text. The second lock queues up between them.
+        let barrier = runtime
+            .owned
+            .room_secret_observations
+            .barrier(&waiting.session_id)
+            .unwrap();
+        let before_the_output = barrier.clone().write_owned().await;
+        let waiters = Arc::strong_count(&barrier);
+        let one_more_waits = || async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while Arc::strong_count(&barrier) == waiters {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the sending must reach the barrier");
+        };
+        let sending = runtime.steer_queued_prompt_with_external_authority(
+            &waiting.session_id,
+            &waiting.agent_id,
+            &waiting.attachment_id,
+            &waiting.prompt_id,
+            None,
+        );
+        let terminal_goes_before_the_first_text = async {
+            one_more_waits().await;
+            let before_the_attempt = barrier.clone().write_owned();
+            tokio::pin!(before_the_attempt);
+            assert!(
+                futures_util::poll!(before_the_attempt.as_mut()).is_pending(),
+                "it queues up behind the output"
+            );
+            drop(before_the_output);
+            let before_the_attempt = before_the_attempt.await;
+            one_more_waits().await;
+            // The very first write finds no terminal: nothing goes out.
+            runtime
+                .app
+                .lock()
+                .await
+                .pty_mut()
+                .remove_process_retrying(&waiting.run_id)
+                .unwrap();
+            drop(before_the_attempt);
+        };
+        let (sent, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(sending, terminal_goes_before_the_first_text)
+        })
+        .await
+        .expect("the person gets an answer");
+        let refusal = sent.err().expect("nothing was written");
+        assert!(
+            matches!(&refusal, DaemonError::PtyProcessNotFound { .. }),
+            "the write itself fails: {refusal:?}"
+        );
+        assert_eq!(claude.marker(), "", "no text went out");
+        let (queued, _) = queued_and_shown(runtime, &waiting.session_id, &waiting.agent_id);
+        assert_eq!(queued, vec![waiting.prompt_id.clone()], "it still waits");
+        let events = runtime
+            .owned
+            .durable_state_store
+            .load_events_after(0)
+            .unwrap();
+        end_claude_run(runtime, &waiting.run_id).await;
+        // A stop of Chariox at the moment of that write.
+        let cut = 1 + events
+            .iter()
+            .position(|event| {
+                event
+                    .payload
+                    .to_string()
+                    .contains("\"local_steer_submitted\":true")
+            })
+            .expect("the mark is stored before the write");
+        let (restarted, _) = restart_from_log_cut(&events, cut, "send-now-mark-restored").await;
+        restarted.owned.reconcile_inactive_local_steers();
+        let (queued, shown) = queued_and_shown(&restarted, &waiting.session_id, &waiting.agent_id);
+        assert!(queued.is_empty(), "Claude may have it: no second one");
+        let copies = shown
+            .iter()
+            .filter(|text| text.contains("a person's waiting message"))
+            .count();
+        assert_eq!(copies, 1, "the person still finds the text: {shown:?}");
+        assert!(
+            shown
+                .iter()
+                .any(|text| text == steer_delivery_notes::CHARIOX_STOPPED),
+            "the person must be told: {shown:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_nobody_confirmed_is_followed_by_a_note_in_the_same_turn() {
+        for (stopped, note) in [
+            (false, steer_delivery_notes::NOT_CONFIRMED_IN_TIME),
+            (true, steer_delivery_notes::TURN_ENDED_FIRST),
+        ] {
+            let waiting = with_a_waiting_message("send-now-unclear", "lost-ack-structured").await;
+            let runtime = &waiting.runtime;
+            let session = runtime.owned.session_snapshot(&waiting.session_id).unwrap();
+            let (active, _) = runtime
+                .owned
+                .prompt_state_owner
+                .state_parts(&session, &waiting.agent_id);
+            let turn_prompt_id = active.unwrap().id().to_string();
+            let probe = runtime
+                .owned
+                .provider_store
+                .write()
+                .submit_probe_for_run(&waiting.run_id)
+                .hold_reply();
+            let sending = runtime.steer_queued_prompt_with_external_authority(
+                &waiting.session_id,
+                &waiting.agent_id,
+                &waiting.attachment_id,
+                &waiting.prompt_id,
+                None,
+            );
+            let answer = async {
+                probe
+                    .wait_for_submit_count(1, std::time::Duration::from_secs(5))
+                    .await;
+                if stopped {
+                    runtime
+                        .owned
+                        .prompt_state_owner
+                        .begin_cancelling_prompt_if_matches(
+                            &session,
+                            &waiting.agent_id,
+                            Some(&turn_prompt_id),
+                        )
+                        .expect("the running turn is stopped");
+                }
+                probe.release_reply();
+            };
+            let (sent, ()) = tokio::join!(sending, answer);
+            sent.expect("a message that may have arrived is not refused");
+            let (queued, _) = queued_and_shown(runtime, &waiting.session_id, &waiting.agent_id);
+            assert!(queued.is_empty(), "it is not sent a second time");
+            let events = runtime
+                .owned
+                .operational_history_store
+                .load_session_events(&waiting.session_id, Some(&waiting.agent_id))
+                .unwrap();
+            let at = |text: &str| {
+                let found: Vec<_> = events
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, event)| {
+                        event
+                            .content
+                            .as_deref()
+                            .is_some_and(|content| content.contains(text))
+                    })
+                    .collect();
+                assert_eq!(found.len(), 1, "exactly once: {text}");
+                (found[0].0, found[0].1.prompt_id.clone())
+            };
+            let (message, note) = (at("a person's waiting message"), at(note));
+            assert!(message.0 < note.0, "the note stands after the message");
+            assert_eq!(note.1.as_deref(), Some(turn_prompt_id.as_str()));
+            assert_eq!(message.1, note.1, "both stand in the turn it was sent into");
+        }
+    }
+
+    struct ClaudeRun {
+        directory: tempfile::TempDir,
+    }
+
+    impl ClaudeRun {
+        fn marker(&self) -> String {
+            std::fs::read_to_string(self.directory.path().join("active-prompt-id")).unwrap()
+        }
+
+        /// Until the first attempt is over: it typed the text, or it only waited.
+        async fn wait_for_attempt(&self, runtime: &KernelRuntimeState) {
+            let before = self.marker();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !runtime
+                    .owned
+                    .terminal_stream
+                    .input_records()
+                    .iter()
+                    .any(|record| {
+                        String::from_utf8_lossy(&record.bytes).contains("waiting message")
+                    })
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("Claude must get an attempt");
+            // The attempt holds the app from its start to its end.
+            drop(runtime.app.lock().await);
+            let after = self.marker();
+            assert!(
+                after == before && !before.is_empty()
+                    || before.is_empty() && after.starts_with("submit-wait:"),
+                "{before:?} -> {after:?}"
+            );
+        }
+    }
+
+    /// A Claude terminal that takes any text; `question` is what it still waits for, or "".
+    async fn install_claude_run(
+        runtime: &KernelRuntimeState,
+        session_id: &str,
+        agent_id: &str,
+        run_id: &str,
+        question: &str,
+    ) -> ClaudeRun {
+        let directory = tempfile::tempdir().unwrap();
+        let context_file = directory.path().join("hidden-context.txt");
+        std::fs::write(&context_file, "").unwrap();
+        std::fs::write(directory.path().join("active-prompt-id"), question).unwrap();
+        let request = crate::provider::LaunchProviderRequest::new(
+            session_id, "claude", "claude", "default", "sonnet",
+        )
+        .with_agent_id(agent_id)
+        .with_client_interface(crate::provider::ProviderClientInterface::NativeTui);
+        let mut run = crate::provider::RuntimeProviderRun::new(
+            run_id,
+            &request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                process_label: "send-now-claude".into(),
+                pty_target: Some("send-now-claude".into()),
+                pty_program: Some("/bin/cat".into()),
+                pty_args: vec![],
+                pty_env: std::collections::BTreeMap::from([(
+                    "CHARIOX_CLAUDE_NATIVE_CONTEXT".into(),
+                    context_file.display().to_string(),
+                )]),
+                pty_env_remove: vec![],
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        run.mark_running();
+        let mut app = runtime.app.lock().await;
+        app.providers_mut().insert_run_for_test(run.clone());
+        app.update_provider_run_projection(run.clone());
+        app.pty_mut().spawn_for_run(&run).unwrap();
+        crate::app::ProviderProcessTracker::new(&mut app)
+            .register_managed_run(&run)
+            .unwrap();
+        ClaudeRun { directory }
+    }
+
+    async fn end_claude_run(runtime: &KernelRuntimeState, run_id: &str) {
+        let mut app = runtime.app.lock().await;
+        // A test may have taken the terminal away already.
+        let _ = app.pty_mut().remove_process_retrying(run_id);
+        crate::app::ProviderProcessTracker::new(&mut app)
+            .remove_run(run_id)
+            .unwrap();
+    }
+
     fn install_slow_structured_run(
         runtime: &KernelRuntimeState,
         session_id: &str,
@@ -1285,12 +1903,26 @@ pub(super) mod tests {
         run_id: &str,
         process_label: &str,
     ) {
-        let request = crate::provider::LaunchProviderRequest::new(
+        install_structured_run(
+            runtime,
             session_id,
-            "dev-stub",
+            agent_id,
+            run_id,
             "slow-structured",
-            "default",
-            "model",
+            process_label,
+        );
+    }
+
+    fn install_structured_run(
+        runtime: &KernelRuntimeState,
+        session_id: &str,
+        agent_id: &str,
+        run_id: &str,
+        provider: &str,
+        process_label: &str,
+    ) {
+        let request = crate::provider::LaunchProviderRequest::new(
+            session_id, "dev-stub", provider, "default", "model",
         )
         .with_agent_id(agent_id);
         let mut run = crate::provider::RuntimeProviderRun::new(

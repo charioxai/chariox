@@ -9,6 +9,10 @@ use super::*;
 pub(super) enum SteerReceipt {
     Ignored,
     Awaited,
+    /// Awaited, for a person's message that keeps its place in the queue: the durable mark that
+    /// the provider may have it is written where the message enters the provider, like the
+    /// Dispatching mark of a normal turn. Until then a stop leaves the message queued.
+    AwaitedFromQueue,
 }
 
 impl KernelRuntimeState {
@@ -166,6 +170,9 @@ impl KernelRuntimeState {
                 current.provider_session_id().map(str::to_string),
             )?;
         }
+        if receipt_policy == SteerReceipt::AwaitedFromQueue {
+            owned.hold_local_queued_prompt_steer(dispatch, true)?;
+        }
         let result = owned.provider_store.enqueue_structured_prompt_submit(
             dispatch.session_id.clone(),
             dispatch.provider_run_id.clone(),
@@ -194,7 +201,7 @@ impl KernelRuntimeState {
         // MP-08/MP-09/MP-10: a trigger's queued steer is recoverable until the
         // structured provider accepts it, even after mailbox admission. Only a
         // definitive rejection permits replay.
-        if dispatch.steering && receipt_policy == SteerReceipt::Awaited {
+        if dispatch.steering && receipt_policy != SteerReceipt::Ignored {
             drop(_room_guard);
             match receipt.await {
                 Ok(crate::provider::ProviderPromptSubmitReceipt::Accepted) => {}

@@ -265,20 +265,18 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// Takes the sessions, so never call it from inside the prompt state: a skill delivery holds
+    /// the sessions while it waits for the prompts.
     pub(super) fn clear_active_provider_run_session_pointer(
         &self,
         session_id: &str,
         provider_run_id: &str,
     ) -> Result<(), DaemonError> {
-        if self
-            .session_store
-            .get_session(session_id)?
-            .active_provider_run_id()
-            == Some(provider_run_id)
-        {
-            self.session_store
-                .set_active_provider_run(session_id, None)?;
-        }
+        self.session_store.hand_back_active_provider_run(
+            session_id,
+            Some(provider_run_id),
+            None,
+        )?;
         Ok(())
     }
 

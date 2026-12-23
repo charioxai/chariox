@@ -22,6 +22,12 @@ function fixture(kind='region') {
   target:kind==='region'?{kind,mirror_subscription_id:'mirror',document_id:'doc',sequence:3,region_id:'n1'}:{kind,window_generation:7}};
  return {host,tab,lease,binding,calls,command,Capture,activate:target=>{front=target;},retire:()=>{alive=false;}};
 }
+// Chrome that answers "no" when asked whether it can make H.264 video (row 1742: no answer at all is asked again).
+const chromeWithoutVideo=()=>({resolvePageTarget:async()=>({sessionId:'s',connection:{send:async(method,params)=>{
+ if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'d'}}};
+ if(method==='Page.createIsolatedWorld')return {executionContextId:41};
+ return params?.functionDeclaration?.includes('.probe(')?{result:{value:false}}:{result:{type:'undefined'}};
+}}})});
 test('MP-08/MP-11 §2a lease supplies crop; viewer density never selects geometry',async()=>{
  const f=fixture();f.command.codecs.push('chariox-stripes-v1');const result=await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Capture:f.Capture});
  assert.deepEqual(f.calls[0],[{mirror_subscription_id:'mirror',generation:2,document_id:'doc',sequence:3,region_id:'n1'},'terminal:a']);
@@ -433,15 +439,18 @@ test('R1: a screencast region crops the shared frames and follows the shared fen
  source.fenced=false;await region.close();assert.equal(released,1,'closing releases the shared source');assert.equal(listeners.size,0);
 });
 
-// R1c: a page with Vault-protected values or targets on it never gets region video from the screencast (as the whole-tab
-// fallback): the lease is refused, and a region already streaming stops being valid once protection appears.
+// R1c: with a guest watching, a page with a Vault-filled field gets no region video from the screencast: the lease is refused, and a
+// region already streaming stops being valid once protection appears.
 test('R1c: a protected page gets no screencast region video',async()=>{
  const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
  f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
  const {ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
- f.host.protection={unknown:false,values:['v'],targets:[]};
- await assert.rejects(subscribeRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture}),/refused|fenced/);
- assert.equal(f.host.displays.size,0,'no region stream is left');
+ const tab=await f.host.displayTarget(f.command),fill={kind:'browser',target_id:tab.target_id,document_id:tab.document_id,node_ref:'backend:7'};
+ for(const protection of [{unknown:true,values:[],targets:[]},{unknown:false,values:['v'],targets:[fill]},{unknown:false,values:['v'],targets:[{kind:'native',target:{}}]}]){
+  f.host.protection=protection;
+  await assert.rejects(subscribeRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture}),/refused|fenced/);
+  assert.equal(f.host.displays.size,0,'no region stream is left');
+ }
  const g=fixture();delete g.host.chromium.display;g.host.chromeWindows={current:()=>null};g.host.screencastFor=f.host.screencastFor;
  g.host.protection={unknown:false,values:[],targets:[]};
  await subscribeRegion(g.host,g.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});
@@ -450,10 +459,34 @@ test('R1c: a protected page gets no screencast region video',async()=>{
  for(const stream of [...g.host.displays.values()])await stream.close();
 });
 
+// Row 1729: the policy names every password the profile ever saved or filled, also after a restart. On the phone one saved password
+// kept all page video at a still a second, and the phone locked during a film.
+test('row 1729: a password saved or filled on another page does not stop this page\'s video',async()=>{
+ const {ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
+ const start=async protection=>{
+  const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+  f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+  f.host.protection=protection;await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Screencast:ScreencastRegionCapture});
+  return [f,[...f.host.displays.values()][0]];
+ };
+ const {target_id,document_id}=await (f=>f.host.displayTarget(f.command))(fixture()),fill={kind:'browser',node_ref:'backend:7'};
+ for(const targets of [[],[{...fill,target_id,document_id:'signed-in-before'}],[{...fill,target_id:'another-tab',document_id}]]){
+  const [f,stream]=await start({unknown:false,values:['v'],targets});assert.equal(stream.regionSource.valid(),true);
+  // A fill in this page stops it at once, also one the policy does not name yet.
+  f.host.browser={...f.host.browser,fillTargets:new Map([['k',{...fill,target_id,document_id}]])};assert.equal(stream.regionSource.valid(),false);
+  await stream.close();
+ }
+ // The owner alone: the page they filled keeps its video too, as on every other display. An agent gets no stream at all.
+ const [f,stream]=await start({unknown:false,display_masked:false,values:['v'],targets:[{...fill,target_id,document_id}]});assert.equal(stream.regionSource.valid(),true);await stream.close();
+ const streams=f.host.displays.size;
+ for(const agent of [{_agent_input:true},{focused_agent:true}])await assert.rejects(subscribeRegion(f.host,{...f.command,...agent},'agent:a',undefined,{Screencast:ScreencastRegionCapture}));
+ assert.equal(f.host.displays.size,streams);
+});
+
 test('row 1100: headless screencast region fails fast with region_video_no_display when portable encoder is unavailable',async()=>{
  const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
  f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
- f.host.protection={unknown:false,values:[],targets:[]};
+ f.host.protection={unknown:false,values:[],targets:[]};f.host.browser=chromeWithoutVideo();
  const {ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
  const {hostFailureMessage}=await import('./kernel-browser-error-label.mjs');
  f.host.portableEncoderUnavailable=true;
@@ -468,7 +501,7 @@ test('row 1100: headless screencast region fails fast with region_video_no_displ
 test('row 1100: real PortableEncoder warm failure with unavailable python marks host unavailable even after auto-close and fails subsequent subscribe fast with region_video_no_display',async()=>{
  const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
  f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
- f.host.protection={unknown:false,values:[],targets:[]};
+ f.host.protection={unknown:false,values:[],targets:[]};f.host.browser=chromeWithoutVideo();
  f.host.mirror.v2.regions.resolve=async()=>{
   let live=true;
   return {...f.lease,isAlive:()=>live,isCurrent:async()=>live,close:async()=>{live=false;}};
@@ -902,6 +935,46 @@ test('row 1100: headless screencast region closes candidate BrowserEncoder and f
  assert.equal(closedContext,true,'candidate BrowserEncoder isolated world must be closed on probe refusal');
 });
 
+test('row 1742: a video check without an answer is asked again; only a real no ends live video for the document',async()=>{
+ const {BrowserEncoder}=await import('./kernel-browser-webcodecs.mjs');
+ const {subscribeScreencastRegion}=await import('./kernel-browser-screencast-region.mjs');
+ const {hostFailureMessage}=await import('./kernel-browser-error-label.mjs');
+ class Screencast {constructor(options){this.options=options;this.region={css_width:options.rect.width/options.scale,css_height:options.rect.height/options.scale};}async start(){return this;}async close(){}valid(){return true;}}
+ // What Chrome does the first time: the worker runs into its time limit, the page context goes away, the tab does not answer.
+ const passing={
+  'worker time limit':method=>method==='probe'?{exceptionDetails:{text:'isolated worker failed'}}:null,
+  'context gone':method=>{if(method==='probe')throw Error('Cannot find context with specified id');return null;},
+  'no page yet':method=>method==='Page.getFrameTree'?{frameTree:{frame:{id:'f1'}}}:null,
+  'install failed':method=>{if(method==='Runtime.evaluate')throw Error('CDP evaluate failed');return null;},
+ };
+ for(const [name,first] of Object.entries(passing)){
+  const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
+  f.host.portableEncoderUnavailable=true;
+  f.host.mirror.v2.regions.resolve=async()=>{let live=true;return {...f.lease,isAlive:()=>live,isCurrent:async()=>live,close:async()=>{live=false;}};};
+  f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
+  let ready=false;
+  f.host.browser={resolvePageTarget:async()=>({sessionId:'s-wc',connection:{send:async(method,params)=>{
+   const probe=method==='Runtime.callFunctionOn'&&params.functionDeclaration.includes('.probe(');
+   const failure=ready?null:first(probe?'probe':method);
+   if(failure)return failure;
+   if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'d'}}};
+   if(method==='Page.createIsolatedWorld')return {executionContextId:44};
+   if(probe)return {result:{value:true}};
+   return {result:{type:'undefined'}};
+  }}})};
+  let caught=null;
+  try{await subscribeScreencastRegion(f.host,f.command,'terminal:a',undefined,{Screencast});}catch(error){caught=error;}
+  assert(caught,`${name}: the first try is refused`);
+  assert.match(hostFailureMessage(caught),/\bregion_video_not_ready\b/,`${name}: the reply says "not ready"`);
+  assert.doesNotMatch(hostFailureMessage(caught),/region_video_no_display/,`${name}: the viewer must not give up on the document`);
+  assert.equal(f.host.displays.size,0,`${name}: no broken stream is left`);
+  ready=true;
+  const sub=await subscribeScreencastRegion(f.host,f.command,'terminal:a',undefined,{Screencast});
+  const stream=f.host.displays.get(sub.subscription_id);
+  assert(stream.encoder instanceof BrowserEncoder,`${name}: the next try gives live video`);
+  await stream.close();
+ }
+});
 test('row 1218: headless screencast region uses steady-state publishCurrent and skips unused Page.getLayoutMetrics per frame',async()=>{
  const {subscribeScreencastRegion}=await import('./kernel-browser-screencast-region.mjs');
  const {displayCredit}=await import('./kernel-browser-display-credit.mjs');
