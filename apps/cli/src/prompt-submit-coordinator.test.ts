@@ -105,7 +105,7 @@ test("prompt submit coordinator reports detached normal prompts", async () => {
   assert.equal(harness.clearCount(), 1)
 })
 
-test("prompt submit coordinator bootstraps detached waiting-room prompts once", async () => {
+test("prompt submit coordinator bootstraps detached room-list prompts once", async () => {
   let attached = false
   const harness = createHarness({
     promptText: "hello",

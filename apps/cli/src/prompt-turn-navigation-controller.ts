@@ -39,12 +39,14 @@ export function createPromptTurnNavigationController(
         return false
       }
       const scrollState = deps.getScrollState()
-      if (!scrollState) {
+      if (!scrollState || !Number.isFinite(scrollState.top) || !Number.isFinite(scrollState.left)) {
         return true
       }
-      const promptOffsets = deps.getPromptOffsets().sort((left, right) => left - right)
+      const promptOffsets = [...deps.getPromptOffsets()]
+        .filter((offset) => Number.isFinite(offset))
+        .sort((left, right) => left - right)
       const target = findTurnPromptScrollTarget(promptOffsets, scrollState.top, direction)
-      if (target === null || target === undefined) {
+      if (target === null || target === undefined || !Number.isFinite(target)) {
         return true
       }
       deps.scrollTo({ x: scrollState.left, y: target })

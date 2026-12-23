@@ -29,25 +29,44 @@ function describeSettings(agent: SettingsAgent, applies?: SettingsApplies) {
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function expectOwnRecord(response: unknown, key: string): Record<string, unknown> {
+  if (!isPlainRecord(response) || !Object.hasOwn(response, key) || !isPlainRecord(response[key])) {
+    throw new Error(`Unexpected kernel response: expected ${key}`)
+  }
+  return response[key] as Record<string, unknown>
+}
+
+function nonBlankFlag(flags: Map<string, string | true>, name: string): string | undefined {
+  if (!flags.has(name)) return undefined
+  const value = String(flags.get(name) ?? "").trim()
+  if (!value) throw new CommandFailure("usage", `${name} requires a non-empty value`)
+  return value
+}
+
 async function runAgentSettings(
   set: boolean,
   { flags, positionals }: ReturnType<typeof parseArguments>,
   send: SendRequest,
 ) {
   const flag = (name: string) => flags.get(name) as string | undefined
-  const provider = flag("--provider")
-  const accountProfile = flag("--account-profile")
-  const model = flag("--model")
-  const effort = flag("--effort")
+  const provider = nonBlankFlag(flags, "--provider")
+  const accountProfile = nonBlankFlag(flags, "--account-profile")
+  const model = nonBlankFlag(flags, "--model")
+  const effort = nonBlankFlag(flags, "--effort")
   const clearEffort = flags.has("--clear-effort")
   if (set && (!provider && !accountProfile && !model && !effort && !clearEffort)) {
     throw new CommandFailure("usage", "choose a provider, account profile, model or effort to change")
   }
   if (effort && clearEffort) throw new CommandFailure("usage", "choose --effort or --clear-effort")
 
-  const { AgentSettings: { agent } } = await send({
+  const settingsPayload = expectOwnRecord(await send({
     GetAgentSettings: { session_id: flag("--session"), agent: positionals[0] },
-  }) as { AgentSettings: { agent: SettingsAgent } }
+  }), "AgentSettings")
+  const agent = expectOwnRecord(settingsPayload, "agent") as unknown as SettingsAgent
   if (!set) return describeSettings(agent)
   const request = {
     session_id: agent.session_id,
@@ -60,10 +79,10 @@ async function runAgentSettings(
     reason: flag("--reason"),
   }
   const operation = flags.has("--at-turn-end") ? "UpdateAgentProfileAtTurnEnd" : "UpdateAgentProfile"
-  const response = await send({ [operation]: request }) as {
-    AgentProfileUpdated: { agent: AgentInstance; applies?: SettingsApplies }
-  }
-  return describeSettings(response.AgentProfileUpdated.agent, response.AgentProfileUpdated.applies ?? "now")
+  const updatedPayload = expectOwnRecord(await send({ [operation]: request }), "AgentProfileUpdated")
+  const updatedAgent = expectOwnRecord(updatedPayload, "agent") as unknown as AgentInstance
+  const applies = updatedPayload.applies as SettingsApplies | undefined
+  return describeSettings(updatedAgent, applies ?? "now")
 }
 
 export async function runAgentSettingsCommand(argv: readonly string[]): Promise<boolean> {

@@ -65,7 +65,8 @@ function loopbackKernelPort(endpoint: string): number | null {
   if (url.protocol !== "ws:" || !LOOPBACK_HOSTNAMES.has(url.hostname) || url.username || url.password) {
     return null
   }
-  return url.port ? Number(url.port) : 80
+  const port = url.port ? Number(url.port) : 80
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null
 }
 
 function kernelStateDirectory(environment: NodeJS.ProcessEnv): string {

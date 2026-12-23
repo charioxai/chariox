@@ -282,7 +282,7 @@ impl KernelRuntimeState {
         if !self.acts_for_room_owner(&session, &owner) {
             return Err(refusal(
                 "call_not_owner",
-                "Only the agents of this kernel's owner use its phone.",
+                "Only the agents of this phone's owner use its phone.",
             ));
         }
         Ok(CallAgent {
@@ -309,6 +309,17 @@ impl KernelRuntimeState {
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let tool = canonical(name).expect("checked by is_call_tool");
+        // A call tool can wait on the caller or the person for long: the agent is busy then, not waiting on its
+        // provider, and the call's stall watchdog (row 1273) must see that.
+        let _in_flight = self.owned.runtime_tool_call_activity.begin_named(
+            tool,
+            self.owned
+                .provider_store
+                .get_runs_by_runtime_mcp_auth_token(token)
+                .iter()
+                .map(|run| run.id().to_string()),
+            self.owned.provider_output_deadlines.clone(),
+        );
         let agent = self.call_agent(token)?;
         if IN_CALL.contains(&tool) {
             let (_, conversation) = self.bound_call(&agent)?;
@@ -424,6 +435,12 @@ impl KernelRuntimeState {
         PlaceArgs { number, goal }: PlaceArgs,
     ) -> Result<serde_json::Value, DaemonError> {
         let context = self.resolve_call_context(Some(&number)).await;
+        let system_prompt_additions = self
+            .owned
+            .calls
+            .policy()
+            .prompt_additions_for_agent(&agent.agent_id)
+            .map(str::to_owned);
         let binding = AgentBinding {
             owner_id: agent.session.owner_user_id().to_string(),
             session_id: agent.session.id().to_string(),
@@ -432,6 +449,7 @@ impl KernelRuntimeState {
             opening: None,
             live_voice: self.owned.voice.live_voice(agent.session.owner_user_id()),
             context,
+            system_prompt_additions,
         };
         let actor = CallActor::Agent {
             agent_id: agent.agent_id.clone(),
@@ -489,6 +507,12 @@ impl KernelRuntimeState {
             ));
         }
         let context = self.resolve_call_context(call.number.as_deref()).await;
+        let system_prompt_additions = self
+            .owned
+            .calls
+            .policy()
+            .prompt_additions_for_agent(&agent.agent_id)
+            .map(str::to_owned);
         let binding = AgentBinding {
             owner_id: agent.session.owner_user_id().to_string(),
             session_id: agent.session.id().to_string(),
@@ -497,6 +521,7 @@ impl KernelRuntimeState {
             opening: None,
             live_voice: self.owned.voice.live_voice(agent.session.owner_user_id()),
             context,
+            system_prompt_additions,
         };
         let actor = CallActor::Agent {
             agent_id: agent.agent_id.clone(),
@@ -527,7 +552,7 @@ impl KernelRuntimeState {
         if conversation.has_agent_failed() {
             return Err(refusal(
                 "call_handing_over",
-                "The kernel is already handing this call over.",
+                "This call is already being handed over.",
             ));
         }
         let requester = self.owned.calls.requester_of(&call_id);
@@ -662,7 +687,7 @@ impl KernelRuntimeState {
         if conversation.has_agent_failed() {
             return Err(refusal(
                 "call_handing_over",
-                "The kernel is already handing this call over.",
+                "This call is already being handed over.",
             ));
         }
         conversation.note(&format!(

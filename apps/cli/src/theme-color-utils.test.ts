@@ -29,3 +29,11 @@ test("theme color utilities convert ANSI colors", () => {
   assert.equal(ansiToHex(232), "#080808")
   assert.equal(ansiToHex(999), "#000000")
 })
+
+test("mixHex clamps out-of-range or NaN amounts and guards malformed hex inputs", () => {
+  assert.equal(mixHex("#000000", "#ffffff", -0.5), "#000000")
+  assert.equal(mixHex("#000000", "#ffffff", 2), "#ffffff")
+  assert.equal(mixHex("#112233", "#ffffff", Number.NaN), "#112233")
+  assert.equal(mixHex("not-a-hex", "#ffffff", 0.5), "#808080")
+  assert.equal(isDarkHex("not-a-hex"), true)
+})

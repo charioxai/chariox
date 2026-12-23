@@ -242,7 +242,7 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     Ok(())
 }
 fn ids(db: &Connection, query: &str, p: impl rusqlite::Params) -> Result<Vec<String>> {
-    let mut q = db.prepare(query).map_err(sql)?;
+    let mut q = db.prepare_cached(query).map_err(sql)?;
     let rows = q.query_map(p, |r| r.get(0)).map_err(sql)?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
         .map_err(sql)
@@ -441,7 +441,11 @@ impl DurableKernelStateStore {
         db.query_row("SELECT min(due) FROM (SELECT due_at_ms AS due FROM workflow_gate_entries WHERE disposition IN ('ready','deferred') UNION ALL SELECT deadline_ms AS due FROM workflow_gate_entries WHERE disposition NOT IN ('queued','dropped','failed','expired','cancelled'))",[],|r|r.get::<_,Option<i64>>(0)).map(|v|v.map(|v|v as u64)).map_err(sql)
     }
 }
-pub(super) fn execute(db: &mut Connection, request: Request) -> bool {
+pub(super) fn execute(
+    db: &mut Connection,
+    request: Request,
+    event_writes: &super::DurableEventWriteTracker,
+) -> bool {
     let mut uncertain = false;
     let result = (|| {
         let tx = db
@@ -570,6 +574,9 @@ pub(super) fn execute(db: &mut Connection, request: Request) -> bool {
         }
         Ok(result)
     })();
+    if result.is_ok() {
+        event_writes.sync_from_connection(db);
+    }
     let _ = request.response.send(result);
     uncertain
 }

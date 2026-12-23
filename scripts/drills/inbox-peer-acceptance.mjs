@@ -6,12 +6,13 @@ import { execFileSync } from "node:child_process"
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { createDrill, until } from "./orchestration-acceptance-support.mjs"
+import { formatProviderChoices, isRegisteredProvider } from "../lib/provider-registry.mjs"
 
 const flags = new Map()
 for (let i = 2; i < process.argv.length; i++) flags.set(process.argv[i], process.argv[++i])
 const allowed = new Set(["--kernel-binary", "--relay-binary", "--state-root", "--evidence-dir", "--provider", "--codex-profile-path", "--scenario", "--placement", "--tui"])
 for (const [key, value] of flags) assert(allowed.has(key) && typeof value === "string", `invalid argument: ${key}`)
-assert(["codex", "claude"].includes(flags.get("--provider") ?? "codex"), "--provider must be codex or claude")
+assert(isRegisteredProvider(flags.get("--provider") ?? "codex"), `--provider must be one of ${formatProviderChoices()}`)
 assert(["inbox", "peer"].includes(flags.get("--scenario") ?? "inbox"), "--scenario must be inbox or peer")
 assert(["local", "other"].includes(flags.get("--placement") ?? "local"), "--placement must be local or other")
 assert(["yes", "no"].includes(flags.get("--tui") ?? "no"), "--tui must be yes or no")

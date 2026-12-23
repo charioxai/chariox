@@ -11,7 +11,7 @@ For quick access through `chariox.room.run_command` (see `chariox.commands.docs`
 contained commands `calls` (`calls history`, `calls read <id>`, `calls status`), `contacts`
 (`contacts search <query>`, `contacts list`, `contacts get <id>`, `contacts create`,
 `contacts update`, `contacts delete`), `notifications` (`notifications list`,
-`notifications mark_read <id>`, `notifications dismiss <id>`, `notifications snooze <id>`,
+`notifications mark_read '{"card_ids":["<id>"]}'`, `notifications dismiss '{"card_ids":["<id>"]}'`, `notifications snooze '{"card_ids":["<id>"]}'`,
 `notifications mute`), and `settings` (`settings areas`, `settings power`, `settings sound`,
 `settings display`, `settings dnd`). For installed Apps such as Camera, discover and request the
 App with `chariox.list_extensions` and `chariox.request_extension`.
@@ -280,6 +280,7 @@ show the person the code alone.
 | `sound_volume_invalid`, `display_brightness_invalid` | Send a percent in range: 0 to 100 for volume, 1 to 100 for brightness. |
 | `sound_no_device` | No output or input of that kind is connected. Ask the person to connect one. |
 | `sound_device_unknown` | Read the sound `status` and use an `id` from the list of that `target`. |
+| `sound_target_unsupported` | Ringer volume has no selectable device (choose `output` or `input` for `set_default`), or this machine has no ringtone service. |
 | `display_screen_off` | The screen is off, and this screen takes no brightness while off. Ask the person to turn the screen on, then repeat the command. |
 | `display_no_session` | The kernel's user is not signed in on the machine's screen. Ask the person to sign in on the phone screen, then repeat the command. |
 | `contacts_absent` | The machine has no address book: evolution-data-server is not installed, or has no address book of its own yet. The message says which. Normal for a server: say so, do not retry. |

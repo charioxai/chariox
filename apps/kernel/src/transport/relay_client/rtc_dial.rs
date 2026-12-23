@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Shared `str0m` WebRTC DataChannel dialer (offerer) used by:
 //! 1. CLI and native provider TUIs (`chariox-kernel --rtc-dial` over stdio NDJSON),
 //! 2. Kernel-to-kernel direct transport (`peer_direct`).
@@ -37,6 +39,16 @@ const STUN_WAIT: Duration = Duration::from_millis(250);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 const SILENCE_LIMIT: Duration = Duration::from_secs(3);
 const SEND_BUFFER_HIGH: usize = 256 * 1024;
+
+/// Only the final attempt may allocate a TURN relay. A reachable machine
+/// can answer a host offer even when all discovery services are offline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum IcePhase {
+    Host,
+    Stun,
+    Turn,
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RtcDialOptions {
@@ -121,6 +133,11 @@ pub(crate) struct PendingRtcDial {
 }
 
 impl PendingRtcDial {
+    pub(super) fn limit_connect_time(&mut self, remaining: Duration) {
+        // Zero means "use the default" to the driver. Never reset a spent budget.
+        self.connect_timeout = remaining.max(Duration::from_millis(1));
+    }
+
     pub(crate) fn offer_sdp(&self) -> &str {
         &self.offer_sdp
     }

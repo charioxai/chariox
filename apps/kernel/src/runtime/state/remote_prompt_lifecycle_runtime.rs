@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Remote leased-prompt cancellation and completion runtime.
 //!
 //! This module owns relay calls that settle or cancel an already-admitted remote prompt.
@@ -424,7 +426,7 @@ impl KernelRuntimeState {
             worker_provider_run_id: delivered_run_id.clone(),
         };
         let cancellation_response =
-            if let Some(relay_state) = self.connected_relay_state_for_config(&relay_config).await {
+            if let Some(relay_state) = self.transport_for_peer(&relay_config, &target).await {
                 crate::transport::relay_client::send_peer_request_via_connected_relay(
                     &relay_config,
                     &relay_state,
@@ -679,6 +681,24 @@ impl KernelRuntimeState {
         target_agent_id: &str,
         attachment_id: &str,
     ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
+        let settlement_guard = self
+            .owned
+            .session_store
+            .get_session(session_id)
+            .ok()
+            .and_then(|session| {
+                self.owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, target_agent_id)
+                    .map(|prompt| prompt.id().to_string())
+            })
+            .and_then(|prompt_id| {
+                self.owned
+                    .remote_prompt_task(session_id, target_agent_id, &prompt_id)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|task| self.hold_task_settlement(&task.task_id));
         let cancellation = self
             .owned
             .finalize_remote_prompt_cancellation_after_worker_settled(
@@ -692,12 +712,8 @@ impl KernelRuntimeState {
                 .remote_prompt_task(session_id, target_agent_id, prompt.id())?
         {
             self.owned.agent_wakes.task_settled(&task.task_id);
-            self.spawn_workflow_prompt_dispatches(WorkflowPromptDispatches {
-                stopped_task_settlements: vec![((task, false), prompt.clone())],
-                ..Default::default()
-            });
+            self.spawn_stopped_task_settlement((task, false), prompt.clone(), settlement_guard);
         }
-        self.owned.durable_state_store.reread_finished_tasks();
         Ok(cancellation)
     }
 
@@ -908,29 +924,36 @@ impl KernelRuntimeState {
                 operation: "complete remote prompt",
                 message: "the worker provider run is not bound yet; retry completion".to_string(),
             })?;
-        let completion_response = self
-            .with_app_side_effect(|app| {
-                self.authorize_prompt_command(authority)?;
-                revalidate_receipt()?;
-                let relay_config = app.relay_config_for_remote_execution(&remote_execution);
-                app.block_on_relay_future(
-                    crate::transport::relay_client::send_peer_request_via_temporary_connection_authorized(
-                        &relay_config,
-                        ClientTarget {
-                            daemon_id: Some(remote_execution.worker_kernel_id.clone()),
-                            daemon_alias: None,
-                        },
-                        RelayPeerRequest::CompleteLeasedPrompt {
-                            leased_agent_id: remote_execution.leased_agent_id.clone(),
-                            home_prompt_id: completion_prompt.id().to_string(),
-                            worker_provider_run_id: completion_worker_run_id,
-                        },
-                        std::time::Duration::from_millis(relay_config.relay_request_timeout_ms),
-                        || self.authorize_prompt_command(authority),
-                    ),
-                )
-            })
+        let relay_config = self
+            .with_app_side_effect(|app| app.relay_config_for_remote_execution(&remote_execution))
             .await;
+        let authorize = || {
+            self.authorize_prompt_command(authority)?;
+            revalidate_receipt()
+        };
+        authorize()?;
+        // Completion follows the same worker route as submission. Recheck the
+        // grant and active run after any wait for the connection.
+        let completion_response = match self
+            .enqueue_leased_worker_request_authorized(
+                &relay_config,
+                ClientTarget {
+                    daemon_id: Some(remote_execution.worker_kernel_id.clone()),
+                    daemon_alias: None,
+                },
+                RelayPeerRequest::CompleteLeasedPrompt {
+                    leased_agent_id: remote_execution.leased_agent_id.clone(),
+                    home_prompt_id: completion_prompt.id().to_string(),
+                    worker_provider_run_id: completion_worker_run_id,
+                },
+                std::time::Duration::from_millis(relay_config.relay_request_timeout_ms),
+                authorize,
+            )
+            .await
+        {
+            Ok(waiter) => waiter.wait().await,
+            Err(error) => Err(error),
+        };
         let (remote_provider_run_id, provider_diagnostic, provider_termination) =
             match completion_response {
                 Ok(RelayPeerResponse::LeasedPromptCompleted {
@@ -1278,6 +1301,7 @@ impl KernelRuntimeState {
                 .await;
                 match state.acknowledge_inline_successor(&dispatch, &provider_run_id) {
                     Ok(()) => return,
+                    Err(error) if is_terminal_inline_successor_ack_error(&error) => return,
                     Err(error) if attempt.is_multiple_of(12) => {
                         crate::logging::warn_with_fields(
                             "daemon.remote_prompt_dispatch",
@@ -1294,6 +1318,47 @@ impl KernelRuntimeState {
                 }
             }
         });
+    }
+}
+
+/// Row 923: stop retrying an inline successor acknowledgement once its Room or Agent is gone.
+fn is_terminal_inline_successor_ack_error(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::SessionNotFound { .. }
+            | DaemonError::AgentNotFound { .. }
+            | DaemonError::AgentNotInSession { .. }
+    )
+}
+
+#[cfg(test)]
+mod row_923_tests {
+    use super::*;
+
+    #[test]
+    fn row_923_terminal_inline_successor_ack_errors_stop_retry() {
+        assert!(is_terminal_inline_successor_ack_error(
+            &DaemonError::SessionNotFound {
+                session_id: "gone-room".into(),
+            }
+        ));
+        assert!(is_terminal_inline_successor_ack_error(
+            &DaemonError::AgentNotFound {
+                agent_id: "gone-agent".into(),
+            }
+        ));
+        assert!(is_terminal_inline_successor_ack_error(
+            &DaemonError::AgentNotInSession {
+                session_id: "room".into(),
+                agent_id: "gone-agent".into(),
+            }
+        ));
+        assert!(!is_terminal_inline_successor_ack_error(
+            &DaemonError::LocalTransport {
+                operation: "sqlite",
+                message: "database is locked".into(),
+            }
+        ));
     }
 }
 

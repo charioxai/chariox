@@ -14,7 +14,7 @@ use crate::voice::catalog::VoiceSpec;
 use crate::voice::engine::{SynthesizedAudio, TtsEngine};
 
 use super::agent_call::{CallVoiceKit, CallVoiceParts};
-use super::agent_loop::{BufferCallAudioSink, CallFuture, CallTranscriber};
+use super::agent_loop::{BufferCallAudioSink, CallAudioSink, CallFuture, CallTranscriber};
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::BridgeHandle;
 
@@ -23,12 +23,34 @@ const TTS_SAMPLES: usize = 6_400;
 /// The bytes of one spoken sentence on the call (16 kHz mono s16le).
 pub const SENTENCE_BYTES: usize = TTS_SAMPLES * 2;
 
+/// What the caller's side of the line does next.
+enum Line {
+    Frame(Vec<u8>),
+    /// The caller goes on only once the agent's voice stopped more often than `stops` times, or after `HOLD_LIMIT`.
+    HoldUntilStopped {
+        stops: usize,
+    },
+}
+
+/// Ends a hold on a voice that never stops, so its test fails instead of hanging.
+const HOLD_LIMIT: Duration = Duration::from_secs(20);
+
+/// What the caller heard at the end of a hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub stopped: bool,
+    pub bytes_written: usize,
+}
+
 pub struct ScriptedVoiceKit {
-    caller: Mutex<Option<Sender<Vec<u8>>>>,
+    /// Each batch reaches the capture whole, so a pause of the test's thread never falls inside it.
+    caller: Mutex<Option<Sender<Vec<Line>>>>,
     script: Arc<Mutex<VecDeque<String>>>,
     pub sink: Arc<BufferCallAudioSink>,
+    sink_override: Mutex<Option<Arc<dyn CallAudioSink>>>,
     pub tts: Arc<RecordingTts>,
     opened: Mutex<usize>,
+    held: Arc<Mutex<Option<Held>>>,
 }
 
 impl Default for ScriptedVoiceKit {
@@ -37,8 +59,10 @@ impl Default for ScriptedVoiceKit {
             caller: Mutex::new(None),
             script: Arc::default(),
             sink: Arc::new(BufferCallAudioSink::new()),
+            sink_override: Mutex::new(None),
             tts: Arc::new(RecordingTts::default()),
             opened: Mutex::new(0),
+            held: Arc::default(),
         }
     }
 }
@@ -52,22 +76,55 @@ pub fn speech_frame() -> Vec<u8> {
     pcm
 }
 
+fn speech_lines(frames: usize) -> impl Iterator<Item = Line> {
+    (0..frames).map(|_| Line::Frame(speech_frame()))
+}
+
+fn silent_lines(frames: usize) -> impl Iterator<Item = Line> {
+    (0..frames).map(|_| Line::Frame(vec![0; VAD_FRAME_BYTES]))
+}
+
+/// The speech frames of one utterance, then the silence that ends it.
+fn utterance_lines() -> impl Iterator<Item = Line> {
+    speech_lines(CALL_MIN_UTTERANCE_SPEECH_FRAMES + 16)
+        .chain(silent_lines(CALL_HANGOVER_FRAMES + 5))
+}
+
 impl ScriptedVoiceKit {
+    fn send(&self, lines: impl Iterator<Item = Line>) {
+        let caller = self.caller.lock().unwrap();
+        let caller = caller.as_ref().expect("the call's voice is open");
+        let _ = caller.send(lines.collect());
+    }
+
     pub fn opened(&self) -> usize {
         *self.opened.lock().unwrap()
+    }
+
+    /// Replaces the sink passed to `CallVoiceParts` (for testing real sink warm/stop behavior).
+    pub fn set_sink_override(&self, sink: Arc<dyn CallAudioSink>) {
+        *self.sink_override.lock().unwrap() = Some(sink);
     }
 
     /// The caller says `text`: speech frames, then the silence that ends an utterance.
     pub fn caller_says(&self, text: &str) {
         self.script.lock().unwrap().push_back(text.to_string());
-        let caller = self.caller.lock().unwrap();
-        let caller = caller.as_ref().expect("the call's voice is open");
-        for _ in 0..(CALL_MIN_UTTERANCE_SPEECH_FRAMES + 16) {
-            let _ = caller.send(speech_frame());
-        }
-        for _ in 0..(CALL_HANGOVER_FRAMES + 5) {
-            let _ = caller.send(vec![0; VAD_FRAME_BYTES]);
-        }
+        self.send(utterance_lines());
+    }
+
+    /// As `caller_says`, but after `frames` of speech the caller says no more until the agent's voice has stopped.
+    pub fn caller_interrupts(&self, text: &str, frames: usize) {
+        self.script.lock().unwrap().push_back(text.to_string());
+        // Read before the first frame can stop the voice.
+        let hold = Line::HoldUntilStopped {
+            stops: self.sink.stop_count(),
+        };
+        self.send(speech_lines(frames).chain([hold]).chain(utterance_lines()));
+    }
+
+    /// How the caller's last hold ended (`caller_interrupts`).
+    pub fn held(&self) -> Option<Held> {
+        *self.held.lock().unwrap()
     }
 
     /// The caller talks without a pause for `talking`, in real time, then stops and the utterance is `text`.
@@ -83,12 +140,10 @@ impl ScriptedVoiceKit {
             let until = std::time::Instant::now() + talking;
             // Faster than the capture's 5 ms silence fill, so no silent frame gets in between.
             while std::time::Instant::now() < until {
-                let _ = caller.send(speech_frame());
+                let _ = caller.send(speech_lines(1).collect());
                 std::thread::sleep(Duration::from_millis(2));
             }
-            for _ in 0..(CALL_HANGOVER_FRAMES + 5) {
-                let _ = caller.send(vec![0; VAD_FRAME_BYTES]);
-            }
+            let _ = caller.send(silent_lines(CALL_HANGOVER_FRAMES + 5).collect());
         })
     }
 
@@ -99,20 +154,12 @@ impl ScriptedVoiceKit {
 
     /// `frames` of caller speech, as fast as the loop reads them.
     pub fn speech(&self, frames: usize) {
-        let caller = self.caller.lock().unwrap();
-        let caller = caller.as_ref().expect("the call's voice is open");
-        for _ in 0..frames {
-            let _ = caller.send(speech_frame());
-        }
+        self.send(speech_lines(frames));
     }
 
     /// `frames` of caller silence, as fast as the loop reads them.
     pub fn silence(&self, frames: usize) {
-        let caller = self.caller.lock().unwrap();
-        let caller = caller.as_ref().expect("the call's voice is open");
-        for _ in 0..frames {
-            let _ = caller.send(vec![0; VAD_FRAME_BYTES]);
-        }
+        self.send(silent_lines(frames));
     }
 
     /// Ends the caller's audio stream (the call's capture stops).
@@ -126,9 +173,20 @@ impl CallVoiceKit for ScriptedVoiceKit {
         let (caller, frames) = std::sync::mpsc::channel();
         *self.caller.lock().unwrap() = Some(caller);
         *self.opened.lock().unwrap() += 1;
+        let sink: Arc<dyn CallAudioSink> = self
+            .sink_override
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.sink.clone());
         Ok(CallVoiceParts {
-            capture: Box::new(FrameCapture { frames }),
-            sink: self.sink.clone(),
+            capture: Box::new(FrameCapture {
+                frames,
+                next: VecDeque::new(),
+                sink: self.sink.clone(),
+                held: self.held.clone(),
+            }),
+            sink,
             transcriber: Arc::new(ScriptedTranscriber(self.script.clone())),
             tts: self.tts.clone(),
             voice_dir: PathBuf::from("/nonexistent/voice"),
@@ -137,15 +195,38 @@ impl CallVoiceKit for ScriptedVoiceKit {
 }
 
 struct FrameCapture {
-    frames: Receiver<Vec<u8>>,
+    frames: Receiver<Vec<Line>>,
+    next: VecDeque<Line>,
+    sink: Arc<BufferCallAudioSink>,
+    held: Arc<Mutex<Option<Held>>>,
+}
+
+impl FrameCapture {
+    fn hold(&self, stops: usize) {
+        let limit = std::time::Instant::now() + HOLD_LIMIT;
+        let stopped = || self.sink.stop_count() > stops;
+        while !stopped() && std::time::Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        *self.held.lock().unwrap() = Some(Held {
+            stopped: stopped(),
+            bytes_written: self.sink.total_bytes_written(),
+        });
+    }
 }
 
 impl CallAudioCapture for FrameCapture {
     fn read_16khz_frame(&mut self, buf: &mut [u8]) -> Result<usize, DaemonError> {
-        let frame = match self.frames.recv_timeout(Duration::from_millis(5)) {
-            Ok(frame) => frame,
-            Err(RecvTimeoutError::Timeout) => vec![0; VAD_FRAME_BYTES],
-            Err(RecvTimeoutError::Disconnected) => return Ok(0),
+        let frame = loop {
+            match self.next.pop_front() {
+                Some(Line::Frame(frame)) => break frame,
+                Some(Line::HoldUntilStopped { stops }) => self.hold(stops),
+                None => match self.frames.recv_timeout(Duration::from_millis(5)) {
+                    Ok(lines) => self.next.extend(lines),
+                    Err(RecvTimeoutError::Timeout) => break vec![0; VAD_FRAME_BYTES],
+                    Err(RecvTimeoutError::Disconnected) => return Ok(0),
+                },
+            }
         };
         let len = frame.len().min(buf.len());
         buf[..len].copy_from_slice(&frame[..len]);

@@ -3,6 +3,10 @@
 //! settled-by field. A failed node carries its bounded, redacted turn reason.
 use super::*;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListDescendantsRequest {
@@ -91,6 +95,10 @@ pub struct AgentTreeNode {
     /// carries; absent while it has nothing to say (an idle or plainly running node).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liveness: Option<crate::runtime::projection::AgentLiveness>,
+    /// Row 1256: true while the sub-agent is hidden from the parent's sub-agents stripe.
+    /// Hidden sub-agents are never stopped and stay openable from the side panel.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
 }
 
 /// The descendants of `root` in creation order (stable); the client builds the

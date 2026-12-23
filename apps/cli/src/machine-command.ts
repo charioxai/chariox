@@ -35,15 +35,31 @@ function timeoutOf(flags: Flags, fallback: number): number {
   return seconds
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
 async function acquisition(flags: Flags, fallbackSeconds: number, request: Record<string, unknown>, use: (send: Send) => Promise<unknown> = send => send({ MachineAcquisition: request })): Promise<void> {
-  const result = await withKernel({ socket: flags.get("--socket") as string | undefined, kernel: flags.get("--kernel") as string | undefined, timeoutSeconds: timeoutOf(flags, fallbackSeconds) }, use)
-  console.log(JSON.stringify((result as { MachineAcquisition: { result: unknown } }).MachineAcquisition.result, null, 2))
+  const response = await withKernel({ socket: flags.get("--socket") as string | undefined, kernel: flags.get("--kernel") as string | undefined, timeoutSeconds: timeoutOf(flags, fallbackSeconds) }, use)
+  const payload = isPlainRecord(response) && Object.hasOwn(response, "MachineAcquisition")
+    ? response.MachineAcquisition
+    : undefined
+  if (!isPlainRecord(payload) || !Object.hasOwn(payload, "result")) {
+    throw new Error("Unexpected kernel response: expected MachineAcquisition.result")
+  }
+  console.log(JSON.stringify(payload.result, null, 2))
 }
 
 
 async function pendingCard(send: Send, prefix: string): Promise<OwnerInteraction | undefined> {
-  const listed = (await send({ ListOwnerInteractions: {} })) as OwnerInteractionsListedResponse
-  return listed.OwnerInteractionsListed.interactions.find(card => card.interaction_id.startsWith(prefix))
+  const response = await send({ ListOwnerInteractions: {} })
+  const listed = isPlainRecord(response) && Object.hasOwn(response, "OwnerInteractionsListed")
+    ? response.OwnerInteractionsListed
+    : undefined
+  const interactions = isPlainRecord(listed) && Object.hasOwn(listed, "interactions") && Array.isArray(listed.interactions)
+    ? listed.interactions as OwnerInteraction[]
+    : []
+  return interactions.find(card => card && typeof card.interaction_id === "string" && card.interaction_id.startsWith(prefix))
 }
 
 // An agent acting for the owner gets the owner's card; say so once while the kernel waits for the answer.
@@ -76,12 +92,13 @@ async function options(argv: string[]): Promise<void> {
     return Number(value)
   }
   const rate = text("--max-rate")
-  const filters = { query: text("--query"), region: text("--region"), min_vcpu: whole("--min-vcpu"), min_ram_gb: whole("--min-ram-gb"), max_rate_per_minute_micros: rate === undefined ? undefined : microsOf(rate, "--max-rate") }
+  const filters = { query: text("--query"), region: text("--region"), architecture: text("--arch"), min_vcpu: whole("--min-vcpu"), min_ram_gb: whole("--min-ram-gb"), max_rate_per_minute_micros: rate === undefined ? undefined : microsOf(rate, "--max-rate") }
   await acquisition(flags, REQUEST_SECONDS, { action: "options", ...Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== undefined)) })
 }
 
 async function acquire(argv: string[]): Promise<void> {
   const { flags, positionals: [classId] } = parseArguments("machine acquire", argv)
+  if (!classId?.trim()) throw new CommandFailure("usage", usageOf("machine acquire"))
   const region = flags.get("--region")
   const requestId = flags.get("--request-id")
   const regionText = typeof region === "string" ? region : undefined
@@ -97,11 +114,22 @@ async function acquire(argv: string[]): Promise<void> {
 
 async function status(argv: string[]): Promise<void> {
   const { flags, positionals: [allocationRef] } = parseArguments("machine status", argv)
-  await acquisition(flags, REQUEST_SECONDS, { action: "status", ...(allocationRef === undefined ? {} : { allocation_ref: allocationRef }) })
+  if (allocationRef !== undefined && !allocationRef.trim()) throw new CommandFailure("usage", usageOf("machine status"))
+  const requestId = flags.get("--request-id")
+  const requestIdText = typeof requestId === "string" ? requestId : undefined
+  if (allocationRef !== undefined && requestIdText !== undefined) {
+    throw new CommandFailure("usage", "Pass ALLOCATION_REF or --request-id, not both")
+  }
+  await acquisition(flags, REQUEST_SECONDS, {
+    action: "status",
+    ...(allocationRef === undefined ? {} : { allocation_ref: allocationRef }),
+    ...(requestIdText === undefined ? {} : { request_id: requestIdText }),
+  })
 }
 
 async function release(argv: string[]): Promise<void> {
   const { flags, positionals: [allocationRef] } = parseArguments("machine release", argv)
+  if (!allocationRef?.trim()) throw new CommandFailure("usage", usageOf("machine release"))
   await acquisition(flags, REQUEST_SECONDS, { action: "release", allocation_ref: allocationRef })
 }
 
@@ -114,9 +142,8 @@ function microsOf(text: string, flag = "--spend"): number {
 }
 
 function countOf(text: string): number {
-  const count = Number(text)
-  if (!Number.isInteger(count) || count < 1) throw new CommandFailure("usage", "--machines needs a whole number of machines, 1 or more")
-  return count
+  if (!/^\d{1,9}$/.test(text) || Number(text) < 1) throw new CommandFailure("usage", "--machines needs a whole number of machines, 1 or more")
+  return Number(text)
 }
 
 // Without --machines or --spend this reads the limits; with them it changes the account's, or with --scope no-ask the person's daily budget (--spend only).

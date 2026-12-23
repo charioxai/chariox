@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 pub use api::{
     AccountAgentUsageShare, AccountUsageSummary, AgentConsumptionSummary, AgentContextUsage,
     AgentExecutionRoute, AgentModelUsage, AgentUsageSnapshot, GetAgentUsageSnapshotRequest,
@@ -11,12 +13,13 @@ pub use api::{
     MAX_AGENT_PEEK_ENTRIES, MAX_AGENT_PEEK_PAGE_CHARS,
 };
 pub use api::{
-    AppNotificationRule, AppNotificationRuleEntry, GetPersonInboxRequest, InboxCardChange,
-    PersonInboxCard, PersonInboxCardBody, PersonInboxCardOriginInfo, PersonInboxCardOriginKind,
-    PersonInboxDelivery, PersonInboxItemTarget, PersonInboxNotice, PersonInboxNoticeAction,
-    PersonInboxNoticeOrigin, PersonInboxOrigin, PersonInboxPriority, SetAppNotificationRuleRequest,
-    SetInboxCardStateRequest, SetInboxMuteRequest, BUILTIN_MAIL_APP_ID, BUILTIN_MESSAGES_APP_ID,
-    BUILTIN_PHONE_APP_ID,
+    AppNotificationRule, AppNotificationRuleEntry, GetPersonInboxRequest, InboxCardAction,
+    InboxCardActionRun, InboxCardChange, InboxCardEntry, InboxCardFilter, InboxSection,
+    ListInboxCardsRequest, PersonInboxCard, PersonInboxCardBody, PersonInboxCardOriginInfo,
+    PersonInboxCardOriginKind, PersonInboxDelivery, PersonInboxItemTarget, PersonInboxNotice,
+    PersonInboxNoticeAction, PersonInboxNoticeOrigin, PersonInboxOrigin, PersonInboxPriority,
+    SetAppNotificationRuleRequest, SetInboxCardStateRequest, SetInboxMuteRequest,
+    BUILTIN_MAIL_APP_ID, BUILTIN_MESSAGES_APP_ID, BUILTIN_PHONE_APP_ID,
 };
 pub use api::{
     ApplyComponentUpdateRequest, ComponentId, ComponentUpdateEntry, ComponentUpdateStatus,
@@ -49,13 +52,16 @@ pub use api::{
     UpdateNotificationSubscriptionRequest,
 };
 pub use api::{
+    LocalUiDesk, LocalUiPromptAttachment, LocalUiPromptDraft, LocalUiStatePayload,
+    ReadLocalUiStateRequest, ReadPersonAssetRequest, SaveLocalUiStateRequest, SyncPersonDocRequest,
+    WritePersonAssetRequest, LOCAL_UI_STATE_MAX_ATTACHMENT_BYTES, LOCAL_UI_STATE_MAX_DESKS,
+    LOCAL_UI_STATE_MAX_DRAFTS, LOCAL_UI_STATE_MAX_TEXT_BYTES, LOCAL_UI_STATE_MAX_TOTAL_BYTES,
+    PERSON_ASSETS_MAX_TOTAL_BYTES, PERSON_ASSET_CHUNK_BYTES, PERSON_ASSET_MAX_BYTES,
+};
+pub use api::{
     OwnerViewBrowser, OwnerViewLatency, OwnerViewPane, OwnerViewPaneTotals, OwnerViewPath,
     OwnerViewRequest, OwnerViewRows, OwnerViewSnapshot, OwnerViewSnapshotSource, OwnerViewViewer,
     OwnerViewViewerKind, OwnerViewWatcher,
-};
-pub use api::{
-    ReadPersonAssetRequest, SyncPersonDocRequest, WritePersonAssetRequest,
-    PERSON_ASSETS_MAX_TOTAL_BYTES, PERSON_ASSET_CHUNK_BYTES, PERSON_ASSET_MAX_BYTES,
 };
 mod api;
 #[doc(hidden)]
@@ -158,7 +164,7 @@ pub use api::{
     GetWorkflowPublicationRequest, GetWorkflowRegistryEntryRequest, GetWorkflowRunRequest,
     GetWorkspaceFileContentRequest, GetWorkspaceGitOverviewRequest,
     GetWorkspaceLiveSyncStatusRequest, GrantAgentExtensionRequest, HideAgentRequest,
-    ImportExternalProviderAgentRequest, ImportExternalProviderSessionRequest,
+    HideSubAgentsRequest, ImportExternalProviderAgentRequest, ImportExternalProviderSessionRequest,
     ImportMcpServersRequest, ImportProjectEnvironmentEntriesRequest,
     ImportProviderCapabilitiesRequest, ImportSliceProviderAuthRequest,
     ImportWorkflowCodeArtifactRequest, ImportWorkflowCodePackageRequest,
@@ -351,12 +357,13 @@ pub use api::{
     CameraSettings, CameraState, Contact, ContactEmail, ContactEmailLabel, ContactImportAction,
     ContactImportPreviewItem, ContactPhone, ContactPhoneLabel, ContactSummary, ContactsCommand,
     ContactsResult, DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest,
-    DeviceResult, DisplayCommand, DisplayState, MobileAccessTechnology, MobileCommand,
-    MobileRegistration, MobileState, NotChargingReason, NotificationsCommand, NotificationsState,
-    PowerCommand, PowerState, SimPin, SimPuk, SimState, SoundCommand, SoundDevice, SoundState,
+    DeviceResult, DisplayCommand, DisplayState, LocationCommand, LocationPoint, LocationResult,
+    LocationSource, LocationTrack, MobileAccessTechnology, MobileCommand, MobileRegistration,
+    MobileState, NotChargingReason, NotificationsCommand, NotificationsState, PowerCommand,
+    PowerState, RingerState, SimPin, SimPuk, SimState, SoundCommand, SoundDevice, SoundState,
     SoundTarget, WifiCommand, WifiNetwork, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT,
-    CAMERA_CAPTURE_WAIT, CONTACTS_LIST_LIMIT, CONTACTS_LIST_LIMIT_MAX, WIFI_JOIN_WAIT,
-    WIFI_PASSWORD_WAIT,
+    BLUETOOTH_PAIR_ANSWER_WAIT, CAMERA_CAPTURE_WAIT, CONTACTS_LIST_LIMIT, CONTACTS_LIST_LIMIT_MAX,
+    WIFI_JOIN_WAIT, WIFI_PASSWORD_WAIT,
 };
 pub use api::{
     AppConfirmationFrame, AppInstallPresentation, AppInstallPromptOperation, NEVER_EXPIRES_MS,
@@ -379,10 +386,10 @@ pub use api::{
 };
 pub use api::{
     CallActor, CallAgentState, CallAgentStatus, CallAudioOwner, CallAudioRoute, CallAudit,
-    CallCard, CallCommand, CallDirection, CallEndReason, CallHandler, CallHandlerChoice,
-    CallModemState, CallRequest, CallRequester, CallResult, CallServiceStatus, CallSnapshot,
-    CallState, CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage,
-    CallVoiceStageTiming, CallVoiceTiming, OpenCall, CALL_HISTORY_MAX_LIMIT,
+    CallCard, CallCommand, CallDefaultSystemPrompt, CallDirection, CallEndReason, CallHandler,
+    CallHandlerChoice, CallModemState, CallRequest, CallRequester, CallResult, CallServiceStatus,
+    CallSnapshot, CallState, CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode,
+    CallVoiceStage, CallVoiceStageTiming, CallVoiceTiming, OpenCall, CALL_HISTORY_MAX_LIMIT,
 };
 pub use api::{
     CoverKernelAccessJobRequest, CoverKernelAccessProcessRequest, CoveredJob, CoveredJobSummary,
@@ -404,7 +411,8 @@ pub use api::{
     RestartKernelRequest, RestoreKernelTrashRequest, RevokeKernelAccessGrantRequest,
     SetFolderSyncPausedRequest, StartFileTransferRequest, StatKernelFileRequest,
     TrashKernelFilesRequest, TrashedKernelFile, VaultPaymentApproval, VaultPaymentClaim,
-    VaultSecretStatus, WriteKernelFileRequest, KERNEL_FILE_MAX_CHUNK_BYTES, NOT_APPLICABLE_CODE,
+    VaultSecretStatus, WriteKernelFileRequest, ALL_KERNELS, KERNEL_FILE_MAX_CHUNK_BYTES,
+    NOT_APPLICABLE_CODE,
 };
 pub use api::{
     DevicePin, LockCommand, LockNotificationKind, LockNotificationSummary, LockScreenCard,
@@ -428,8 +436,8 @@ pub use api::{
     PasskeyPromptClosure, PasskeyPromptClosureReason, PasskeyPromptKind, SudoRequestPresentation,
 };
 pub use api::{
-    KernelBrowserCommand, KernelBrowserDisplayTarget, KernelBrowserInput,
-    KernelBrowserMirrorAction, KernelBrowserOwnerScope, KernelBrowserRequest,
+    KernelBrowserCommand, KernelBrowserDialogAction, KernelBrowserDisplayTarget,
+    KernelBrowserInput, KernelBrowserMirrorAction, KernelBrowserOwnerScope, KernelBrowserRequest,
     KernelComputerCommand, KernelComputerInput, KernelComputerKeyState, KernelDesktopTarget,
 };
 pub use api::{
@@ -481,8 +489,8 @@ pub use api::{
 pub use api::{
     ControlPlaneMachineTarget, ControlPlaneRequest, ControlPlaneResponse, MachineAcquisitionChoice,
     MachineAcquisitionEstimate, MachineAcquisitionOffer, MachineAcquisitionPeriod,
-    MachineAcquisitionRequest, MachineAcquisitionResult, MachineAcquisitionTerms,
-    MachineAllocationCapability, MachineOption,
+    MachineAcquisitionRequest, MachineAcquisitionRequestState, MachineAcquisitionRequestStatus,
+    MachineAcquisitionResult, MachineAcquisitionTerms, MachineAllocationCapability, MachineOption,
 };
 
 pub use api::{

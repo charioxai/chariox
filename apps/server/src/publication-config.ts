@@ -267,8 +267,10 @@ export function publicationConfigFromPackage(
     validateAgentAppConfig(publicationPackage.agent_app, { packageRoot })
     config.agent_app = publicationPackage.agent_app
   }
-  if (hook.sync_timeout_ms != null) config.sync_timeout_ms = hook.sync_timeout_ms
-  if (hook.poll_ms != null) config.poll_ms = hook.poll_ms
+  const syncTimeoutMs = positiveFiniteNumber(hook.sync_timeout_ms)
+  if (syncTimeoutMs !== undefined) config.sync_timeout_ms = syncTimeoutMs
+  const pollMs = positiveFiniteNumber(hook.poll_ms)
+  if (pollMs !== undefined) config.poll_ms = pollMs
   if (traceExposure) {
     config.trace_exposure = traceExposure
     config.trace_context = publicationTraceContextFromSnapshot(snapshot)
@@ -345,8 +347,10 @@ export function publicationConfigFromKernelRecord(
     config.mode = normalizePublicationMode(publication.mode) ?? defaultModeForTransport(transport)
     if (parser) config.parser = parser
   }
-  if (publication.sync_timeout_ms != null) config.sync_timeout_ms = publication.sync_timeout_ms
-  if (publication.poll_ms != null) config.poll_ms = publication.poll_ms
+  const syncTimeoutMs = positiveFiniteNumber(publication.sync_timeout_ms)
+  if (syncTimeoutMs !== undefined) config.sync_timeout_ms = syncTimeoutMs
+  const pollMs = positiveFiniteNumber(publication.poll_ms)
+  if (pollMs !== undefined) config.poll_ms = pollMs
   if (traceExposure) config.trace_exposure = traceExposure
   if (transport) config.transport = transport
   const methods = !takesRequests
@@ -447,8 +451,14 @@ function withEnvTlsConfig(config: WorkflowPublicationConfig) {
   return config
 }
 
-function normalizeHttpMethods(methods: string[] | undefined): Array<"GET" | "POST"> | undefined {
-  const normalized = (methods ?? [])
+function positiveFiniteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+function normalizeHttpMethods(methods: unknown): Array<"GET" | "POST"> | undefined {
+  if (!Array.isArray(methods)) return undefined
+  const normalized = methods
+    .filter((method): method is string => typeof method === "string")
     .map((method) => method.toUpperCase())
     .filter((method): method is "GET" | "POST" => method === "GET" || method === "POST")
   return normalized.length > 0 ? normalized : undefined
@@ -541,6 +551,9 @@ function validatePublicationTraceExposureForNodeIds(
   nodeIds: string[],
 ) {
   if (!traceExposure) return
+  if (traceExposure.nodes !== undefined && !isPlainObject(traceExposure.nodes)) {
+    throw new Error("publication trace_exposure.nodes must be an object")
+  }
   const allowedLevels = new Set(["output_summary", "assistant_messages", "thinking", "tool_use"])
   const knownNodeIds = new Set(nodeIds)
   for (const [nodeId, levels] of Object.entries(traceExposure.nodes ?? {})) {

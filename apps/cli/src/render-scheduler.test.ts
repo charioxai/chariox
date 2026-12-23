@@ -104,3 +104,31 @@ test("render scheduler defers renderables past the per-flush budget", () => {
   scheduled[1]!()
   assert.deepEqual(panes.map((pane) => pane.renders), [1, 1, 1])
 })
+
+test("render scheduler breaks cycles on id-less trees, normalizes NaN budget, and ignores stale timer callbacks", () => {
+  const scheduled: Array<() => void> = []
+  let renders = 0
+  const nodeA: { requestRender: () => void; getChildren: () => unknown[] } = {
+    requestRender: () => { renders += 1 },
+    getChildren: () => [nodeB],
+  }
+  const nodeB: { requestRender: () => void; getChildren: () => unknown[] } = {
+    requestRender: () => { renders += 1 },
+    getChildren: () => [nodeA],
+  }
+  const scheduler = createRenderScheduler({
+    maxTreesPerFlush: Number.NaN,
+    schedule: (callback) => {
+      scheduled.push(callback)
+      return scheduled.length as unknown as ReturnType<typeof setTimeout>
+    },
+    clearSchedule: () => {},
+  })
+
+  scheduler.requestTree(nodeA as never)
+  scheduler.flush()
+  assert.equal(renders, 2)
+  // Stale timer callback firing after manual flush must be ignored
+  scheduled[0]!()
+  assert.equal(renders, 2)
+})

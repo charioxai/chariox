@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Durable state follows the kernel-wide `DaemonError` contract. Boxing that shared error is a
 // cross-cutting API change, so keep these storage-boundary results explicit here.
 #![allow(clippy::result_large_err)]
@@ -63,6 +65,7 @@ mod apps_tests;
 pub(crate) mod browser_import;
 mod created_resources;
 mod decision_holders;
+pub(crate) mod local_ui_state;
 mod owner_view;
 pub(crate) mod person_doc;
 mod person_inbox;
@@ -118,6 +121,44 @@ pub(crate) mod workflow_runtime;
 
 pub(crate) const QUIESCENCE_STATE_SNAPSHOT_KIND: &str = "managed_kernel.quiescence.changed";
 
+#[derive(Debug, Default)]
+pub(super) struct DurableEventWriteTracker {
+    latest_sequence: AtomicU64,
+    written: tokio::sync::Notify,
+}
+
+impl DurableEventWriteTracker {
+    fn with_initial_sequence(sequence: u64) -> Self {
+        Self {
+            latest_sequence: AtomicU64::new(sequence),
+            written: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn latest_sequence(&self) -> u64 {
+        self.latest_sequence.load(Ordering::Acquire)
+    }
+
+    fn record(&self, sequence: u64) {
+        if sequence > 0 {
+            let previous = self.latest_sequence.fetch_max(sequence, Ordering::AcqRel);
+            if sequence > previous {
+                self.written.notify_waiters();
+            }
+        }
+    }
+
+    pub(super) fn sync_from_connection(&self, connection: &Connection) {
+        if let Ok(sequence) = connection.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM durable_state_events",
+            [],
+            |row| row.get::<_, i64>(0),
+        ) {
+            self.record(sequence.max(0) as u64);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DurableKernelStateStore {
     path: PathBuf,
@@ -125,7 +166,12 @@ pub struct DurableKernelStateStore {
     writer: Arc<DurableStateWriter>,
     workflow_runtime_transition_lock: Arc<Mutex<()>>,
     app_wake_changed: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    app_wake_poll_count: Arc<AtomicU64>,
     agent_lifecycle_committed: Arc<tokio::sync::Notify>,
+    event_writes: Arc<DurableEventWriteTracker>,
+    deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
+    wake_scheduler_notify: Arc<tokio::sync::Notify>,
     appended_events: tokio::sync::broadcast::Sender<DurableStateEvent>,
     _owner: Option<Arc<owner::OwnerLease>>,
     workflow_history_authority: workflow_invocation_provenance::WorkflowHistoryAuthority,
@@ -297,6 +343,7 @@ enum DurableWriterRequest {
     UsageAlert(Box<usage_alerts::UsageAlertRequest>),
     AppKernelEntries(Box<app_logs::AppKernelEntriesRequest>),
     AppOwnerEnrollment(Box<app_owner_enrollment::AppOwnerEnrollmentRequest>),
+    LocalUiState(Box<local_ui_state::LocalUiStateRequest>),
     PersonDoc(Box<person_doc::PersonDocRequest>),
     AppValidation(Box<app_validations::ValidationRequest>),
     AppFileGrant(Box<app_file_grants::FileGrantRequest>),
@@ -562,6 +609,25 @@ impl DurableKernelStateStore {
                 operation: "durable_state.open",
                 message: error.to_string(),
             })?;
+        // Read through SQLite so an uncheckpointed WAL header takes precedence.
+        // Check before changing journal mode or running any schema initialization.
+        const STATE_FORMAT_VERSION: i32 = 1;
+        let version_error = |error: rusqlite::Error| DaemonError::LocalTransport {
+            operation: "durable_state.format_version",
+            message: error.to_string(),
+        };
+        let version: i32 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(version_error)?;
+        if !(0..=STATE_FORMAT_VERSION).contains(&version) {
+            return Err(DaemonError::LocalTransport {
+                operation: "durable_state.format_version",
+                message: format!(
+                    "Unsupported kernel state format {version} at {}. This kernel supports format {STATE_FORMAT_VERSION}. State downgrades are unsupported. Use a kernel that supports this state or restore a compatible backup.",
+                    path.display()
+                ),
+            });
+        }
         if initialize_incremental_vacuum {
             connection
                 .pragma_update(None, "auto_vacuum", "INCREMENTAL")
@@ -647,6 +713,10 @@ impl DurableKernelStateStore {
             operation: "durable_state.messages",
             message: error.to_string(),
         })?;
+        local_ui_state::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.local_ui_state",
+            message: error.to_string(),
+        })?;
         person_doc::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.person_doc",
             message: error.to_string(),
@@ -726,21 +796,55 @@ impl DurableKernelStateStore {
             operation: "durable_state.acquire_choices",
             message: error.to_string(),
         })?;
+        // Zero is SQLite's default for both new and previously unstamped databases.
+        if version == 0 {
+            connection
+                .pragma_update(None, "user_version", STATE_FORMAT_VERSION)
+                .map_err(version_error)?;
+        }
+        let initial_event_sequence: i64 = connection
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM durable_state_events",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.initial_event_sequence",
+                message: error.to_string(),
+            })?;
+        let event_writes = Arc::new(DurableEventWriteTracker::with_initial_sequence(
+            initial_event_sequence.max(0) as u64,
+        ));
+        let deadline_clock = Arc::new(agent_lifecycle::DeadlineClockState::initialize(
+            &connection,
+        )?);
         let outside_followed = Arc::new(agent_lifecycle::outside::Followed::default());
-        let writer = DurableStateWriter::start(&path, Arc::clone(&outside_followed))?;
+        let writer = DurableStateWriter::start(
+            &path,
+            Arc::clone(&outside_followed),
+            Arc::clone(&event_writes),
+            Arc::clone(&deadline_clock),
+        )?;
         connection
             .pragma_update(None, "query_only", true)
             .map_err(|error| DaemonError::LocalTransport {
                 operation: "durable_state.read_only",
                 message: error.to_string(),
             })?;
+        // The maintenance passes repeat more statements than the default 16; an evicted one is compiled again each time.
+        connection.set_prepared_statement_cache_capacity(64);
         Ok(Self {
             path,
             connection: Arc::new(Mutex::new(connection)),
             writer: Arc::new(writer),
             workflow_runtime_transition_lock: Arc::new(Mutex::new(())),
             app_wake_changed: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            app_wake_poll_count: Arc::new(AtomicU64::new(0)),
             agent_lifecycle_committed: Arc::new(tokio::sync::Notify::new()),
+            event_writes,
+            deadline_clock,
+            wake_scheduler_notify: Arc::new(tokio::sync::Notify::new()),
             appended_events: tokio::sync::broadcast::channel(APPENDED_EVENT_BACKLOG).0,
             _owner: None,
             workflow_history_authority: Default::default(),
@@ -751,6 +855,37 @@ impl DurableKernelStateStore {
             deleted_agents: Default::default(),
             active_release_cache: Default::default(),
         })
+    }
+
+    pub(crate) fn committed_event_sequence(&self) -> u64 {
+        self.event_writes.latest_sequence()
+    }
+
+    pub(crate) async fn wait_for_event_written_after(&self, seen_sequence: u64) {
+        loop {
+            let notified = self.event_writes.written.notified();
+            tokio::pin!(notified);
+            // Register interest before checking the atomic so a commit between
+            // the check and await cannot be missed.
+            notified.as_mut().enable();
+            if self.committed_event_sequence() > seen_sequence {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn has_agent_deadlines(&self) -> bool {
+        self.deadline_clock.has_deadlines()
+    }
+
+    pub(crate) fn last_deadline_clock_beat_ms(&self) -> u64 {
+        self.deadline_clock.last_beat_ms()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn app_wake_poll_count(&self) -> u64 {
+        self.app_wake_poll_count.load(Ordering::Acquire)
     }
 
     pub fn append_event(
@@ -1729,6 +1864,8 @@ impl DurableStateWriter {
     fn start(
         path: &Path,
         outside_followed: Arc<agent_lifecycle::outside::Followed>,
+        event_writes: Arc<DurableEventWriteTracker>,
+        deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
     ) -> Result<Self, DaemonError> {
         let connection = sync_timing::open(path).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.open_writer",
@@ -1756,6 +1893,8 @@ impl DurableStateWriter {
                     worker_health,
                     agent_faults,
                     outside_followed,
+                    event_writes,
+                    deadline_clock,
                 )
             })
             .map_err(|error| DaemonError::LocalTransport {
@@ -1917,6 +2056,8 @@ fn run_durable_writer(
         health,
         agent_lifecycle::faults::AgentFaults::default(),
         Default::default(),
+        Default::default(),
+        Default::default(),
     )
 }
 
@@ -1926,6 +2067,8 @@ fn run_durable_writer_with(
     health: Arc<DurableWriterHealth>,
     agent_faults: agent_lifecycle::faults::AgentFaults,
     outside_followed: Arc<agent_lifecycle::outside::Followed>,
+    event_writes: Arc<DurableEventWriteTracker>,
+    deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
 ) {
     struct MarkStopped(Arc<DurableWriterHealth>);
     impl Drop for MarkStopped {
@@ -1950,6 +2093,9 @@ fn run_durable_writer_with(
         if health.fatal.load(Ordering::Acquire) {
             break;
         }
+        let _cpu = crate::runtime::cpu_attribution::CpuScope::enter(
+            crate::runtime::cpu_attribution::CpuSubsystem::Durable,
+        );
         let (first, _timing) = match first {
             DurableWriterRequest::Observed {
                 request,
@@ -2020,6 +2166,10 @@ fn run_durable_writer_with(
                 app_owner_enrollment::execute(&mut connection, *request);
                 continue;
             }
+            DurableWriterRequest::LocalUiState(request) => {
+                local_ui_state::execute(&mut connection, *request);
+                continue;
+            }
             DurableWriterRequest::PersonDoc(request) => {
                 person_doc::execute(&mut connection, *request);
                 continue;
@@ -2066,6 +2216,8 @@ fn run_durable_writer_with(
                     *request,
                     &agent_faults,
                     &outside_followed,
+                    &deadline_clock,
+                    &event_writes,
                 ) {
                     health.fatal.store(true, Ordering::Release);
                     health.stopped_uncertain.store(true, Ordering::Release);
@@ -2128,7 +2280,7 @@ fn run_durable_writer_with(
                 continue;
             }
             DurableWriterRequest::WorkflowGate(request) => {
-                if workflow_gate::execute(&mut connection, *request) {
+                if workflow_gate::execute(&mut connection, *request, &event_writes) {
                     health.stop_uncertain("workflow_gate");
                     break;
                 }
@@ -2136,7 +2288,7 @@ fn run_durable_writer_with(
             }
             DurableWriterRequest::AppEventQueue(request) => {
                 if matches!(
-                    app_event_delivery::execute(&mut connection, *request),
+                    app_event_delivery::execute(&mut connection, *request, &event_writes),
                     app_event_delivery::WriterDisposition::Stop
                 ) {
                     health.stop_uncertain("app_event_queue");
@@ -2149,7 +2301,7 @@ fn run_durable_writer_with(
             }
             DurableWriterRequest::WorkflowQueueStart(request) => {
                 if matches!(
-                    workflow_queue_start::execute(&mut connection, *request),
+                    workflow_queue_start::execute(&mut connection, *request, &event_writes),
                     app_event_delivery::WriterDisposition::Stop
                 ) {
                     health.stop_uncertain("workflow_queue_start");
@@ -2180,7 +2332,7 @@ fn run_durable_writer_with(
         });
         let records = batch.len();
         let commit_started_at = Instant::now();
-        commit_durable_write_batch(&mut connection, batch, &health);
+        commit_durable_write_batch(&mut connection, batch, &health, &event_writes);
         crate::runtime::perf_timing::record_durable_commit(
             records,
             commit_started_at.duration_since(received_at).as_micros(),
@@ -2207,6 +2359,7 @@ fn commit_durable_write_batch(
     connection: &mut Connection,
     batch: Vec<DurableWriteRequest>,
     health: &DurableWriterHealth,
+    event_writes: &DurableEventWriteTracker,
 ) {
     if health.fatal.load(Ordering::Acquire) {
         send_durable_batch_error(
@@ -2478,6 +2631,19 @@ fn commit_durable_write_batch(
         return;
     }
     let batch_len = batch.len() as u64;
+    let max_event_sequence = batch
+        .iter()
+        .zip(&results)
+        .filter_map(|(request, &sequence)| match request.operation {
+            DurableWriteOperation::Event { .. }
+            | DurableWriteOperation::QuiescenceSnapshotEvent { .. }
+            | DurableWriteOperation::WorkflowRuntimeTransition { .. }
+            | DurableWriteOperation::SessionDelete { .. } => Some(sequence),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    event_writes.record(max_event_sequence);
     health.committed_batches.fetch_add(1, Ordering::AcqRel);
     health
         .committed_records
@@ -3716,6 +3882,127 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn durable_state_open_stamps_format_version_and_preserves_incremental_vacuum() {
+        let dir = crate::test_support::TestTempDir::new("durable-state-format-stamp");
+        let path = dir.path().join("kernel.db");
+        let store = DurableKernelStateStore::open(path.clone()).expect("fresh store should open");
+        drop(store);
+
+        let connection = Connection::open(&path).expect("sqlite should reopen");
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("user_version should read");
+        let auto_vacuum: i64 = connection
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .expect("auto_vacuum should read");
+        assert_eq!(
+            version, 1,
+            "fresh durable state should stamp format version 1"
+        );
+        assert_eq!(
+            auto_vacuum, 2,
+            "fresh durable state must preserve INCREMENTAL auto_vacuum"
+        );
+    }
+
+    #[test]
+    fn durable_state_open_rejects_newer_format_version_without_mutating_database() {
+        let dir = crate::test_support::TestTempDir::new("durable-state-newer-version");
+        let path = dir.path().join("kernel.db");
+        let store = DurableKernelStateStore::open(path.clone()).expect("initial store should open");
+        drop(store);
+
+        // Keep the last handle open so SQLite cannot checkpoint the WAL on close.
+        let writer = Connection::open(&path).unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer.pragma_update(None, "user_version", 99).unwrap();
+
+        let error = DurableKernelStateStore::open(path.clone())
+            .expect_err("older kernel must refuse state written by a newer format version");
+        let message = error.to_string();
+        assert!(
+            message.contains("state format 99"),
+            "error should name the database state format version: {message}"
+        );
+        assert!(
+            message.contains("supports format 1"),
+            "error should name this kernel's supported format version: {message}"
+        );
+        assert!(
+            message.to_ascii_lowercase().contains("downgrad"),
+            "error should explain that downgrading kernel state is not supported: {message}"
+        );
+
+        let connection = Connection::open(&path).expect("sqlite should still open");
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("user_version should remain intact");
+        assert_eq!(version, 99, "refused open must not overwrite user_version");
+    }
+
+    #[test]
+    fn durable_state_open_rejects_negative_format_version() {
+        let dir = crate::test_support::TestTempDir::new("durable-state-negative-version");
+        let path = dir.path().join("kernel.db");
+        {
+            let connection = Connection::open(&path).expect("sqlite should create db");
+            connection
+                .execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)", [])
+                .expect("probe table should create");
+            connection
+                .pragma_update(None, "user_version", -1_i32)
+                .expect("simulate corrupt negative format version");
+        }
+
+        let error = DurableKernelStateStore::open(path)
+            .expect_err("negative format version must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("-1"),
+            "error should name the invalid format version: {message}"
+        );
+    }
+
+    #[test]
+    fn durable_state_open_upgrades_unversioned_preexisting_database() {
+        let dir = crate::test_support::TestTempDir::new("durable-state-unversioned");
+        let path = dir.path().join("kernel.db");
+        let store = DurableKernelStateStore::open(path.clone()).expect("initial store should open");
+        let event = store
+            .append_event(
+                "session.updated",
+                Some("room-1".into()),
+                serde_json::json!({"id": "room-1"}),
+            )
+            .expect("event should append");
+        drop(store);
+
+        {
+            let connection = Connection::open(&path).expect("sqlite should open");
+            connection
+                .pragma_update(None, "user_version", 0_u32)
+                .expect("simulate pre-versioning database");
+        }
+
+        let reopened =
+            DurableKernelStateStore::open(path.clone()).expect("unversioned DB should open");
+        let loaded = reopened
+            .load_restore_events_after_batch(0, 10)
+            .expect("events should still load");
+        assert!(loaded.iter().any(|e| e.event_id == event.event_id));
+        drop(reopened);
+
+        let connection = Connection::open(&path).expect("sqlite should reopen");
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("user_version should read");
+        assert_eq!(
+            version, 1,
+            "unversioned DB should be stamped with version 1"
+        );
     }
 }
 

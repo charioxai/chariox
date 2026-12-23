@@ -37,6 +37,10 @@ keyboard = load('slice-keyboard')
 finder = load('slice-text-finder')
 
 
+def _strict_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def capture(mask, uncovered=()):
     connection = load('native-x11').open_display(display)
     try:
@@ -83,7 +87,9 @@ def input_action(action, processes=None, connection=None, browser_page=None):
             keyboard.type_text(action['text'],before_press=guard,**({'key_guard':key_guard} if key_guard else {}))
         return
     if kind=='pointer_hold':
-        keyboard.hold_input('button',{1:'left',2:'middle',3:'right'}[action['button']],action['duration_ms'],action['x'],action['y']);return
+        button=action.get('button')
+        if not _strict_int(button) or button not in (1,2,3): raise ValueError('invalid button')
+        keyboard.hold_input('button',{1:'left',2:'middle',3:'right'}[button],action['duration_ms'],action['x'],action['y']);return
     if kind in ('key', 'hold'):
         keyboard.hold_input('key', action['key'].replace('Enter', 'Return'), action.get('duration_ms', 1),before_press=guard,**({'key_guard':key_guard} if key_guard else {})); return
     if kind == 'clipboard_write': raise ValueError('clipboard lifetime belongs to placement adapter')
@@ -93,30 +99,34 @@ def input_action(action, processes=None, connection=None, browser_page=None):
         screen = connection.screen()
         if kind == 'keycode':
             code = action['keycode']
-            if not 8 <= code <= 255 or action['state'] not in ('down','up'): raise ValueError('invalid keycode')
+            if not _strict_int(code) or not 8 <= code <= 255 or action['state'] not in ('down','up'): raise ValueError('invalid keycode')
             xtest.fake_input(connection, X.KeyPress if action['state'] == 'down' else X.KeyRelease, code)
         else:
             x, y = action['x'], action['y']
-            if not 0 <= x < screen.width_in_pixels or not 0 <= y < screen.height_in_pixels: raise ValueError('outside viewport')
-            xtest.fake_input(connection, X.MotionNotify, x=x, y=y)
+            if not _strict_int(x) or not _strict_int(y) or not 0 <= x < screen.width_in_pixels or not 0 <= y < screen.height_in_pixels: raise ValueError('outside viewport')
             if kind in ('click','drag'):
                 button = action.get('button',1)
-                if button not in (1,2,3): raise ValueError('invalid button')
+                if not _strict_int(button) or button not in (1,2,3): raise ValueError('invalid button')
+                if kind == 'drag':
+                    tx, ty = action['to_x'], action['to_y']
+                    if not _strict_int(tx) or not _strict_int(ty) or not 0 <= tx < screen.width_in_pixels or not 0 <= ty < screen.height_in_pixels: raise ValueError('outside viewport')
+                xtest.fake_input(connection, X.MotionNotify, x=x, y=y)
                 if guard is not None:guard()
                 try:
                     xtest.fake_input(connection, X.ButtonPress, button)
                     if kind == 'drag':
-                        tx, ty = action['to_x'], action['to_y']
-                        if not 0 <= tx < screen.width_in_pixels or not 0 <= ty < screen.height_in_pixels: raise ValueError('outside viewport')
                         xtest.fake_input(connection, X.MotionNotify, x=tx, y=ty)
                 finally: xtest.fake_input(connection, X.ButtonRelease, button)
             elif kind == 'scroll':
                 steps = action['steps']
-                if not 1 <= abs(steps) <= 100: raise ValueError('invalid scroll')
+                if not _strict_int(steps) or not 1 <= abs(steps) <= 100: raise ValueError('invalid scroll')
+                xtest.fake_input(connection, X.MotionNotify, x=x, y=y)
                 for _ in range(abs(steps)):
                     xtest.fake_input(connection, X.ButtonPress, 5 if steps>0 else 4)
                     xtest.fake_input(connection, X.ButtonRelease, 5 if steps>0 else 4)
-            elif kind != 'move': raise ValueError('unsupported native input')
+            elif kind == 'move':
+                xtest.fake_input(connection, X.MotionNotify, x=x, y=y)
+            else: raise ValueError('unsupported native input')
         connection.sync()
     finally:
         if owned: connection.close()
@@ -141,7 +151,7 @@ def main(request, connection=None):
         if owned: connection=load('native-x11').open_display(display)
         try:
             for code in request['codes']:
-                if not isinstance(code,int) or not 8 <= code <= 255: raise ValueError('invalid owned release')
+                if not _strict_int(code) or not 8 <= code <= 255: raise ValueError('invalid owned release')
                 xtest.fake_input(connection,X.KeyRelease,code)
             connection.sync()
         finally:
@@ -196,7 +206,11 @@ def channel_request(request, held, connection=None):
     action=request['input']
     if action['kind']=='text' and (not isinstance(action.get('text'),str) or not 1 <= len(action['text']) <= 128):
         raise ValueError('text exceeds the bounded human channel budget')
-    if action['kind']=='keycode' and action['state']=='down':held.add(action['keycode'])
+    if action['kind']=='keycode':
+        code=action.get('keycode')
+        if not _strict_int(code) or not 8 <= code <= 255 or action.get('state') not in ('down','up'):
+            raise ValueError('invalid keycode')
+        if action['state']=='down':held.add(code)
     # Chord cleanup shields key-up against a second termination signal.
     # Restore the channel's cancellation handlers after every human event,
     # including a failed chord; this process serves the next event too.

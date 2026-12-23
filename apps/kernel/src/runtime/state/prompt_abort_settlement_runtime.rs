@@ -8,6 +8,14 @@ enum PromptAbortDispatchOutcome {
     Done,
     Retry,
 }
+/// What the settlement of one aborted turn did with its provider run.
+#[derive(PartialEq)]
+enum AbortedRun {
+    /// A newer run already serves the agent.
+    Superseded,
+    Kept,
+    Ended,
+}
 #[cfg(test)]
 pub(super) struct PromptAbortFlushProbe {
     pub(super) reached: tokio::sync::Notify,
@@ -428,11 +436,13 @@ impl KernelRuntimeState {
                 let agent = run.agent_instance_id().ok_or_else(|| DaemonError::NoActiveProviderRun {
                     session_id: dispatch.session_id.clone(),
                 })?;
-                owned.prompt_state_owner.with_cancelling_prompt_if_matches(
+                // A prompt to any agent takes the sessions before the prompts, so the Room lets go
+                // of the ended run only after the prompts are free again.
+                let settled = owned.prompt_state_owner.with_cancelling_prompt_if_matches(
                     &session, agent, &dispatch.prompt_id, || {
                         if owned.provider_store.get_latest_run_for_agent(&dispatch.session_id, agent)
                             .is_none_or(|run| run.id() != dispatch.provider_run_id) {
-                            return Ok(false);
+                            return Ok(AbortedRun::Superseded);
                         }
                         let process_key = app.pty().process_key(&dispatch.provider_run_id).ok()
                             .or_else(|| owned.provider_process_tracking.read().run_processes.get(&dispatch.provider_run_id).cloned());
@@ -458,16 +468,20 @@ impl KernelRuntimeState {
                                 &dispatch.session_id, &dispatch.provider_run_id,
                             )?;
                             owned.provider_run_projection.update(ended.into_run());
-                            owned.clear_active_provider_run_session_pointer(
-                                &dispatch.session_id, &dispatch.provider_run_id,
-                            )?;
+                            return Ok(AbortedRun::Ended);
                         }
-                        Ok(true)
+                        Ok(AbortedRun::Kept)
                     },
-                )
+                )?;
+                if settled == Some(AbortedRun::Ended) {
+                    owned.clear_active_provider_run_session_pointer(
+                        &dispatch.session_id, &dispatch.provider_run_id,
+                    )?;
+                }
+                Ok(settled)
             }).await?
         };
-        if finished != Some(true) {
+        if !matches!(finished, Some(AbortedRun::Ended | AbortedRun::Kept)) {
             return Ok(WorkflowPromptDispatches::default());
         }
         // Reader teardown and actor leases must hand off their old prompt's
@@ -528,6 +542,13 @@ impl KernelRuntimeState {
             &dispatch.provider_run_id,
             tool_ids,
         );
+        let settlement_guard = self
+            .owned
+            .durable_state_store
+            .agent_turn_task(&dispatch.session_id, &agent_id, prompt.id())
+            .ok()
+            .flatten()
+            .and_then(|task| self.hold_task_settlement(&task.task_id));
         let settlement = self.owned.settle_agent_task(
             &dispatch.session_id,
             &agent_id,
@@ -547,8 +568,12 @@ impl KernelRuntimeState {
             Ok(cancellation) => cancellation,
             Err(DaemonError::NoActivePrompt { .. }) => {
                 // A concurrent completion already released this exact cancelled turn.
-                Box::pin(self.finish_agent_task_settlement_outside_lanes(settlement, &prompt))
-                    .await?;
+                Box::pin(self.finish_agent_task_settlement_outside_lanes_with_guard(
+                    settlement,
+                    &prompt,
+                    settlement_guard,
+                ))
+                .await?;
                 return Ok(WorkflowPromptDispatches::default());
             }
             Err(error) => return Err(error),
@@ -556,9 +581,12 @@ impl KernelRuntimeState {
         if let Some((task, _)) = &settlement {
             self.owned.agent_wakes.task_settled(&task.task_id);
         }
-        self.owned.durable_state_store.reread_finished_tasks();
-        if let Err(error) =
-            Box::pin(self.finish_agent_task_settlement_outside_lanes(settlement, &prompt)).await
+        if let Err(error) = Box::pin(self.finish_agent_task_settlement_outside_lanes_with_guard(
+            settlement,
+            &prompt,
+            settlement_guard,
+        ))
+        .await
         {
             self.record_prompt_abort_failure(dispatch, &error);
         }
@@ -609,6 +637,13 @@ impl KernelRuntimeState {
                 serde_json::json!({ "provider_run_id": dispatch.provider_run_id, "error": error.to_string() }),
             );
         }
+        let settlement_guard = self
+            .owned
+            .durable_state_store
+            .agent_turn_task(&dispatch.session_id, &agent_id, prompt.id())
+            .ok()
+            .flatten()
+            .and_then(|task| self.hold_task_settlement(&task.task_id));
         let settlement = self.owned.settle_stopped_agent_task(
             &dispatch.session_id,
             &agent_id,
@@ -627,12 +662,8 @@ impl KernelRuntimeState {
         // every run lane in the Room: finish it outside the lane, as a structured Stop does.
         if let Some(settlement) = settlement {
             self.owned.agent_wakes.task_settled(&settlement.0.task_id);
-            self.spawn_workflow_prompt_dispatches(WorkflowPromptDispatches {
-                stopped_task_settlements: vec![(settlement, prompt)],
-                ..Default::default()
-            });
+            self.spawn_stopped_task_settlement(settlement, prompt, settlement_guard);
         }
-        self.owned.durable_state_store.reread_finished_tasks();
         // A prompt the person sent while the Stop settled is promoted here; without its dispatch
         // it would stay active and never reach the provider.
         if let Ok(cancellation) = cancellation {

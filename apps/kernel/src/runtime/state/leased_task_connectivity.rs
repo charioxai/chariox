@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-10 / MP-11 G03 / A10-S04: execution-kernel connectivity for
 //! active home tasks, including yielded turns with no projection pump. A lost
 //! connection is a notice; a worker the relay reports offline past the grace
@@ -187,7 +189,7 @@ impl KernelRuntimeState {
             let config = self
                 .with_app_side_effect(move |app| app.relay_config_for_remote_execution(&binding))
                 .await;
-            match self.connected_relay_state_for_config(&config).await {
+            match self.transport_for_peer(&config, &target).await {
                 Some(state) => crate::transport::relay_client::send_peer_request_via_connected_relay_with_timeout(
                     &config, &state, target, request, PROBE_TIMEOUT,
                 ).await,

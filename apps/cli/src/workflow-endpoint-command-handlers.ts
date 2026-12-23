@@ -55,11 +55,13 @@ export async function handleWorkflowEndpointCommand(
 ): Promise<void> {
   const action = args[1]
   if (action === "new") {
-    const explicitWorkflowRef = context.firstWorkflowArgIsExplicit(args[2]) ? args[2] : null
+    const explicitWorkflowRef = context.firstWorkflowArgIsExplicit(args[2]) ? args[2]?.trim() || null : null
+    const maxArgs = explicitWorkflowRef ? 5 : 4
     const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
-    const entryNodeId = explicitWorkflowRef ? args[3] : args[2]
-    const alias = (explicitWorkflowRef ? args[4] : args[3]) ?? null
-    if (!workflowRef || !entryNodeId) {
+    const entryNodeId = (explicitWorkflowRef ? args[3] : args[2])?.trim()
+    const rawAlias = explicitWorkflowRef ? args[4] : args[3]
+    const alias = rawAlias !== undefined ? rawAlias.trim() : null
+    if (args.length > maxArgs || !workflowRef || !entryNodeId || (rawAlias !== undefined && !alias)) {
       deps.flashFooter(
         "usage: /workflow endpoint new [workflow-ref] <entry-node-id> [alias]",
         "error",
@@ -73,11 +75,11 @@ export async function handleWorkflowEndpointCommand(
     return
   }
   if (action === "alias") {
-    const explicitWorkflowRef = args.length >= 5 ? args[2] : null
+    const explicitWorkflowRef = args.length >= 5 ? args[2]?.trim() || null : null
     const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
-    const endpointRef = explicitWorkflowRef ? args[3] : args[2]
-    const alias = explicitWorkflowRef ? args[4] : args[3]
-    if (!workflowRef || !endpointRef || !alias) {
+    const endpointRef = (args.length >= 5 ? args[3] : args[2])?.trim()
+    const alias = (args.length >= 5 ? args[4] : args[3])?.trim()
+    if (args.length > 5 || !workflowRef || !endpointRef || !alias || (args.length >= 5 && !explicitWorkflowRef)) {
       deps.flashFooter(
         "usage: /workflow endpoint alias [workflow-ref] <endpoint-ref> <alias>",
         "error",
@@ -94,11 +96,11 @@ export async function handleWorkflowEndpointCommand(
     return
   }
   if (action === "bind" || action === "rebind") {
-    const explicitWorkflowRef = args.length >= 5 ? args[2] : null
+    const explicitWorkflowRef = args.length >= 5 ? args[2]?.trim() || null : null
     const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
-    const endpointRef = explicitWorkflowRef ? args[3] : args[2]
-    const entryNodeId = explicitWorkflowRef ? args[4] : args[3]
-    if (!workflowRef || !endpointRef || !entryNodeId) {
+    const endpointRef = (args.length >= 5 ? args[3] : args[2])?.trim()
+    const entryNodeId = (args.length >= 5 ? args[4] : args[3])?.trim()
+    if (args.length > 5 || !workflowRef || !endpointRef || !entryNodeId || (args.length >= 5 && !explicitWorkflowRef)) {
       deps.flashFooter(
         `usage: /workflow endpoint ${action} [workflow-ref] <endpoint-ref> <entry-node-id>`,
         "error",
@@ -115,11 +117,11 @@ export async function handleWorkflowEndpointCommand(
     return
   }
   if (action === "max-instances") {
-    const explicitWorkflowRef = args.length >= 5 ? args[2] : null
+    const explicitWorkflowRef = args.length >= 5 ? args[2]?.trim() || null : null
     const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
-    const endpointRef = explicitWorkflowRef ? args[3] : args[2]
-    const value = (explicitWorkflowRef ? args[4] : args[3])?.trim()
-    if (!workflowRef || !endpointRef || !value) {
+    const endpointRef = (args.length >= 5 ? args[3] : args[2])?.trim()
+    const value = (args.length >= 5 ? args[4] : args[3])?.trim()
+    if (args.length > 5 || !workflowRef || !endpointRef || !value || (args.length >= 5 && !explicitWorkflowRef)) {
       deps.flashFooter(
         "usage: /workflow endpoint max-instances [workflow-ref] <endpoint-ref> <count>",
         "error",
@@ -148,10 +150,11 @@ export async function handleWorkflowEndpointCommand(
     return
   }
   if (action === "remove" || action === "delete") {
-    const explicitWorkflowRef = context.firstWorkflowArgIsExplicit(args[2]) ? args[2] : null
+    const explicitWorkflowRef = context.firstWorkflowArgIsExplicit(args[2]) ? args[2]?.trim() || null : null
+    const maxArgs = explicitWorkflowRef ? 4 : 3
     const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
-    const endpointRef = explicitWorkflowRef ? args[3] : args[2]
-    if (!workflowRef || !endpointRef) {
+    const endpointRef = (explicitWorkflowRef ? args[3] : args[2])?.trim()
+    if (args.length > maxArgs || !workflowRef || !endpointRef) {
       deps.flashFooter(
         `usage: /workflow endpoint ${action} [workflow-ref] <endpoint-ref>`,
         "error",

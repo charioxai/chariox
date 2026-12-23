@@ -462,13 +462,17 @@ const followViewRequest = createViewRequestFollower(showView);
 async function paintPreviewFrame(frame) {
   const img = el('viewfinder-img');
   img.src = `data:${frame.mime_type};base64,${frame.data_base64}`;
+  let decoded = true;
   if (typeof img.decode === 'function') {
     try {
       await img.decode();
     } catch {
       // Ignore decode abort if a newer frame superseded this one or image decode is unavailable.
+      decoded = Boolean(img.complete && img.naturalWidth > 0);
     }
   }
+  if (!decoded && img.naturalWidth === 0) return;
+  img.classList.remove('hidden');
   el('viewfinder-empty').classList.add('hidden');
   if (!state.firstFramePainted) {
     state.firstFramePainted = true;
@@ -485,6 +489,7 @@ const previewLoop = createPreviewLoop({
   onState: applyCameraState,
   onViewRequest: followViewRequest,
   onError: (err) => {
+    if (!state.firstFramePainted) el('viewfinder-img').classList.add('hidden');
     el('viewfinder-empty-text').textContent = err?.message || 'Camera preview unavailable.';
     el('viewfinder-empty').classList.remove('hidden');
   },

@@ -17,6 +17,14 @@ export function visibleWorkflowInvocationResult(
     : result
 }
 
+function nodeExposureLevels(
+  policy: Record<string, readonly string[] | undefined>,
+  nodeId: string,
+): readonly string[] {
+  const levels = Object.hasOwn(policy, nodeId) ? policy[nodeId] : undefined
+  return Array.isArray(levels) ? levels : []
+}
+
 export function visibleWorkflowRun(
   publication: WorkflowPublicationConfig,
   workflowRun: WorkflowRun,
@@ -36,7 +44,7 @@ export function visibleWorkflowRun(
   if (workflowRun.intermediate_outputs !== undefined) visibleRun.intermediate_outputs = workflowRun.intermediate_outputs
   if (workflowRun.node_runs !== undefined) {
     visibleRun.node_runs = workflowRun.node_runs.map((nodeRun) => {
-      const levels = new Set(policy[nodeRun.node_id] ?? [])
+      const levels = new Set(nodeExposureLevels(policy, nodeRun.node_id))
       const visibleNodeRun: NonNullable<WorkflowRun["node_runs"]>[number] = {
         id: nodeRun.id,
         node_id: nodeRun.node_id,
@@ -67,17 +75,17 @@ export function visibleWorkflowRun(
       .filter((message) => {
         if (!message.source_node_run_id) return false
         const nodeRun = workflowRun.node_runs?.find((candidate) => candidate.id === message.source_node_run_id)
-        return Boolean(nodeRun && (policy[nodeRun.node_id] ?? []).includes("assistant_messages"))
+        return Boolean(nodeRun && nodeExposureLevels(policy, nodeRun.node_id).includes("assistant_messages"))
       })
       .map(visibleAssistantWorkflowMessage)
   }
   const invocationInput = workflowRun.publication_invocation?.input
-  const invocationPrompt = invocationInput && typeof invocationInput === "object" && !Array.isArray(invocationInput)
+  const invocationPrompt = invocationInput && typeof invocationInput === "object" && !Array.isArray(invocationInput) && Object.hasOwn(invocationInput, "prompt")
     ? (invocationInput as Record<string, unknown>).prompt
     : null
   if (typeof invocationPrompt === "string" && invocationPrompt.trim()) {
     const promptMessages = (workflowRun.node_runs ?? [])
-      .filter((nodeRun) => (policy[nodeRun.node_id] ?? []).length > 0)
+      .filter((nodeRun) => nodeExposureLevels(policy, nodeRun.node_id).length > 0)
       .map((nodeRun) => ({
         id: `publication-prompt:${workflowRun.id}:${nodeRun.node_id}`,
         source_node_run_id: nodeRun.id,

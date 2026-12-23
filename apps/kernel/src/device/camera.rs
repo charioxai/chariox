@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel Camera service: single authority for the built-in Camera App and agents.
 //! Owns camera discovery, settings persistence, active in-use tracking, photo/video capture
 //! into the machine's Files (`~/Pictures/Camera`), gallery browsing, and agent access rules.
@@ -26,7 +28,7 @@ use tokio::sync::watch;
 
 const MAX_TIMER_SECONDS: u8 = 10;
 const MIN_VIDEO_SECONDS: u8 = 1;
-const MAX_VIDEO_SECONDS: u8 = 30;
+pub(super) const MAX_VIDEO_SECONDS: u8 = 30;
 const DEFAULT_VIDEO_SECONDS: u8 = 3;
 const DEFAULT_GALLERY_LIMIT: usize = 60;
 const MAX_GALLERY_LIMIT: usize = 200;
@@ -187,18 +189,26 @@ impl CameraController {
         runtime_dir: Option<PathBuf>,
         tool_path: Option<OsString>,
         capture_timeout: Duration,
+        devices: &crate::device_interface::DeviceRegistry,
     ) -> Self {
         let use_mock = std::env::var("CHARIOX_CAMERA_MOCK")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
         let backend: Arc<dyn CameraBackend> = if use_mock {
             Arc::new(VirtualCameraBackend::new())
-        } else {
-            Arc::new(LinuxCameraBackend::new(
-                runtime_dir,
-                tool_path.clone(),
-                capture_timeout,
+        } else if let Some(socket) = devices.socket(crate::device_interface::Service::Camera) {
+            // A device pack's program serves the cameras.
+            Arc::new(super::camera_pack::SocketCameraBackend::new(
+                crate::device_interface::PackClient::new(
+                    crate::device_interface::Service::Camera,
+                    socket,
+                ),
             ))
+        } else {
+            Arc::new(
+                LinuxCameraBackend::new(runtime_dir, tool_path.clone(), capture_timeout)
+                    .with_quirks(super::camera_linux::CameraQuirks::from_devices(devices)),
+            )
         };
         let save_dir = resolve_save_dir(settings_dir);
         let mut controller =

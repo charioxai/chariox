@@ -21,7 +21,8 @@ export async function resolveActiveNativePermissionInteraction(
     }>(response, "SessionState"),
   )
   const interaction = session.active_interactions?.find((entry) =>
-    entry.agent_id === agentId && entry.kind === "permission"
+    Boolean(entry) && typeof entry === "object"
+      && entry.agent_id === agentId && entry.kind === "permission"
       && (expectedInteractionId === undefined || entry.id === expectedInteractionId))
   if (!interaction) return false
   await client.send<Record<string, unknown>>(
@@ -30,9 +31,13 @@ export async function resolveActiveNativePermissionInteraction(
   return true
 }
 
-function expectVariant<T>(response: Record<string, unknown>, variant: string): T {
-  if (!(variant in response)) {
+function expectVariant<T>(response: unknown, variant: string): T {
+  if (!response || typeof response !== "object" || Array.isArray(response) || !Object.hasOwn(response, variant)) {
     throw new Error(`expected ${variant} response, received ${JSON.stringify(response)}`)
   }
-  return response[variant] as T
+  const value = (response as Record<string, unknown>)[variant]
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`expected ${variant} response, received ${JSON.stringify(response)}`)
+  }
+  return value as T
 }

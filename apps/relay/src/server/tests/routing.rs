@@ -155,8 +155,7 @@ async fn scoped_client_tokens_gate_packet_routing() {
             Some(vec!["daemon-1"]),
         ),
     );
-    let auth_verifier =
-        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, BTreeMap::new(), Some(10)));
+    let auth_verifier = RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, Some(10)));
     let server = RelayServer::with_auth_verifier(
         RelayConfig {
             host: "127.0.0.1".to_string(),

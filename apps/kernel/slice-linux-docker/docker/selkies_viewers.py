@@ -30,7 +30,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 @contextmanager
 def locked_state(timeout=None):
     directory = lifecycle.state_directory()
-    descriptor = os.open(directory / "lifecycle.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    descriptor = os.open(directory / "lifecycle.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "w") as lock:
         if timeout is None:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -49,7 +49,9 @@ def locked_state(timeout=None):
 
 
 def publish(directory, record):
-    viewers = {token: owner for token, owner in record.get("viewers", {}).items()
+    raw_viewers = record.get("viewers")
+    viewers_map = raw_viewers if isinstance(raw_viewers, dict) else {}
+    viewers = {token: owner for token, owner in viewers_map.items()
                if lifecycle.owned_process(owner) is not None}
     record["viewers"] = viewers
     # Persist first so an uncertain HTTP outcome can be reconciled by close or
@@ -93,7 +95,9 @@ class ViewerAccess:
                     raise PrivateStreamError("private streamer is not healthy")
                 self.generation = lifecycle.process_key(record)
                 self.origin = lifecycle.endpoint(record)
-                viewers = {token: owner for token, owner in record.get("viewers", {}).items()
+                raw_viewers = record.get("viewers")
+                viewers_map = raw_viewers if isinstance(raw_viewers, dict) else {}
+                viewers = {token: owner for token, owner in viewers_map.items()
                            if lifecycle.owned_process(owner) is not None}
                 if len(viewers) >= 8:
                     raise PrivateStreamError("private streamer viewer capacity reached")
@@ -107,13 +111,19 @@ class ViewerAccess:
             raise
 
     def close(self):
-        if self.generation is None:
+        generation = self.generation
+        if generation is None:
             return
+        self.generation = None
         with locked_state() as (directory, record):
-            if (record is None or lifecycle.process_key(record) != self.generation
+            if (record is None or lifecycle.process_key(record) != generation
                     or lifecycle.owned_process(record) is None):
                 return
-            record.setdefault("viewers", {}).pop(self.token, None)
+            raw_viewers = record.get("viewers")
+            if isinstance(raw_viewers, dict):
+                raw_viewers.pop(self.token, None)
+            else:
+                record["viewers"] = {}
             publish(directory, record)
 
     def __exit__(self, *_):

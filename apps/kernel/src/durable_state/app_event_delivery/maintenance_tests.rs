@@ -167,13 +167,16 @@ fn a_delivery_to_a_deleted_target_breaks_the_automation_and_tells_the_owner() {
         receipt,
         classification: AppEventClassification::TargetGone,
     };
-    let AppEventMaintenanceOutcome::Classified(failed) = store
+    let AppEventMaintenanceOutcome::Classified = store
         .maintain_app_events(classify(receipt.clone()), budget())
         .unwrap()
     else {
         panic!("expected a classified receipt");
     };
-    assert_eq!(failed.state, ReceiptState::Failed);
+    assert_eq!(
+        status(&store, &fixture, &receipt.receipt_id).state,
+        ReceiptState::Failed
+    );
     let AppAutomationOutcome::Listed(automations) = store
         .mutate_app_automation(
             "local",
@@ -200,7 +203,51 @@ fn a_delivery_to_a_deleted_target_breaks_the_automation_and_tells_the_owner() {
 fn an_undeliverable_event_tells_the_owner() {
     let fixture = Fixture::new();
     let (store, _sessions, _session, receipt) = setup(&fixture);
-    let AppEventMaintenanceOutcome::Classified(failed) = store
+    let AppEventMaintenanceOutcome::Classified = store
+        .maintain_app_events(
+            AppEventMaintenanceOperation::Classify {
+                owner: "local".into(),
+                catalog: fixture.catalog.clone(),
+                receipt: receipt.clone(),
+                classification: AppEventClassification::Failed,
+            },
+            budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected a classified receipt");
+    };
+    assert_eq!(
+        status(&store, &fixture, &receipt.receipt_id).state,
+        ReceiptState::Failed
+    );
+    let logs = store
+        .app_logs("local", fixture.catalog.installation_id(), 0, 10)
+        .unwrap();
+    assert_eq!(logs.len(), 1);
+    assert!(logs[0]
+        .message
+        .starts_with("An event for automation automation was not delivered"));
+}
+
+#[test]
+fn a_sweep_visits_only_installations_with_a_receipt_it_can_change() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let now = crate::session::unix_epoch_ms();
+    let page = |store: &DurableKernelStateStore, now| {
+        store.app_event_installations_page(None, 8, now).unwrap()
+    };
+    let installed = vec![(
+        "local".to_owned(),
+        fixture.catalog.installation_id().to_owned(),
+    )];
+    assert!(page(&store, now).is_empty(), "an App without receipts");
+    drop(store);
+
+    let (store, _sessions, _session, receipt) = setup(&fixture);
+    assert_eq!(page(&store, now), installed, "a receipt that can expire");
+    store
         .maintain_app_events(
             AppEventMaintenanceOperation::Classify {
                 owner: "local".into(),
@@ -210,16 +257,17 @@ fn an_undeliverable_event_tells_the_owner() {
             },
             budget(),
         )
-        .unwrap()
-    else {
-        panic!("expected a classified receipt");
-    };
-    assert_eq!(failed.state, ReceiptState::Failed);
-    let logs = store
-        .app_logs("local", fixture.catalog.installation_id(), 0, 10)
         .unwrap();
-    assert_eq!(logs.len(), 1);
-    assert!(logs[0]
-        .message
-        .starts_with("An event for automation automation was not delivered"));
+    assert!(page(&store, now).is_empty(), "a finished receipt");
+    let month = chariox_app_runtime::app_outbox::MAX_OCCURRENCE_AGE_MS;
+    assert_eq!(
+        page(&store, now + month + 60_000),
+        installed,
+        "a finished receipt old enough to delete"
+    );
+    drop(store);
+
+    let fixture = Fixture::new();
+    let (store, ..) = queued_fixture(&fixture);
+    assert_eq!(page(&store, now), installed, "a queued receipt to recover");
 }

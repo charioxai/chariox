@@ -17,15 +17,23 @@ type WorkflowTopologyControllerDeps = {
 }
 
 export function createWorkflowTopologyController(deps: WorkflowTopologyControllerDeps) {
+  const applyOpForSession = async (expectedSessionId: string, op: WorkflowDesignOp) => {
+    if (deps.sessionId() !== expectedSessionId) {
+      throw new Error("active Room changed before workflow update could be applied")
+    }
+    return deps.applyWorkflowDesignOp(op)
+  }
+
   const createWorkflowEndpoint = async (
     workflowRef: string,
     entryNodeId: string,
     alias?: string | null,
   ) => {
-    const workflow = await resolveWorkflow(workflowRef)
+    const expectedSessionId = deps.sessionId()
+    const workflow = await resolveWorkflow(expectedSessionId, workflowRef)
     workflowNode(workflow, entryNodeId)
     const endpointId = deps.createWorkflowDesignId("endpoint")
-    const payload = await deps.applyWorkflowDesignOp({
+    const payload = await applyOpForSession(expectedSessionId, {
       kind: "endpoint_add",
       workflow_id: workflow.id,
       endpoint: { id: endpointId, entry_node_id: entryNodeId, alias: alias ?? null },
@@ -39,9 +47,10 @@ export function createWorkflowTopologyController(deps: WorkflowTopologyControlle
     endpointRef: string,
     alias: string,
   ) => {
-    const workflow = await resolveWorkflow(workflowRef)
+    const expectedSessionId = deps.sessionId()
+    const workflow = await resolveWorkflow(expectedSessionId, workflowRef)
     const endpoint = resolveWorkflowEndpoint(workflow, endpointRef)
-    const payload = await deps.applyWorkflowDesignOp({
+    const payload = await applyOpForSession(expectedSessionId, {
       kind: "endpoint_update",
       workflow_id: workflow.id,
       endpoint_id: endpoint.id,
@@ -56,10 +65,11 @@ export function createWorkflowTopologyController(deps: WorkflowTopologyControlle
     endpointRef: string,
     entryNodeId: string,
   ) => {
-    const workflow = await resolveWorkflow(workflowRef)
+    const expectedSessionId = deps.sessionId()
+    const workflow = await resolveWorkflow(expectedSessionId, workflowRef)
     const endpoint = resolveWorkflowEndpoint(workflow, endpointRef)
     workflowNode(workflow, entryNodeId)
-    const payload = await deps.applyWorkflowDesignOp({
+    const payload = await applyOpForSession(expectedSessionId, {
       kind: "endpoint_update",
       workflow_id: workflow.id,
       endpoint_id: endpoint.id,
@@ -74,9 +84,10 @@ export function createWorkflowTopologyController(deps: WorkflowTopologyControlle
     endpointRef: string,
     maxInstances: number,
   ) => {
-    const workflow = await resolveWorkflow(workflowRef)
+    const expectedSessionId = deps.sessionId()
+    const workflow = await resolveWorkflow(expectedSessionId, workflowRef)
     const endpoint = resolveWorkflowEndpoint(workflow, endpointRef)
-    const payload = await deps.applyWorkflowDesignOp({
+    const payload = await applyOpForSession(expectedSessionId, {
       kind: "endpoint_update",
       workflow_id: workflow.id,
       endpoint_id: endpoint.id,
@@ -90,9 +101,10 @@ export function createWorkflowTopologyController(deps: WorkflowTopologyControlle
     workflowRef: string,
     endpointRef: string,
   ) => {
-    const workflow = await resolveWorkflow(workflowRef)
+    const expectedSessionId = deps.sessionId()
+    const workflow = await resolveWorkflow(expectedSessionId, workflowRef)
     const endpoint = resolveWorkflowEndpoint(workflow, endpointRef)
-    const payload = await deps.applyWorkflowDesignOp({
+    const payload = await applyOpForSession(expectedSessionId, {
       kind: "endpoint_remove",
       workflow_id: workflow.id,
       endpoint_id: endpoint.id,
@@ -101,12 +113,13 @@ export function createWorkflowTopologyController(deps: WorkflowTopologyControlle
   }
 
   const addWorkflowNode = async (workflowRef: string, agentId: string) => {
-    const workflow = await resolveWorkflow(workflowRef)
+    const expectedSessionId = deps.sessionId()
+    const workflow = await resolveWorkflow(expectedSessionId, workflowRef)
     if (workflow.nodes?.some((node) => node.agent_id === agentId)) {
       throw new Error(`workflow already has a node for agent ${agentId}`)
     }
     const nodeId = deps.createWorkflowDesignId("node")
-    const payload = await deps.applyWorkflowDesignOp({
+    const payload = await applyOpForSession(expectedSessionId, {
       kind: "node_add",
       workflow_id: workflow.id,
       node: { id: nodeId, agent_id: agentId },
@@ -116,9 +129,10 @@ export function createWorkflowTopologyController(deps: WorkflowTopologyControlle
   }
 
   const removeWorkflowNode = async (workflowRef: string, nodeId: string) => {
-    const workflow = await resolveWorkflow(workflowRef)
+    const expectedSessionId = deps.sessionId()
+    const workflow = await resolveWorkflow(expectedSessionId, workflowRef)
     const node = workflowNode(workflow, nodeId)
-    const payload = await deps.applyWorkflowDesignOp({
+    const payload = await applyOpForSession(expectedSessionId, {
       kind: "node_remove",
       workflow_id: workflow.id,
       node_id: node.id,
@@ -180,11 +194,12 @@ export function createWorkflowTopologyController(deps: WorkflowTopologyControlle
     toNodeId: string,
     handoffSchemaRef?: string | null,
   ) => {
-    const workflow = await resolveWorkflow(workflowRef)
+    const expectedSessionId = deps.sessionId()
+    const workflow = await resolveWorkflow(expectedSessionId, workflowRef)
     workflowNode(workflow, fromNodeId)
     workflowNode(workflow, toNodeId)
     const edgeId = deps.createWorkflowDesignId("edge")
-    const payload = await deps.applyWorkflowDesignOp({
+    const payload = await applyOpForSession(expectedSessionId, {
       kind: "edge_add",
       workflow_id: workflow.id,
       edge: {
@@ -199,9 +214,10 @@ export function createWorkflowTopologyController(deps: WorkflowTopologyControlle
   }
 
   const removeWorkflowEdge = async (workflowRef: string, edgeId: string) => {
-    const workflow = await resolveWorkflow(workflowRef)
+    const expectedSessionId = deps.sessionId()
+    const workflow = await resolveWorkflow(expectedSessionId, workflowRef)
     const edge = workflowEdge(workflow, edgeId)
-    const payload = await deps.applyWorkflowDesignOp({
+    const payload = await applyOpForSession(expectedSessionId, {
       kind: "edge_remove",
       workflow_id: workflow.id,
       edge_id: edge.id,
@@ -209,9 +225,13 @@ export function createWorkflowTopologyController(deps: WorkflowTopologyControlle
     return { edge, workflow: workflowFromSession(payload.session, workflow.id), session: payload.session }
   }
 
-  const resolveWorkflow = async (workflowRef: string): Promise<WorkflowDefinition> => {
-    const response = await deps.sendRequest(resolveWorkflowRequest(deps.sessionId(), workflowRef))
-    return expectVariant<{ workflow: WorkflowDefinition }>(response, "WorkflowResolved").workflow
+  const resolveWorkflow = async (sessionId: string, workflowRef: string): Promise<WorkflowDefinition> => {
+    const response = await deps.sendRequest(resolveWorkflowRequest(sessionId, workflowRef))
+    const workflow = expectVariant<{ workflow: WorkflowDefinition }>(response, "WorkflowResolved").workflow
+    if (!workflow || typeof workflow.id !== "string" || !workflow.id) {
+      throw new Error(`workflow resolve response did not include a valid workflow for ${workflowRef}`)
+    }
+    return workflow
   }
 
   const updateWorkflowNode = async (
@@ -219,9 +239,10 @@ export function createWorkflowTopologyController(deps: WorkflowTopologyControlle
     nodeId: string,
     patch: WorkflowDesignNodePatch,
   ) => {
-    const workflow = await resolveWorkflow(workflowRef)
+    const expectedSessionId = deps.sessionId()
+    const workflow = await resolveWorkflow(expectedSessionId, workflowRef)
     workflowNode(workflow, nodeId)
-    const payload = await deps.applyWorkflowDesignOp({
+    const payload = await applyOpForSession(expectedSessionId, {
       kind: "node_update",
       workflow_id: workflow.id,
       node_id: nodeId,
@@ -251,7 +272,8 @@ export function createWorkflowTopologyController(deps: WorkflowTopologyControlle
 }
 
 function workflowFromSession(session: RuntimeSession, workflowId: string): WorkflowDefinition {
-  const workflow = session.workflows?.find((candidate) => candidate.id === workflowId)
+  const workflows = Array.isArray(session?.workflows) ? session.workflows : []
+  const workflow = workflows.find((candidate) => candidate.id === workflowId)
   if (!workflow) throw new Error(`workflow design response did not include workflow ${workflowId}`)
   return workflow
 }

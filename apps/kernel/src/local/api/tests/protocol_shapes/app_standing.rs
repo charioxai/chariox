@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! GHA-5: the owner's standing permissions, the count on an installation and the preview rows of a confirmation card.
 use crate::local::*;
 use serde_json::json;
@@ -41,7 +43,7 @@ fn app_standing_contract_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "f3d8459790bc104db64adfd307e70bd97cb0f7f22e381fd0688af1d1ee84c65d"
+        "c9e4b1f6bb5867265a16f30d301328e57656322b56dfcfee88e459ad32e724c2"
     );
     // The closed classes: nothing for a force push, a default branch or a grant; and no field that names a value.
     for forged in [

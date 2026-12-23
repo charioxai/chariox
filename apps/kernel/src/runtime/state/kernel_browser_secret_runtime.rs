@@ -291,7 +291,7 @@ impl KernelRuntimeState {
             .profile_keys()
             .map_err(host_error)?
         {
-            let _barrier = protection.barrier(&scope)?.write_owned().await;
+            let _barrier = self.kernel_browser_exclusive(&scope).await?;
             if protection.uses_vault_key(&scope, key)? {
                 protection.forget(&scope)?;
             }
@@ -414,7 +414,7 @@ impl KernelRuntimeState {
             None => service,
         };
         check_authority()?;
-        let _barrier = protection.barrier(&scope)?.write_owned().await;
+        let _barrier = self.kernel_browser_exclusive(&scope).await?;
         check_authority()?;
         let current = self.owned.agent_store.get_agent(agent.id())?;
         if current.session_id() != session || current.owner_user_id() != agent.owner_user_id() {
@@ -550,7 +550,7 @@ impl KernelRuntimeState {
             Some(approval) => service.with_vault_use_approval(approval),
             None => service,
         };
-        let _barrier = protection.barrier(&scope)?.write_owned().await;
+        let _barrier = self.kernel_browser_exclusive(&scope).await?;
         if protection.revision(&scope)? != epoch {
             return Err(host_error(
                 "The page protection changed. Focus the field and try again.".into(),

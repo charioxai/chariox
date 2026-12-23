@@ -49,7 +49,7 @@ export function transcriptEntryIsRenderable(entry: TranscriptRoleEntry): boolean
 export function stripTranscriptDisplayOnlyEntries<TEntry extends TranscriptRoleEntry>(
   entries: readonly TEntry[],
 ): TEntry[] {
-  return entries.filter(transcriptEntryIsRenderable)
+  return Array.isArray(entries) ? entries.filter(transcriptEntryIsRenderable) : []
 }
 
 export function transcriptEntryIsBlobCollapsible(entry: TranscriptTurnDisplayEntry): boolean {
@@ -71,6 +71,7 @@ export function transcriptEntryIsBlobCollapsible(entry: TranscriptTurnDisplayEnt
 export function transcriptTurnFinalAssistantEntry<TEntry extends TranscriptTurnDisplayEntry>(
   turnEntries: readonly TEntry[],
 ): TEntry | null {
+  if (!Array.isArray(turnEntries)) return null
   return [...turnEntries].reverse().find((entry) => entry.role === "assistant") ?? null
 }
 
@@ -78,6 +79,7 @@ export function transcriptTurnHasCollapsibleBody<TEntry extends TranscriptTurnDi
   turnEntries: readonly TEntry[],
   finalSummaryId: number,
 ): boolean {
+  if (!Array.isArray(turnEntries)) return false
   return turnEntries.some((entry) => entry.role !== "user" && entry.id !== finalSummaryId)
 }
 
@@ -85,8 +87,9 @@ export function transcriptTurnIsCollapsible<TEntry extends TranscriptTurnDisplay
   turnEntries: readonly TEntry[],
   activeTurnId: number | null | undefined = null,
 ): boolean {
+  if (!Array.isArray(turnEntries)) return false
   const finalSummary = transcriptTurnFinalAssistantEntry(turnEntries)
-  const turnId = turnEntries.find((entry) => typeof entry.turnId === "number")?.turnId
+  const turnId = turnEntries.find((entry) => typeof entry.turnId === "number" && Number.isFinite(entry.turnId))?.turnId
   return Boolean(finalSummary)
     && turnId !== activeTurnId
     && transcriptTurnHasCollapsibleBody(turnEntries, finalSummary!.id)
@@ -121,9 +124,9 @@ export function transcriptEntryLineageKeys(entry: TranscriptLineageEntry): strin
     ].join(":"))
   }
 
-  const text = entry.text.trim()
+  const text = typeof entry.text === "string" ? entry.text.trim() : ""
   const turnIdentity = transcriptTurnLineageIdentity(entry)
-  if (typeof entry.turnId === "number") {
+  if (typeof entry.turnId === "number" && Number.isFinite(entry.turnId)) {
     keys.push([
       "turn",
       source,
@@ -158,7 +161,7 @@ export function transcriptEntryDeduplicationKeys(entry: TranscriptLineageEntry):
     ].join(":"))
   }
 
-  const text = entry.text.trim()
+  const text = typeof entry.text === "string" ? entry.text.trim() : ""
   const turnIdentity = transcriptTurnLineageIdentity(entry)
   if (text) {
     keys.push([
@@ -207,9 +210,11 @@ export function prependTranscriptEntriesWithoutDuplicateRenderableLineage<TEntry
   olderEntries: readonly TEntry[],
   currentEntries: readonly TEntry[],
 ): TEntry[] {
-  const admittedRenderableEntries = renderableEntries(currentEntries)
+  const safeOlder = Array.isArray(olderEntries) ? olderEntries : []
+  const safeCurrent = Array.isArray(currentEntries) ? currentEntries : []
+  const admittedRenderableEntries = renderableEntries(safeCurrent)
   const prepend: TEntry[] = []
-  for (const entry of olderEntries) {
+  for (const entry of safeOlder) {
     if (transcriptEntryIsRenderable(entry)) {
       if (admittedRenderableEntries.some((admittedEntry) => transcriptEntriesShareLineageKeys(
         admittedEntry,
@@ -222,7 +227,7 @@ export function prependTranscriptEntriesWithoutDuplicateRenderableLineage<TEntry
     }
     prepend.push(entry)
   }
-  return [...prepend, ...currentEntries]
+  return [...prepend, ...safeCurrent]
 }
 
 function renderableEntriesLineageKeys<TEntry extends TranscriptLineageEntry>(

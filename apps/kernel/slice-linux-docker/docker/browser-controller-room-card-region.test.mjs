@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { roomCardRegion, releaseRoomCardRegion, disposeRoomCardRegions } from './browser-controller-room-card-region.mjs';
-import { BrowserControllerError } from './browser-controller-cdp.mjs';
+import { BrowserCdpClient, BrowserControllerError, CdpConnection } from './browser-controller-cdp.mjs';
 
 const scope = 'home-room';
 const key = `${scope}\0card`;
@@ -247,5 +247,100 @@ test('late rejected initialization cannot erase a replacement owner or a newer a
     assert.deepEqual(await load(),{released:true});
     assert.equal(browser.reads,0);
     disposeRoomCardRegions(browser);
+  });
+});
+
+test('Row 1449: roomCardRegion cancels in-flight BrowserCdpClient.snapshot on AbortSignal (including attached iframe with delayed detach) and save() removes orphaned tmp file', async () => {
+  await withRegistry(async state_path => {
+    // Real BrowserCdpClient + CdpConnection with an attached isolated iframe,
+    // a deliberately delayed DOMSnapshot.captureSnapshot reply, and a delayed Target.detachFromTarget reply.
+    const listeners = new Map();
+    let heldSnapshotId = null;
+    let heldDetachId = null;
+    const detachSent = Promise.withResolvers();
+    const snapshotReached = Promise.withResolvers();
+    const reply = (id, result) => {
+      const data = JSON.stringify({ id, result });
+      for (const fn of listeners.get('message') ?? []) fn({ data });
+    };
+    const socket = {
+      readyState: 1,
+      addEventListener(type, fn) {
+        const set = listeners.get(type) ?? new Set();
+        set.add(fn);
+        listeners.set(type, set);
+      },
+      send(raw) {
+        const msg = JSON.parse(raw);
+        queueMicrotask(() => {
+          if (msg.method === 'Target.getTargets') {
+            return reply(msg.id, {
+              targetInfos: [
+                { targetId: 't1', type: 'page', url: 'https://example.com' },
+                { targetId: 'iframe-1', type: 'iframe', parentFrameId: 'f1', url: 'https://frame.example' },
+              ],
+            });
+          }
+          if (msg.method === 'Target.attachToTarget') return reply(msg.id, { sessionId: 'iframe-sess-1' });
+          if (msg.method === 'Page.getFrameTree') {
+            if (msg.sessionId === 'iframe-sess-1') {
+              return reply(msg.id, { frameTree: { frame: { id: 'iframe-1', loaderId: 'iframe-d1', url: 'https://frame.example' } } });
+            }
+            return reply(msg.id, {
+              frameTree: {
+                frame: { id: 'f1', loaderId: 'd1', url: 'https://example.com' },
+                childFrames: [{ frame: { id: 'iframe-1', parentId: 'f1', loaderId: 'iframe-d1', url: 'https://frame.example' } }],
+              },
+            });
+          }
+          if (msg.method === 'DOMSnapshot.captureSnapshot') { heldSnapshotId = msg.id; snapshotReached.resolve(); return; }
+          if (msg.method === 'Accessibility.getFullAXTree') return;
+          if (msg.method === 'Target.detachFromTarget') { heldDetachId = msg.id; detachSent.resolve(msg.params?.sessionId); return; }
+          reply(msg.id, {});
+        });
+      },
+      close() { this.readyState = 3; },
+    };
+    const connection = new CdpConnection(socket, 5000);
+    const browser = new BrowserCdpClient({
+      connectionFactory: async () => connection,
+      requestTimeoutMs: 5000,
+    });
+    browser.connection = connection;
+    browser.sessionsByTarget.set('t1', 'sess-1');
+
+    const controller = new AbortController();
+    const started = performance.now();
+    const pending = roomCardRegion(browser, {
+      session_id: 'room-sig',
+      state_path,
+      target_id: 't1',
+      document_id: 'd1',
+      request: { card_id: 'c1', tab_id: 'tab-1', node_ref: 'backend:1' },
+    }, { signal: controller.signal });
+
+    await snapshotReached.promise;
+    controller.abort();
+    await assert.rejects(pending, error => error.code === 'browser_action_cancelled');
+    assert.ok(performance.now() - started < 1000, 'cancellation must abort promptly without waiting for 5s snapshot or iframe detach timeouts');
+    assert.equal(await detachSent.promise, 'iframe-sess-1', 'iframe detach must still be sent in background');
+    assert.equal(browser.snapshotStateByTarget.has('t1'), false, 'aborted snapshot must roll back snapshotStateByTarget');
+    assert.equal(connection.isOpen(), true, 'cancelling a snapshot must keep the shared CDP connection open');
+    // Late replies for both the cancelled snapshot and the delayed iframe detach settle cleanly.
+    reply(heldSnapshotId, { documents: [], strings: [] });
+    reply(heldDetachId, {});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(connection.pending.size, 0, 'all pending CDP requests must settle cleanly');
+    await connection.close();
+
+    const saveBrowser = noDomBrowser();
+    await releaseRoomCardRegion(saveBrowser, { ...retained(), state_path });
+    const registryPath = roomFile(state_path);
+    await rm(registryPath, { force: true });
+    await mkdir(registryPath);
+    await assert.rejects(saveBrowser.roomCardRegionHost.save());
+    const leftover = (await readdir(path.dirname(state_path))).filter(name => name.endsWith('.tmp'));
+    assert.deepEqual(leftover, [], 'failed save() must unlink temporary file instead of leaking .tmp files');
+    disposeRoomCardRegions(saveBrowser);
   });
 });

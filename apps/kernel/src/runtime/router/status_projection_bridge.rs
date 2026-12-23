@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::CommandRouter;
 use crate::error::DaemonError;
 use crate::runtime::daemon_health_projection::DaemonHealthProjectionInput;
+#[cfg(test)]
 use crate::runtime::projection::DaemonHealthProjection;
 use crate::runtime::room_list_control::projected_room_list_snapshot;
 
@@ -28,7 +29,7 @@ impl CommandRouter {
         .await
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn daemon_health_projection(
         &self,
         last_event_id: u64,

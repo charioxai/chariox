@@ -1,8 +1,9 @@
 //! Row 868: what the start of an agent's turn ends of its waits, whoever started the turn.
 //!
-//! - A declared wait (`chariox.events.timer` with `declare`) says the agent waits on something the
-//!   kernel cannot see. Any next turn means the agent is working again: the wait is over, and its
-//!   overdue check-in will not come.
+//! - A declared wait (`chariox.events.timer` with `declare`) or a kernel-armed stated-wait
+//!   backstop timer (`kernel_origin: "stated_wait_backstop"`) covers the idle interval after an
+//!   earlier turn. Any next turn means the agent is working again: the wait is over, so the timer
+//!   is settled immediately instead of keeping the agent showing as waiting until it fires.
 //! - A command below a provider that reports its own background tasks (Claude) is the provider's
 //!   to wake for. When the provider starts the agent's turn itself after such a command ended, the
 //!   kernel's wake for it is settled unseen, so the agent never gets a second turn for one end.
@@ -42,7 +43,8 @@ impl KernelRuntimeState {
             })
         };
         self.end_waits(room, &wakes, |wake| {
-            (is_declared(wake) && !of_this_turn(wake))
+            ((is_declared(wake) || super::stranded_agent::is_kernel_backstop(wake))
+                && !of_this_turn(wake))
                 || (prompt.is_none() && provider_reported_end(wake))
         });
     }

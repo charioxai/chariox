@@ -3,6 +3,12 @@ use super::wake_driver::Cancel;
 use super::*;
 use crate::durable_state::agent_lifecycle::{AgentWake, Operation, Outcome};
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once on the deadline cancellation thread just before retiring wakes/cancelling tasks.
+    pub(super) static BEFORE_DEADLINE_TASK_CANCEL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
 impl KernelRuntimeOwnedState {
     /// Best-effort: a wake-ledger failure is reported but never blocks Room
     /// or agent teardown, and watched processes are stopped regardless.
@@ -18,6 +24,12 @@ impl KernelRuntimeOwnedState {
         room: &str,
         agent: &str,
     ) -> Result<(), DaemonError> {
+        #[cfg(test)]
+        BEFORE_DEADLINE_TASK_CANCEL.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         self.retire_owned_agent_wakes(room, Some(agent), true)
     }
 
@@ -29,12 +41,19 @@ impl KernelRuntimeOwnedState {
     ) -> Result<(), DaemonError> {
         let store = &self.durable_state_store;
         let mut retire_error = None;
-        match store.agent_lifecycle(Operation::RetireWakes {
+        let retire = Operation::RetireWakes {
             room: room.into(),
             agent: agent.map(str::to_owned),
             now: crate::session::unix_epoch_ms(),
             deadline,
-        }) {
+        };
+        // Deadline retirement cancels tasks in the same transaction. Serialize just
+        // that write with queued activation, before stopping any external drivers.
+        let result = match (deadline, agent) {
+            (true, Some(agent)) => self.commit_task_cancellation(room, agent, retire),
+            _ => store.agent_lifecycle(retire),
+        };
+        match result {
             // Timers are settled; a driver-held source is stopped physically
             // and settled once its driver has stopped it. Watched processes
             // settle on their supervised exit below.

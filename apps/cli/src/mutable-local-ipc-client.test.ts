@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createECDH } from "node:crypto"
 
-import { LocalIpcClient, RelayClientIdentity } from "./ipc.js"
+import { LocalIpcClient } from "./ipc.js"
+import { createTestRelayIdentity } from "./relay-identity.test-support.js"
 import { createCliCommandActionComposition } from "./cli-command-action-composition.js"
 import {
   beginMutableLocalIpcClientPivot,
@@ -41,9 +41,7 @@ test("command composition starts with the mutable local client used by the app",
 })
 
 test("relay identity and transport follow a client pivot and rollback", async () => {
-  const keys = createECDH("prime256v1")
-  keys.generateKeys()
-  const identity = new RelayClientIdentity(keys.getPrivateKey())
+  const identity = createTestRelayIdentity()
   const source = new LocalIpcClient("ws://127.0.0.1:1")
   const target = new LocalIpcClient("wss://relay.example.test", {
     relayAuthToken: "synthetic-test-token",

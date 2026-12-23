@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { HOTKEY_TOGGLE_LABEL, isHotkeysToggleEvent, shouldCycleFocusOnTabEvent, shouldHandleWaitingRoomKeyEvent } from "./hotkeys.js"
+import { HOTKEY_TOGGLE_LABEL, isHotkeysToggleEvent, shouldCycleFocusOnTabEvent, shouldHandleRoomListKeyEvent } from "./hotkeys.js"
 
 test("isHotkeysToggleEvent matches Ctrl+T", () => {
   assert.equal(isHotkeysToggleEvent({ name: "t", ctrl: true }, "linux"), true)
@@ -50,8 +50,8 @@ test("shouldCycleFocusOnTabEvent suppresses Tab focus cycling while command cent
   }), true)
 })
 
-test("shouldHandleWaitingRoomKeyEvent yields to prompt-owned command input", () => {
-  assert.equal(shouldHandleWaitingRoomKeyEvent({ name: "enter" }, {
+test("shouldHandleRoomListKeyEvent yields to prompt-owned command input", () => {
+  assert.equal(shouldHandleRoomListKeyEvent({ name: "enter" }, {
     attached: false,
     hotkeysOpen: false,
     promptFocused: true,
@@ -59,7 +59,7 @@ test("shouldHandleWaitingRoomKeyEvent yields to prompt-owned command input", () 
     commandCenterQuery: "/cloud status",
   }), false)
 
-  assert.equal(shouldHandleWaitingRoomKeyEvent({ name: "enter" }, {
+  assert.equal(shouldHandleRoomListKeyEvent({ name: "enter" }, {
     attached: false,
     hotkeysOpen: false,
     promptFocused: true,
@@ -67,11 +67,14 @@ test("shouldHandleWaitingRoomKeyEvent yields to prompt-owned command input", () 
     commandCenterQuery: "/cloud status",
   }), false)
 
-  assert.equal(shouldHandleWaitingRoomKeyEvent({ name: "enter" }, {
-    attached: false,
-    hotkeysOpen: false,
-    promptFocused: false,
-    commandCenterOpen: false,
-    commandCenterQuery: "",
-  }), true)
+  // A release reaches the room list too: it ends the held-arrow state there.
+  for (const event of [{ name: "enter" }, { name: "enter", eventType: "release" }]) {
+    assert.equal(shouldHandleRoomListKeyEvent(event, {
+      attached: false,
+      hotkeysOpen: false,
+      promptFocused: false,
+      commandCenterOpen: false,
+      commandCenterQuery: "",
+    }), true)
+  }
 })

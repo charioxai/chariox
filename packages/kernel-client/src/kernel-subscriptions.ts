@@ -34,7 +34,7 @@ export function createKernelSessionSubscriptionStart(input: {
     input.previous?.scope === "session"
       && input.previous.sessionId === input.sessionId
       && input.previous.attachmentId === input.attachmentId
-      ? input.lastReceivedEventId
+      ? validResumeEventId(input.lastReceivedEventId)
       : null
   return {
     subscription: {
@@ -58,7 +58,7 @@ export function createRoomListSubscriptionStart(input: {
   readonly heartbeatIntervalMs?: number | undefined
 }): KernelSubscriptionStart {
   const resumeFromEventId =
-    input.previous?.scope === "room_list" ? input.lastReceivedEventId : null
+    input.previous?.scope === "room_list" ? validResumeEventId(input.lastReceivedEventId) : null
   return {
     subscription: {
       sessionId: ROOM_LIST_SUBSCRIPTION_ID,
@@ -74,8 +74,14 @@ export function createRoomListSubscriptionStart(input: {
   }
 }
 
+function validResumeEventId(value: number | null): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
 function heartbeatField(heartbeatIntervalMs: number | undefined): { heartbeatIntervalMs?: number } {
-  return heartbeatIntervalMs === undefined ? {} : { heartbeatIntervalMs }
+  return typeof heartbeatIntervalMs === "number" && Number.isFinite(heartbeatIntervalMs) && heartbeatIntervalMs > 0
+    ? { heartbeatIntervalMs }
+    : {}
 }
 
 export function kernelSubscriptionScopeValue(subscription: KernelSubscriptionState): string | undefined {

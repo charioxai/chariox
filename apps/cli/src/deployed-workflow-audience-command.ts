@@ -45,6 +45,7 @@ export async function executeDeploymentAudienceCommand(
 ): Promise<DeploymentAudienceCommandOutput> {
   const action = argv[0] ?? "show"
   if (action === "show" || action === "status") {
+    if (argv.length > 3) throw new Error(deploymentAudienceUsage)
     const projectId = requiredArg(argv[1], deploymentAudienceUsage)
     const environmentId = requiredArg(argv[2], deploymentAudienceUsage)
     const result = await getDeploymentAudience(profile, projectId, environmentId)
@@ -82,6 +83,8 @@ export async function executeDeploymentAudienceCommand(
     return executeAudienceWebhookCommand(profile, argv.slice(1))
   }
   if ((action === "invite" && argv[1] === "accept") || action === "accept") {
+    const expectedLength = action === "accept" ? 2 : 3
+    if (argv.length > expectedLength) throw new Error(deploymentAudienceUsage)
     const token = requiredArg(action === "accept" ? argv[1] : argv[2], deploymentAudienceUsage)
     const result = await acceptDeploymentAudienceInvitation(profile, token)
     return {
@@ -175,6 +178,7 @@ async function executeAudienceGrantCommand(
     }
   }
   if (action === "revoke") {
+    if (argv.length > 4) throw new Error(deploymentAudienceUsage)
     const projectId = requiredArg(argv[1], deploymentAudienceUsage)
     const environmentId = requiredArg(argv[2], deploymentAudienceUsage)
     const grantId = requiredArg(argv[3], deploymentAudienceUsage)
@@ -211,6 +215,7 @@ async function executeAudienceApiKeyCommand(
     }
   }
   if (action === "revoke") {
+    if (argv.length > 4) throw new Error(deploymentAudienceUsage)
     const projectId = requiredArg(argv[1], deploymentAudienceUsage)
     const environmentId = requiredArg(argv[2], deploymentAudienceUsage)
     const apiKeyId = requiredArg(argv[3], deploymentAudienceUsage)
@@ -289,6 +294,7 @@ async function revokeMachineCredential(
   argv: readonly string[],
   label: string,
 ): Promise<DeploymentAudienceCommandOutput> {
+  if (argv.length > 4) throw new Error(deploymentAudienceUsage)
   const projectId = requiredArg(argv[1], deploymentAudienceUsage)
   const environmentId = requiredArg(argv[2], deploymentAudienceUsage)
   const credentialId = requiredArg(argv[3], deploymentAudienceUsage)
@@ -363,6 +369,7 @@ function parseWebhookOptions(argv: readonly string[]): {
     if (option === "--roles") {
       roles = parseRoles(requiredArg(argv[++index], deploymentAudienceUsage))
     } else if (option === "--replay-seconds") {
+      if (replayWindowSeconds !== undefined) throw new Error(deploymentAudienceUsage)
       const value = Number(requiredArg(argv[++index], deploymentAudienceUsage))
       if (!Number.isSafeInteger(value) || value < 30 || value > 900) {
         throw new Error("--replay-seconds must be an integer between 30 and 900")
@@ -385,6 +392,8 @@ function parseWebhookOptions(argv: readonly string[]): {
   }
 }
 
+const PRIVATE_JWK_FIELDS = ["d", "k", "p", "q", "dp", "dq", "qi", "oth"] as const
+
 function parseJwks(value: string): readonly DeploymentAudienceJsonWebKey[] {
   let parsed: unknown
   try {
@@ -399,6 +408,18 @@ function parseJwks(value: string): readonly DeploymentAudienceJsonWebKey[] {
       : null
   if (!keys || keys.length === 0 || keys.length > 10) {
     throw new Error("JWT JWKS must contain between one and ten public keys")
+  }
+  for (const key of keys) {
+    if (!key || typeof key !== "object" || Array.isArray(key)) {
+      throw new Error("JWT JWKS entries must be JSON objects")
+    }
+    const record = key as Record<string, unknown>
+    if (typeof record.kty !== "string" || !record.kty.trim()) {
+      throw new Error("JWT JWKS entries must specify a key type (kty)")
+    }
+    if (PRIVATE_JWK_FIELDS.some((field) => Object.prototype.hasOwnProperty.call(record, field))) {
+      throw new Error("JWT JWKS must contain public keys only")
+    }
   }
   return keys as readonly DeploymentAudienceJsonWebKey[]
 }

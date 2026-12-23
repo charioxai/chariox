@@ -307,17 +307,26 @@ async fn assistants(
             if make_default || runtime_state.default_assistant().is_none() {
                 runtime_state.set_default_assistant(&assistant).await?;
             }
-            Result_::Created {
-                assistant: assistant_by_id(&runtime_state, &assistant)?,
-            }
+            let assistant = assistant_by_id(&runtime_state, &assistant)?;
+            runtime_state.spawn_assistant_provider_prewarm(
+                &assistant.thread.session_id,
+                &assistant.thread.agent_id,
+            );
+            Result_::Created { assistant }
         }
         Request::EnsureDefault { choices } => {
             let _default = crate::runtime::state::DEFAULT_ASSISTANT.lock().await;
             match runtime_state.default_assistant() {
-                Some(assistant) => Result_::Ensured {
-                    assistant,
-                    created: false,
-                },
+                Some(assistant) => {
+                    runtime_state.spawn_assistant_provider_prewarm(
+                        &assistant.thread.session_id,
+                        &assistant.thread.agent_id,
+                    );
+                    Result_::Ensured {
+                        assistant,
+                        created: false,
+                    }
+                }
                 None => {
                     let assistant = create_assistant(
                         session_runtime,
@@ -329,8 +338,13 @@ async fn assistants(
                     )
                     .await?;
                     runtime_state.set_default_assistant(&assistant).await?;
+                    let assistant = assistant_by_id(&runtime_state, &assistant)?;
+                    runtime_state.spawn_assistant_provider_prewarm(
+                        &assistant.thread.session_id,
+                        &assistant.thread.agent_id,
+                    );
                     Result_::Ensured {
-                        assistant: assistant_by_id(&runtime_state, &assistant)?,
+                        assistant,
                         created: true,
                     }
                 }

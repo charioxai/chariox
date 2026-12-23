@@ -211,8 +211,15 @@ function inferFenceLanguage(code: string): string {
 }
 
 function findLinkOpen(tokens: Token[], closeIndex: number): Token | null {
+  let depth = 0
   for (let index = closeIndex - 1; index >= 0; index -= 1) {
-    if (tokens[index]!.type === "link_open") return tokens[index]!
+    const token = tokens[index]!
+    if (token.type === "link_close") {
+      depth += 1
+    } else if (token.type === "link_open") {
+      if (depth === 0) return token
+      depth -= 1
+    }
   }
   return null
 }
@@ -234,8 +241,12 @@ function visualizeLineRule(state: StateBlock, startLine: number, _endLine: numbe
 }
 
 function visualizePagePath(json: string): string | null {
-  let path: unknown
-  try { path = (JSON.parse(json) as { path?: unknown }).path } catch { return null }
+  let parsed: unknown
+  try { parsed = JSON.parse(json) } catch { return null }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Object.hasOwn(parsed, "path")) {
+    return null
+  }
+  const path = (parsed as { path?: unknown }).path
   return typeof path === "string" && path.trim() ? path.trim() : null
 }
 

@@ -7,16 +7,16 @@ import {
   sliceProviderAuthCoverage,
 } from "@chariox/kernel-client/slice-format"
 import { formatWaitingRoomSliceLabel } from "./waiting-room-slices.js"
-import type { WaitingRoomRemoteState, WaitingRoomRow, WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListRemoteState, RoomListRow, RoomListState } from "./room-list-types.js"
 
 export function waitingRoomSliceRows(
-  state: Pick<WaitingRoomState, "focus" | "sliceIndex">,
-  remote: Pick<WaitingRoomRemoteState, "inventoryStatus" | "loadingFrame" | "slices">,
+  state: Pick<RoomListState, "focus" | "sliceIndex">,
+  remote: Pick<RoomListRemoteState, "inventoryStatus" | "loadingFrame" | "slices">,
   titleWidth: number,
-): WaitingRoomRow[] {
+): RoomListRow[] {
   const slices = waitingRoomAllSlices(remote)
   const inventoryLoading = remote.inventoryStatus === "loading"
-  const rows: WaitingRoomRow[] = [{
+  const rows: RoomListRow[] = [{
     id: "slices-header",
     title: "Slices",
     value: inventoryLoading && slices.length === 0
@@ -59,13 +59,13 @@ export function waitingRoomSliceRows(
   return rows
 }
 
-export function waitingRoomAllSlices(remote: Pick<WaitingRoomRemoteState, "slices">): SliceRecord[] {
+export function waitingRoomAllSlices(remote: Pick<RoomListRemoteState, "slices">): SliceRecord[] {
   return (remote.slices ?? [])
     .slice()
     .sort((left, right) => formatWaitingRoomSliceLabel(left).localeCompare(formatWaitingRoomSliceLabel(right)))
 }
 
-export function waitingRoomSliceTitleWidth(remote: Pick<WaitingRoomRemoteState, "slices">): number {
+export function waitingRoomSliceTitleWidth(remote: Pick<RoomListRemoteState, "slices">): number {
   return Math.max(
     "Slice Inventory".length,
     ...waitingRoomAllSlices(remote).map((slice) => formatWaitingRoomSliceLabel(slice).length),

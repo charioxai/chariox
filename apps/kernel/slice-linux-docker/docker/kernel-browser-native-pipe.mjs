@@ -8,16 +8,19 @@ export class NativePipe {
    const n=Math.min(bytes.length-at,this.buffer.length-this.offset);bytes.copy(this.buffer,this.offset,at,at+n);this.offset+=n;at+=n;
    if(this.offset!==this.buffer.length)continue;
    if(this.stage==='length'){
-    const size=this.buffer.readUInt32BE(0);if(size<1||size>8192)throw Error('MD-DISPLAY: native header bound');this.buffer=Buffer.alloc(size);this.stage='header';
+    const size=this.buffer.readUInt32BE(0);if(size<1||size>8192)throw Error('MD-DISPLAY: native header bound');this.buffer=Buffer.alloc(size);this.stage='header';this.offset=0;
    }else if(this.stage==='header'){
-    const header=JSON.parse(this.buffer);this.validate(header);
+    const header=JSON.parse(this.buffer);
+    if(!header||typeof header!=='object'||Array.isArray(header))throw Error('MD-DISPLAY: native header bound');
+    this.validate(header);
     const limit=header.reply===undefined?2560*1600*4:nativeExactReplyLimit;
     if(!Number.isSafeInteger(header.length)||header.length<1||header.length>limit)throw Error('MD-DISPLAY: native frame bound');
-    this.header=header;this.buffer=Buffer.allocUnsafe(header.length);this.stage='pixels';
+    this.header=header;this.buffer=Buffer.allocUnsafe(header.length);this.stage='pixels';this.offset=0;
    }else{
-    this.frame(this.header,this.buffer);this.header=null;this.buffer=Buffer.alloc(4);this.stage='length';
+    const header=this.header,payload=this.buffer;
+    this.header=null;this.buffer=Buffer.alloc(4);this.stage='length';this.offset=0;
+    this.frame(header,payload);
    }
-   this.offset=0;
   }
  }
 }
@@ -47,12 +50,12 @@ class RasterBands {
 export class NativeRaster {
  apply(header,pixels){
   const {width,height,serial,length,patch}=header;
-  if(![width,height,serial,length].every(Number.isSafeInteger)||width<1||width>2560||height<1||height>2560||width*height>2560*1600||serial<1||length!==pixels.length)throw Error('MD-DISPLAY: raster bound');
+  if(!Buffer.isBuffer(pixels)||![width,height,serial,length].every(Number.isSafeInteger)||width<1||width>2560||height<1||height>2560||width*height>2560*1600||serial<1||length!==pixels.length)throw Error('MD-DISPLAY: raster bound');
   if(patch){
    if(!Array.isArray(patch)||patch.length!==4||!patch.every(Number.isSafeInteger))throw Error('MD-DISPLAY: patch shape');
    const [left,top,right,bottom]=patch;
    if(left<0||top<0||right<=left||bottom<=top||right>width||bottom>height||length!==(right-left)*(bottom-top)*4)throw Error('MD-DISPLAY: patch bounds');
-   if(!this.previous||this.previous.width!==width||this.previous.height!==height||this.previous.serial!==header.base_serial||serial!==header.base_serial+1)throw Error('MD-DISPLAY: raster base lost');
+   if(!Number.isSafeInteger(header.base_serial)||!this.previous||this.previous.width!==width||this.previous.height!==height||this.previous.serial!==header.base_serial||serial!==header.base_serial+1)throw Error('MD-DISPLAY: raster base lost');
   }else if(length!==width*height*4)throw Error('MD-DISPLAY: full raster bounds');
   // Copy only damaged 64-row bands; unchanged bands are shared immutably.
   // Exact tiles read their small regions directly. Motion materializes one

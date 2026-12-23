@@ -5,7 +5,7 @@ import { TextareaRenderable } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
 
 import { createWaitingRoomKeyController } from "./waiting-room-key-controller.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 
 // A fresh waiting room has no focused prompt. The renderer hands the textarea
 // every key of a terminal write before our raw stdin listener runs, so the
@@ -22,7 +22,7 @@ async function waitingRoom() {
     promptFocused: () => prompt.focused,
     commandCenterOpen: () => false,
     commandCenterQuery: () => prompt.plainText,
-    getWaitingRoomState: () => ({ focus: "new" }) as WaitingRoomState,
+    getWaitingRoomState: () => ({ focus: "new" }) as RoomListState,
     getSessions: () => [],
     getProviderCatalog: () => testProviderCatalog(),
     getRemoteState: () => ({}),

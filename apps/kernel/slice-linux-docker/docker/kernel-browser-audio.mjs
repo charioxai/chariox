@@ -1,6 +1,7 @@
 // Row 1347: per-tab remote browser audio hub (Opus frames captured via the
 // kernel's pinned tab-groups component extension, ref-counted per target).
 import { randomUUID } from "node:crypto";
+import { BrowserActionError } from "./browser-controller-actions.mjs";
 import { UserDomainRefusal } from "./kernel-browser-refusal.mjs";
 
 export const AUDIO_CODEC = "opus";
@@ -12,6 +13,7 @@ export const MAX_AUDIO_SUBSCRIPTIONS = 8;
 export const MAX_BUFFERED_AUDIO_FRAMES = 64;
 export const MAX_AUDIO_BATCH_FRAMES = 16;
 export const MAX_AUDIO_WAIT_MS = 10_000;
+export const AUDIO_SUBSCRIPTION_IDLE_MS = 30_000;
 const MAX_FRAME_BASE64_BYTES = 16_384;
 
 function validAudioFrame(event) {
@@ -28,11 +30,12 @@ function validAudioFrame(event) {
   const channels = Number.isSafeInteger(event.channels) && event.channels >= 1 && event.channels <= 2
     ? event.channels
     : AUDIO_CHANNELS;
+  if (event.codec !== undefined && event.codec !== AUDIO_CODEC) return null;
   return {
     seq,
     timestamp_us,
     duration_us,
-    codec: event.codec === AUDIO_CODEC ? AUDIO_CODEC : AUDIO_CODEC,
+    codec: AUDIO_CODEC,
     sample_rate_hz,
     channels,
     data_base64: event.data_base64,
@@ -40,9 +43,13 @@ function validAudioFrame(event) {
 }
 
 export class BrowserAudioHub {
-  constructor({ startCapture, stopCapture } = {}) {
+  constructor({ startCapture, stopCapture, idleTimeoutMs = AUDIO_SUBSCRIPTION_IDLE_MS, now = () => Date.now() } = {}) {
     this.startCapture = startCapture;
     this.stopCapture = stopCapture;
+    this.idleTimeoutMs = Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0
+      ? Number(idleTimeoutMs)
+      : AUDIO_SUBSCRIPTION_IDLE_MS;
+    this.now = typeof now === "function" ? now : () => Date.now();
     this.subscriptions = new Map(); // subscription_id -> entry
     this.byTarget = new Map(); // target_id -> { ids: Set<string>, starting: Promise|null, meta: object|null }
   }
@@ -60,20 +67,20 @@ export class BrowserAudioHub {
 
   async subscribe({ tab_id, target_id, generation }) {
     if (typeof tab_id !== "string" || !tab_id || typeof target_id !== "string" || !target_id || !Number.isSafeInteger(generation) || generation < 1) {
-      throw new UserDomainRefusal("invalid_request", "invalid browser audio subscription");
+      throw new BrowserActionError("invalid_request", "invalid browser audio subscription");
     }
     if (this.subscriptions.size >= MAX_AUDIO_SUBSCRIPTIONS) {
-      throw new UserDomainRefusal("browser_audio_limit", "too many browser audio subscriptions");
+      throw new BrowserActionError("browser_audio_limit", "too many browser audio subscriptions");
     }
     if (typeof this.startCapture !== "function") {
-      throw new UserDomainRefusal("browser_audio_unavailable", "browser audio capture unavailable");
+      throw new BrowserActionError("browser_audio_unavailable", "browser audio capture unavailable");
     }
 
     const subscription_id = `host-audio-${randomUUID()}`;
     let group = this.byTarget.get(target_id);
     const createdGroup = !group;
     if (!group) {
-      group = { ids: new Set(), starting: null, meta: null };
+      group = { ids: new Set(), starting: null, started: false, meta: null };
       this.byTarget.set(target_id, group);
     }
 
@@ -87,6 +94,7 @@ export class BrowserAudioHub {
       ended: false,
       reason: null,
       waiters: new Set(),
+      lastActivityAt: this.now(),
     };
     this.subscriptions.set(subscription_id, entry);
     group.ids.add(subscription_id);
@@ -95,7 +103,16 @@ export class BrowserAudioHub {
       if (createdGroup) {
         group.starting = Promise.resolve().then(() => this.startCapture(target_id));
       }
-      const meta = group.starting ? await group.starting : group.meta;
+      const starting = group.starting;
+      let meta = group.meta;
+      if (starting) {
+        try {
+          meta = await starting;
+          group.started = true;
+        } finally {
+          if (group.starting === starting) group.starting = null;
+        }
+      }
       // Guard against retirement/unsubscribe while startCapture was awaiting.
       if (!this.subscriptions.has(subscription_id) || entry.ended) {
         throw new UserDomainRefusal("stale_reference", "audio_subscription_closed");
@@ -118,9 +135,13 @@ export class BrowserAudioHub {
     } catch (error) {
       this.subscriptions.delete(subscription_id);
       group.ids.delete(subscription_id);
-      if (group.ids.size === 0 && this.byTarget.get(target_id) === group) {
-        this.byTarget.delete(target_id);
-        if (!createdGroup) {
+      const activeGroup = this.byTarget.get(target_id);
+      if (group.ids.size === 0) {
+        if (activeGroup === group && !group.starting) {
+          this.byTarget.delete(target_id);
+        }
+        if (group.started && (activeGroup === group || !activeGroup)) {
+          group.started = false;
           await Promise.resolve(this.stopCapture?.(target_id)).catch(() => {});
         }
       }
@@ -152,12 +173,13 @@ export class BrowserAudioHub {
 
   async next({ subscription_id, wait_ms = 5_000 } = {}, signal) {
     if (typeof subscription_id !== "string" || !subscription_id) {
-      throw new UserDomainRefusal("invalid_request", "missing audio subscription_id");
+      throw new BrowserActionError("invalid_request", "missing audio subscription_id");
     }
     const entry = this.subscriptions.get(subscription_id);
     if (!entry) {
       throw new UserDomainRefusal("stale_reference", "audio_subscription_closed");
     }
+    entry.lastActivityAt = this.now();
     const waitMs = Math.min(Math.max(Number.isFinite(Number(wait_ms)) ? Math.floor(Number(wait_ms)) : 0, 0), MAX_AUDIO_WAIT_MS);
     if (entry.frames.length === 0 && !entry.ended && waitMs > 0) {
       await new Promise((resolve, reject) => {
@@ -181,6 +203,7 @@ export class BrowserAudioHub {
       });
     }
     const frames = entry.frames.splice(0, MAX_AUDIO_BATCH_FRAMES);
+    entry.lastActivityAt = this.now();
     const dropped = entry.dropped;
     entry.dropped = 0;
     const ended = entry.ended && entry.frames.length === 0;
@@ -193,7 +216,7 @@ export class BrowserAudioHub {
 
   async unsubscribe(subscription_id) {
     const entry = this.subscriptions.get(subscription_id);
-    if (!entry) return false;
+    if (!entry) return { unsubscribed: false, tab_id: null };
     entry.ended = true;
     entry.reason ??= "unsubscribed";
     entry.frames.length = 0;
@@ -202,12 +225,15 @@ export class BrowserAudioHub {
     const group = this.byTarget.get(entry.target_id);
     if (group) {
       group.ids.delete(subscription_id);
-      if (group.ids.size === 0) {
+      if (group.ids.size === 0 && !group.starting) {
         this.byTarget.delete(entry.target_id);
-        await Promise.resolve(this.stopCapture?.(entry.target_id)).catch(() => {});
+        if (group.started) {
+          group.started = false;
+          await Promise.resolve(this.stopCapture?.(entry.target_id)).catch(() => {});
+        }
       }
     }
-    return true;
+    return { unsubscribed: true, tab_id: entry.tab_id };
   }
 
   retireTarget(target_id, reason = "tab_closed", { notifyStop = true } = {}) {
@@ -221,7 +247,8 @@ export class BrowserAudioHub {
       entry.reason ??= reason;
       this.wake(entry);
     }
-    if (!notifyStop) return Promise.resolve();
+    if (!notifyStop || !group.started) return Promise.resolve();
+    group.started = false;
     return Promise.resolve(this.stopCapture?.(target_id)).catch(() => {});
   }
 
@@ -233,6 +260,23 @@ export class BrowserAudioHub {
       entry.reason ??= reason;
       this.wake(entry);
     }
+  }
+
+  async reapIdle(now = this.now()) {
+    const staleIds = [];
+    for (const [id, entry] of this.subscriptions) {
+      if (entry.ended || entry.waiters.size > 0) continue;
+      if (now - entry.lastActivityAt >= this.idleTimeoutMs) {
+        staleIds.push(id);
+      }
+    }
+    for (const id of staleIds) {
+      const entry = this.subscriptions.get(id);
+      if (!entry || entry.ended || entry.waiters.size > 0) continue;
+      entry.reason ??= "idle_timeout";
+      await this.unsubscribe(id);
+    }
+    return staleIds.length;
   }
 
   wake(entry) {

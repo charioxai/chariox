@@ -1,8 +1,13 @@
 import type { TerminalTurnState } from "./runtime-state.js"
+
+function finiteTimestampOrZero(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0
+}
+
 export function terminalTurnIsCompleted(
   turn: TerminalTurnState,
 ): turn is TerminalTurnState & { readonly completedAtMs: number } {
-  return turn.completedAtMs !== undefined
+  return typeof turn.completedAtMs === "number" && Number.isFinite(turn.completedAtMs)
 }
 
 export function terminalTurnExpandedForDisplay(turn: TerminalTurnState): boolean {
@@ -10,9 +15,13 @@ export function terminalTurnExpandedForDisplay(turn: TerminalTurnState): boolean
 }
 
 export function terminalTurnCompletionSortValue(turn: TerminalTurnState): number {
-  return Math.max(turn.completedAtMs ?? 0, turn.lastEntryAtMs, turn.startedAtMs)
+  return Math.max(
+    finiteTimestampOrZero(turn.completedAtMs),
+    finiteTimestampOrZero(turn.lastEntryAtMs),
+    finiteTimestampOrZero(turn.startedAtMs),
+  )
 }
 
 export function hasTerminalTurnId(turnId: string | null | undefined): turnId is string {
-  return turnId !== undefined && turnId !== null
+  return typeof turnId === "string"
 }

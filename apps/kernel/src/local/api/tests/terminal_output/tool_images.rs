@@ -12,7 +12,11 @@ fn tool_result_images_survive_fanout_and_history_whole() {
         ))
         .expect("session should be created")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let run_id =

@@ -750,8 +750,7 @@ mod tests {
     };
     use chariox_relay::{
         auth::{
-            encode_scoped_hmac_token, RelayAction, RelayAuthVerifier, RelaySubjectKind,
-            RelayTokenClaims,
+            encode_test_token, RelayAction, RelayAuthVerifier, RelaySubjectKind, RelayTokenClaims,
         },
         RelayConfig, RelayServer,
     };
@@ -824,7 +823,7 @@ mod tests {
     }
     fn token(config: &DaemonConfig, secret: &str, user: &str) -> String {
         let now = crate::session::unix_epoch_ms();
-        encode_scoped_hmac_token(
+        encode_test_token(
             &RelayTokenClaims {
                 issuer: "fixture".into(),
                 subject: config.daemon_id.clone(),
@@ -1170,10 +1169,7 @@ mod tests {
         let secret = format!("fixture-{:032x}", rand::random::<u128>());
         let server = Arc::new(RelayServer::with_auth_verifier(
             relay_config,
-            RelayAuthVerifier::scoped_hmac(
-                BTreeMap::from([("fixture".into(), secret.clone())]),
-                None,
-            ),
+            RelayAuthVerifier::test_issuer("fixture", &secret, None),
         ));
         let listener = server.bind_listener().await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());

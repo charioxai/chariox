@@ -577,6 +577,9 @@ export type CharioxUserConfig = {
     default_ttl_minutes?: number
     max_ttl_minutes?: number
   }
+  browser?: {
+    h264?: boolean
+  }
   web_bot_auth?: {
     projects?: string[]
     signature_agent?: string

@@ -82,9 +82,18 @@ pub(super) fn acquire_choice(
 pub(super) struct OptionFilter {
     pub(super) query: Option<String>,
     pub(super) region: Option<String>,
+    pub(super) architecture: Option<String>,
     pub(super) min_vcpu: Option<u32>,
     pub(super) min_ram_gb: Option<u32>,
     pub(super) max_rate_per_minute_micros: Option<u64>,
+}
+
+fn normalize_architecture(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "aarch64" => "arm64".into(),
+        "amd64" => "x86_64".into(),
+        other => other.into(),
+    }
 }
 
 /// The options that match every part of `filter`, in the service's order.
@@ -99,21 +108,36 @@ pub(super) fn matching_options(
         .split_whitespace()
         .map(str::to_lowercase)
         .collect();
+    let wanted_architecture = filter
+        .architecture
+        .as_deref()
+        .map(normalize_architecture)
+        .filter(|arch| !arch.is_empty());
     options
         .into_iter()
         .filter(|option| {
             let text = format!(
-                "{} {} {}",
+                "{} {} {} {}",
                 option.class_id,
                 option.region,
+                option.architecture.as_deref().unwrap_or_default(),
                 option.note.as_deref().unwrap_or_default()
             )
             .to_lowercase();
+            let option_architecture = option
+                .architecture
+                .as_deref()
+                .map(normalize_architecture)
+                .filter(|arch| !arch.is_empty())
+                .unwrap_or_else(|| "x86_64".into());
             words.iter().all(|word| text.contains(word))
                 && filter
                     .region
                     .as_ref()
                     .is_none_or(|region| &option.region == region)
+                && wanted_architecture
+                    .as_ref()
+                    .is_none_or(|arch| &option_architecture == arch)
                 && filter.min_vcpu.is_none_or(|vcpu| option.vcpu >= vcpu)
                 && filter
                     .min_ram_gb

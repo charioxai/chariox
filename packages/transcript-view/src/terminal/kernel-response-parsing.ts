@@ -1,6 +1,14 @@
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value))
+}
+
+function ownField(value: unknown, field: string): unknown {
+  return isPlainRecord(value) && Object.hasOwn(value, field) ? value[field] : undefined
+}
+
 export function variantPayload<T>(value: Record<string, unknown>, variant: string): T | null {
-  const payload = value[variant]
-  return payload && typeof payload === "object" ? payload as T : null
+  const payload = ownField(value, variant)
+  return isPlainRecord(payload) ? payload as T : null
 }
 
 export function sessionStatePayload(value: Record<string, unknown>): Record<string, unknown> | null {
@@ -11,11 +19,16 @@ export function sessionStatePayload(value: Record<string, unknown>): Record<stri
     agent_activity_revision?: number | null
   }>(value, "SessionState")
   if (
-    !payload?.session
+    !payload
+    || !isPlainRecord(ownField(payload, "session"))
   ) {
     return null
   }
-  return mergeAgentActivityIntoSession({ ...payload.session, ...(payload.room_workflows ? { room_workflows: payload.room_workflows, room_workflows_fresh: true } : {}) }, payload.agent_activity, payload.agent_activity_revision)
+  return mergeAgentActivityIntoSession(
+    { ...payload.session, ...(payload.room_workflows ? { room_workflows: payload.room_workflows, room_workflows_fresh: true } : {}) },
+    ownField(payload, "agent_activity"),
+    ownField(payload, "agent_activity_revision"),
+  )
 }
 
 export function mergeAgentActivityIntoSession(
@@ -33,67 +46,42 @@ export function mergeAgentActivityIntoSession(
 }
 
 export function providerRunPayload(response: Record<string, unknown>): Record<string, unknown> | null {
-  const launched = variantPayload<{ provider_run?: Record<string, unknown> }>(
-    response,
+  for (const variant of [
     "ProviderRunLaunched",
-  )?.provider_run
-  if (launched) {
-    return launched
-  }
-  return variantPayload<{ provider_run?: Record<string, unknown> }>(
-    response,
     "ProviderRunLaunchAccepted",
-  )?.provider_run
-    ?? variantPayload<{ provider_run?: Record<string, unknown> }>(
-      response,
-      "ExternalProviderSessionImported",
-    )?.provider_run
-    ?? variantPayload<{ provider_run?: Record<string, unknown> }>(
-      response,
-      "ExternalProviderAgentImported",
-    )?.provider_run
-    ?? null
+    "ExternalProviderSessionImported",
+    "ExternalProviderAgentImported",
+  ]) {
+    const run = readRecordField(variantPayload<Record<string, unknown>>(response, variant), "provider_run")
+    if (run) {
+      return run
+    }
+  }
+  return null
 }
 
 export function readStringField(value: unknown, field: string): string | null {
-  if (!value || typeof value !== "object") {
-    return null
-  }
-  const candidate = (value as Record<string, unknown>)[field]
+  const candidate = ownField(value, field)
   return typeof candidate === "string" && candidate.length > 0 ? candidate : null
 }
 
 export function readRecordField(value: unknown, field: string): Record<string, unknown> | null {
-  if (!value || typeof value !== "object") {
-    return null
-  }
-  const candidate = (value as Record<string, unknown>)[field]
-  return candidate && typeof candidate === "object" && !Array.isArray(candidate)
-    ? candidate as Record<string, unknown>
-    : null
+  const candidate = ownField(value, field)
+  return isPlainRecord(candidate) ? candidate : null
 }
 
 export function readNumberField(value: unknown, field: string): number | null {
-  if (!value || typeof value !== "object") {
-    return null
-  }
-  const candidate = (value as Record<string, unknown>)[field]
+  const candidate = ownField(value, field)
   return typeof candidate === "number" && Number.isFinite(candidate) ? candidate : null
 }
 
 export function readBooleanField(value: unknown, field: string): boolean | null {
-  if (!value || typeof value !== "object") {
-    return null
-  }
-  const candidate = (value as Record<string, unknown>)[field]
+  const candidate = ownField(value, field)
   return typeof candidate === "boolean" ? candidate : null
 }
 
 export function readStringArrayField(value: unknown, field: string): string[] | null {
-  if (!value || typeof value !== "object") {
-    return null
-  }
-  const candidate = (value as Record<string, unknown>)[field]
+  const candidate = ownField(value, field)
   return Array.isArray(candidate)
     ? candidate.filter((item): item is string => typeof item === "string" && item.length > 0)
     : null
@@ -153,11 +141,11 @@ export function validateMatchingAgentSessionIdIfPresent(
 }
 
 export function firstSessionAgentId(session: unknown): string | null {
-  if (!session || typeof session !== "object") {
+  if (!isPlainRecord(session)) {
     return null
   }
   const focused = readStringField(session, "focused_agent_id")
-  const agents = (session as { agents?: unknown }).agents
+  const agents = ownField(session, "agents")
   if (!Array.isArray(agents)) {
     return focused
   }
@@ -184,18 +172,18 @@ export function sessionAgentIdOrFirst(session: unknown, requestedAgentId: string
 }
 
 export function sessionHasAgentId(session: unknown, agentId: string | null | undefined): boolean {
-  if (!agentId || !session || typeof session !== "object") {
+  if (!agentId || !isPlainRecord(session)) {
     return false
   }
-  const agents = (session as { agents?: unknown }).agents
+  const agents = ownField(session, "agents")
   return Array.isArray(agents) && agents.some((agent) => readStringField(agent, "id") === agentId)
 }
 
 export function sessionHasAgentIdentity(session: unknown, agentIdentity: string | null | undefined): boolean {
-  if (!agentIdentity || !session || typeof session !== "object") {
+  if (!agentIdentity || !isPlainRecord(session)) {
     return false
   }
-  const agents = (session as { agents?: unknown }).agents
+  const agents = ownField(session, "agents")
   return Array.isArray(agents) && agents.some((agent) => (
     readStringField(agent, "id") === agentIdentity
     || readStringField(agent, "agent_ref") === agentIdentity

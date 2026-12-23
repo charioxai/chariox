@@ -9,7 +9,7 @@ import time
 
 
 def valid_pid(pid):
-    return isinstance(pid, int) and 1 < pid <= 2147483647
+    return type(pid) is int and 1 < pid <= 2147483647
 
 
 def identity(pid):
@@ -23,10 +23,10 @@ def identity(pid):
 
 
 def signal_child(item, value):
-    if not valid_pid(item.get('pid')):
+    if not isinstance(item, dict) or not valid_pid(item.get('pid')):
         raise ValueError('invalid owned child PID')
     current = identity(item['pid'])
-    if not current or current['parent'] != os.getpid() or current['started'] != item['started']:
+    if not current or current['parent'] != os.getpid() or current['started'] != item.get('started'):
         return False
     try:
         os.kill(item['pid'], value)
@@ -36,8 +36,20 @@ def signal_child(item, value):
 
 
 def children():
-    values = Path('/proc/self/task/'+str(os.getpid())+'/children').read_text().split()
-    return [item for value in values if (item := identity(int(value))) and item['parent'] == os.getpid()]
+    try:
+        values = Path('/proc/self/task/'+str(os.getpid())+'/children').read_text().split()
+    except OSError:
+        return []
+    result = []
+    for value in values:
+        try:
+            pid = int(value)
+        except ValueError:
+            continue
+        item = identity(pid)
+        if item and item['parent'] == os.getpid():
+            result.append(item)
+    return result
 
 
 def reap(main_pid=None):

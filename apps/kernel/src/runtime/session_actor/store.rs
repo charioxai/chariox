@@ -860,7 +860,11 @@ impl SessionRuntimeStore {
             .state
             .attach_for_caller(attach_request, terminal_caller)
             .await
-            .map(|attachment| LocalDaemonResponse::SessionAttached { attachment });
+            .map(|attachment| {
+                self.state
+                    .maybe_prewarm_assistant_session(attachment.session_id());
+                LocalDaemonResponse::SessionAttached { attachment }
+            });
         self.with_session_projection_action_result(result).await
     }
 

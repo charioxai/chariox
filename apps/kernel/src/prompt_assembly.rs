@@ -221,11 +221,9 @@ pub(crate) enum PromptAssemblyMode {
     NormalProviderTurn,
     NativeTuiProviderTurn,
     MetaagentProviderTurn,
-    #[allow(dead_code)] // Existing prompt-template vocabulary retained for continuation callers.
-    WorkflowNodeTurn,
     UtilityTurn,
     AssessmentTurn,
-    #[allow(dead_code)] // Existing prompt-template vocabulary retained for continuation callers.
+    #[cfg(test)]
     McpSkillContinuationTurn,
 }
 
@@ -1004,17 +1002,7 @@ impl PromptAssemblyService {
             )?;
         }
 
-        if matches!(
-            mode,
-            PromptAssemblyMode::McpSkillContinuationTurn
-                | PromptAssemblyMode::NativeTuiProviderTurn
-                | PromptAssemblyMode::MetaagentProviderTurn
-                | PromptAssemblyMode::NormalProviderTurn
-                | PromptAssemblyMode::WorkflowNodeTurn
-                | PromptAssemblyMode::UtilityTurn
-        ) {
-            // Mode is currently recorded by the caller-specific manifest entries added later.
-        }
+        let _ = mode;
 
         let mut envelope = PromptEnvelope::new(
             visible_user_prompt,

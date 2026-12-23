@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+// SPDX-License-Identifier: AGPL-3.0-only
 
-use chariox_relay::auth::{KernelIssuerKeys, KERNEL_ISSUER_KEYS_ENV};
+use chariox_relay::auth::{AccountIssuer, KernelIssuerKeys, KERNEL_ISSUER_KEYS_ENV};
 use chariox_relay::{RelayAuthVerifier, RelayConfig, RelayServer};
 use serde_json::json;
 
@@ -396,31 +396,31 @@ fn kernel_issuer_verifier_from_settings(
 }
 
 fn scoped_verifier_from_env() -> Result<Option<RelayAuthVerifier>, String> {
-    scoped_verifier_from_settings(
-        std::env::var("CHARIOX_RELAY_SCOPED_ISSUER").ok(),
-        std::env::var("CHARIOX_RELAY_SCOPED_HMAC_SECRET").ok(),
-    )
+    scoped_verifier_from_settings(|name| std::env::var(name).ok())
 }
 
 fn scoped_verifier_from_settings(
-    issuer: Option<String>,
-    secret: Option<String>,
+    read: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<RelayAuthVerifier>, String> {
-    if issuer.is_none() && secret.is_none() {
+    let issuer = read("CHARIOX_RELAY_SCOPED_ISSUER");
+    let keys = read("CHARIOX_RELAY_ISSUER_PUBLIC_KEYS");
+    let audience = read("CHARIOX_RELAY_PUBLIC_URL");
+    let realms = read("CHARIOX_RELAY_ALLOWED_REALMS");
+    if issuer.is_none()
+        && keys.is_none()
+        && audience.is_none()
+        && realms.is_none()
+        && read("CHARIOX_RELAY_SCOPED_HMAC_SECRET").is_none()
+    {
         return Ok(None);
     }
-    let issuer = issuer
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "scoped relay configuration requires a nonblank issuer".to_string())?;
-    let secret = secret
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "scoped relay configuration requires a nonblank HMAC secret".to_string())?;
-    Ok(Some(RelayAuthVerifier::scoped_hmac(
-        BTreeMap::from([(issuer, secret)]),
-        None,
-    )))
+    let trust = AccountIssuer::parse(
+        &issuer.ok_or("Set CHARIOX_RELAY_SCOPED_ISSUER")?,
+        &keys.ok_or("Set CHARIOX_RELAY_ISSUER_PUBLIC_KEYS to the issuer's public keys")?,
+        &audience.ok_or("Set CHARIOX_RELAY_PUBLIC_URL to the relay's public wss URL")?,
+        &realms.ok_or("Set CHARIOX_RELAY_ALLOWED_REALMS to the allowed account realms")?,
+    )?;
+    Ok(Some(RelayAuthVerifier::account(trust, None)))
 }
 
 #[cfg(test)]
@@ -472,25 +472,30 @@ mod tests {
     }
     #[test]
     fn partial_or_blank_scoped_configuration_fails_closed() {
-        assert!(scoped_verifier_from_settings(None, None).unwrap().is_none());
-        assert!(scoped_verifier_from_settings(
-            Some("issuer".into()),
-            Some("synthetic-secret".into())
-        )
-        .unwrap()
-        .is_some());
-        for (issuer, secret) in [
-            (Some("issuer"), None),
-            (None, Some("synthetic-secret")),
-            (Some(""), None),
-            (None, Some(" ")),
-            (Some("issuer"), Some(" ")),
-            (Some(" "), Some("synthetic-secret")),
-        ] {
-            assert!(scoped_verifier_from_settings(
-                issuer.map(str::to_string),
-                secret.map(str::to_string)
-            )
+        assert!(scoped_verifier_from_settings(|_| None).unwrap().is_none());
+        let key = chariox_relay::auth::encode_kernel_issuer_public_key(
+            &ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key(),
+        );
+        let config = [
+            ("CHARIOX_RELAY_SCOPED_ISSUER", "issuer"),
+            ("CHARIOX_RELAY_ISSUER_PUBLIC_KEYS", key.as_str()),
+            ("CHARIOX_RELAY_PUBLIC_URL", "wss://relay.example.test/ws"),
+            ("CHARIOX_RELAY_ALLOWED_REALMS", "account"),
+        ];
+        let read = |name: &str| {
+            config
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        };
+        assert!(scoped_verifier_from_settings(read).unwrap().is_some());
+        for (required, _) in config {
+            assert!(scoped_verifier_from_settings(|k| read(k).filter(|_| k != required)).is_err());
+            assert!(scoped_verifier_from_settings(|k| if k == required {
+                Some(" ".into())
+            } else {
+                read(k)
+            })
             .is_err());
         }
     }

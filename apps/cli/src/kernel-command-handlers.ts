@@ -73,14 +73,17 @@ export async function handleKernelSlashCommand(
   }
   if (subcommand === "access") {
     if (args[0] === "list" && args.length === 1 && deps.listKernelAccessGrants) {
-      const { grants, sudo_turns = [], durable_identities = [] } = await deps.listKernelAccessGrants()
-      const covered = (g: typeof grants[number]) => g.covered?.length ? `, covering ${g.covered.map((p) => `${JSON.stringify(p.executable)} (pid ${p.pid})`).join(", ")}` : ""
+      const listed = await deps.listKernelAccessGrants()
+      const grants = Array.isArray(listed?.grants) ? listed.grants : []
+      const sudo_turns = Array.isArray(listed?.sudo_turns) ? listed.sudo_turns : []
+      const durable_identities = Array.isArray(listed?.durable_identities) ? listed.durable_identities : []
+      const covered = (g: typeof grants[number]) => Array.isArray(g.covered) && g.covered.length ? `, covering ${g.covered.map((p) => `${JSON.stringify(p.executable)} (pid ${p.pid})`).join(", ")}` : ""
       // The kernel gives the shell of the owner's own terminal a grant of its own (id `shell-…`); it ends with that shell.
       const lines = grants.map((g) => g.grant_id.startsWith("shell-")
         ? `${g.grant_id}: your own terminal shell ${JSON.stringify(g.holder_executable)} (pid ${g.holder_pid}), local kernel, until that shell exits${covered(g)}`
-        : `${g.grant_id}: ${JSON.stringify(g.holder_executable)} (pid ${g.holder_pid}), local kernel, ${g.durable_identity_id ? `durable (${g.durable_identity_id}), until revoked` : g.term === "until_holder_exits" ? "until the agent exits" : `expires ${new Date(g.expires_at_ms!).toISOString()}`}${covered(g)}`)
-      lines.push(...durable_identities.map((d) => `${d.identity_id}: durable re-attach for ${JSON.stringify(d.holder_executable)}${d.holder_harness ? ` (${d.holder_harness})` : ""}, approved ${new Date(d.approved_at_ms).toISOString()}. Revoke: /kernel access revoke ${d.identity_id}`))
-      lines.push(...sudo_turns.map((t) => `${t.entry_id}: sudo ${t.expires_at_ms ? `window until ${new Date(t.expires_at_ms).toISOString()}` : "pending authorization"}, agent ${t.agent_id}, session ${t.session_id}. Revoke: /kernel access revoke ${t.entry_id}`))
+        : `${g.grant_id}: ${JSON.stringify(g.holder_executable)} (pid ${g.holder_pid}), local kernel, ${g.durable_identity_id ? `durable (${g.durable_identity_id}), until revoked` : g.term === "until_holder_exits" ? "until the agent exits" : `expires ${formatSafeIsoTimestamp(g.expires_at_ms)}`}${covered(g)}`)
+      lines.push(...durable_identities.map((d) => `${d.identity_id}: durable re-attach for ${JSON.stringify(d.holder_executable)}${d.holder_harness ? ` (${d.holder_harness})` : ""}, approved ${formatSafeIsoTimestamp(d.approved_at_ms)}. Revoke: /kernel access revoke ${d.identity_id}`))
+      lines.push(...sudo_turns.map((t) => `${t.entry_id}: sudo ${t.expires_at_ms ? `window until ${formatSafeIsoTimestamp(t.expires_at_ms)}` : "pending authorization"}, agent ${t.agent_id}, session ${t.session_id}. Revoke: /kernel access revoke ${t.entry_id}`))
       deps.appendNotice(lines.join("\n") || "No external grants or sudo windows.")
       deps.flashFooter(`${grants.length} external grants, ${durable_identities.length} durable identities, ${sudo_turns.length} sudo windows`, "info")
     } else if (args[0] === "revoke" && args.length === 2 && deps.revokeKernelAccessGrant) {
@@ -156,22 +159,35 @@ export async function handleKernelSlashCommand(
       return
     }
     const deleted = await deps.deleteKernel()
-    if (deps.isAttached() && deleted.deletedSessions.some((session) => session.id === deps.sessionState().id)) {
+    const deletedSessions = Array.isArray(deleted?.deletedSessions) ? deleted.deletedSessions : []
+    if (deps.isAttached() && deletedSessions.some((session) => session.id === deps.sessionState().id)) {
       deps.transitionToNoSession(`Kernel ${deleted.kernelId} was deleted.`)
       return
     }
-    deps.flashFooter(`deleted kernel ${deleted.kernelId} (${deleted.deletedSessions.length} session${deleted.deletedSessions.length === 1 ? "" : "s"})`, "info")
+    deps.flashFooter(`deleted kernel ${deleted.kernelId} (${deletedSessions.length} session${deletedSessions.length === 1 ? "" : "s"})`, "info")
     return
   }
   deps.flashFooter("usage: /kernel copy-status <context-id> | /kernel access list | /kernel access revoke <id|all> | /kernel health | /kernel remote-runtime | /kernel debug-bundle [label] | /kernel delete", "error")
 }
 
+function formatSafeIsoTimestamp(timestampMs: number | null | undefined): string {
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return "unknown-time"
+  const date = new Date(timestampMs)
+  return Number.isNaN(date.getTime()) ? "unknown-time" : date.toISOString()
+}
+
 /** `/sudo status|extend|revoke [sudo:<id>]`: the same controls as the band. */
-async function handleSudoWindowCommand(deps: KernelCommandHandlerDeps, [action, id]: string[]): Promise<void> {
-  const windows = deps.sudoWindows?.() ?? []
-  if (action === "status") {
+async function handleSudoWindowCommand(deps: KernelCommandHandlerDeps, args: string[]): Promise<void> {
+  const [action, id, ...extra] = args
+  const rawWindows = deps.sudoWindows?.()
+  const windows = Array.isArray(rawWindows) ? rawWindows : []
+  if (action === "status" && id === undefined) {
     const now = Date.now()
     deps.appendNotice(windows.map((window) => sudoWindowLine(window, now)).join("\n") || "No live sudo windows in this session.")
+    return
+  }
+  if ((action !== "revoke" && action !== "extend") || extra.length > 0) {
+    deps.flashFooter("usage: /sudo status | /sudo extend [sudo:<id>] | /sudo revoke [sudo:<id>]", "error")
     return
   }
   const window = id ? windows.find((candidate) => candidate.entry_id === id) : windows.length === 1 ? windows[0] : undefined

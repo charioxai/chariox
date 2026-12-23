@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use chariox_kernel::{DaemonApp, DaemonConfig};
 use std::time::Instant;
 
@@ -164,7 +166,9 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
                 }
             });
         }
-        kernel_arguments::Command::Run => {}
+        kernel_arguments::Command::ExportDirectIdentity(_)
+        | kernel_arguments::Command::ApproveDirectPeer(_)
+        | kernel_arguments::Command::Run => {}
     }
     // Row 1028: before anything is created or tightened, and without a log file, which would be
     // created under that same home.
@@ -172,9 +176,21 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
         eprintln!("Cannot start kernel. {refusal}");
         std::process::exit(1);
     }
+    match command {
+        kernel_arguments::Command::ExportDirectIdentity(path) => {
+            return DaemonConfig::load_from_env()?.export_direct_identity(&path);
+        }
+        kernel_arguments::Command::ApproveDirectPeer(path) => {
+            let id = DaemonConfig::load_from_env()?.approve_direct_peer(&path)?;
+            println!("Approved {id}");
+            return Ok(());
+        }
+        _ => {}
+    }
     let open_files_limit = chariox_kernel::open_files::configure();
     #[cfg(unix)]
     chariox_kernel::hot_reload::remember_start();
+    chariox_kernel::init_runtime_process_identity();
     chariox_kernel::secret::init_vault_process_started_at_ms();
     chariox_kernel::slice::initialize_managed_docker_broker();
     chariox_kernel::runtime_transport::initialize_kernel_local_auth_from_env()?;
@@ -224,7 +240,10 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
             message: format!("failed to start shutdown watchdog: {error}"),
         }
     })?;
+    let worker_threads = chariox_kernel::runtime::cpu_attribution::default_tokio_worker_threads();
+    chariox_kernel::runtime::cpu_attribution::record_tokio_worker_threads(worker_threads);
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         .thread_stack_size(chariox_kernel::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
         .build()

@@ -37,22 +37,50 @@ export async function executeStopCommand(
       ? cancelAgentWakeRequest(context.sessionId, attachmentId.attachmentId, id!)
       : cancelActivePromptRequest(context.sessionId, attachmentId.attachmentId, context.agentId)
   const response = await deps.client.send(request)
-  if ("AgentWorkUpdated" in response) {
-    const payload = response.AgentWorkUpdated as { session_id: string; work: { work_id: string } }
-    return { ok: true, message: kind === "timer" ? `cancelled timer ${id}` : `cancelled work ${payload.work.work_id}`, data: payload }
+  if (!isPlainRecord(response)) {
+    throw new Error("unexpected response variant: expected object")
+  }
+  if (Object.hasOwn(response, "AgentWorkUpdated")) {
+    const payload = response.AgentWorkUpdated
+    if (!isPlainRecord(payload)) {
+      throw new Error("unexpected response payload: malformed AgentWorkUpdated")
+    }
+    if (kind === "timer") {
+      return { ok: true, message: `cancelled timer ${id}`, data: payload }
+    }
+    const work = Object.hasOwn(payload, "work") ? payload.work : undefined
+    const workId = isPlainRecord(work) && Object.hasOwn(work, "work_id") && typeof work.work_id === "string" && work.work_id.length > 0
+      ? work.work_id
+      : undefined
+    if (!workId) {
+      throw new Error("unexpected response payload: malformed AgentWorkUpdated")
+    }
+    return { ok: true, message: `cancelled work ${workId}`, data: payload }
   }
   if (kind === "work" || kind === "timer") {
     throw new Error("unexpected response variant: expected AgentWorkUpdated")
   }
-  if ("NothingToStop" in response) {
+  if (Object.hasOwn(response, "NothingToStop")) {
     return { ok: true, message: "nothing to stop", data: response.NothingToStop }
   }
-  const payload = expectVariant<{ cancellation: { prompt?: { id?: string | null } | null } }>(response, "PromptCancelled")
-  return { ok: true, message: `cancellation requested${payload.cancellation.prompt?.id ? ` for prompt ${payload.cancellation.prompt.id}` : ""}`, data: payload }
+  const payload = expectVariant<Record<string, unknown>>(response, "PromptCancelled")
+  const cancellation = isPlainRecord(payload) && Object.hasOwn(payload, "cancellation") ? payload.cancellation : undefined
+  if (!isPlainRecord(cancellation)) {
+    throw new Error("unexpected response payload: malformed PromptCancelled")
+  }
+  const prompt = Object.hasOwn(cancellation, "prompt") ? cancellation.prompt : undefined
+  const promptId = isPlainRecord(prompt) && Object.hasOwn(prompt, "id") && typeof prompt.id === "string" && prompt.id.length > 0
+    ? prompt.id
+    : undefined
+  return { ok: true, message: `cancellation requested${promptId ? ` for prompt ${promptId}` : ""}`, data: payload }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 function expectVariant<T>(response: Record<string, unknown>, variant: string): T {
-  if (!(variant in response)) {
+  if (!Object.hasOwn(response, variant)) {
     throw new Error(`unexpected response variant: expected ${variant}`)
   }
   return response[variant] as T

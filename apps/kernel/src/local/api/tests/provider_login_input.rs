@@ -346,7 +346,11 @@ while IFS= read -r line; do :; done
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::env::set_var("CHARIOX_CLAUDE_BIN", executable);
     let harness = LocalRouterTestHarness::new();
-    let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+    let LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(agent),
+        ..
+    } = harness
         .dispatch(LocalDaemonRequest::CreateSession(root.session_request()))
         .unwrap()
     else {

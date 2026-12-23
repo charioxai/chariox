@@ -44,6 +44,13 @@ test("extension grant placement summary formats shell and inspect count styles",
     ),
     "2 grants (active tools home-proxy; script=1, connector=1)",
   )
+  assert.equal(
+    formatExtensionGrantPlacementSummary(
+      [{ kind: "toString" }, { kind: "constructor" }, { kind: "mcp" }],
+      { remote: false },
+    ),
+    "3 grants (worker-local; mcp 1)",
+  )
 })
 
 test("extension grant runtime detail explains authority and execution", () => {

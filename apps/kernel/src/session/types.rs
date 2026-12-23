@@ -6,7 +6,7 @@ pub use super::prompt_queue::{
     PromptQueueItem, PromptStatus, PromptSubmissionOutcome,
 };
 pub(crate) use super::prompt_queue::{
-    DurablePromptDeliveryPhase, DurablePromptPrivateState, QueuedNotification,
+    DurablePromptDeliveryPhase, DurablePromptPrivateState, PendingGoal, QueuedNotification,
 };
 pub use super::queued_metaagent_task::{QueuedMetaagentTask, SkillIntent};
 pub use super::runtime_interactions::{

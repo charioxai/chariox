@@ -1119,6 +1119,10 @@ impl KernelRuntimeState {
                         }),
                     );
                 }
+                state.kick_pending_provider_reload(
+                    &session_id_for_continuation,
+                    &agent_id_for_continuation,
+                );
                 if let Err(error) = state
                     .owned
                     .park_detached_idle_provider_run(&session_id_for_continuation)

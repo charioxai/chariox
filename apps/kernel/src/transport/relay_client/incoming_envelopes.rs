@@ -157,6 +157,9 @@ fn note_unknown_envelope_kind(kind: &str) {
 /// kernel could no longer be reached to update it (row 973): the kind is skipped and the link
 /// stays. An envelope of a known kind that does not parse is still an error.
 pub(super) fn parse_relay_payload(payload: &str) -> Result<Option<RelayEnvelope>, DaemonError> {
+    let _cpu = crate::runtime::cpu_attribution::CpuScope::enter(
+        crate::runtime::cpu_attribution::CpuSubsystem::Relay,
+    );
     let envelope = match serde_json::from_str::<RelayEnvelope>(payload) {
         Ok(envelope) => envelope,
         Err(error) => {
@@ -182,6 +185,18 @@ pub(super) fn parse_relay_payload(payload: &str) -> Result<Option<RelayEnvelope>
 }
 
 pub(super) async fn handle_parsed_incoming_envelope(
+    context: IncomingEnvelopeContext<'_>,
+    active_dynamic_relay: Option<(&str, &str)>,
+    envelope: RelayEnvelope,
+) -> Result<(), DaemonError> {
+    crate::runtime::cpu_attribution::instrument_future(
+        crate::runtime::cpu_attribution::CpuSubsystem::Relay,
+        handle_parsed_incoming_envelope_inner(context, active_dynamic_relay, envelope),
+    )
+    .await
+}
+
+async fn handle_parsed_incoming_envelope_inner(
     context: IncomingEnvelopeContext<'_>,
     active_dynamic_relay: Option<(&str, &str)>,
     envelope: RelayEnvelope,

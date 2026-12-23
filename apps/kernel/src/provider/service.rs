@@ -112,6 +112,15 @@ impl ProviderProcessService {
     pub(crate) fn claude_runs_exited_while_idle(&self, only: Option<&str>) -> Vec<(String, bool)> {
         self.run_actor_mailbox.claude_runs_exited_while_idle(only)
     }
+
+    pub(crate) fn claude_run_has_live_unparked_process(&self, run_id: &str) -> bool {
+        self.run_actor_mailbox
+            .claude_run_has_live_unparked_process(run_id)
+    }
+
+    pub(crate) fn park_idle_claude_process(&self, run: &RuntimeProviderRun) -> bool {
+        self.run_actor_mailbox.park_idle_claude_process(run)
+    }
 }
 
 impl Default for ProviderProcessService {

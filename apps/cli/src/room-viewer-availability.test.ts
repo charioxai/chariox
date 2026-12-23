@@ -1,10 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createECDH } from "node:crypto"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { LocalIpcClient, RelayClientIdentity } from "./ipc.js"
+import { LocalIpcClient } from "./ipc.js"
+import { createTestRelayIdentity } from "./relay-identity.test-support.js"
 import { createMutableLocalIpcClient } from "./mutable-local-ipc-client.js"
 import { createCliCommandActionComposition } from "./cli-command-action-composition.js"
 
@@ -22,9 +22,7 @@ for (const { viewer, initialRelay } of (["room", "slice"] as const)
       else process.env.CHARIOX_HOME = previousHome
       rmSync(home, { recursive: true, force: true })
     })
-    const keys = createECDH("prime256v1")
-    keys.generateKeys()
-    const identity = new RelayClientIdentity(keys.getPrivateKey())
+    const identity = createTestRelayIdentity()
     const responses = publicRoomSliceResponses("headed")
     const requestedKeys: string[] = []
     const footers: string[] = []

@@ -1,0 +1,54 @@
+{
+  "lock_state_locked_with_origin_labels": {
+    "Device": {
+      "result": {
+        "op": "lock",
+        "lock": {
+          "pin_configured": true,
+          "pin_length": 4,
+          "locked": true,
+          "chariox_locked": true,
+          "shell_locked": false,
+          "screen_blanked": false,
+          "auto_lock_secs": 300,
+          "failed_attempts": 0,
+          "enforced_for_client": true,
+          "do_not_disturb": false,
+          "cards": [
+            {
+              "card_id": "0123456789abcdef0123456789abcdef",
+              "kind": "notice",
+              "origin_label": "Call agent",
+              "title": "Notification",
+              "body": "Unlock to view",
+              "created_at_ms": 1797260100000
+            },
+            {
+              "card_id": "fedcba9876543210fedcba9876543210",
+              "kind": "notice",
+              "origin_label": "Assistant",
+              "title": "Notification",
+              "body": "Unlock to view",
+              "created_at_ms": 1797260050000
+            },
+            {
+              "card_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "kind": "notice",
+              "origin_label": "Mail",
+              "title": "Notification",
+              "body": "Unlock to view",
+              "created_at_ms": 1797260025000
+            },
+            {
+              "card_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "kind": "notice",
+              "title": "Notification",
+              "body": "Unlock to view",
+              "created_at_ms": 1797260000000
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 AM-ASK-06: additive question and inbox contract.
 use super::*;
 use sha2::{Digest, Sha256};
@@ -36,7 +38,7 @@ fn async_popup_returns_protocol_954_403_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "02f2cf126889e3ddffbeef0b1fc7002db212980180e513ada74771e1993532ad"
+        "c29a7a9ee2b7baea4a4f10a60863c1fed6f8cd4b902b6ceaa4e09c6128f91d45"
     );
     // An old client ignores the additive ownership field; its answer uses
     // exactly the pre-existing request shape.
@@ -189,7 +191,7 @@ fn browser_verification_protocol_992_431_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "9be4183dc7d990b7bd6be4ef3449064ad5c9cc2c202c2d00b5e326838170d2ef"
+        "beacbdfd29b99ab39a47becf6b2d61b7312c58fc28ad67bd73df6ba4c9a7d254"
     );
 }
 
@@ -214,6 +216,6 @@ fn browser_done_text_protocol_1011_448_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "57fe912e62f1fb401a82aa8a812be76b6d25d39387a400a9829ad2f45e8932f9"
+        "5f4945495c3b77b0ddd2d9f9d85ba555a4f9e21b85e9ecd73a8ac57e657ca5c9"
     );
 }

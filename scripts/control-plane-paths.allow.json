@@ -378,6 +378,22 @@
     "seam": "managed machine health receipt"
   },
   {
+    "path": "/v1/local-ui/call-screen",
+    "callers": [
+      "apps/kernel/src/transport/relay_client/local_browser/local_ui.rs"
+    ],
+    "why": "the kernel's own page tells it over the loopback listener that a ringing screen is drawn",
+    "seam": "kernel local UI"
+  },
+  {
+    "path": "/v1/local-ui/launch",
+    "callers": [
+      "apps/kernel/src/transport/relay_client/local_browser/local_ui.rs"
+    ],
+    "why": "kernel-local UI bootstrap path on the loopback listener, served by the kernel itself",
+    "seam": "kernel local UI"
+  },
+  {
     "path": "/v1/local-ui/session",
     "callers": [
       "apps/kernel/src/transport/relay_client/local_browser/local_ui.rs"

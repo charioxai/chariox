@@ -1,13 +1,17 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 packages:
   - 'apps/*'
   - 'packages/*'
 
 patchedDependencies:
+  'mermaid@12.2.0': patches/mermaid-dagre.patch
   '@opentui/core@0.1.87': patches/@opentui__core@0.1.87.patch
 
 # MP-08/MP-10/MP-11: 0.1.88 fixes native URL reference retention and resize.
 # Keep the patched JS wrapper, including its u32 default-attribute ABI fix.
 overrides:
+  'mermaid@12.2.0>elkjs': '-'
   '@opentui/core-darwin-x64': 0.1.88
   '@opentui/core-darwin-arm64': 0.1.88
   '@opentui/core-linux-x64': 0.1.88

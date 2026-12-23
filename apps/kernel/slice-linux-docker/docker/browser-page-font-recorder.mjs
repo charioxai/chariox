@@ -31,7 +31,12 @@ export function installScriptFontRecorder(bindingName) {
   const sourceOf = value => {
     if (typeof value === 'string') return value.length <= MAX_SRC ? { src: value, base: document.baseURI } : null;
     const view = value instanceof ArrayBuffer ? new Uint8Array(value) : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null;
-    return view && view.byteLength <= MAX_BYTES ? { data: base64(view) } : null;
+    if (view) return view.byteLength <= MAX_BYTES ? { data: base64(view) } : null;
+    if (value != null) {
+      const text = toStringValue(value);
+      return text.length <= MAX_SRC ? { src: text, base: document.baseURI } : null;
+    }
+    return null;
   };
   const RecordedFontFace = new Proxy(NativeFontFace, {
     construct(target, args, newTarget) {
@@ -58,7 +63,7 @@ export function installScriptFontRecorder(bindingName) {
       const faces = [];
       Reflect.apply(forEach, document.fonts, [face => {
         const source = sources.get(face); if (!source) return;
-        faces[faces.length] = ({ ...source, family: face.family, style: face.style, weight: face.weight, stretch: face.stretch, unicodeRange: face.unicodeRange, featureSettings: face.featureSettings, display: face.display, ascentOverride: face.ascentOverride, descentOverride: face.descentOverride, lineGapOverride: face.lineGapOverride, sizeAdjust: face.sizeAdjust });
+        faces[faces.length] = ({ ...source, family: face.family, style: face.style, weight: face.weight, stretch: face.stretch, unicodeRange: face.unicodeRange, variant: face.variant, featureSettings: face.featureSettings, variationSettings: face.variationSettings, display: face.display, ascentOverride: face.ascentOverride, descentOverride: face.descentOverride, lineGapOverride: face.lineGapOverride, sizeAdjust: face.sizeAdjust });
       }]);
       try { binding(stringify(properties.length ? { faces, properties } : faces)); } catch {}
     });
@@ -66,7 +71,7 @@ export function installScriptFontRecorder(bindingName) {
   // A face already in the set can change its descriptors later with no set operation (#1617 review): a set on a script-made
   // face in the document's set reports the list again. The setters keep Chromium's shapes ('set family', length 1).
   const has = fontSet.has;
-  for (const key of ['family', 'style', 'weight', 'stretch', 'unicodeRange', 'featureSettings', 'display', 'ascentOverride', 'descentOverride', 'lineGapOverride', 'sizeAdjust']) {
+  for (const key of ['family', 'style', 'weight', 'width', 'stretch', 'unicodeRange', 'variant', 'featureSettings', 'variationSettings', 'display', 'ascentOverride', 'descentOverride', 'lineGapOverride', 'sizeAdjust']) {
     const original = Object.getOwnPropertyDescriptor(NativeFontFace.prototype, key)?.set;
     if (typeof original !== 'function') continue;
     const wrapped = Object.getOwnPropertyDescriptor({ set [key](value) { Reflect.apply(original, this, [value]); if (sources.has(this) && Reflect.apply(has, document.fonts, [this])) report(); } }, key).set;

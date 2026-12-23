@@ -13,6 +13,7 @@ export const TOOL_SILENT_AFTER_MS = 30_000
 
 /** "30 s", "12 min", "1 h 30 min", "2 h", "1 d 3 h". */
 export function formatWaitAge(ms: number): string {
+  if (!Number.isFinite(ms)) return "0 s"
   const seconds = Math.max(0, Math.floor(ms / 1000))
   if (seconds < 60) return `${seconds} s`
   const minutes = Math.floor(seconds / 60)
@@ -28,8 +29,17 @@ const short = (command: string): string => {
   return one.length > COMMAND_WIDTH ? `${one.slice(0, COMMAND_WIDTH - 1)}…` : one
 }
 
-const clock = (at: number, options: WaitReasonOptions): string =>
-  new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", ...(options.timeZone ? { timeZone: options.timeZone } : {}) }).format(new Date(at))
+const MAX_DATE_MS = 8.64e15
+
+const clock = (at: number, options: WaitReasonOptions): string | null => {
+  if (!Number.isFinite(at) || Math.abs(at) > MAX_DATE_MS) return null
+  const date = new Date(at)
+  try {
+    return new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", ...(options.timeZone ? { timeZone: options.timeZone } : {}) }).format(date)
+  } catch {
+    return new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "UTC" }).format(date)
+  }
+}
 
 /** The first thing the agent waits on: the oldest listed event, else the oldest `waiting_on`. */
 type Wait = Pick<AgentWaitEvent, "kind" | "since_ms"> & { readonly text: string; readonly due_at_ms?: number | undefined; readonly resource?: AgentWaitingOn["resource"] }
@@ -66,15 +76,20 @@ function sentence(wait: Wait, now: number, options: WaitReasonOptions): string {
     case "command_paused": return `${short(wait.text)} paused for ${wait.resource ?? "room"} (${age})`
     case "timer": {
       const label = withoutNoun(wait.text, ["timer"])
-      const when = wait.due_at_ms === undefined ? age : `due ${clock(wait.due_at_ms, options)}`
+      const due = wait.due_at_ms === undefined ? null : clock(wait.due_at_ms, options)
+      const when = due === null ? age : `due ${due}`
       return label ? `timer '${label}' (${when})` : `timer (${when})`
     }
     case "declared": {
       const label = short(withoutNoun(wait.text, ["wait"]))
-      return wait.due_at_ms === undefined ? `${label} (${age})` : `${label} (expected ${clock(wait.due_at_ms, options)})`
+      const due = wait.due_at_ms === undefined ? null : clock(wait.due_at_ms, options)
+      return due === null ? `${label} (${age})` : `${label} (expected ${due})`
     }
     case "card": return `${wait.text} (${age})`
-    case "tool": return `${wait.text} since ${clock(wait.since_ms, options)} (${age})`
+    case "tool": {
+      const since = clock(wait.since_ms, options)
+      return since === null ? `${wait.text} (${age})` : `${wait.text} since ${since} (${age})`
+    }
     case "source": return wait.text.startsWith("agent ") ? `reply from ${wait.text.slice("agent ".length)} (${age})` : `${wait.text} (${age})`
     case "provider": return age
   }
@@ -87,7 +102,7 @@ function sentence(wait: Wait, now: number, options: WaitReasonOptions): string {
 export function waitReasonText(liveness: AgentLiveness | undefined, now: number, options: WaitReasonOptions = {}): string | undefined {
   if (!liveness) return undefined
   if (liveness.stalled === true) {
-    return liveness.last_activity_at_ms === undefined
+    return liveness.last_activity_at_ms === undefined || !Number.isFinite(liveness.last_activity_at_ms) || !Number.isFinite(now)
       ? "stalled: no provider activity"
       : `stalled: no provider activity for ${formatWaitAge(now - liveness.last_activity_at_ms)}`
   }
@@ -96,11 +111,11 @@ export function waitReasonText(liveness: AgentLiveness | undefined, now: number,
   // A tool the provider runs is work, not a wait: stay quiet for brief calls, flag long silent ones, and otherwise read "running Bash since 09:41 (20 min)".
   if (wait.first.kind === "tool" && wait.more === 0) {
     const runMs = now - wait.first.since_ms
-    if (runMs < TOOL_SILENT_AFTER_MS) return undefined
-    const quietMs = liveness.last_activity_at_ms !== undefined
+    if (!Number.isFinite(runMs) || runMs < TOOL_SILENT_AFTER_MS) return undefined
+    const quietMs = liveness.last_activity_at_ms !== undefined && Number.isFinite(liveness.last_activity_at_ms)
       ? now - Math.max(liveness.last_activity_at_ms, wait.first.since_ms)
       : undefined
-    if (quietMs !== undefined && quietMs >= TOOL_SILENT_AFTER_MS) {
+    if (quietMs !== undefined && Number.isFinite(quietMs) && quietMs >= TOOL_SILENT_AFTER_MS) {
       return `Running ${short(wait.first.text || "tool")} · ${formatWaitAge(runMs)}, no output for ${formatWaitAge(quietMs)}`
     }
     return `running ${sentence(wait.first, now, options)}`

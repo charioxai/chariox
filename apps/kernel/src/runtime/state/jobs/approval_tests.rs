@@ -90,6 +90,7 @@ async fn offload_job_cancelled_during_owner_approval_never_posts_acquire() {
         kernel_unlinked: false,
         kernel_removal_pending: false,
         token_expires_at_ms: None,
+        direct_lease_public_key: None,
     });
     state.owned.config_projection.update(config);
     let acquiring_state = state.clone();

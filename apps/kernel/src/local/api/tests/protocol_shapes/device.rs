@@ -196,6 +196,25 @@ fn device_1041_lock_notifications_snapshot() {
 }
 
 #[test]
+fn device_1042_lock_screen_cards_origin_label_snapshot() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1042);
+    };
+    let bytes = include_bytes!("device-lock-1042.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "893080b4ec51db8e8a80c18b9a50bd2610695d16426ff310eafb935613712b72"
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let response: LocalDaemonResponse =
+        serde_json::from_value(snapshot["lock_state_locked_with_origin_labels"].clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        snapshot["lock_state_locked_with_origin_labels"]
+    );
+}
+
+#[test]
 fn device_1040_sim_puk_snapshot() {
     const {
         assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1040);
@@ -376,4 +395,30 @@ fn power_state_not_charging_reason_roundtrip() {
         }
     });
     assert!(serde_json::from_value::<LocalDaemonResponse>(invalid).is_err());
+}
+
+#[test]
+fn location_1047_commands_round_trip_and_reject_individual_grants() {
+    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1047) };
+    for action in [
+        serde_json::json!({"action":"status"}),
+        serde_json::json!({"action":"set_enabled","enabled":true}),
+        serde_json::json!({"action":"set_agents","allowed":true}),
+        serde_json::json!({"action":"current"}),
+        serde_json::json!({"action":"summary"}),
+        serde_json::json!({"action":"start","interval_s":5}),
+        serde_json::json!({"action":"track","offset":0}),
+        serde_json::json!({"action":"stop"}),
+    ] {
+        let mut command = action;
+        command["op"] = "location".into();
+        let wire = serde_json::json!({"Device":{"command":command}});
+        let request: crate::local::LocalDaemonRequest =
+            serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+    }
+    assert!(serde_json::from_value::<crate::local::DeviceCommand>(
+        serde_json::json!({"op":"location","action":"set_agents","allowed":true,"agent_id":"one"})
+    )
+    .is_err());
 }

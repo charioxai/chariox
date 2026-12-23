@@ -1,8 +1,12 @@
 // Row 1347: per-tab remote browser audio hub, host wiring, launch allowlist, and policy exemption tests.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { BrowserAudioHub, MAX_BUFFERED_AUDIO_FRAMES } from "./kernel-browser-audio.mjs";
-import { scheduleHostRequest } from "./kernel-browser-host.mjs";
+import os from "node:os";
+import path from "node:path";
+import { AUDIO_SUBSCRIPTION_IDLE_MS, BrowserAudioHub, MAX_AUDIO_SUBSCRIPTIONS, MAX_BUFFERED_AUDIO_FRAMES } from "./kernel-browser-audio.mjs";
+import { KernelBrowserHost, scheduleHostRequest } from "./kernel-browser-host.mjs";
+import { hostErrorLabel, hostFailureMessage } from "./kernel-browser-error-label.mjs";
+import { BrowserActionError } from "./browser-controller-actions.mjs";
 import { launchArguments } from "./kernel-browser-process.mjs";
 import { admitComputerMutation, EXTENSIONS_REFUSED } from "./kernel-browser-policy.mjs";
 import { TAB_AUDIO_OFFSCREEN_PATH, TAB_GROUPS_EXTENSION_ID } from "./kernel-browser-tab-groups.mjs";
@@ -46,13 +50,16 @@ test("Row 1347: BrowserAudioHub ref-counts capture per target, fans out frames, 
   assert.equal(r2.frames[0].data_base64, "T3B1cw==");
   assert.equal(r1.ended, false);
 
-  assert.equal(await hub.unsubscribe(sub1.subscription_id), true);
+  assert.deepEqual(await hub.unsubscribe(sub1.subscription_id), { unsubscribed: true, tab_id: "tab-1" });
   assert.deepEqual(stopped, [], "capture stays live while the second viewer remains subscribed");
   assert.equal(hub.hasTab("tab-1"), true);
 
-  assert.equal(await hub.unsubscribe(sub2.subscription_id), true);
+  assert.deepEqual(await hub.unsubscribe(sub2.subscription_id), { unsubscribed: true, tab_id: "tab-1" });
   assert.deepEqual(stopped, ["target-a"], "capture stops when the last viewer unsubscribes");
   assert.equal(hub.hasTab("tab-1"), false);
+
+  assert.deepEqual(await hub.unsubscribe(sub2.subscription_id), { unsubscribed: false, tab_id: null });
+  assert.deepEqual(await hub.unsubscribe("missing-subscription"), { unsubscribed: false, tab_id: null });
 });
 
 test("Row 1347: BrowserAudioHub bounds per-viewer queue, drops oldest frames on lag, and wakes waiters on tab retirement", async () => {
@@ -135,4 +142,164 @@ test("Row 1347: admitComputerMutation exempts only the kernel's pinned audio off
     new RegExp(EXTENSIONS_REFUSED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
     "foreign extension background_page must stay fenced",
   );
+});
+
+test("Row 1484: BrowserAudioHub reaps unpolled stale subscriptions so tabCapture/AudioService stop burning CPU after viewer disconnect", async () => {
+  assert.equal(AUDIO_SUBSCRIPTION_IDLE_MS, 30_000);
+  let clock = 1_000;
+  const stopped = [];
+  const hub = new BrowserAudioHub({
+    startCapture: async () => ({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 }),
+    stopCapture: async target => { stopped.push(target); },
+    idleTimeoutMs: 5_000,
+    now: () => clock,
+  });
+
+  const sub = await hub.subscribe({ tab_id: "tab-1", target_id: "target-stale", generation: 1 });
+  assert.equal(hub.size, 1);
+
+  // Active poll resets activity clock and keeps subscription alive.
+  clock = 4_000;
+  await hub.next({ subscription_id: sub.subscription_id, wait_ms: 0 });
+  clock = 8_000;
+  assert.equal(await hub.reapIdle(), 0);
+  assert.equal(hub.size, 1);
+  assert.deepEqual(stopped, []);
+
+  // Once idle past idleTimeoutMs with no waiter, reapIdle retires subscription and stops capture.
+  clock = 9_500;
+  assert.equal(await hub.reapIdle(), 1);
+  assert.equal(hub.size, 0);
+  assert.deepEqual(stopped, ["target-stale"]);
+});
+
+test("Row 1347: BrowserAudioHub stops capture if sole viewer unsubscribes or target retires mid-start, and reuses in-flight start for a second viewer", async () => {
+  // Case 1: Sole subscriber unsubscribes while startCapture is still awaiting -> stopCapture must run AFTER startCapture resolves (not prematurely before).
+  let resolveStart1;
+  const events1 = [];
+  const hub1 = new BrowserAudioHub({
+    startCapture: target => new Promise(resolve => {
+      events1.push(`start:${target}`);
+      resolveStart1 = () => {
+        events1.push(`started:${target}`);
+        resolve({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 });
+      };
+    }),
+    stopCapture: async target => { events1.push(`stop:${target}`); },
+  });
+  const sub1Promise = hub1.subscribe({ tab_id: "tab-1", target_id: "target-a", generation: 1 });
+  const sub1Id = [...hub1.subscriptions.keys()][0];
+  assert.ok(sub1Id, "subscription registered while startCapture awaits");
+  assert.deepEqual(await hub1.unsubscribe(sub1Id), { unsubscribed: true, tab_id: "tab-1" });
+  assert.deepEqual(events1, ["start:target-a"], "must not call stopCapture before startCapture finishes");
+  const staleErr = err => err?.code === "user_domain_stale_reference" && err?.race === "audio_subscription_closed";
+  resolveStart1();
+  await assert.rejects(sub1Promise, staleErr);
+  assert.deepEqual(events1, ["start:target-a", "started:target-a", "stop:target-a"], "must stop leaked capture once startCapture settles");
+  assert.equal(hub1.size, 0);
+
+  // Case 2: Target retires while startCapture is still awaiting -> stopCapture runs once after startCapture settles.
+  let resolveStart2;
+  const events2 = [];
+  const hub2 = new BrowserAudioHub({
+    startCapture: target => new Promise(resolve => {
+      events2.push(`start:${target}`);
+      resolveStart2 = () => {
+        events2.push(`started:${target}`);
+        resolve({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 });
+      };
+    }),
+    stopCapture: async target => { events2.push(`stop:${target}`); },
+  });
+  const sub2Promise = hub2.subscribe({ tab_id: "tab-2", target_id: "target-b", generation: 1 });
+  await hub2.retireTarget("target-b", "tab_closed");
+  resolveStart2();
+  await assert.rejects(sub2Promise, staleErr);
+  assert.deepEqual(events2, ["start:target-b", "started:target-b", "stop:target-b"], "must stop capture when target retired mid-start");
+
+  // Case 3: Sub1 unsubscribes mid-start, then Sub2 subscribes before startCapture settles -> reuses single in-flight startCapture without stopping.
+  let resolveStart3;
+  let startCalls3 = 0;
+  const stops3 = [];
+  const hub3 = new BrowserAudioHub({
+    startCapture: () => new Promise(resolve => {
+      startCalls3++;
+      resolveStart3 = () => resolve({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 });
+    }),
+    stopCapture: async target => { stops3.push(target); },
+  });
+  const s3a = hub3.subscribe({ tab_id: "tab-3", target_id: "target-c", generation: 1 });
+  const s3aId = [...hub3.subscriptions.keys()][0];
+  await hub3.unsubscribe(s3aId);
+  const s3b = hub3.subscribe({ tab_id: "tab-3", target_id: "target-c", generation: 1 });
+  resolveStart3();
+  await assert.rejects(s3a, staleErr);
+  const sub3b = await s3b;
+  assert.equal(startCalls3, 1, "second viewer reuses in-flight startCapture instead of starting a conflicting capture");
+  assert.deepEqual(stops3, [], "capture remains live for second viewer");
+
+  // Case 4: Non-Opus frames are rejected instead of being mislabeled as opus.
+  hub3.onCaptureEvent({ op: "frame", target: "target-c", seq: 1, codec: "pcm", data_base64: "AAAA" });
+  const empty = await hub3.next({ subscription_id: sub3b.subscription_id, wait_ms: 0 });
+  assert.equal(empty.frames.length, 0, "non-opus frames must not be queued");
+
+  assert.deepEqual(await hub3.unsubscribe(sub3b.subscription_id), { unsubscribed: true, tab_id: "tab-3" });
+  assert.deepEqual(stops3, ["target-c"], "capture stops once second viewer unsubscribes");
+});
+
+test("Row 1347: audio validation, subscription limit, and unavailable capture throw typed BrowserActionError instead of crashing UserDomainRefusal", async () => {
+  const unavailableHub = new BrowserAudioHub();
+  await assert.rejects(
+    unavailableHub.subscribe({ tab_id: "", target_id: "target-1", generation: 1 }),
+    error => error instanceof BrowserActionError && error.code === "invalid_request",
+    "invalid subscribe args must reject with BrowserActionError(invalid_request)",
+  );
+  await assert.rejects(
+    unavailableHub.subscribe({ tab_id: "tab-1", target_id: "target-1", generation: 1 }),
+    error => error instanceof BrowserActionError && error.code === "browser_audio_unavailable",
+    "missing startCapture must reject with BrowserActionError(browser_audio_unavailable)",
+  );
+  await assert.rejects(
+    unavailableHub.next({}),
+    error => error instanceof BrowserActionError && error.code === "invalid_request",
+    "missing subscription_id must reject with BrowserActionError(invalid_request)",
+  );
+
+  const hub = new BrowserAudioHub({
+    startCapture: async () => ({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 }),
+    stopCapture: async () => {},
+  });
+  for (let i = 0; i < MAX_AUDIO_SUBSCRIPTIONS; i++) {
+    await hub.subscribe({ tab_id: `tab-${i}`, target_id: `target-${i}`, generation: 1 });
+  }
+  let limitError = null;
+  await assert.rejects(
+    hub.subscribe({ tab_id: "tab-over", target_id: "target-over", generation: 1 }),
+    error => {
+      limitError = error;
+      return error instanceof BrowserActionError && error.code === "browser_audio_limit";
+    },
+    "exceeding MAX_AUDIO_SUBSCRIPTIONS must reject with BrowserActionError(browser_audio_limit)",
+  );
+  assert.match(hostErrorLabel(limitError), /browser_audio_limit kernel-browser-audio\.mjs:/);
+  assert.match(hostFailureMessage(limitError), /browser_audio_limit kernel-browser-audio\.mjs:/);
+
+  const host = new KernelBrowserHost(path.join(os.tmpdir(), "chariox-audio-refusal-unused"));
+  let hostError = null;
+  await assert.rejects(
+    host.audio.subscribe({ tab_id: "tab-1", target_id: "target-1", generation: 1 }),
+    error => {
+      hostError = error;
+      return error instanceof BrowserActionError && error.code === "browser_audio_unavailable";
+    },
+    "host audio subscribe without tab extension must reject with BrowserActionError(browser_audio_unavailable)",
+  );
+  assert.match(hostErrorLabel(hostError), /browser_audio_unavailable kernel-browser-host\.mjs:/);
+  assert.match(hostFailureMessage(hostError), /browser_audio_unavailable kernel-browser-host\.mjs:/);
+
+  const missingSubReply = await host.handle({ id: 1, method: "host.browser", params: { op: "audio_next" } });
+  assert.equal(missingSubReply.ok, false);
+  assert.equal(missingSubReply.error.code, "kernel_browser_failed");
+  assert.match(missingSubReply.error.message, /invalid_request kernel-browser-audio\.mjs:/);
+  assert.doesNotMatch(missingSubReply.error.message, /TypeError/);
 });

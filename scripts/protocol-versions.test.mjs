@@ -1,13 +1,16 @@
 // MP-07 / MP-08 / MP-10 / MP-11: every generated landing consumer must agree.
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawnSync } from "node:child_process"
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import test from "node:test"
+import assert from "node:assert/strict"
+import { repositoryRoot } from "./lib/protocol-versions.mjs"
 test("generated protocol consumers match the two runtime constants", () => {
   execFileSync(process.execPath, [new URL("generate-protocol-versions.mjs", import.meta.url).pathname, "--check"])
 })
 
-import assert from "node:assert/strict"
-import { readFileSync, readdirSync } from "node:fs"
-import { repositoryRoot } from "./lib/protocol-versions.mjs"
 test("MP-08/MP-10/MP-11 protocol tests use the generated pair instead of landing-number literals", () => {
   const pins = []
   for (const directory of ["apps/kernel/src", "apps/cli/src", "packages/kernel-client/src"]) {
@@ -44,4 +47,55 @@ test("process-control snapshot covers the generated protocol pair", () => {
   assert.ok(snapshot.shapes[0].processes.every(process => process.disk_io_bytes === 4096))
   assert.ok(snapshot.shapes.some(shape => shape.StopSessionProcesses))
   assert.ok(snapshot.shapes.some(shape => shape.SessionProcessesStopped))
+})
+
+// Row 1485: voice-conversation-1041.json asserts fixture["local"] == LOCAL_DAEMON_PROTOCOL_VERSION,
+// so generate-protocol-versions.mjs must rewrite it on every local protocol bump.
+test("generate-protocol-versions updates voice-conversation-1041.json on a local protocol bump", t => {
+  const rootPath = fileURLToPath(repositoryRoot)
+  const tmp = mkdtempSync(join(tmpdir(), "chariox-protocol-gen-"))
+  t.after(() => rmSync(tmp, { recursive: true, force: true }))
+  const copy = rel => {
+    const dest = join(tmp, rel)
+    mkdirSync(dirname(dest), { recursive: true })
+    cpSync(join(rootPath, rel), dest, { recursive: true })
+  }
+  for (const rel of [
+    "scripts/generate-protocol-versions.mjs",
+    "scripts/lib/protocol-versions.mjs",
+    "scripts/lib/protocol-hash-pins.mjs",
+    "apps/kernel/src/local/api/types.rs",
+    "apps/kernel/src/transport/relay_peer.rs",
+    "apps/kernel/src/agent_move/protocol-639-241.json",
+    "apps/kernel/src/local/api/tests/protocol_shapes",
+    "fixtures",
+    "packages/kernel-client/src/kernel-types.ts",
+    "docker/publication/Dockerfile",
+  ]) copy(rel)
+
+  const voiceRel = "apps/kernel/src/local/api/tests/protocol_shapes/voice-conversation-1041.json"
+  const voicePath = join(tmp, voiceRel)
+  const pair = JSON.parse(readFileSync(join(tmp, "fixtures/protocol-versions.json"), "utf8"))
+  const bumped = pair.local + 1
+
+  // 1. --check must fail when voice-conversation-1041.json has a stale local version.
+  const originalVoice = readFileSync(voicePath, "utf8")
+  writeFileSync(voicePath, originalVoice.replace(`"local": ${pair.local}`, `"local": ${pair.local - 1}`))
+  const staleCheck = spawnSync(process.execPath, [join(tmp, "scripts/generate-protocol-versions.mjs"), "--check"], { encoding: "utf8" })
+  assert.notEqual(staleCheck.status, 0, "stale voice-conversation-1041.json must fail --check")
+  assert.match(staleCheck.stderr, /voice-conversation-1041\.json is stale/)
+
+  // 2. Bumping LOCAL_DAEMON_PROTOCOL_VERSION and running generate-protocol-versions.mjs rewrites it.
+  const typesPath = join(tmp, "apps/kernel/src/local/api/types.rs")
+  writeFileSync(
+    typesPath,
+    readFileSync(typesPath, "utf8").replace(
+      `pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = ${pair.local};`,
+      `pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = ${bumped};`,
+    ),
+  )
+  const gen = spawnSync(process.execPath, [join(tmp, "scripts/generate-protocol-versions.mjs")], { encoding: "utf8" })
+  assert.equal(gen.status, 0, gen.stderr)
+  const updatedVoice = JSON.parse(readFileSync(voicePath, "utf8"))
+  assert.equal(updatedVoice.local, bumped)
 })

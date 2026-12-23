@@ -195,7 +195,7 @@ function installMirrorObserver(initialStyles = {}) {
     const r=box(node);let x=r.x+r.width/2,y=r.y+r.height/2;
     if(!(r.width>0&&r.height>0&&x>=0&&y>=0&&x<innerWidth&&y<innerHeight)) throw new Error('mirror offscreen node');
     let hit=node.ownerDocument.elementFromPoint(x,y);
-    while(hit?.shadowRoot?.elementFromPoint(x,y)) hit=hit.shadowRoot.elementFromPoint(x,y);
+    for(let shadow=0;shadow<128&&hit?.shadowRoot;shadow++){const child=hit.shadowRoot.elementFromPoint(x,y);if(!child||child===hit)break;hit=child;}
     if(hit!==node && !node.contains(hit)) throw new Error('mirror occluded node');
     for(let view=node.ownerDocument.defaultView;view!==window;view=view.parent){const owner=view.frameElement;if(!owner)throw new Error('mirror frame unavailable');if(getComputedStyle(owner).transform!=='none')throw new Error('mirror transformed frame requires coordinates');const b=owner.getBoundingClientRect(),style=getComputedStyle(owner);x+=b.x+owner.clientLeft+(parseFloat(style.paddingLeft)||0);y+=b.y+owner.clientTop+(parseFloat(style.paddingTop)||0);}
     if(x<0||y<0||x>=innerWidth||y>=innerHeight)throw new Error('mirror offscreen frame');
@@ -236,8 +236,9 @@ function installMirrorObserver(initialStyles = {}) {
   const activeTarget = (expected=[],editable=true) => {
     let node=document.activeElement;
     for(let depth=0;depth<128;depth++) {
-      const nested=node?.shadowRoot?.activeElement??(node?.localName==='iframe'?node.contentDocument?.activeElement:null);
-      if(!nested)break;node=nested;
+      let nested=node?.shadowRoot?.activeElement;
+      if(!nested&&node?.localName==='iframe'){try{nested=node.contentDocument?.activeElement??null;}catch{nested=null;}}
+      if(!nested||nested===node)break;node=nested;
     }
     const key=ids.get(node);
     if(!key||!live.has(key)||!node.isConnected||editable&&!node.isContentEditable&&!['input','textarea'].includes(node.localName))throw new Error('mirror unavailable native text focus');
@@ -245,7 +246,7 @@ function installMirrorObserver(initialStyles = {}) {
     if(expected.length){if(key!==expected[0].id)throw new Error('mirror changed native text focus');validate(expected);}
     return key;
   };
-  const focus = request => {locate(request);const node=live.get(request.node_id);node.focus({preventScroll:true});locate(request);let active=node.ownerDocument.activeElement;while(active?.shadowRoot?.activeElement)active=active.shadowRoot.activeElement;if(active!==node)throw new Error('mirror focus redirected');return true;};
+  const focus = request => {locate(request);const node=live.get(request.node_id);node.focus({preventScroll:true});locate(request);let active=node.ownerDocument.activeElement;for(let shadow=0;shadow<128&&active?.shadowRoot;shadow++){const child=active.shadowRoot.activeElement;if(!child||child===active)break;active=child;}if(active!==node)throw new Error('mirror focus redirected');return true;};
   const select = request => {
     const a=live.get(request.anchor_id),b=live.get(request.focus_id);
     if(!a?.isConnected||!b?.isConnected||a.nodeType!==3||b.nodeType!==3||a.ownerDocument!==b.ownerDocument||!Number.isInteger(request.anchor_offset)||!Number.isInteger(request.focus_offset)||request.anchor_offset<0||request.anchor_offset>a.length||request.focus_offset<0||request.focus_offset>b.length) throw new Error('mirror invalid selection');

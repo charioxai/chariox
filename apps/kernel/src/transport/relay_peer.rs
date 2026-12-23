@@ -282,7 +282,8 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 464 (row 1172, local 1041): generic plain-folder synchronization between paired kernels of
 /// one owner (`JoinFolderSyncPeer`, `GetFolderSyncManifest`, `FolderSyncNotify`).
 /// Peer 464 (local 1041, row 507): `VaultUseTarget::MachineLogin { kernel_id }` carried in home Vault workspace-secret requests.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 464;
+/// Peer 469 (L22 union, o#2918 MH-4): binds sealed direct WebRTC offers (466) and ICE gathering phase (468) to the peer version.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 469;
 /// Protocol 1041 / Peer 464: one file or tombstone entry exchanged in a generic folder-sync
 /// manifest between paired kernels of the same owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2509,7 +2510,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "2b3669ec4a6d3bfb642247296e6da4e095bf51afe7a7b0663b635ddf52394223",
+            "796b26bc4b9c755cbcf1b1366125c3a50f19fa95a4a9ec21d7a0e17413ff57aa",
         );
     }
 

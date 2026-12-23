@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::*;
 
 #[test]
@@ -1436,8 +1438,7 @@ async fn remote_workflow_submit_copies_the_account_once_and_never_sends_the_toke
     }
 }
 
-#[tokio::test]
-async fn leased_prompt_uses_shared_handoff_dispatch_before_provider_submission() {
+fn leased_worker_fixture() -> (DaemonApp, crate::execution_lease::LeasedAgent) {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.accept_remote_leases = true;
     let mut app = DaemonApp::bootstrap(config).expect("worker boot");
@@ -1464,6 +1465,67 @@ async fn leased_prompt_uses_shared_handoff_dispatch_before_provider_submission()
             None,
         )
         .expect("leased agent");
+    (app, leased)
+}
+
+#[tokio::test]
+async fn leased_response_before_delivery_acknowledgement_still_settles() {
+    let (mut app, leased) = leased_worker_fixture();
+    let (run, _) = crate::app::RemoteLeaseRuntime::new(&mut app)
+        .submit_leased_prompt(&leased.id, "reply immediately", Vec::new())
+        .expect("first worker prompt");
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    // Admission starts tracking before the PTY write. The reader can run
+    // before the writer acknowledges delivery of that same prompt.
+    runtime.owned.note_prompt_response_content(&run);
+    assert!(runtime.owned.prompt_has_response_content(&run));
+    runtime.owned.note_prompt_started(&run);
+    assert!(
+        runtime
+            .owned
+            .prompt_output_quiet_after_response(&run, std::time::Duration::ZERO),
+        "delivery acknowledgement must retain an early worker response"
+    );
+
+    let mut app = app.lock().await;
+    app.prompt_owner_complete_active_prompt_only(
+        &leased.backing_session_id,
+        &leased.backing_agent_id,
+    )
+    .expect("retire first prompt");
+    let next = PromptQueueItem::new(
+        "next-worker-prompt",
+        &leased.backing_attachment_id,
+        &leased.backing_agent_id,
+        "reply again",
+        PromptStatus::Running,
+    );
+    let outcome = app
+        .prompt_owner_submit_prepared_prompt(&leased.backing_session_id, next, false)
+        .expect("second worker prompt");
+    assert!(matches!(
+        outcome,
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+    drop(app);
+    runtime.owned.note_prompt_started(&run);
+    assert!(
+        !runtime.owned.prompt_has_response_content(&run),
+        "a new prompt on the same run must wait for its own response"
+    );
+    runtime.owned.note_prompt_response_content(&run);
+    assert!(
+        runtime
+            .owned
+            .prompt_output_quiet_after_response(&run, std::time::Duration::ZERO),
+        "a response after acknowledgement must also reach settlement"
+    );
+}
+
+#[tokio::test]
+async fn leased_prompt_uses_shared_handoff_dispatch_before_provider_submission() {
+    let (mut app, leased) = leased_worker_fixture();
     let entry = crate::history::SessionHistoryEntry::user_prompt(
         &leased.backing_session_id,
         &leased.backing_attachment_id,

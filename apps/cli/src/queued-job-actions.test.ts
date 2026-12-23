@@ -15,4 +15,8 @@ test("OF-22 VM and Stop actions address the current Room and opaque process id",
   await assert.rejects(performQueuedJobAction(client, "room-now", { ...job, remoteAvailable: false }, "remote"), /cannot run remotely/)
   assert.equal(sent.length, 2)
   await assert.rejects(performQueuedJobAction({ send: async <T>() => ({ Error: {} }) as T }, "room-now", job, "remote"), /did not confirm/)
+  await assert.rejects(performQueuedJobAction(client, "   ", job, "stop"), /No active Room/)
+  await assert.rejects(performQueuedJobAction(client, "room-now", { ...job, processId: "" }, "stop"), /missing a process id/)
+  await assert.rejects(performQueuedJobAction({ send: async <T>() => Object.create({ SessionProcessRemoteStarted: {} }) as T }, "room-now", job, "remote"), /did not confirm/)
+  await assert.rejects(performQueuedJobAction({ send: async <T>() => null as unknown as T }, "room-now", job, "stop"), /did not confirm/)
 })

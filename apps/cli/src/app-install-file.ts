@@ -19,7 +19,11 @@ type Attempt = {
   /** The kernel took the upload's bytes into the operation and the upload was aborted: never abort it again. */
   released?: boolean;
 }
-export class KernelFailure extends Error { constructor(readonly code: string) { super(messages[code] ?? `App request failed: ${code}`) } }
+export class KernelFailure extends Error {
+  constructor(readonly code: string) {
+    super(Object.hasOwn(messages, code) ? messages[code] : `App request failed: ${code}`)
+  }
+}
 /** A followed operation's status could not be read for ten polls in a row. */
 export class FollowLostContact extends Error {
   constructor(request: string) { super(`Lost contact with the kernel while following App operation ${request}.`) }
@@ -92,7 +96,12 @@ export class AppFileInstaller {
     const journal = reply.AppInstallationJournal as { updates?: Array<{ phase: string; generation: string; release?: { version?: string } }> } | undefined
     const latest = journal?.updates?.[0]
     const release = latest && `version ${latest.release?.version ?? "unknown"} (generation ${latest.generation})`
-    const newer = latest && read !== undefined && BigInt(latest.generation) > BigInt(read)
+    const newer = Boolean(
+      latest && read !== undefined
+      && /^\d+$/.test(String(latest.generation ?? ""))
+      && /^\d+$/.test(read)
+      && BigInt(latest.generation) > BigInt(read),
+    )
     if (latest && newer && latest.phase === "committed") return `Another client just updated this App to ${release}. Run the update again if you still want this file.`
     if (latest && newer && latest.phase !== "aborted") return `Another update of this App is in progress: ${release} is ${latest.phase}. Wait for it, then check /app status ${installation}.`
     return `Another client's update of this App is being prepared. Wait for it, then check /app status ${installation}.`
@@ -151,8 +160,9 @@ export class AppFileInstaller {
 
   private async poll(value: AppInstallOperationSummary, report: (value: AppInstallOperationSummary) => void,
     pollMs: number, until: number): Promise<AppInstallOperationSummary> {
+    const safePollMs = Number.isFinite(pollMs) ? Math.min(2_147_483_647, Math.max(0, Math.trunc(pollMs))) : 1_000
     for (let failures = 0; !terminalPhases.has(value.phase) && Date.now() < until;) {
-      try { await delay(pollMs, undefined, { signal: this.closing.signal }) } catch { break }
+      try { await delay(safePollMs, undefined, { signal: this.closing.signal }) } catch { break }
       let next: AppInstallOperationSummary
       try { next = await this.status(value.request_id) } catch (error) {
         if (this.disposed) break
@@ -399,14 +409,18 @@ export function formatInstallFailure(failure: string): string {
 }
 
 export function formatInstallOperation(value: AppInstallOperationSummary): string {
-  const label = { preparing: "Preparing App", awaiting_approval: "Awaiting approval in the operation's session", queued: "Approved; waiting for a free App worker slot to start", starting: "Starting App", committed: "App operation complete", cancelled: "App operation cancelled", failed: "App operation failed" }[value.phase]
+  const labels: Record<string, string> = { preparing: "Preparing App", awaiting_approval: "Awaiting approval in the operation's session", queued: "Approved; waiting for a free App worker slot to start", starting: "Starting App", committed: "App operation complete", cancelled: "App operation cancelled", failed: "App operation failed" }
+  const label = Object.hasOwn(labels, value.phase) ? labels[value.phase]! : "App operation"
   const detail = value.failure ? ` ${formatInstallFailure(value.failure)}` : ""
   const next = terminalPhases.has(value.phase) ? "" : " Use /app operation for status; /app cancel to cancel before it completes."
   return `${label}${value.installation_id ? `: ${value.installation_id}` : ""}.${detail} Operation ${value.request_id}.${next}`
 }
 
 export function formatInstallProgress(value: InstallProgress): string {
-  return `${value.phase === "hashing" ? "Checking App file" : "Uploading App"}: ${Math.floor(value.bytes * 100 / value.total)}%`
+  const pct = Number.isFinite(value.bytes) && Number.isFinite(value.total) && value.total > 0
+    ? Math.min(100, Math.max(0, Math.floor(value.bytes * 100 / value.total)))
+    : 0
+  return `${value.phase === "hashing" ? "Checking App file" : "Uploading App"}: ${pct}%`
 }
 export function terminalCwd(): string {
   const captured = process.env.CHARIOX_CLI_ORIGINAL_CWD

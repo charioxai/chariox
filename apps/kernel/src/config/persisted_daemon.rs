@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::daemon_config_lock::DaemonConfigLock;
-use super::paths::{default_config_dir, default_state_dir};
+use super::paths::default_config_dir;
 use super::private_file::write_private_file;
 use crate::error::DaemonError;
 
@@ -67,6 +67,9 @@ pub struct PersistedCloudRelayProfile {
     pub cloud_session_expires_at_ms: Option<u64>,
     #[serde(default)]
     pub token_expires_at_ms: Option<u64>,
+    /// Verifies the direct screen leases this Cloud signs. Each issued relay grant replaces it.
+    #[serde(default)]
+    pub direct_lease_public_key: Option<String>,
 }
 
 impl PersistedCloudRelayProfile {
@@ -152,21 +155,11 @@ pub(super) fn default_daemon_config_path() -> PathBuf {
     default_config_dir().join("daemon").join("config.json")
 }
 
-pub(super) fn legacy_daemon_config_path() -> PathBuf {
-    default_state_dir().join("daemon").join("config.json")
-}
-
 pub(super) fn load_persisted_relay_config() -> Option<PersistedDaemonConfig> {
-    for path in [default_daemon_config_path(), legacy_daemon_config_path()] {
-        let Ok(payload) = fs::read_to_string(path) else {
-            continue;
-        };
-        if let Ok(mut config) = serde_json::from_str::<PersistedDaemonConfig>(&payload) {
-            canonicalize_persisted_daemon_config(&mut config);
-            return Some(config);
-        }
-    }
-    None
+    let payload = fs::read_to_string(default_daemon_config_path()).ok()?;
+    let mut config = serde_json::from_str::<PersistedDaemonConfig>(&payload).ok()?;
+    canonicalize_persisted_daemon_config(&mut config);
+    Some(config)
 }
 
 pub(super) fn load_persisted_daemon_config() -> PersistedDaemonConfig {

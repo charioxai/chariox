@@ -136,3 +136,47 @@ test('MP-11 a current native window keeps its actual startup failure',async()=>{
  await assert.rejects(subscribeRegion(f.host,f.command,'terminal:a',undefined,{Capture}),error=>error===failure);
  assert.equal(f.calls.filter(c=>c==='close').length,1);assert.equal(f.host.displays.size,0);
 });
+
+test('Row 1449: WindowPageCapture.protection retires previous inner protection on tab switch, fill removal, and mid-refresh retire', async () => {
+ const { NativeRegionProtection } = await import('./kernel-browser-region-protection.mjs');
+ const origMeasure = NativeRegionProtection.prototype.measure;
+ const origRetire = NativeRegionProtection.prototype.retire;
+ let retiredCount = 0;
+ NativeRegionProtection.prototype.measure = async () => [];
+ NativeRegionProtection.prototype.retire = function () { retiredCount++; return origRetire.call(this); };
+ try {
+  // Case 1: switching front Tab or clearing fillTargets must retire the previous inner NativeRegionProtection.
+  const { f, regions } = protection({ fills: 1 });
+  f.tabs.set('t2', { tab_id: 't2', target_id: 'target-b', document_id: 'doc-b' });
+  await regions.refresh();
+  assert.equal(retiredCount, 0);
+  f.switchTo('target-b');
+  await regions.refresh();
+  assert.equal(retiredCount, 1, 'switching active tab must retire previous inner protection');
+  f.host.browser.fillTargets.clear();
+  await regions.regions(frame(performance.timeOrigin + performance.now() + 1));
+  assert.equal(retiredCount, 2, 'clearing fill targets must retire active inner protection');
+
+  // Case 2: calling retire() while refresh() is awaiting resolvePageTarget must not leave a leaked inner protection.
+  const { f: f2, regions: regions2 } = protection({ fills: 1 });
+  let releaseResolve;
+  const origResolve = f2.host.browser.resolvePageTarget;
+  f2.host.browser.resolvePageTarget = async (...args) => {
+   await new Promise(resolve => { releaseResolve = resolve; });
+   return origResolve(...args);
+  };
+  const pendingRefresh = regions2.refresh();
+  await new Promise(r => setImmediate(r));
+  regions2.retire();
+  releaseResolve();
+  await assert.rejects(pendingRefresh, /retired/);
+  // If a stale inner was created after retire() and NOT retired, switching fillTargets off would not have retired it
+  // or its retire() count would stay at 0. We must not create/retain an unretired inner when revision already advanced.
+  const beforeSecondRetire = retiredCount;
+  regions2.retire();
+  assert.equal(retiredCount, beforeSecondRetire, 'no leaked inner protection left behind after mid-refresh retire');
+ } finally {
+  NativeRegionProtection.prototype.measure = origMeasure;
+  NativeRegionProtection.prototype.retire = origRetire;
+ }
+});

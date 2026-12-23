@@ -21,7 +21,7 @@ impl KernelRuntimeOwnedState {
 
     /// The interaction backing a pending kernel operation. An ended or deleted Room
     /// cannot deliver an answer, even when the original caller is still waiting.
-    pub(super) fn kernel_operation_card(
+    pub(in crate::runtime::state) fn kernel_operation_card(
         &self,
         id: &str,
         pending: &PendingInteraction,
@@ -175,6 +175,7 @@ impl KernelRuntimeOwnedState {
 
     /// Row 1029: a ringing phone call. Every owner client and the Inbox show it; any of them answers, without
     /// a passkey (a call is answered like on any phone). It closes when the call stops ringing.
+    /// Row 1079: a Bluetooth pairing's question takes the same path; it closes when the pairing ends.
     pub(super) fn register_kernel_wide_call_interaction(
         &self,
         kind: super::InteractionSurface,
@@ -187,10 +188,23 @@ impl KernelRuntimeOwnedState {
         let owner = owner
             .filter(|owner| *owner == self.config_projection.local_owner_user_id())
             .ok_or_else(|| interaction_error("Only the local kernel owner receives calls"))?;
+        // A pairing code typed into the card makes it a choice card: clients take a typed
+        // reply only there.
+        let shaped = match interaction.kind() {
+            crate::session::RuntimeInteractionKind::Permission => true,
+            crate::session::RuntimeInteractionKind::Choice => {
+                interaction.custom_choice().is_some()
+                    && interaction.kernel_operation_id().is_some_and(|id| {
+                        id.starts_with(
+                            crate::runtime::state::device_runtime::BLUETOOTH_PAIR_OPERATION,
+                        )
+                    })
+            }
+        };
         if forwarding.is_some()
             || credential_owner.is_some()
             || interaction.agent_id().is_some()
-            || interaction.kind() != crate::session::RuntimeInteractionKind::Permission
+            || !shaped
             || interaction.custom_choice().is_some_and(|reply| {
                 reply.input_kind() != crate::session::RuntimeInteractionInputKind::Text
             })
@@ -249,6 +263,31 @@ impl KernelRuntimeOwnedState {
         drop(pending);
         self.person_inbox_changes.record_change();
         Ok(())
+    }
+
+    /// Names the caller on a call card that still waits for the person. Answers and closures take the card out under
+    /// the same lock, so a card that is gone does not come back; its identity, choices, message and deadline stay.
+    pub(in crate::runtime::state) fn rename_call_card(
+        &self,
+        id: &str,
+        title: String,
+        call: crate::local::CallCard,
+    ) {
+        let Ok(_mutation) = self.pending_interactions.mutation.lock() else {
+            return;
+        };
+        let mut pending = self.pending_interactions.write();
+        let Some(card) = pending
+            .get_mut(id)
+            .filter(|pending| pending.belongs_to(&self.session_store))
+            .and_then(|pending| pending.kernel_wide_interaction.as_mut())
+            .filter(|card| card.call().is_some_and(|shown| *shown != call))
+        else {
+            return;
+        };
+        *card = card.clone().with_title(title).with_call(call);
+        drop(pending);
+        self.person_inbox_changes.record_change();
     }
 
     pub(super) fn register_kernel_wide_access_interaction(
@@ -386,6 +425,82 @@ impl KernelRuntimeOwnedState {
         if pending.contains_key(interaction.id()) {
             return Err(interaction_error(super::INTERACTION_ALREADY_PENDING));
         }
+        pending.insert(
+            interaction.id().into(),
+            super::super::PendingInteraction {
+                codex_approval_transfer: None,
+                checking_answer: Default::default(),
+                waiting_tool_call: None,
+                goal_approval: None,
+                async_task_id: None,
+                answer_wake: None,
+                session_id: crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE.into(),
+                session_store_identity: self.session_store.weak_identity(),
+                agent_lifetime: None,
+                kernel_operation_owner: Some(owner.into()),
+                terminal_credential_owner: None,
+                kernel_operation_deadline: Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_secs(
+                            interaction.timeout_sec().expect("validated timeout"),
+                        ),
+                ),
+                passkey_prompt: None,
+                holder: super::super::DecisionHolder::User,
+                holder_tenure: 0,
+                responder: std::sync::Arc::new(std::sync::Mutex::new(Some(responder))),
+                kernel_wide_interaction: Some(interaction),
+                user_domain_interaction: None,
+            },
+        );
+        drop(pending);
+        self.person_inbox_changes.record_change();
+        Ok(())
+    }
+
+    /// A kernel-wide device safeguard card (such as remote/agent connectivity approval or timed
+    /// auto-revert confirmation) decided by the local owner without a passkey popup.
+    pub(super) fn register_kernel_wide_device_interaction(
+        &self,
+        kind: super::InteractionSurface,
+        interaction: crate::session::RuntimeInteraction,
+        responder: tokio::sync::oneshot::Sender<super::super::PendingInteractionResolution>,
+        owner: Option<&str>,
+        forwarding: Option<&crate::transport::relay_peer::RemoteNativeInteractionContext>,
+        credential_owner: Option<&str>,
+    ) -> Result<(), DaemonError> {
+        let owner = owner
+            .filter(|owner| *owner == self.config_projection.local_owner_user_id())
+            .ok_or_else(|| {
+                interaction_error("Only the local kernel owner decides device safeguards")
+            })?;
+        if forwarding.is_some()
+            || credential_owner.is_some()
+            || interaction.agent_id().is_some()
+            || kind.name() != "card_action"
+            || interaction.kind() != crate::session::RuntimeInteractionKind::Permission
+            || interaction.custom_choice().is_some()
+            || interaction.default_on_timeout().is_some()
+            || interaction
+                .choices()
+                .iter()
+                .any(crate::session::RuntimeInteractionChoice::requires_passkey)
+            || !interaction
+                .timeout_sec()
+                .is_some_and(|seconds| (1..=3600).contains(&seconds))
+        {
+            return Err(interaction_error("Invalid kernel-wide device decision"));
+        }
+        let interaction = interaction.with_card_type(kind.name());
+        super::card_registry::admit_scoped_card(kind, &interaction, &responder)?;
+        let mut pending = self.pending_interactions.write();
+        if pending.contains_key(interaction.id()) {
+            return Err(interaction_error(super::INTERACTION_ALREADY_PENDING));
+        }
+        self.queue_person_card_opened(
+            crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE,
+            &interaction,
+        );
         pending.insert(
             interaction.id().into(),
             super::super::PendingInteraction {

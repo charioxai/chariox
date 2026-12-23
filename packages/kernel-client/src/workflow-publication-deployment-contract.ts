@@ -123,16 +123,24 @@ export interface WorkflowPublicationDeploymentAdmissionContext {
 export function workflowPublicationDeploymentContractPath(
   publicationPackage: WorkflowPublicationPackageContractMetadata,
 ): string | null {
-  const packageVersion = normalizedPackageVersion(publicationPackage.package_version)
+  const pkg = objectRecord(publicationPackage, "publication package") as WorkflowPublicationPackageContractMetadata
+  const packageVersion = normalizedPackageVersion(pkg.package_version)
   if (packageVersion !== WORKFLOW_PUBLICATION_PACKAGE_VERSION) {
     throw new Error(`unsupported publication package_version ${packageVersion}`)
   }
-  const reference = publicationPackage.deployment_contract
+  const reference = pkg.deployment_contract
   if (reference?.schema_version !== WORKFLOW_PUBLICATION_DEPLOYMENT_CONTRACT_VERSION) {
     throw new Error("publication package v4 requires deployment_contract schema_version 1")
   }
-  const path = reference.path?.trim()
-  if (!path || path.startsWith("/") || path.includes("\\") || path.split("/").some((part) => part === ".." || part === "." || !part)) {
+  const path = typeof reference.path === "string" ? reference.path.trim() : ""
+  if (
+    !path
+    || path.startsWith("/")
+    || path.includes("\\")
+    || path.includes("\0")
+    || /^[a-zA-Z]:/.test(path)
+    || path.split("/").some((part) => part === ".." || part === "." || !part)
+  ) {
     throw new Error("publication package v4 requires a safe relative deployment_contract path")
   }
   return path
@@ -190,13 +198,13 @@ export function validateWorkflowPublicationDeploymentContract(
   for (const key of ["publication_id", "session_id", "workflow_id", "endpoint_id", "creator_user_id"] as const) {
     requireString(source[key], `deployment contract source ${key}`)
   }
-  if (source.captured_at_ms !== null && (!Number.isInteger(source.captured_at_ms) || Number(source.captured_at_ms) < 0)) {
+  if (source.captured_at_ms !== null && (!Number.isSafeInteger(source.captured_at_ms) || Number(source.captured_at_ms) < 0)) {
     throw new Error("deployment contract source captured_at_ms must be a non-negative integer or null")
   }
   if (
     source.workflow_revision !== undefined &&
     source.workflow_revision !== null &&
-    (!Number.isInteger(source.workflow_revision) || Number(source.workflow_revision) < 0)
+    (!Number.isSafeInteger(source.workflow_revision) || Number(source.workflow_revision) < 0)
   ) {
     throw new Error("deployment contract source workflow_revision must be a non-negative integer or null")
   }
@@ -208,7 +216,7 @@ export function validateWorkflowPublicationDeploymentContract(
     throw new Error("deployment contract compatibility package_version must be 4")
   }
   requireString(compatibility.minimum_kernel_version, "deployment contract minimum_kernel_version")
-  if (!Number.isInteger(compatibility.minimum_local_daemon_protocol_version)
+  if (!Number.isSafeInteger(compatibility.minimum_local_daemon_protocol_version)
     || Number(compatibility.minimum_local_daemon_protocol_version) < 1) {
     throw new Error("deployment contract minimum_local_daemon_protocol_version must be a positive integer")
   }
@@ -319,7 +327,7 @@ export function assertWorkflowPublicationDeploymentRuntimeCompatibility(
   admissionContext: WorkflowPublicationDeploymentAdmissionContext,
 ): void {
   const targetLocalDaemonProtocolVersion = admissionContext?.targetLocalDaemonProtocolVersion
-  if (!Number.isInteger(targetLocalDaemonProtocolVersion) || Number(targetLocalDaemonProtocolVersion) < 1) {
+  if (!Number.isSafeInteger(targetLocalDaemonProtocolVersion) || Number(targetLocalDaemonProtocolVersion) < 1) {
     throw new Error("deployment contract admission requires a positive target local daemon protocol version")
   }
   const minimumLocalDaemonProtocolVersion = contract.compatibility.minimum_local_daemon_protocol_version
@@ -738,22 +746,35 @@ function isCanonicalDnsName(value: string): boolean {
     return false
   }
   const labels = value.split(".")
+  const tld = labels.at(-1)
+  if (!tld || /^\d+$/.test(tld)) {
+    return false
+  }
   return labels.length >= 2 && labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
 }
 
 function requireExactKeys(record: Record<string, unknown>, keys: readonly string[], label: string): void {
   const expected = new Set(keys)
-  if (Object.keys(record).some((key) => !expected.has(key)) || keys.some((key) => !(key in record))) {
+  if (
+    Object.keys(record).some((key) => !expected.has(key))
+    || keys.some((key) => !Object.prototype.hasOwnProperty.call(record, key))
+  ) {
     throw new Error(`${label} fields are invalid`)
   }
 }
 
-function assertNoSecretPayloadFields(value: unknown, path = "deployment contract"): void {
+function assertNoSecretPayloadFields(
+  value: unknown,
+  path = "deployment contract",
+  seen = new WeakSet<object>(),
+): void {
+  if (!value || typeof value !== "object") return
+  if (seen.has(value)) return
+  seen.add(value)
   if (Array.isArray(value)) {
-    value.forEach((item, index) => assertNoSecretPayloadFields(item, `${path}[${index}]`))
+    value.forEach((item, index) => assertNoSecretPayloadFields(item, `${path}[${index}]`, seen))
     return
   }
-  if (!value || typeof value !== "object") return
   const forbidden = new Set(["authorization", "account_profile", "credential_payload", "password", "secret", "token"])
   for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
     const normalizedKey = key.toLowerCase()
@@ -761,6 +782,6 @@ function assertNoSecretPayloadFields(value: unknown, path = "deployment contract
     if (forbidden.has(normalizedKey) && !secretMetadataFlag) {
       throw new Error(`${path} contains forbidden secret payload field ${key}`)
     }
-    assertNoSecretPayloadFields(child, `${path}.${key}`)
+    assertNoSecretPayloadFields(child, `${path}.${key}`, seen)
   }
 }

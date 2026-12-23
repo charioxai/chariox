@@ -17,8 +17,13 @@ export function createPromptInputHistoryRefreshController<TimerHandle>(
 ): PromptInputHistoryRefreshController {
   let refreshInFlight: Promise<void> | null = null
   let pendingTimer: TimerHandle | undefined
+  let timerGeneration = 0
+  const safeDelayMs = typeof options.delayMs === "number" && Number.isFinite(options.delayMs) && options.delayMs >= 0
+    ? options.delayMs
+    : 0
 
   const clearPendingTimer = () => {
+    timerGeneration += 1
     if (pendingTimer === undefined) {
       return
     }
@@ -30,11 +35,14 @@ export function createPromptInputHistoryRefreshController<TimerHandle>(
     if (refreshInFlight) {
       return refreshInFlight
     }
-    refreshInFlight = options.refreshHistory(sessionId)
+    const pending = options.refreshHistory(sessionId)
       .finally(() => {
-        refreshInFlight = null
+        if (refreshInFlight === pending) {
+          refreshInFlight = null
+        }
       })
-    return refreshInFlight
+    refreshInFlight = pending
+    return pending
   }
 
   return {
@@ -43,12 +51,16 @@ export function createPromptInputHistoryRefreshController<TimerHandle>(
       if (pendingTimer !== undefined) {
         return
       }
+      const generation = ++timerGeneration
       pendingTimer = options.scheduleTimer(() => {
+        if (generation !== timerGeneration) {
+          return
+        }
         pendingTimer = undefined
         void refresh(sessionId).catch((error) => {
           options.onRefreshError?.(error, sessionId)
         })
-      }, options.delayMs)
+      }, safeDelayMs)
     },
     clearTimer() {
       clearPendingTimer()

@@ -54,8 +54,11 @@ export function createPromptAttachmentController(deps: PromptAttachmentControlle
       return
     }
     const current = deps.getPromptText()
-    const prefix = current.slice(0, at)
-    const suffix = current.slice(at)
+    const offset = typeof at === "number" && Number.isFinite(at)
+      ? Math.max(0, Math.min(current.length, Math.trunc(at)))
+      : current.length
+    const prefix = current.slice(0, offset)
+    const suffix = current.slice(offset)
     const before = prefix && !/\s$/.test(prefix) ? " " : ""
     const after = suffix && !/^\s/.test(suffix) ? " " : ""
     const content = tokens.join(" ")
@@ -130,9 +133,12 @@ export function createPromptAttachmentController(deps: PromptAttachmentControlle
       return true
     }
     if (edit.kind === "delete-text") {
-      const hasSelection = selection && selection.start !== selection.end
+      const hasSelection = selection
+        && typeof selection.start === "number" && Number.isFinite(selection.start)
+        && typeof selection.end === "number" && Number.isFinite(selection.end)
+        && selection.start !== selection.end
       deps.setPromptText(`${text.slice(0, edit.start)}${text.slice(edit.end)}`)
-      input.cursorOffset = hasSelection ? Math.min(selection.start, selection.end) : cursor
+      input.cursorOffset = hasSelection ? Math.max(0, Math.min(selection.start, selection.end)) : cursor
       requestAttachmentRender()
       return true
     }

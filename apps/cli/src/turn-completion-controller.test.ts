@@ -96,3 +96,32 @@ test("turn completion controller reset clears confirmation and pending timers", 
   assert.equal(harness.completions(), 0)
   assert.equal(harness.controller.isConfirmed(), false)
 })
+
+test("turn completion ignores stale timer callbacks after reset or active work and rejects NaN delays", () => {
+  const harness = createHarness()
+  harness.controller.confirmAndSchedule()
+  harness.controller.reset()
+  harness.advanceTo(300)
+  harness.timers[0]?.callback()
+  assert.equal(harness.completions(), 0)
+  assert.equal(harness.timers.length, 1)
+
+  const activeHarness = createHarness()
+  activeHarness.controller.confirmAndSchedule()
+  activeHarness.setActiveTurnWork(true)
+  activeHarness.advanceTo(300)
+  activeHarness.timers[0]?.callback()
+  assert.equal(activeHarness.completions(), 0)
+
+  let nanTimers = 0
+  const nanController = createTurnCompletionController<string>({
+    now: () => Number.NaN,
+    scheduleTimer: () => { nanTimers += 1; return "t" },
+    clearTimer: () => {},
+    hasActiveTurnWork: () => false,
+    getDelayMs: () => Number.NaN,
+    completeTurn: () => { assert.fail("must not complete on NaN delay") },
+  })
+  nanController.confirmAndSchedule()
+  assert.equal(nanTimers, 0)
+})

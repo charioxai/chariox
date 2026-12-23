@@ -7,6 +7,8 @@ use crate::durable_state::agent_lifecycle::{
 thread_local! {
     /// Runs once on a Stop's thread after it found the agent's work parked, before it cancels it.
     pub(super) static AFTER_PARKED_STOP_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+    /// Runs once on the delegate cascade thread after reading the child task, before cancelling it.
+    pub(super) static AFTER_DELEGATE_CASCADE_TASK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
 }
 impl KernelRuntimeOwnedState {
     /// Commits `cancellation`, which ends a task of `room`'s `agent`, under the prompt-owner
@@ -398,12 +400,28 @@ impl KernelRuntimeState {
         first_error.map_or(Ok(last), Err)
     }
 
+    /// Whether `prompt` is still the agent's turn and no cancel has reached it yet.
+    fn turn_waits_for_its_cancel(
+        &self,
+        task: &AgentTaskExecution,
+        prompt: &str,
+    ) -> Result<bool, DaemonError> {
+        let session = self.owned.session_store.get_session(&task.room_id)?;
+        Ok(self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &task.agent_id)
+            .is_some_and(|active| {
+                active.id() == prompt && active.status() != crate::session::PromptStatus::Cancelling
+            }))
+    }
+
     pub(super) async fn cancel_agent_task_resources(
         &self,
         root: &AgentTaskExecution,
     ) -> Result<(), DaemonError> {
         let answer = self.owned.public_agent_task_answer(root)?;
-        self.cancel_agent_task_resources_answering(root, answer)
+        self.cancel_agent_task_resources_answering(root, answer, None)
             .await
     }
 
@@ -413,6 +431,7 @@ impl KernelRuntimeState {
         &self,
         root: &AgentTaskExecution,
         root_answer: Option<serde_json::Value>,
+        root_failure: Option<&crate::provider::TurnOutcome>,
     ) -> Result<(), DaemonError> {
         let mut pending = vec![root.clone()];
         let mut seen = BTreeSet::new();
@@ -448,18 +467,29 @@ impl KernelRuntimeState {
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => {
-                        if let Some(cancellation) = self.owned.cancel_local_prompt_if_matches(
+                        match self.owned.cancel_local_prompt_if_matches(
                             &task.room_id,
                             &task.agent_id,
                             prompt.source_attachment_id(),
                             Some(prompt.id()),
-                        )? {
-                            if let Some(dispatch) = cancellation.dispatch {
-                                self.spawn_prompt_abort(
-                                    dispatch,
-                                    self.provider_runtime_lanes.clone(),
-                                );
+                        ) {
+                            Ok(Some(cancellation)) => {
+                                if let Some(dispatch) = cancellation.dispatch {
+                                    self.spawn_prompt_abort(
+                                        dispatch,
+                                        self.provider_runtime_lanes.clone(),
+                                    );
+                                }
                             }
+                            Ok(None) => {}
+                            // Another cancel of this turn (the sweep's, beside a Stop) got there
+                            // first: it ended the run and settles the turn, so nothing is left
+                            // to abort here.
+                            Err(
+                                DaemonError::NoActiveProviderRun { .. }
+                                | DaemonError::NoActivePrompt { .. },
+                            ) if !self.turn_waits_for_its_cancel(&task, prompt.id())? => {}
+                            Err(error) => return Err(error),
                         }
                     }
                 }
@@ -529,14 +559,22 @@ impl KernelRuntimeState {
                                 .find(|t| &t.task_id == id)
                             {
                                 // A Done child that retains work is ended too; with none, this changes nothing.
-                                if let Outcome::Task(cancelled) = self
-                                    .owned
-                                    .durable_state_store
-                                    .agent_lifecycle(Operation::CancelTask {
-                                        task: id.clone(),
-                                        owner: session.owner_user_id().into(),
-                                        revision: child_task.revision,
-                                    })?
+                                #[cfg(test)]
+                                AFTER_DELEGATE_CASCADE_TASK_READ.with(|hook| {
+                                    if let Some(hook) = hook.borrow_mut().take() {
+                                        hook();
+                                    }
+                                });
+                                if let Outcome::Task(cancelled) =
+                                    self.owned.commit_task_cancellation(
+                                        child_room,
+                                        resource,
+                                        Operation::CancelTask {
+                                            task: id.clone(),
+                                            owner: session.owner_user_id().into(),
+                                            revision: child_task.revision,
+                                        },
+                                    )?
                                 {
                                     pending.push(cancelled);
                                 }
@@ -709,11 +747,15 @@ impl KernelRuntimeState {
             {
                 let is_root = task.task_id == root.task_id;
                 let recovered = self.owned.recover_background_answer_outcome(&task)?;
-                let source_answer = is_root.then(|| root_answer.clone()).flatten().or_else(|| {
-                    recovered
-                        .as_ref()
-                        .map(|outcome| serde_json::json!({ "outcome": outcome }))
-                });
+                let failure = if is_root {
+                    root_failure.or(recovered.as_ref())
+                } else {
+                    recovered.as_ref()
+                };
+                let source_answer = is_root
+                    .then(|| root_answer.clone())
+                    .flatten()
+                    .or_else(|| failure.map(|outcome| serde_json::json!({ "outcome": outcome })));
                 let terminal = Operation::SourceOutcome {
                     now: crate::session::unix_epoch_ms(),
                     public_answer: source_answer,
@@ -728,7 +770,7 @@ impl KernelRuntimeState {
                 if is_root {
                     self.publish_to_parent_once(
                         &task,
-                        recovered.as_ref(),
+                        failure,
                         root_answer.as_ref(),
                         Some(terminal),
                     )

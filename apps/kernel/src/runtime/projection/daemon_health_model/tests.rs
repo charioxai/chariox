@@ -36,6 +36,7 @@ fn daemon_health_projection_records_actor_queue_snapshots() {
             process_id: 42,
             current_resident_set_bytes: Some(64 * 1024 * 1024),
             peak_resident_set_bytes: Some(128 * 1024 * 1024),
+            cpu: None,
         },
         CapabilityExecutorHealthSnapshot {
             max_concurrent_jobs: 64,

@@ -1,8 +1,10 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -58,6 +60,7 @@ async function bundle(t) {
     await chmod(join(dir, CONTEXT, path), path === PROVISIONER ? 0o775 : 0o664);
   }
   await writeFile(join(dir, 'SHA256SUMS'), 'not packaged\n');
+  for (const name of ['LICENSE', 'THIRD_PARTY_LICENSES.md']) await writeFile(join(dir, name), 'licence text\n');
   return { root, dir, output: join(root, 'Chariox-1.2.3.pkg') };
 }
 
@@ -92,10 +95,12 @@ test('the release bundle\'s darwin layout is accepted, and chariox-cli is packag
   const fixture = await bundle(t);
   await writeFile(join(fixture.dir, 'bin/chariox-relay'), Buffer.concat([ARM64, Buffer.from('relay')]), { mode: 0o755 });
   await rm(join(fixture.dir, 'SHA256SUMS'));
-  for (const name of ['LICENSE', 'manifest.json', 'manifest.sig']) await writeFile(join(fixture.dir, name), 'not packaged\n');
+  for (const name of ['manifest.json', 'manifest.sig']) await writeFile(join(fixture.dir, name), 'not packaged\n');
   const plan = await packagePlan(parseArguments(args(fixture, ['--unsigned']), {}));
   assert.deepEqual(plan.release.binaries.map(binary => binary.name), ['chariox', 'chariox-app-node-worker', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-kernel', 'chariox-relay']);
-  assert.deepEqual(plan.release.ignored, ['LICENSE', 'manifest.json', 'manifest.sig']);
+  assert.deepEqual(plan.release.ignored, ['manifest.json', 'manifest.sig']);
+  for (const name of ['LICENSE', 'THIRD_PARTY_LICENSES.md'])
+    assert.ok(plan.payload.some(entry => entry.path === `${PACKAGE_DIR}/${name}` && entry.mode === 0o444));
   assert.equal(plan.payload.find(entry => entry.path === `${PACKAGE_DIR}/bin.sha256`).content.split('\n').filter(Boolean)
     .map(line => line.split('  ')[1]).join(), '/usr/local/bin/chariox,/usr/local/bin/chariox-app-node-worker,/usr/local/bin/chariox-app-package,/usr/local/bin/chariox-app-wasm-worker,/usr/local/bin/chariox-kernel,/usr/local/bin/chariox-relay');
   // An older bundle's chariox-cli still installs beside it.
@@ -219,6 +224,31 @@ test('package preparation refuses a missing, linked or foreign-architecture WASM
     await assert.rejects(packagePlan(parseArguments(args(fixture, ['--unsigned']), {})),
       fault === 'missing' ? /no bin\/chariox-app-wasm-worker/ : fault === 'link' ? /regular file|link/ : /is x86_64/)
   }
+})
+
+test('the uninstaller removes every packaged file, and keeps an App file that changed', async t => {
+  const fixture = await bundle(t)
+  await mkdir(join(fixture.dir, 'share/chariox/apps'))
+  for (const name of ['mail.chariox-app', 'mail.publisher.json']) await writeFile(join(fixture.dir, 'share/chariox/apps', name), name)
+  const plan = await packagePlan(parseArguments(args(fixture, ['--unsigned']), {}))
+  const uninstall = async change => {
+    const root = await scratch(t)
+    for (const entry of plan.payload) {
+      const target = join(root, entry.path)
+      await mkdir(dirname(target), { recursive: true })
+      if (entry.source) await copyFile(entry.source, target)
+      else await writeFile(target, entry.content)
+    }
+    await change?.(root)
+    const script = join(root, 'uninstall.sh')
+    await writeFile(script, await renderTemplate('uninstall.sh', { ROOT: root }))
+    const result = spawnSync('/bin/bash', [script], { encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr)
+    await rm(script)
+    return readdirSync(root, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)
+  }
+  assert.deepEqual(await uninstall(), [])
+  assert.deepEqual(await uninstall(root => writeFile(join(root, 'usr/local/share/chariox/apps/mail.chariox-app'), 'edited')), ['mail.chariox-app'])
 })
 
 test('retired runtime installer flags are refused at the package boundary', () => {

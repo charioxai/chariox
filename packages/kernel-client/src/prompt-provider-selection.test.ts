@@ -341,3 +341,26 @@ test("a current cross-provider turn substitute still describes its agent", () =>
     ["claude-p", "claude-haiku-5-5", "low"],
   )
 })
+
+test("lagging fifth-provider runs do not match agents switched to another provider or OpenCode", () => {
+  const fifthRun = providerRun({
+    id: "run-fifth",
+    agent_instance_id: "agent-1",
+    adapter_key: "fifth",
+    provider: "fifth",
+    model: "fifth-1",
+  })
+
+  assert.equal(providerRunForPromptSelection(fifthRun, agent("agent-1", { provider: "fifth", model: "fifth-1" })), fifthRun)
+  assert.equal(providerRunForPromptSelection(fifthRun, agent("agent-1", { provider: "sixth", model: "sixth-1" })), null)
+  assert.equal(providerRunForPromptSelection(fifthRun, agent("agent-1", { provider: "opencode", model: "opencode/gpt-5.4" })), null)
+
+  const openCodeRun = providerRun({
+    id: "run-opencode",
+    agent_instance_id: "agent-1",
+    adapter_key: "opencode",
+    provider: "openai",
+    model: "openai/gpt-5.4",
+  })
+  assert.equal(providerRunForPromptSelection(openCodeRun, agent("agent-1", { provider: "opencode", model: "openai/gpt-5.4" })), openCodeRun)
+})

@@ -212,3 +212,66 @@ test("a page owning more than 64 frames is read up to the bound and reported tru
   assert.deepEqual(seen, { count: 1, truncated: true });
   await assert.rejects(withBrowserFrames(connection, "page", "tab", "doc-root", (frames) => frames, { strict: true }), { code: "snapshot_frame_limit" });
 });
+
+test("Row 1449: BrowserFrameSessions clear() and close() drop tracked workerSessions", async () => {
+  const worker = (sessionId) => ({
+    method: "Target.attachedToTarget",
+    sessionId: "root",
+    params: { sessionId, waitingForDebugger: true, targetInfo: { type: "worker" } },
+  });
+  const connection = frameConnection();
+
+  const onClear = new BrowserFrameSessions(new BrowserFrameTargets(), () => "tab");
+  onClear.observe(worker("w-clear"), connection);
+  assert.equal(onClear.workerSessions.size, 1);
+  onClear.clear();
+  assert.equal(onClear.workerSessions.size, 0, "clear() must reset workerSessions");
+  assert.equal(onClear.observe({ method: "Target.detachedFromTarget", params: { sessionId: "w-clear" } }, connection), false);
+
+  const onClose = new BrowserFrameSessions(new BrowserFrameTargets(), () => "tab");
+  onClose.observe(worker("w-close"), connection);
+  assert.equal(onClose.workerSessions.size, 1);
+  await onClose.close();
+  assert.equal(onClose.workerSessions.size, 0, "close() must reset workerSessions");
+  assert.equal(onClose.observe({ method: "Target.detachedFromTarget", params: { sessionId: "w-close" } }, connection), false);
+});
+
+test("Row 1449: BrowserFrameSessions initialize() skips remaining CDP calls when removed mid-enable or mid-onSessionInit", async () => {
+  // Removed while Page.enable is in flight: must not call Page.getFrameTree or Target.setAutoAttach.
+  {
+    let unblockEnable;
+    const enableGate = new Promise((resolve) => { unblockEnable = resolve; });
+    const connection = frameConnection(async (method) => {
+      if (method === "Page.enable") await enableGate;
+    });
+    const listener = new BrowserFrameSessions(new BrowserFrameTargets(), () => "tab");
+    listener.observe(attached("child-enable", "root"), connection);
+    await settle();
+    listener.clear();
+    unblockEnable();
+    await settle();
+    await settle();
+    assert.ok(!connection.calls.some((c) => c.method === "Page.getFrameTree"), "must skip Page.getFrameTree after removal during Page.enable");
+    assert.ok(!connection.calls.some((c) => c.method === "Target.setAutoAttach"), "must skip Target.setAutoAttach after removal during Page.enable");
+    assert.ok(connection.calls.some((c) => c.method === "Runtime.runIfWaitingForDebugger" && c.sessionId === "child-enable"));
+    assert.ok(connection.calls.some((c) => c.method === "Target.detachFromTarget" && c.params.sessionId === "child-enable"));
+  }
+
+  // Removed while onSessionInit is in flight: must not call Target.setAutoAttach.
+  {
+    let unblockInit;
+    const initGate = new Promise((resolve) => { unblockInit = resolve; });
+    const connection = frameConnection();
+    const listener = new BrowserFrameSessions(new BrowserFrameTargets(), () => "tab", async () => {
+      await initGate;
+    });
+    listener.observe(attached("child-init", "root"), connection);
+    await settle();
+    await settle();
+    await listener.close();
+    unblockInit();
+    await settle();
+    await settle();
+    assert.ok(!connection.calls.some((c) => c.method === "Target.setAutoAttach"), "must skip Target.setAutoAttach after removal during onSessionInit");
+  }
+});

@@ -423,21 +423,17 @@ impl ProviderLoginProcessRecord {
                 Some(crate::session::RuntimeInteractionChoiceStyle::Secondary),
             )],
             (self.backend == ProviderLoginProcessBackend::Terminal).then(|| {
+                let descriptor = crate::provider::provider_descriptor(self.provider.as_str());
+                let label = descriptor.map_or("Send response", |descriptor| {
+                    descriptor.capabilities.login_response_label
+                });
+                let placeholder = descriptor.map_or("Enter your response", |descriptor| {
+                    descriptor.capabilities.login_response_placeholder
+                });
                 crate::session::RuntimeInteractionCustomChoice::secret(
                     "provider-response",
-                    if matches!(self.provider.as_str(), "claude" | "antigravity") {
-                        "Sign-in code"
-                    } else {
-                        "Send response"
-                    },
-                    Some(
-                        match self.provider.as_str() {
-                            "claude" => "Paste the whole code",
-                            "antigravity" => "Paste the code or callback URL",
-                            _ => "Enter your response",
-                        }
-                        .to_string(),
-                    ),
+                    label,
+                    Some(placeholder.to_string()),
                     Some(1),
                     Some(8 * 1024),
                 )

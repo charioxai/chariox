@@ -170,7 +170,7 @@
     <h1>TUI and Web Terminal UX Parity Plan</h1>
     <p>
       Plan to close the local TUI UX gap against the web terminal for Freeform agent panes,
-      prompt queue and steering behavior, prompt chrome, screen footer, and Waiting Room.
+      prompt queue and steering behavior, prompt chrome, screen footer, and Room List.
       Workflow canvas behavior is intentionally out of scope because the TUI has no canvas.
     </p>
 
@@ -179,7 +179,7 @@
       <p>
         The TUI should feel analogous to the web Freeform terminal where the medium allows it:
         assistant messages expanded, non-assistant activity blobs collapsed by default, historical turns
-        auto-collapsed, queue/steering visible and actionable, footer state consistent, and Waiting Room
+        auto-collapsed, queue/steering visible and actionable, footer state consistent, and Room List
         rows/footers driven by the same runtime facts.
       </p>
     </section>
@@ -188,8 +188,8 @@
     <p>
       Live visual PTY drills were run against the TUI using the seeded web-parity visual session. The first pass exposed
       duplicate queue rendering, unreliable queue action projection, narrow-row clipping, and sparse collapsed blob rows.
-      Follow-up slices closed the queue rendering and actionability gaps, added bounded footer/Waiting Room rows,
-      extended the live visual drill to cover collapsed blobs plus attached-to-Waiting-Room transition state,
+      Follow-up slices closed the queue rendering and actionability gaps, added bounded footer/Room List rows,
+      extended the live visual drill to cover collapsed blobs plus attached-to-Room-List transition state,
       and added direct loaded lazy-history blob evidence.
     </p>
     <ul>
@@ -198,7 +198,7 @@
       <li>Full parity evidence directory: <code>target/live-tui-web-parity-visual-session/71615-1782836922319/evidence</code>.</li>
       <li>Loaded-history evidence directory: <code>target/live-tui-web-parity-visual-session/74228-1782837422850/evidence</code>.</li>
       <li>Latest live assertions include <code>initial</code>, <code>attached-initial</code>, <code>blobs-initial</code>, <code>blob-expanded-layout</code>, <code>loaded-history</code>, <code>loaded-history-layout</code>, <code>post-raw-steer</code>, <code>waiting-room</code>, and <code>waiting-room-layout</code> through the visual-control automation socket.</li>
-      <li>Generated terminal captures are saved under <code>terminal-captures/</code> as 80x24 and 120x32 text plus PNG files for attached, raw shortcut, expanded blob, loaded-history, and Waiting Room states.</li>
+      <li>Generated terminal captures are saved under <code>terminal-captures/</code> as 80x24 and 120x32 text plus PNG files for attached, raw shortcut, expanded blob, loaded-history, and Room List states.</li>
       <li><code>pnpm --filter @chariox/cli run tui-web-parity:drill</code> passed with 150 focused tests, syntax checks, and drill JSON validation.</li>
       <li><code>pnpm run validation:suite</code> passed with 534 shared non-live validation tests.</li>
       <li>The live PTY wrappers were exited cleanly after each run.</li>
@@ -250,7 +250,7 @@
           <td>This area is not the primary blocker.</td>
         </tr>
         <tr>
-          <td>Waiting Room</td>
+          <td>Room List</td>
           <td><code>/waiting</code> transitioned successfully and rows populated, but footer text showed the same clipping risk as the queue strip.</td>
           <td><span class="status ok">Closed</span>: row/footer width assertions are present and the live drill now validates attached transition plus seeded idle/done session rows with generated 80x24 and 120x32 terminal captures.</td>
         </tr>
@@ -289,7 +289,7 @@
         </tr>
         <tr>
           <td><span class="status ok">Landed</span></td>
-          <td>Waiting Room work counts</td>
+          <td>Room List work counts</td>
           <td>Recent-session rows now surface working, active prompt, and queued prompt counts from runtime activity.</td>
         </tr>
         <tr>
@@ -335,7 +335,7 @@
         <tr>
           <td><span class="status ok">Landed</span></td>
           <td>Compact screen footer summary</td>
-          <td>The attached-session and Waiting Room screen footer summaries now compact action labels and truncate as a last resort against the live terminal width, keeping 80-column footer text bounded.</td>
+          <td>The attached-session and Room List screen footer summaries now compact action labels and truncate as a last resort against the live terminal width, keeping 80-column footer text bounded.</td>
         </tr>
         <tr>
           <td><span class="status ok">Landed</span></td>
@@ -349,8 +349,8 @@
         </tr>
         <tr>
           <td><span class="status ok">Landed</span></td>
-          <td>Waiting Room row width assertions</td>
-          <td>Waiting Room menu rows now format through a width-bounded helper, with 80-column truncation and wider-row preservation covered by focused tests.</td>
+          <td>Room List row width assertions</td>
+          <td>Room List menu rows now format through a width-bounded helper, with 80-column truncation and wider-row preservation covered by focused tests.</td>
         </tr>
         <tr>
           <td><span class="status ok">Landed</span></td>
@@ -364,13 +364,13 @@
         </tr>
         <tr>
           <td><span class="status ok">Landed</span></td>
-          <td>Live blob and Waiting Room validation</td>
-          <td>The live PTY drill now asserts collapsed blob roles, lazy history placeholders, normal assistant/user/error expansion, attached-to-Waiting-Room transition, seeded idle/done session rows, and compact session row summaries.</td>
+          <td>Live blob and Room List validation</td>
+          <td>The live PTY drill now asserts collapsed blob roles, lazy history placeholders, normal assistant/user/error expansion, attached-to-Room-List transition, seeded idle/done session rows, and compact session row summaries.</td>
         </tr>
         <tr>
           <td><span class="status ok">Landed</span></td>
-          <td>Waiting Room transition wiring</td>
-          <td>The app root now passes slice state into the primary transcript composition so a detached Waiting Room redraw can render slice and recent-session rows during live transition drills.</td>
+          <td>Room List transition wiring</td>
+          <td>The app root now passes slice state into the primary transcript composition so a detached Room List redraw can render slice and recent-session rows during live transition drills.</td>
         </tr>
         <tr>
           <td><span class="status ok">Landed</span></td>
@@ -380,7 +380,7 @@
         <tr>
           <td><span class="status ok">Landed</span></td>
           <td>Generated terminal capture evidence</td>
-          <td>The live visual-control drill now writes bounded 80x24 and 120x32 text plus PNG terminal captures for attached, raw-shortcut, blob-expanded, loaded-history, and Waiting Room states, with line-width assertions before artifact creation.</td>
+          <td>The live visual-control drill now writes bounded 80x24 and 120x32 text plus PNG terminal captures for attached, raw-shortcut, blob-expanded, loaded-history, and Room List states, with line-width assertions before artifact creation.</td>
         </tr>
         <tr>
           <td><span class="status ok">Landed</span></td>
@@ -493,15 +493,15 @@
         </tr>
         <tr>
           <td>Screen footer</td>
-          <td>Status region reports connect/session/focus/action feedback and Waiting Room hints.</td>
-          <td>TUI derives active prompt, queue depth, status line, hotkeys, connection, sync footer text, and width-bounded attached/Waiting Room footer summaries.</td>
-          <td><span class="status ok">Aligned</span>: broader live-drill assertions now include generated 80x24 and 120x32 footer/status captures for attached and Waiting Room states.</td>
+          <td>Status region reports connect/session/focus/action feedback and Room List hints.</td>
+          <td>TUI derives active prompt, queue depth, status line, hotkeys, connection, sync footer text, and width-bounded attached/Room List footer summaries.</td>
+          <td><span class="status ok">Aligned</span>: broader live-drill assertions now include generated 80x24 and 120x32 footer/status captures for attached and Room List states.</td>
         </tr>
         <tr>
-          <td>Waiting Room</td>
+          <td>Room List</td>
           <td>Richer recent-session picker, session tree, side panels, web-only unattached-agent surfaces, and modal actions.</td>
           <td>Compact rows for start, sessions, external provider sessions, remotes, slices, terminals, and theme, with recent-activity sorting, work/done markers, prompt counts, and recovery next actions.</td>
-          <td><span class="status ok">Aligned</span>: row semantics, screen footer compaction, row width assertions, attached transition validation, and wider/narrower terminal capture coverage are present for the TUI Waiting Room surface.</td>
+          <td><span class="status ok">Aligned</span>: row semantics, screen footer compaction, row width assertions, attached transition validation, and wider/narrower terminal capture coverage are present for the TUI Room List surface.</td>
         </tr>
       </tbody>
     </table>
@@ -535,7 +535,7 @@
         lazy-history content detail.
       </li>
       <li>
-        <strong>Apply the same compact layout rules to Waiting Room and footer actions.</strong>
+        <strong>Apply the same compact layout rules to Room List and footer actions.</strong>
         Done for row/footer formatting, session-row truncation tests, live attached transition validation, and generated
         terminal capture at 80x24 and 120x32 widths.
       </li>
@@ -543,13 +543,13 @@
         <strong>Add parity drills as invariants.</strong>
         Done for behavior assertions in the seeded TUI/Web fixture: queued prompt appears once, queued notices are
         excluded from transcript scrollback, raw shortcut steering removes stale rows, blobs expose collapsed/expanded
-        state, turn collapse still works in focused tests, Waiting Room rows/footer hints render without overlap, and
+        state, turn collapse still works in focused tests, Room List rows/footer hints render without overlap, and
         generated emulator-style terminal captures are saved as a second layer.
       </li>
       <li>
         <strong>Keep this below clients where possible.</strong>
         Done for this parity plan: queue projection, notice filtering, blob summaries, history loading, footer state,
-        and Waiting Room rows stay in shared TUI/kernel-client paths with no parallel prompt, history, permission,
+        and Room List rows stay in shared TUI/kernel-client paths with no parallel prompt, history, permission,
         attachment, or relay authority path. No serialized protocol shape change was required for the TUI parity slices.
       </li>
     </ol>
@@ -592,17 +592,17 @@
         submissions never render as normal user turns.
       </li>
       <li>
-        <strong>Done.</strong> Align Waiting Room row semantics with web: sorting by recent activity, active work markers, unread idle output,
+        <strong>Done.</strong> Align Room List row semantics with web: sorting by recent activity, active work markers, unread idle output,
         active/queued prompt counts where available, remote/slice recovery next actions, and footer hints.
       </li>
       <li>
         <strong>Done.</strong> Add live visual-control assertions for collapsed transcript blobs, lazy history placeholders,
-        assistant/user/error expansion, attached-to-Waiting-Room transition, seeded idle/done session rows, and bounded
+        assistant/user/error expansion, attached-to-Room-List transition, seeded idle/done session rows, and bounded
         session row summaries.
       </li>
       <li>
         <strong>Done.</strong> Add a <code>request_room_list</code> automation action that routes through the same attached
-        Waiting Room transition path as the TUI, with focused handler coverage for attached and detached states.
+        Room List transition path as the TUI, with focused handler coverage for attached and detached states.
       </li>
       <li>
         <strong>Done.</strong> Route raw stdin queued-prompt shortcuts through the same strip handler as prompt textarea
@@ -611,7 +611,7 @@
       </li>
       <li>
         <strong>Done.</strong> Add a <code>capture-layouts</code> live visual-control action that writes bounded 80x24
-        and 120x32 text plus PNG terminal captures for attached, raw-shortcut, blob-expanded, and Waiting Room states.
+        and 120x32 text plus PNG terminal captures for attached, raw-shortcut, blob-expanded, and Room List states.
       </li>
       <li>
         <strong>Done.</strong> Add an <code>expand-history-blob</code> live visual-control action that expands a lazy
@@ -631,16 +631,16 @@
       <li><code>apps/cli/src/agent-pane-state.test.ts</code>: collapse-state preservation, history backfill, loaded blob preservation, and completed-turn rendering across refresh.</li>
       <li><code>apps/cli/src/queued-prompt-transcript.test.ts</code>, <code>queued-prompt-strip-state.test.ts</code>, <code>agent-interaction-strip-controller.test.ts</code>, and <code>prompt-keydown-controller.test.ts</code>: projected actionability, stale controls, strip source state, action rendering, and keyboard routing.</li>
       <li><code>apps/cli/src/cli-automation-snapshot.test.ts</code>: automation snapshots expose queued-prompt strip rows, selected index, and transcript queue metadata for live parity drills.</li>
-      <li><code>apps/cli/src/cli-automation-handler.test.ts</code>: automation queued-prompt steer/cancel actions route through the selected or addressed strip item, and <code>request_room_list</code> uses the attached or detached Waiting Room path as appropriate.</li>
+      <li><code>apps/cli/src/cli-automation-handler.test.ts</code>: automation queued-prompt steer/cancel actions route through the selected or addressed strip item, and <code>request_room_list</code> uses the attached or detached Room List path as appropriate.</li>
       <li><code>apps/cli/src/cli-stdin-key-controller.test.ts</code> and <code>prompt-keydown-controller.test.ts</code>: raw stdin and prompt textarea shortcuts route queued-prompt actions before prompt-owned handlers, with escape-prefix stdin keys normalized into the existing Alt shortcut shape.</li>
       <li><code>apps/cli/src/split-pane-footer.test.ts</code>: provider/model/mode/permission/runtime placement, substitute/slice metadata, activity badges, and compact footer parts.</li>
       <li><code>apps/cli/src/session-chrome-state.test.ts</code> and <code>prompt-chrome-projection-controller.test.ts</code>: active prompt and queue depth footer priority.</li>
       <li><code>apps/cli/src/waiting-room-session-rows.test.ts</code> and <code>waiting-room-rows.test.ts</code>: recent-activity sorting, active work, unread done, queue counts, next actions, menu composition, and focus normalization parity.</li>
-      <li><code>apps/cli/src/waiting-room-menu-row.test.ts</code>: Waiting Room menu rows truncate at 80 columns and preserve full content on wider terminal budgets.</li>
+      <li><code>apps/cli/src/waiting-room-menu-row.test.ts</code>: Room List menu rows truncate at 80 columns and preserve full content on wider terminal budgets.</li>
       <li><code>apps/cli/src/history-loading-render-controller.test.ts</code>, <code>cli-loading-state-controller.test.ts</code>, and <code>transcript-history-autoload-controller.test.ts</code>: visible loading/error state and older-history autoload behavior.</li>
       <li><code>apps/web/src/terminal/queued-prompt-action-controller.test.ts</code>: web steering/cancel behavior remains locked.</li>
       <li><code>apps/web/src/terminal/turn-state.test.ts</code> and <code>turn-renderer.test.ts</code>: web turn collapse and steering chronology remain locked.</li>
-      <li><code>apps/cli/scripts/live-tui-web-parity-visual-session.mjs</code> and <code>tui-web-parity-visual-control.mjs</code>: live PTY fixture plus <code>assert-blobs</code>, <code>expand-history-blob</code>, <code>capture-layouts</code>, and <code>waiting-room</code> actions validate collapsed blob roles, lazy history placeholders, loaded lazy-history text, normal message expansion, attached transition, seeded idle/done Waiting Room rows, raw queue shortcut delivery, and bounded terminal captures.</li>
+      <li><code>apps/cli/scripts/live-tui-web-parity-visual-session.mjs</code> and <code>tui-web-parity-visual-control.mjs</code>: live PTY fixture plus <code>assert-blobs</code>, <code>expand-history-blob</code>, <code>capture-layouts</code>, and <code>waiting-room</code> actions validate collapsed blob roles, lazy history placeholders, loaded lazy-history text, normal message expansion, attached transition, seeded idle/done Room List rows, raw queue shortcut delivery, and bounded terminal captures.</li>
       <li>Full live PTY evidence: <code>target/live-tui-web-parity-visual-session/71615-1782836922319/evidence</code>.</li>
       <li>Loaded-history live PTY evidence: <code>target/live-tui-web-parity-visual-session/74228-1782837422850/evidence</code>.</li>
       <li>Latest terminal captures: <code>terminal-captures/attached-initial.*</code>, <code>terminal-captures/post-raw-steer.*</code>, <code>terminal-captures/blob-expanded-layout.*</code>, <code>terminal-captures/loaded-history-layout.*</code>, and <code>terminal-captures/waiting-room-layout.*</code>.</li>
@@ -714,7 +714,7 @@ pnpm --filter @chariox/cli run tui-web-parity:visual-control --action report</co
       <li>Steered prompt appears in the correct chronological position without creating a new active turn.</li>
       <li>Pane footer shows the same runtime facts as web in TUI form: status, alias, provider, model, mode, permission, runtime placement, and slice/substitute hints.</li>
       <li>Screen footer prioritizes fatal errors, active prompt, queue depth, status line, connection, and hotkeys consistently.</li>
-      <li>Waiting Room rows show working/done/idle sessions, remote and slice next actions, and footer hints matching web semantics where applicable.</li>
+      <li>Room List rows show working/done/idle sessions, remote and slice next actions, and footer hints matching web semantics where applicable.</li>
     </ul>
 
     <h2>Non-Goals</h2>

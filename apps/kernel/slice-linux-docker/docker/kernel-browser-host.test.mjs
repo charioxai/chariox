@@ -15,7 +15,7 @@ import { BrowserMemory } from "./browser-memory.mjs";
 import { BrowserControllerStdioServer } from "./browser-controller.mjs";
 import path from "node:path";
 import { encodePng, decodePng, maskPng } from "./kernel-browser-pixels.mjs";
-import { KernelBrowserHost, SHOWN_IDLE_MS, UNWATCHED_MEDIA_PAUSE_MS, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
+import { BACKGROUND_FREEZE_MS, KernelBrowserHost, SHOWN_IDLE_MS, UNWATCHED_MEDIA_PAUSE_MS, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
 import { candidates as macCandidates, launchEnvironment as macEnvironment } from "./kernel-browser-macos.mjs";
 import { launchEnvironment as linuxEnvironment } from "./kernel-browser-linux.mjs";
 import { launchArguments, HostChromium, chromiumTemporaryEnvironment } from "./kernel-browser-process.mjs";
@@ -34,7 +34,7 @@ test('MP-08 / MP-11: Chromium temporary sockets use the held private directory t
   for (const pid of [0, 1, -1, NaN]) assert.throws(() => chromiumTemporaryEnvironment(environment, 5, pid));
 });
 
-function fixture(root, { realCdp = false, personIdleMs, backgroundIdleMs, shownIdleMs, unwatchedMediaPauseMs } = {}) {
+function fixture(root, { realCdp = false, personIdleMs, backgroundIdleMs, shownIdleMs, unwatchedMediaPauseMs, backgroundFreezeMs } = {}) {
   fixture.popups = [];
   const pages = new Map();
   let next = 0;
@@ -84,7 +84,7 @@ function fixture(root, { realCdp = false, personIdleMs, backgroundIdleMs, shownI
     clearViewport: async target => connection.send('Emulation.clearDeviceMetricsOverride', {}, `session-${target}`),
     inputCapture: { hold: async()=>async()=>{}, run: async (_connection, _session, operation) => operation() },
   });
-  return { host: new KernelBrowserHost(root, { chromium, ...(personIdleMs ? { personIdleMs } : {}), ...(backgroundIdleMs ? { backgroundIdleMs } : {}), ...(shownIdleMs ? { shownIdleMs } : {}), ...(unwatchedMediaPauseMs ? { unwatchedMediaPauseMs } : {}), browserFactory: realCdp
+  return { host: new KernelBrowserHost(root, { chromium, ...(personIdleMs ? { personIdleMs } : {}), ...(backgroundIdleMs ? { backgroundIdleMs } : {}), ...(shownIdleMs ? { shownIdleMs } : {}), ...(unwatchedMediaPauseMs ? { unwatchedMediaPauseMs } : {}), ...(backgroundFreezeMs ? { backgroundFreezeMs } : {}), browserFactory: realCdp
     ? () => new BrowserCdpClient({ connectionFactory: async () => connection }) : browserFactory }), chromium, handlers, sent, pages, connection };
 }
 
@@ -1307,6 +1307,37 @@ test('MP-08/MP-10 navigate answers at commit without all-tab reconciles', () => 
   assert.equal(reconciles, 0, 'no all-tab reconcile on the navigation path');
   const tab = result.tabs.find(entry => entry.tab_id === opened.tab_id);
   assert.equal(tab.document_id, 'doc-next'); assert.equal(tab.url, 'https://example.com/next');
+}));
+
+// The person types an address right after opening the Browser: the home page commits just before the address goes out.
+test('MP-08/MP-10 an address typed while the home page opens is not refused when that page commits', () => using(async ({ host, pages, connection, sent }) => {
+  const opened = await host.request({ op: 'open', url: 'about:blank' });
+  const target = host.tabs.get(opened.tab_id).target_id, send = connection.send, displayTarget = host.displayTarget;
+  connection.send = async (method, params, session) => {
+    const reply = await send(method, params, session);
+    if (method !== 'Page.navigate') return reply;
+    pages.set(target, { url: params.url, document_id: 'doc-typed' });
+    return { ...reply, loaderId: 'doc-typed' };
+  };
+  let commits = 0;
+  host.displayTarget = async function (...args) {
+    const tab = await displayTarget.apply(this, args);
+    if (commits < 2) pages.set(target, { url: 'https://home.example/', document_id: `doc-home-${++commits}` });
+    return tab;
+  };
+  const address = { op: 'navigate', tab_id: opened.tab_id, generation: opened.generation, url: 'https://example.com/typed' };
+  // Whoever names the page it read is refused once another page is there.
+  await assert.rejects(host.request({ ...address, document_id: host.tabs.get(opened.tab_id).document_id }), error => error.code === 'stale_document_reference');
+  assert.ok(!sent.some(call => call.method === 'Page.navigate'));
+  await host.request(address);
+  assert.equal(pages.get(target).url, address.url);
+}, { realCdp: true }));
+test('MP-08/MP-10 an address typed while the home page commits during the page read is sent', () => using(async ({ host, pages }) => {
+  const opened = await host.request({ op: 'open', url: 'about:blank' }), displayTarget = host.displayTarget;
+  let reads = 0;
+  host.displayTarget = async function (...args) { if (++reads === 1) throw Object.assign(new Error('retired'), { code: 'user_domain_stale_reference' }); return displayTarget.apply(this, args); };
+  await host.request({ op: 'navigate', tab_id: opened.tab_id, generation: opened.generation, url: 'https://example.com/typed' });
+  assert.equal(pages.get(host.tabs.get(opened.tab_id).target_id).url, 'https://example.com/typed');
 }));
 
 // MP-08/MP-10 (review #1009 @ec754ee48 P2): a redirect commits another address; the navigation reply,
@@ -2675,6 +2706,104 @@ test('Row 954: clean window closes, launch failures and normal restarts never qu
   assert.equal(afterLaunchFail.tabs.find(t=>t.tab_id===active.tab_id)?.url,'https://www.wikipedia.org/','1 crash + 1 launch failure must not quarantine');
 }));
 
+test('Row 1322: mid-restore browser crash preserves crash count across stopNow(recovering) and quarantines the crashing tab instead of looping', {timeout:10000}, () => using(async ({host,chromium,handlers}) => {
+  const safe=await host.request({op:'open',url:'https://example.com/'});
+  const bad=await host.request({op:'open',url:'https://console.cloud.google.com/auth/clients'});
+  const logged=[];
+  const origWrite=process.stderr.write.bind(process.stderr);
+  process.stderr.write=(chunk,...rest)=>{const text=String(chunk);if(text.includes('CHARIOX-LOG '))logged.push(text.trim());return origWrite(chunk,...rest);};
+  try {
+    // 1st crash -> recovery starts restoring tabs, and Chrome crashes AGAIN mid-restore while opening console.cloud.google.com
+    // BEFORE save() completes, forcing startNow() into catch -> stopNow({ recovering: true }).
+    chromium.child.signalCode='SIGSEGV';
+    for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+    await new Promise(r=>setTimeout(r,300));
+    const origCreateTab=host.createTab.bind(host);
+    let crashedMidRestore=false;
+    host.createTab=async(url,tabId,opts)=>{
+      if(!crashedMidRestore && url==='https://console.cloud.google.com/auth/clients'){
+        crashedMidRestore=true;
+        chromium.child.signalCode='SIGSEGV';
+        chromium.connection.closeReason='cdp_pipe_eof';
+        chromium.connection.open=false;
+        throw new Error('MD-2: private CDP pipe closed');
+      }
+      return origCreateTab(url,tabId,opts);
+    };
+    await assert.rejects(host.request({op:'state'}));
+    // Next recovery must NOT reset rapidCrashes to 0; it must recognize the mid-restore crash (count=2) and quarantine console.cloud.google.com.
+    await new Promise(r=>setTimeout(r,550));
+    const afterMidRestoreCrash=await host.request({op:'state'});
+    assert.equal(afterMidRestoreCrash.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/','safe tab still restored');
+    assert.equal(afterMidRestoreCrash.tabs.find(t=>t.tab_id===bad.tab_id)?.url,'about:blank','mid-restore crashing tab must be quarantined on 2nd crash');
+    assert.equal(host.rapidCrashes,2,'rapid crash count must increment across mid-restore crash');
+    assert.ok(logged.some(l=>l.includes('browser_restore_quarantined scope=active count=1 rapid_crashes=2')),`expected quarantine log, got ${JSON.stringify(logged)}`);
+  } finally {
+    process.stderr.write=origWrite;
+  }
+}));
+
+test('Row 1322: renderer-quarantined tab reports clear title and recovers via toolbar BrowserReload', {timeout:10000}, () => using(async ({host,connection,pages,handlers}) => {
+  const origSend=connection.send.bind(connection);
+  connection.send=async(method,params,session)=>{
+    if(method==='Page.reload'){
+      const target=session?.replace('session-','');
+      if(pages.has(target))pages.set(target,{...pages.get(target),document_id:'loader-reloaded'});
+      return {};
+    }
+    if(method==='Page.navigate'){
+      const target=session?.replace('session-','');
+      if(pages.has(target))pages.set(target,{...pages.get(target),url:params.url,document_id:'loader-navigated'});
+      return {frameId:'frame',loaderId:'loader-navigated'};
+    }
+    return origSend(method,params,session);
+  };
+  const opened=await host.request({op:'open',url:'https://console.cloud.google.com/'});
+  const tab=opened.tabs.find(t=>t.tab_id===opened.tab_id);
+  const targetId=host.tabs.get(tab.tab_id).target_id;
+  const sessionId=host.browser.sessionsByTarget.get(targetId);
+  const emit=msg=>{for(const h of [...handlers])h(msg);};
+  // 3 rapid renderer crashes enter renderer quarantine.
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  emit({method:'Page.frameNavigated',sessionId,params:{frame:{loaderId:'loader-r1'}}});
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  emit({method:'Page.frameNavigated',sessionId,params:{frame:{loaderId:'loader-r2'}}});
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  assert.equal(host.browser.rendererRecovery.isQuarantined(targetId),true);
+  const quarantinedState=await host.request({op:'state'});
+  const qTab=quarantinedState.tabs.find(t=>t.tab_id===tab.tab_id);
+  assert.equal(qTab.title,'Tab crashed repeatedly (reload or navigate to restore)');
+  // Human toolbar BrowserReload clears quarantine and reloads the tab cleanly.
+  const reloaded=await host.request({
+    op:'input',
+    tab_id:tab.tab_id,
+    generation:quarantinedState.generation,
+    document_id:qTab.document_id,
+    input:{kind:'key',key:'BrowserReload'},
+  });
+  assert.equal(host.browser.rendererRecovery.isQuarantined(targetId),false);
+  assert.notEqual(reloaded.tabs.find(t=>t.tab_id===tab.tab_id)?.title,'Tab crashed repeatedly (reload or navigate to restore)');
+
+  // Re-quarantine and verify address-bar navigate also escapes renderer quarantine cleanly.
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  emit({method:'Page.frameNavigated',sessionId,params:{frame:{loaderId:'loader-n1'}}});
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  emit({method:'Page.frameNavigated',sessionId,params:{frame:{loaderId:'loader-n2'}}});
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  assert.equal(host.browser.rendererRecovery.isQuarantined(targetId),true);
+  const q2=await host.request({op:'state'});
+  const q2Tab=q2.tabs.find(t=>t.tab_id===tab.tab_id);
+  const navigated=await host.request({
+    op:'navigate',
+    tab_id:tab.tab_id,
+    generation:q2.generation,
+    document_id:q2Tab.document_id,
+    url:'https://example.com/',
+  });
+  assert.equal(host.browser.rendererRecovery.isQuarantined(targetId),false);
+  assert.equal(navigated.tabs.find(t=>t.tab_id===tab.tab_id)?.url,'https://example.com/');
+}, { realCdp: true }));
+
 test('MP-08/MP-10 a cancelled viewer does not cancel shared browser recovery', () => using(async ({host,chromium}) => {
   const opened=await host.request({op:'open',url:'about:blank'});chromium.child.exitCode=139;
   const start=chromium.start,began=Promise.withResolvers(),gate=Promise.withResolvers();
@@ -3665,6 +3794,26 @@ test('browsertools: full_page falls back to JPEG for a page whose PNG is too lar
   await assert.rejects(host.request(agentShot(opened, { full_page: true })), error => error.code === 'kernel_browser_failed' && /viewport screenshot.*omit full_page.*access is still held/i.test(error.message));
   assert.ok((await host.request({op:'state',focused_agent:true})).tabs.length, 'a protected full-page refusal retains browser access');
   assert.equal(sent.slice(before).filter(call => call.method === 'Page.captureScreenshot').length, 0, 'no unmasked pixels are captured');
+}));
+
+test('Row 1449: full_page refuses unknown protection flipped mid-metrics on a viewport-sized protected page and rejects non-finite content width', () => using(async ({ host, connection, sent }) => {
+  const opened = await host.request({ op: 'open', url: 'about:blank' });
+  const tab = host.tabs.get(opened.tab_id);
+  host.protection = { values: [], targets: [{ kind: 'browser', target_id: tab.target_id, document_id: tab.document_id, value_hash: 'unbound' }], unknown: false };
+  withCdp(connection, method => {
+    if (method === 'Page.getLayoutMetrics') {
+      host.protection = { ...host.protection, unknown: true };
+      return { cssContentSize: { width: 1280, height: 800 }, cssVisualViewport: { pageX: 0, pageY: 0 } };
+    }
+    return undefined;
+  });
+  const before = sent.length;
+  await assert.rejects(host.request(agentShot(opened, { full_page: true })), error => error.reason === 'full_page_protected');
+  assert.equal(sent.slice(before).filter(call => call.method === 'Page.captureScreenshot').length, 0);
+
+  host.protection = { values: [], targets: [], unknown: false };
+  withCdp(connection, method => method === 'Page.getLayoutMetrics' ? { cssContentSize: { width: Infinity, height: 800 }, cssVisualViewport: { pageX: 0, pageY: 0 } } : undefined);
+  await assert.rejects(host.request(agentShot(opened, { full_page: true })), error => error.reason === 'image_too_large');
 }));
 
 // MP-08/MP-09/MP-10/MP-11: browsertools r1 op 2 through the host: agents save, nobody else does.
@@ -6424,6 +6573,72 @@ test("Computer desktop viewer protects visible browser video and delayed autopla
   assert.equal(host.frozenTargets.has(targetId), true, "delayed autoplay tab freezes once paused");
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
 
+test("Row 1484: non-active unwatched background tabs freeze after backgroundFreezeMs even without playing media or while another tab is watched, and wake cleanly on focus", () => using(async ({ host, sent, connection }) => {
+  assert.equal(BACKGROUND_FREEZE_MS, 30_000);
+  const bg = await host.request({ op: "open", url: "https://bg.example/feed" });
+  const fg = await host.request({ op: "open", url: "https://fg.example/active" });
+  const bgTarget = host.tabs.get(bg.tab_id).target_id;
+  const fgTarget = host.tabs.get(fg.tab_id).target_id;
+  host.activeTarget = fgTarget;
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+      sent.push({ method, params, sessionId });
+      return { result: { value: 0 } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // Viewer is watching fg ONLY; bg is hidden/unwatched and has NO active video (paused=0).
+  host.mirror.streams.set("viewer-fg", { tab_id: fg.tab_id });
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(bgTarget), false, "first tick starts background idle grace");
+  assert.equal(host.frozenTargets.has(fgTarget), false, "watched foreground tab stays active");
+
+  await new Promise(resolve => setTimeout(resolve, 75));
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(bgTarget), true, "idle background tab freezes even with 0 active media and another tab watched");
+  assert.equal(host.frozenTargets.has(fgTarget), false, "watched foreground tab stays active");
+
+  // Already-frozen background tab is not poked again by subsequent pauseUnwatchedMedia ticks.
+  const evalsBefore = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')")).length;
+  await host.pauseUnwatchedMedia();
+  const evalsAfter = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')")).length;
+  assert.equal(evalsAfter, evalsBefore, "already-frozen background tab is not woken by media checks");
+
+  // Focusing/subscribing to the frozen background tab wakes it immediately.
+  await host.wakeTarget(bgTarget);
+  assert.equal(host.frozenTargets.has(bgTarget), false, "wakeTarget unfreezes background tab cleanly");
+  const lifecycle = sent.filter(c => c.method === "Page.setWebLifecycleState").map(c => c.params.state);
+  assert.deepEqual(lifecycle, ["frozen", "active"]);
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50 }));
+
+test("Row 1484: stale audio subscription is reaped on idle tick so active tab can freeze", () => using(async ({ host, sent }) => {
+  const shown = await host.request({ op: "open", url: "https://example.com/audio" });
+  const targetId = host.tabs.get(shown.tab_id).target_id;
+  host.activeTarget = targetId;
+  let now = 10_000;
+  host.audio.now = () => now;
+  host.audio.idleTimeoutMs = 50;
+  host.audio.startCapture = async () => ({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 });
+  const stopped = [];
+  host.audio.stopCapture = async target => { stopped.push(target); };
+
+  await host.audio.subscribe({ tab_id: shown.tab_id, target_id: targetId, generation: host.generation });
+  assert.equal(host.watched(), true);
+
+  await new Promise(resolve => setTimeout(resolve, 75));
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(targetId), false, "fresh audio subscription still counts as watched");
+
+  now += 100;
+  await host.freezeIdleShown();
+  assert.deepEqual(stopped, [targetId], "stale audio subscription is reaped and capture stopped");
+  assert.equal(host.audio.size, 0);
+  assert.equal(host.frozenTargets.has(targetId), true, "active tab freezes once stale audio subscription is reaped");
+}, { shownIdleMs: 50, unwatchedMediaPauseMs: 50_000, backgroundFreezeMs: 50_000 }));
+
 test("row 1374: ensureWatchedWindow and show_tab keep the active foreground tab in Chrome's main window (slot 0) so reconcile never snaps active_tab_id back to a background tab", () => using(async ({ host }) => {
   await host.request({ op: "start" });
   const tab1Open = await host.request({ op: "open", url: "https://www.google.com/" });
@@ -6534,4 +6749,296 @@ test("row 1374: ensureWatchedWindow and show_tab keep the active foreground tab 
   assert.equal(tabWindow.get(tab2.target_id), 10);
   assert.equal(promoted?.holders.has("visible-page-tab2"), true);
   assert.equal(promoted?.holders.has("visible-page-tab2-promoted"), true);
+}));
+
+test("audio_unsubscribe immediately marks the tab unwatched when the last viewer leaves while preserving the wire reply", () => using(async ({ host, sent, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://video.example/audio-only" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  host.activeTarget = targetId;
+
+  const stopped = [];
+  host.tabGroups = {
+    startAudioCapture: async () => ({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 }),
+    stopAudioCapture: async target => { stopped.push(target); },
+  };
+
+  let mediaPlaying = true;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+      sent.push({ method, params, sessionId });
+      const paused = mediaPlaying ? 1 : 0;
+      mediaPlaying = false;
+      return { result: { value: paused } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  const sub1 = await host.handle({ id: "a-sub-1", method: "host.browser", params: { op: "audio_subscribe", tab_id: tabId, generation: opened.generation } });
+  const sub2 = await host.handle({ id: "a-sub-2", method: "host.browser", params: { op: "audio_subscribe", tab_id: tabId, generation: opened.generation } });
+  assert.equal(sub1.ok, true);
+  assert.equal(sub2.ok, true);
+  assert.equal(host.isTabWatched(tabId), true);
+  assert.equal(host.tabUnwatchedAt.has(tabId), false);
+
+  // Removing the first of two viewers keeps the tab watched and does not start the unwatched clock.
+  const unsub1 = await host.handle({ id: "a-unsub-1", method: "host.browser", params: { op: "audio_unsubscribe", subscription_id: sub1.result.subscription_id } });
+  assert.equal(unsub1.ok, true);
+  assert.deepEqual(unsub1.result, { unsubscribed: true }, "wire reply shape must remain { unsubscribed }");
+  assert.equal(host.tabUnwatchedAt.has(tabId), false, "second audio viewer still protects the tab");
+
+  // Removing the last audio viewer immediately stamps tabUnwatchedAt before any idle poll runs.
+  const unsub2 = await host.handle({ id: "a-unsub-2", method: "host.browser", params: { op: "audio_unsubscribe", subscription_id: sub2.result.subscription_id } });
+  assert.equal(unsub2.ok, true);
+  assert.deepEqual(unsub2.result, { unsubscribed: true });
+  assert.deepEqual(stopped, [targetId]);
+  assert.equal(host.tabUnwatchedAt.has(tabId), true, "audio_unsubscribe must call noteTabUnwatched immediately");
+
+  // Re-unsubscribing an already-removed subscription returns { unsubscribed: false }.
+  const unsubAgain = await host.handle({ id: "a-unsub-3", method: "host.browser", params: { op: "audio_unsubscribe", subscription_id: sub2.result.subscription_id } });
+  assert.equal(unsubAgain.ok, true);
+  assert.deepEqual(unsubAgain.result, { unsubscribed: false });
+
+  // After unwatchedMediaPauseMs elapses, the very first pauseUnwatchedMedia() pass pauses and freezes the tab without an extra tick delay.
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await host.pauseUnwatchedMedia();
+  assert.equal(mediaPlaying, false, "first pauseUnwatchedMedia pass must pause media once grace elapses from audio_unsubscribe");
+  assert.equal(host.frozenTargets.has(targetId), true, "first pauseUnwatchedMedia pass must freeze the tab");
+
+  // If another viewer (mirror) still watches the tab, audio_unsubscribe must NOT mark it unwatched.
+  await host.wakeTarget(targetId);
+  host.mirror.streams.set("mirror-1", { tab_id: tabId });
+  const sub3 = await host.handle({ id: "a-sub-3", method: "host.browser", params: { op: "audio_subscribe", tab_id: tabId, generation: opened.generation } });
+  assert.equal(sub3.ok, true);
+  const unsub3 = await host.handle({ id: "a-unsub-4", method: "host.browser", params: { op: "audio_unsubscribe", subscription_id: sub3.result.subscription_id } });
+  assert.equal(unsub3.ok, true);
+  assert.deepEqual(unsub3.result, { unsubscribed: true });
+  assert.equal(host.tabUnwatchedAt.has(tabId), false, "live mirror viewer must keep tab protected after audio_unsubscribe");
+  host.mirror.streams.delete("mirror-1");
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
+
+test("host.secret fill and capture wake a frozen background tab directly without waking stale requests", () => using(async ({ host, connection }) => {
+  const bgUrl = "https://example.test/login";
+  const bgOpen = await host.request({ op: "open", url: bgUrl });
+  const bgTab = bgOpen.tabs.find(t => t.tab_id === bgOpen.tab_id);
+  const bgTarget = host.tabs.get(bgTab.tab_id).target_id;
+
+  const fgOpen = await host.request({ op: "open", url: "https://example.test/foreground" });
+  const fgTarget = host.tabs.get(fgOpen.tab_id).target_id;
+  host.activeTarget = fgTarget;
+  host.frozen = null;
+
+  const order = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Page.setWebLifecycleState") {
+      order.push(["lifecycle", params.state, sessionId]);
+      return {};
+    }
+    return origSend(method, params, sessionId);
+  };
+  host.browser.performAction = async action => {
+    order.push(["performAction", action.target_id]);
+    return {};
+  };
+  host.browser.captureValue = async req => {
+    order.push(["captureValue", req.target_id]);
+    return "captured-secret-value";
+  };
+
+  const freezeBackground = () => {
+    host.frozenTargets.set(bgTarget, { connection, sessionId: "bg-session", targetId: bgTarget });
+    host.mediaPausedTargets.add(bgTarget);
+    host.tabUnwatchedAt.set(bgTab.tab_id, Date.now() - 10_000);
+  };
+
+  // 1. Stale host.secret fill must fail before waking the frozen background tab.
+  freezeBackground();
+  const staleFill = await host.handle({
+    id: "stale-fill",
+    method: "host.secret",
+    params: {
+      tab_id: bgTab.tab_id,
+      generation: fgOpen.generation,
+      document_id: "stale-doc-id",
+      node_ref: "backend:10",
+      observed_by: "terminal:owner",
+      action: { kind: "fill", text: "fixture-secret", expected_document_url: bgUrl },
+    },
+  });
+  assert.equal(staleFill.ok, false);
+  assert.equal(host.frozenTargets.has(bgTarget), true, "stale host.secret must not wake a frozen background tab");
+  assert.deepEqual(order, []);
+
+  // 2. Valid host.secret fill wakes the frozen background tab before performAction runs.
+  const okFill = await host.handle({
+    id: "bg-fill",
+    method: "host.secret",
+    params: {
+      tab_id: bgTab.tab_id,
+      generation: fgOpen.generation,
+      document_id: bgTab.document_id,
+      node_ref: "backend:10",
+      observed_by: "terminal:owner",
+      action: { kind: "fill", text: "fixture-secret", expected_document_url: bgUrl },
+    },
+  });
+  assert.equal(okFill.ok, true);
+  assert.deepEqual(order, [
+    ["lifecycle", "active", "bg-session"],
+    ["performAction", bgTarget],
+  ], "host.secret fill must wake frozen background target before performAction");
+  assert.equal(host.frozenTargets.has(bgTarget), false);
+  assert.equal(host.mediaPausedTargets.has(bgTarget), false);
+  assert.equal(host.tabUnwatchedAt.has(bgTab.tab_id), false);
+
+  // 3. Stale host.secret capture must fail before waking the frozen background tab.
+  order.length = 0;
+  freezeBackground();
+  const staleCapture = await host.handle({
+    id: "stale-capture",
+    method: "host.secret",
+    params: {
+      op: "capture",
+      tab_id: bgTab.tab_id,
+      generation: fgOpen.generation,
+      document_id: "stale-doc-id",
+      node_ref: "backend:11",
+      expected_document_url: bgUrl,
+    },
+  });
+  assert.equal(staleCapture.ok, false);
+  assert.equal(host.frozenTargets.has(bgTarget), true, "stale captureSecret must not wake a frozen background tab");
+  assert.deepEqual(order, []);
+
+  // 4. Valid host.secret capture wakes the frozen background tab before captureValue runs.
+  const okCapture = await host.handle({
+    id: "bg-capture",
+    method: "host.secret",
+    params: {
+      op: "capture",
+      tab_id: bgTab.tab_id,
+      generation: fgOpen.generation,
+      document_id: bgTab.document_id,
+      node_ref: "backend:11",
+      expected_document_url: bgUrl,
+    },
+  });
+  assert.equal(okCapture.ok, true);
+  assert.equal(okCapture.result.value, "captured-secret-value");
+  assert.deepEqual(order, [
+    ["lifecycle", "active", "bg-session"],
+    ["captureValue", bgTarget],
+  ], "captureSecret must wake frozen background target before captureValue");
+  assert.equal(host.frozenTargets.has(bgTarget), false);
+  assert.equal(host.mediaPausedTargets.has(bgTarget), false);
+  assert.equal(host.tabUnwatchedAt.has(bgTab.tab_id), false);
+}));
+
+test("row 1462: agent open and navigate report DNS, connection, and HTTP load failures while human open stays fire-and-forget", () => using(async ({ host, connection, pages }) => {
+  const realCdp = new BrowserCdpClient({ connectionFactory: async () => connection });
+  host.browserFactory = () => realCdp;
+  const origSend = connection.send;
+  let nextNavReply = { loaderId: "doc-ok" };
+  let nextHttpStatus = null;
+  let nextFrameTree = null;
+  let pageNavigateCount = 0;
+  let releaseSlowHumanNavigate = null;
+  let holdHumanNavigate = false;
+  connection.send = async (method, params, session) => {
+    if (method === "Page.navigate") {
+      pageNavigateCount += 1;
+      if (holdHumanNavigate) {
+        return await new Promise((resolve) => { releaseSlowHumanNavigate = () => resolve({ loaderId: "doc-human" }); });
+      }
+      const target = session?.replace("session-", "");
+      if (target && pages.has(target)) pages.set(target, { ...pages.get(target), url: params.url });
+      if (nextHttpStatus && session) {
+        realCdp.recordConnectionEvent({
+          method: "Network.responseReceived",
+          sessionId: session,
+          params: {
+            type: "Document",
+            loaderId: nextNavReply.loaderId,
+            response: { status: nextHttpStatus.status, statusText: nextHttpStatus.statusText, url: params.url },
+          },
+        });
+      }
+      return nextNavReply;
+    }
+    if (method === "Page.getFrameTree" && nextFrameTree) {
+      return { frameTree: { frame: nextFrameTree } };
+    }
+    return origSend(method, params, session);
+  };
+
+  const started = await host.handle({ id: 9001, method: "host.browser", params: { op: "start" } });
+  assert.equal(started.ok, true);
+  const gen = started.result.generation;
+
+  // 1. Agent open with DNS failure reports load_failed + navigation_error
+  nextNavReply = { loaderId: "doc-dns", errorText: "net::ERR_NAME_NOT_RESOLVED" };
+  nextHttpStatus = null;
+  nextFrameTree = null;
+  const openDns = await host.handle({
+    id: 9002,
+    method: "host.browser",
+    params: { op: "open", url: "https://nonexistent.invalid/", focused_agent: true },
+  });
+  assert.equal(openDns.ok, true);
+  assert.equal(openDns.result.load_failed, true);
+  assert.equal(openDns.result.navigation_error?.kind, "dns");
+  assert.equal(openDns.result.navigation_error?.error_text, "net::ERR_NAME_NOT_RESOLVED");
+
+  // 2. Agent open with HTTP 404 reports load_failed + http_status 404
+  nextNavReply = { loaderId: "doc-404" };
+  nextHttpStatus = { status: 404, statusText: "Not Found" };
+  const open404 = await host.handle({
+    id: 9003,
+    method: "host.browser",
+    params: { op: "open", url: "https://example.test/missing", focused_agent: true },
+  });
+  assert.equal(open404.ok, true);
+  assert.equal(open404.result.load_failed, true);
+  assert.equal(open404.result.navigation_error?.kind, "http");
+  assert.equal(open404.result.navigation_error?.http_status, 404);
+
+  // 3. Agent navigate with connection refused committing chrome-error reports load_failed
+  const tabId = open404.result.tab_id;
+  const currentDoc = host.tabs.get(tabId)?.document_id;
+  let frameTreeCalls = 0;
+  nextNavReply = { loaderId: "doc-conn", errorText: "net::ERR_CONNECTION_REFUSED" };
+  nextHttpStatus = null;
+  const origSend2 = connection.send;
+  connection.send = async (method, params, session) => {
+    if (method === "Page.getFrameTree") {
+      frameTreeCalls += 1;
+      if (frameTreeCalls === 1) return { frameTree: { frame: { id: "frame", url: "https://example.test/missing", loaderId: currentDoc } } };
+      return { frameTree: { frame: { id: "frame", url: "chrome-error://chromewebdata/", loaderId: "doc-conn", unreachableUrl: "http://127.0.0.1:1/" } } };
+    }
+    return origSend2(method, params, session);
+  };
+  const navConn = await host.handle({
+    id: 9004,
+    method: "host.browser",
+    params: { op: "navigate", tab_id: tabId, generation: gen, url: "http://127.0.0.1:1/", focused_agent: true },
+  });
+  assert.equal(navConn.ok, true);
+  assert.equal(navConn.result.load_failed, true);
+  assert.equal(navConn.result.navigation_error?.kind, "connection");
+  assert.equal(navConn.result.navigation_error?.error_text, "net::ERR_CONNECTION_REFUSED");
+  connection.send = origSend2;
+
+  // 4. Human open does NOT block on Page.navigate (stays fire-and-forget)
+  holdHumanNavigate = true;
+  const humanOpen = await host.handle({
+    id: 9005,
+    method: "host.browser",
+    params: { op: "open", url: "https://example.test/slow" },
+  });
+  assert.equal(humanOpen.ok, true);
+  assert.equal(humanOpen.result.load_failed, undefined);
+  assert.ok(pageNavigateCount >= 4);
+  releaseSlowHumanNavigate?.();
 }));

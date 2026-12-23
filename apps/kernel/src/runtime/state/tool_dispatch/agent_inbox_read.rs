@@ -141,12 +141,36 @@ impl KernelRuntimeState {
         let more = shown.len() < open.len() || unread_full;
         let next_after = shown.last().copied().unwrap_or(after);
         if !shown.is_empty() {
+            let reader_task = turn.as_ref().map(|reader| reader.task.clone());
+            let payment_approvals: Vec<String> = if reader_task.is_some() {
+                open.iter()
+                    .take(shown.len())
+                    .filter(|event| {
+                        event.payload["after_turn"] == true
+                            && super::super::vault_use::is_vault_payment_decision(&event.source_id)
+                    })
+                    .map(|event| event.source_id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             store.agent_lifecycle(Operation::MarkRead {
                 room: room.into(),
                 agent: actor.into(),
                 sequences: shown,
                 reader: turn,
             })?;
+            if let Some(reader_task) = reader_task.as_deref() {
+                if !payment_approvals.is_empty() {
+                    self.owned
+                        .bind_vault_payment_grants_for_delivery(
+                            actor,
+                            &payment_approvals,
+                            reader_task,
+                        )
+                        .commit();
+                }
+            }
         }
         Ok(serde_json::json!({
             "untrusted": untrusted,
@@ -176,12 +200,26 @@ impl KernelRuntimeState {
         let reader = self.owned.agent_store.get_agent(actor)?;
         let (relation, view) = self.inbox_event_view(room, &reader, &event, offset)?;
         if ledger::is_open(&event) {
+            let reader_task = turn.as_ref().map(|reader| reader.task.clone());
             store.agent_lifecycle(Operation::MarkRead {
                 room: room.into(),
                 agent: actor.into(),
                 sequences: vec![sequence],
                 reader: turn,
             })?;
+            if let Some(reader_task) = reader_task.as_deref() {
+                if event.payload["after_turn"] == true
+                    && super::super::vault_use::is_vault_payment_decision(&event.source_id)
+                {
+                    self.owned
+                        .bind_vault_payment_grants_for_delivery(
+                            actor,
+                            std::slice::from_ref(&event.source_id),
+                            reader_task,
+                        )
+                        .commit();
+                }
+            }
         }
         Ok(serde_json::json!({
             "untrusted": !relation.is_instruction(),

@@ -126,3 +126,32 @@ test("computeSplitPaneGeometry keeps the primary pane visible in split mode with
     tertiaryMinHeight: 0,
   })
 })
+
+test("response panes sanitize non-finite counts and widths without infinite loops or NaN geometry", () => {
+  assert.deepEqual(responsePaneRowSlots(Number.NaN), [[0]])
+  assert.deepEqual(responsePaneRowSlots(Number.POSITIVE_INFINITY), [[0]])
+  assert.deepEqual(
+    workflowCanvasPaneIndices({
+      split: true,
+      visibleAgentCount: -2,
+      screenIndex: 0,
+      screenCount: 1,
+      maxAgentsPerScreen: 3,
+    }),
+    [0, 1, 2],
+  )
+  assert.deepEqual(
+    workflowCanvasPaneIndices({
+      split: true,
+      visibleAgentCount: 1,
+      screenIndex: 0,
+      screenCount: 1,
+      maxAgentsPerScreen: Number.POSITIVE_INFINITY,
+    }),
+    [],
+  )
+  const geom = computeSplitPaneGeometry(Number.NaN, true, true, false)
+  assert.equal(geom.splitPaneWidth, 24)
+  assert.equal(geom.primaryWidth, 24)
+  assert.equal(geom.secondaryWidth, 24)
+})

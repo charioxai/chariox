@@ -60,7 +60,7 @@ fn server_revocation_registry_gates_the_attached_verifier() {
             port: 0,
             shared_token: None,
         },
-        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, BTreeMap::new(), Some(10))),
+        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, Some(10))),
     );
     let request = || RelayAuthRequest {
         token: "client-token",
@@ -142,7 +142,6 @@ async fn subject_revocation_evicts_old_kernel_and_machine_issued_client_only() {
                 ("controller-token".to_string(), controller),
                 ("old-machine-client-token".to_string(), old_machine_client),
             ]),
-            BTreeMap::new(),
             Some(10),
         )),
     ));

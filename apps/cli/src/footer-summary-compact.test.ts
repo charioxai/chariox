@@ -18,10 +18,10 @@ test("compactFooterSummary compresses attached session action hints for narrow t
   assert.ok(compact.length <= 80)
 })
 
-test("compactFooterSummary compresses waiting room hints for narrow terminals", () => {
+test("compactFooterSummary compresses Room list hints for narrow terminals", () => {
   const compact = compactFooterSummary(SESSION_NEW_FOOTER_HINT, 80)
 
-  assert.equal(compact, "Waiting room • arrows • Enter • E rename • A archive • D delete • Ctrl+T keys")
+  assert.equal(compact, "Room list • arrows • Enter • E rename • A archive • D delete • Ctrl+T keys")
   assert.ok(compact.length <= 80)
 })
 

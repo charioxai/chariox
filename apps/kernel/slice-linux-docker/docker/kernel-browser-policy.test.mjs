@@ -135,5 +135,12 @@ test("MP-11 blocked schemes", () => {
   // Miguel 2026-10-15: Chrome's settings/internal pages and DevTools are allowed.
   for (const url of ["https://example.com/", "about:blank", "", null, "not a url", "chrome://extensions/", "chrome://settings/", "chrome-untrusted://x/", "devtools://devtools/x", "chrome-extension://abc/popup.html"]) assert(!blockedUrl(url), String(url));
   for (const url of ["chrome://extensions/", "chrome-extension://abc/options.html", "https://chromewebstore.google.com/detail/x/abc", "https://chrome.google.com/webstore/detail/abc", "CHROMEWEBSTORE.google.com/category/extensions"]) assert(extensionManagementUrl(url), url);
+  for (const url of [
+    " chrome://extensions/",
+    "  chrome-extension://abc/options.html",
+    "https://chromewebstore.google.com./detail/x/abc",
+    "https://chrome.google.com./webstore/detail/abc",
+    "https://chrome.google.com/WebStore/detail/abc",
+  ]) assert(extensionManagementUrl(url), `must block normalized extension surface: ${url}`);
   for (const url of ["https://example.com/", "https://google.com/webstore", "https://chromewebstore.google.com.evil.example/", "not a url", null]) assert(!extensionManagementUrl(url), String(url));
 });

@@ -18,7 +18,13 @@ export function createInitialCloudClientTokenIssuer(
       identity.publicKeyThumbprint,
     )
     if (!isLocalRelayIssuerEndpoint(client.socketPath)) return issued
-    const status = await client.send<{RelayStatus: {status: {daemon_id: string}}}>({RelayStatus: null})
-    return {...issued, issuer: {endpoint: client.socketPath, daemonId: status.RelayStatus.status.daemon_id}}
+    const status = await client.send<{ RelayStatus?: { status?: { daemon_id?: unknown } } }>({ RelayStatus: null })
+    const daemonId = status && typeof status === "object" && !Array.isArray(status)
+      ? status.RelayStatus?.status?.daemon_id
+      : undefined
+    if (typeof daemonId !== "string" || !daemonId.trim()) {
+      throw new Error("The connected kernel did not return a relay daemon id for token issuance")
+    }
+    return { ...issued, issuer: { endpoint: client.socketPath, daemonId } }
   }
 }

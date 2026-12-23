@@ -146,6 +146,26 @@ impl DaemonApp {
         // Only a kernel handing over to its replacement passes running turns on.
         #[cfg(unix)]
         let ending = if crate::hot_reload::handing_over() {
+            // Row 637: any run whose active prompt is already Cancelling must carry deferred_stop
+            // across handover so the replacement kernel ends it instead of adopting the stopped turn.
+            for run in self.providers.list_runs() {
+                if run.session_id() != session_id {
+                    continue;
+                }
+                let Some(agent_id) = run.agent_instance_id() else {
+                    continue;
+                };
+                if self
+                    .prompt_owner_active_prompt_for_agent(session_id, agent_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|prompt| {
+                        prompt.status() == crate::session::PromptStatus::Cancelling
+                    })
+                {
+                    crate::hot_reload::note_deferred_stop(run.id());
+                }
+            }
             crate::provider::RunEnding::HandedOverToReload
         } else {
             crate::provider::RunEnding::Ended

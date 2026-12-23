@@ -611,7 +611,7 @@ test("formatToolTranscriptUpdate summarizes apply_patch changes", () => {
       },
     }),
     [
-      "**patch** · COMPLETED",
+      "**edit** · COMPLETED",
       "2 files · 1 updated, 1 deleted",
       "- Patched src/app.ts",
       "- Deleted src/old.ts",
@@ -646,7 +646,7 @@ test("formatToolTranscriptUpdate summarizes workspace live sync diffs", () => {
       output,
     }),
     [
-      "**patch** · COMPLETED",
+      "**edit** · COMPLETED",
       "1 file · 1 updated",
       "- Patched src/app.ts",
     ].join("\n"),

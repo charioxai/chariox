@@ -35,3 +35,28 @@ test("App without capabilities still reports no access beyond its own data", () 
   const summary = appInstallSummary(installPrompt({}))
   assert.deepEqual(summary.access, ["No access beyond its own data"])
 })
+
+test("capabilities.tcp and capabilities.deviceCamera report actual access in plain words", () => {
+  const mail = appInstallSummary(installPrompt({
+    tcp: { allowedPorts: [143, 443, 465, 587, 993, 2525], allowDynamicHosts: true, requireTls: true, allowStartTls: true },
+  }))
+  assert.deepEqual(mail.access, ["Connects to any server (ports 143, 443, 465, 587, 993, 2525)"])
+
+  const cal = appInstallSummary(installPrompt({
+    tcp: { allowedPorts: [443], allowDynamicHosts: true, requireTls: true },
+  }))
+  assert.deepEqual(cal.access, ["Connects to any server (port 443)"])
+
+  const disabled = appInstallSummary(installPrompt({
+    tcp: { allowedPorts: [443], allowDynamicHosts: false },
+  }))
+  assert.deepEqual(disabled.access, ["No access beyond its own data"])
+
+  const srvOnly = appInstallSummary(installPrompt({
+    tcp: { allowedPorts: [443], allowDynamicHosts: false, dnsSrvPrefixes: ["_imaps._tcp"] },
+  }))
+  assert.deepEqual(srvOnly.access, ["Looks up DNS SRV records (_imaps._tcp)"])
+
+  const camera = appInstallSummary(installPrompt({ deviceCamera: true }))
+  assert.deepEqual(camera.access, ["Use this machine's camera"])
+})

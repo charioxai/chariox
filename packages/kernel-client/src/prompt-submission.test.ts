@@ -455,3 +455,25 @@ test("promptSubmissionFailureTransition resets submitting while preserving sessi
     working: false,
   })
 })
+
+test("prompt submission guards non-object outcomes, blank receipts, and non-finite or negative attachment counts", () => {
+  assert.equal(promptSubmissionOutcomeName({ outcome: ["Started"] as unknown as Record<string, unknown> }), "unknown")
+  assert.equal(promptSubmissionOutcomeName({ outcome: "Started" as unknown as Record<string, unknown> }), "unknown")
+  assert.equal(promptSubmissionPrompt({ outcome: ["Started"] as unknown as Record<string, unknown> }), null)
+  assert.equal(promptSubmissionPrompt({ outcome: { Started: { prompt: { id: "  ", target_agent_id: "agent-1" } } } }), null)
+  assert.equal(promptSubmissionPrompt({ outcome: { Queued: { prompt: { id: "p-1", target_agent_id: "" } } } }), null)
+  for (const count of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.deepEqual(promptSubmitPreparationDecision({
+      rawPrompt: "   ",
+      pendingAttachmentCount: count,
+      workflowScreenShowing: false,
+      workspaceShellCommand: false,
+      workflowNodeInstructionsEditorOpen: false,
+      workflowCommandInput: false,
+    }), { action: "clear_empty" })
+    assert.deepEqual(detachedPromptSubmitDecision({
+      trimmedPrompt: "hello",
+      pendingAttachmentCount: count,
+    }), { action: "bootstrap" })
+  }
+})

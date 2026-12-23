@@ -672,6 +672,7 @@ fn test_cloud_profile(
         kernel_unlinked: false,
         kernel_removal_pending: false,
         token_expires_at_ms: None,
+        direct_lease_public_key: None,
     }
 }
 
@@ -716,7 +717,7 @@ fn test_relay_auth(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, BTreeMap::new(), None))
+    RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, None))
 }
 
 fn dispatch_public(

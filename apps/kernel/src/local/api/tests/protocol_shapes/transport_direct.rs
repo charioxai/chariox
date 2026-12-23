@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Transport direct r2: remote CLI WebRTC connect (`offer`), kernel-to-kernel direct
 //! connect/renew (`PeerDirectConnect`, `PeerDirectRenew`), and relay-issued TURN/STUN ICE
 //! server envelopes (`daemon_ice_servers`, `client_connected.ice_servers`).
@@ -11,7 +13,7 @@ fn transport_direct_1080_snapshot_and_hash() {
     let bytes = include_bytes!("transport-direct-1080.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "263975437be819ae88304c82324c8e560a549726246e317d60165349a0e6b2ef"
+        "6b8d9fea4f9eb33c955c1405e340bad6b7ce9473ca637da5c7bcef5e6addfb7d"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);

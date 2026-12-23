@@ -960,3 +960,265 @@ async fn row1150_duplicate_antigravity_login_fails_with_product_wording_and_clea
         crate::account_profile::ProviderAccountAuthState::Authenticated
     );
 }
+
+#[tokio::test]
+async fn row1150_duplicate_personal_antigravity_login_with_default_cli_project_rejected_via_acp_log_email(
+) {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("chariox-row1150-agy-personal-dup");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let previous_isolation = std::env::var_os("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+    std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+
+    struct Cleanup(Option<std::ffi::OsString>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN");
+            match self.0.take() {
+                Some(value) => std::env::set_var("CHARIOX_MANAGED_PROVIDER_ISOLATION", value),
+                None => std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION"),
+            }
+            crate::provider::shutdown_antigravity_account_catalogs();
+        }
+    }
+    let _cleanup = Cleanup(previous_isolation);
+
+    let fake_bin = root.path().join("fake-agy-personal");
+    let script = r#"#!/bin/sh
+set -eu
+subcommand="$1"
+shift
+if [ "$subcommand" = "usage" ]; then
+  token_dir="$HOME/.gemini/antigravity-cli"
+  token_file="$token_dir/antigravity-oauth-token"
+  if [ ! -s "$token_file" ]; then
+    exit 1
+  fi
+  mkdir -p "$token_dir/cache"
+  printf 'default-cli-project\n' > "$token_dir/cache/default_project_id.txt"
+  printf '%s\n' '{"planName":"google-one-ai-ultra","models":[]}'
+  exit 0
+fi
+if [ "$subcommand" != "acp" ]; then
+  echo "unexpected subcommand: $subcommand" >&2
+  exit 2
+fi
+gemini_dir=""
+app_data_dir=""
+log_file=""
+login_mode=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --gemini-dir)
+      shift
+      gemini_dir="$1"
+      ;;
+    --app-data-dir)
+      shift
+      app_data_dir="$1"
+      ;;
+    --log-file)
+      shift
+      log_file="$1"
+      ;;
+    --login)
+      login_mode=1
+      ;;
+  esac
+  shift
+done
+token_dir="$gemini_dir/$app_data_dir"
+token_file="$token_dir/antigravity-oauth-token"
+state_file="$token_dir/cache/acp-auth-state.json"
+if [ "$login_mode" -eq 1 ]; then
+  printf 'Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=test&state=row1150-personal\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n'
+  IFS= read -r code || exit 1
+  code=$(printf '%s' "$code" | tr -d '\r\n')
+  if [ "$code" = "alice-code" ] || [ "$code" = "bob-code" ]; then
+    mkdir -p "$token_dir/cache"
+    printf '{"token":"%s"}\n' "$code" > "$token_file"
+    printf '{"authMethod":"oauth-personal"}\n' > "$state_file"
+    printf 'default-cli-project\n' > "$token_dir/cache/default_project_id.txt"
+    printf 'Logged in.\n'
+    exit 0
+  fi
+  exit 1
+fi
+IFS= read -r _ || exit 1
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"version":"1.5.24"}}}'
+IFS= read -r _ || exit 1
+if [ -s "$token_file" ]; then
+  if [ -n "$log_file" ]; then
+    if grep -q '"alice-code"' "$token_file"; then
+      printf 'I1221 07:10:14.887598 1 server_oauth.go:221] applyAuthResult: email=alice@gmail.com, authMethod=consumer, quotaProject=\n' >> "$log_file"
+      printf 'I1221 07:10:14.887602 1 server_oauth.go:226] OAuth: authenticated successfully as alice@gmail.com\n' >> "$log_file"
+    elif grep -q '"bob-code"' "$token_file"; then
+      printf 'I1221 07:10:14.887598 1 server_oauth.go:221] applyAuthResult: email=bob@gmail.com, authMethod=consumer, quotaProject=\n' >> "$log_file"
+      printf 'I1221 07:10:14.887602 1 server_oauth.go:226] OAuth: authenticated successfully as bob@gmail.com\n' >> "$log_file"
+    fi
+  fi
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-1","models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"}]},"configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}],"_meta":{"antigravity":{"tier":{"name":"Google AI Ultra"}}}}}'
+else
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
+fi
+"#;
+    std::fs::write(&fake_bin, script).expect("write fake personal agy");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &fake_bin);
+
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(app, 4);
+    async fn run_login(
+        router: &CommandRouter,
+        profile_id: &str,
+        code: &str,
+    ) -> crate::local::ProviderLoginStatus {
+        let login_id = start_antigravity_terminal_login(router, profile_id).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let LocalDaemonResponse::ProviderLoginStatus { login: current } = dispatch_local(
+                router,
+                serde_json::json!({ "GetProviderLoginStatus": { "login_id": login_id } }),
+            )
+            .await
+            else {
+                panic!("expected ProviderLoginStatus");
+            };
+            let output = String::from_utf8_lossy(
+                &base64::engine::general_purpose::STANDARD
+                    .decode(&current.terminal_output_base64)
+                    .unwrap(),
+            )
+            .to_string();
+            if output.contains("https://accounts.google.com/o/oauth2/auth") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "login never asked for code: {current:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        dispatch_local(
+            router,
+            serde_json::json!({
+                "SendProviderLoginInput": {
+                    "login_id": login_id,
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode(format!("{code}\r"))
+                }
+            }),
+        )
+        .await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let LocalDaemonResponse::ProviderLoginStatus { login: current } = dispatch_local(
+                router,
+                serde_json::json!({ "GetProviderLoginStatus": { "login_id": login_id } }),
+            )
+            .await
+            else {
+                panic!("expected ProviderLoginStatus");
+            };
+            if matches!(
+                current.state,
+                crate::local::ProviderLoginProcessState::Succeeded
+                    | crate::local::ProviderLoginProcessState::Failed
+            ) {
+                return current;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "login timed out: {current:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    // 1. Sign into antigravity-test1 as alice@gmail.com (personal account writing default-cli-project).
+    let LocalDaemonResponse::ProviderAccountProfile { profile: test1 } = dispatch_local(
+        &router,
+        serde_json::json!({
+            "CreateProviderAccountProfile": { "provider": "antigravity", "label": "antigravity-test1" }
+        }),
+    )
+    .await
+    else {
+        panic!("expected ProviderAccountProfile for test1");
+    };
+    let st1 = run_login(&router, &test1.profile_id, "alice-code").await;
+    assert_eq!(
+        st1.state,
+        crate::local::ProviderLoginProcessState::Succeeded,
+        "{st1:?}"
+    );
+
+    // 2. Sign into antigravity-other as bob@gmail.com (also writing default-cli-project) -> must succeed & coexist.
+    let LocalDaemonResponse::ProviderAccountProfile { profile: other } = dispatch_local(
+        &router,
+        serde_json::json!({
+            "CreateProviderAccountProfile": { "provider": "antigravity", "label": "antigravity-other" }
+        }),
+    )
+    .await
+    else {
+        panic!("expected ProviderAccountProfile for other");
+    };
+    let st_other = run_login(&router, &other.profile_id, "bob-code").await;
+    assert_eq!(
+        st_other.state,
+        crate::local::ProviderLoginProcessState::Succeeded,
+        "{st_other:?}"
+    );
+
+    // 3. Sign into antigravity-test2 with alice@gmail.com again -> must fail naming antigravity-test1 and clean up.
+    let LocalDaemonResponse::ProviderAccountProfile { profile: test2 } = dispatch_local(
+        &router,
+        serde_json::json!({
+            "CreateProviderAccountProfile": { "provider": "antigravity", "label": "antigravity-test2" }
+        }),
+    )
+    .await
+    else {
+        panic!("expected ProviderAccountProfile for test2");
+    };
+    let st2 = run_login(&router, &test2.profile_id, "alice-code").await;
+    assert_eq!(
+        st2.state,
+        crate::local::ProviderLoginProcessState::Failed,
+        "{st2:?}"
+    );
+    assert_eq!(
+        st2.message.as_deref(),
+        Some("This Google account is already signed in as antigravity-test1. Use a different Google account.")
+    );
+
+    let LocalDaemonResponse::ProviderAccountProfilesListed { profiles, .. } = dispatch_local(
+        &router,
+        serde_json::json!({ "ListProviderAccountProfiles": { "provider": "antigravity" } }),
+    )
+    .await
+    else {
+        panic!("expected ProviderAccountProfilesListed");
+    };
+    assert!(profiles.iter().all(|p| p.profile_id != test2.profile_id));
+    let kept1 = profiles
+        .iter()
+        .find(|p| p.profile_id == test1.profile_id)
+        .unwrap();
+    assert_eq!(kept1.identity_summary.as_deref(), Some("alice@gmail.com"));
+    let kept_other = profiles
+        .iter()
+        .find(|p| p.profile_id == other.profile_id)
+        .unwrap();
+    assert_eq!(
+        kept_other.identity_summary.as_deref(),
+        Some("bob@gmail.com")
+    );
+}

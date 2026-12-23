@@ -6,7 +6,7 @@ import { createDetachedKernelConnectController, type DetachedKernelLaunchDefault
 
 
 
-test("detached kernel connect hydrates catalogs, marks connected, and refreshes waiting room", async () => {
+test("detached kernel connect hydrates catalogs, marks connected, and refreshes room list", async () => {
   const harness = createHarness()
 
   await harness.controller.connect()
@@ -16,12 +16,12 @@ test("detached kernel connect hydrates catalogs, marks connected, and refreshes 
     "flash:info:connecting to kernel...",
     "getProviderCatalog",
     "getProviderCommandCatalogs",
-    "invalidateWaitingRoomInventory",
+    "invalidateRoomListInventory",
     "setProviderCatalog",
     "setProviderCommandCatalogs",
     "setKernelConnected:true",
     "setDaemonDisconnected:false",
-    "refreshWaitingRoomData",
+    "refreshRoomListData",
     "flash:info:connected to kernel",
   ])
 })
@@ -72,7 +72,7 @@ function createHarness(options: {
       ? { applyLaunchDefaults: options.applyLaunchDefaults }
       : {}),
     invalidateWaitingRoomInventory: () => {
-      calls.push("invalidateWaitingRoomInventory")
+      calls.push("invalidateRoomListInventory")
     },
     setProviderCatalog: () => {
       calls.push("setProviderCatalog")
@@ -87,7 +87,7 @@ function createHarness(options: {
       calls.push(`setDaemonDisconnected:${next}`)
     },
     refreshWaitingRoomData: async () => {
-      calls.push("refreshWaitingRoomData")
+      calls.push("refreshRoomListData")
     },
   })
 
@@ -123,4 +123,32 @@ test("detached kernel connect applies kernel configured defaults and falls back 
 
   await failingHarness.controller.connect()
   assert.deepEqual(fallbackApplied, [{}])
+})
+
+test("superseded detached kernel connect call does not overwrite newer connect state", async () => {
+  let resolveFirst!: (value: ReturnType<typeof testProviderCatalog>) => void
+  let resolveSecond!: (value: ReturnType<typeof testProviderCatalog>) => void
+  let attempt = 0
+  const applied: DetachedKernelLaunchDefaults[] = []
+  const harness = createHarness({
+    getProviderCatalog: () => {
+      attempt += 1
+      if (attempt === 1) {
+        return new Promise((resolve) => { resolveFirst = resolve })
+      }
+      return new Promise((resolve) => { resolveSecond = resolve })
+    },
+    getConfiguredProviderLaunchDefaults: async () => ({ model: `model-${attempt}` }),
+    applyLaunchDefaults: (defaults) => { applied.push(defaults) },
+  })
+
+  const first = harness.controller.connect()
+  const second = harness.controller.connect()
+  resolveSecond(testProviderCatalog())
+  await second
+  resolveFirst(testProviderCatalog())
+  await first
+
+  assert.deepEqual(applied, [{ model: "model-2" }])
+  assert.equal(harness.calls.filter((call) => call === "setProviderCatalog").length, 1)
 })

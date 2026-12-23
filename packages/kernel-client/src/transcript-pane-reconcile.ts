@@ -112,21 +112,23 @@ export function reconcileMountedTranscriptPane<TEntry extends TranscriptPaneEntr
     onScrollTop,
   } = options
 
-  if (!scrollbox || nextEntries.length === 0) {
+  if (!scrollbox || !Array.isArray(nextEntries) || nextEntries.length === 0) {
     rebuild()
     return
   }
 
   removeEmptyRenderable?.()
 
-  const previousScrollTop = scrollbox.scrollTop
-  const previousScrollHeight = scrollbox.scrollHeight
+  const previousScrollTop = Number.isFinite(scrollbox.scrollTop) ? scrollbox.scrollTop : 0
+  const previousScrollHeight = Number.isFinite(scrollbox.scrollHeight) ? scrollbox.scrollHeight : 0
+  const previousViewportHeight = Number.isFinite(scrollbox.height) ? scrollbox.height : 0
   const wasScrolledToBottom = transcriptPaneIsScrolledToBottom(
     previousScrollTop,
     previousScrollHeight,
-    scrollbox.height,
+    previousViewportHeight,
   )
-  let previousVisibleEntries = currentEntries.filter(transcriptPaneEntryIsMounted)
+  const safeCurrentEntries = Array.isArray(currentEntries) ? currentEntries : []
+  let previousVisibleEntries = safeCurrentEntries.filter(transcriptPaneEntryIsMounted)
   const nextVisibleEntries = nextEntries.filter(transcriptPaneEntryIsMounted)
 
   const removeEntry = (entry: TEntry) => {
@@ -184,11 +186,14 @@ export function reconcileMountedTranscriptPane<TEntry extends TranscriptPaneEntr
     mountEntry(entry, false)
   }
 
+  const currentScrollHeight = Number.isFinite(scrollbox.scrollHeight) ? scrollbox.scrollHeight : 0
+  const currentViewportHeight = Number.isFinite(scrollbox.height) ? scrollbox.height : 0
+  const currentScrollLeft = Number.isFinite(scrollbox.scrollLeft) ? scrollbox.scrollLeft : 0
   scrollbox.scrollTo({
-    x: scrollbox.scrollLeft,
+    x: currentScrollLeft,
     y: wasScrolledToBottom
-      ? clampScrollTop(scrollbox.scrollHeight - scrollbox.height, scrollbox.scrollHeight, scrollbox.height)
-      : clampScrollTop(previousScrollTop, scrollbox.scrollHeight, scrollbox.height),
+      ? clampScrollTop(currentScrollHeight - currentViewportHeight, currentScrollHeight, currentViewportHeight)
+      : clampScrollTop(previousScrollTop, currentScrollHeight, currentViewportHeight),
   })
   onScrollTop?.(scrollbox.scrollTop)
   scrollbox.requestRender()
@@ -206,5 +211,8 @@ function transcriptPaneIsScrolledToBottom(
   scrollHeight: number,
   viewportHeight: number,
 ): boolean {
+  if (!Number.isFinite(scrollTop) || !Number.isFinite(scrollHeight) || !Number.isFinite(viewportHeight)) {
+    return false
+  }
   return scrollTop + viewportHeight >= scrollHeight - TRANSCRIPT_PANE_BOTTOM_TOLERANCE_PX
 }

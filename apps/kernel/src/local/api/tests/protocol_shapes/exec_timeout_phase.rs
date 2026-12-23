@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::local::{LocalDaemonResponse, LOCAL_DAEMON_PROTOCOL_VERSION};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -7,7 +9,7 @@ fn exec_timeout_phase_protocol_shape() {
     let bytes = include_bytes!("exec-timeout-phase-1041.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "bc088073534044085eca49ba6bbcbd2460c243dfca73462639943817eefecff9"
+        "380db67471825c2b4fbb1fc7c50fb142fd5665717326edb660606f3f1738134c"
     );
     let fixture: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

@@ -13,9 +13,10 @@ export function hex(value: unknown, field: string) {
 }
 
 export function mixHex(a: string, b: string, amount: number) {
+  const safeAmount = Number.isFinite(amount) ? Math.min(1, Math.max(0, amount)) : 0
   const left = parseRgb(a)
   const right = parseRgb(b)
-  const mixed = left.map((channel, index) => Math.round(channel + (right[index]! - channel) * amount))
+  const mixed = left.map((channel, index) => Math.min(255, Math.max(0, Math.round(channel + (right[index]! - channel) * safeAmount))))
   return `#${mixed.map((channel) => channel.toString(16).padStart(2, "0")).join("")}`
 }
 
@@ -65,7 +66,11 @@ function rgbToHex(red: number, green: number, blue: number) {
 }
 
 function parseRgb(value: string): [number, number, number] {
-  const normalized = value.replace("#", "")
+  const valid = optionalHex(value)
+  if (!valid) {
+    return [0, 0, 0]
+  }
+  const normalized = valid.slice(1)
   return [
     Number.parseInt(normalized.slice(0, 2), 16),
     Number.parseInt(normalized.slice(2, 4), 16),

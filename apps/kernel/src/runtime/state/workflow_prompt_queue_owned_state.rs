@@ -1463,13 +1463,7 @@ impl KernelRuntimeOwnedState {
                     .node_runs()
                     .first()
                     .map(|node_run| node_run.id().to_string());
-                let failure_kind = if matches!(
-                    error,
-                    DaemonError::ProviderProfileRefused {
-                        reason: crate::error::ProviderProfileRefusal::UsageExhausted,
-                        ..
-                    }
-                ) {
+                let failure_kind = if matches!(error, DaemonError::ProviderProfileRefused { .. }) {
                     crate::session::WorkflowFailureKind::ProviderFailure
                 } else {
                     crate::session::WorkflowFailureKind::TransportFailure
@@ -1869,10 +1863,10 @@ fn workflow_watchdog_failure_is_terminal(error: &DaemonError) -> bool {
 #[cfg(test)]
 pub(in crate::runtime) mod tests;
 
-/// An entry refused for a recoverable provider account problem waits for that
-/// fix, whether or not a gate guards it: a gated one until the gate entry's own
-/// deadline, then it fails like an ungated invoke. An exhausted account fails
-/// immediately so the run never holds its instance slot and blocks queued runs.
+/// A gated entry refused for a recoverable provider account problem waits until
+/// the gate entry's own deadline, then expires. An exhausted account or an
+/// ungated invoke (`deadline_ms.is_none()`) fails immediately so the run never
+/// holds its instance slot and blocks subsequent invokes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefusedEntry {
     Wait(crate::session::WorkflowNodeWaitingReason),
@@ -1889,8 +1883,8 @@ fn refused_entry(
         return None;
     };
     Some(match (reason, deadline_ms) {
-        (crate::error::ProviderProfileRefusal::UsageExhausted, _) => RefusedEntry::Fail,
+        (crate::error::ProviderProfileRefusal::UsageExhausted, _) | (_, None) => RefusedEntry::Fail,
         (_, Some(deadline_ms)) if now_ms >= deadline_ms => RefusedEntry::Expired,
-        _ => RefusedEntry::Wait((*reason).into()),
+        (_, Some(_)) => RefusedEntry::Wait((*reason).into()),
     })
 }

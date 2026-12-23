@@ -93,6 +93,8 @@ export function createProviderNamespaceSubmitController(
       }
 
       let submissionUi: SubmittedPromptUiSnapshot | null = null
+      const initialSessionId = deps.getSessionId()
+      const isSameSession = () => deps.getSessionId() === initialSessionId
       try {
         if (!deps.getAttachment()) {
           deps.flashFooter("No session attached.", "error")
@@ -101,6 +103,9 @@ export function createProviderNamespaceSubmitController(
         }
         submissionUi = deps.beginSubmittedPromptUi(rawPrompt)
         await deps.waitForPendingAgentFocusTransition()
+        if (!isSameSession()) {
+          return true
+        }
         const focusedAgentId = deps.getFocusedAgentId()
         const targetAgentId = resolvePromptSubmissionTargetAgentId({
           requestedTargetAgentId: focusedAgentId,
@@ -125,6 +130,9 @@ export function createProviderNamespaceSubmitController(
           targetAgentId,
           `${submitDecision.forwardedCommand}\n`,
         )
+        if (!isSameSession()) {
+          return true
+        }
         const submittedTargetAgentId = submission.targetAgentId ?? targetAgentId
         deps.applySessionState(submission.payload.session)
         const transition = promptSubmissionSuccessTransition({
@@ -142,13 +150,16 @@ export function createProviderNamespaceSubmitController(
         deps.setStreamingAgentId(transition.streamingAgentId)
         deps.setWorking(transition.working)
         deps.updateSessionChrome()
-        deps.recordPromptAreaHistoryEntry(deps.getSessionId(), rawPrompt)
+        deps.recordPromptAreaHistoryEntry(initialSessionId, rawPrompt)
         deps.clearCommandCenter()
       } catch (error) {
         deps.logError?.("provider namespace command failed", {
           command: command.raw,
           error: formatError(error),
         })
+        if (!isSameSession()) {
+          return true
+        }
         deps.restoreFailedPromptUi(submissionUi)
         const transition = promptSubmissionFailureTransition({
           session: deps.getSession(),

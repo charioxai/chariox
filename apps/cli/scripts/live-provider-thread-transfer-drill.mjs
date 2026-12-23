@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: AGPL-3.0-only
 import { execFile, spawn } from "node:child_process"
 import { createWriteStream } from "node:fs"
 import { access, mkdir, rm, writeFile } from "node:fs/promises"
@@ -21,7 +22,7 @@ import { writeIsolatedKernelConfig } from "./lib/drill-kernel-storage.mjs"
 import { sanitizeDrillMetadata } from "./lib/drill-secrets.mjs"
 import {
   RELAY_ISSUER,
-  RELAY_SECRET,
+  testIssuer,
   cleanupSliceModeProviderCredentials,
   defaultLocalDockerSliceImage,
   kernelBinary,
@@ -88,7 +89,7 @@ async function runWorkerResumeMatrix({ options, runtimeRoot, evidenceRoot, ports
     CHARIOX_RELAY_HOST: "127.0.0.1",
     CHARIOX_RELAY_PORT: String(ports.relayPort),
     CHARIOX_RELAY_SCOPED_ISSUER: RELAY_ISSUER,
-    CHARIOX_RELAY_SCOPED_HMAC_SECRET: RELAY_SECRET,
+    ...testIssuer.env,
   }
   const homeDaemonId = `provider-thread-home-${process.pid}-${Date.now()}`
   const workerDaemonId = `provider-thread-worker-${process.pid}-${Date.now()}`

@@ -1,0 +1,3 @@
+The software licences do not grant rights to the provider marks.
+See packages/ui-shell/src/assets/providers/README.md for the source and owner
+of each mark. The respective owners retain their rights.

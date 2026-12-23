@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 // MP-08 / MP-11: local 1000 adds `worker_worktree_id` to an agent's remote binding: the folder
@@ -44,7 +46,7 @@ fn sent_binding(agent: crate::agent::AgentInstance) -> serde_json::Value {
 fn mp11_remote_agent_binding_worktree_1000_snapshot_and_hash() {
     assert_eq!(
         format!("{:x}", Sha256::digest(FIXTURE)),
-        "d4352662a33305234848a80e9c2578b707aabd1184974a2af9ef2a0bc400b0d8"
+        "2673dac174c412cba02e22dd9f4c5d96484c102fa35fd00d17d809d644566585"
     );
     let fixture: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

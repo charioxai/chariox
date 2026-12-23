@@ -14,8 +14,10 @@ export function createKernelConnectionDisplay(deps: {
 }) {
   const timer = deps.timer ?? { setTimeout, clearTimeout }
   let disconnected = false
+  let generation = 0
   let deadline: ReturnType<typeof setTimeout> | null = null
   const clear = () => {
+    generation += 1
     if (deadline !== null) timer.clearTimeout(deadline)
     deadline = null
   }
@@ -29,9 +31,11 @@ export function createKernelConnectionDisplay(deps: {
       deps.setDaemonDisconnected?.(true)
       if (disconnected) return
       disconnected = true
+      const timerGeneration = ++generation
       deps.setStatusLine("Reconnecting to the Chariox kernel…")
       deps.updateSessionChrome()
       deadline = timer.setTimeout(() => {
+        if (generation !== timerGeneration) return
         deadline = null
         if (!disconnected || deps.daemonDisconnected?.() === false) {
           disconnected = false

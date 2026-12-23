@@ -576,6 +576,7 @@ impl KernelRuntimeState {
         self.owned.provider_store.stop_launches_for_shutdown();
         let device = self.owned.device.clone();
         let _ = tokio::task::spawn_blocking(move || device.stop_camera_preview()).await;
+        self.beat_deadline_clock_for_shutdown();
         self.finish_outside_waits_on_shutdown().await;
     }
 

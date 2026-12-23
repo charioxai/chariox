@@ -51,11 +51,19 @@ export function createClipboardController(deps: ClipboardControllerDeps) {
   const selectedPromptText = () => {
     const input = deps.promptInput()
     const selection = input?.getSelection()
-    if (!selection || selection.start === selection.end || !input) {
+    if (
+      !selection
+      || !input
+      || typeof input.plainText !== "string"
+      || !Number.isFinite(selection.start)
+      || !Number.isFinite(selection.end)
+      || selection.start === selection.end
+    ) {
       return null
     }
     const start = Math.max(0, Math.min(selection.start, selection.end))
     const end = Math.min(input.plainText.length, Math.max(selection.start, selection.end))
+    if (end <= start) return null
     return input.plainText.slice(start, end)
   }
 
@@ -68,6 +76,7 @@ export function createClipboardController(deps: ClipboardControllerDeps) {
 
   // MP-08 / MP-10: snapshot at decoded key dispatch, before a later key or
   // paste in the same stdin chunk can replace/extend the selected range.
+  const MAX_COPY_SNAPSHOTS = 64
   const snapshots: Array<{ key: SelectionCopyKey; text: string | null }> = []
   let replayed: { text: string | null } | undefined
   const selectedText = () => selectedPromptText() || selectedTerminalText()
@@ -80,8 +89,12 @@ export function createClipboardController(deps: ClipboardControllerDeps) {
 
   return {
     captureCopyKey(event: SelectionCopyKey) {
-      if (isSelectionCopyKey(event)) snapshots.push({ key: event, text: selectedText() })
-      else if (event.name && event.eventType !== "release") clearRetainedSelection()
+      if (isSelectionCopyKey(event)) {
+        if (snapshots.length >= MAX_COPY_SNAPSHOTS) snapshots.shift()
+        snapshots.push({ key: event, text: selectedText() })
+      } else if (event.name && event.eventType !== "release") {
+        clearRetainedSelection()
+      }
     },
     capturePaste: clearRetainedSelection,
     replayCopyKey(event: SelectionCopyKey) {

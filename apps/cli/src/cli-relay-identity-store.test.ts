@@ -20,9 +20,8 @@ import os from "node:os"
 import path from "node:path"
 import test from "node:test"
 
-import { RelayClientIdentity } from "@chariox/kernel-client/ipc"
-
 import { createCliRelayIdentityStore } from "./cli-relay-identity-store.js"
+import { createTestRelayIdentity } from "./relay-identity.test-support.js"
 
 test("CLI relay identity persists a generated scalar with a leading zero as 32 bytes", (t) => {
   const root = mkdtempSync(path.join(os.tmpdir(), "chariox-cli-relay-identity-leading-zero-"))
@@ -414,15 +413,4 @@ function temporaryIdentityFiles(identityPath: string): string[] {
   const directory = path.dirname(identityPath)
   const prefix = `.${path.basename(identityPath)}.tmp-`
   return readdirSync(directory).filter((name) => name.startsWith(prefix))
-}
-
-function createTestRelayIdentity(): RelayClientIdentity {
-  const ecdh = createECDH("prime256v1")
-  ecdh.generateKeys()
-  const privateKey = ecdh.getPrivateKey()
-  try {
-    return new RelayClientIdentity(privateKey)
-  } finally {
-    privateKey.fill(0)
-  }
 }

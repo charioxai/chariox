@@ -76,6 +76,15 @@ pub(crate) async fn user_config_mutation_effects(
         }]);
     }
 
+    if path == "agents.offload_default_policy" {
+        return Ok(vec![UserConfigMutationEffect {
+            kind: "runtime_config".to_string(),
+            path: path.to_string(),
+            message: "default remote job policy updated for this running kernel".to_string(),
+            provider_reload: None,
+        }]);
+    }
+
     if path.starts_with("agents.offload_") {
         return Ok(vec![UserConfigMutationEffect {
             kind: "runtime_config".to_string(),
@@ -86,11 +95,35 @@ pub(crate) async fn user_config_mutation_effects(
         }]);
     }
 
+    if path == "browser.h264" {
+        runtime_state.apply_browser_h264().await?;
+        return Ok(vec![UserConfigMutationEffect {
+            kind: "runtime_config".to_string(),
+            path: path.to_string(),
+            message: "video codec updated for this running kernel and its open browsers"
+                .to_string(),
+            provider_reload: None,
+        }]);
+    }
+
     if path == "agents.usage_limit_resume" {
         return Ok(vec![UserConfigMutationEffect {
             kind: "runtime_config".to_string(),
             path: path.to_string(),
             message: "usage limit handling updated for this running kernel".to_string(),
+            provider_reload: None,
+        }]);
+    }
+
+    if matches!(
+        path,
+        "agents.assistant_tool_loading" | "agents.room_agent_tool_loading"
+    ) {
+        runtime_state.invalidate_runtime_mcp_catalogs(path == "agents.assistant_tool_loading");
+        return Ok(vec![UserConfigMutationEffect {
+            kind: "runtime_config".to_string(),
+            path: path.to_string(),
+            message: "agent tool loading mode updated for this running kernel".to_string(),
             provider_reload: None,
         }]);
     }

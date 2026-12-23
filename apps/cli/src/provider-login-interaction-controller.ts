@@ -65,6 +65,7 @@ export function createProviderLoginInteractionController(deps: ProviderLoginInte
   const clearTimer = deps.clearTimer ?? ((timer) => clearTimeout(timer as ReturnType<typeof setTimeout>))
   const tracked = new Map<string, TrackedLogin>()
   const finished = new Set<string>()
+  let disposed = false
   const keyOf = (ref: ProviderLoginRef) => JSON.stringify([ref.kernel_id ?? "", ref.login_id])
 
   const subject = (ref: ProviderLoginRef) =>
@@ -72,12 +73,19 @@ export function createProviderLoginInteractionController(deps: ProviderLoginInte
 
   const finish = async (login: TrackedLogin, status: ProviderLoginStatus) => {
     const { ref } = login
-    tracked.delete(keyOf(ref))
-    finished.add(keyOf(ref))
+    const key = keyOf(ref)
+    tracked.delete(key)
+    finished.add(key)
+    if (finished.size > 256) {
+      const oldest = finished.values().next().value
+      if (oldest !== undefined) finished.delete(oldest)
+    }
     clearTimer(login.timer)
+    if (disposed) return
     const label = deps.accountLabel(ref.provider, ref.account_profile)
     if (status.state === "succeeded") {
       const auth = await deps.getAccountProfile(ref.provider, ref.account_profile).catch(() => null)
+      if (disposed) return
       const message = `Signed in to ${providerLoginName(ref.provider)}${auth?.identity_summary ? ` as ${auth.identity_summary}` : ""} · saved to ${label}`
       deps.appendNotice(message)
       deps.flashFooter(message, "info")
@@ -106,7 +114,7 @@ export function createProviderLoginInteractionController(deps: ProviderLoginInte
   }
 
   const poll = async (login: TrackedLogin) => {
-    if (tracked.get(keyOf(login.ref)) !== login) return
+    if (disposed || tracked.get(keyOf(login.ref)) !== login) return
     let status: ProviderLoginStatus
     const submission = login.submission
     try {
@@ -138,6 +146,7 @@ export function createProviderLoginInteractionController(deps: ProviderLoginInte
   }
 
   const track = (ref: ProviderLoginRef) => {
+    if (disposed) return
     const key = keyOf(ref)
     const unscopedKey = keyOf({ login_id: ref.login_id, provider: ref.provider, account_profile: ref.account_profile })
     if (!ref.login_id || tracked.has(key) || finished.has(key) || finished.has(unscopedKey)) return
@@ -188,11 +197,20 @@ export function createProviderLoginInteractionController(deps: ProviderLoginInte
       }
     }
     const startedAt = login?.status?.started_at_ms
+    const finiteStartedAt = typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt > 0
+      ? startedAt
+      : null
+    const finiteTimeoutSec = typeof interaction.timeout_sec === "number" && Number.isFinite(interaction.timeout_sec) && interaction.timeout_sec > 0
+      ? interaction.timeout_sec
+      : null
+    const finiteRequestedAt = typeof interaction.requested_at_ms === "number" && Number.isFinite(interaction.requested_at_ms)
+      ? interaction.requested_at_ms
+      : null
     return {
       view,
-      deadlineMs: startedAt
-        ? startedAt + PROVIDER_LOGIN_TIMEOUT_MS
-        : interaction.timeout_sec ? interaction.requested_at_ms + interaction.timeout_sec * 1_000 : null,
+      deadlineMs: finiteStartedAt !== null
+        ? finiteStartedAt + PROVIDER_LOGIN_TIMEOUT_MS
+        : finiteTimeoutSec !== null && finiteRequestedAt !== null ? finiteRequestedAt + finiteTimeoutSec * 1_000 : null,
       checking: Boolean(login && login.sentOutput !== null),
       problem: login?.problem ?? null,
     }
@@ -242,6 +260,7 @@ export function createProviderLoginInteractionController(deps: ProviderLoginInte
     },
 
     dispose() {
+      disposed = true
       for (const login of tracked.values()) clearTimer(login.timer)
       tracked.clear()
     },

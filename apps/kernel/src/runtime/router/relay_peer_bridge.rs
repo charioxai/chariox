@@ -320,6 +320,11 @@ impl CommandRouter {
         self.config_projection.local_owner_user_id()
     }
 
+    /// The page this kernel serves has drawn the ringing screen of `card`, `ago_ms` before now.
+    pub(crate) fn call_screen_drawn(&self, card: &str, ago_ms: u64) {
+        self.runtime_state.call_screen_drawn(card, ago_ms);
+    }
+
     pub(crate) fn admit_local_ui_terminal(&self, thumbprint: &str) -> LocalUiTerminalAdmission {
         let mut table = self
             .local_ui_terminals
@@ -330,6 +335,14 @@ impl CommandRouter {
             table: Arc::clone(&self.local_ui_terminals),
             thumbprint: thumbprint.to_owned(),
         }
+    }
+
+    /// Whether a page this kernel serves itself has a connection open with this key.
+    pub(super) fn local_ui_terminal_is_open(&self, thumbprint: &str) -> bool {
+        self.local_ui_terminals
+            .lock()
+            .expect("local ui terminals poisoned")
+            .contains_key(thumbprint)
     }
 
     pub(crate) fn admit_self_host_terminal(
@@ -345,12 +358,7 @@ impl CommandRouter {
                     crate::runtime::terminal_pairings::public_key_thumbprint(public_key);
                 let expected_id = format!("local-ui:{thumbprint}");
                 let id_matches = client_id.is_none_or(|id| id == expected_id);
-                let admitted_locally = id_matches
-                    && self
-                        .local_ui_terminals
-                        .lock()
-                        .expect("local ui terminals poisoned")
-                        .contains_key(&thumbprint);
+                let admitted_locally = id_matches && self.local_ui_terminal_is_open(&thumbprint);
                 if admitted_locally && crate::runtime::self_host_terminal_grants::required(&config)
                 {
                     Ok(Some(crate::config::PersistedClientPairing {

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-11: no per-agent Room Computer switch and no user-domain grants.
 use super::*;
 use crate::local::*;
@@ -80,6 +82,6 @@ fn mp11_leased_computer_protocol_507_115_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&expected).unwrap())
         ),
-        "d03eabe982578d7718af0cfce99715e2f1a897759ef200a288eb996adc713949"
+        "192fada9317fbd0ef378d58c8c275d6c6d3b56927af3989d7a615029ff13b7cc"
     );
 }

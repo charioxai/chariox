@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 export * from "./ipc.js"
 export * from "./ipc-requests.js"
 export * from "./ipc-event-publication-requests.js"
@@ -96,4 +98,5 @@ export * from "./user-domain-refusal.js"
 export * from "./provider-account-copy.js"
 
 export * from "./shell-workflow-gate-command.js"
+export * from "./local-ui-state.js"
 export { agentsOffloadUsage, formatAgentsOffloadSummary, parseAgentsOffloadChange } from "./shell-config-command.js"

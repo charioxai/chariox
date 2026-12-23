@@ -25,7 +25,7 @@ export function formatExtensionGrantPlacementSummary(
   const counts = visibleGrants.reduce<Record<string, number>>((acc, grant) => {
     acc[grant.kind] = (acc[grant.kind] ?? 0) + 1
     return acc
-  }, {})
+  }, Object.create(null) as Record<string, number>)
   const byKind = ["mcp", "script", "connector", "app"]
     .map((kind) => counts[kind] ? `${kind}${countSeparator}${counts[kind]}` : null)
     .filter(Boolean)

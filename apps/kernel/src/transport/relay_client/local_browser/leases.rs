@@ -1,9 +1,11 @@
-//! MP-08/MP-11: only relay-verified, key-bound callers can renew an active lease.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Only a verified key-bound identity can renew an active lease.
 use super::*;
 
 pub(super) struct LocalBrowserLease {
     grant: LocalBrowserGrant,
-    sequence: u64,
+    pub(super) sequence: u64,
     pub(super) expiry: watch::Sender<LocalBrowserLeaseState>,
 }
 
@@ -13,12 +15,26 @@ pub(super) struct LocalBrowserLeaseState {
     pub(super) identity: RelayCallerIdentity,
 }
 
+/// Register before acknowledging admission. A failed send, an aborted
+/// handshake and a closed session must all retire the same lease.
+pub(super) struct ActiveLease {
+    pub(super) direct: Arc<LocalBrowserDirect>,
+    pub(super) grant: LocalBrowserGrant,
+    pub(super) expiry: watch::Receiver<LocalBrowserLeaseState>,
+}
+
+impl Drop for ActiveLease {
+    fn drop(&mut self) {
+        self.direct
+            .leases
+            .lock()
+            .expect("local browser leases poisoned")
+            .remove(&self.grant.lease_id);
+    }
+}
+
 impl LocalBrowserDirect {
-    pub(super) fn activate_lease(
-        &self,
-        id: &str,
-        grant: &LocalBrowserGrant,
-    ) -> watch::Receiver<LocalBrowserLeaseState> {
+    pub(super) fn activate_lease(self: &Arc<Self>, grant: LocalBrowserGrant) -> ActiveLease {
         let (expiry, receiver) = watch::channel(LocalBrowserLeaseState {
             expires_at_ms: grant.expires_at_ms,
             identity: grant.identity.clone(),
@@ -27,21 +43,18 @@ impl LocalBrowserDirect {
             .lock()
             .expect("local browser leases poisoned")
             .insert(
-                id.to_owned(),
+                grant.lease_id.clone(),
                 LocalBrowserLease {
                     grant: grant.clone(),
                     sequence: 1,
                     expiry,
                 },
             );
-        receiver
-    }
-
-    pub(super) fn retire_lease(&self, id: &str) {
-        self.leases
-            .lock()
-            .expect("local browser leases poisoned")
-            .remove(id);
+        ActiveLease {
+            direct: Arc::clone(self),
+            grant,
+            expiry: receiver,
+        }
     }
 
     pub(in crate::transport::relay_client) fn renew_lease(

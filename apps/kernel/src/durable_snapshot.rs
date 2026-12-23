@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -206,6 +208,8 @@ pub(crate) struct DurableSnapshotScheduler {
     prompts: crate::runtime::prompt_state::PromptStateOwner,
     policy: DurableCheckpointPolicy,
     checkpoint_marker: Arc<Mutex<Option<DurableCheckpointMarker>>>,
+    #[cfg(test)]
+    tail_queries: Arc<AtomicU64>,
 }
 
 impl DurableSnapshotScheduler {
@@ -245,31 +249,50 @@ impl DurableSnapshotScheduler {
             prompts: sources.prompts,
             policy,
             checkpoint_marker: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            tail_queries: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    pub(crate) fn tick_once(&self) -> Result<DurableSnapshotTickOutcome, DaemonError> {
-        let checkpoint_marker = {
-            let cached = *self
-                .checkpoint_marker
-                .lock()
-                .expect("durable checkpoint marker lock poisoned");
-            match cached {
-                Some(marker) => marker,
-                None => self
-                    .durable_state
-                    .latest_checkpoint_marker_for_owner(&self.owner_id)?,
-            }
-        };
-        {
-            let mut cached = self
-                .checkpoint_marker
-                .lock()
-                .expect("durable checkpoint marker lock poisoned");
-            if cached.is_none() {
-                *cached = Some(checkpoint_marker);
-            }
+    #[cfg(test)]
+    pub(crate) fn tail_query_count(&self) -> u64 {
+        self.tail_queries.load(Ordering::Acquire)
+    }
+
+    fn resolve_checkpoint_marker(&self) -> Result<DurableCheckpointMarker, DaemonError> {
+        let cached = *self
+            .checkpoint_marker
+            .lock()
+            .expect("durable checkpoint marker lock poisoned");
+        if let Some(marker) = cached {
+            return Ok(marker);
         }
+        let marker = self
+            .durable_state
+            .latest_checkpoint_marker_for_owner(&self.owner_id)?;
+        let mut cached = self
+            .checkpoint_marker
+            .lock()
+            .expect("durable checkpoint marker lock poisoned");
+        if cached.is_none() {
+            *cached = Some(marker);
+        }
+        Ok(cached.unwrap_or(marker))
+    }
+
+    pub(crate) fn tick_once(&self) -> Result<DurableSnapshotTickOutcome, DaemonError> {
+        let checkpoint_marker = self.resolve_checkpoint_marker()?;
+        if self.durable_state.committed_event_sequence() <= checkpoint_marker.sequence {
+            return Ok(DurableSnapshotTickOutcome {
+                latest_event_sequence: checkpoint_marker.sequence,
+                previous_checkpoint_sequence: checkpoint_marker.sequence,
+                tail_event_count: 0,
+                tail_bytes: 0,
+                wrote_snapshot: false,
+            });
+        }
+        #[cfg(test)]
+        self.tail_queries.fetch_add(1, Ordering::AcqRel);
         let tail = self
             .durable_state
             .event_tail_statistics(checkpoint_marker.sequence)?;
@@ -349,26 +372,68 @@ impl DurableSnapshotScheduler {
     }
 
     pub(crate) async fn run(self, poll_interval: Duration) {
+        let mut marker = self.resolve_checkpoint_marker().ok();
         loop {
+            if let Some(current) = marker {
+                if self.durable_state.committed_event_sequence() <= current.sequence {
+                    self.durable_state
+                        .wait_for_event_written_after(current.sequence)
+                        .await;
+                }
+            }
             sleep(poll_interval).await;
             match self.tick_once() {
-                Ok(outcome) if outcome.wrote_snapshot => {
-                    let writer = self.durable_state.writer_health_snapshot();
-                    crate::logging::debug_with_fields(
-                        "durable_state.snapshot",
-                        "saved durable state snapshot",
-                        serde_json::json!({
-                            "sequence": outcome.latest_event_sequence,
-                            "previous_checkpoint_sequence": outcome.previous_checkpoint_sequence,
-                            "tail_event_count": outcome.tail_event_count,
-                            "tail_bytes": outcome.tail_bytes,
-                            "writer_committed_batches": writer.committed_batches,
-                            "writer_committed_records": writer.committed_records,
-                            "writer_max_batch_records": writer.max_batch_records,
-                        }),
-                    );
+                Ok(outcome) => {
+                    marker = *self
+                        .checkpoint_marker
+                        .lock()
+                        .expect("durable checkpoint marker lock poisoned");
+                    if outcome.wrote_snapshot {
+                        let writer = self.durable_state.writer_health_snapshot();
+                        crate::logging::debug_with_fields(
+                            "durable_state.snapshot",
+                            "saved durable state snapshot",
+                            serde_json::json!({
+                                "sequence": outcome.latest_event_sequence,
+                                "previous_checkpoint_sequence": outcome.previous_checkpoint_sequence,
+                                "tail_event_count": outcome.tail_event_count,
+                                "tail_bytes": outcome.tail_bytes,
+                                "writer_committed_batches": writer.committed_batches,
+                                "writer_committed_records": writer.committed_records,
+                                "writer_max_batch_records": writer.max_batch_records,
+                            }),
+                        );
+                    } else if let Some(current) = marker {
+                        let observed = outcome
+                            .latest_event_sequence
+                            .max(self.durable_state.committed_event_sequence());
+                        if observed > current.sequence {
+                            if self.policy.elapsed_time_limit
+                                >= Duration::from_secs(u32::MAX as u64)
+                            {
+                                self.durable_state
+                                    .wait_for_event_written_after(observed)
+                                    .await;
+                            } else {
+                                let elapsed = crate::session::unix_epoch_ms()
+                                    .saturating_sub(current.timestamp_ms);
+                                let elapsed_limit_ms =
+                                    u64::try_from(self.policy.elapsed_time_limit.as_millis())
+                                        .unwrap_or(u64::MAX);
+                                let remaining = elapsed_limit_ms.saturating_sub(elapsed);
+                                let poll_ms =
+                                    u64::try_from(poll_interval.as_millis()).unwrap_or(u64::MAX);
+                                let wait_ms = remaining.saturating_sub(poll_ms);
+                                if wait_ms > 0 {
+                                    tokio::select! {
+                                        _ = self.durable_state.wait_for_event_written_after(observed) => {}
+                                        _ = sleep(Duration::from_millis(wait_ms.min(30_000))) => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                Ok(_) => {}
                 Err(error) => {
                     crate::logging::warn_with_fields(
                         "durable_state.snapshot",
@@ -773,5 +838,73 @@ mod tests {
         .expect("snapshot tick should not wait for the app lock");
 
         assert!(outcome.wrote_snapshot);
+    }
+
+    #[tokio::test]
+    async fn idle_scheduler_skips_snapshot_polls_until_new_durable_event_commits() {
+        let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should bootstrap");
+        let durable_state = app.durable_state_store();
+        let scheduler = DurableSnapshotScheduler::new(
+            app.config().daemon_id.clone(),
+            DurableSnapshotSources {
+                durable_state: durable_state.clone(),
+                sessions: app.session_state_store(),
+                agents: app.agents().clone(),
+                slices: app.slices(),
+                metaagent_events: app.metaagent_event_store(),
+                prompts: app.prompt_state_owner(),
+            },
+            1,
+        );
+        // Drain any bootstrap events so the scheduler starts caught up.
+        let _ = scheduler.tick_once().expect("initial tick should succeed");
+        let queries_after_drain = scheduler.tail_query_count();
+
+        let task = tokio::spawn(scheduler.clone().run(Duration::from_millis(20)));
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert_eq!(
+            scheduler.tail_query_count(),
+            queries_after_drain,
+            "idle snapshot scheduler must perform zero SQLite tail polls when no durable events commit"
+        );
+
+        let appended = durable_state
+            .append_event(
+                "test.snapshot_wake",
+                Some("session-idle-wake".to_string()),
+                serde_json::json!({"ok": true}),
+            )
+            .expect("durable event should append");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if durable_state
+                .latest_checkpoint_marker_for_owner(&app.config().daemon_id)
+                .expect("marker should load")
+                .sequence
+                >= appended.sequence
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "snapshot scheduler did not wake after new durable event committed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let queries_after_checkpoint = scheduler.tail_query_count();
+        assert!(queries_after_checkpoint > queries_after_drain);
+
+        // Once caught up again, the scheduler returns to zero idle polls.
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert_eq!(
+            scheduler.tail_query_count(),
+            queries_after_checkpoint,
+            "snapshot scheduler must stop polling once caught up after checkpointing"
+        );
+
+        task.abort();
+        let _ = task.await;
     }
 }

@@ -249,15 +249,23 @@ pub fn run_local_docker_slice_action(
     } else {
         None
     };
-    // The image build runs before provisioning and needs a running engine too.
+    // The image build, provisioning, and provider-auth actions all require a running Docker engine.
     if matches!(
         action,
         LocalDockerSliceAction::BuildImage
             | LocalDockerSliceAction::Provision
             | LocalDockerSliceAction::RestoreState
             | LocalDockerSliceAction::Recover
+            | LocalDockerSliceAction::ImportProviderAuth
+            | LocalDockerSliceAction::RemoveProviderAuth
     ) {
         ensure_host_docker_ready()?;
+    }
+    if matches!(
+        action,
+        LocalDockerSliceAction::ImportProviderAuth | LocalDockerSliceAction::RemoveProviderAuth
+    ) {
+        ensure_local_docker_auth_target_container(record, action)?;
     }
     let _memory_admission = if matches!(
         action,
@@ -1600,6 +1608,46 @@ pub(super) fn ensure_local_docker_slice_ports_available(
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+    })
+}
+
+fn ensure_local_docker_auth_target_container(
+    record: &SliceRecord,
+    action: LocalDockerSliceAction,
+) -> Result<(), DaemonError> {
+    let container_name = local_docker_container_name(record);
+    let (operation, verb) = match action {
+        LocalDockerSliceAction::ImportProviderAuth => ("slice.auth.import", "importing"),
+        LocalDockerSliceAction::RemoveProviderAuth => ("slice.auth.remove", "removing"),
+        _ => ("slice.local_docker", "updating"),
+    };
+    let output = docker_command()
+        .args(["container", "inspect", &container_name])
+        .bounded_output()
+        .map_err(|error| DaemonError::LocalTransport {
+            operation,
+            message: format!("failed to inspect slice container `{container_name}`: {error}"),
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stderr_lower = stderr.to_ascii_lowercase();
+    if stderr.is_empty()
+        || stderr_lower.contains("no such container")
+        || stderr_lower.contains("no such object")
+    {
+        return Err(DaemonError::LocalTransport {
+            operation,
+            message: format!(
+                "slice container `{container_name}` for slice `{}` does not exist; start the slice before {verb} provider auth",
+                record.name
+            ),
+        });
+    }
+    Err(DaemonError::LocalTransport {
+        operation,
+        message: format!("failed to inspect slice container `{container_name}`: {stderr}"),
     })
 }
 

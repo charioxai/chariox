@@ -158,15 +158,16 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
     await put(join(executables, 'lib/chariox/display-codecs', name), /\.so(?:\.\d+)*$/.test(name) ? createMinimalLinuxElfFixture(arch, 'codec', name) : `CODEC-${name}\n`, 0o644);
   }
   const source = join(root, 'source-root');
-  for (const name of ['install-browser-dependencies.sh', 'install-root.sh', 'install-user.sh', 'start-kernel.sh']) {
+  for (const name of ['install-browser-dependencies.sh', 'install-root.sh', 'install-user.sh', 'start-kernel.sh', 'provision-docker-admission-locks.py']) {
     await put(join(source, 'deploy/local-linux', name), '#!/bin/sh\n', 0o755);
   }
-  for (const name of ['chariox-kernel.service', 'chariox-app-bwrap.apparmor']) {
+  for (const name of ['chariox-kernel.service', 'chariox-app-bwrap.apparmor', 'kernel-browser-chromium.lock.json', 'chariox-docker-admission-locks.service']) {
     await put(join(source, 'deploy/local-linux', name), name);
   }
   await mkdir(join(source, 'deploy/release-bundle'), { recursive: true });
   await copyFile(join(repository, 'deploy/release-bundle/install.sh'), join(source, 'deploy/release-bundle/install.sh'));
   await put(join(source, 'LICENSE'), 'license');
+  await put(join(source, 'THIRD_PARTY_LICENSES.md'), 'third-party notices');
   await put(join(source, 'apps/kernel/src/local/api/types.rs'), 'pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;\n');
   const sliceBuildContext = join(root, 'slice-build-context');
   await put(join(sliceBuildContext, 'apps/kernel/slice-linux-docker/runtime-source-roots.txt'), 'apps/kernel\n');
@@ -238,8 +239,10 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
     await put(join(inputs, name), `stub-${name}\n`, 0o644);
   }
   const builtinApps = join(root, 'builtin-apps');
-  await put(join(builtinApps, 'com.chariox.mail.chariox-app'), 'mail\n');
-  await put(join(builtinApps, 'com.chariox.mail.publisher.json'), '{}\n');
+  for (const app of ['calendar', 'mail']) {
+    await put(join(builtinApps, `com.chariox.${app}.chariox-app`), `${app}\n`);
+    await put(join(builtinApps, `com.chariox.${app}.publisher.json`), '{}\n');
+  }
   const { privateKey } = generateKeyPairSync('ed25519');
   const keyPem = join(root, 'key.pem');
   await put(keyPem, privateKey.export({ type: 'pkcs8', format: 'pem' }), 0o600);

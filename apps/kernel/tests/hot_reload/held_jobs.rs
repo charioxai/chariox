@@ -1,7 +1,6 @@
 use super::local_jobs::{job_tool, job_wake, open_job_room, ready_codex};
 use super::*;
 use chariox_relay::{auth::RelayAuthVerifier, config::RelayConfig, server::RelayServer};
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 
 struct Cloud(Child);
@@ -31,17 +30,35 @@ async fn a_held_job_resumes_its_acknowledged_output_after_home_reload() {
     let worker_home = worker_root.join("home");
     std::fs::create_dir_all(&worker_home).unwrap();
     let relay_port = free_port();
-    let relay_secret = format!("{:032x}", rand::random::<u128>());
+    let mut cloud = Cloud(
+        Command::new("node")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/hot_reload/held_job_cloud.mjs"))
+            .env("HELD_JOB_RELAY_PORT", relay_port.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut profile = String::new();
+    BufReader::new(cloud.0.stdout.take().unwrap())
+        .read_line(&mut profile)
+        .unwrap();
+    let profile: Value = serde_json::from_str(&profile).expect("Cloud fixture started");
+
+    let issuer = chariox_relay::auth::AccountIssuer::parse(
+        "held-job-reload",
+        profile["publicKey"].as_str().unwrap(),
+        &format!("ws://127.0.0.1:{relay_port}/"),
+        "held-job-reload",
+    )
+    .unwrap();
     let relay = RelayServer::with_auth_verifier(
         RelayConfig {
             host: "127.0.0.1".into(),
             port: relay_port,
             shared_token: None,
         },
-        RelayAuthVerifier::scoped_hmac(
-            BTreeMap::from([("held-job-reload".into(), relay_secret.clone())]),
-            None,
-        ),
+        RelayAuthVerifier::account(issuer, None),
     );
     let incoming = relay.bind_listener().await.unwrap();
     let (stop, stop_relay) = tokio::sync::oneshot::channel();
@@ -53,22 +70,6 @@ async fn a_held_job_resumes_its_acknowledged_output_after_home_reload() {
             .await
             .unwrap();
     });
-
-    let mut cloud = Cloud(
-        Command::new("node")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/hot_reload/held_job_cloud.mjs"))
-            .env("HELD_JOB_RELAY_PORT", relay_port.to_string())
-            .env("HELD_JOB_TEST_RELAY_SECRET", relay_secret)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut profile = String::new();
-    BufReader::new(cloud.0.stdout.take().unwrap())
-        .read_line(&mut profile)
-        .unwrap();
-    let profile: Value = serde_json::from_str(&profile).expect("Cloud fixture started");
 
     let worker = start_laptop_kernel(
         &worker_root,

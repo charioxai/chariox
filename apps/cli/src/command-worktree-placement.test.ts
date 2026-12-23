@@ -57,3 +57,19 @@ test("agent spawn worktree flags accept --base as an alias for --from and reject
   ])
   assert.match(conflict.error ?? "", /either --base or --from/)
 })
+
+test("placement parser rejects leading-dash branch/base refs and dot-only worktree slugs", () => {
+  const dashBranch = parseAgentSpawnOptions(["worker", "--branch", "-f"])
+  assert.match(dashBranch.error ?? "", /--branch <branch>/)
+
+  const dashBase = parseAgentSpawnOptions(["worker", "--branch", "feat/x", "--base", "-u"])
+  assert.match(dashBase.error ?? "", /--base <ref>/)
+
+  const blankDir = parseAgentSpawnOptions(["worker", "--dir", "   "])
+  assert.match(blankDir.error ?? "", /--dir <directory>/)
+
+  assert.equal(defaultWorktreeDirectoryBase("chariox", ".."), "chariox-worktree")
+  assert.equal(defaultWorktreeDirectoryBase("chariox", "foo/.."), "chariox-worktree")
+  assert.equal(defaultWorktreeDirectoryBase("chariox", "."), "chariox-worktree")
+  assert.equal(defaultWorktreeDirectoryBase("..", "feat/ok"), "worktree-ok")
+})

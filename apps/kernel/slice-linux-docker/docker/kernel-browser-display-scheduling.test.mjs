@@ -37,6 +37,11 @@ test('MP-08/MP-10 person input progresses while a display unsubscribe releases i
  input.end();release();await running;assert.equal(early,true,'input waited behind the unsubscribe');
 });
 
+// A Vault fill waits until the viewers' waits end: ending them must not queue behind the operation in front of it.
+test('ending the viewer waits never queues behind a browser operation',()=>{
+ assert.deepEqual(scheduleHostRequest({method:'host.end_waits',params:{}},null),{kind:'bridge'});
+});
+
 // MP-08/MP-10/MP-11: a resource-heavy mirror read must not park native input.
 test('MP-08/MP-10/MP-11 Computer input progresses during held Browser mirror observation',async()=>{
  const input=new PassThrough(),output=new PassThrough();let release,started,completed;

@@ -21,7 +21,7 @@ export async function roomsExtra(input){
    if(counts.get(route)>1)await new Promise(r=>setTimeout(r,3800));
    res.setHeader('Content-Type','text/html');res.end(`<title>Room ${route}</title><h1>Drill E probe</h1>`+Array.from({length:3000},(_,i)=>`<button>Drill E probe ${i}</button>`).join(''));return;
   }
-  if(route==='/vendors'){res.end('<title>Room vendor research</title><h1>Office printers</h1><table><tr><th>Vendor</th><th>Price USD</th><th>Warranty years</th></tr><tr><td>Acme</td><td>200</td><td>2</td></tr><tr><td>Beta</td><td>160</td><td>1</td></tr><tr><td>Gamma</td><td>250</td><td>3</td></tr></table><a href="/crm">Submit procurement request</a>');return}
+  if(route==='/vendors'){res.end('<title>Room vendor research</title><h1>Office printers</h1><table><tr><th>Vendor</th><th>Cost USD</th><th>Warranty years</th></tr><tr><td>Acme</td><td>200</td><td>2</td></tr><tr><td>Beta</td><td>160</td><td>1</td></tr><tr><td>Gamma</td><td>250</td><td>3</td></tr></table><a href="/crm">Submit procurement request</a>');return}
   if(route==='/crm'&&req.method==='GET'){res.end('<title>Room CRM</title><form method="POST"><label>Vendor<input name="vendor"></label><label>Reason<input name="reason"></label><button>Send request</button></form>');return}
   if(route==='/crm'&&req.method==='POST'){let body='';for await(const chunk of req)body+=chunk;submissions.push(Object.fromEntries(new URLSearchParams(body)));res.end('<title>Room CRM saved</title><h1>REQUEST_ACCEPTED</h1>');return}
   res.writeHead(404);res.end('Unknown rooms fixture');

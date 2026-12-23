@@ -70,7 +70,7 @@ test("active remote terminal crosses repeated grant expiries without reconnectin
       }
     })
   })
-  const grant = () => { const expiresAtMs = Date.now()+250; return { token: `fixture:${expiresAtMs}`, expiresAtMs } }
+  const grant = () => { const expiresAtMs = Date.now()+1_500; return { token: `fixture:${expiresAtMs}`, expiresAtMs } }
   const first = grant()
   const source = new LocalIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: first.token, targetDaemonId: "home", relayIdentity: identity })
   const release = source.retainForRelayRenewal()

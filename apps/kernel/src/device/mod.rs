@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Device services: a phone's system controls (Wi-Fi, Bluetooth, mobile data, sound, brightness,
 //! battery, contacts) on the standard Linux services the desktop shell uses, so Chariox and the
 //! phone's own apps always see the same state. Clients and agents reach them through one kernel
@@ -10,6 +12,7 @@ use crate::local::{
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
@@ -20,16 +23,18 @@ mod airplane;
 mod airplane_tests;
 mod bluetooth;
 #[cfg(test)]
-mod bluetooth_tests;
+pub(crate) mod bluetooth_tests;
 pub(crate) mod camera;
 mod camera_colour;
 mod camera_linux;
 mod camera_media;
 mod camera_mock;
+mod camera_pack;
 #[cfg(test)]
 mod camera_tests;
 mod camera_thermal;
 mod camera_viewfinder;
+pub(crate) mod connectivity_guard;
 mod contacts;
 #[cfg(test)]
 mod contacts_tests;
@@ -40,6 +45,7 @@ mod event_kinds;
 mod events;
 #[cfg(test)]
 mod events_tests;
+mod location;
 pub(crate) mod lock;
 #[cfg(test)]
 mod lock_tests;
@@ -49,6 +55,7 @@ mod mobile_tests;
 mod network;
 #[cfg(test)]
 pub(crate) mod network_tests;
+mod pairing;
 mod panel;
 #[cfg(test)]
 mod panel_tests;
@@ -64,6 +71,9 @@ mod signals;
 mod sound;
 #[cfg(test)]
 mod sound_tests;
+mod telephony_health;
+#[cfg(test)]
+mod telephony_health_tests;
 #[cfg(test)]
 pub(crate) mod test_bus;
 #[cfg(test)]
@@ -77,6 +87,9 @@ mod vcard;
 mod vcard_tests;
 
 pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
+pub(crate) use pairing::{
+    PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT,
+};
 pub(crate) use panel::{Followed, PanelWatch};
 use panel::{Panels, Tell};
 pub(crate) use shell::{Shell, ShellAlert};
@@ -106,6 +119,10 @@ pub struct DeviceEnvironment {
     pub rfkill_dir: PathBuf,
     /// Durable state file for Chariox's screen-lock PIN, lock state, and known screen identities.
     pub lock_state_path: PathBuf,
+    /// The device packs of the machine (device service v1): which parts a pack serves, and its device values.
+    pub devices: std::sync::Arc<crate::device_interface::DeviceRegistry>,
+    /// Shared persisted call/ringer volume state file (`~/.config/chariox/call-volume.json`).
+    pub ringer_volume_path: Option<PathBuf>,
     pub waits: DeviceWaits,
 }
 
@@ -132,6 +149,11 @@ pub struct DeviceWaits {
     /// How long a change of the device (connectivity lost, a headset gone) must last before it
     /// is an event: what flaps back within it says nothing.
     pub event_hold: Duration,
+    /// How long a remote or agent connectivity disable waits for owner confirmation before
+    /// automatically turning connectivity back on.
+    pub connectivity_revert: Duration,
+    /// Backoff between retries when restoring connectivity during an auto-revert.
+    pub connectivity_revert_retry: Duration,
 }
 
 impl Default for DeviceWaits {
@@ -144,6 +166,8 @@ impl Default for DeviceWaits {
             bluetooth_scan: Duration::from_secs(120),
             shell_notify: Duration::from_secs(5),
             event_hold: Duration::from_secs(5),
+            connectivity_revert: connectivity_guard::DEFAULT_CONNECTIVITY_REVERT_WAIT,
+            connectivity_revert_retry: connectivity_guard::DEFAULT_CONNECTIVITY_REVERT_RETRY,
         }
     }
 }
@@ -169,8 +193,15 @@ impl DeviceEnvironment {
             rfkill: PathBuf::from("/dev/rfkill"),
             rfkill_dir: PathBuf::from("/sys/class/rfkill"),
             lock_state_path: crate::config::default_state_dir().join("device-lock.json"),
+            devices: crate::device_interface::DeviceRegistry::of_this_machine(),
+            ringer_volume_path: default_ringer_volume_path(),
             waits: DeviceWaits::default(),
         }
+    }
+
+    /// Where the screen state comes from: the device pack's lock program, else the kiosk session's state file.
+    pub(crate) fn screen_state(&self) -> std::sync::Arc<dyn crate::device_interface::Lock> {
+        self.devices.lock(self.runtime_dir.clone())
     }
 
     /// A machine whose buses and device files would be in `dir` and are not there: every area
@@ -190,9 +221,26 @@ impl DeviceEnvironment {
             rfkill: dir.join("no-rfkill"),
             rfkill_dir: dir.join("no-rfkill-state"),
             lock_state_path: dir.join("device-lock.json"),
+            devices: Default::default(),
+            ringer_volume_path: Some(dir.join("call-volume.json")),
             waits: DeviceWaits::default(),
         }
     }
+}
+
+fn default_ringer_volume_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    ringer_volume_path(
+        std::path::Path::new(&home),
+        std::path::Path::new("/usr/local/libexec/chariox/chariox-ringd"),
+    )
+}
+
+fn ringer_volume_path(home: &std::path::Path, daemon: &std::path::Path) -> Option<PathBuf> {
+    // Match ringd's expanduser path even when XDG_CONFIG_HOME is set.
+    daemon
+        .is_file()
+        .then(|| home.join(".config/chariox/call-volume.json"))
 }
 
 #[derive(Clone, Copy)]
@@ -201,18 +249,88 @@ enum Bus {
     Session,
 }
 
+/// Shared D-Bus connections for one `DeviceServices` instance so repeated reads
+/// and concurrent panel watchers do not open and SASL-authenticate a fresh
+/// system/session socket on every request or panel.
+#[derive(Default)]
+struct BusPool {
+    system_rpc: tokio::sync::Mutex<Option<Connection>>,
+    session_rpc: tokio::sync::Mutex<Option<Connection>>,
+    system_watch: tokio::sync::Mutex<Weak<Connection>>,
+    session_watch: tokio::sync::Mutex<Weak<Connection>>,
+}
+
+impl BusPool {
+    async fn connect_rpc(
+        &self,
+        environment: &DeviceEnvironment,
+        bus: Bus,
+        call: Duration,
+    ) -> Result<Connection, String> {
+        // Non-default timeouts (e.g. Bluetooth pairing/connect) stay isolated so
+        // they never replace or stall the standard-timeout shared RPC connection.
+        if call != environment.waits.call {
+            return environment.connect(bus, call).await;
+        }
+        let slot = match bus {
+            Bus::System => &self.system_rpc,
+            Bus::Session => &self.session_rpc,
+        };
+        let mut guard = slot.lock().await;
+        if let Some(existing) = guard.as_ref().filter(|conn| !conn.is_closed()) {
+            return Ok(existing.clone());
+        }
+        let connection = environment.connect(bus, call).await?;
+        *guard = Some(connection.clone());
+        Ok(connection)
+    }
+
+    /// Weakly-shared connection for signal watchers: concurrent panel/event
+    /// followers share one socket per bus, and dropping the last watcher closes it.
+    async fn connect_watch(
+        &self,
+        environment: &DeviceEnvironment,
+        bus: Bus,
+    ) -> Result<Arc<Connection>, String> {
+        let slot = match bus {
+            Bus::System => &self.system_watch,
+            Bus::Session => &self.session_watch,
+        };
+        let mut guard = slot.lock().await;
+        if let Some(existing) = guard.upgrade().filter(|conn| !conn.is_closed()) {
+            return Ok(existing);
+        }
+        let connection = Arc::new(environment.connect(bus, environment.waits.call).await?);
+        *guard = Arc::downgrade(&connection);
+        Ok(connection)
+    }
+}
+
 pub struct DeviceServices {
     environment: DeviceEnvironment,
+    buses: Arc<BusPool>,
     bluetooth_scan: bluetooth::Scan,
     contacts_undo: contacts::ImportUndoStore,
+    connectivity_guard: connectivity_guard::ConnectivityGuard,
+    connectivity_persist_lock: tokio::sync::Mutex<()>,
     lock: lock::LockController,
     camera: std::sync::Arc<camera::CameraController>,
+    location: location::Controller,
     panels: Panels,
     radio_lock: tokio::sync::Mutex<()>,
     notification_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
-    test_contacts: std::sync::Mutex<Option<Vec<crate::local::ContactSummary>>>,
+    test_contacts: std::sync::Mutex<Option<TestContacts>>,
+    #[cfg(test)]
+    pub(crate) test_data_cut: std::sync::atomic::AtomicBool,
 }
+
+/// A test's address book: `None` while it does not answer yet; a dropped sender is one that failed.
+#[cfg(test)]
+type TestContacts = tokio::sync::watch::Receiver<Option<Vec<crate::local::ContactSummary>>>;
+
+/// How long a ringing call waits to learn whether it cut this machine's mobile data.
+const DATA_CUT_WAIT: Duration = Duration::from_millis(150);
 
 /// The system service behind each bus-backed area: its bus name and the name a person knows.
 const NETWORK: (&str, &str) = ("org.freedesktop.NetworkManager", "NetworkManager");
@@ -233,18 +351,25 @@ impl DeviceServices {
             environment.runtime_dir.clone(),
             environment.tool_path.clone(),
             environment.waits.call,
+            &environment.devices,
         ));
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             contacts_undo: contacts::ImportUndoStore::new(),
+            connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
+            connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
             camera,
             environment,
+            buses: Arc::new(BusPool::default()),
+            location: location::Controller::default(),
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_contacts: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_data_cut: Default::default(),
         }
     }
 
@@ -258,13 +383,19 @@ impl DeviceServices {
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             contacts_undo: contacts::ImportUndoStore::new(),
+            connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
+            connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
             camera,
             environment,
+            buses: Arc::new(BusPool::default()),
+            location: location::Controller::default(),
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
             test_contacts: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_data_cut: Default::default(),
         }
     }
 
@@ -282,22 +413,261 @@ impl DeviceServices {
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             contacts_undo: contacts::ImportUndoStore::new(),
+            connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
+            connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
             camera,
             environment,
+            buses: Arc::new(BusPool::default()),
+            location: location::Controller::default(),
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
             test_contacts: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_data_cut: Default::default(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn set_test_contacts(&self, list: Vec<crate::local::ContactSummary>) {
+        self.hold_test_contacts().send_replace(Some(list));
+    }
+
+    /// The address book answers once the returned sender gives it its contacts.
+    #[cfg(test)]
+    pub(crate) fn hold_test_contacts(
+        &self,
+    ) -> tokio::sync::watch::Sender<Option<Vec<crate::local::ContactSummary>>> {
+        let (sender, contacts) = tokio::sync::watch::channel(None);
         *self
             .test_contacts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(list);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(contacts);
+        sender
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_environment_settings_dir(&self) -> &std::path::Path {
+        &self.environment.settings_dir
+    }
+
+    pub(crate) fn connectivity_revert_wait(&self) -> Duration {
+        self.environment.waits.connectivity_revert
+    }
+
+    pub(crate) fn connectivity_guard(&self) -> &connectivity_guard::ConnectivityGuard {
+        &self.connectivity_guard
+    }
+
+    async fn write_pending_connectivity_revert_locked(
+        &self,
+        pending: Option<&connectivity_guard::PendingConnectivityRevert>,
+    ) -> Result<(), DaemonError> {
+        let path = self
+            .environment
+            .settings_dir
+            .join(connectivity_guard::CONNECTIVITY_REVERT_FILE);
+        match pending {
+            Some(entry) if !entry.is_empty() => {
+                self.save_setting(connectivity_guard::CONNECTIVITY_REVERT_FILE, entry)
+                    .await
+            }
+            _ => match tokio::fs::remove_file(path).await {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => {
+                    log_warn(
+                        "Could not remove pending connectivity revert file",
+                        serde_json::json!({"error": error.to_string()}),
+                    );
+                    Ok(())
+                }
+            },
+        }
+    }
+
+    pub(crate) async fn save_pending_connectivity_revert(
+        &self,
+        pending: Option<&connectivity_guard::PendingConnectivityRevert>,
+    ) -> Result<(), DaemonError> {
+        let _lock = self.connectivity_persist_lock.lock().await;
+        self.write_pending_connectivity_revert_locked(pending).await
+    }
+
+    /// Serializes disk persistence against the current in-memory `ConnectivityGuard` snapshot so
+    /// concurrent confirmations, manual restores, and rollbacks can never overwrite newer state.
+    pub(crate) async fn sync_pending_connectivity_revert(&self) -> Result<(), DaemonError> {
+        let _lock = self.connectivity_persist_lock.lock().await;
+        let current = self.connectivity_guard.current_snapshot().await;
+        self.write_pending_connectivity_revert_locked(current.as_ref())
+            .await
+    }
+
+    pub(crate) async fn load_pending_connectivity_revert(
+        &self,
+    ) -> Result<Option<connectivity_guard::PendingConnectivityRevert>, DaemonError> {
+        let _lock = self.connectivity_persist_lock.lock().await;
+        let loaded: Option<connectivity_guard::PendingConnectivityRevert> = self
+            .setting(connectivity_guard::CONNECTIVITY_REVERT_FILE)
+            .await?;
+        Ok(loaded.filter(|entry| !entry.is_empty()))
+    }
+
+    /// Drives connectivity restoration with bounded backoff retries until every pending radio is
+    /// restored or the generation is cancelled by manual re-enable or a newer cut.
+    pub(crate) async fn drive_connectivity_recovery(
+        self: std::sync::Arc<Self>,
+        generation: u64,
+        initial: connectivity_guard::PendingConnectivityRevert,
+        mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let mut snapshot = initial;
+        let mut round = 0usize;
+        while !snapshot.is_empty() {
+            match self.revert_steps(snapshot).await {
+                Ok(()) => {
+                    let _ = self.connectivity_guard.confirm_generation(generation).await;
+                    let _ = self.sync_pending_connectivity_revert().await;
+                    return;
+                }
+                Err((remaining, _error)) => {
+                    if !self
+                        .connectivity_guard
+                        .update_remaining(generation, remaining)
+                        .await
+                    {
+                        let _ = self.sync_pending_connectivity_revert().await;
+                        return;
+                    }
+                    let _ = self.sync_pending_connectivity_revert().await;
+                    let backoff = connectivity_guard::recovery_backoff(
+                        self.environment.waits.connectivity_revert_retry,
+                        round,
+                    );
+                    round = round.saturating_add(1);
+                    tokio::select! {
+                        _ = &mut cancel_rx => return,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    match self
+                        .connectivity_guard
+                        .current_for_generation(generation)
+                        .await
+                    {
+                        Some(next) => snapshot = next,
+                        None => return,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Restores any connectivity cut that was still awaiting confirmation when the kernel
+    /// restarted, keeping bounded retries running until connectivity is back.
+    pub(crate) async fn recover_pending_connectivity_revert(self: std::sync::Arc<Self>) {
+        match self.load_pending_connectivity_revert().await {
+            Ok(Some(pending)) => {
+                log_warn(
+                    "Recovering unconfirmed connectivity change after startup",
+                    serde_json::json!({
+                        "airplane": pending.airplane,
+                        "wifi": pending.wifi,
+                        "mobile": pending.mobile,
+                    }),
+                );
+                if let Some((generation, snapshot, cancel_rx)) =
+                    self.connectivity_guard.seed_recovery(pending).await
+                {
+                    self.drive_connectivity_recovery(generation, snapshot, cancel_rx)
+                        .await;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log_warn(
+                    "Could not inspect pending connectivity revert file at startup",
+                    serde_json::json!({"error": error.to_string()}),
+                );
+            }
+        }
+    }
+
+    /// Restores saved connectivity switches in safe order (airplane off, then Wi-Fi on, then
+    /// mobile data on), retrying transient D-Bus errors without mutating the durable revert file.
+    #[allow(clippy::result_large_err)]
+    pub(crate) async fn revert_steps(
+        &self,
+        mut snapshot: connectivity_guard::PendingConnectivityRevert,
+    ) -> Result<(), (connectivity_guard::PendingConnectivityRevert, DaemonError)> {
+        let retry_wait = self.environment.waits.connectivity_revert_retry;
+        let mut last_error: Option<DaemonError> = None;
+        let steps: [(bool, DeviceCommand, &str); 3] = [
+            (
+                snapshot.airplane,
+                DeviceCommand::Airplane(crate::local::AirplaneCommand::SetEnabled {
+                    enabled: false,
+                }),
+                "airplane",
+            ),
+            (
+                snapshot.wifi,
+                DeviceCommand::Wifi(crate::local::WifiCommand::SetEnabled { enabled: true }),
+                "wifi",
+            ),
+            (
+                snapshot.mobile,
+                DeviceCommand::Mobile(crate::local::MobileCommand::SetDataEnabled { on: true }),
+                "mobile",
+            ),
+        ];
+        for (needed, command, label) in steps {
+            if !needed {
+                continue;
+            }
+            let mut restored = false;
+            for attempt in 0..3 {
+                match self.handle(command.clone()).await {
+                    Ok(_) => {
+                        restored = true;
+                        break;
+                    }
+                    Err(error) => {
+                        log_warn(
+                            "Connectivity auto-revert step failed",
+                            serde_json::json!({
+                                "step": label,
+                                "attempt": attempt + 1,
+                                "error": error.to_string(),
+                            }),
+                        );
+                        last_error = Some(error);
+                        if attempt < 2 && !retry_wait.is_zero() {
+                            tokio::time::sleep(retry_wait).await;
+                        }
+                    }
+                }
+            }
+            if restored {
+                match label {
+                    "airplane" => snapshot.airplane = false,
+                    "wifi" => snapshot.wifi = false,
+                    "mobile" => snapshot.mobile = false,
+                    _ => {}
+                }
+            }
+        }
+        if snapshot.is_empty() {
+            Ok(())
+        } else {
+            Err((
+                snapshot,
+                last_error.unwrap_or_else(|| DaemonError::MachineRequest {
+                    code: "connectivity_revert_failed".into(),
+                    message: "Could not restore every connectivity switch automatically.".into(),
+                }),
+            ))
+        }
     }
 
     pub(crate) fn warm_camera_discovery(&self) {
@@ -375,6 +745,10 @@ impl DeviceServices {
         self.lock.subscribe_lock_changes()
     }
 
+    pub(crate) fn set_call_active(&self, active: bool) {
+        self.lock.set_call_active(active);
+    }
+
     #[cfg(test)]
     pub(crate) fn set_shell_lock_for_test(&self, locked: bool) {
         self.lock.set_shell_observation(Some(locked), None);
@@ -391,7 +765,7 @@ impl DeviceServices {
     pub(crate) async fn watch_lock_state(&self) {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
         let tell = Tell::from_sender(tx);
-        let watch = lock::linux::watch_shell_lock(&self.environment, &self.lock, tell);
+        let watch = lock::linux::watch_shell_lock(&self.environment, &self.buses, &self.lock, tell);
         let forward = async {
             while rx.recv().await.is_some() {
                 self.panels.tell(Followed::Area(DeviceArea::Lock));
@@ -409,6 +783,21 @@ impl DeviceServices {
         &self,
         command: DeviceCommand,
         password: impl FnOnce(String, Option<String>) -> F,
+    ) -> Result<DeviceResult, DaemonError>
+    where
+        F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
+    {
+        self.handle_asking(command, password, None).await
+    }
+
+    /// Runs `command`, asking the person through `password` for a Wi-Fi join and through
+    /// `pairing` for what BlueZ asks while it pairs a device. Without `pairing` nobody answers:
+    /// a pairing that asks anything does not happen.
+    pub(crate) async fn handle_asking<F>(
+        &self,
+        command: DeviceCommand,
+        password: impl FnOnce(String, Option<String>) -> F,
+        pairing: Option<PairingAsker>,
     ) -> Result<DeviceResult, DaemonError>
     where
         F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
@@ -431,7 +820,7 @@ impl DeviceServices {
             }
             _ => None,
         };
-        let result = self.run(command, password).await;
+        let result = self.run(command, password, pairing).await;
         // The message can name a network or a device. Only the reason code is public.
         if let Err(DaemonError::MachineRequest { code, .. }) = &result {
             log_warn("Device request refused", serde_json::json!({"code": code}));
@@ -464,10 +853,19 @@ impl DeviceServices {
     /// Nothing of an area is followed while nobody watches it.
     pub(crate) fn follow(&self, followed: Followed) -> PanelWatch {
         let environment = self.environment.clone();
+        let buses = Arc::clone(&self.buses);
         let lock = self.lock.clone();
         let camera = self.camera.clone();
+        if followed == Followed::Area(DeviceArea::Location) {
+            let mut location = self.location.subscribe();
+            return self.panels.follow(followed, move |tell| async move {
+                while location.changed().await.is_ok() {
+                    tell.changed()
+                }
+            });
+        }
         self.panels.follow(followed, move |tell| async move {
-            follow_source(&environment, &lock, &camera, followed, &tell).await
+            follow_source(&environment, &buses, &lock, &camera, followed, &tell).await
         })
     }
 
@@ -477,10 +875,29 @@ impl DeviceServices {
         self.panels.mark(Followed::Area(DeviceArea::Contacts))
     }
 
+    /// Whether the network has taken away the mobile data this machine reaches the internet over. Asked while a call
+    /// rings, so services that do not answer at once count as "not known": `false`.
+    pub(crate) async fn mobile_data_cut(&self) -> bool {
+        #[cfg(test)]
+        if self.test_data_cut.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        let asked = async {
+            let system = self.system(self.environment.waits.call).await.ok()?;
+            Some(mobile::data_cut(&system).await)
+        };
+        tokio::time::timeout(DATA_CUT_WAIT, asked)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+
     async fn run<F>(
         &self,
         command: DeviceCommand,
         password: impl FnOnce(String, Option<String>) -> F,
+        pairing: Option<PairingAsker>,
     ) -> Result<DeviceResult, DaemonError>
     where
         F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
@@ -501,15 +918,15 @@ impl DeviceServices {
             }
             DeviceCommand::Bluetooth(command) => {
                 let call = match command {
-                    BluetoothCommand::Pair { .. } | BluetoothCommand::Connect { .. } => {
-                        waits.bluetooth_link
-                    }
+                    // BlueZ answers a pairing once the person has answered its question too.
+                    BluetoothCommand::Pair { .. } => waits.bluetooth_link + PAIRING_ANSWER_WAIT,
+                    BluetoothCommand::Connect { .. } => waits.bluetooth_link,
                     _ => waits.call,
                 };
                 let system = self.system(call).await?;
                 let bluetooth =
                     bluetooth::Bluetooth::new(&system, &self.bluetooth_scan, &self.environment)
-                        .run(command)
+                        .run(command, pairing)
                         .await?;
                 Ok(DeviceResult::Bluetooth { bluetooth })
             }
@@ -542,12 +959,21 @@ impl DeviceServices {
             DeviceCommand::Contacts(command) => {
                 #[cfg(test)]
                 if let crate::local::ContactsCommand::List { .. } = &command {
-                    if let Some(contacts) = self
+                    let book = self
                         .test_contacts
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone()
-                    {
+                        .clone();
+                    if let Some(mut book) = book {
+                        let contacts = book
+                            .wait_for(Option::is_some)
+                            .await
+                            .map_err(|_| DaemonError::LocalTransport {
+                                operation: "read test contacts",
+                                message: "the address book did not answer".into(),
+                            })?
+                            .clone()
+                            .unwrap_or_default();
                         let total = contacts.len() as u32;
                         return Ok(DeviceResult::Contacts {
                             contacts: crate::local::ContactsResult::List {
@@ -571,7 +997,7 @@ impl DeviceServices {
                     system.as_ref(),
                     session.as_ref(),
                     &self.environment.backlight_dir,
-                    self.environment.runtime_dir.as_deref(),
+                    self.environment.screen_state(),
                 )
                 .await;
                 let lock = self
@@ -584,6 +1010,7 @@ impl DeviceServices {
                     .await?;
                 Ok(DeviceResult::Lock { lock })
             }
+            DeviceCommand::Location(command) => self.location_for(command, None).await,
             DeviceCommand::Camera(command) => {
                 let camera = self.handle_camera_for_actor(command, "ui").await?;
                 Ok(DeviceResult::Camera {
@@ -641,6 +1068,7 @@ impl DeviceServices {
                 DeviceArea::Contacts => installed(&session, ADDRESS_BOOK).await,
                 DeviceArea::Lock => self.lock_availability(&system, &session).await,
                 DeviceArea::Camera => self.camera.availability().await,
+                DeviceArea::Location => location::availability(&system).await,
             };
             areas.push(DeviceAreaStatus { area, availability });
         }
@@ -698,6 +1126,7 @@ impl DeviceServices {
             self.environment.runtime_dir.as_deref(),
             self.environment.tool_path.as_deref(),
             self.environment.waits.call,
+            self.environment.ringer_volume_path.as_deref(),
         )
     }
 
@@ -708,6 +1137,7 @@ impl DeviceServices {
             self.environment.runtime_dir.as_deref(),
             self.environment.tool_path.as_deref(),
             self.environment.waits.call.min(Duration::from_secs(2)),
+            None,
         )
         .ok()?;
         sound.default_input_muted().await.ok().flatten()
@@ -729,7 +1159,7 @@ impl DeviceServices {
     }
 
     async fn connect(&self, bus: Bus, call: Duration) -> Result<Connection, String> {
-        self.environment.connect(bus, call).await
+        self.buses.connect_rpc(&self.environment, bus, call).await
     }
 }
 
@@ -746,17 +1176,18 @@ static AREA_SERVICES: [signals::Watched; 5] = [
 /// least for it: the service's own signals, PipeWire's monitor or the backlight's file.
 async fn follow_source(
     environment: &DeviceEnvironment,
+    buses: &BusPool,
     lock: &lock::LockController,
     camera: &std::sync::Arc<camera::CameraController>,
     followed: Followed,
     tell: &Tell,
 ) {
     let on_system = |watched: &'static [signals::Watched]| {
-        signals::tell_changes(environment, Bus::System, watched, tell)
+        signals::tell_changes(environment, buses, Bus::System, watched, tell)
     };
     match followed {
         Followed::Areas => on_system(&AREA_SERVICES).await,
-        Followed::Area(DeviceArea::Notifications) => {}
+        Followed::Area(DeviceArea::Notifications | DeviceArea::Location) => {}
         Followed::Area(DeviceArea::Airplane) => on_system(airplane::PANEL).await,
         Followed::Area(DeviceArea::Network) => on_system(network::PANEL).await,
         Followed::Area(DeviceArea::Bluetooth) => on_system(bluetooth::PANEL).await,
@@ -767,6 +1198,7 @@ async fn follow_source(
                 environment.runtime_dir.as_deref(),
                 environment.tool_path.as_deref(),
                 environment.waits.call,
+                environment.ringer_volume_path.as_deref(),
                 tell,
             )
             .await;
@@ -775,15 +1207,12 @@ async fn follow_source(
             display::follow(&environment.backlight_dir, tell).await;
         }
         Followed::Area(DeviceArea::Contacts) => {
-            if let Ok(session) = environment
-                .connect(Bus::Session, environment.waits.call)
-                .await
-            {
+            if let Ok(session) = buses.connect_watch(environment, Bus::Session).await {
                 contacts::follow(&session, tell).await;
             }
         }
         Followed::Area(DeviceArea::Lock) => {
-            lock::linux::watch_shell_lock(environment, lock, tell.clone()).await;
+            lock::linux::watch_shell_lock(environment, buses, lock, tell.clone()).await;
         }
         Followed::Area(DeviceArea::Camera) => {
             let mut rx = camera.subscribe();

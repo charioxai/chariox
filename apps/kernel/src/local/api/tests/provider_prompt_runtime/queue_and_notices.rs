@@ -10,7 +10,11 @@ fn local_request_api_exposes_queue_config_and_notices() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let a = match harness

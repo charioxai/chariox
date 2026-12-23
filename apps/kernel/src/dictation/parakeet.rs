@@ -99,6 +99,43 @@ impl Worker {
     }
 }
 
+/// Selects Parakeet decode spans: single-language dictation runs whole-utterance, while
+/// multilingual dictation splits on clear inter-clause pauses so a longer clause in one language
+/// cannot bias Conformer attention across another language's clause.
+pub(super) fn decode_spans_for_languages(
+    samples: &[f32],
+    languages: &RecognitionLanguages,
+) -> Vec<(usize, usize)> {
+    if languages.allows_multiple() {
+        super::audio::split_pause_segments(samples)
+    } else {
+        vec![(0, samples.len())]
+    }
+}
+
+fn decode_spans(
+    worker: &mut Worker,
+    samples: &[f32],
+    spans: &[(usize, usize)],
+) -> std::io::Result<String> {
+    if spans.len() <= 1 {
+        return worker.decode(samples);
+    }
+    let mut parts = Vec::with_capacity(spans.len());
+    for &(start, end) in spans {
+        let padded = super::audio::pad_segment_silence(
+            &samples[start..end],
+            super::audio::PARAKEET_SEGMENT_PAD_SAMPLES,
+        );
+        let part = worker.decode(&padded)?;
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
+        }
+    }
+    Ok(parts.join(" "))
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         drop(self.child.stdin.take());
@@ -136,7 +173,8 @@ impl SpeechEngine for Parakeet {
             Some(worker) => worker,
             None => Worker::start(&self.runtime, model)?,
         };
-        let text = worker.decode(samples).map_err(|_| {
+        let spans = decode_spans_for_languages(samples, languages);
+        let text = decode_spans(&mut worker, samples, &spans).map_err(|_| {
             "Phone speech recognition stopped. Retry or reinstall the phone speech runtime."
                 .to_string()
         })?;

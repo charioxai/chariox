@@ -309,6 +309,10 @@ impl ClaudeToolTranscript {
         !self.pending.is_empty()
     }
 
+    pub(super) fn has_background_calls(&self) -> bool {
+        !self.background.is_empty()
+    }
+
     pub(super) fn observe(&mut self, value: &Value) -> Vec<Value> {
         self.observe_at(value, crate::session::unix_epoch_ms())
     }

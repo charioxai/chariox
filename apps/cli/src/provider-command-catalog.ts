@@ -51,9 +51,15 @@ export function registerProviderCommandCatalogs(catalogs: ProviderCommandCatalog
   const seenBackends = new Set<string>()
   const entries = []
   for (const catalog of Object.values(catalogs)) {
-    const uniqueBackends = catalog.backends.filter((backend) => !seenBackends.has(backend.id))
-    if (catalog.backends.length > 0 && uniqueBackends.length === 0) continue
-    for (const backend of uniqueBackends) seenBackends.add(backend.id)
+    if (!catalog || typeof catalog !== "object") continue
+    const rawBackends = Array.isArray(catalog.backends) ? catalog.backends : []
+    const uniqueBackends: ProviderBackend[] = []
+    for (const backend of rawBackends) {
+      if (!backend || typeof backend.id !== "string" || seenBackends.has(backend.id)) continue
+      seenBackends.add(backend.id)
+      uniqueBackends.push(backend)
+    }
+    if (rawBackends.length > 0 && uniqueBackends.length === 0) continue
     entries.push({
       id: catalog.provider,
       display_name: catalog.display_name,

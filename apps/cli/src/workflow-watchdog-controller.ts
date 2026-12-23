@@ -24,6 +24,12 @@ type WorkflowWatchdogControllerDeps = {
 }
 
 export function createWorkflowWatchdogController(deps: WorkflowWatchdogControllerDeps) {
+  const refreshIfCurrentSession = (expectedSessionId: string, nextSession: RuntimeSession) => {
+    if (deps.sessionId() === expectedSessionId) {
+      deps.applyWorkflowSessionRefresh(nextSession)
+    }
+  }
+
   const createWorkflowSchedule = async (
     workflowRef: string,
     endpointRef: string,
@@ -33,9 +39,10 @@ export function createWorkflowWatchdogController(deps: WorkflowWatchdogControlle
     maxRuns?: number | null,
     queueRef?: string | null,
   ) => {
+    const expectedSessionId = deps.sessionId()
     const response = await deps.sendRequest(
       createWorkflowScheduleRequest(
-        deps.sessionId(),
+        expectedSessionId,
         workflowRef,
         endpointRef,
         trigger,
@@ -51,32 +58,38 @@ export function createWorkflowWatchdogController(deps: WorkflowWatchdogControlle
       endpoint: WorkflowEndpointDefinition
       session: RuntimeSession
     }>(response, "WorkflowScheduleCreated")
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
   const listWorkflowSchedules = async (workflowRef?: string | null) => {
     const response = await deps.sendRequest(listWorkflowSchedulesRequest(deps.sessionId(), workflowRef))
-    return expectVariant<{ schedules: WorkflowScheduleDefinition[] }>(response, "WorkflowSchedulesListed")
+    const payload = expectVariant<{ schedules?: WorkflowScheduleDefinition[] }>(response, "WorkflowSchedulesListed")
+    return {
+      ...payload,
+      schedules: Array.isArray(payload.schedules) ? payload.schedules : [],
+    }
   }
 
   const setWorkflowScheduleEnabled = async (scheduleRef: string, enabled: boolean) => {
-    const response = await deps.sendRequest(setWorkflowScheduleEnabledRequest(deps.sessionId(), scheduleRef, enabled))
+    const expectedSessionId = deps.sessionId()
+    const response = await deps.sendRequest(setWorkflowScheduleEnabledRequest(expectedSessionId, scheduleRef, enabled))
     const payload = expectVariant<{ schedule: WorkflowScheduleDefinition; session: RuntimeSession }>(
       response,
       "WorkflowScheduleUpdated",
     )
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
   const removeWorkflowSchedule = async (scheduleRef: string) => {
-    const response = await deps.sendRequest(removeWorkflowScheduleRequest(deps.sessionId(), scheduleRef))
+    const expectedSessionId = deps.sessionId()
+    const response = await deps.sendRequest(removeWorkflowScheduleRequest(expectedSessionId, scheduleRef))
     const payload = expectVariant<{ schedule: WorkflowScheduleDefinition; session: RuntimeSession }>(
       response,
       "WorkflowScheduleRemoved",
     )
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
@@ -88,9 +101,10 @@ export function createWorkflowWatchdogController(deps: WorkflowWatchdogControlle
     policy: "skip" | "queue",
     maxWakeups?: number | null,
   ) => {
+    const expectedSessionId = deps.sessionId()
     const response = await deps.sendRequest(
       createWorkflowWatchdogRequest(
-        deps.sessionId(),
+        expectedSessionId,
         workflowRef,
         endpointRef,
         intervalSeconds,
@@ -105,32 +119,38 @@ export function createWorkflowWatchdogController(deps: WorkflowWatchdogControlle
       endpoint: WorkflowEndpointDefinition
       session: RuntimeSession
     }>(response, "WorkflowWatchdogCreated")
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
   const listWorkflowWatchdogs = async (workflowRef?: string | null) => {
     const response = await deps.sendRequest(listWorkflowWatchdogsRequest(deps.sessionId(), workflowRef))
-    return expectVariant<{ watchdogs: WorkflowScheduleDefinition[] }>(response, "WorkflowWatchdogsListed")
+    const payload = expectVariant<{ watchdogs?: WorkflowScheduleDefinition[] }>(response, "WorkflowWatchdogsListed")
+    return {
+      ...payload,
+      watchdogs: Array.isArray(payload.watchdogs) ? payload.watchdogs : [],
+    }
   }
 
   const setWorkflowWatchdogEnabled = async (watchdogRef: string, enabled: boolean) => {
-    const response = await deps.sendRequest(setWorkflowWatchdogEnabledRequest(deps.sessionId(), watchdogRef, enabled))
+    const expectedSessionId = deps.sessionId()
+    const response = await deps.sendRequest(setWorkflowWatchdogEnabledRequest(expectedSessionId, watchdogRef, enabled))
     const payload = expectVariant<{ watchdog: WorkflowScheduleDefinition; session: RuntimeSession }>(
       response,
       "WorkflowWatchdogUpdated",
     )
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
   const removeWorkflowWatchdog = async (watchdogRef: string) => {
-    const response = await deps.sendRequest(removeWorkflowWatchdogRequest(deps.sessionId(), watchdogRef))
+    const expectedSessionId = deps.sessionId()
+    const response = await deps.sendRequest(removeWorkflowWatchdogRequest(expectedSessionId, watchdogRef))
     const payload = expectVariant<{ watchdog: WorkflowScheduleDefinition; session: RuntimeSession }>(
       response,
       "WorkflowWatchdogRemoved",
     )
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 

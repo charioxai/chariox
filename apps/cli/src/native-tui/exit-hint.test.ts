@@ -5,7 +5,7 @@ import { formatNativeReopenHint } from "./exit-hint.js"
 import { NATIVE_PROMPT_POLICY } from "./runtime-banner.js"
 
 test("the exit hint is the Chariox command, never the provider's resume command", () => {
-  for (const provider of ["claude", "codex", "opencode"] as const) {
+  for (const provider of ["claude", "codex", "opencode", "antigravity"] as const) {
     const hint = formatNativeReopenHint(provider, "18e925926ce97bc2")
     assert.match(hint, new RegExp(`chariox ${provider} 18e925926ce97bc2`))
     assert.doesNotMatch(hint, /--resume|resume|-s /)

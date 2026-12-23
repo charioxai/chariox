@@ -42,9 +42,34 @@ impl KernelRuntimeState {
         );
         let poller = self.owned.pending_provider_reloads.pollers.claim(agent_id);
         drop(pending);
-        let Some(mut poller) = poller else {
+        let Some(poller) = poller else {
             return;
         };
+        self.spawn_pending_provider_reload_poller(session_id, agent_id, poller);
+    }
+
+    pub(super) fn kick_pending_provider_reload(&self, session_id: &str, agent_id: &str) {
+        let pending = self.owned.pending_provider_reloads.write();
+        let has_pending = pending
+            .get(agent_id)
+            .is_some_and(|entry| entry.session_id == session_id);
+        if !has_pending {
+            return;
+        }
+        let poller = self.owned.pending_provider_reloads.pollers.claim(agent_id);
+        drop(pending);
+        let Some(poller) = poller else {
+            return;
+        };
+        self.spawn_pending_provider_reload_poller(session_id, agent_id, poller);
+    }
+
+    fn spawn_pending_provider_reload_poller(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        mut poller: PendingPoller,
+    ) {
         let state = self.clone();
         let session_id = session_id.to_string();
         let agent_id = agent_id.to_string();

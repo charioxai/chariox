@@ -2,7 +2,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { validateMirrorNode,validateMirrorPacket,mirrorCanonicalJson,mirrorTreeCanonicalJson,mirrorSandboxCsp } from './browser-mirror-security.js'
+import { validateMirrorNode,validateMirrorPacket,validateMirrorStyle,mirrorCanonicalJson,mirrorTreeCanonicalJson,mirrorSandboxCsp } from './browser-mirror-security.js'
 import { browserMirrorMinimumProtocolVersion,attachBrowserMirror,BrowserMirrorRenderer } from './browser-mirror.js'
 import type { MirrorPacket } from './browser-mirror-types.js'
 const packet=():MirrorPacket=>({subscription_id:'s',tab_id:'t',generation:1,document_id:'d',sequence:1,base_sequence:null,reset:true,hash:'a'.repeat(64),root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'div',children:[]}],removed:[],resources:[],tiles:[],fonts:[],scroll:{x:0,y:0},focused:null,selection:null,css_width:1280,css_height:800,device_scale_factor:1})
@@ -148,4 +148,19 @@ test('MP-08/MP-10/MP-11: admit canonical native viewports and reject unsupported
  for(const [css_width,css_height,device_scale_factor] of [[1920,1080,2],[1920,800,1],[1280,1080,1],[2560,1600,1],[NaN,800,1],[1280,800,3]] as const) {
   assert.throws(()=>validateMirrorPacket({...packet(),css_width,css_height,device_scale_factor} as MirrorPacket,new Map()),/mirror packet bounds/)
  }
+})
+
+test('MP-11: malformed mirror v1 styles, nodes, and packets fail closed with MP-11 errors instead of TypeError',()=>{
+ for(const bad of [null,undefined,[],'color:red']) assert.throws(()=>validateMirrorStyle(bad as any),/MP-11: unsafe mirror CSS/)
+ for(const bad of [null,undefined,[]]) assert.throws(()=>validateMirrorNode(bad as any),/MP-11: invalid mirror node/)
+ assert.throws(()=>validateMirrorNode({id:'n1',parent:null,children:[],kind:'element',tag:'div',attributes:[] as any}),/MP-11: unsafe mirror attribute/)
+ assert.throws(()=>validateMirrorNode({id:'n1',parent:null,children:[],kind:'element',tag:'div',box:'bad' as any}),/MP-11: invalid mirror geometry/)
+ assert.throws(()=>validateMirrorNode({id:'n1',parent:null,children:[],kind:'element',tag:'div',pseudo:{'::before':null as any}}),/MP-11: unsafe mirror pseudo/)
+ assert.throws(()=>validateMirrorPacket(null as any,new Map()),/MP-11: mirror packet bounds/)
+ assert.throws(()=>validateMirrorPacket({...packet(),nodes:null as any},new Map()),/MP-11: mirror packet bounds/)
+ assert.throws(()=>validateMirrorPacket({...packet(),removed:null as any},new Map()),/MP-11: mirror packet bounds/)
+ assert.throws(()=>validateMirrorPacket({...packet(),resources:[null as any]},new Map()),/MP-11: executable\/oversized mirror resource/)
+ assert.throws(()=>validateMirrorPacket({...packet(),tiles:[null as any]},new Map()),/MP-11: invalid mirror tile/)
+ assert.throws(()=>validateMirrorPacket({...packet(),nodes:[{id:'n1',parent:null,children:[],kind:'tile'}],tiles:[{node_id:'n1',x:0,y:0,width:10,height:10,data_base64:123 as any}]},new Map()),/MP-11: invalid mirror tile/)
+ for(const bad of [false,'',0,[]]) assert.throws(()=>validateMirrorPacket({...packet(),selection:bad as any},new Map()),/MP-11: unsafe mirror selection/)
 })

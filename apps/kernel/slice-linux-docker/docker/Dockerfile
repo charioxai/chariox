@@ -1,4 +1,6 @@
 # syntax=docker/dockerfile:1@sha256:ecfaec9ed6d810b56388c508f4121597bfbba70d41a6dfeee4d8cad5f295fc32
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 FROM node:22.17.1-bookworm@sha256:37ff334612f77d8f999c10af8797727b731629c26f2e83caa6af390998bdc49c AS ca-bundle
 RUN echo 'a3413a37a8e09cc21b2c11c9ffb23d92d2fc9d1933c9e7617f5c4fba4f72d37d  /etc/ssl/certs/ca-certificates.crt' | sha256sum --check --strict
 
@@ -44,17 +46,20 @@ RUN printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archiv
     protobuf-compiler \
   && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
-COPY docs/runtime-card-types.json docs/card-decisions.json docs/
+COPY docs/runtime-card-types.json docs/runtime-card-types.json
+COPY docs/card-decisions.json docs/card-decisions.json
 COPY fixtures fixtures
 COPY patches/ureq patches/ureq
 COPY adapters/rust adapters/rust
 COPY apps/aegs-dummy apps/aegs-dummy
 COPY apps/kernel apps/kernel
+COPY packages/kernel-client/src/default-control-plane.ts packages/kernel-client/src/default-control-plane.ts
 COPY apps/relay apps/relay
 COPY deploy/runtime-release deploy/runtime-release
 COPY deploy/local-linux deploy/local-linux
 COPY examples/workflow-code examples/workflow-code
 COPY packages/aegs-sdk packages/aegs-sdk
+COPY packages/device-interface packages/device-interface
 COPY packages/event-protocol packages/event-protocol
 COPY packages/kernel-release-tests packages/kernel-release-tests
 COPY packages/app-package packages/app-package
@@ -158,14 +163,21 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
 FROM node:22.17.1-bookworm@sha256:37ff334612f77d8f999c10af8797727b731629c26f2e83caa6af390998bdc49c AS cli-builder
 # The artifact builder supplies the full, immutable repository checkout.
 # Slice image builds consume the resulting prebuilt CLI from their signed context.
+ARG TARGETARCH
 WORKDIR /opt/chariox-source
 RUN npm install --global bun@1.4.2 pnpm@9.15.0
 RUN --mount=type=bind,from=cli-source,target=/src \
-    cp -a /src/. . \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) cli_target="linux-x64"; expected_e_machine=62 ;; \
+      arm64|aarch64) cli_target="linux-arm64"; expected_e_machine=183 ;; \
+      *) echo "unsupported CLI target architecture: ${TARGETARCH:-$(uname -m)}" >&2; exit 2 ;; \
+    esac \
+    && cp -a /src/. . \
     && pnpm install --frozen-lockfile \
     && pnpm --filter @chariox/cli run build \
     && version="$(awk -F '"' '/^version = / {print $2; exit}' apps/kernel/Cargo.toml)" \
-    && bun apps/cli/scripts/compile.mjs --target linux-x64 --outfile /out/chariox --version "$version" \
+    && bun apps/cli/scripts/compile.mjs --target "$cli_target" --outfile /out/chariox --version "$version" \
+    && node -e 'const fs=require("fs");const b=fs.readFileSync("/out/chariox");if(b.subarray(0,4).toString("hex")!=="7f454c46"||b.readUInt16LE(18)!==Number(process.argv[1])){console.error("unexpected CLI ELF machine:", b.readUInt16LE(18), "expected:", process.argv[1]);process.exit(1)}' "$expected_e_machine" \
     && test "$(/out/chariox --version)" = "chariox $version"
 
 FROM scratch AS managed-release-artifacts
@@ -370,6 +382,8 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controlle
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-events.mjs /opt/chariox-slice/browser-controller-events.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-page-permissions.mjs \
      apps/kernel/slice-linux-docker/docker/browser-page-permission-shim.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-password-capture.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-password-capture-shim.mjs \
      apps/kernel/slice-linux-docker/docker/browser-page-fonts.mjs \
      apps/kernel/slice-linux-docker/docker/browser-page-font-recorder.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-downloads.mjs \
@@ -457,6 +471,11 @@ RUN chmod +x /opt/chariox-slice/browser-cdp.mjs \
     /opt/chariox-slice/start-providers.sh \
     /opt/chariox-slice/start-runtime.sh \
     /opt/chariox-slice/validate-screen.sh
+
+# The licence texts of what is compiled into the binaries above.
+COPY LICENSE THIRD_PARTY_LICENSES.md /usr/share/doc/chariox/
+# And of Selkies, pixelflux and pcmflux with the libraries their packages contain.
+COPY scripts/licensing/native/selkies.md scripts/licensing/native/x264.md scripts/licensing/native/ffmpeg.md /usr/share/doc/chariox-selkies/
 
 ARG CHARIOX_RELAY_PEER_PROTOCOL_VERSION=unknown
 ARG CHARIOX_RUNTIME_SOURCE_REVISION=unknown

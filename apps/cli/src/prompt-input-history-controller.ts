@@ -50,6 +50,11 @@ export function createPromptInputHistoryController(
   options: PromptInputHistoryControllerOptions,
 ): PromptInputHistoryController {
   let latestSequence = 0
+  const normalizeSequence = (sequence: number): number | null => (
+    typeof sequence === "number" && Number.isSafeInteger(sequence) && sequence >= 0
+      ? sequence
+      : null
+  )
 
   const persistHistory = (
     sessionId: string,
@@ -68,25 +73,39 @@ export function createPromptInputHistoryController(
       return latestSequence
     },
     setLatestSequence(sequence) {
-      latestSequence = sequence
+      const normalized = normalizeSequence(sequence)
+      if (normalized !== null) {
+        latestSequence = normalized
+      }
     },
     async replaceFromHydration(sessionId, entries, nextLatestSequence) {
-      latestSequence = nextLatestSequence
-      options.setEntries(entries)
+      const normalized = normalizeSequence(nextLatestSequence)
+      latestSequence = normalized ?? 0
+      const safeEntries = Array.isArray(entries) ? entries : []
+      options.setEntries(safeEntries)
       options.resetNavigation()
       await options.persistPromptState(sessionId, {
-        promptHistory: entries,
+        promptHistory: safeEntries,
       })
     },
     appendShared(sessionId, entries) {
-      if (options.getCurrentSessionId() !== sessionId || entries.length === 0) {
+      if (options.getCurrentSessionId() !== sessionId || !Array.isArray(entries) || entries.length === 0) {
         return false
       }
 
       const currentEntries = options.getEntries()
       let nextEntries = currentEntries
-      for (const entry of [...entries].sort((left, right) => left.sequence - right.sequence)) {
-        latestSequence = Math.max(latestSequence, entry.sequence)
+      const sorted = [...entries].sort((left, right) => {
+        const leftSeq = normalizeSequence(left?.sequence) ?? Number.MAX_SAFE_INTEGER
+        const rightSeq = normalizeSequence(right?.sequence) ?? Number.MAX_SAFE_INTEGER
+        return leftSeq - rightSeq
+      })
+      for (const entry of sorted) {
+        if (!entry || typeof entry.text !== "string") continue
+        const seq = normalizeSequence(entry.sequence)
+        if (seq !== null) {
+          latestSequence = Math.max(latestSequence, seq)
+        }
         nextEntries = pushPromptHistoryEntry(nextEntries, entry.text)
       }
       if (promptHistoryEntryListsEqual(nextEntries, currentEntries)) {

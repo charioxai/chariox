@@ -11,21 +11,22 @@ export function resolveSessionAgentReference(
   focusedAgentId: string | null | undefined,
   reference?: string | null,
 ): ResolvedAgentReference {
+  const agents = Array.isArray(session?.agents) ? session.agents : []
   const normalizedReference = reference?.trim() ?? ""
   if (!normalizedReference) {
     const resolvedFocusedAgentId = sessionFocusedAgentId({
-      agents: session.agents,
+      agents,
       focused_agent_id: focusedAgentId ?? null,
     })
     const agent = resolvedFocusedAgentId
-      ? session.agents.find((entry) => entry.id === resolvedFocusedAgentId) ?? null
+      ? agents.find((entry) => entry.id === resolvedFocusedAgentId) ?? null
       : null
     return agent
       ? { agent, error: null }
       : { agent: null, error: "no focused agent available" }
   }
 
-  const matches = session.agents.filter((agent) => {
+  const matches = agents.filter((agent) => {
     return agent.id === normalizedReference
       || agent.agent_ref === normalizedReference
       || agent.alias === normalizedReference

@@ -200,8 +200,9 @@ export function cycleRoomListLaunchKernel<TState extends RoomListLaunchPlacement
 }
 
 function modulo(value: number, size: number) {
-  if (size <= 0) {
+  if (!Number.isFinite(size) || size <= 0) {
     return 0
   }
-  return ((value % size) + size) % size
+  const integer = Number.isFinite(value) ? Math.trunc(value) : 0
+  return ((integer % size) + size) % size
 }

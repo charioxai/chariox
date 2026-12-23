@@ -528,7 +528,10 @@ async fn creating_a_room_never_waits_for_model_discovery_and_loads_catalog_in_ba
     .await
     .expect("CreateSession must return immediately without waiting on catalog discovery")
     .expect("CreateSession must succeed while catalog is cold");
-    let crate::local::LocalDaemonResponse::SessionCreated { agent, .. } = response else {
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        agent: Some(agent), ..
+    } = response
+    else {
         panic!("expected SessionCreated");
     };
     assert_eq!(agent.provider(), "claude-p");
@@ -590,7 +593,7 @@ async fn creating_a_room_never_waits_for_model_discovery_and_loads_catalog_in_ba
     );
 
     let crate::local::LocalDaemonResponse::SessionCreated {
-        agent: second_agent,
+        agent: Some(second_agent),
         ..
     } = dispatch_local_command(
         &router,
@@ -646,7 +649,10 @@ async fn creating_a_room_succeeds_immediately_when_catalog_discovery_fails() {
     )
     .await
     .expect("CreateSession must succeed even when catalog discovery will fail");
-    let crate::local::LocalDaemonResponse::SessionCreated { agent, .. } = response else {
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        agent: Some(agent), ..
+    } = response
+    else {
         panic!("expected SessionCreated");
     };
     assert_eq!(agent.provider(), "codex");
@@ -673,7 +679,10 @@ async fn creating_a_room_succeeds_immediately_when_catalog_discovery_fails() {
     )
     .await
     .expect("CreateSession with explicit model must not fail when catalog is unavailable");
-    let crate::local::LocalDaemonResponse::SessionCreated { agent, .. } = response else {
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        agent: Some(agent), ..
+    } = response
+    else {
         panic!("expected SessionCreated");
     };
     assert_eq!(agent.model(), Some("gpt-6-luna"));
@@ -719,7 +728,10 @@ async fn creating_a_room_with_opencode_go_model_does_not_block_on_provider_cli()
     )
     .await
     .expect("CreateSession with OpenCode Go model must not block or fail on CLI");
-    let crate::local::LocalDaemonResponse::SessionCreated { agent, .. } = response else {
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        agent: Some(agent), ..
+    } = response
+    else {
         panic!("expected SessionCreated");
     };
     assert_eq!(agent.provider(), "opencode");
@@ -788,7 +800,9 @@ async fn switching_providers_with_default_model_on_cold_catalog_clears_stale_pro
     let codex_key = account_catalog_key(owner, "codex", &codex_profile.profile_id);
     let discovering = projection.lock_load(&codex_key).await;
 
-    let crate::local::LocalDaemonResponse::SessionCreated { agent, .. } = dispatch_local_command(
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        agent: Some(agent), ..
+    } = dispatch_local_command(
         &router,
         crate::local::LocalDaemonRequest::CreateSession(
             worktree
@@ -800,7 +814,8 @@ async fn switching_providers_with_default_model_on_cold_catalog_clears_stale_pro
         ),
     )
     .await
-    .expect("switching to cold Codex with model=\"default\" must succeed") else {
+    .expect("switching to cold Codex with model=\"default\" must succeed")
+    else {
         panic!("expected SessionCreated");
     };
     assert_eq!(agent.provider(), "codex");
@@ -827,7 +842,7 @@ async fn switching_providers_with_default_model_on_cold_catalog_clears_stale_pro
     // Step 3: Subsequent CreateSession with `agent_defaults: None` while Codex is still cold
     // must not inherit Claude's stale model.
     let crate::local::LocalDaemonResponse::SessionCreated {
-        agent: cold_default_agent,
+        agent: Some(cold_default_agent),
         ..
     } = dispatch_local_command(
         &router,
@@ -849,7 +864,7 @@ async fn switching_providers_with_default_model_on_cold_catalog_clears_stale_pro
     wait_for_background_refresh_to_end(&projection, &codex_key).await;
     seed_account_catalog(&app, owner, "codex", &codex_profile.profile_id).await;
     let crate::local::LocalDaemonResponse::SessionCreated {
-        agent: plain_default_agent,
+        agent: Some(plain_default_agent),
         ..
     } = dispatch_local_command(
         &router,
@@ -868,7 +883,7 @@ async fn switching_providers_with_default_model_on_cold_catalog_clears_stale_pro
     );
 
     let crate::local::LocalDaemonResponse::SessionCreated {
-        agent: explicit_warm_agent,
+        agent: Some(explicit_warm_agent),
         ..
     } = dispatch_local_command(
         &router,
@@ -980,7 +995,7 @@ async fn plain_create_session_never_reads_empty_catalog_or_starts_background_dis
     // 1. Cold catalog + plain CreateSession (`agent_defaults: None`) must succeed without
     // spawning background provider discovery.
     let crate::local::LocalDaemonResponse::SessionCreated {
-        agent: cold_plain_agent,
+        agent: Some(cold_plain_agent),
         ..
     } = dispatch_local_command(
         &router,
@@ -1012,7 +1027,7 @@ async fn plain_create_session_never_reads_empty_catalog_or_starts_background_dis
         },
     );
     let crate::local::LocalDaemonResponse::SessionCreated {
-        agent: empty_catalog_agent,
+        agent: Some(empty_catalog_agent),
         ..
     } = dispatch_local_command(
         &router,

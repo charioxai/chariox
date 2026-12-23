@@ -16,6 +16,9 @@ export async function bridgeRemoteNativeProviderEndpoint(
   if (!sshHost) {
     return { endpoint, close: async () => {} }
   }
+  if (sshHost.startsWith("-") || /[\s\x00-\x1f\x7f]/.test(sshHost)) {
+    throw new Error(`invalid SSH host for ${label} native provider endpoint bridge`)
+  }
 
   const url = new URL(endpoint)
   if (!isLoopbackHost(url.hostname)) {
@@ -27,6 +30,9 @@ export async function bridgeRemoteNativeProviderEndpoint(
 
   const localPort = await reservePort()
   const remoteHost = process.env.CHARIOX_NATIVE_PROVIDER_ENDPOINT_SSH_REMOTE_HOST?.trim() || "127.0.0.1"
+  if (/[\s\x00-\x1f\x7f]/.test(remoteHost)) {
+    throw new Error(`invalid SSH remote host for ${label} native provider endpoint bridge`)
+  }
   const sshKey = process.env.CHARIOX_NATIVE_PROVIDER_ENDPOINT_SSH_KEY?.trim() || undefined
   const child = spawn("ssh", sshForwardArgs({
     sshHost,
@@ -37,7 +43,12 @@ export async function bridgeRemoteNativeProviderEndpoint(
   }), {
     stdio: ["ignore", "ignore", "inherit"],
   })
-  await waitForForward(child, localPort, label)
+  try {
+    await waitForForward(child, localPort, label)
+  } catch (error) {
+    await terminateChild(child)
+    throw error
+  }
 
   url.hostname = "127.0.0.1"
   url.port = String(localPort)
@@ -56,6 +67,9 @@ function sshForwardArgs(options: {
   remoteHost: string
   remotePort: number
 }): string[] {
+  const formattedRemoteHost = options.remoteHost.includes(":") && !options.remoteHost.startsWith("[")
+    ? `[${options.remoteHost}]`
+    : options.remoteHost
   const args = [
     "-o",
     "BatchMode=yes",
@@ -63,22 +77,29 @@ function sshForwardArgs(options: {
     "StrictHostKeyChecking=accept-new",
     "-N",
     "-L",
-    `127.0.0.1:${options.localPort}:${options.remoteHost}:${options.remotePort}`,
+    `127.0.0.1:${options.localPort}:${formattedRemoteHost}:${options.remotePort}`,
   ]
   if (options.sshKey) {
     args.unshift("-i", options.sshKey)
   }
-  args.push(options.sshHost)
+  args.push("--", options.sshHost)
   return args
 }
 
 async function waitForForward(child: ChildProcess, port: number, label: string): Promise<void> {
   const deadline = Date.now() + 15_000
   const exited: { value?: { code: number | null, signal: NodeJS.Signals | null } } = {}
+  const spawnFailure: { error?: Error } = {}
+  child.once("error", (error) => {
+    spawnFailure.error = error
+  })
   child.once("exit", (code, signal) => {
     exited.value = { code, signal }
   })
   while (Date.now() < deadline) {
+    if (spawnFailure.error) {
+      throw new Error(`${label} native provider endpoint SSH bridge failed to start: ${spawnFailure.error.message}`)
+    }
     if (exited.value) {
       throw new Error(`${label} native provider endpoint SSH bridge exited before becoming ready: ${exited.value.signal ?? exited.value.code}`)
     }
@@ -106,15 +127,17 @@ async function reservePort(): Promise<number> {
 
 async function portIsReachable(port: number): Promise<boolean> {
   return await new Promise((resolve) => {
+    let settled = false
+    const finish = (reachable: boolean) => {
+      if (settled) return
+      settled = true
+      socket.destroy()
+      resolve(reachable)
+    }
     const socket = net.connect({ host: "127.0.0.1", port })
-    socket.once("connect", () => {
-      socket.destroy()
-      resolve(true)
-    })
-    socket.once("error", () => {
-      socket.destroy()
-      resolve(false)
-    })
+    socket.setTimeout(1_000, () => finish(false))
+    socket.once("connect", () => finish(true))
+    socket.once("error", () => finish(false))
   })
 }
 
@@ -131,5 +154,6 @@ async function terminateChild(child: ChildProcess): Promise<void> {
 }
 
 function isLoopbackHost(host: string): boolean {
-  return host === "127.0.0.1" || host === "localhost" || host === "::1"
+  const normalized = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1"
 }

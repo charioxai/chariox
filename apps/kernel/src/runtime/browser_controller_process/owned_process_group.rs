@@ -21,36 +21,34 @@ pub(super) struct OwnedProcessGroup {
     tracker: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     /// The last PID allocated before the previous scan: every process started since has a PID after it.
     #[cfg(target_os = "linux")]
-    covered: Option<u32>,
+    covered: Arc<Mutex<Option<u32>>>,
 }
 
 impl OwnedProcessGroup {
     /// `root` must be a child that is still unreaped, so its PID cannot belong
     /// to anyone else yet; its start identity is the group's anchor.
     pub(super) fn new(root: u32) -> Self {
-        let mut group = Self {
+        let group = Self {
             root,
             known: Arc::new(Mutex::new(BTreeMap::new())),
             tracker: None,
             #[cfg(target_os = "linux")]
-            covered: None,
+            covered: Arc::default(),
         };
-        if let Some(processes) = group.scan() {
-            if let Some(leader) = processes.get(&root).filter(|process| process.group == root) {
-                group
-                    .known
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .insert(root, leader.started.clone());
-            }
-            group.remember(&processes);
-        }
+        group.scan(true);
         group
     }
 
-    fn scan(&mut self) -> Option<BTreeMap<u32, Process>> {
+    fn scan(&self, anchor: bool) {
+        // The tracker and frame reader must finish recording a scan before
+        // either can use its PID range. Signalling still takes a full snapshot.
         #[cfg(target_os = "linux")]
-        {
+        let mut covered = self
+            .covered
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        #[cfg(target_os = "linux")]
+        let processes = {
             let known = self
                 .known
                 .lock()
@@ -59,24 +57,33 @@ impl OwnedProcessGroup {
             linux_refresh(
                 self.root,
                 &known,
-                &mut self.covered,
+                &mut covered,
                 last_allocated_pid(),
                 proc_pids,
                 read_proc_stat,
                 thread_group_leader,
             )
-        }
+        };
         #[cfg(not(target_os = "linux"))]
-        snapshot(self.root)
+        let processes = snapshot(self.root);
+        let Some(processes) = processes else { return };
+        if let Some(leader) = processes
+            .get(&self.root)
+            .filter(|process| anchor && process.group == self.root)
+        {
+            self.known
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(self.root, leader.started.clone());
+        }
+        self.remember(&processes);
     }
 
     pub(super) fn refresh(&mut self) {
-        if let Some(processes) = self.scan() {
-            self.remember(&processes);
-        }
+        self.scan(false);
     }
 
-    fn remember(&mut self, processes: &BTreeMap<u32, Process>) {
+    fn remember(&self, processes: &BTreeMap<u32, Process>) {
         if self.root <= 1 || self.root > i32::MAX as u32 {
             return;
         }
@@ -116,7 +123,7 @@ impl OwnedProcessGroup {
             known: self.known.clone(),
             tracker: None,
             #[cfg(target_os = "linux")]
-            covered: None,
+            covered: self.covered.clone(),
         }
     }
     pub(super) fn start_tracking(&mut self) -> std::io::Result<()> {
@@ -125,18 +132,10 @@ impl OwnedProcessGroup {
         }
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
-        let root = self.root;
-        let known = self.known.clone();
+        let mut observer = self.witness();
         let worker = std::thread::Builder::new()
             .name("chariox-browser-owned-identities".into())
             .spawn(move || {
-                let mut observer = OwnedProcessGroup {
-                    root,
-                    known,
-                    tracker: None,
-                    #[cfg(target_os = "linux")]
-                    covered: None,
-                };
                 #[cfg(target_os = "linux")]
                 let mut allocated = None;
                 while !stop.load(Ordering::Acquire) {
@@ -341,8 +340,8 @@ fn linux_refresh(
     )?;
     // A thread is readable under /proc by its id too, but it is not a process of the group.
     processes.retain(|pid, _| leader(*pid));
-    *covered = allocated;
     if processes.is_empty() {
+        *covered = allocated;
         return Some(processes);
     }
     let recorded = linux_members(
@@ -351,6 +350,7 @@ fn linux_refresh(
         &read_stat,
     )?;
     processes.extend(recorded);
+    *covered = allocated;
     Some(processes)
 }
 
@@ -506,7 +506,7 @@ mod tests {
             known: Arc::new(Mutex::new(BTreeMap::new())),
             tracker: None,
             #[cfg(target_os = "linux")]
-            covered: None,
+            covered: Arc::default(),
         };
         let mut processes = BTreeMap::from([
             (
@@ -556,7 +556,7 @@ mod tests {
             known: Arc::new(Mutex::new(BTreeMap::new())),
             tracker: None,
             #[cfg(target_os = "linux")]
-            covered: None,
+            covered: Arc::default(),
         };
         let processes = BTreeMap::from([(
             42,
@@ -579,7 +579,7 @@ mod tests {
             ]))),
             tracker: None,
             #[cfg(target_os = "linux")]
-            covered: None,
+            covered: Arc::default(),
         };
         let member = |parent, started: &str| Process {
             parent,
@@ -764,6 +764,52 @@ mod tests {
             assert_eq!(covered, Some(to));
         }
     }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn frame_reader_continues_the_trackers_last_complete_scan() {
+        let tracker = OwnedProcessGroup {
+            root: 42,
+            known: Arc::new(Mutex::new(BTreeMap::from([(42, "7".to_string())]))),
+            tracker: None,
+            covered: Arc::new(Mutex::new(Some(100))),
+        };
+        let reader = tracker.witness();
+        let read = |pid| {
+            Ok(format!(
+                "1 (x) S {} 42 42 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 7 0",
+                if pid == 42 { 1 } else { 42 }
+            ))
+        };
+        let scan = |group: &OwnedProcessGroup, end, fail_parent| {
+            let mut covered = group.covered.lock().unwrap();
+            let known = group.known.lock().unwrap().clone();
+            let processes = linux_refresh(
+                group.root,
+                &known,
+                &mut covered,
+                Some(end),
+                || panic!("a witness must reuse the completed scan"),
+                |pid| {
+                    if fail_parent && pid == 42 {
+                        Err(std::io::ErrorKind::Interrupted.into())
+                    } else {
+                        read(pid)
+                    }
+                },
+                |_| true,
+            )?;
+            group.remember(&processes);
+            Some(())
+        };
+        assert_eq!(scan(&tracker, 101, false), Some(()));
+        assert_eq!(*reader.covered.lock().unwrap(), Some(101));
+        assert_eq!(scan(&reader, 102, true), None);
+        assert_eq!(*tracker.covered.lock().unwrap(), Some(101));
+        assert_eq!(scan(&reader, 102, false), Some(()));
+        assert_eq!(*tracker.covered.lock().unwrap(), Some(102));
+        assert!(tracker.known.lock().unwrap().contains_key(&102));
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn md_display_proc_identity_handles_commands_and_checks_start_time() {

@@ -85,6 +85,9 @@ impl KernelRuntimeOwnedState {
             obligation.as_deref(),
             &agent,
         )?;
+        if agent.parent_agent_id().is_some() {
+            crate::transport::mcp_server::catalog_changed();
+        }
         Ok(agent)
     }
 
@@ -190,6 +193,9 @@ impl KernelRuntimeOwnedState {
                     agents.iter().map(|a| a.id()).collect::<Vec<_>>()
                 ),
             });
+        }
+        if agents.iter().any(|agent| agent.parent_agent_id().is_some()) {
+            crate::transport::mcp_server::catalog_changed();
         }
         Ok(agents)
     }

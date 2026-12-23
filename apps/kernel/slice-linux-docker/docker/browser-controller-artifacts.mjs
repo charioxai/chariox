@@ -81,17 +81,19 @@ export async function withUploadArtifacts(entries, signal, upload) {
   } catch (error) {
     if (error instanceof BrowserArtifactError || error?.code === "browser_action_cancelled" || error?.code?.startsWith("stale_") || error?.code?.startsWith("browser_")) throw error;
     throw fail("private upload artifact materialization failed");
-  } finally { await rm(root, { recursive: true, force: true }); }
+  } finally { await rm(root, { recursive: true, force: true }).catch(() => undefined); }
 }
 
 // MP-08/MP-10/MP-11: retain only allowlisted real CDP metadata. Query, fragment,
 // credentials, cookie/auth headers, request/response bodies are never retained.
+const MAX_WALL_TIME_SECONDS = 8.64e12;
 function publicUrl(value) {
   try { const url = new URL(value); if (!["http:", "https:"].includes(url.protocol)) return "";
     return `${url.protocol}//${url.host}${url.pathname}`.slice(0, 4096); } catch { return ""; }
 }
 function headers(value) {
-  return Object.entries(value ?? {}).filter(([key]) => ["accept", "content-type", "content-length"].includes(key.toLowerCase()))
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  return Object.entries(value).filter(([key]) => ["accept", "content-type", "content-length"].includes(key.toLowerCase()))
     .filter(([, value]) => typeof value === "string" && Buffer.byteLength(value) <= 1024)
     .map(([name, value]) => ({ name: name.toLowerCase(), value }));
 }
@@ -104,13 +106,13 @@ export class BrowserPassiveCapture {
     const key = `${message.sessionId}:${p.requestId}`;
     let record = this.requests.get(key);
     if (message.method === "Network.requestWillBeSent") {
-      if (this.entries.length === 500) { this.entries.shift(); this.dropped++; }
+      if (this.entries.length >= 500) { this.entries.shift(); this.dropped++; }
       if (p.redirectResponse && record?.current) {
         this.response(record.current, p.redirectResponse);
         record.current.extra_expected = typeof p.redirectHasExtraInfo === "boolean" ? p.redirectHasExtraInfo : undefined;
       }
       const entry = { target_id: targetId, document_id: p.loaderId || documentId, request_id: p.requestId,
-        startedDateTime: Number.isFinite(p.wallTime) ? new Date(p.wallTime * 1000).toISOString() : null,
+        startedDateTime: Number.isFinite(p.wallTime) && Math.abs(p.wallTime) <= MAX_WALL_TIME_SECONDS ? new Date(p.wallTime * 1000).toISOString() : null,
         request: { method: String(p.request?.method ?? "").slice(0, 16), url: publicUrl(p.request?.url), headers: headers(p.request?.headers) },
         response: { status: 0, headers: [], content: { size: 0, mimeType: "" } },
         bodies_redacted: true };

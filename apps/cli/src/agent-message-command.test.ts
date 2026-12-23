@@ -202,3 +202,33 @@ test("agent message --descendants and --all-room skip ended/archived descendants
   const all = await runAgentMessage({ mode: "message", allRoom: true, room: "room-1", message: "Active only" }, send)
   assert.deepEqual(all.recipients.map(r => r.agent_id), ["agent-parent", "agent-live"])
 })
+
+test("agent message guards non-object submit outcomes, missing list envelopes, and invalid attachment ids", async () => {
+  const sendPrimitiveOutcome = async (request: Record<string, unknown>) => {
+    if ("ListAgents" in request) return { AgentsListed: { agents: [{ id: "agent-1", alias: "one" }] } }
+    if ("ListDescendants" in request) return {}
+    if ("AttachToSession" in request) return { SessionAttached: { attachment: { id: "att-1" } } }
+    if ("DetachFromSession" in request) return { SessionDetached: {} }
+    if ("SubmitPrompt" in request) return { PromptSubmitted: { outcome: "Started" } }
+    return {}
+  }
+  const res = await runAgentMessage({ mode: "message", agent: "one", room: "room-1", message: "Hi" }, sendPrimitiveOutcome)
+  assert.equal(res.status, "ok")
+  assert.equal(res.recipients[0]?.status, "queued")
+
+  await assert.rejects(
+    runAgentMessage({ mode: "message", allRoom: true, message: "Hi" }, async () => ({})),
+    /no active Room found/,
+  )
+
+  const sendBadAttach = async (request: Record<string, unknown>) => {
+    if ("ListAgents" in request) return { AgentsListed: { agents: [{ id: "agent-1", alias: "one" }] } }
+    if ("ListDescendants" in request) return {}
+    if ("AttachToSession" in request) return { SessionAttached: {} }
+    return {}
+  }
+  await assert.rejects(
+    runAgentMessage({ mode: "message", agent: "one", room: "room-1", message: "Hi" }, sendBadAttach),
+    /invalid session attachment/,
+  )
+})

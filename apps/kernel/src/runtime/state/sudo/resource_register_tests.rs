@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 AU-11: public MCP entry points, no secret outputs.
 use super::tests::{fixture, running, Fixture, PASSKEY};
 use super::*;
@@ -258,7 +260,7 @@ fn resource_register_protocol_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "3892d738f2d7a78fd8fd7946b069badb22129e161a070636aaeacb5dba9b9ae1"
+        "528c9bbd4185b3380e4ae0a2b61db70d5f4a760fa98ee3fc330985fa90e2eed6"
     );
 }
 

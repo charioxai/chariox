@@ -99,7 +99,8 @@ export function passkeyPromptsFromEvent(prompts: unknown, userAppViews = false):
       && typeof prompt.title === "string" && typeof prompt.message === "string"
       && isText(prompt.approve_choice_id) && isText(prompt.refuse_choice_id)
       && prompt.approve_choice_id !== prompt.refuse_choice_id
-      && typeof prompt.requested_at_ms === "number" && typeof prompt.expires_at_ms === "number"
+      && typeof prompt.requested_at_ms === "number" && Number.isFinite(prompt.requested_at_ms)
+      && typeof prompt.expires_at_ms === "number" && Number.isFinite(prompt.expires_at_ms)
   })
 }
 
@@ -220,8 +221,18 @@ export function createPasskeyPopupController(deps: {
       syncOpen()
     }
     if (prompts.length) {
-      const delay = Math.min(1_000, ...prompts.map(prompt => now !== null && prompt.expires_at_ms > now ? prompt.expires_at_ms - now + 1 : 1_000))
-      expiryTimer = setTimeout(() => { refreshExpiry(); render() }, delay)
+      const delays = prompts.map(prompt => {
+        const remaining = now !== null && Number.isFinite(prompt.expires_at_ms) && prompt.expires_at_ms > now
+          ? prompt.expires_at_ms - now + 1
+          : 1_000
+        return Number.isFinite(remaining) ? Math.max(1, Math.min(1_000, remaining)) : 1_000
+      })
+      const delay = Math.min(1_000, ...delays)
+      expiryTimer = setTimeout(() => {
+        if (disposed) return
+        refreshExpiry()
+        render()
+      }, delay)
     }
   }
   const send = async (prompt: PasskeyPrompt, choiceId: string, proof?: InteractionPasskeyProof, reply?: string) => {
@@ -248,8 +259,10 @@ export function createPasskeyPopupController(deps: {
       }
     } finally {
       if (pending === token) { pending = null; pendingKey = null }
-      refreshExpiry()
-      render()
+      if (!disposed) {
+        refreshExpiry()
+        render()
+      }
     }
   }
   const approve = async () => {
@@ -293,6 +306,7 @@ export function createPasskeyPopupController(deps: {
       const options: AccessLifetime[] = [...new Set(minutes)].filter(m => m > 0 && m <= max).sort((a, b) => a - b)
       // Only a new access grant can last until its agent exits; an extension adds time.
       if (prompt.kind === "access_grant") options.push(UNTIL_AGENT_EXITS)
+      if (options.length === 0) return
       accessLifetime = options[(options.indexOf(accessLifetime ?? start) + 1) % options.length]!
       render()
       return
@@ -372,7 +386,9 @@ export function createPasskeyPopupController(deps: {
       if (pending || current()?.kind === "app_install") return true
       // Added exactly as sent, without a trailing line break, or refused
       // whole: OpenTUI strips ANSI codes from `text`, so the raw paste decides.
-      const text = (event.rawText ?? event.text).replace(/(?:\r\n|\r|\n)+$/, "")
+      const rawText = event.rawText ?? event.text
+      if (typeof rawText !== "string") return true
+      const text = rawText.replace(/(?:\r\n|\r|\n)+$/, "")
       if (CONTROL_CHARACTERS.test(text) || Array.from(value + text).length > inputLimit(current())) {
         error = pasteRefused(current())
       } else {

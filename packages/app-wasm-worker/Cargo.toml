@@ -1,8 +1,11 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 [package]
 name = "chariox-app-wasm-worker"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only"
 description = "Async component worker for kernel-owned App installations"
 
 [features]

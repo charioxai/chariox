@@ -189,6 +189,7 @@ export async function uploadBrowserFiles({
   const metadataByFile = [];
   let totalBytes = 0;
   for (const candidate of filePaths) {
+    assertNotCancelled(signal);
     if (
       typeof candidate !== "string" ||
       !path.isAbsolute(candidate) ||
@@ -286,9 +287,15 @@ export async function uploadBrowserFiles({
             action: { kind: "click" }, assertContext: assertChooserContext, signal,
             withInput: operation => {
               chooserWait = connection.waitForEvent("Page.fileChooserOpened", 5_000, sessionId);
+              chooserWait?.promise?.then(() => {}, () => {});
+              if (signal?.aborted) chooserWait?.cancel();
               return operation();
             } });
+          assertNotCancelled(signal);
           event = await chooserWait?.promise;
+        } catch (error) {
+          assertNotCancelled(signal);
+          throw error;
         } finally { signal?.removeEventListener("abort", abort); }
         assertNotCancelled(signal);
         await assertContext();

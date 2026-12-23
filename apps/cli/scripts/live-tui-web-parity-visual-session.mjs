@@ -399,7 +399,7 @@ async function seedVisualSession(client, requests, workspace) {
   }
 }
 
-async function seedWaitingRoomSessions(client, requests, workspace) {
+async function seedRoomListSessions(client, requests, workspace) {
   const idle = unwrap(
     await client.send(requests.createSessionRequest(workspace, workspace, 'wr-idle-parity', {
       provider: 'dev-stub',
@@ -439,8 +439,8 @@ async function seedWaitingRoomSessions(client, requests, workspace) {
     'ProviderRunLaunched',
     'ProviderRunLaunchAccepted',
   ).provider_run
-  await submitPrompt(client, requests, doneSession.id, doneAttachment.id, doneAgent.id, 'Waiting room done prompt.', [])
-  await appendOutput(client, requests, doneSession.id, doneAttachment.id, doneRun.id, 'provider_output', 'Waiting room done assistant output.', 'wr-done-output')
+  await submitPrompt(client, requests, doneSession.id, doneAttachment.id, doneAgent.id, 'Room list done prompt.', [])
+  await appendOutput(client, requests, doneSession.id, doneAttachment.id, doneRun.id, 'provider_output', 'Room list done assistant output.', 'wr-done-output')
   await client.send(requests.completePromptRequest(doneSession.id))
 
   let sliceId = null
@@ -768,7 +768,7 @@ async function main() {
     await waitForKernel(LocalIpcClient, requests.listSessionsRequest, kernelUrl, env)
     client = new LocalIpcClient(kernelUrl, { localAuthEnvironment: env })
     const visual = await seedVisualSession(client, requests, workspace)
-    const waitingRoom = await seedWaitingRoomSessions(client, requests, workspace)
+    const roomList = await seedRoomListSessions(client, requests, workspace)
 
     const manifest = {
       schema: 'chariox.tui_web_parity_visual_session.v1',
@@ -782,7 +782,7 @@ async function main() {
       automationSocket,
       daemonId,
       ...visual,
-      waitingRoom,
+      roomList,
       drillCSharedBrowserComputer: {
         status: 'not_proven',
         reason: 'this dev-stub visual session does not create a Room Environment or observe Web takeover',

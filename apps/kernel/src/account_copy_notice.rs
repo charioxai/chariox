@@ -26,22 +26,8 @@ fn nonempty(value: Option<&serde_json::Value>) -> bool {
 }
 
 pub(crate) fn renewable_login(provider: &str, value: &serde_json::Value) -> bool {
-    match provider {
-        "codex" => {
-            value.get("auth_mode").and_then(serde_json::Value::as_str) != Some("apikey")
-                && !nonempty(value.get("OPENAI_API_KEY"))
-                && nonempty(value.pointer("/tokens/refresh_token"))
-        }
-        "claude" => nonempty(value.pointer("/claudeAiOauth/refreshToken")),
-        "opencode" => value.get("openai").is_some_and(|auth| {
-            auth.get("type").and_then(serde_json::Value::as_str) == Some("oauth")
-                && nonempty(auth.get("refresh"))
-        }),
-        "antigravity" => {
-            nonempty(value.get("refresh_token")) || nonempty(value.get("refreshToken"))
-        }
-        _ => false,
-    }
+    crate::provider::provider_descriptor(provider)
+        .is_some_and(|descriptor| (descriptor.is_renewable_login)(value))
 }
 
 impl ProviderAccountProfileRegistry {
@@ -239,7 +225,9 @@ impl ProviderAccountProfileRegistry {
         profile_id: &str,
     ) -> Result<bool, DaemonError> {
         let provider = normalize_provider(provider)?;
-        if !matches!(provider, "codex" | "claude") {
+        if !crate::provider::provider_descriptor(provider)
+            .is_some_and(|descriptor| descriptor.capabilities.discards_shared_login_locally)
+        {
             return Ok(false);
         }
         // Resolve aliases before looking up provenance, and retain a stable root

@@ -61,6 +61,7 @@ fn option(class_id: &str, vcpu: u32, amount_micros: u64) -> MachineOption {
             currency: "EUR".into(),
         },
         available: true,
+        architecture: None,
         note: None,
     }
 }
@@ -330,6 +331,7 @@ pub(super) async fn agent_kernel(
         cloud_session_token: None,
         cloud_session_expires_at_ms: None,
         token_expires_at_ms: None,
+        direct_lease_public_key: None,
         kernel_unlinked: false,
         kernel_removal_pending: false,
     });

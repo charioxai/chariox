@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-10: actual Cloud Web rendering plus both product TUIs.
 // Host operations use the producer's private lane-owned fault control channel.
+import { relayTestIssuer } from "../../../../scripts/lib/relay-test-issuer.mjs"
 import assert from 'node:assert/strict'
-import { createHmac, randomUUID } from 'node:crypto'
+import { createPrivateKey, randomUUID } from 'node:crypto'
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -11,13 +13,12 @@ import { findRoomFaultAction } from './room-fault-boundary.mjs'
 
 export function faultRelayCredential(token, ready, mode) {
   if (mode === 'valid') return token
-  const [prefix, payload] = token.split('.')
+  const [, payload] = token.split('.')
   const claims = JSON.parse(Buffer.from(payload, 'base64url'))
-  if (mode === 'expired') claims.expires_at_ms = Date.now() - 1000
+  if (mode === 'expired') claims.exp = Math.floor(Date.now() / 1000) - 1
   else if (mode === 'stale-identity') claims.realm_id = 'webfault-stale-realm'
   else throw new Error('unsupported identity fault')
-  const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url')
-  return `${prefix}.${encoded}.${createHmac('sha256', ready.relayScopedSecret).update(encoded).digest('base64url')}`
+  return relayTestIssuer({ privateKey: createPrivateKey(ready.relayScopedSecret), audience: ready.relayUrl }).sign(claims)
 }
 
 export async function runRoomWebFaultMatrix({ page, client, ready, coordinationDir, evidenceRoot, setIdentityMode, identityFaultStats, requests }) {

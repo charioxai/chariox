@@ -1,0 +1,169 @@
+import type { MachineAllocationCapability } from "./machine-allocation-api.js"
+import type { ExternalProviderSessionRecord, SliceRecord } from "./cli-types.js"
+import type { BackendProviderId } from "./provider-catalog.js"
+import type { ProviderAccountProfile, ProviderAccountSummary } from "@chariox/kernel-client"
+import type { ThemeName } from "./theme-registry.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
+
+export type RoomListFocus =
+  | "new"
+  | "launch-machine"
+  | "launch-kernel"
+  | "managed-development"
+  | "managed-repositories"
+  | "project"
+  | "project-entry"
+  | "archived-projects"
+  | "provider"
+  | "account"
+  | "provider-accounts"
+  | "model"
+  | "effort"
+  | "workspace"
+  | "worktree"
+  | "live-sync"
+  | "collaborators"
+  | "slice"
+  | "slice-display"
+  | "theme"
+  | "join-sessions"
+  | "session"
+  | "external-session"
+  | "external-session-more"
+  | "relay"
+  | "machine"
+  | "remote-kernel"
+  | "slice-entry"
+  | "terminal"
+  | "add-terminal"
+
+export type RoomListKeyState = {
+  up: boolean
+  down: boolean
+  left: boolean
+  right: boolean
+}
+
+export type RoomListManagedRepositorySelection = {
+  projectId: string
+  primaryWorkspaceId: string
+  supportingWorkspaceIds: string[]
+}
+
+export type RoomListState = {
+  focus: RoomListFocus
+  sessionIndex: number
+  projectIndex?: number
+  externalSessionIndex?: number
+  machineIndex: number
+  remoteKernelIndex: number
+  sliceIndex?: number
+  terminalIndex: number
+  worktreeSelectionId: string
+  workspaceLiveSyncMode: "off" | "managed" | "tracked"
+  selectedMachineRef?: string
+  selectedKernelRef?: string
+  managedDevelopmentMode?: "empty" | "current_project"
+  managedRepositorySelection?: RoomListManagedRepositorySelection
+  managedRepositoryIndex?: number
+  projectNameDraft?: string
+  projectSelectionId?: string
+  showArchivedProjects?: boolean
+  sliceSelectionId?: string
+  sliceDisplayMode?: "headless" | "headed"
+  providerId: BackendProviderId
+  accountProfileId?: string
+  modelId: string
+  effort: string
+  executionMode?: "build" | "plan"
+  permissionLevel?: "required" | "yolo"
+  themeId: ThemeName
+  introStep: number
+  keyState: RoomListKeyState
+}
+
+export type RoomListRemoteMachine = {
+  displayFreshness?: "cached/refreshing" | "reconnecting"
+  machine_id: string
+  machine_alias?: string | null
+  display_name?: string
+  trust_status?: "approved" | "pending" | "forgotten"
+  online?: boolean
+  kernel_count: number
+  available_providers?: string[]
+  provider_accounts?: ProviderAccountSummary[]
+  pending?: boolean
+}
+
+export type RoomListRemoteKernel = {
+  displayFreshness?: "cached/refreshing" | "reconnecting"
+  kernel_id: string
+  machine_id: string
+  machine_alias?: string | null
+  kernel_alias?: string | null
+  relay_alias?: string | null
+  available_providers?: string[]
+  provider_accounts?: ProviderAccountSummary[]
+  accepting_remote_leases?: boolean
+  leased_agent_count?: number
+  local_session_count?: number
+}
+
+export type RoomListRemoteState = {
+  machineAllocationOffered?: boolean
+  machineAllocationCapability?: MachineAllocationCapability | null
+  workspaceId?: string
+  worktreeId?: string
+  inventoryStatus?: "loading" | "ready" | "error"
+  loadingFrame?: number
+  cloudNotice?: string | null
+  collaborationBackend?: "cloud" | "relay" | "local"
+  relay?: {
+    configured: boolean
+    connected: boolean
+    relay_url?: string | null
+    daemon_id?: string | null
+    machine_id?: string | null
+    machine_alias?: string | null
+  } | null
+  machines?: RoomListRemoteMachine[]
+  kernels?: RoomListRemoteKernel[]
+  terminals?: RoomListTerminal[]
+  slices?: SliceRecord[]
+  externalProviderSessions?: ExternalProviderSessionRecord[]
+  externalProviderSessionsHasMore?: boolean
+  externalProviderSessionsNextCursor?: string | null
+  projects?: RoomListProjectSummary[]
+  providerAccounts?: ProviderAccountProfile[]
+  gitCredentials?: import("@chariox/kernel-client").RoomListGitCredentialSummary[]
+}
+
+export type RoomListTerminalType = "cli" | "web" | "ios" | "android"
+
+export type RoomListTerminal = {
+  terminal_id: string
+  terminal_type: RoomListTerminalType
+  alias?: string | null
+  paired_at_ms: number
+  revoked: boolean
+}
+
+export type RoomListTargetState = {
+  workspacePath: string
+  worktreePath: string
+  workspaceId?: string
+  worktreeId?: string
+  machineAllocationCapability?: MachineAllocationCapability | null
+}
+
+export type RoomListRow = {
+  id: string
+  title: string
+  value: string
+  titleWidth: number
+  columns?: string[]
+  indent: number
+  focused: boolean
+  selectable: boolean
+  scrollbar: string
+}

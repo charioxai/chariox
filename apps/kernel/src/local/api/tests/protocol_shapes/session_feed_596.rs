@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11: protocol 596 events and subscribe field that spare a client its re-reads.
 use super::*;
 use crate::transport::kernel_protocol::{KernelEvent, KernelIncomingFrame};
@@ -93,7 +95,7 @@ fn session_feed_596_shapes_are_pinned() {
     let bytes = include_bytes!("session-feed-596.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "d22aaf047fca67e7dae028325558b05f1dd16dd674c5976184c9a266e6add6f9"
+        "2dd23185d82007b531dcae33e1d7451a0663c5d868476369909883b5e970ce93"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture, fixture_events());

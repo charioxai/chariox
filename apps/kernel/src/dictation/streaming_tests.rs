@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 use super::audio::{AudioError, AudioUploads, MAX_UPLOADS, UPLOAD_TTL};
 use super::streaming::{
     partial_window, pcm16_rms_dbfs, stabilize_prefix, BargeInDetector, BargeInEvent,
-    PartialHypothesis, StreamingPartialTracker, MIN_PARTIAL_DELTA_BYTES, PARTIAL_WINDOW_BYTES,
-    SILENCE_DBFS, VAD_FRAME_BYTES,
+    PartialHypothesis, StreamingPartialTracker, CALL_HANGOVER_FRAMES, MIN_PARTIAL_DELTA_BYTES,
+    PARTIAL_WINDOW_BYTES, SILENCE_DBFS, VAD_FRAME_BYTES,
 };
 use super::{DictationService, ModelSpec, SpeechEngine, Transcription};
 use crate::error::DaemonError;
@@ -1641,7 +1641,7 @@ fn phone_turn_ends_when_louder_speech_returns_to_steady_line_noise() {
         [BargeInEvent::SpeechOnset]
     );
     assert_eq!(
-        detector.feed_pcm_events(&noise.repeat(38)),
+        detector.feed_pcm_events(&noise.repeat(CALL_HANGOVER_FRAMES)),
         [BargeInEvent::SpeechEnded]
     );
     assert_eq!(detector.last_utterance_stats().unwrap().speech_frames, 25);
@@ -1658,10 +1658,31 @@ fn sustained_quiet_voice_after_idle_keeps_its_speech_frames() {
         [BargeInEvent::SpeechOnset]
     );
     assert_eq!(
-        detector.feed_pcm_events(&idle.repeat(38)),
+        detector.feed_pcm_events(&idle.repeat(CALL_HANGOVER_FRAMES)),
         [BargeInEvent::SpeechEnded]
     );
     assert_eq!(detector.last_utterance_stats().unwrap().speech_frames, 50);
+}
+
+#[test]
+fn row1245_phone_call_vad_keeps_540ms_pause_intact_and_endpoints_at_600ms() {
+    assert_eq!(CALL_HANGOVER_FRAMES, 30);
+    let mut detector = BargeInDetector::for_phone_call();
+    let idle = 26_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2);
+    let voice = 1036_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2);
+    assert!(detector.feed_pcm_events(&idle.repeat(40)).is_empty());
+    assert_eq!(
+        detector.feed_pcm_events(&voice.repeat(15)),
+        [BargeInEvent::SpeechOnset]
+    );
+    // 27 frames (540 ms) mid-sentence pause stays open so normal phrasing is never clipped.
+    assert!(detector.feed_pcm_events(&idle.repeat(27)).is_empty());
+    assert!(detector.is_speaking());
+    assert!(detector.feed_pcm_events(&voice.repeat(15)).is_empty());
+    // 30 frames (600 ms) trailing silence endpoints cleanly (160 ms faster than 760 ms).
+    assert!(detector.feed_pcm_events(&idle.repeat(29)).is_empty());
+    assert_eq!(detector.feed_pcm_events(&idle), [BargeInEvent::SpeechEnded]);
+    assert_eq!(detector.last_utterance_stats().unwrap().speech_frames, 30);
 }
 
 struct SlowPartialEngine {

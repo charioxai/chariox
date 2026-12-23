@@ -41,7 +41,11 @@ impl SecretSubstitutions {
 
         if let Some(user) = username.filter(|u| !u.is_empty()) {
             // RFC 4616 SASL PLAIN: base64("\0user\0secret") and base64("user\0user\0secret")
-            for prefix in [format!("\0{user}\0"), format!("{user}\0{user}\0")] {
+            for prefix in [
+                format!("\0{user}\0"),
+                format!("{user}\0{user}\0"),
+                format!("{user}:"),
+            ] {
                 let ph_plain = base64::engine::general_purpose::STANDARD
                     .encode(format!("{prefix}{placeholder}").as_bytes());
                 let sec_plain = Zeroizing::new(
@@ -558,6 +562,10 @@ impl ManagedStream {
                     .encode(format!("\0{user}\0{secret}").as_bytes()),
             );
             scrubber.add(&plain);
+            let basic = Zeroizing::new(
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{secret}")),
+            );
+            scrubber.add(&basic);
             let oauth = Zeroizing::new(
                 base64::engine::general_purpose::STANDARD
                     .encode(format!("user={user}\x01auth=Bearer {secret}\x01\x01").as_bytes()),

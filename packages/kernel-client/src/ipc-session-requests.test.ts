@@ -76,3 +76,34 @@ test("MP-08 MP-10 MP-11 standalone Project creation has no invented Workspace/se
   assert.deepEqual(createProjectRequest("No folders"), { CreateProject: { name: "No folders" } })
   assert.equal(JSON.stringify(createProjectRequest("No folders")).includes("workspace"), false)
 })
+
+test("Row 1291 createSessionRequest forwards no_default_agent only when requested", () => {
+  assert.deepEqual(
+    createSessionRequest(
+      "workspace-1",
+      "worktree-1",
+      "dedicated",
+      undefined,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      true,
+    ),
+    {
+      CreateSession: {
+        workspace_id: "workspace-1",
+        worktree_id: "worktree-1",
+        alias: "dedicated",
+        slice_ref: null,
+        no_default_agent: true,
+      },
+    },
+  )
+  assert.equal(
+    "no_default_agent" in createSessionRequest("workspace-1", "worktree-1").CreateSession,
+    false,
+  )
+})

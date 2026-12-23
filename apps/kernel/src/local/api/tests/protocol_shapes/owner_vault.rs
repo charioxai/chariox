@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11: protocol 958/407 owner-only Vault shapes.
 use super::*;
 use sha2::{Digest, Sha256};
@@ -29,6 +31,6 @@ fn owner_vault_protocol_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&fixture).unwrap())
         ),
-        "e46a3d4563b57668773bdad389abed7f299626a86a21aa62e4ca983f508fbe30"
+        "ef7383e8e8485232f617e3467746231c72c3557855be67ade281f9ea7e8e8008"
     );
 }

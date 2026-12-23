@@ -46,6 +46,7 @@ pub(super) struct RestoreRequest {
     catalog: Arc<EventCatalog>,
     restore_id: String,
     state: Value,
+    wake_changed: Arc<tokio::sync::Notify>,
     response: mpsc::Sender<Result<()>>,
     #[cfg(test)]
     fault: Option<RestoreFault>,
@@ -135,6 +136,7 @@ impl DurableKernelStateStore {
                 catalog,
                 restore_id,
                 state,
+                wake_changed: self.app_wake_changed.clone(),
                 response,
                 #[cfg(test)]
                 fault,
@@ -167,6 +169,9 @@ pub(super) fn execute(
     // The writer must be fenced before publishing an uncertain reply.
     if uncertain {
         fatal.store(true, std::sync::atomic::Ordering::Release);
+    }
+    if result.is_ok() {
+        request.wake_changed.notify_one();
     }
     let _ = request.response.send(result);
     uncertain

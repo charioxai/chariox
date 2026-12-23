@@ -85,7 +85,7 @@ export class PortableEncoder {
         else{raw.nativeRetireState(this.nativeSession);auto.then(({value})=>discardPacket(value.packet),()=>{});reset=true;this.keyCause='auto_retired';this.timing?.('native_auto_retired',performance.timeOrigin+performance.now());}
       }
       reply??=await raw.nativeEncode({encoder:this.nativeSession,bitrate,reset,...(!stripes?{stripes:false}:{}),...(reduced?{reduced:true}:{}),regions:raw[displayMaskRegions]??[],...(unprotected?{unprotected:true}:{})});
-      if(!['native-openh264','native-x264','native-vaapi'].includes(reply.backend)||!Array.isArray(reply.stripes)&&reply.dropped!==true)throw Error('MP-11: native codec reply');
+      if(!['native-openh264','native-x264','native-vaapi','native-v4l2m2m'].includes(reply.backend)||!Array.isArray(reply.stripes)&&reply.dropped!==true)throw Error('MP-11: native codec reply');
       this.backend=reply.backend.slice('native-'.length);this.hardwareFallback=reply.hardware_fallback===true;this.converter='libyuv';this.workers=1;
       if(this.hardwareFallback&&typeof reply.hardware_diagnostic==='string'&&reply.hardware_diagnostic.length<=4096&&reply.hardware_diagnostic!==this.hardwareDiagnostic){this.hardwareDiagnostic=reply.hardware_diagnostic;this.timing?.hardware?.(reply.hardware_diagnostic);}
       if(reply.dropped)return {dropped:true};
@@ -174,30 +174,41 @@ export class PortableEncoder {
     if (this.pending) throw Object.assign(new Error('MD-DISPLAY: encoder busy'),{busy:true});
     try {
       return await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('MD-DISPLAY: encode timeout')), 10_000);
-        this.pending = { stripes:request.operation==='stripes',hash:request.operation==='fingerprint',warm:request.operation==='warm', resolve: value => { clearTimeout(timer); resolve(value); }, reject: error => { clearTimeout(timer); reject(error); } };
-        if(request.raw?.[displayNativeMaskSource]){
-          // MP-08/MP-10/MP-11: lease held by MotionEncoder until the native
-          // helper finishes. No unmasked bytes enter a codec or packet file.
-          this.child.stdin.write(JSON.stringify({...request,raw:{...request.raw,shared:request.raw[displayNativeMaskSource],mask_shared:true}})+'\n');
-        }else if(request.raw?.shared){this.child.stdin.write(JSON.stringify(request)+'\n')}else if(request.raw){
-          const {pixels,...raw}=request.raw,root=process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;
-          if(root){
-            // MP-08/MP-10/MP-11: one private immutable request snapshot, not
-            // an unmasked capture lease. The helper closes its mmap before
-            // replying; only then can the next exchange overwrite this file.
-            const at=timestamp();
-            if(!Buffer.isBuffer(pixels)||pixels.length!==raw.length||pixels.length>2560*1600*4)throw Error('MP-11: encoder raster bound');
-            if(!this.raster){
-              const directory=mkdtempSync(path.join(root,'encoder-')),file=path.join(directory,'raster');
-              this.raster={directory,file,fd:openSync(file,'wx',0o600)};
-            }
-            let offset=0;while(offset<pixels.length){const written=writeSync(this.raster.fd,pixels,offset,pixels.length-offset,offset);if(written<=0)throw Error('MP-11: encoder raster write');offset+=written;}
-            ftruncateSync(this.raster.fd,pixels.length);
-            this.timing?.('encoder_raster_handoff',at);
-            this.child.stdin.write(JSON.stringify({...request,raw:{...raw,shared:{path:this.raster.file,length:pixels.length}}})+'\n');
-          }else{this.child.stdin.write(JSON.stringify({...request,raw})+'\n');this.child.stdin.write(pixels)}
-        }else this.child.stdin.write(JSON.stringify(request) + '\n');
+        let pending;
+        const finish = (fn, arg) => {
+          clearTimeout(timer);
+          if (this.pending === pending) this.pending = null;
+          fn(arg);
+        };
+        const timer = setTimeout(() => finish(reject, new Error('MD-DISPLAY: encode timeout')), 10_000);
+        pending = { stripes:request.operation==='stripes',hash:request.operation==='fingerprint',warm:request.operation==='warm', resolve: value => finish(resolve, value), reject: error => finish(reject, error) };
+        this.pending = pending;
+        try {
+          if(request.raw?.[displayNativeMaskSource]){
+            // MP-08/MP-10/MP-11: lease held by MotionEncoder until the native
+            // helper finishes. No unmasked bytes enter a codec or packet file.
+            this.child.stdin.write(JSON.stringify({...request,raw:{...request.raw,shared:request.raw[displayNativeMaskSource],mask_shared:true}})+'\n');
+          }else if(request.raw?.shared){this.child.stdin.write(JSON.stringify(request)+'\n')}else if(request.raw){
+            const {pixels,...raw}=request.raw,root=process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;
+            if(root){
+              // MP-08/MP-10/MP-11: one private immutable request snapshot, not
+              // an unmasked capture lease. The helper closes its mmap before
+              // replying; only then can the next exchange overwrite this file.
+              const at=timestamp();
+              if(!Buffer.isBuffer(pixels)||pixels.length!==raw.length||pixels.length>2560*1600*4)throw Error('MP-11: encoder raster bound');
+              if(!this.raster){
+                const directory=mkdtempSync(path.join(root,'encoder-')),file=path.join(directory,'raster');
+                this.raster={directory,file,fd:openSync(file,'wx',0o600)};
+              }
+              let offset=0;while(offset<pixels.length){const written=writeSync(this.raster.fd,pixels,offset,pixels.length-offset,offset);if(written<=0)throw Error('MP-11: encoder raster write');offset+=written;}
+              ftruncateSync(this.raster.fd,pixels.length);
+              this.timing?.('encoder_raster_handoff',at);
+              this.child.stdin.write(JSON.stringify({...request,raw:{...raw,shared:{path:this.raster.file,length:pixels.length}}})+'\n');
+            }else{this.child.stdin.write(JSON.stringify({...request,raw})+'\n');this.child.stdin.write(pixels)}
+          }else this.child.stdin.write(JSON.stringify(request) + '\n');
+        } catch (error) {
+          finish(reject, error);
+        }
       });
     } catch (error) { if(!error?.refused)await this.close(); throw error; }
   }
@@ -226,6 +237,7 @@ export class PortableEncoder {
       this.failure ??= new Error('MD-DISPLAY: portable encoder closed');
       // A pending encode keeps its raster lease until the reply or child exit.
       try{this.nativeRetireState?.(this.nativeSession);this.nativeRetire?.(this.nativeSession);this.nativeRetire=null;await this.closeChild()}finally{
+        const pending=this.pending;this.pending=null;pending?.reject(this.failure);
         if(this.raster){const {fd,file,directory}=this.raster;this.raster=null;closeSync(fd);unlinkSync(file);rmdirSync(directory);}
       }
     })();
@@ -558,12 +570,13 @@ export class DisplayStream {
     this.regionSource?.park?.(this.parked);
     if (!this.parked) { for (const wake of this.unparkWaiters ?? []) wake(); this.unparkWaiters = null; }
   }
-  waitUnparked(ms) {
-    if (!this.parked) return Promise.resolve();
+  waitUnparked(ms, signal) {
+    if (!this.parked || signal?.aborted) return Promise.resolve();
     return new Promise(resolve => {
       const waiters = this.unparkWaiters ??= new Set();
-      const done = () => { clearTimeout(timer); waiters.delete(done); resolve(); };
+      const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); waiters.delete(done); resolve(); };
       const timer = setTimeout(done, ms); waiters.add(done);
+      signal?.addEventListener('abort', done, { once: true });
     });
   }
   close() {

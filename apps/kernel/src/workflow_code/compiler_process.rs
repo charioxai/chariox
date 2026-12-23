@@ -113,6 +113,22 @@ fn check_memory(
     Ok(None)
 }
 
+fn format_compiler_spawn_error(cause: &std::io::Error) -> String {
+    if cause.kind() == std::io::ErrorKind::PermissionDenied {
+        #[cfg(target_os = "linux")]
+        return format!(
+            "isolated workflow-code compiler cannot start its isolation sandbox because this sandbox or host restricts it ({cause}); run outside a nested sandbox (for example, in an unconfined host process or systemd unit) on a host where /usr/bin/bwrap may create user namespaces"
+        );
+        #[cfg(not(target_os = "linux"))]
+        return format!(
+            "isolated workflow-code compiler cannot start its isolation sandbox because this sandbox or host restricts it ({cause}); run outside a nested sandbox (for example, in an unconfined host process)"
+        );
+    }
+    format!(
+        "failed to start isolated Node workflow-code compiler; verify the host isolation backend: {cause}"
+    )
+}
+
 pub(super) fn run(
     command: &mut Command,
     input: Vec<u8>,
@@ -122,8 +138,12 @@ pub(super) fn run(
     if Instant::now() >= deadline {
         return Err(error("workflow-code script exceeded configured timeout"));
     }
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().map_err(|cause| error(format!("failed to start isolated Node workflow-code compiler; verify the host isolation backend: {cause}")))?;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|cause| error(format_compiler_spawn_error(&cause)))?;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -269,5 +289,32 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
         );
         assert!(result.unwrap_err().to_string().contains("memory limit"));
+    }
+}
+
+#[cfg(test)]
+mod spawn_error_tests {
+    use super::*;
+
+    #[test]
+    fn row97_compiler_spawn_permission_denied_explains_sandbox_cause_and_where_to_run() {
+        let eperm = std::io::Error::from_raw_os_error(libc::EPERM);
+        let message = format_compiler_spawn_error(&eperm);
+        assert!(
+            message.contains("this sandbox or host restricts it"),
+            "missing cause in: {message}"
+        );
+        assert!(
+            message.contains("run outside a nested sandbox"),
+            "missing where-to-run in: {message}"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            message.contains("on a host where /usr/bin/bwrap may create user namespaces"),
+            "missing Linux bwrap note in: {message}"
+        );
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "missing binary");
+        let other = format_compiler_spawn_error(&not_found);
+        assert!(other.starts_with("failed to start isolated Node workflow-code compiler"));
     }
 }

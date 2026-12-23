@@ -191,7 +191,6 @@ impl AgentRuntime {
         tx
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn queue_snapshots(&self) -> Vec<ActorQueueSnapshot> {
         let lanes = self.lanes.lock().await;
         let mut snapshots = lanes
@@ -240,58 +239,92 @@ pub(super) async fn run_agent_command_lane(
                 .send(Err(crate::runtime::start_gate::cancelled()));
             continue;
         }
-        let dispatch_started_at_ms = crate::runtime::command_latency::now_ms();
-        log_lane_dispatched(
-            &envelope.telemetry,
-            "agent",
-            &agent_id,
-            dispatch_started_at_ms,
-        );
-        crate::logging::info_with_fields(
-            "daemon.kernel_agent_actor",
-            "agent kernel command dispatched",
-            serde_json::json!({
-                "agent_id": agent_id,
-                "command_id": envelope.command_id,
-                "command_type": envelope.command_type,
-            }),
-        );
-        let authorization = envelope
-            .external_grant_id
-            .as_deref()
-            .map(|id| state.authorize_external_request(id, &envelope.command.local_request()))
-            .transpose();
-        let result = envelope
-            .telemetry
-            .scope(async {
-                match authorization {
-                    Err(error) => Err(error),
-                    Ok(_) => {
-                        let executor = match envelope.external_grant_id {
-                            Some(id) => executor.with_external_authority(
-                                id,
-                                envelope.command.local_request(),
-                                envelope.sudo_binding,
-                            ),
-                            None => executor.clone(),
-                        };
-                        executor.execute(envelope.command).await
-                    }
-                }
-            })
-            .await;
-        log_lane_completed(
-            &envelope.telemetry,
-            "agent",
-            &agent_id,
-            dispatch_started_at_ms,
-            &result,
-        );
-        let _ = envelope.result_tx.send(result);
+        let waits_for_provider = envelope.command.steers_a_queued_prompt();
+        let mut running = Box::pin(run_agent_command(
+            executor.clone(),
+            state.clone(),
+            agent_id.clone(),
+            envelope,
+        ));
+        if waits_for_provider {
+            // "Send now" answers once the provider has the message. Its first step reserves
+            // the message in order; the wait then leaves the lane free for Stop and the rest.
+            let first = std::future::poll_fn(|context| {
+                std::task::Poll::Ready(std::future::Future::poll(running.as_mut(), context))
+            });
+            if first.await.is_pending() {
+                tokio::spawn(running);
+            }
+        } else {
+            running.await;
+        }
     }
 }
 
+async fn run_agent_command(
+    executor: AgentRuntimeCommandExecutor,
+    state: KernelRuntimeState,
+    agent_id: String,
+    envelope: AgentCommandEnvelope,
+) {
+    let dispatch_started_at_ms = crate::runtime::command_latency::now_ms();
+    log_lane_dispatched(
+        &envelope.telemetry,
+        "agent",
+        &agent_id,
+        dispatch_started_at_ms,
+    );
+    crate::logging::info_with_fields(
+        "daemon.kernel_agent_actor",
+        "agent kernel command dispatched",
+        serde_json::json!({
+            "agent_id": agent_id,
+            "command_id": envelope.command_id,
+            "command_type": envelope.command_type,
+        }),
+    );
+    let authorization = envelope
+        .external_grant_id
+        .as_deref()
+        .map(|id| state.authorize_external_request(id, &envelope.command.local_request()))
+        .transpose();
+    let result = envelope
+        .telemetry
+        .scope(async {
+            match authorization {
+                Err(error) => Err(error),
+                Ok(_) => {
+                    let executor = match envelope.external_grant_id {
+                        Some(id) => executor.with_external_authority(
+                            id,
+                            envelope.command.local_request(),
+                            envelope.sudo_binding,
+                        ),
+                        None => executor.clone(),
+                    };
+                    executor.execute(envelope.command).await
+                }
+            }
+        })
+        .await;
+    log_lane_completed(
+        &envelope.telemetry,
+        "agent",
+        &agent_id,
+        dispatch_started_at_ms,
+        &result,
+    );
+    let _ = envelope.result_tx.send(result);
+}
+
 impl AgentCommand {
+    /// A waiting message of the person. An agent's message in the queue has its own inbox
+    /// record and no reservation, so it keeps its turn in the lane.
+    fn steers_a_queued_prompt(&self) -> bool {
+        matches!(self, Self::SteerQueuedPrompt { request }
+            if crate::session::QueuedAgentMessage::sequence_of(&request.prompt_id).is_none())
+    }
+
     fn local_request(&self) -> crate::local::LocalDaemonRequest {
         use crate::local::LocalDaemonRequest;
         match self {

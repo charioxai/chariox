@@ -157,7 +157,7 @@ export function queuedPromptControlForPromptIds(
     return null
   }
   for (const lookupPromptId of lookupPromptIds) {
-    const control = controls[lookupPromptId] ?? null
+    const control = hasOwn(controls, lookupPromptId) ? controls[lookupPromptId] ?? null : null
     if (!control) {
       continue
     }
@@ -269,7 +269,9 @@ export function queuedPromptStatusLabel(status: string | null | undefined): stri
 }
 
 export function queuedPromptAttachmentLabel(attachmentCount: number | null | undefined): string {
-  const count = Math.max(0, Math.trunc(attachmentCount ?? 0))
+  const count = typeof attachmentCount === "number" && Number.isFinite(attachmentCount)
+    ? Math.max(0, Math.trunc(attachmentCount))
+    : 0
   if (count <= 0) {
     return ""
   }
@@ -288,7 +290,7 @@ export function queuedPromptMetaLabel(
 }
 
 export function queuedPromptTitleLabel(count: number, focused: boolean): string {
-  const normalizedCount = Math.max(0, Math.trunc(count))
+  const normalizedCount = Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0
   const countLabel = `QUEUE • ${normalizedCount} prompt${normalizedCount === 1 ? "" : "s"}`
   return focused
     ? `${countLabel} • J/K select • S steer • C cancel`

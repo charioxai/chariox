@@ -461,6 +461,48 @@ impl ProviderRunRuntimeRegistry {
             .collect()
     }
 
+    /// Whether `run_id` currently owns an unparked Claude runtime process slot.
+    pub(super) fn claude_run_has_live_unparked_process(&self, run_id: &str) -> bool {
+        let slot = self
+            .claude_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .cloned();
+        let Some(slot) = slot else {
+            return false;
+        };
+        let slot = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.as_ref()
+            .is_some_and(|state| !state.is_process_parked())
+    }
+
+    /// Stops an idle Claude CLI child while retaining its runtime state for
+    /// seamless `--resume` on the next prompt. Returns `false` if leased or busy.
+    pub(super) fn park_idle_claude_process(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+    ) -> bool {
+        let slot = self
+            .claude_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run.id())
+            .cloned();
+        let Some(slot) = slot else {
+            return false;
+        };
+        let mut slot = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        crate::provider::claude_runtime::park_idle_claude_process(run, state)
+    }
+
     pub(super) fn runtime_slot_missing_or_empty_claude(&self, run_id: &str) -> bool {
         runtime_slot_missing_or_empty_claude(&self.claude_runs, run_id)
     }

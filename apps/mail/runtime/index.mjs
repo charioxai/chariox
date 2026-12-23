@@ -44,6 +44,7 @@ const outbox = new MailOutboxService({
 });
 
 actions = new MailActions({
+  tcp,
   db,
   sync,
   outbox,
@@ -79,16 +80,25 @@ export default {
     mail_account_remove_preview: (input) => actions.mailAccountRemovePreview(input),
     mail_outbox_reconcile_preview: (input) => actions.mailOutboxReconcilePreview(input),
     mail_preferences_preview: (input) => actions.mailPreferencesPreview(input),
+    mail_connect_caldav_preview: (input) => actions.mailConnectCalDavPreview(input),
+    mail_connect_caldav: (input) => actions.mailConnectCalDav(input),
     mail_accounts: () => actions.mailAccounts(),
     mail_account_register: (input) => actions.mailAccountRegister(input),
     mail_open_add_account: (input) => actions.mailOpenAddAccount(input),
-    mail_account_remove: (input) => actions.mailAccountRemove(input),
+    mail_account_remove: async (input) => {
+      const account = db.getAccount(input.accountId);
+      if (account?.vaultBindingId) {
+        await tcp.disconnectCalendar(account.vaultAccountLabel, account.vaultBindingId);
+      }
+      return actions.mailAccountRemove(input);
+    },
     mail_folders: (input) => actions.mailFolders(input),
     mail_sync: (input) => actions.mailSync(input),
     mail_search: (input) => actions.mailSearch(input),
     mail_read: (input) => actions.mailRead(input),
     mail_attachment_stage: (input) => actions.mailAttachmentStage(input),
     mail_draft: (input) => actions.mailDraft(input),
+    mail_open_compose: (input) => actions.mailOpenCompose(input),
     mail_draft_get: (input) => actions.mailDraftGet(input),
     mail_send: (input) => actions.mailSend(input),
     mail_move: (input) => actions.mailMove(input),

@@ -281,16 +281,10 @@ export function launchProviderRunsRequest(
 }
 
 function normalizedProviderModel(provider: string, model: string) {
-  if (provider === "codex" && model.startsWith("codex/")) {
-    return model.slice("codex/".length)
-  }
-  if (provider === "antigravity" && model.startsWith("antigravity/")) {
-    return model.slice("antigravity/".length)
-  }
-  for (const claudeProvider of ["claude", "claude-headless", "claude-p"]) {
-    if (provider === claudeProvider && model.startsWith(`${claudeProvider}/`)) {
-      return model.slice(claudeProvider.length + 1)
-    }
+  // Multi-service hosts keep their upstream provider prefix (e.g. opencode/gpt-5.4);
+  // first-party providers strip their own launch prefix when present.
+  if (provider !== "opencode" && model.startsWith(`${provider}/`)) {
+    return model.slice(provider.length + 1)
   }
   return model
 }

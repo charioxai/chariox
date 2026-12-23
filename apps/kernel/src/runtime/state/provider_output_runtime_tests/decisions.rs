@@ -84,6 +84,16 @@ fn permission(id: &str, agent: &str) -> RuntimeInteraction {
 }
 
 impl Tree {
+    /// A restart loses this kernel's reply channels. Every kernel in the process shares the
+    /// store, so the questions of the tests running beside this one stay.
+    fn lose_reply_channels(&self) {
+        let owned = &self.runtime.owned;
+        owned
+            .pending_interactions
+            .write()
+            .retain(|_, pending| !pending.belongs_to(&owned.session_store));
+    }
+
     async fn raise(
         &self,
         interaction: RuntimeInteraction,

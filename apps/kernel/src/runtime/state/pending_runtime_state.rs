@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock, W
 
 use tokio::sync::oneshot;
 mod pollers;
+pub(super) use pollers::PendingPoller;
 use pollers::PendingPollers;
 
 #[derive(Debug, Clone)]
@@ -14,6 +15,18 @@ pub(super) struct PendingMcpContinuation {
     pub(super) mcp_name: String,
     pub(super) previous_prompt: String,
     pub(super) reload_reason: super::ProviderReloadReason,
+    /// Normalized runtime tool names added when this continuation was armed.
+    /// Invoking any of them in the same turn proves the provider already
+    /// refreshed its catalog mid-turn, so replaying the prompt would duplicate work.
+    pub(super) added_runtime_tools: std::collections::BTreeSet<String>,
+    /// Terminal `ProviderTool` entry identities already recorded for `source_prompt_id`
+    /// when the loader last armed this handoff. Any non-loader `ProviderTool` recorded
+    /// afterward proves the turn kept executing work rather than stopping for a reload.
+    pub(super) armed_provider_tool_keys: std::collections::BTreeSet<String>,
+    /// Character length of `source_prompt_id`'s public `ProviderOutput` already recorded
+    /// when the loader last armed this handoff, so pre-loader progress text (e.g.
+    /// "I'll open the page.") is not mistaken for a post-loader completed answer.
+    pub(super) armed_provider_output_chars: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -158,7 +171,9 @@ impl PendingInteraction {
         interaction: &crate::session::RuntimeInteraction,
     ) -> Option<&'static str> {
         use crate::session::{RuntimeInteractionChoice, RuntimeInteractionInputKind};
+        let operation = interaction.kernel_operation_id().unwrap_or_default();
         if self.terminal_credential_owner.is_some()
+            || interaction.handoff().is_some()
             || super::is_handoff_interaction_id(interaction.id())
             || interaction
                 .custom_choice()
@@ -188,10 +203,13 @@ impl PendingInteraction {
         {
             // What an App may tell the person's agents is the person's to decide (row 1473).
             Some("it lets an App message an agent")
-        } else if interaction
-            .choices()
-            .iter()
-            .any(RuntimeInteractionChoice::requires_passkey)
+        } else if operation.starts_with("sudo:")
+            || interaction.sudo_request().is_some()
+            || operation.starts_with("access-")
+            || interaction
+                .choices()
+                .iter()
+                .any(RuntimeInteractionChoice::requires_passkey)
             || self
                 .passkey_prompt
                 .as_ref()
@@ -212,6 +230,10 @@ impl PendingInteraction {
             // payments and deadlines are already gated above).
             Some("it is a critical decision")
         } else {
+            // Unlike `decision_holder::user_only` (which keeps decisions from child agents),
+            // an agent acting for the person may answer provider sign-in recovery cards and
+            // ordinary detached user-domain cards (e.g. an App host offer), unless one of
+            // the rules above classifies the interaction itself as person-only.
             None
         }
     }

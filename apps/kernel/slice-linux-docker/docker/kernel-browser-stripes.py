@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import ctypes.util
 from fractions import Fraction
+import math
+import mmap
 import os
 import re
 import time
@@ -49,7 +51,9 @@ class BgrConverter:
         self.reformatter=av.video.reformatter.VideoReformatter()
 
     def convert(self,data,width,height):
-        if width<16 or width>2560 or height<2 or height>1600 or width%2 or height%2 or len(data)!=width*height*4:
+        if (type(width) is not int or type(height) is not int
+                or width<16 or width>2560 or height<2 or height>1600 or width%2 or height%2
+                or not isinstance(data,bytes) or len(data)!=width*height*4):
             raise ValueError('BGR conversion geometry')
         if not self.convert_native:
             frame=av.VideoFrame(width,height,'bgr0');plane=frame.planes[0]
@@ -82,7 +86,17 @@ class StripeEncoder:
         def timing(stage,start):
             if tracing:self.timings.append([stage,start,stamp()])
         self.protection_dropped=False
-        if type(width) is not int or width<16 or width>2560 or width%2 or height>1600 or len(pixels)!=width*height*4:raise ValueError('stripe geometry')
+        if (type(width) is not int or type(height) is not int
+                or width<16 or width>2560 or width%2 or height<16 or height>1600 or height%2):
+            raise ValueError('stripe geometry')
+        if type(bitrate) not in (int,float) or not math.isfinite(bitrate) or bitrate<=0:
+            raise ValueError('stripe bitrate')
+        expected=width*height*4
+        if isinstance(pixels,memoryview):
+            if pixels.format!='B' or pixels.ndim!=1 or not pixels.c_contiguous or pixels.nbytes!=expected:
+                raise ValueError('stripe geometry')
+        elif not isinstance(pixels,(bytes,bytearray,mmap.mmap)) or len(pixels)!=expected:
+            raise ValueError('stripe geometry')
         backend="libvpx" if selected=="vp8" else self.backend
         if selected not in ("vp8","avc1.420033") or (selected=="avc1.420033" and backend=="libvpx"):raise ValueError("stripe codec selection")
         self.effective_backend=backend
@@ -97,10 +111,13 @@ class StripeEncoder:
             try:address=ctypes.addressof(ctypes.c_char.from_buffer(pixels))
             except (TypeError,BufferError):
                 pixels=bytes(pixels);address=ctypes.cast(ctypes.c_char_p(pixels),ctypes.c_void_p).value
-        config=(width,height,bitrate,backend,repr(regions))
-        if config!=self.config:self.rows={};self.config=config;reset=True
-        resets=set(range(8)) if reset is True else set(reset or [])
+        if reset is True:resets=set(range(8))
+        elif reset is False or reset is None:resets=set()
+        elif isinstance(reset,(list,tuple,set,frozenset)):resets=set(reset)
+        else:raise ValueError('stripe reset')
         if any(type(i) is not int or i<0 or i>=8 for i in resets):raise ValueError('stripe reset')
+        config=(width,height,bitrate,backend,repr(regions))
+        if config!=self.config:self.rows={};self.config=config;resets=set(range(8))
         output=[]
         def encode_row(item):
             row,(y,h)=item

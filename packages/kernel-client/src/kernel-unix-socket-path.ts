@@ -14,7 +14,12 @@ export function defaultKernelUnixSocketPath(
   configRoot = kernelSocketConfigRoot(),
   uid = process.geteuid?.(),
 ): string {
-  if (uid === undefined) throw new Error("Kernel Unix access requires a Unix OS user")
+  if (typeof uid !== "number" || !Number.isSafeInteger(uid) || uid < 0) {
+    throw new Error("Kernel Unix access requires a Unix OS user")
+  }
+  if (typeof kernelId !== "string" || !kernelId.trim() || kernelId.includes("\0")) {
+    throw new Error("Kernel Unix access requires a valid kernel id")
+  }
   const hash = createHash("sha256").update("chariox-unix-socket-v1\0")
     .update(resolve(configRoot)).update("\0").update(kernelId).digest("hex")
   return `/tmp/chariox-${uid}/${hash}.sock`

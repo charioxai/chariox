@@ -98,10 +98,7 @@ pub(crate) enum ValidationCommand {
         now_ms: u64,
     },
     /// Single use: approved and unexpired for exactly this binding.
-    #[allow(
-        dead_code,
-        reason = "Keep the existing typed writer operation or receipt payload for API and regression compatibility"
-    )]
+    #[cfg(test)]
     Consume {
         receipt: EffectReceipt,
         now_ms: u64,
@@ -273,7 +270,7 @@ impl DurableKernelStateStore {
             .lock_connection("durable_state.app_validations_pending")
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
         let mut statement = connection
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM (
                    SELECT *, row_number() OVER (
                      PARTITION BY owner_id, installation_id ORDER BY updated_ms, operation_id) AS rank
@@ -389,6 +386,7 @@ fn apply(
                 .map_err(storage)?;
             None
         }
+        #[cfg(test)]
         ValidationCommand::Consume { receipt, now_ms } => {
             receipt.consume_in(&transaction, now_ms)?;
             load(&transaction, &receipt.operation_id).map_err(storage)?

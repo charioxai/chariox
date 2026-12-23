@@ -31,6 +31,8 @@ export async function readHiddenInput(options: HiddenInputOptions): Promise<stri
     let value: string[] = []
     let escape = ""
     let pasting = false
+    let pasteEnabled = false
+    let promptWritten = false
     let settled = false
 
     const finish = (error?: Error) => {
@@ -52,11 +54,13 @@ export async function readHiddenInput(options: HiddenInputOptions): Promise<stri
         for (const handler of handlers) input.on(event, handler as (...args: any[]) => void)
       }
       if (!wasPaused) input.resume()
-      try {
-        options.renderMask?.("")
-        if (options.manageBracketedPaste) output.write("\x1b[?2004l")
-        if (options.prompt !== undefined) output.write("\n")
-      } catch { error ??= new Error("hidden input display failed") }
+      try { options.renderMask?.("") } catch { error ??= new Error("hidden input display failed") }
+      if (pasteEnabled) {
+        try { output.write("\x1b[?2004l") } catch { error ??= new Error("hidden input display failed") }
+      }
+      if (promptWritten) {
+        try { output.write("\n") } catch { error ??= new Error("hidden input display failed") }
+      }
       if (error) reject(error)
       else resolve(result)
     }
@@ -85,7 +89,7 @@ export async function readHiddenInput(options: HiddenInputOptions): Promise<stri
           if (!pasting && (char === "\r" || char === "\n")) { finish(); return }
           if (!pasting && (char === "\x7f" || char === "\b")) value.pop()
           else if (!pasting && char === "\x15") value = []
-          else if (char >= " " && char !== "\x7f") value.push(char)
+          else if (char >= " " && char !== "\x7f" && !(char >= "\x80" && char <= "\x9f")) value.push(char)
           else if (pasting && (char === "\r" || char === "\n" || char === "\t")) value.push(char)
         }
         options.renderMask?.("•".repeat(Math.min(value.length, 64)))
@@ -103,8 +107,14 @@ export async function readHiddenInput(options: HiddenInputOptions): Promise<stri
       output.on("error", onError)
       signal?.addEventListener("abort", onAbort, { once: true })
       options.renderMask?.("")
-      if (options.manageBracketedPaste) output.write("\x1b[?2004h")
-      if (options.prompt !== undefined) output.write(options.prompt)
+      if (options.manageBracketedPaste) {
+        output.write("\x1b[?2004h")
+        pasteEnabled = true
+      }
+      if (options.prompt !== undefined) {
+        output.write(options.prompt)
+        promptWritten = true
+      }
       input.resume()
     } catch { finish(new Error("hidden input could not start")) }
   })

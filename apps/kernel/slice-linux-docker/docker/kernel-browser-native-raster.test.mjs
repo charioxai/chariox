@@ -49,3 +49,30 @@ test('MD-DISPLAY-04 native tiles preserve exact RGB without materializing a full
  const changed=(127-tile.x)*4;
  assert.deepEqual([...decoded.pixels.subarray(changed,changed+4)],[9,8,7,255]);
 });
+
+test('MD-DISPLAY NativePipe rejects non-object JSON headers and resets state before frame callback', async () => {
+ const { NativePipe } = await import('./kernel-browser-native-pipe.mjs');
+ const packet = (headerJson, payload) => {
+  const hdr = Buffer.from(headerJson);
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(hdr.length, 0);
+  return Buffer.concat([len, hdr, payload]);
+ };
+
+ for (const bad of ['null', '123', '[]', '"str"']) {
+  const pipe = new NativePipe(() => {}, () => {});
+  assert.throws(() => pipe.push(packet(bad, Buffer.alloc(0))), /native header bound/);
+ }
+
+ // If frame() throws once, NativePipe must already have reset to length stage so subsequent frames do not loop or replay stale state.
+ let calls = 0;
+ const seen = [];
+ const pipe = new NativePipe(() => {}, (header, payload) => {
+  calls++;
+  if (calls === 1) throw new Error('transient frame failure');
+  seen.push([header.serial, payload.length]);
+ });
+ assert.throws(() => pipe.push(packet(JSON.stringify({ length: 4, serial: 1 }), Buffer.alloc(4, 1))), /transient frame failure/);
+ pipe.push(packet(JSON.stringify({ length: 4, serial: 2 }), Buffer.alloc(4, 2)));
+ assert.deepEqual(seen, [[2, 4]]);
+});

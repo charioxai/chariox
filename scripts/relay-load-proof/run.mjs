@@ -1,12 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-09 / MP-10 / MP-11: relay load proof. A throwaway local relay and two dev kernels; the client
 // kernel reaches the relay through a shaped link while it downloads a large file from the serving kernel
 // with `chariox files get` through the kernel gateway. While the transfer runs, small probes measure what
 // else on that link stays responsive. Never the live relay or a live kernel: every process and home is
 // created here and removed at the end. Credentials are generated for this run and never written out.
 //   node run.mjs --kernel-binary K --relay-binary R --label base --profile 8m --variant single,three,stalled
+import { relayTestIssuer } from "../lib/relay-test-issuer.mjs"
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { createHmac, createHash, randomBytes, randomFillSync, randomUUID } from "node:crypto"
+import { createHash, randomBytes, randomFillSync, randomUUID } from "node:crypto"
 import { closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { createServer } from "node:net"
 import { dirname, join, resolve } from "node:path"
@@ -80,12 +82,10 @@ async function runVariant(variant) {
   mkdirSync(evidence, { recursive: true })
   const root = mkdtempSync(join(stateRoot, "proof-"))
   const children = [], clients = []
-  const secret = randomBytes(32).toString("base64url"), issuer = `relay-proof-${randomUUID()}`
+  const testIssuer = relayTestIssuer(), issuer = `relay-proof-${randomUUID()}`
   const token = (subject, kind, actions) => {
-    const head = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")
-    const body = Buffer.from(JSON.stringify({ iss: issuer, sub: subject, subject_kind: kind, realm_id: issuer, allowed_actions: actions,
-      allowed_targets: null, iat: Math.floor(Date.now() / 1000) - 1, exp: Math.floor(Date.now() / 1000) + 7200, jti: randomUUID(), user_id: "local" })).toString("base64url")
-    return `${head}.${body}.${createHmac("sha256", secret).update(`${head}.${body}`).digest("base64url")}`
+    return testIssuer.sign({ iss: issuer, sub: subject, subject_kind: kind, realm_id: issuer, allowed_actions: actions,
+      allowed_targets: null, iat: Math.floor(Date.now() / 1000) - 1, exp: Math.floor(Date.now() / 1000) + 7200, jti: randomUUID(), user_id: "local" })
   }
   const baseEnv = { PATH: process.env.PATH, NODE_OPTIONS: "--max-old-space-size=3072", IS_SANDBOX: "1", SHELL: "/bin/bash",
     // Opt-in per-stage packet timing (MP-10-PACKET-TIMING lines in the kernel and relay logs), joined by ciphertext digest.
@@ -173,7 +173,7 @@ async function runVariant(variant) {
     const relayPort = await freePort()
     mkdirSync(join(root, "relay"), { mode: 0o700 })
     const relay = start(relayBinary, [], { HOME: root, CHARIOX_HOME: join(root, "relay"), CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort),
-      CHARIOX_RELAY_SCOPED_ISSUER: issuer, CHARIOX_RELAY_SCOPED_HMAC_SECRET: secret }, "relay")
+      CHARIOX_RELAY_SCOPED_ISSUER: issuer, ...testIssuer.env }, "relay")
     await until(async () => { try { const s = await import("node:net").then(n => new Promise(ok => { const c = n.connect(relayPort, "127.0.0.1"); c.on("connect", () => { c.destroy(); ok(true) }); c.on("error", () => ok(false)) })); return s } catch { return false } }, "relay listening")
     // The client kernel reaches the relay through the shaped link; the serving kernel is next to the relay.
     const proxyLog = openSync(join(evidence, "proxy.log"), "a", 0o600)

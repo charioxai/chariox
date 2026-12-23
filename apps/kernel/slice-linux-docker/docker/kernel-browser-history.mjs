@@ -213,8 +213,11 @@ export class TabHistoryRegistry {
     if (!eff) return { can_go_back: null, can_go_forward: null, changed: false };
 
     if (eff.shouldReset && connection && sessionId && entry.resetSentUpToId !== entry.trimmedBeforeId) {
-      entry.resetSentUpToId = entry.trimmedBeforeId;
-      connection.send("Page.resetNavigationHistory", {}, sessionId).catch(() => {});
+      const sentId = entry.trimmedBeforeId;
+      entry.resetSentUpToId = sentId;
+      connection.send("Page.resetNavigationHistory", {}, sessionId).catch(() => {
+        if (this.tabs.get(tabId) === entry && entry.resetSentUpToId === sentId) entry.resetSentUpToId = null;
+      });
     }
 
     if (!eff.syntheticOnly) {
@@ -294,7 +297,13 @@ export class TabHistoryRegistry {
     };
 
     const sameUrl = eff.currentRaw?.url === nextUrl;
+    const step = { priorMaxEntryId, url: nextUrl, sameUrl };
     let committed = false;
+    const restore = () => {
+      if (committed && this.tabs.get(tabId) === entry && entry.pendingStep === step) {
+        Object.assign(entry, rollback);
+      }
+    };
     try {
       const result = await sendInput("Page.navigate", { url: nextUrl }, () => {
         committed = true;
@@ -304,20 +313,21 @@ export class TabHistoryRegistry {
         entry.isolatedEntryId = null;
         entry.resetSentUpToId = null;
         entry.anchorEntryId = null;
-        entry.pendingStep = { priorMaxEntryId, url: nextUrl, sameUrl };
+        entry.pendingStep = step;
         entry.trimInitialBlank = false;
         entry.pendingInitialUrl = nextUrl;
         entry.live = null;
       });
       if (result?.isDownload || result?.errorText === "net::ERR_ABORTED") {
-        if (committed) Object.assign(entry, rollback);
+        restore();
       } else if (typeof result?.errorText === "string" && result.errorText) {
-        if (committed && !await navigationCommitted(connection, sessionId, priorMaxEntryId, result.loaderId)) {
-          Object.assign(entry, rollback);
+        if (committed && this.tabs.get(tabId) === entry && entry.pendingStep === step
+            && !await navigationCommitted(connection, sessionId, priorMaxEntryId, result.loaderId)) {
+          restore();
         }
       }
     } catch (error) {
-      if (committed) Object.assign(entry, rollback);
+      restore();
       throw error;
     }
   }

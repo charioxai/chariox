@@ -174,9 +174,11 @@ export function sessionHistoryOutlineTurnDisplayId(
   turnIndex: number,
 ): number {
   const promptIndex = sessionHistoryPageEntryIndex(turn.user_prompt)
-  return Number.isFinite(promptIndex) && promptIndex < Number.MAX_SAFE_INTEGER
-    ? promptIndex + 1
-    : turnIndex + 1
+  if (Number.isFinite(promptIndex) && promptIndex < Number.MAX_SAFE_INTEGER) {
+    return promptIndex + 1
+  }
+  const safeTurnIndex = Number.isFinite(turnIndex) ? Math.max(0, Math.trunc(turnIndex)) : 0
+  return safeTurnIndex + 1
 }
 
 export function sessionHistoryOutlineTurnKey(
@@ -244,7 +246,7 @@ export function sessionHistoryCursorForVisibleAgent(
   outline: SessionHistoryOutline,
   visibleAgentId: string | null,
 ): SessionHistoryCursorSelection {
-  if (!visibleAgentId) {
+  if (!visibleAgentId || !Array.isArray(outline?.agents)) {
     return null
   }
   const cursor = outline.agents.find((agent) => agent.agent_id === visibleAgentId)?.next_cursor
@@ -277,7 +279,12 @@ export function sessionHistoryOutlineBlobDisplay(
     try {
       const snapshot = JSON.parse(preview) as Record<string, unknown>
       if (snapshot && typeof snapshot === "object" && !Array.isArray(snapshot)) {
-        const display = formatToolDisplay({ ...snapshot, id: String(snapshot.id ?? snapshot.call_id ?? "") })
+        const toolId = typeof snapshot.id === "string"
+          ? snapshot.id
+          : typeof snapshot.call_id === "string"
+            ? snapshot.call_id
+            : ""
+        const display = formatToolDisplay({ ...snapshot, id: toolId })
         return { title: display.title, summary: display.summary || blob.summary, icon: display.icon }
       }
     } catch {
@@ -295,7 +302,11 @@ export function sessionHistoryOutlineBlobToolId(
     return null
   }
   try {
-    const id = (JSON.parse(blob.preview) as { id?: unknown }).id
+    const parsed = JSON.parse(blob.preview) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null
+    }
+    const id = (parsed as { id?: unknown }).id
     return typeof id === "string" && id ? id : null
   } catch {
     return null
@@ -311,11 +322,21 @@ export const SESSION_HISTORY_PREFETCH_BLOB_LIMIT = 64
 export function sessionHistoryOutlinePrefetchBlobIds(
   agent: { readonly turns: readonly (SessionHistoryOutlineTurnLike & { readonly blobs: readonly Pick<SessionHistoryOutlineBlob, "blob_id" | "kind" | "steering">[] })[] },
 ): string[] {
+  if (!Array.isArray(agent?.turns)) {
+    return []
+  }
   const turns = orderedSessionHistoryOutlineTurns(agent.turns).reverse()
-  const ids = new Set((turns[0]?.blobs ?? []).filter((blob) => blob.kind !== "user_prompt" || blob.steering).map((blob) => blob.blob_id))
+  const latestBlobs: readonly Pick<SessionHistoryOutlineBlob, "blob_id" | "kind" | "steering">[] =
+    Array.isArray(turns[0]?.blobs) ? turns[0].blobs : []
+  const ids = new Set<string>(
+    latestBlobs
+      .filter((blob) => (blob.kind !== "user_prompt" || blob.steering) && typeof blob.blob_id === "string" && blob.blob_id.length > 0)
+      .map((blob) => blob.blob_id),
+  )
   for (const turn of turns) {
+    if (!Array.isArray(turn.blobs)) continue
     for (const blob of turn.blobs) {
-      if (blob.kind === "provider_output" || blob.steering) {
+      if ((blob.kind === "provider_output" || blob.steering) && typeof blob.blob_id === "string" && blob.blob_id.length > 0) {
         ids.add(blob.blob_id)
       }
     }

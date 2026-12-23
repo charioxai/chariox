@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Relay socket connection lifecycle and heartbeat loop.
 
 use std::future::Future;
@@ -157,18 +159,18 @@ struct StaticRelayConfig {
     relay_token: String,
 }
 
-const CLOUD_RELAY_TOKEN_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOUD_RELAY_TOKEN_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 const _: () = assert!(
     crate::runtime::cloud_api_client::CLOUD_RELAY_TOKEN_REQUEST_TIMEOUT.as_millis()
         < CLOUD_RELAY_TOKEN_REFRESH_TIMEOUT.as_millis()
 );
 const CLOUD_RELAY_PRESENCE_JITTER_SPREAD_MS: u64 = 5_000;
 const RELAY_RECEIPT_STALL_LIMIT: Duration = Duration::from_secs(30);
-// The relay pings every 30 seconds, even while the kernel sends heartbeats.
-const RELAY_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+// The relay pings every 15 seconds; 55 s tolerates two consecutive lost/delayed pings on lossy LTE.
+const RELAY_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(55);
 const RELAY_RECONNECT_BASE_DELAY_MS: u64 = 500;
-const RELAY_RECONNECT_MAX_DELAY_MS: u64 = 1_000;
-const RELAY_RECONNECT_JITTER_SPREAD_MS: u64 = 500;
+const RELAY_RECONNECT_MAX_DELAY_MS: u64 = 15_000;
+const RELAY_RECONNECT_JITTER_SPREAD_MS: u64 = 1_000;
 const CLOUD_TOKEN_REFRESH_RETRY_BASE_DELAY_MS: u64 = 1_000;
 const CLOUD_TOKEN_REFRESH_RETRY_MAX_DELAY_MS: u64 = 60_000;
 /// A relay link that stayed up this long was healthy; a shorter one keeps the reconnect backoff growing.
@@ -189,6 +191,22 @@ enum CloudRelayRefreshResult {
 
 fn should_refresh_cloud_relay(config: &crate::config::DaemonConfig) -> bool {
     crate::runtime::cloud_relay_control::cloud_relay_transport_selected(config)
+}
+
+/// The grant to renew although it has not run out: one the relay refused or, once per start, one
+/// saved before Cloud sent its direct screen key. A machine that updated with such a grant would
+/// otherwise refuse direct screens until the grant runs out.
+fn grant_to_replace<'a>(
+    refused: Option<&'a RefusedCredentials>,
+    config: &'a crate::config::DaemonConfig,
+    fetch_lease_key: &mut bool,
+) -> Option<&'a str> {
+    if let Some(refused) = refused {
+        return Some(&refused.token);
+    }
+    let saved = config.relay_token.as_deref()?;
+    (std::mem::take(fetch_lease_key) && local_browser::direct_renew::awaits_issuer_key(config))
+        .then_some(saved)
 }
 
 fn missing_relay_config_disposition(
@@ -275,11 +293,12 @@ fn stable_jitter_ms(value: &str, spread_ms: u64) -> u64 {
 }
 
 fn relay_reconnect_delay(daemon_id: &str, attempt: u32) -> Duration {
-    let capped_attempt = attempt.min(4);
+    let capped_attempt = attempt.min(5);
     let backoff_ms = RELAY_RECONNECT_BASE_DELAY_MS.saturating_mul(1_u64 << capped_attempt);
     let bounded_backoff_ms = backoff_ms.min(RELAY_RECONNECT_MAX_DELAY_MS);
+    let jitter_key = format!("{daemon_id}:{attempt}");
     Duration::from_millis(
-        bounded_backoff_ms + stable_jitter_ms(daemon_id, RELAY_RECONNECT_JITTER_SPREAD_MS),
+        bounded_backoff_ms + stable_jitter_ms(&jitter_key, RELAY_RECONNECT_JITTER_SPREAD_MS),
     )
 }
 
@@ -760,7 +779,26 @@ async fn disconnect_relay(
                 "reason": reason,
             }),
         );
-        super::connection_state::set_disconnected(state).await;
+        let _ = super::connection_state::set_disconnected(state).await;
+    }
+}
+
+async fn disconnect_relay_transient(
+    state: &Arc<RwLock<RelayClientState>>,
+    reason: &str,
+    presence: Option<&CloudPresencePublisher>,
+) {
+    if let Some(presence) = presence {
+        publish_transient_offline_and_set_disconnected(presence, state, reason).await;
+    } else {
+        crate::logging::warn_with_fields(
+            "daemon.relay_client",
+            "relay socket disconnected",
+            serde_json::json!({
+                "reason": reason,
+            }),
+        );
+        let _ = super::connection_state::set_disconnected(state).await;
     }
 }
 
@@ -812,12 +850,25 @@ async fn run_daemon_relay_connector_inner(
         shutdown.clone(),
     );
     let _local_ui = local_browser.start_local_ui_from_env().await;
+    if let Some(presence) = presence {
+        local_browser.presence.get_or_init(|| presence.direct());
+        local_browser::signal::start(Arc::clone(&local_browser));
+    }
+    state.write().await.router_weak = Some(Arc::downgrade(&router));
+    if static_relay.is_none() {
+        tokio::spawn(direct_signal::serve(
+            Arc::clone(&router),
+            Arc::clone(&state),
+            shutdown.clone(),
+        ));
+    }
     let mut missing_relay_config_reported = false;
     let mut reconnect_attempt = 0_u32;
     let mut token_refresh_failures = 0_u32;
     let mut refused: Option<RefusedCredentials> = None;
     let mut refused_failures = 0_u32;
     let mut refresh_error: Option<String> = None;
+    let mut fetch_lease_key = true;
     let mut drop_backoff = DropBackoff::default();
     let mut registration_backoff = registration::RefusalBackoff::default();
 
@@ -829,6 +880,8 @@ async fn run_daemon_relay_connector_inner(
         // A wait ended because the machine moved to another network: what failed on the old path
         // says nothing about the new one, so renewal and reconnect start over without delay.
         if path.take_change() {
+            crate::runtime::cloud_api_client::reset_cloud_json_agent();
+            crate::outbound_dial::clear_connected_addresses();
             crate::logging::info_with_fields(
                 "daemon.relay_client",
                 "network path changed; renewing and reconnecting now",
@@ -857,9 +910,11 @@ async fn run_daemon_relay_connector_inner(
             if should_refresh_cloud_relay(&config) {
                 let cloud_refresh_started = Instant::now();
                 match bounded_cloud_relay_refresh(
-                    router.ensure_cloud_relay_connection_replacing(
-                        refused.as_ref().map(|refused| refused.token.as_str()),
-                    ),
+                    router.ensure_cloud_relay_connection_replacing(grant_to_replace(
+                        refused.as_ref(),
+                        &config,
+                        &mut fetch_lease_key,
+                    )),
                     CLOUD_RELAY_TOKEN_REFRESH_TIMEOUT,
                 )
                 .await
@@ -1072,7 +1127,7 @@ async fn run_daemon_relay_connector_inner(
                         "timeout_ms": RELAY_CONNECT_TIMEOUT.as_millis(),
                     }),
                 );
-                disconnect_relay(&state, "relay connect timed out", presence).await;
+                disconnect_relay_transient(&state, "relay connect timed out", presence).await;
                 let daemon_id = router.relay_daemon_id();
                 let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
                 record_relay_reconnect(&router, &relay_url, "relay connect timed out", delay);
@@ -1200,6 +1255,16 @@ async fn run_daemon_relay_connector_inner(
                     Some(Err(reason)) => {
                         writer_task.abort();
                         drop(reader_task);
+                        if registration::is_transient_registration_disconnect(&reason) {
+                            disconnect_relay_transient(&state, &reason, presence).await;
+                            let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
+                            record_relay_reconnect(&router, &relay_url, &reason, delay);
+                            reconnect_attempt = reconnect_attempt.saturating_add(1);
+                            if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
+                                break 'connector;
+                            }
+                            continue;
+                        }
                         let token_refused = relay_refused_token(&reason);
                         if token_refused {
                             refused =
@@ -1211,16 +1276,13 @@ async fn run_daemon_relay_connector_inner(
                         if let Some(presence) = presence.filter(|_| changed) {
                             presence.publish(false, "relay registration refused");
                         }
-                        if !token_refused
-                            && wait_for_reconnect_delay(shutdown, &mut path, delay).await
-                        {
+                        if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
                             break 'connector;
                         }
                         continue;
                     }
                     Some(Ok(())) => {
                         registration_backoff = registration::RefusalBackoff::default();
-                        state.write().await.router_weak = Some(Arc::downgrade(&router));
                         local_browser.warm_direct_endpoint(relay_url.clone());
                     }
                 }
@@ -1229,7 +1291,7 @@ async fn run_daemon_relay_connector_inner(
                         Ok(count) => count,
                         Err(error) => {
                             writer_task.abort();
-                            disconnect_relay(&state, &error, presence).await;
+                            disconnect_relay_transient(&state, &error, presence).await;
                             let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
                             record_relay_reconnect(&router, &relay_url, &error, delay);
                             reconnect_attempt = reconnect_attempt.saturating_add(1);
@@ -1362,7 +1424,7 @@ async fn run_daemon_relay_connector_inner(
                                     payload_tasks.shutdown().await;
                                     abort_subscription_tasks(&router, &subscription_tasks).await;
                                     writer_task.abort();
-                                    disconnect_relay(&state, "relay receipt writer stalled", presence).await;
+                                    disconnect_relay_transient(&state, "relay receipt writer stalled", presence).await;
                                     break Ok("relay receipt writer stalled");
                                 }
                             }
@@ -1397,7 +1459,7 @@ async fn run_daemon_relay_connector_inner(
                             payload_tasks.shutdown().await;
                             abort_subscription_tasks(&router, &subscription_tasks).await;
                             writer_task.abort();
-                            disconnect_relay(&state, reason, presence).await;
+                            disconnect_relay_transient(&state, reason, presence).await;
                             break Ok(reason);
                         }
                         handled = payload_tasks.next(), if !payload_tasks.is_empty() => {
@@ -1420,7 +1482,7 @@ async fn run_daemon_relay_connector_inner(
                             payload_tasks.shutdown().await;
                             abort_subscription_tasks(&router, &subscription_tasks).await;
                             writer_task.abort();
-                            disconnect_relay(&state, reason, presence).await;
+                            disconnect_relay_transient(&state, reason, presence).await;
                             break Ok(reason);
                         }
                         moved = path.next_change(), if path.alive() => {
@@ -1428,6 +1490,8 @@ async fn run_daemon_relay_connector_inner(
                             // address would only end at the read timeout; replace it now. A change that
                             // leaves this socket's address in place is no reason to reconnect.
                             if moved && socket_local.is_some_and(|local| path.current().moved_away_from(local)) {
+                                crate::runtime::cloud_api_client::reset_cloud_json_agent();
+                                crate::outbound_dial::clear_connected_addresses();
                                 crate::logging::info_with_fields(
                                     "daemon.relay_client",
                                     "relay socket left the network path; reconnecting now",
@@ -1438,7 +1502,7 @@ async fn run_daemon_relay_connector_inner(
                                 payload_tasks.shutdown().await;
                                 abort_subscription_tasks(&router, &subscription_tasks).await;
                                 writer_task.abort();
-                                disconnect_relay(&state, NETWORK_PATH_CHANGED, presence).await;
+                                disconnect_relay_transient(&state, NETWORK_PATH_CHANGED, presence).await;
                                 break Ok(NETWORK_PATH_CHANGED);
                             }
                         }
@@ -1637,7 +1701,7 @@ async fn run_daemon_relay_connector_inner(
                                 payload_tasks.shutdown().await;
                                 abort_subscription_tasks(&router, &subscription_tasks).await;
                                 writer_task.abort();
-                                disconnect_relay(&state, "relay heartbeat send failed", presence).await;
+                                disconnect_relay_transient(&state, "relay heartbeat send failed", presence).await;
                                 break Ok("relay heartbeat send failed");
                             }
                             if reauthenticated_heartbeat {
@@ -1691,7 +1755,7 @@ async fn run_daemon_relay_connector_inner(
                         payload_tasks.shutdown().await;
                         abort_subscription_tasks(&router, &subscription_tasks).await;
                         writer_task.abort();
-                        disconnect_relay(&state, &reason, presence).await;
+                        disconnect_relay_transient(&state, &reason, presence).await;
                         "relay payload handling failed"
                     }
                 };
@@ -1740,7 +1804,7 @@ async fn run_daemon_relay_connector_inner(
                         "error": error.to_string(),
                     }),
                 );
-                disconnect_relay(&state, "relay socket connect failed", presence).await;
+                disconnect_relay_transient(&state, "relay socket connect failed", presence).await;
                 let daemon_id = router.relay_daemon_id();
                 let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
                 record_relay_reconnect(&router, &relay_url, "relay socket connect failed", delay);

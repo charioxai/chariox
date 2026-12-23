@@ -15,7 +15,11 @@ impl LongReplyFixture {
         let worktree = crate::test_support::TestWorktree::new("long-reply");
         let config = DaemonConfig::for_tests();
         let harness = LocalRouterTestHarness::with_config(config.clone());
-        let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+        let LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } = harness
             .dispatch(LocalDaemonRequest::CreateSession(
                 worktree.session_request(),
             ))

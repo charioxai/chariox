@@ -8,11 +8,26 @@ export type ProviderAccountCapacity = {
 }
 
 const PROVIDER_USAGE_STALE_AFTER_MS = 24 * 60 * 60 * 1000
+const MAX_DATE_MS = 8.64e15
+
+function isValidDateMs(ms: unknown): ms is number {
+  return typeof ms === "number" && Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS
+}
+
+function isFreshObservation(observedAtMs: number, nowMs: number): boolean {
+  return Number.isFinite(observedAtMs)
+    && Number.isFinite(nowMs)
+    && nowMs - observedAtMs <= PROVIDER_USAGE_STALE_AFTER_MS
+}
 
 function meterCurrentlyExhausted(meter: ProviderAccountUsageMeter, nowMs: number): boolean {
-  return nowMs - meter.observed_at_ms <= PROVIDER_USAGE_STALE_AFTER_MS
+  return isFreshObservation(meter.observed_at_ms, nowMs)
     && meter.state === "exhausted"
-    && (meter.resets_at_ms == null || meter.resets_at_ms > nowMs)
+    && (meter.resets_at_ms == null || !isValidDateMs(meter.resets_at_ms) || meter.resets_at_ms > nowMs)
+}
+
+function providerUsesCreditFallback(provider: string): boolean {
+  return provider !== "opencode"
 }
 
 export function providerAccountCapacity(
@@ -29,17 +44,15 @@ export function providerAccountCapacity(
   }
   const meters = usage.meters ?? []
   const isFresh = (meter: ProviderAccountUsageMeter): boolean => (
-    nowMs - meter.observed_at_ms <= PROVIDER_USAGE_STALE_AFTER_MS
+    isFreshObservation(meter.observed_at_ms, nowMs)
   )
   const currentlyExhausted = (meter: ProviderAccountUsageMeter): boolean => meterCurrentlyExhausted(meter, nowMs)
-  const provider = profile.provider === "claude-headless" || profile.provider === "claude-p"
-    ? "claude"
-    : profile.provider
+  const provider = profile.provider
   const selectedOpenCodeService = provider === "opencode" ? openCodeServiceFromModel(model) : null
   const relevantMeters = providerAccountModelMeters(profile, model)
   const freshRelevantMeters = relevantMeters.filter(isFresh)
   const exhausted = freshRelevantMeters.filter(currentlyExhausted)
-  if (provider === "codex" || provider === "claude") {
+  if (providerUsesCreditFallback(provider)) {
     const exhaustedUsage = exhausted.filter((meter) => meter.kind !== "credit_balance" && meter.kind !== "spend_limit")
     const creditCapacity = meters.filter((meter) => (
       meter.kind === "credit_balance" || meter.kind === "spend_limit"
@@ -144,21 +157,22 @@ export function providerAccountCapacityResetLabel(profile: ProviderAccountProfil
 
 /**
  * First scheduled instant an exhausted account is admitted again, from the same
- * condition as providerAccountCapacity: Codex/Claude reopen when every exhausted
- * allowance window resets or any credit/spend meter resets; other providers when
- * every exhausted meter resets. Null when nothing is scheduled.
+ * condition as providerAccountCapacity: first-party providers reopen when every
+ * exhausted allowance window resets or any credit/spend meter resets; multi-service
+ * hosts when every exhausted meter resets. Null when nothing is scheduled.
  */
 function providerAccountRecoveryMs(profile: ProviderAccountProfile, nowMs: number, model?: string | null): number | null {
   if (providerAccountCapacity(profile, nowMs, model).state !== "exhausted") return null
   // A group reopens when every exhausted meter has reset; one without a scheduled reset keeps it closed.
   const reopens = (meters: readonly ProviderAccountUsageMeter[]): number | null => {
     const live = meters.filter(meter => meterCurrentlyExhausted(meter, nowMs))
-    return live.length && live.every(meter => meter.resets_at_ms != null) ? Math.max(...live.map(meter => meter.resets_at_ms!)) : null
+    return live.length && live.every(meter => isValidDateMs(meter.resets_at_ms))
+      ? Math.max(...live.map(meter => meter.resets_at_ms as number))
+      : null
   }
   const isCredit = (meter: ProviderAccountUsageMeter): boolean => meter.kind === "credit_balance" || meter.kind === "spend_limit"
   const modelMeters = providerAccountModelMeters(profile, model)
-  const family = profile.provider.startsWith("claude") ? "claude" : profile.provider
-  if (family !== "codex" && family !== "claude") return reopens(modelMeters)
+  if (!providerUsesCreditFallback(profile.provider)) return reopens(modelMeters)
   const credits = (profile.usage?.meters ?? []).filter(isCredit)
   const options = [reopens(modelMeters.filter(meter => !isCredit(meter))), ...credits.map(meter => reopens([meter]))]
     .filter((reset): reset is number => reset !== null)
@@ -167,17 +181,19 @@ function providerAccountRecoveryMs(profile: ProviderAccountProfile, nowMs: numbe
 
 function providerAccountModelMeters(profile: ProviderAccountProfile, model?: string | null) {
   const meters = profile.usage?.meters ?? []
-  const family = profile.provider.startsWith("claude") ? "claude" : profile.provider
-  const selectedOpenCodeService = family === "opencode" ? openCodeServiceFromModel(model) : null
-  const codexModel = model?.trim().replace(/^codex\//, "")
-  return family === "opencode" && selectedOpenCodeService
-    ? meters.filter((meter) => openCodeMeterService(meter) === selectedOpenCodeService)
-    : family === "opencode"
-      ? meters.filter((meter) => openCodeMeterService(meter) == null)
-      : family === "codex" ? meters.filter((meter) => {
-        if (!codexModel || codexModel === "default" || !meter.meter_id.startsWith("rolling/")) return true
-        const bucket = meter.meter_id.split("/").at(-1)
-        if (bucket !== "codex" && bucket !== "codex_bengalfox") return true
-        return bucket === (codexModel === "gpt-5.3-codex-spark" ? "codex_bengalfox" : "codex")
-      }) : meters
+  const provider = profile.provider
+  const selectedOpenCodeService = provider === "opencode" ? openCodeServiceFromModel(model) : null
+  if (provider === "opencode") {
+    return selectedOpenCodeService
+      ? meters.filter((meter) => openCodeMeterService(meter) === selectedOpenCodeService)
+      : meters.filter((meter) => openCodeMeterService(meter) == null)
+  }
+  const leafModel = model?.trim().split("/").at(-1)
+  if (!leafModel || leafModel === "default") return meters
+  return meters.filter((meter) => {
+    if (!meter.meter_id.startsWith("rolling/")) return true
+    const bucket = meter.meter_id.split("/").at(-1)
+    if (bucket !== "codex" && bucket !== "codex_bengalfox") return true
+    return bucket === (leafModel === "gpt-5.3-codex-spark" ? "codex_bengalfox" : "codex")
+  })
 }

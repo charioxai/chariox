@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1011 / relay peer 448: the Room list has its own names on the wire.
 use super::*;
 use crate::transport::kernel_protocol::{
@@ -11,7 +13,7 @@ fn room_list_1011_snapshot_and_hash() {
     let bytes = include_bytes!("room-list-1011.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "17e1da2d27f656789833a8c5fe70e88a5e953d69e8b1f3fece1fc4ef85c2c927"
+        "f265514ede870751961074991a53894364ad260d8d293759d5e62a234c33c763"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

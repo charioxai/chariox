@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Run from the repository with CHARIOX_EXEC_{HOME,EVIDENCE,KERNEL,RELAY,CLI} set to absolute paths.
 // Two disposable kernels and a scoped relay, child processes of this script (run it in its own systemd unit).
 // Queue row 635: the answer that carries a one-command kernel terminal's end is lost to a relay drop, and the
@@ -62,7 +63,7 @@ async function restoreLink() {
   await fixture.launch(`relay-again-${++relays}`, fixture.relayBinary, {
     PATH: process.env.PATH, HOME: fixture.home, CHARIOX_HOME: path.join(fixture.home, 'relay'),
     CHARIOX_RELAY_HOST: '127.0.0.1', CHARIOX_RELAY_PORT: String(fixture.ports.relay),
-    CHARIOX_RELAY_SCOPED_ISSUER: fixture.issuer, CHARIOX_RELAY_SCOPED_HMAC_SECRET: fixture.secret,
+    CHARIOX_RELAY_SCOPED_ISSUER: fixture.issuer, ...fixture.testIssuer.env,
   })
   relay = fixture.children.at(-1).child
   for (const name of ['A', 'B']) await until(async () => { try { return (await fixture[name].send({ RelayStatus: null })).RelayStatus.status.connected } catch { return false } }, `kernel ${name} back on the relay`, 120_000)

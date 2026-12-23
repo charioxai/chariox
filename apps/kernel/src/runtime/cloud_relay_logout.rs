@@ -3,6 +3,7 @@ use std::future::Future;
 use crate::config::PersistedCloudRelayProfile;
 use crate::error::DaemonError;
 use crate::local::LogoutCloudRelayRequest;
+use crate::runtime::cloud_api_client::CloudAcknowledgementOutcome;
 
 pub(super) async fn request_cloud_logout<F, Fut>(
     profile: Option<&PersistedCloudRelayProfile>,
@@ -11,7 +12,7 @@ pub(super) async fn request_cloud_logout<F, Fut>(
 ) -> Result<(), DaemonError>
 where
     F: FnOnce(String, serde_json::Value) -> Fut,
-    Fut: Future<Output = Result<(), DaemonError>>,
+    Fut: Future<Output = Result<CloudAcknowledgementOutcome, DaemonError>>,
 {
     let requires_acknowledgement = request.revoke_client || request.revoke_machine;
     let Some(profile) = profile else {
@@ -27,14 +28,28 @@ where
         if request.revoke_client || request.revoke_machine {
             return Err(logout_error("kernel credentials can unlink only this kernel; manage clients or machines in Cloud"));
         }
-        return post(
+        return match post(
             profile.api_url.clone(),
             serde_json::json!({
                 "kernelCredential": credential, "accountId": profile.account_id,
                 "realmId": profile.realm_id, "kernelId": profile.kernel_id,
             }),
         )
-        .await;
+        .await?
+        {
+            CloudAcknowledgementOutcome::Acknowledged => Ok(()),
+            CloudAcknowledgementOutcome::Unreachable(reason) => {
+                // Row 870: a kernel linked to a Cloud that can no longer be reached must still
+                // drop its local link so it can enroll into another Cloud; the old Cloud cleans
+                // up its record when it next sees the kernel.
+                tracing::warn!(
+                    api_url = %profile.api_url,
+                    reason = %reason,
+                    "Cloud was unreachable during kernel unlink; dropping local Cloud link"
+                );
+                Ok(())
+            }
+        };
     }
     if requires_acknowledgement {
         if missing(profile.cloud_session_token.as_deref()) {
@@ -66,7 +81,10 @@ where
     )
     .await;
     if requires_acknowledgement {
-        acknowledged
+        match acknowledged? {
+            CloudAcknowledgementOutcome::Acknowledged => Ok(()),
+            CloudAcknowledgementOutcome::Unreachable(reason) => Err(logout_error(&reason)),
+        }
     } else {
         Ok(())
     }
@@ -143,7 +161,7 @@ mod tests {
             assert_eq!(body["machineId"], "machine-fixture");
             assert_eq!(body["revokeClient"], true);
             assert_eq!(body["revokeMachine"], true);
-            Ok(())
+            Ok(CloudAcknowledgementOutcome::Acknowledged)
         })
         .await
         .expect("acknowledged revocation can clear locally");
@@ -174,7 +192,7 @@ mod tests {
             |_, _| async {
                 panic!("no Cloud request is needed");
                 #[allow(unreachable_code)]
-                Ok(())
+                Ok(CloudAcknowledgementOutcome::Acknowledged)
             },
         )
         .await
@@ -196,7 +214,7 @@ mod tests {
             assert!(request_cloud_logout(None, &request, |_, _| async {
                 panic!("missing profile cannot be sent to Cloud");
                 #[allow(unreachable_code)]
-                Ok(())
+                Ok(CloudAcknowledgementOutcome::Acknowledged)
             })
             .await
             .is_err());
@@ -216,7 +234,7 @@ mod tests {
                 request_cloud_logout(Some(&profile), &request, |_, _| async {
                     panic!("missing session cannot be sent to Cloud");
                     #[allow(unreachable_code)]
-                    Ok(())
+                    Ok(CloudAcknowledgementOutcome::Acknowledged)
                 })
                 .await
                 .is_err()
@@ -242,7 +260,7 @@ mod tests {
                     request_cloud_logout(Some(&profile), &request, |_, _| async {
                         panic!("missing requested identity cannot be sent to Cloud");
                         #[allow(unreachable_code)]
-                        Ok(())
+                        Ok(CloudAcknowledgementOutcome::Acknowledged)
                     })
                     .await
                     .is_err()
@@ -259,9 +277,29 @@ mod tests {
             revoke_client: false,
             revoke_machine: true,
         };
-        request_cloud_logout(Some(&profile), &request, |_, _| async { Ok(()) })
+        request_cloud_logout(Some(&profile), &request, |_, _| async {
+            Ok(CloudAcknowledgementOutcome::Acknowledged)
+        })
+        .await
+        .expect("only the requested identity is required");
+    }
+
+    #[tokio::test]
+    async fn explicit_revocation_fails_when_cloud_is_unreachable() {
+        let profile = profile();
+        let request = LogoutCloudRelayRequest {
+            revoke_client: false,
+            revoke_machine: true,
+        };
+        assert!(
+            request_cloud_logout(Some(&profile), &request, |_, _| async {
+                Ok(CloudAcknowledgementOutcome::Unreachable(
+                    "Connection Failed: tls".into(),
+                ))
+            })
             .await
-            .expect("only the requested identity is required");
+            .is_err()
+        );
     }
 }
 
@@ -283,14 +321,16 @@ mod kernel_unlink_tests {
             request_cloud_logout(Some(&profile), &request, |_, body| async move {
                 assert_eq!(body["kernelId"], "kernel-a");
                 assert!(body.get("machineCredential").is_none());
-                Err(logout_error("offline"))
+                Err(logout_error("Cloud rejected unlink"))
             })
             .await
             .is_err()
         );
-        request_cloud_logout(Some(&profile), &request, |_, _| async { Ok(()) })
-            .await
-            .unwrap();
+        request_cloud_logout(Some(&profile), &request, |_, _| async {
+            Ok(CloudAcknowledgementOutcome::Acknowledged)
+        })
+        .await
+        .unwrap();
         assert!(request_cloud_logout(
             Some(&profile),
             &LogoutCloudRelayRequest {
@@ -301,5 +341,28 @@ mod kernel_unlink_tests {
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn kernel_unlink_forgets_local_link_when_cloud_is_unreachable() {
+        let profile = PersistedCloudRelayProfile {
+            api_url: "https://dead-cloud.example.invalid".into(),
+            kernel_id: Some("kernel-a".into()),
+            kernel_credential: Some("synthetic-kernel-grant".into()),
+            ..Default::default()
+        };
+        let request = LogoutCloudRelayRequest {
+            revoke_client: false,
+            revoke_machine: false,
+        };
+        request_cloud_logout(Some(&profile), &request, |api, body| async move {
+            assert_eq!(api, "https://dead-cloud.example.invalid");
+            assert_eq!(body["kernelId"], "kernel-a");
+            Ok(CloudAcknowledgementOutcome::Unreachable(
+                "Connection Failed: tls".into(),
+            ))
+        })
+        .await
+        .expect("unreachable old Cloud must allow local forget");
     }
 }

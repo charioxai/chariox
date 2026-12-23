@@ -4,6 +4,7 @@
 //!
 //! Protocol-agnostic: no IMAP, SMTP, MIME, or other application protocol logic
 //! lives here. Apps speak their own protocols over the brokered socket.
+mod calendar;
 pub(crate) mod dns;
 pub(crate) mod fence;
 pub(crate) mod policy;
@@ -405,6 +406,8 @@ impl AppTcpBroker {
             "dns.resolve_txt" => self.handle_dns_txt(&policy, request.params).await,
             "tcp.connect" => self.handle_connect(&policy, request.params).await,
             "tcp.upgrade_tls" => self.handle_upgrade_tls(&policy, request.params).await,
+            "tcp.calendar_accounts" => Ok(json!(self.calendar_accounts().await?)),
+            "tcp.disconnect_calendar" => self.disconnect_calendar(request.params).await,
             "tcp.bind_account" => self.handle_bind_account(request.params).await,
             "tcp.write" => self.handle_write(request.params).await,
             "tcp.read" => self.handle_read(request.params, request.cancellation).await,
@@ -633,6 +636,8 @@ impl AppTcpBroker {
             username: Option<String>,
             #[serde(default)]
             expected_binding_id: Option<String>,
+            #[serde(default)]
+            calendar: bool,
         }
         let params: Params = parse_params(params)?;
         let stream = self.get_stream(&params.stream_id)?;
@@ -645,21 +650,28 @@ impl AppTcpBroker {
             ));
         }
 
+        let source = if params.calendar {
+            self.calendar_source(
+                &params.account_label,
+                params.expected_binding_id.as_deref(),
+                &stream.peer_host,
+                stream.peer_port,
+            )
+            .await?
+        } else {
+            self.inner.installation.clone()
+        };
+
         // Register the live stream BEFORE reading the binding or Vault so any
         // concurrent RevokeAppAccount / GrantAppAccount fences this stream
         // instead of racing past between lookup and registration.
-        register_account_stream(
-            &self.inner.owner,
-            &self.inner.installation,
-            &params.account_label,
-            &stream,
-        );
+        register_account_stream(&self.inner.owner, &source, &params.account_label, &stream);
 
         // Verify exact (peer_host, peer_port) match and optional expected_binding_id
         // against active GrantAppAccount BEFORE reading Vault.
         let store = self.inner.store.clone();
         let owner = self.inner.owner.clone();
-        let installation = self.inner.installation.clone();
+        let installation = source.clone();
         let label = params.account_label.clone();
         let binding: AccountBinding =
             tokio::task::spawn_blocking(move || store.app_account(&owner, &installation, &label))
@@ -689,7 +701,9 @@ impl AppTcpBroker {
             }
         }
 
-        if !binding.matches_tcp_endpoint(&stream.peer_host, stream.peer_port) {
+        if !binding.matches_tcp_endpoint(&stream.peer_host, stream.peer_port)
+            || (params.calendar && !calendar::shared(&binding, &stream.peer_host, stream.peer_port))
+        {
             return Err(remote(
                 "ENDPOINT_NOT_BOUND",
                 format!(
@@ -707,7 +721,11 @@ impl AppTcpBroker {
             );
             self.inner
                 .oauth
-                .valid_access_token(&binding.vault_credential_id)
+                .access_for_endpoint(
+                    &binding.vault_credential_id,
+                    &stream.peer_host,
+                    &binding.vault_binding_id,
+                )
                 .await
                 .map_err(|err| {
                     let (code, message) = err.to_tcp_vault_error();
@@ -734,7 +752,7 @@ impl AppTcpBroker {
         // substitution immediately and reject the bind.
         let recheck_store = self.inner.store.clone();
         let recheck_owner = self.inner.owner.clone();
-        let recheck_inst = self.inner.installation.clone();
+        let recheck_inst = source;
         let recheck_label = binding.account.clone();
         let still_active = tokio::task::spawn_blocking(move || {
             recheck_store.app_account(&recheck_owner, &recheck_inst, &recheck_label)
@@ -745,6 +763,7 @@ impl AppTcpBroker {
         .flatten();
         if still_active.as_ref().map(|b| b.vault_binding_id.as_str())
             != Some(binding.vault_binding_id.as_str())
+            || (params.calendar && still_active.as_ref() != Some(&binding))
         {
             stream.fence_account_revocation();
             return Err(remote(

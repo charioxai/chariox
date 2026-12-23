@@ -64,6 +64,9 @@ export function createSessionAttachmentController(deps: SessionAttachmentControl
       }
       deps.applySessionState(latestSession)
       await deps.refreshAgentPanes(latestSession)
+      if (!bindingStillCurrent(binding)) {
+        return null
+      }
       deps.refreshSplitPaneFocusRepaint?.()
       return latestSession
     } catch (error) {
@@ -75,7 +78,9 @@ export function createSessionAttachmentController(deps: SessionAttachmentControl
       })
       if (bindingStillCurrent(binding)) {
         await deps.refreshAgentPanes(deps.sessionState())
-        deps.refreshSplitPaneFocusRepaint?.()
+        if (bindingStillCurrent(binding)) {
+          deps.refreshSplitPaneFocusRepaint?.()
+        }
       }
       return null
     }
@@ -85,6 +90,13 @@ export function createSessionAttachmentController(deps: SessionAttachmentControl
     options: FinalizeAttachedSessionOptions,
   ): Promise<RuntimeSession> => {
     let hydratedSession = options.session
+    const bindingSuperseded = () => {
+      const currentAttachment = deps.attachmentState()
+      if (currentAttachment && currentAttachment.id !== options.attachmentId) {
+        return true
+      }
+      return deps.sessionState().id !== options.sessionId
+    }
 
     try {
       await deps.maybeResize?.(options.sessionId)
@@ -95,6 +107,7 @@ export function createSessionAttachmentController(deps: SessionAttachmentControl
         error: formatError(error),
       })
     }
+    if (bindingSuperseded()) return hydratedSession
 
     try {
       await deps.catchUpAttachedSession?.(options.sessionId, options.attachmentId, hydratedSession)
@@ -105,6 +118,7 @@ export function createSessionAttachmentController(deps: SessionAttachmentControl
         error: formatError(error),
       })
     }
+    if (bindingSuperseded()) return hydratedSession
 
     try {
       hydratedSession = await deps.getSessionState(options.sessionId)
@@ -115,6 +129,7 @@ export function createSessionAttachmentController(deps: SessionAttachmentControl
         error: formatError(error),
       })
     }
+    if (bindingSuperseded()) return hydratedSession
 
     try {
       await deps.refreshAgentPanes(hydratedSession)

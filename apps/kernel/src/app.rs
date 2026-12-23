@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -115,7 +117,8 @@ pub(crate) use provider_output_claude_native::{
 };
 #[cfg(test)]
 pub(crate) use provider_output_claude_native::{
-    finish_claude_workspace_trust_resolution, ProviderOutputClaudeNativeBridge,
+    finish_claude_workspace_trust_resolution, write_claude_hook_context_rejection,
+    write_claude_permission_payload, ProviderOutputClaudeNativeBridge,
 };
 pub(crate) use provider_tool_close::{
     background_calls, ended_background_call_ids, ended_background_provider_tool_rows,
@@ -135,9 +138,11 @@ use crate::durable_state::DurableKernelStateStore;
 use crate::error::DaemonError;
 use crate::execution_lease::{ExecutionLease, LeasedWorkflowTurnBinding};
 use crate::history::{OperationalHistoryStore, SessionHistoryStore};
+#[cfg(test)]
+use crate::provider::OpenCodeProviderCatalog;
 use crate::provider::{
-    OpenCodeProviderCatalog, ProviderProcessInfo, ProviderProcessService,
-    ProviderProcessServiceStore, ProviderRunOperationLanes, RuntimeProviderRun,
+    ProviderProcessInfo, ProviderProcessService, ProviderProcessServiceStore,
+    ProviderRunOperationLanes, RuntimeProviderRun,
 };
 use crate::pty::{PtyManager, PtyOutputSignal};
 use crate::runtime::projection::{
@@ -478,6 +483,7 @@ impl DaemonApp {
                 crate::runtime::kernel_browser_host::KernelBrowserHost::for_database(
                     config.private_runtime_state_root(),
                     &config.durable_state_path(),
+                    config.user_config.browser.h264,
                 )
                 .map_err(|_| DaemonError::InvalidConfig {
                     field: "durable_state_path",
@@ -489,10 +495,11 @@ impl DaemonApp {
                 config.private_runtime_state_root().join("calls"),
             ),
             #[cfg(not(test))]
-            calls: crate::calls::CallService::new_with_mmcli(
+            calls: crate::calls::CallService::for_machine(
                 config.private_runtime_state_root().join("calls"),
                 config.user_config.credential_vault.clone(),
                 dictation.clone(),
+                &crate::device_interface::DeviceRegistry::of_this_machine(),
             ),
             dictation,
             device: Arc::new(crate::device::DeviceServices::new(
@@ -862,6 +869,7 @@ impl DaemonApp {
         self.remote_relay_inventory_projection.clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn update_provider_catalog_projection(&self, catalog: OpenCodeProviderCatalog) {
         self.provider_catalog_projection.update(catalog);
     }

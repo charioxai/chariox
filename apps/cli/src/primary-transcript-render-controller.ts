@@ -86,7 +86,7 @@ export function createPrimaryTranscriptRenderController<
     }
   }
 
-  // Only the mounted waiting-room view defers refreshes; a deferred refresh
+  // Only the mounted room-list view defers refreshes; a deferred refresh
   // runs once the selection ends, never leaving the view stale.
   let selectionViewScrollbox: TScrollbox | undefined
   let rebuildDeferred = false

@@ -9,7 +9,7 @@
 //!    (`darwin-arm64`) from files alone (no subprocesses during checks).
 //! 2. Fetches and Ed25519-verifies the signed latest-release feed (`latest.json` + `latest.sig`,
 //!    `chariox.latest-release.v1`) against `<root>/release-public-pin`.
-//! 3. On explicit user update (`ApplyComponentUpdate`), downloads and verifies the signed
+//! 3. On an explicit `ApplyComponentUpdate`, downloads and verifies the signed
 //!    release bundle (`manifest.json`, `manifest.sig`, `.tar.gz`), extracts safely into
 //!    `<root>/releases/<manifest-sha256>`, verifies `--print-local-daemon-protocol-version` and
 //!    `--handover-format`, atomically flips `<root>/current` + `<root>/install.json` while

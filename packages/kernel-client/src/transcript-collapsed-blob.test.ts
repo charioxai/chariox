@@ -172,3 +172,21 @@ test("collapsed tool blob headline shows the tool kind glyph before the title", 
   assert.match(presentation.headline, /^> \$ Ran pnpm test/)
   assert.match(collapsedTranscriptBlobPresentation({ role: "reasoning", blobTitle: "Thought", blobSummary: "plan" }).headline, /^> Thought/)
 })
+
+test("collapsed transcript blob guards own-property icon/status maps, finite read windows, and single-level todo JSON parsing", () => {
+  const protoIcon = collapsedTranscriptBlobPresentation({ role: "tool", blobTitle: "bash", blobIcon: "toString" })
+  assert.equal(protoIcon.headline, "> bash")
+
+  const protoStatus = describeCollapsedTranscriptBlob({
+    role: "tool",
+    sourceText: '{"id":"t1","tool":"read","status":"toString","input":{"path":"a.ts","offset":1e999,"limit":-1e999}}',
+  })
+  assert.equal(protoStatus.title, "Read a.ts · TOSTRING")
+  assert.equal(protoStatus.summary, "a.ts")
+
+  const doublyEncoded = describeCollapsedTranscriptBlob({
+    role: "tool",
+    sourceText: JSON.stringify({ id: "t2", tool: "todowrite", status: "completed", input: JSON.stringify(JSON.stringify([{ status: "pending" }])) }),
+  })
+  assert.doesNotMatch(doublyEncoded.summary, /remaining of/)
+})

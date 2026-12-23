@@ -38,9 +38,9 @@ pub const DEFAULT_HANGOVER_FRAMES: usize = 15;
 /// Phone-call adaptive VAD onset frames (4 × 20 ms = 80 ms) to ignore line clicks/pops.
 pub const CALL_MIN_SPEECH_FRAMES: usize = 4;
 
-/// Phone-call adaptive VAD hangover frames (38 × 20 ms = 760 ms) so normal inter-word pauses
-/// do not fragment a caller's sentence into short turns.
-pub const CALL_HANGOVER_FRAMES: usize = 38;
+/// Phone-call adaptive VAD hangover frames (30 × 20 ms = 600 ms) so normal inter-word pauses
+/// (up to ~550 ms) do not fragment a caller's sentence while cutting cascade endpoint latency.
+pub const CALL_HANGOVER_FRAMES: usize = 30;
 
 /// Minimum active speech frames inside a phone-call utterance (12 × 20 ms = 240 ms) before
 /// handing the audio to Whisper; shorter bursts (clicks, breaths, line pops) are discarded.
@@ -782,8 +782,8 @@ impl BargeInDetector {
     }
 
     /// Call-tuned adaptive VAD (row 1083): tracks the cellular line noise floor dynamically with
-    /// onset/continuation hysteresis and a 760 ms hangover so quiet speakerphone voices and
-    /// natural inter-word pauses stay intact as one utterance.
+    /// onset/continuation hysteresis and a 600 ms hangover so quiet speakerphone voices and
+    /// natural inter-word pauses stay intact as one utterance without extra endpoint delay.
     pub fn for_phone_call() -> Self {
         Self {
             speech_threshold_dbfs: CALL_ONSET_MIN_DBFS,

@@ -29,10 +29,11 @@ pub enum DeviceArea {
     Notifications,
     /// Phone and machine cameras (PipeWire/libcamera/V4L2 and flash LEDs).
     Camera,
+    Location,
 }
 
 impl DeviceArea {
-    pub const ALL: [DeviceArea; 11] = [
+    pub const ALL: [DeviceArea; 12] = [
         DeviceArea::Network,
         DeviceArea::Bluetooth,
         DeviceArea::Modem,
@@ -44,6 +45,7 @@ impl DeviceArea {
         DeviceArea::Airplane,
         DeviceArea::Notifications,
         DeviceArea::Camera,
+        DeviceArea::Location,
     ];
 }
 
@@ -72,6 +74,7 @@ pub enum DeviceCommand {
     Notifications(NotificationsCommand),
     /// Camera listing, settings, viewfinder, photo/video capture, gallery and agent rules.
     Camera(CameraCommand),
+    Location(LocationCommand),
 }
 
 /// Capturing a photo or short video may wait for sensor warm-up, countdown timer, and encoding.
@@ -86,6 +89,9 @@ pub const WIFI_PASSWORD_WAIT: Duration = Duration::from_secs(90);
 /// BlueZ answers a pairing or a connection only when the device has answered and, for a pairing,
 /// the person has confirmed it: BlueZ gives the person 60 seconds, and the device may answer last.
 pub const BLUETOOTH_LINK_WAIT: Duration = Duration::from_secs(75);
+/// The person answers one pairing card within this time (row 1079). An agent's pairing waits for
+/// one answer before BlueZ is asked at all.
+pub const BLUETOOTH_PAIR_ANSWER_WAIT: Duration = Duration::from_secs(30);
 
 impl DeviceCommand {
     /// A read changes nothing on the machine, so it may simply run again.
@@ -108,6 +114,11 @@ impl DeviceCommand {
                         | ContactsCommand::ExportVcard { .. },
                 )
                 | Self::Lock(LockCommand::Status)
+                | Self::Location(
+                    LocationCommand::Status {}
+                        | LocationCommand::Summary {}
+                        | LocationCommand::Track { .. }
+                )
                 | Self::Camera(
                     CameraCommand::Status {}
                         | CameraCommand::List {}
@@ -131,6 +142,7 @@ impl DeviceCommand {
             Self::Lock(_) => DeviceArea::Lock,
             Self::Airplane(_) => DeviceArea::Airplane,
             Self::Notifications(_) => DeviceArea::Notifications,
+            Self::Location(_) => DeviceArea::Location,
             Self::Camera(_) => DeviceArea::Camera,
         })
     }
@@ -149,6 +161,7 @@ impl DeviceCommand {
             DeviceArea::Lock => Self::Lock(LockCommand::Status),
             DeviceArea::Airplane => Self::Airplane(AirplaneCommand::Status),
             DeviceArea::Notifications => Self::Notifications(NotificationsCommand::Status),
+            DeviceArea::Location => Self::Location(LocationCommand::Status {}),
             DeviceArea::Camera => Self::Camera(CameraCommand::Status {}),
         })
     }
@@ -158,12 +171,16 @@ impl DeviceCommand {
     pub fn outside_wait(&self) -> Duration {
         match self {
             Self::Wifi(WifiCommand::Connect { .. }) => WIFI_JOIN_WAIT + WIFI_PASSWORD_WAIT,
-            Self::Bluetooth(BluetoothCommand::Pair { .. } | BluetoothCommand::Connect { .. }) => {
-                BLUETOOTH_LINK_WAIT
+            Self::Bluetooth(BluetoothCommand::Pair { .. }) => {
+                BLUETOOTH_LINK_WAIT + BLUETOOTH_PAIR_ANSWER_WAIT
             }
+            Self::Bluetooth(BluetoothCommand::Connect { .. }) => BLUETOOTH_LINK_WAIT,
             Self::Camera(
                 CameraCommand::CapturePhoto { .. } | CameraCommand::CaptureVideo { .. },
             ) => CAMERA_CAPTURE_WAIT,
+            Self::Location(LocationCommand::Current {} | LocationCommand::Start { .. }) => {
+                Duration::from_secs(240)
+            }
             _ => Duration::ZERO,
         }
     }
@@ -256,6 +273,8 @@ pub enum SoundTarget {
     Output,
     /// Microphones.
     Input,
+    /// Incoming-call ringtone and alert loudness (separate from media and in-call routes).
+    Ringer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -644,6 +663,9 @@ pub enum DeviceResult {
     Notifications {
         notifications: NotificationsState,
     },
+    Location {
+        location: Box<LocationResult>,
+    },
     /// The camera state, capture result, preview frame or gallery output.
     Camera {
         camera: Box<CameraResult>,
@@ -796,11 +818,22 @@ pub enum MobileAccessTechnology {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RingerState {
+    /// Incoming-call ringer volume in percent (0 to 100).
+    pub volume_percent: u8,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SoundState {
     /// Speakers and headphones: the default one first, then by name.
     pub outputs: Vec<SoundDevice>,
     /// Microphones: the default one first, then by name.
     pub inputs: Vec<SoundDevice>,
+    /// Separate incoming-call ringer loudness, persisted alongside call volumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ringer: Option<RingerState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1128,14 +1161,19 @@ pub enum LockScreenCardKind {
     Notice,
 }
 
-/// A banner-worthy Inbox card on a locked device screen, named only by its kind: under the row
-/// 1156 locked-privacy rule `title` and `body` are generic kernel text, never the card's own
-/// words, and `card_id` is an opaque hash (never raw user/thread ids).
+/// A banner-worthy Inbox card on a locked device screen, named only by its kind and optional
+/// non-PII source label (`origin_label`, row 1386): under the row 1156 locked-privacy rule
+/// `title` and `body` are generic kernel text, never the card's own words, `origin_label`
+/// carries only non-PII source names (e.g. `"Call agent"`, `"Assistant"`, or an App display
+/// name — never room titles, custom agent/assistant names, or card details), and `card_id` is
+/// an opaque hash (never raw user/thread ids).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockScreenCard {
     pub card_id: String,
     pub kind: LockScreenCardKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_label: Option<String>,
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body: String,
@@ -1465,4 +1503,77 @@ pub enum CameraResult {
         path: String,
         state: CameraState,
     },
+}
+
+/// Only status is pushed to panel subscribers. Coordinates require an explicit request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocationCommand {
+    Summary {},
+    SetAgents {
+        allowed: bool,
+    },
+    Status {},
+    SetEnabled {
+        enabled: bool,
+    },
+    Current {},
+    Start {
+        interval_s: u32,
+    },
+    Track {
+        #[serde(default)]
+        offset: u32,
+    },
+    Stop {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocationPoint {
+    /// Signed decimal degrees multiplied by 10,000,000.
+    pub latitude_e7: i32,
+    /// Signed decimal degrees multiplied by 10,000,000.
+    pub longitude_e7: i32,
+    pub accuracy_m: Option<u32>,
+    pub accuracy_estimated: bool,
+    pub time_ms: u64,
+    pub source: LocationSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocationSource {
+    Gps,
+    GeoClue,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocationResult {
+    pub allow_agents: bool,
+    pub enabled: bool,
+    pub in_use: bool,
+    pub tracking: bool,
+    pub actor: Option<String>,
+    pub interval_s: Option<u32>,
+    pub issue: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<LocationPoint>,
+    pub track: Option<LocationTrack>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocationTrack {
+    pub first_fix_wait_ms: Option<u64>,
+    pub first_accuracy_m: Option<u32>,
+    pub first_accuracy_estimated: bool,
+    pub first_source: Option<LocationSource>,
+    pub started_ms: u64,
+    pub elapsed_s: u64,
+    pub distance_m: u64,
+    pub pace_s_per_km: Option<u64>,
+    pub point_count: u32,
+    pub next_offset: Option<u32>,
 }

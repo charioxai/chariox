@@ -1161,3 +1161,95 @@ test('Row 1301 P2: failed in-page configure or arm() unwinds listeners/encoders 
   assert.equal(h3.el.listenerCount('canplay'), 0, 'earlier canplay listener must be detached when resize listener registration throws');
   assert.equal(h3.encoderCount, 0, 'no VideoEncoder may be opened by leaked listeners after listener registration throws');
 });
+
+test('Row 1449: direct video encodes immediate seeked/loadeddata, walks Shadow DOM/zero-alpha backgrounds, and retires on addtrack showing captions', async () => {
+  // 1. Paused seeked and loadeddata within 100 ms of lastEncodedAt must still encode (not freeze on pre-seek frame).
+  let nowMs = 1000;
+  let encodedFrames = 0;
+  const h1 = makeHarness({
+    videoOverrides: { paused: true },
+    encoderBehavior(enc, _frame, opts) {
+      encodedFrames++;
+      const key = Boolean(opts?.keyFrame);
+      queueMicrotask(() => {
+        if (enc.state !== 'configured') return;
+        enc.opts.output({ type: key ? 'key' : 'delta', byteLength: 4, copyTo: d => d.set([1, 2, 3, 4]) });
+      });
+    },
+  });
+  h1.scope.performance = { now: () => nowMs };
+  const cap1 = new DirectVideoCapture({
+    connection: h1.connection, sessionId: 'session', executionContextId: 12, worldRef: '__world',
+    tab: { tab_id: 'tab', document_id: 'doc' }, regionId: 'n7', width: 640, height: 360, bitrate: 4_000_000, allowed: () => true,
+  });
+  assert.equal(await cap1.start(), true);
+  assert.equal(encodedFrames, 1, 'initial keyframe encoded');
+  nowMs = 1030; // only 30 ms later (< 100 ms)
+  h1.el.emitEvent('seeked');
+  assert.equal(encodedFrames, 2, 'seeked within 100ms of last encode must encode new frame immediately');
+  nowMs = 1055; // only 25 ms later (< 100 ms)
+  h1.el.emitEvent('loadeddata');
+  assert.equal(encodedFrames, 3, 'loadeddata within 100ms of last encode must encode new frame immediately');
+  await cap1.close();
+  assert.equal(h1.el.listenerCount('seeked'), 0, 'seeked listener cleaned up');
+  assert.equal(h1.el.listenerCount('loadeddata'), 0, 'loadeddata listener cleaned up');
+
+  // 2. effectiveBg() walks Shadow DOM host + assignedSlot and skips zero-alpha colors (rgba(..., 0) / color(... / 0)).
+  const fillStyles = [];
+  const hostEl = { id: 'host', parentElement: null };
+  const shadowRoot = { nodeType: 11, host: hostEl };
+  const slotEl = { id: 'slot', parentElement: null, getRootNode: () => shadowRoot };
+  const wrapperEl = { id: 'wrapper', parentElement: null, assignedSlot: slotEl };
+  const styles = new Map([
+    [hostEl, { backgroundColor: 'rgb(245, 246, 248)' }],
+    [slotEl, { backgroundColor: 'color(srgb 1 1 1 / 0)' }],
+    [wrapperEl, { backgroundColor: 'rgba(255, 255, 255, 0)' }],
+  ]);
+  const h2 = makeHarness({
+    videoOverrides: {
+      videoWidth: 1280, videoHeight: 400, // letterboxed in 640x360 so fitCanvas runs
+      parentElement: wrapperEl,
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 640, height: 360 }),
+    },
+    objectFit: 'contain',
+  });
+  h2.scope.getComputedStyle = node => styles.get(node) ?? { objectFit: 'contain', objectPosition: '50% 50%', backgroundColor: 'rgba(0, 0, 0, 0)' };
+  h2.scope.OffscreenCanvas = class {
+    constructor(w, h) { this.width = w; this.height = h; }
+    getContext() {
+      const ctx = {
+        fillStyle: '',
+        fillRect() { fillStyles.push(ctx.fillStyle); },
+        drawImage() {},
+      };
+      return ctx;
+    }
+  };
+  const cap2 = new DirectVideoCapture({
+    connection: h2.connection, sessionId: 'session', executionContextId: 12, worldRef: '__world',
+    tab: { tab_id: 'tab', document_id: 'doc' }, regionId: 'n7', width: 640, height: 360, bitrate: 4_000_000, allowed: () => true,
+  });
+  assert.equal(await cap2.start(), true);
+  assert.equal(fillStyles[0], 'rgb(245, 246, 248)', `expected Shadow host background, got ${JSON.stringify(fillStyles)}`);
+  await cap2.close();
+
+  // 3. Dynamically adding a showing textTrack ('addtrack') retires DirectVideoCapture and detaches listener on close.
+  const trackListeners = new Map();
+  const textTracks = Object.assign([], {
+    addEventListener(type, fn) { (trackListeners.get(type) ?? trackListeners.set(type, new Set()).get(type)).add(fn); },
+    removeEventListener(type, fn) { trackListeners.get(type)?.delete(fn); },
+    emit(type) { for (const fn of [...(trackListeners.get(type) ?? [])]) fn(); },
+  });
+  const h3 = makeHarness({ videoOverrides: { textTracks } });
+  const cap3 = new DirectVideoCapture({
+    connection: h3.connection, sessionId: 'session', executionContextId: 12, worldRef: '__world',
+    tab: { tab_id: 'tab', document_id: 'doc' }, regionId: 'n7', width: 640, height: 360, bitrate: 4_000_000, allowed: () => true,
+  });
+  assert.equal(await cap3.start(), true);
+  assert.equal(cap3.fenced, false);
+  textTracks.push({ mode: 'showing' });
+  textTracks.emit('addtrack');
+  assert.equal(cap3.fenced, true, 'dynamically added showing track must retire DirectVideoCapture');
+  assert.equal(trackListeners.get('addtrack')?.size ?? 0, 0, 'addtrack listener must be detached on retire');
+  await cap3.close();
+});

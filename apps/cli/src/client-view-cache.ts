@@ -1,4 +1,5 @@
 // MP-08 / MP-10 / MP-11: bounded private presentation, separate from session authority.
+import {randomUUID} from "node:crypto"
 import {readFile,mkdir,writeFile,rename,unlink,stat} from "node:fs/promises"
 import {dirname,join} from "node:path"
 import {validCachedTranscriptFrame} from "./client-view-frame-types.js"
@@ -68,20 +69,24 @@ export function writeClientView(view:CliCachedView):Promise<void>{
  writes=writes.catch(()=>{}).then(async()=>{
   if(generation!==epoch||!valid(view)||Buffer.byteLength(JSON.stringify(view))>2*1024*1024)return
   let rows:CliCachedView[]=[]
-  try{if((await stat(destination())).size<=maxBytes){const old=JSON.parse(await readFile(destination(),"utf8"));if(Array.isArray(old))rows=old.filter(valid)}}catch{}
+  try{if((await stat(destination())).size<=maxBytes){const old=JSON.parse(await readFile(destination(),"utf8"));if(Array.isArray(old))rows=old.filter(valid)}}catch{
+    // Missing or corrupt cache file is replaced atomically on this write.
+    rows=[]
+  }
   const same=(row:CliCachedView)=>row.scope.kernel===view.scope.kernel&&row.sessionId===view.sessionId&&row.agentId===view.agentId
   if(rows.some(row=>row.scope.owner===view.scope.owner&&same(row)&&row.savedAt>view.savedAt))return
   rows=rows.filter(row=>row.scope.owner===view.scope.owner&&!same(row)).sort((a,b)=>a.savedAt-b.savedAt);rows.push(view)
   while(rows.length>32||Buffer.byteLength(JSON.stringify(rows))>maxBytes)rows.shift()
-  const file=destination(),temporary=file+"."+process.pid+".tmp"
-  await mkdir(dirname(file),{recursive:true,mode:0o700});await writeFile(temporary,JSON.stringify(rows),{mode:0o600})
-  if(generation!==epoch){await unlink(temporary).catch(()=>{});return}await rename(temporary,file)
- }).catch(()=>{})
+  const file=destination(),temporary=`${file}.${process.pid}.${randomUUID()}.tmp`
+  await mkdir(dirname(file),{recursive:true,mode:0o700});await writeFile(temporary,JSON.stringify(rows),{mode:0o600,flag:"wx"})
+  if(generation!==epoch){await unlink(temporary).catch(()=>undefined);return}await rename(temporary,file)
+ }).catch(()=>undefined)
  return writes
 }
 function valid(row:CliCachedView):boolean{
- return Boolean(row&&row.scope&&[row.scope.owner,row.scope.kernel,row.sessionId,row.agentId].every(value=>typeof value==="string"&&value.length>0&&value.length<=4096)
+ return Boolean(row&&typeof row==="object"&&!Array.isArray(row)&&row.scope&&typeof row.scope==="object"&&!Array.isArray(row.scope)
+  &&[row.scope.owner,row.scope.kernel,row.sessionId,row.agentId].every(value=>typeof value==="string"&&value.length>0&&value.length<=4096)
   &&typeof row.alias==="string"&&(row.endpoint===undefined||(typeof row.endpoint==="string"&&row.endpoint.length<=4096))&&Number.isSafeInteger(row.sequence)&&row.sequence>=0&&Number.isFinite(row.savedAt)&&Array.isArray(row.entries)&&row.entries.length<=2000
   &&(row.frame === undefined || validCachedTranscriptFrame(row.frame))
-  &&row.entries.every(entry=>entry&&["user","assistant","tool","reasoning","turn_toggle"].includes(entry.role)&&typeof entry.text==="string"&&Number.isFinite(entry.id)))
+  &&row.entries.every(entry=>entry&&typeof entry==="object"&&!Array.isArray(entry)&&["user","assistant","tool","reasoning","turn_toggle"].includes(entry.role)&&typeof entry.text==="string"&&Number.isFinite(entry.id)))
 }

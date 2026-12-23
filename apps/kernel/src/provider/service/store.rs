@@ -190,6 +190,18 @@ impl ProviderProcessServiceStore {
         self.read().claude_runs_exited_while_idle(only)
     }
 
+    pub(crate) fn run_actor_mailbox(&self) -> crate::provider::ProviderRunActorMailbox {
+        self.read().run_actor_mailbox()
+    }
+
+    pub(crate) fn claude_run_has_live_unparked_process(&self, run_id: &str) -> bool {
+        self.read().claude_run_has_live_unparked_process(run_id)
+    }
+
+    pub(crate) fn park_idle_claude_process(&self, run: &RuntimeProviderRun) -> bool {
+        self.read().park_idle_claude_process(run)
+    }
+
     /// A per-run execution permit orders credential-bearing spawn against retirement.
     /// The lane map and STORE are released before any process or filesystem work.
     fn acquire_spawn_permit(

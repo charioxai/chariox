@@ -3,6 +3,7 @@ import test from "node:test"
 
 import type { WorkspaceLiveSyncStatus } from "./kernel-types.js"
 import {
+  formatWorkspaceLiveSyncAudit,
   workspaceLiveSyncFooterSummary,
   workspaceLiveSyncHealthLabel,
   workspaceLiveSyncProblems,
@@ -112,3 +113,10 @@ function target(): WorkspaceLiveSyncStatus["targets"][number] {
     attached_at_ms: 1,
   }
 }
+
+test("formatWorkspaceLiveSyncAudit handles out-of-range Date timestamps safely", () => {
+  const output = formatWorkspaceLiveSyncAudit([
+    { timestamp_ms: 1e16, metadata: { mode: "tracked" } } as any,
+  ])
+  assert.match(output, /unknown-time/)
+})

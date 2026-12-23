@@ -4,6 +4,7 @@ export type RelayGrantProvider = () => Promise<RenewedRelayGrant>
 const retryBaseMs = 1_000
 const retryMaxMs = 60_000
 const retryJitterMs = 1_000
+const maxTimeoutMs = 2_147_483_647
 
 /** The issuer says when to come back ("retry in 20 seconds"); never earlier. */
 export function relayRetryHintMs(error: unknown): number {
@@ -14,8 +15,11 @@ export function relayRetryHintMs(error: unknown): number {
 
 /** Jittered exponential backoff, capped, never shorter than the issuer's hint. */
 export function relayRenewalRetryDelayMs(failures: number, error: unknown, random: () => number = Math.random): number {
-  const backoff = Math.min(retryMaxMs, retryBaseMs * 2 ** Math.min(failures, 6))
-  return Math.max(backoff, Math.min(relayRetryHintMs(error), 3_600_000)) + Math.floor(random() * retryJitterMs)
+  const safeFailures = Number.isFinite(failures) && failures > 0 ? Math.min(Math.floor(failures), 6) : 0
+  const backoff = Math.min(retryMaxMs, retryBaseMs * 2 ** safeFailures)
+  const rawRandom = random()
+  const unitRandom = Number.isFinite(rawRandom) ? Math.min(Math.max(rawRandom, 0), 0.999999999999) : 0
+  return Math.max(backoff, Math.min(relayRetryHintMs(error), 3_600_000)) + Math.floor(unitRandom * retryJitterMs)
 }
 
 /** One renewal at a time, before expiry. Transport faults retry silently;
@@ -34,10 +38,27 @@ export class RelayAuthRenewal {
     private readonly apply: (grant: RenewedRelayGrant) => void | Promise<void>,
     private readonly revoked: () => void,
     private readonly release?: () => void) { this.renewAt = this.nextRenewal(); this.schedule() }
-  private nextRenewal() { return this.expiry - Math.min(60_000, Math.max(10, (this.expiry - Date.now()) / 4)) }
+  private nextRenewal() {
+    if (!Number.isFinite(this.expiry)) return Date.now()
+    return this.expiry - Math.min(60_000, Math.max(10, (this.expiry - Date.now()) / 4))
+  }
   private schedule(delay?: number) {
     if (this.stopped) return
-    this.timer = setTimeout(() => { void this.refresh().catch(() => {}) }, delay ?? Math.max(0, this.renewAt - Date.now()))
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+    }
+    const raw = delay ?? (this.renewAt - Date.now())
+    const bounded = Number.isFinite(raw) ? Math.min(Math.max(0, raw), maxTimeoutMs) : 0
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      if (this.stopped) return
+      if (delay === undefined && Date.now() < this.renewAt) {
+        this.schedule()
+        return
+      }
+      void this.refresh().catch(() => {})
+    }, bounded)
     this.timer.unref?.()
   }
   async ensureFresh(): Promise<void> {
@@ -82,8 +103,11 @@ export class RelayAuthRenewal {
         this.tokenRefused = false
         this.schedule()
       } catch (error) {
-        const code = (error as {code?: string})?.code
-        if (["client_revoked", "refresh_reuse_detected", "identity_revoked", "authorization_denied"].includes(code ?? "")) {
+        if (this.stopped) throw error
+        const code = error && typeof error === "object" && Object.hasOwn(error, "code") && typeof (error as { code?: unknown }).code === "string"
+          ? (error as { code: string }).code
+          : ""
+        if (["client_revoked", "refresh_reuse_detected", "identity_revoked", "authorization_denied"].includes(code)) {
           this.invalidate(error)
         } else {
           const delay = relayRenewalRetryDelayMs(this.retries++, error)

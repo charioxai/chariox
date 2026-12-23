@@ -173,6 +173,7 @@ fn call_policy_validation_and_persistence_roundtrip() {
         }),
         default_country_code: None,
         call_agent: None,
+        agent_prompt_additions: Default::default(),
     };
     let saved = save_policy(dir.path(), &policy).expect("save policy");
     assert_eq!(saved.allowed_numbers, vec!["+14155550102".to_string()]);
@@ -188,9 +189,48 @@ fn call_policy_validation_and_persistence_roundtrip() {
 }
 
 #[test]
-fn a_landing20_phone_policy_keeps_its_rules_and_call_agent_once_read() {
-    let dir = TestTempDir::new("calls-policy-l20");
+fn stored_call_policy_rejects_retired_l20_call_agent_fields() {
+    let dir = TestTempDir::new("calls-policy-strict");
     std::fs::create_dir_all(dir.path()).unwrap();
+
+    for (field, value) in [
+        ("voice_engine", serde_json::json!("auto")),
+        ("duplex_provider", serde_json::json!("openai")),
+        ("voice", serde_json::json!("alloy")),
+        ("require_matching_agent_provider", serde_json::json!(true)),
+        ("session_id", serde_json::json!("room-1")),
+    ] {
+        let mut agent = serde_json::json!({
+            "provider": "claude-p",
+            "model": "claude-haiku-5-5",
+            "account_id": "profile-1",
+        });
+        agent[field] = value;
+        std::fs::write(
+            policy_path(dir.path()),
+            serde_json::json!({
+                "inbound_mode": "auto_answer_allowed",
+                "allowed_numbers": ["+14155550102"],
+                "blocked_numbers": ["+14155550199"],
+                "outbound_requires_confirmation": true,
+                "outbound_allowed_numbers": [],
+                "max_call_duration_secs": 600,
+                "call_agent": agent
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let err = load_policy(dir.path()).expect_err(&format!(
+            "retired/unknown call_agent field `{field}` must fail closed"
+        ));
+        assert!(
+            err.to_string().contains("calls_policy_invalid"),
+            "unexpected error for `{field}`: {err}"
+        );
+    }
+
+    // A current policy without the retired fields loads and round-trips cleanly.
     std::fs::write(
         policy_path(dir.path()),
         serde_json::json!({
@@ -203,19 +243,14 @@ fn a_landing20_phone_policy_keeps_its_rules_and_call_agent_once_read() {
             "call_agent": {
                 "provider": "claude-p",
                 "model": "claude-haiku-5-5",
-                "account_id": "profile-1",
-                "voice_engine": "auto",
-                "require_matching_agent_provider": true
+                "account_id": "profile-1"
             }
         })
         .to_string(),
     )
     .unwrap();
-
-    let loaded = load_policy(dir.path()).expect("an L20 policy loads");
-    assert_eq!(loaded.blocked_numbers, vec!["+14155550199".to_string()]);
-    assert_eq!(loaded.allowed_numbers, vec!["+14155550102".to_string()]);
-    let agent = loaded.call_agent.clone().expect("the call agent is kept");
+    let loaded = load_policy(dir.path()).expect("current policy loads");
+    let agent = loaded.call_agent.as_ref().expect("call_agent preserved");
     assert_eq!(
         (
             agent.provider.as_str(),
@@ -224,20 +259,6 @@ fn a_landing20_phone_policy_keeps_its_rules_and_call_agent_once_read() {
         ),
         ("claude-p", "claude-haiku-5-5", Some("profile-1"))
     );
-    // The next save writes the policy without the retired fields.
-    save_policy(dir.path(), &loaded).unwrap();
-    let rewritten = std::fs::read_to_string(policy_path(dir.path())).unwrap();
-    assert!(
-        !rewritten.contains("voice_engine")
-            && !rewritten.contains("require_matching_agent_provider")
-    );
-    assert_eq!(load_policy(dir.path()).unwrap(), loaded);
-
-    // Only those four fields are tolerated.
-    let mut other: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
-    other["call_agent"]["session_id"] = serde_json::json!("room-1");
-    std::fs::write(policy_path(dir.path()), other.to_string()).unwrap();
-    assert!(load_policy(dir.path()).is_err());
 }
 
 #[test]
@@ -647,6 +668,15 @@ async fn hangup_failure_or_mismatched_modem_preserves_active_call_and_bridge() {
         }
         fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
             self.inner.list_calls(modem_id)
+        }
+        fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>> {
+            self.inner.list_call_ids(modem_id)
+        }
+        fn read_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+            self.inner.read_call(modem_id, call_id)
+        }
+        fn delete_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+            self.inner.delete_call(modem_id, call_id)
         }
         fn create_and_start_call(
             &self,
@@ -1089,5 +1119,184 @@ esac
     assert_eq!(
         std::fs::read_to_string(dir.path().join("cleanup")).unwrap(),
         "removed\nremoved\n"
+    );
+}
+
+#[test]
+fn row_1281_policy_persists_per_agent_prompt_additions_and_validates_bounds() {
+    let dir = TestTempDir::new("row-1281-policy-prompt-additions");
+    let wire = serde_json::json!({
+        "inbound_mode": "ask_owner",
+        "allowed_numbers": [],
+        "blocked_numbers": [],
+        "outbound_requires_confirmation": true,
+        "outbound_allowed_numbers": [],
+        "max_call_duration_secs": 600,
+        "call_agent": {
+            "provider": "claude",
+            "model": "claude-sonnet-5-5",
+            "account_id": null,
+            "system_prompt_additions": "  Answer in Spanish when greeted in Spanish.\r\nOffer a callback after 14:00.  "
+        },
+        "agent_prompt_additions": {
+            "agent-a": "  Keep replies under two sentences.  ",
+            "agent-b": "   "
+        }
+    });
+    let parsed: CallPolicy =
+        serde_json::from_value(wire).expect("CallPolicy accepts per-agent prompt additions");
+    let saved = save_policy(dir.path(), &parsed).expect("saves normalized additions");
+    let reloaded = load_policy(dir.path()).expect("reloads normalized additions");
+    assert_eq!(reloaded, saved);
+    let encoded = serde_json::to_value(&reloaded).unwrap();
+    assert_eq!(
+        encoded["call_agent"]["system_prompt_additions"],
+        serde_json::json!(
+            "Answer in Spanish when greeted in Spanish.\nOffer a callback after 14:00."
+        )
+    );
+    assert_eq!(
+        encoded["agent_prompt_additions"],
+        serde_json::json!({ "agent-a": "Keep replies under two sentences." })
+    );
+
+    // Oversized additions (> 4000 chars) and control characters must be rejected.
+    let too_long = "x".repeat(4_001);
+    let oversized: CallPolicy = serde_json::from_value(serde_json::json!({
+        "inbound_mode": "ask_owner",
+        "allowed_numbers": [],
+        "blocked_numbers": [],
+        "outbound_requires_confirmation": true,
+        "outbound_allowed_numbers": [],
+        "max_call_duration_secs": 600,
+        "call_agent": {
+            "provider": "claude",
+            "model": "claude-sonnet-5-5",
+            "account_id": null,
+            "system_prompt_additions": too_long
+        }
+    }))
+    .expect("deserializes before validation");
+    assert!(
+        oversized.validate_and_normalize().is_err(),
+        "must reject additions over 4000 characters"
+    );
+
+    let with_ctrl: CallPolicy = serde_json::from_value(serde_json::json!({
+        "inbound_mode": "ask_owner",
+        "allowed_numbers": [],
+        "blocked_numbers": [],
+        "outbound_requires_confirmation": true,
+        "outbound_allowed_numbers": [],
+        "max_call_duration_secs": 600,
+        "call_agent": {
+            "provider": "claude",
+            "model": "claude-sonnet-5-5",
+            "account_id": null,
+            "system_prompt_additions": "Hello\u{0007}world"
+        }
+    }))
+    .expect("deserializes before validation");
+    assert!(
+        with_ctrl.validate_and_normalize().is_err(),
+        "must reject non-whitespace control characters in prompt additions"
+    );
+}
+
+#[tokio::test]
+async fn row_1289_mmcli_decline_verifies_termination_and_retries_if_still_ringing() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("calls-mmcli-1289");
+    let state_file = dir.path().join("state.txt");
+    let count_file = dir.path().join("hangup_count.txt");
+    let log_file = dir.path().join("mmcli.log");
+    std::fs::write(&state_file, "ringing-in").unwrap();
+    std::fs::write(&count_file, "0").unwrap();
+    std::fs::write(&log_file, "").unwrap();
+    let script = dir.path().join("mmcli");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+echo "$*" >> "{log}"
+case "$*" in
+  "-J -L")
+    echo '{{"modem-list":["/org/freedesktop/ModemManager1/Modem/0"]}}'
+    ;;
+  "-J -m 0")
+    echo '{{"modem":{{"dbus-path":"/org/freedesktop/ModemManager1/Modem/0","generic":{{"manufacturer":"QUALCOMM","model":"SDM845","state":"registered","own-numbers":["+14155550100"]}},"voice":{{"call":["/org/freedesktop/ModemManager1/Call/5"]}}}}}}'
+    ;;
+  "-J -m 0 --voice-list-calls")
+    echo '{{"modem.voice.call":["/org/freedesktop/ModemManager1/Call/5"]}}'
+    ;;
+  "-J -m 0 -o 5")
+    st=$(cat "{state}")
+    echo "{{\"call\":{{\"dbus-path\":\"/org/freedesktop/ModemManager1/Call/5\",\"properties\":{{\"number\":\"+14155550199\",\"direction\":\"incoming\",\"state\":\"$st\",\"state-reason\":\"incoming-new\",\"multiparty\":\"no\",\"audio-port\":\"--\"}}}}}}"
+    ;;
+  "-m 0 -o 5 --hangup")
+    n=$(cat "{count}")
+    n=$((n + 1))
+    echo "$n" > "{count}"
+    if [ "$n" -ge 2 ]; then
+      echo "terminated" > "{state}"
+    fi
+    exit 0
+    ;;
+  *)
+    echo "unexpected args: $*" >&2
+    exit 2
+    ;;
+esac
+"#,
+            log = log_file.display(),
+            state = state_file.display(),
+            count = count_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let backend = Arc::new(MmcliModemBackend::with_binary(
+        script.display().to_string(),
+        std::time::Duration::from_secs(5),
+    ));
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let service = CallService::with_parts(dir.path().to_path_buf(), backend, bridge);
+    service.watch_modem().await;
+    let ringing = service.reconcile(12 * 60).await.unwrap().remove(0);
+
+    let declined = service
+        .decline(
+            &ringing.call_id,
+            crate::local::CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .expect("second per-call --hangup terminates and confirms");
+
+    assert_eq!(
+        declined.state,
+        crate::local::CallState::Ended {
+            reason: crate::local::CallEndReason::Declined
+        }
+    );
+    assert_eq!(
+        std::fs::read_to_string(&state_file).unwrap().trim(),
+        "terminated"
+    );
+    let log = std::fs::read_to_string(&log_file).unwrap();
+    let hangup_lines = log
+        .lines()
+        .filter(|line| *line == "-m 0 -o 5 --hangup")
+        .count();
+    assert_eq!(
+        hangup_lines, 2,
+        "must retry per-call hangup when first call leaves modem ringing-in; log:\n{log}"
+    );
+    assert!(
+        !log.contains("--voice-hangup-all"),
+        "must never hang up all calls; log:\n{log}"
     );
 }

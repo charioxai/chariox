@@ -837,3 +837,134 @@ fn d1_opaque_app_fixture(generator: &str) {
         .unwrap();
     drop(store); // stop the single writer before the fixture removes its state
 }
+
+#[tokio::test]
+async fn typed_queue_commits_advance_event_sequence_and_wake_parked_snapshot_scheduler() {
+    use crate::durable_snapshot::{DurableSnapshotScheduler, DurableSnapshotSources};
+    use std::time::Duration;
+
+    let fixture = Fixture::new();
+    let (store, mut sessions, session, receipt) = setup(&fixture);
+    let scratch_app =
+        crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).expect("scratch app");
+    let scheduler = DurableSnapshotScheduler::new(
+        "local",
+        DurableSnapshotSources {
+            durable_state: store.clone(),
+            sessions: scratch_app.session_state_store(),
+            agents: scratch_app.agents().clone(),
+            slices: scratch_app.slices(),
+            metaagent_events: scratch_app.metaagent_event_store(),
+            prompts: scratch_app.prompt_state_owner(),
+        },
+        1,
+    );
+
+    // Drain bootstrap/fixture events so the scheduler starts caught up and parked.
+    let initial = scheduler.tick_once().expect("initial tick should succeed");
+    assert!(initial.wrote_snapshot);
+    let task = tokio::spawn(scheduler.clone().run(Duration::from_millis(20)));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let queries_before_queue = scheduler.tail_query_count();
+
+    // 1. Typed AppEventQueue commit must immediately advance committed_event_sequence
+    //    and wake the parked snapshot scheduler to checkpoint.
+    let prepared = prepare(&store, &mut sessions, &fixture, &receipt);
+    let seq_before_queue = store.committed_event_sequence();
+    store
+        .commit_app_event_queue(prepared.clone(), budget())
+        .expect("app event queue commit should succeed");
+    let seq_after_queue = store.committed_event_sequence();
+    assert!(
+        seq_after_queue > seq_before_queue,
+        "AppEventQueue commit must advance committed_event_sequence (before={seq_before_queue}, after={seq_after_queue})"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if store
+            .latest_checkpoint_marker_for_owner("local")
+            .expect("marker should load")
+            .sequence
+            >= seq_after_queue
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "parked snapshot scheduler did not wake after AppEventQueue commit"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(scheduler.tail_query_count() > queries_before_queue);
+
+    // Prepare the durable workflow queue start and wait for the intermediate
+    // runtime-instance transition to checkpoint so the scheduler is parked again.
+    sessions.restore_session(prepared.session().clone());
+    sessions
+        .ensure_primary_workflow_runtime_instance(&session)
+        .unwrap()
+        .unwrap();
+    store
+        .persist_workflow_runtime_transition(
+            &sessions.get_session(&session).unwrap(),
+            "queue start instance",
+        )
+        .unwrap();
+    let seq_after_instance = store.committed_event_sequence();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if store
+            .latest_checkpoint_marker_for_owner("local")
+            .expect("marker should load")
+            .sequence
+            >= seq_after_instance
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "snapshot scheduler did not catch up before WorkflowQueueStart"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let queries_before_start = scheduler.tail_query_count();
+
+    // 2. Typed WorkflowQueueStart commit must immediately advance
+    //    committed_event_sequence and wake the parked snapshot scheduler.
+    let ready = Arc::new(
+        sessions
+            .prepare_durable_workflow_queue_run(&session)
+            .expect("queue run should prepare"),
+    );
+    let seq_before_start = store.committed_event_sequence();
+    store
+        .commit_workflow_queue_start(ready)
+        .expect("workflow queue start commit should succeed");
+    let seq_after_start = store.committed_event_sequence();
+    assert!(
+        seq_after_start > seq_before_start,
+        "WorkflowQueueStart commit must advance committed_event_sequence (before={seq_before_start}, after={seq_after_start})"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if store
+            .latest_checkpoint_marker_for_owner("local")
+            .expect("marker should load")
+            .sequence
+            >= seq_after_start
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "parked snapshot scheduler did not wake after WorkflowQueueStart commit"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(scheduler.tail_query_count() > queries_before_start);
+
+    task.abort();
+    let _ = task.await;
+    drop(store);
+}

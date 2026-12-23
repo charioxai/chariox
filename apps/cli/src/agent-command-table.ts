@@ -47,8 +47,13 @@ export const COMMANDS: readonly CommandSpec[] = [
     args: ["[AGENT]", "[MESSAGE]"],
     summary: "urgently steer each running turn (or start one if idle) for a single AGENT, a --to list, all --descendants of an agent, or --all-room agents in --session ROOM; returns one JSON report with each recipient's delivery state",
   },
+  { name: "agent wait list", brief: "List active waits of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "list the active wait events of AGENT, including each independent wake id that can be stopped alone" },
+  { name: "agent wait cancel-all", brief: "Stop all active waits of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "stop every active wait of AGENT without waking it" },
+  { name: "agent wait cancel", brief: "Stop one independent wait of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "WAKE_ID"], summary: "stop one independent wait (timer, watched process, peer follow) by its cancel_wake_id without cancelling other waits" },
+  { name: "agent sub-agents hide", brief: "Hide all sub-agents of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "hide every sub-agent below AGENT in kernel state without stopping or deleting them; they stay openable from the side panel" },
+  { name: "agent sub-agents show", brief: "Show hidden sub-agents of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "bring back hidden sub-agents below AGENT in the parent pane's sub-agents stripe" },
   { name: "exec", brief: "Run a command on this kernel, another kernel, or in a Room", flags: [KERNEL, SESSION, { name: "--workspace", value: "PATH" }, DIRECTORY, HOST_AGENT, TIMEOUT, { name: "--stdin-file", value: "KERNEL_PATH" }, { name: "--stdin" }, { name: "--detach" }, SOCKET],
-    summary: "run argv after -- without a PTY, streaming binary stdin, stdout and stderr separately. With no --session or --workspace it runs directly on the kernel in no Room (--directory PATH, default the kernel user's home). --workspace PATH also runs directly on that kernel in PATH without creating a Room; --session ROOM uses its Room workspace. --timeout SECONDS is the command deadline. For a kernel command, stdin is yours up to 64 KiB when it is a regular file or a pipe with data at once; idle stdin is ignored, and --stdin waits for a slow pipe to end. --stdin-file KERNEL_PATH streams a regular file already on that kernel, without the inline limit. An argument is at most 4096 bytes. An admitted command resumes cursor reads after a brief connection loss within the remaining deadline and reader lease; an uncertain open is never repeated. Everything the command starts ends when the command exits, a `&` server or `nohup` worker included; stderr then says how many processes it ended. Returns the command exit code. --detach instead starts it on the kernel as your job (as jobs run, with --directory and --timeout): prints the job at once, the command runs on after the call, and jobs show JOB_ID reads its state, exit and output" },
+    summary: "run argv after -- without a PTY, streaming binary stdin, stdout and stderr separately. With no --session or --workspace it runs directly on the kernel in no Room (--directory PATH, default the kernel user's home). --workspace PATH also runs directly on that kernel in PATH without creating a Room; --session ROOM uses its Room workspace. --timeout SECONDS is the command deadline. For a kernel command, stdin is yours up to 64 KiB when it is a regular file or a pipe with data at once; idle stdin is ignored, and --stdin streams stdin live to the command until EOF without the 64 KiB limit. --stdin-file KERNEL_PATH streams a regular file already on that kernel, without the inline limit. An argument is at most 4096 bytes. An admitted command resumes cursor reads after a brief connection loss within the remaining deadline and reader lease; an uncertain open is never repeated. Everything the command starts ends when the command exits, a `&` server or `nohup` worker included; stderr then says how many processes it ended. Returns the command exit code. --detach instead starts it on the kernel as your job (as jobs run, with --directory and --timeout): prints the job at once, the command runs on after the call, and jobs show JOB_ID reads its state, exit and output" },
   {
     name: "jobs run", brief: "Start a job that runs on after the call returns", flags: [KERNEL, DIRECTORY, TIMEOUT, SOCKET],
     summary: "start argv after -- as your job on the kernel (no Room) in --directory PATH (default the kernel user's home); prints the job at once. Unlike exec it runs on after the call returns or you disconnect, until its command exits or --timeout SECONDS (default 3600, at most 86400); what it started ends with it. The kernel keeps its record and output",
@@ -101,12 +106,19 @@ export const COMMANDS: readonly CommandSpec[] = [
     name: "interaction answer", brief: "Answer a card for the owner",
     flags: [{ name: "--reply", value: "TEXT" }, KERNEL, SOCKET],
     args: ["INTERACTION_ID", "CHOICE_ID"],
-    summary: "answer one of those cards for the person; --reply TEXT with the card's reply_choice_id. Secret entry, Vault unlock, passkeys and payments stay the person's own"
+    summary: "answer one of those cards for the person; --reply TEXT with the card's reply_choice_id. Secret entry, Vault unlock, passkeys, payments and App confirmations stay the person's own"
   },
+  { name: "inbox list", brief: "List the person's Notification Center", flags: [KERNEL, SOCKET, { name: "--origin", value: "room_agent|assistant|app|chariox" }, { name: "--app", value: "APP_ID" }, { name: "--section", value: "needs_you|apps|information" }, { name: "--unread" }, { name: "--snoozed" }], summary: "the cards of the person's Notification Center on every machine they own (one with --kernel), as the center lists them: what needs them first, newest first; each card with its machine, group and actions, and the agents whose notices are muted. --unread keeps what waits for them; --snoozed lists only the cards snoozed now" },
+  { name: "inbox show", brief: "Read one Notification Center card", flags: [KERNEL, SOCKET], args: ["CARD_ID"], summary: "one card in full, with the actions it takes" },
+  { name: "inbox read", brief: "Mark a notice read", flags: [KERNEL, SOCKET], args: ["CARD_ID"], summary: "mark a notice read for every client" },
+  { name: "inbox unread", brief: "Mark a notice unread", flags: [KERNEL, SOCKET], args: ["CARD_ID"], summary: "mark a notice unread for every client" },
+  { name: "inbox dismiss", brief: "Dismiss a card", flags: [KERNEL, SOCKET], args: ["CARD_ID"], summary: "dismiss a card for every client" },
+  { name: "inbox act", brief: "Run one of a card's actions", flags: [KERNEL, SOCKET, { name: "--reply", value: "TEXT" }], args: ["CARD_ID", "ACTION"], summary: "run one of the card's actions as listed (an answer such as Approve, or read, unread, dismiss) on the machine that holds it; --reply for a typed answer" },
+  { name: "inbox clear", brief: "Clear one group of the Notification Center", flags: [KERNEL, SOCKET], args: ["GROUP"], summary: "dismiss every notice of one group, named as inbox list shows it; what needs the person is never cleared" },
   { name: "notifications list", brief: "List notification subscriptions", flags: [KERNEL, SOCKET, { name: "--kernel-url", value: "URL" }], summary: "list notifications subscribed to on this kernel, with subscription IDs and pause state" },
   { name: "notifications pause", brief: "Pause a notification subscription", flags: [KERNEL, SOCKET, { name: "--kernel-url", value: "URL" }, { name: "--command-id", value: "ID" }], args: ["SUBSCRIPTION_ID"], summary: "pause delivery for a notification subscription" },
   { name: "notifications resume", brief: "Resume a notification subscription", flags: [KERNEL, SOCKET, { name: "--kernel-url", value: "URL" }, { name: "--command-id", value: "ID" }], args: ["SUBSCRIPTION_ID"], summary: "resume delivery for a paused notification subscription" },
-  { name: "machine options", brief: "List the machines you can acquire", flags: [{ name: "--query", value: "WORDS" }, { name: "--region", value: "REGION" }, { name: "--min-vcpu", value: "N" }, { name: "--min-ram-gb", value: "N" }, { name: "--max-rate", value: "AMOUNT" }, KERNEL, TIMEOUT, SOCKET], summary: "the machines you can acquire now: class, region, size, rate per minute and whether each is in stock; one row per class and region. To search a long list, each filter narrows it: --query (words in the class, region or note), --region, --min-vcpu, --min-ram-gb, --max-rate (per minute, in the account's currency)" },
+  { name: "machine options", brief: "List the machines you can acquire", flags: [{ name: "--query", value: "WORDS" }, { name: "--region", value: "REGION" }, { name: "--arch", value: "ARCH" }, { name: "--min-vcpu", value: "N" }, { name: "--min-ram-gb", value: "N" }, { name: "--max-rate", value: "AMOUNT" }, KERNEL, TIMEOUT, SOCKET], summary: "the machines you can acquire now: class, region, size, rate per minute, architecture and whether each is in stock; one row per class and region. To search a long list, each filter narrows it: --query (words in the class, region, architecture or note), --region, --arch (e.g. x86_64 or arm64), --min-vcpu, --min-ram-gb, --max-rate (per minute, in the account's currency)" },
   {
     name: "machine acquire", brief: "Acquire a machine",
     flags: [{ name: "--region", value: "auto|REGION" }, { name: "--request-id", value: "ID" }, KERNEL, TIMEOUT, SOCKET],
@@ -119,7 +131,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     flags: [{ name: "--scope", value: "account|no-ask" }, { name: "--machines", value: "N" }, { name: "--spend", value: "AMOUNT" }, KERNEL, TIMEOUT, SOCKET],
     summary: "read the account's limits (machines at once, spend per day) and the person's daily budget for acquiring without asking, with what applies after the account's bound it. --machines and/or --spend (AMOUNT in the account's currency) change the account's; with --scope no-ask, --spend changes the person's daily budget, its one limit (any machine size and any number fit while the day's cost stays within it): a lower applies at once; a raise needs the person, by their /sudo naming it",
   },
-  { name: "machine status", brief: "Read an acquired machine", flags: [KERNEL, TIMEOUT, SOCKET], args: ["[ALLOCATION_REF]"], summary: "the allocation's state and its verified kernel target; without ALLOCATION_REF, every live allocation of the owner (class, region, state, created, hard stop); release what is no longer needed to stop charges" },
+  { name: "machine status", brief: "Read an acquired machine or local acquire request", flags: [{ name: "--request-id", value: "ID" }, KERNEL, TIMEOUT, SOCKET], args: ["[ALLOCATION_REF]"], summary: "read an allocation's state and verified kernel target by ALLOCATION_REF, check a local acquire request by --request-id without contacting the service, or pass neither to list every live allocation of the owner; release what is no longer needed to stop charges" },
   { name: "machine release", brief: "Release an acquired machine", flags: [KERNEL, TIMEOUT, SOCKET], args: ["ALLOCATION_REF"], summary: "delete an acquired machine; read machine status until its state is deleted" },
   { name: "secret list", brief: "List Vault entry metadata without secret values", flags: [KERNEL, SOCKET], summary: "list the owner's Vault entries (id, description, kind, sites and allowed uses) on this kernel or --kernel NAME; secret values and internal vault keys are never returned" },
   { name: "secret status", brief: "Check a pending secret request", flags: [SOCKET], args: ["INTERACTION_ID"], summary: "pending, stored, cancelled or timed_out for a secret request you made" },
@@ -205,6 +217,11 @@ export const COMMANDS: readonly CommandSpec[] = [
     args: ["PROVIDER", "ACCOUNT_PROFILE"],
     summary: "copy PROVIDER/ACCOUNT_PROFILE from --from SOURCE_KERNEL (kernel ID or label) onto this kernel or --to TARGET_KERNEL using verified account transfer; pass --replace to overwrite an existing profile ID; status waiting_for_unlock (exit 6) means the target's Vault is locked: its owner unlocks it and the copy completes",
   },
+  {
+    name: "skills list", brief: "List installed skills, versions and file manifests",
+    flags: [{ name: "--project", value: "PROJECT_ID" }, KERNEL, TIMEOUT, SOCKET],
+    summary: "list installed skills on this kernel or --kernel NAME with names, declared versions, digests, file counts and bundled file manifests (no file contents); pass --project PROJECT_ID to include Project-scoped skills",
+  },
 
 ]
 
@@ -235,6 +252,7 @@ const COMMAND_GROUPS: readonly [string, readonly string[]][] = [
   ["Agent events", ["agent", "events", "interaction", "usage", "watch"]],
   ["Access and secrets", ["access", "secret", "sudo"]],
   ["Cloud and apps", ["app", "cloud", "deployments", "publication"]],
+  ["Notification Center", ["inbox"]],
   ["Terminal client", ["claude", "codex", "logs", "opencode"]],
 ]
 
@@ -262,7 +280,7 @@ export const REQUEST_EXAMPLES: readonly { body: object; note: string }[] = [
   { body: listSessionsRequest(), note: "SessionsListed.sessions" },
   { body: listProjectsRequest(), note: "ProjectsListed.projects" },
   { body: searchWorkspaceDirectoriesRequest("NAME", 20), note: "WorkspaceDirectoriesSearched.directories: absolute directory paths on that machine" },
-  { body: createSessionRequest("/PATH", "/PATH"), note: "workspace_id and worktree_id are one such directory path. The Room id is SessionCreated.session_id through the gateway and SessionCreated.session.id on this kernel." },
+  { body: createSessionRequest("/PATH", "/PATH"), note: "workspace_id and worktree_id are one such directory path. Pass no_default_agent: true to omit the initial idle agent when you will spawn a specific agent. The Room id is SessionCreated.session_id through the gateway and SessionCreated.session.id on this kernel." },
   { body: attachToSessionRequest("SESSION_ID", "CLIENT_NAME"), note: "SessionAttached.attachment.id; client_id is any name you pick" },
   { body: getSessionStateRequest("SESSION_ID"), note: "SessionState: agents, prompts, output" },
   { body: { SpawnAgent: { ...spawnAgentRequest("SESSION_ID", "codex").SpawnAgent, account_profile: "PROFILE_ID" } }, note: "provider is the id of one of the kernel's providers (an account in ListProviderAccountProfiles names its provider); use the chosen profile_id from ListProviderAccountProfiles, and set model and effort; AgentSpawned.agent.id" },
@@ -317,14 +335,13 @@ export function familyUsageOf(family: string, verbs: readonly string[]): string 
   return `Usage: chariox ${family} ${verbs.join("|")} (chariox guide lists the arguments)`
 }
 
-// The guide already walks through file transfers and event subscriptions;
-// assistant and notifications subcommands keep their full details in per-command help.
+// The guide already walks through file transfers and event subscriptions; these families keep one line each in the
+// guide (its line budget) and their full summaries in per-command help.
 function hasBriefGuideEntry(spec: CommandSpec): boolean {
-  return spec.name.startsWith("files ")
-    || spec.name.startsWith("events ")
-    || spec.name.startsWith("assistant ")
-    || spec.name.startsWith("notifications ")
+  return ["files ", "events ", "assistant ", "inbox ", "notifications ", "skills "].some(family => spec.name.startsWith(family))
     || spec.name === "goal"
+    || spec.name.startsWith("agent wait ")
+    || spec.name.startsWith("agent sub-agents ")
 }
 
 export function usageOf(command: string): string {
@@ -377,11 +394,23 @@ export function parseArguments(command: string, argv: readonly string[]): { flag
 }
 
 export function guideText(): string {
-  const commands = COMMANDS.map(spec => {
+  const commands: string[] = []
+  // Brief neighbours of one family that take the same flags and arguments share a line, so the flags are not repeated.
+  let shared: { names: string; tail: string; briefs: string } | null = null
+  for (const spec of COMMANDS) {
     const syntax = usage(spec).replace("Usage: ", "")
-    if (hasBriefGuideEntry(spec) && spec.brief) return `  ${syntax}  | ${spec.brief}`
-    return `  ${syntax}\n      ${spec.summary}${spec.note ? ` ${spec.note}` : ""}`
-  })
+    if (!hasBriefGuideEntry(spec) || !spec.brief) {
+      shared = null
+      commands.push(`  ${syntax}\n      ${spec.summary}${spec.note ? ` ${spec.note}` : ""}`)
+      continue
+    }
+    const name = `chariox ${spec.name}`, family = name.slice(0, name.lastIndexOf(" ") + 1), tail = syntax.slice(name.length)
+    if (shared && shared.tail === tail && shared.names.startsWith(family)) {
+      shared = { names: `${shared.names}, ${name}`, tail, briefs: `${shared.briefs}; ${spec.brief}` }
+      commands.pop()
+    } else shared = { names: name, tail, briefs: spec.brief }
+    commands.push(`  ${shared.names}${tail}  | ${shared.briefs}`)
+  }
   const exits = EXIT_CODES.map(entry => `  ${entry.exit} ${entry.meaning}`)
   return [
     "Chariox guide for agents. You talk only to your local kernel; nothing is installed in your harness.",
@@ -411,6 +440,6 @@ export function guideText(): string {
     ...exits,
     "Sudo outcomes: kernel_sudo_refused means the person refused; kernel_sudo_expired means the approval deadline passed; kernel_sudo_room_owner_local means the Room predates enrollment (re-create the Room after enrollment). None starts elevation or retries automatically. Submit a new request only when needed and approve it in a Chariox client.",
     "Retry rule: on kernel_request_timeout, kernel_connection_lost or steer_unconfirmed retry ONCE with the same --command-id. On kernel_outcome_unknown read the state first; never retry blindly.",
-    "Human-only, never attempted by you: passkey approvals, grants, sudo approvals, secrets and credentials, relay and pairing configuration. You answer the person's other cards for them with interaction list and interaction answer.",
+    "Human-only, never attempted by you: passkey approvals, grants, sudo approvals, App confirmations, secrets and credentials, relay and pairing configuration. You answer the person's other cards for them with interaction list and interaction answer.",
   ].join("\n")
 }

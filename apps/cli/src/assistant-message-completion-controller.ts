@@ -29,11 +29,13 @@ export function createAssistantMessageCompletionController(
   deps: AssistantMessageCompletionControllerDeps,
 ) {
   const markCompleted = (agentId: string | null | undefined) => {
-    const completionAgentId = agentId ?? deps.visibleTranscriptAgentId()
-    const currentEntries = completionAgentId
+    const completionAgentId = (typeof agentId === "string" && agentId.length > 0 ? agentId : null)
+      ?? deps.visibleTranscriptAgentId()
+    const rawEntries = completionAgentId
       && completionAgentId !== deps.visibleTranscriptAgentId()
-      ? cloneCompactTranscriptDisplayEntries(deps.currentAgentPaneEntries(completionAgentId))
-      : cloneCompactTranscriptDisplayEntries(deps.entries())
+      ? deps.currentAgentPaneEntries(completionAgentId)
+      : deps.entries()
+    const currentEntries = cloneCompactTranscriptDisplayEntries(Array.isArray(rawEntries) ? rawEntries : [])
 
     if (completionAgentId) {
       const projection = projectSettledTranscriptTurnDisplayState(

@@ -21,18 +21,18 @@ import {
 } from "@chariox/kernel-client/room-list-runtime-placement"
 import { normalizeWaitingRoomState } from "./waiting-room-state.js"
 import { cycleWaitingRoomWorktreeSelectionId } from "./waiting-room-worktrees.js"
-import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
-import { cycleWaitingRoomProjectSelectionId } from "./waiting-room-projects.js"
-import { cycleManagedDevelopment, toggleManagedRepositorySelection } from "./waiting-room-context-selection.js"
-import { providerAccountsForProvider } from "./waiting-room-provider-accounts.js"
+import type { RoomListRemoteState, RoomListState } from "./room-list-types.js"
+import { cycleRoomListProjectSelectionId } from "./room-list-projects.js"
+import { cycleManagedDevelopment, toggleManagedRepositorySelection } from "./room-list-context-selection.js"
+import { providerAccountsForProvider } from "./room-list-provider-accounts.js"
 
 export function cycleWaitingRoomValue(
-  state: WaitingRoomState,
+  state: RoomListState,
   sessions: SessionListEntry[],
   catalog: ProviderCatalog,
   delta: number,
   themeRegistry: ThemeRegistry = DEFAULT_THEME_REGISTRY,
-  remote: WaitingRoomRemoteState = {},
+  remote: RoomListRemoteState = {},
 ) {
   return cycleWaitingRoomFocusedValue(state, delta, {
     catalog,
@@ -43,13 +43,13 @@ export function cycleWaitingRoomValue(
 }
 
 export function cycleWaitingRoomFocusedValue(
-  state: WaitingRoomState,
+  state: RoomListState,
   delta: number,
   context: {
     catalog: ProviderCatalog
     themeRegistry: ThemeRegistry
-    remote?: WaitingRoomRemoteState
-    normalizeState: (state: WaitingRoomState) => WaitingRoomState
+    remote?: RoomListRemoteState
+    normalizeState: (state: RoomListState) => RoomListState
   },
 ) {
   const remote = context.remote ?? {}
@@ -125,7 +125,7 @@ export function cycleWaitingRoomFocusedValue(
   if (state.focus === "project") {
     return {
       ...state,
-      projectSelectionId: cycleWaitingRoomProjectSelectionId(
+      projectSelectionId: cycleRoomListProjectSelectionId(
         state.projectSelectionId ?? "default",
         remote.projects,
         delta,
@@ -137,7 +137,7 @@ export function cycleWaitingRoomFocusedValue(
     return { ...state, showArchivedProjects: !state.showArchivedProjects, projectIndex: 0 }
   }
   if (state.focus === "live-sync") {
-    const modes: readonly WaitingRoomState["workspaceLiveSyncMode"][] = ["off", "managed", "tracked"]
+    const modes: readonly RoomListState["workspaceLiveSyncMode"][] = ["off", "managed", "tracked"]
     const index = Math.max(0, modes.indexOf(state.workspaceLiveSyncMode))
     return {
       ...state,

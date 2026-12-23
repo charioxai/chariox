@@ -40,31 +40,38 @@ export async function executeRecallCommand(
   if (action === "semantic-search") {
     const response = await deps.client.send(semanticSearchRecallRequest(query, { ...filters, mode: semanticMode }))
     const payload = expectVariant<{
-      results?: SemanticRecallMatch[]
-      unavailable_reason?: string | null
-      answer?: string | null
+      results?: unknown
+      unavailable_reason?: unknown
+      answer?: unknown
     }>(response, "SemanticRecallEvents")
-    const unavailable = payload.unavailable_reason?.trim()
+    const unavailable = typeof payload.unavailable_reason === "string" ? payload.unavailable_reason.trim() : ""
     if (unavailable) {
       return { ok: false, message: unavailable }
     }
+    const answer = typeof payload.answer === "string" ? payload.answer.trim() : ""
+    const results = Array.isArray(payload.results) ? payload.results as SemanticRecallMatch[] : []
     return {
       ok: true,
-      message: [payload.answer?.trim(), formatSemanticRecallMatches(payload.results ?? [])].filter(Boolean).join("\n\n"),
+      message: [answer, formatSemanticRecallMatches(results)].filter(Boolean).join("\n\n"),
       format: "text",
     }
   }
   const response = await deps.client.send(searchRecallRequest(query, filters))
-  const payload = expectVariant<{ events?: RecallEvent[] }>(response, "RecallEvents")
+  const payload = expectVariant<{ events?: unknown }>(response, "RecallEvents")
+  const events = Array.isArray(payload.events) ? payload.events as RecallEvent[] : []
   return {
     ok: true,
-    message: formatRecallEvents(payload.events ?? []),
+    message: formatRecallEvents(events),
     format: "text",
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
 function expectVariant<T>(response: Record<string, unknown>, variant: string): T {
-  if (!(variant in response)) {
+  if (!isPlainRecord(response) || !Object.hasOwn(response, variant) || !isPlainRecord(response[variant])) {
     throw new Error(`unexpected response variant: expected ${variant}`)
   }
   return response[variant] as T

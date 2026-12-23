@@ -136,7 +136,7 @@ export function workspaceLiveSyncNextAction(status: WorkspaceLiveSyncStatus): st
 
 function formatWorkspaceLiveSyncAuditEvent(event: RecallEvent): string {
   const metadata = event.metadata ?? {}
-  const timestamp = Number.isFinite(event.timestamp_ms)
+  const timestamp = Number.isFinite(event.timestamp_ms) && Math.abs(event.timestamp_ms) <= 8_640_000_000_000_000
     ? new Date(event.timestamp_ms).toISOString()
     : "unknown-time"
   const previousMode = metadataString(metadata.previous_mode) ?? "config-default"

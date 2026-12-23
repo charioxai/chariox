@@ -98,10 +98,11 @@ test('MP-08/MP-10/MP-11 empty region credits keep cheap fences without querying 
  Object.assign(f.stream,{regionSource:f.source,regionLease:{isAlive:()=>true},regionWindow:{isCurrent:()=>true},regionCurrent:async()=>{queries++;return true}});
  const host=regionCreditHost(f);
  const command={generation:1,after_sequence:1,push:{}};
+ const pull={generation:1,after_sequence:1};
  const result=await displayCredit(host,f.stream,command);assert.equal(result.frame_sent,false);assert.equal(queries,0);assert.equal(reads,0);
- f.source.valid=()=>false;await assert.rejects(displayCredit(host,f.stream,command),{code:'user_domain_stale_reference'});f.source.valid=()=>true;
- f.stream.regionLease.isAlive=()=>false;await assert.rejects(displayCredit(host,f.stream,command),{code:'user_domain_stale_reference'});f.stream.regionLease.isAlive=()=>true;
- await assert.rejects(displayCredit(host,f.stream,{...command,generation:0}),{code:'user_domain_stale_reference'});
+ f.source.valid=()=>false;await assert.rejects(displayCredit(host,f.stream,command),{code:'user_domain_stale_epoch'});await assert.rejects(displayCredit(host,f.stream,pull),{code:'user_domain_stale_reference'});f.source.valid=()=>true;
+ f.stream.regionLease.isAlive=()=>false;await assert.rejects(displayCredit(host,f.stream,command),{code:'user_domain_stale_epoch'});await assert.rejects(displayCredit(host,f.stream,pull),{code:'user_domain_stale_reference'});f.stream.regionLease.isAlive=()=>true;
+ await assert.rejects(displayCredit(host,f.stream,{...command,generation:0}),{code:'user_domain_stale_epoch'});await assert.rejects(displayCredit(host,f.stream,{...pull,generation:0}),{code:'user_domain_stale_reference'});
  f.stream.previous=null;f.stream.regionCurrent=async()=>{queries++;return false};
  assert.equal((await displayCredit(host,f.stream,command)).frame_sent,false);assert.equal(queries,1,'a possible frame still requires fresh final delivery admission');assert.equal(reads,0);
 });
@@ -140,4 +141,10 @@ test('MP-08/MP-10/MP-11 a native exact plan after an encode no frame took stays 
  assert.equal(nativeRevisionCurrent({native_revision:7},encoder),false,'an encoded packet must be the latest hand-off');
  assert.equal(nativeRevisionCurrent({native_exact:true,native_revision:7},{nativeRevision:undefined}),false,'a retired encoder');
  assert.equal(nativeRevisionCurrent({},encoder),true);
+ assert.equal(nativeRevisionCurrent({native_exact:true,native_revision:Infinity},encoder),false,'non-integer revision must fail closed');
+ assert.equal(nativeRevisionCurrent({native_exact:true,native_revision:7.5},encoder),false,'fractional revision must fail closed');
+ assert.equal(nativeRevisionCurrent(null,encoder),false);
+ assert.equal(nativeRevisionCurrent({native_exact:true,native_revision:5},null),false);
+ const f=fixture();f.sample.serial=Infinity;f.stream.producer.active={};f.stream.canPatchNative=()=>false;
+ assert.equal(f.empty(),false,'non-integer serial cannot take empty shortcut');
 });

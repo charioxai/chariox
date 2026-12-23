@@ -1,11 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // A followed target that ended before the home kernel could install it must not stop the other targets of
 // that kernel from being followed: real kernels, scoped relay and compiled CLI.
 // The relay is frozen (SIGSTOP) while the follower follows a second session, which then ends on the target;
 // afterwards a deadline fires on the first session's agent and its deadline_reached must reach the follower.
 // Credentials are generated for this disposable pair and never written to evidence.
+import { relayTestIssuer } from "../lib/relay-test-issuer.mjs"
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { createHmac, randomBytes, randomUUID, createHash } from "node:crypto"
+import { randomBytes, randomUUID, createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync, rmSync } from "node:fs"
 import { createServer } from "node:net"
 import { resolve, join, dirname } from "node:path"
@@ -39,14 +41,11 @@ const note = (name, data = {}) => {
   console.log(`MP-08/09/10/11 ${name}`)
 }
 const env = { PATH: process.env.PATH, NODE_OPTIONS: "--max-old-space-size=3072", IS_SANDBOX: "1", SHELL: "/bin/bash" }
-const secret = randomBytes(32).toString("base64url"), issuer = `outside-health-${randomUUID()}`
+const testIssuer = relayTestIssuer(), issuer = `outside-health-${randomUUID()}`
 function token(subject, kind, actions) {
-  const head = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")
-  const body = Buffer.from(JSON.stringify({ iss: issuer, sub: subject, subject_kind: kind, realm_id: issuer,
+  return testIssuer.sign({ iss: issuer, sub: subject, subject_kind: kind, realm_id: issuer,
     allowed_actions: actions, allowed_targets: null, iat: Math.floor(Date.now()/1000)-1,
-    exp: Math.floor(Date.now()/1000)+1800, jti: randomUUID(), user_id: "local" })).toString("base64url")
-  const input = `${head}.${body}`
-  return `${input}.${createHmac("sha256", secret).update(input).digest("base64url")}`
+    exp: Math.floor(Date.now()/1000)+1800, jti: randomUUID(), user_id: "local" })
 }
 async function freePort() {
   const server = createServer()
@@ -156,7 +155,7 @@ try {
   note("binaries", Object.fromEntries([binary, cliBinary, relayBinary].map(p => [p, createHash("sha256").update(readFileSync(p)).digest("hex")])))
   const relayPort = await freePort(), relayUrl = `ws://127.0.0.1:${relayPort}`
   mkdirSync(join(root, "relay"), { mode: 0o700 })
-  const relay = start(relayBinary, { HOME: root, CHARIOX_HOME: join(root, "relay"), CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: issuer, CHARIOX_RELAY_SCOPED_HMAC_SECRET: secret }, "relay")
+  const relay = start(relayBinary, { HOME: root, CHARIOX_HOME: join(root, "relay"), CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: issuer, ...testIssuer.env }, "relay")
   const home = await role("home"), worker = await role("worker")
   for (const r of [home, worker]) {
     const relayToken = token(r.status.daemon_id, "kernel", ["daemon.register", "daemon.heartbeat", "packet.route", "peer.request", "peer.event"])

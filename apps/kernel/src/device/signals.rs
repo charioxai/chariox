@@ -1,10 +1,12 @@
 //! The change signals of a D-Bus service, as the device services follow them: which signals to
 //! ask the bus for, and what one of them says. A follower names the properties it cares about,
 //! so a service that reports a signal strength every second wakes nobody who does not show it.
-use super::{error_name, log_debug, Bus, DeviceEnvironment, Tell};
+use super::{error_name, log_debug, Bus, BusPool, DeviceEnvironment, Tell};
 use futures_util::stream::{select_all, BoxStream};
 use futures_util::StreamExt as _;
 use std::collections::HashMap;
+use std::time::Duration;
+use tokio::time::Instant;
 use zbus::message::Type;
 use zbus::zvariant::Value;
 use zbus::{Connection, MatchRule, Message, MessageStream};
@@ -13,6 +15,9 @@ use zbus::{Connection, MatchRule, Message, MessageStream};
 const SIGNALS_QUEUED: usize = 64;
 /// A level counts as changed once it is this far from where it last counted.
 const LEVEL_STEP: u32 = 5;
+/// Minimum interval between level-only wakeups per `(object, property)` so
+/// flapping cellular/Wi-Fi signal quality does not trigger full D-Bus polls every 500ms.
+const LEVEL_MIN_INTERVAL: Duration = Duration::from_secs(2);
 /// Levels remembered at once; past it they are forgotten and each counts once again.
 const LEVELS_REMEMBERED: usize = 512;
 
@@ -214,11 +219,12 @@ fn level_of(value: &Value<'_>) -> Option<u32> {
 /// gone. Ends at once on a machine without that bus.
 pub(super) async fn tell_changes(
     environment: &DeviceEnvironment,
+    buses: &BusPool,
     bus: Bus,
     watched: &'static [Watched],
     tell: &Tell,
 ) {
-    let Ok(bus) = environment.connect(bus, environment.waits.call).await else {
+    let Ok(bus) = buses.connect_watch(environment, bus).await else {
         return;
     };
     let mut streams = Vec::new();
@@ -238,27 +244,81 @@ pub(super) async fn tell_changes(
     // What changed while the bus was being asked for these signals reached nobody: said once,
     // so whoever watches reads what is so now.
     tell.changed();
-    // Where each level last counted.
-    let mut levels: HashMap<(String, &'static str), u32> = HashMap::new();
-    while let Some((index, message)) = changes.next().await {
-        let Ok(message) = message else { continue };
-        match told(&watched[index], &message) {
-            Told::Started { .. } | Told::Stopped | Told::Changed => tell.changed(),
-            Told::Level {
-                object,
-                property,
-                value,
-            } => {
-                if levels.len() >= LEVELS_REMEMBERED {
-                    levels.clear();
+    // Where and when each level last counted, plus any rate-limited trailing value.
+    let mut levels: HashMap<(String, &'static str), (u32, Instant)> = HashMap::new();
+    let mut pending_levels: HashMap<(String, &'static str), u32> = HashMap::new();
+    loop {
+        let next_due = pending_levels
+            .keys()
+            .filter_map(|key| levels.get(key).map(|(_, at)| *at + LEVEL_MIN_INTERVAL))
+            .min();
+        tokio::select! {
+            item = changes.next() => {
+                let Some((index, message)) = item else { break };
+                let Ok(message) = message else { continue };
+                match told(&watched[index], &message) {
+                    Told::Started { .. } | Told::Stopped => {
+                        levels.clear();
+                        pending_levels.clear();
+                        tell.changed();
+                    }
+                    Told::Changed => tell.changed(),
+                    Told::Level {
+                        object,
+                        property,
+                        value,
+                    } => {
+                        if levels.len() >= LEVELS_REMEMBERED {
+                            levels.clear();
+                            pending_levels.clear();
+                        }
+                        let key = (object, property);
+                        let now = Instant::now();
+                        match levels.get(&key).copied() {
+                            None => {
+                                levels.insert(key, (value, now));
+                                tell.changed();
+                            }
+                            Some((counted, last_at)) => {
+                                if counted.abs_diff(value) < LEVEL_STEP {
+                                    pending_levels.remove(&key);
+                                } else if now.saturating_duration_since(last_at) >= LEVEL_MIN_INTERVAL {
+                                    pending_levels.remove(&key);
+                                    levels.insert(key, (value, now));
+                                    tell.changed();
+                                } else {
+                                    pending_levels.insert(key, value);
+                                }
+                            }
+                        }
+                    }
+                    Told::Nothing => {}
                 }
-                let counted = levels.get(&(object.clone(), property)).copied();
-                if counted.is_none_or(|counted| counted.abs_diff(value) >= LEVEL_STEP) {
-                    levels.insert((object, property), value);
+            }
+            () = async {
+                match next_due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let now = Instant::now();
+                let mut changed = false;
+                pending_levels.retain(|key, value| {
+                    let Some((counted, at)) = levels.get_mut(key) else {
+                        return false;
+                    };
+                    if now < *at + LEVEL_MIN_INTERVAL {
+                        return true;
+                    }
+                    *counted = *value;
+                    *at = now;
+                    changed = true;
+                    false
+                });
+                if changed {
                     tell.changed();
                 }
             }
-            Told::Nothing => {}
         }
     }
 }

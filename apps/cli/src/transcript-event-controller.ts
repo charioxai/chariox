@@ -38,7 +38,7 @@ export type TranscriptEventControllerDeps = {
   syncVisibleTranscriptPreview: () => void
   scrollTranscriptToBottom: () => void
   updateSessionChrome: () => void
-  setWaitingRoomCloudNotice: (text: string) => void
+  setRoomListCloudNotice: (text: string) => void
   rebuildTranscript: () => void
 }
 
@@ -124,12 +124,15 @@ export function createTranscriptEventController(deps: TranscriptEventControllerD
       appendNotice(text)
       return
     }
-    deps.setWaitingRoomCloudNotice(text)
+    deps.setRoomListCloudNotice(text)
     deps.rebuildTranscript()
     deps.updateSessionChrome()
   }
 
   const appendProviderError = (text: string) => {
+    if (typeof text !== "string") {
+      return
+    }
     const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim()
     if (!normalized) {
       return

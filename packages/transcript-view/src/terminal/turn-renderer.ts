@@ -2,8 +2,25 @@ import type {
   TerminalOutputEntry,
   TerminalTurnState,
 } from "./runtime-state.js"
+const MAX_ECMA_DATE_MS = 8.64e15
+
 function formatLocalInstant(timestampMs: number, options: Intl.DateTimeFormatOptions): string {
-  return Number.isFinite(timestampMs) ? new Intl.DateTimeFormat(undefined, options).format(timestampMs) : ""
+  return typeof timestampMs === "number" && Number.isFinite(timestampMs) && Math.abs(timestampMs) <= MAX_ECMA_DATE_MS
+    ? new Intl.DateTimeFormat(undefined, options).format(timestampMs)
+    : ""
+}
+
+function maxFiniteTimestamp(left: number | undefined, right: number | undefined): number {
+  const a = typeof left === "number" && Number.isFinite(left) ? left : 0
+  const b = typeof right === "number" && Number.isFinite(right) ? right : 0
+  return Math.max(a, b)
+}
+
+function compareDescendingTimestamps(left: number, right: number): number {
+  const a = typeof left === "number" && Number.isFinite(left) ? left : Number.NEGATIVE_INFINITY
+  const b = typeof right === "number" && Number.isFinite(right) ? right : Number.NEGATIVE_INFINITY
+  const delta = b - a
+  return Number.isNaN(delta) ? 0 : delta
 }
 import {
   renderFreeformChevronIcon,
@@ -157,8 +174,8 @@ function foldDuplicateProviderRunGroups(groups: TerminalRenderGroup[]): Terminal
         target.entries.push(...group.entries)
         target.turn = {
           ...target.turn,
-          lastEntryAtMs: Math.max(target.turn.lastEntryAtMs, group.turn.lastEntryAtMs),
-          completedAtMs: Math.max(target.turn.completedAtMs ?? 0, group.turn.completedAtMs ?? 0),
+          lastEntryAtMs: maxFiniteTimestamp(target.turn.lastEntryAtMs, group.turn.lastEntryAtMs),
+          completedAtMs: maxFiniteTimestamp(target.turn.completedAtMs, group.turn.completedAtMs),
         }
         folded.add(group)
         continue
@@ -292,7 +309,7 @@ function foldPrivateContinuationGroups(
     const targetGroup = (
       targetCandidates
         .filter((candidate) => candidate.turn.kernelSettlementStatus === "cancelled")
-        .sort((left, right) => right.turn.startedAtMs - left.turn.startedAtMs)
+        .sort((left, right) => compareDescendingTimestamps(left.turn.startedAtMs, right.turn.startedAtMs))
         .at(0)
       ?? targetCandidates
         .filter((candidate) => candidate.entries.some((entry) => (
@@ -301,10 +318,10 @@ function foldPrivateContinuationGroups(
             && continuationAttachmentIds.has(entry.sourceAttachmentId),
           )
         )))
-        .sort((left, right) => right.turn.startedAtMs - left.turn.startedAtMs)
+        .sort((left, right) => compareDescendingTimestamps(left.turn.startedAtMs, right.turn.startedAtMs))
         .at(0)
       ?? targetCandidates
-        .sort((left, right) => right.turn.startedAtMs - left.turn.startedAtMs)
+        .sort((left, right) => compareDescendingTimestamps(left.turn.startedAtMs, right.turn.startedAtMs))
         .at(0)
     )
     if (!targetGroup) {
@@ -315,7 +332,7 @@ function foldPrivateContinuationGroups(
     )))
     targetGroup.turn = {
       ...targetGroup.turn,
-      lastEntryAtMs: Math.max(
+      lastEntryAtMs: maxFiniteTimestamp(
         targetGroup.turn.lastEntryAtMs,
         continuationGroup.turn.lastEntryAtMs,
       ),
@@ -857,7 +874,10 @@ export function formatElapsedTurnDuration(startedAtMs: number, nowMs: number): s
 }
 
 export function formatDurationMs(durationMs: number): string {
-  if (durationMs > 0 && durationMs < 1_000) {
+  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs <= 0) {
+    return "0s"
+  }
+  if (durationMs < 1_000) {
     return "<1s"
   }
   const totalSeconds = Math.floor(durationMs / 1000)

@@ -90,20 +90,55 @@ export class BrowserCardVerification {
     this.receipt=null;this.request=null;this.closed=false;
     this.bindingName='charioxVerification_'+randomUUID().replaceAll('-','_');
     this.contextId=null;this.inputSequence=0;this.consumedSequence=0;this.inputAt=0;this.cleanupId=null;this.inputValue=null;
+    this.bindingPromise=null;
     this.unsubscribe=connection.subscribe(message=>this.observe(message));
   }
-  async bindInput(objectId,contextId,resolverId) {
-    if(this.contextId!==null)return;
-    await this.connection.send('Runtime.addBinding',{name:this.bindingName,executionContextId:contextId},this.sessionId);
-    const result=await this.connection.send('Runtime.callFunctionOn',{objectId,functionDeclaration:String(bindVerificationInput),arguments:[{value:this.bindingName},...(resolverId ? [{objectId:resolverId}] : [])],returnByValue:false},this.sessionId);
-    if(result.exceptionDetails || !result.result?.objectId)throw new Error('Browser verification input acknowledgement could not start');
-    this.cleanupId=result.result.objectId;this.contextId=contextId;
+  releaseCleanup(cleanupId) {
+    if (!cleanupId) return Promise.resolve();
+    return this.connection.send('Runtime.callFunctionOn',{objectId:cleanupId,functionDeclaration:'function(){this()}',returnByValue:true},this.sessionId)
+      .catch(()=>{}).finally(()=>this.connection.send('Runtime.releaseObject',{objectId:cleanupId},this.sessionId).catch(()=>{}));
+  }
+  removeBinding() {
+    return this.connection.send('Runtime.removeBinding',{name:this.bindingName},this.sessionId).catch(()=>{});
+  }
+  bindInput(objectId,contextId,resolverId) {
+    if(this.closed || this.contextId!==null)return Promise.resolve();
+    if(this.bindingPromise)return this.bindingPromise;
+    let settled=false;
+    const promise=(async()=>{
+      let bindingAdded=false;
+      try {
+        await this.connection.send('Runtime.addBinding',{name:this.bindingName,executionContextId:contextId},this.sessionId);
+        bindingAdded=true;
+        if(this.closed) {await this.removeBinding();return}
+        const result=await this.connection.send('Runtime.callFunctionOn',{objectId,functionDeclaration:String(bindVerificationInput),arguments:[{value:this.bindingName},...(resolverId ? [{objectId:resolverId}] : [])],returnByValue:false},this.sessionId);
+        if(result.exceptionDetails || !result.result?.objectId) {
+          if(result.result?.objectId)await this.connection.send('Runtime.releaseObject',{objectId:result.result.objectId},this.sessionId).catch(()=>{});
+          if(this.closed) {await this.removeBinding();return}
+          throw new Error('Browser verification input acknowledgement could not start');
+        }
+        if(this.closed) {
+          await this.releaseCleanup(result.result.objectId);
+          await this.removeBinding();
+          return;
+        }
+        this.cleanupId=result.result.objectId;this.contextId=contextId;
+      } catch (error) {
+        if(bindingAdded)await this.removeBinding();
+        throw error;
+      } finally {
+        settled=true;
+        if(this.bindingPromise===promise)this.bindingPromise=null;
+      }
+    })();
+    if(!settled)this.bindingPromise=promise;
+    return promise;
   }
   close() {
     if(this.closed)return;
     this.closed=true;this.unsubscribe();this.request=null;this.inputValue=null;
-    const cleanup=this.cleanupId ? this.connection.send('Runtime.callFunctionOn',{objectId:this.cleanupId,functionDeclaration:'function(){this()}',returnByValue:true},this.sessionId).catch(()=>{}).finally(()=>this.connection.send('Runtime.releaseObject',{objectId:this.cleanupId},this.sessionId).catch(()=>{})) : Promise.resolve();
-    void cleanup.finally(()=>this.connection.send('Runtime.removeBinding',{name:this.bindingName},this.sessionId).catch(()=>{}));
+    const cleanupId=this.cleanupId;this.cleanupId=null;
+    void this.releaseCleanup(cleanupId).finally(()=>this.removeBinding());
   }
   observe(message) {
     if(this.closed || this.receipt?.result==='accepted' || message.sessionId!==this.sessionId)return;
@@ -142,11 +177,13 @@ export class BrowserCardVerification {
     const request=this.request;
     if(!request || request.status===null || event.encodedDataLength>65536) {this.finish('failed',event.requestId);return}
     const response=await this.connection.send('Network.getResponseBody',{requestId:request.id},this.sessionId);
+    if(this.closed || this.request!==request)return;
     if(typeof response.body!=='string' || response.body.length>131072) {this.finish('failed',request.id);return}
     const body=response.base64Encoded?Buffer.from(response.body,'base64').toString('utf8'):response.body;
     let accepted=false;try {accepted=booleanAt(JSON.parse(body),this.config.accepted_json_pointer)}catch {}
     // An old response cannot accept a newer attempt or a replacement document.
     const current=(await this.connection.send('Page.getFrameTree',{},this.sessionId)).frameTree?.frame;
+    if(this.closed || this.request!==request)return;
     if(current?.id!==this.frame.id || current.loaderId!==this.frame.loaderId) {this.finish('failed',request.id);return}
     this.finish(accepted?'accepted':'rejected',request.id);
   }

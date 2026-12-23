@@ -23,13 +23,14 @@ fn needs_view_path(actions: &[chariox_app_package::v2::UiActionDeclaration], too
         .any(|action| action.name == tool && matches!(action.effect, Approval | PersonConfirmed))
 }
 
-/// Whether the catalog's tool `called` (the installation-namespaced name the agent calls) is the
-/// backend tool of such an action: the signed declarations name actions by their local tool names.
-fn gated_backend_tool(
-    catalog: &chariox_app_runtime::app_catalog::AppCatalog,
+/// Returns the local declared action name when the catalog's tool `called` (the
+/// installation-namespaced name the agent calls) is the backend tool of an action whose approval
+/// or confirmation card only `chariox.app_view_invoke` raises.
+fn gated_backend_action<'a>(
+    catalog: &'a chariox_app_runtime::app_catalog::AppCatalog,
     called: &str,
-) -> bool {
-    is_gated(
+) -> Option<&'a str> {
+    gated_local_action(
         catalog.ui_actions(),
         catalog
             .tools()
@@ -38,15 +39,15 @@ fn gated_backend_tool(
     )
 }
 
-fn is_gated<'a>(
+fn gated_local_action<'a>(
     actions: &[chariox_app_package::v2::UiActionDeclaration],
     tools: impl IntoIterator<Item = (&'a str, &'a str)>,
     called: &str,
-) -> bool {
+) -> Option<&'a str> {
     tools
         .into_iter()
         .find(|(namespaced, _)| *namespaced == called)
-        .is_some_and(|(_, local)| needs_view_path(actions, local))
+        .and_then(|(_, local)| needs_view_path(actions, local).then_some(local))
 }
 
 #[cfg(test)]
@@ -83,23 +84,32 @@ mod needs_view_path_tests {
         for tool in ["get_pull_request", "comment", "undeclared"] {
             assert!(!needs_view_path(&actions, tool), "{tool}");
         }
-        // An agent names the namespaced tool; the declarations name the local one.
+        // An agent names the namespaced tool; the declarations and app_view_invoke name the local one.
         let tools = [
             ("app_merge_82bd", "merge_pull_request"),
             ("app_get_82bd", "get_pull_request"),
         ];
-        assert!(is_gated(&actions, tools, "app_merge_82bd"));
-        assert!(!is_gated(&actions, tools, "app_get_82bd"));
-        assert!(
-            !is_gated(&actions, tools, "merge_pull_request"),
+        let local_action = gated_local_action(&actions, tools, "app_merge_82bd");
+        assert_eq!(local_action, Some("merge_pull_request"));
+        assert_eq!(gated_local_action(&actions, tools, "app_get_82bd"), None);
+        assert_eq!(
+            gated_local_action(&actions, tools, "merge_pull_request"),
+            None,
             "the local name is not a callable tool"
         );
-        assert!(!is_gated(&actions, tools, "app_unknown"));
-        let refused = app_call_errors::needs_approval_path("merge_pull_request", "github");
+        assert_eq!(gated_local_action(&actions, tools, "app_unknown"), None);
+        let refused = app_call_errors::needs_approval_path(local_action.unwrap(), "github");
         assert_eq!(refused.0, "USE_APP_VIEW_INVOKE");
         assert!(
-            refused.1.contains("chariox.app_view_invoke"),
+            refused.1.contains(
+                "call chariox.app_view_invoke with view \"github\" and action \"merge_pull_request\""
+            ),
             "{}",
+            refused.1
+        );
+        assert!(
+            !refused.1.contains("app_merge_82bd"),
+            "refusal must not tell the agent to pass the namespaced tool name: {}",
             refused.1
         );
     }
@@ -179,10 +189,9 @@ impl KernelRuntimeState {
         }
         // An action the person must approve is asked for only on the view path: a tool call
         // would run it without the card, whatever the App's own code checks.
-        if gated_backend_tool(lease.catalog().app_catalog(), &tool.tool_name) {
+        if let Some(action) = gated_backend_action(lease.catalog().app_catalog(), &tool.tool_name) {
             return Err(coded(app_call_errors::needs_approval_path(
-                &tool.tool_name,
-                &tool.name,
+                action, &tool.name,
             )));
         }
         let slot = lease

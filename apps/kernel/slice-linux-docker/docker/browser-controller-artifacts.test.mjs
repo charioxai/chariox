@@ -150,3 +150,21 @@ for (const scenario of ["matching", "unrelated_frame", "top_frame", "child_navig
     assert.equal(calls.filter(call => call.method === "DOM.setFileInputFiles").length, scenario === "matching" ? 1 : 0);
   });
 }
+
+test("Row 1449: BrowserPassiveCapture tolerates out-of-range wallTime and non-object headers without throwing", () => {
+  const capture = new BrowserPassiveCapture();
+  capture.record({
+    sessionId: "s1",
+    method: "Network.requestWillBeSent",
+    params: {
+      requestId: "req-1",
+      loaderId: "doc-1",
+      wallTime: 1e20,
+      request: { method: "GET", url: "https://example.com/a?secret=1", headers: "invalid" },
+    },
+  }, { targetId: "t1", documentId: "doc-1" });
+  const har = JSON.parse(Buffer.from(capture.capture("t1", "doc-1").data_base64, "base64").toString("utf8"));
+  assert.equal(har.log.entries.length, 1);
+  assert.equal(har.log.entries[0].startedDateTime, null);
+  assert.deepEqual(har.log.entries[0].request.headers, []);
+});

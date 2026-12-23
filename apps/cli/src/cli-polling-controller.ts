@@ -115,10 +115,11 @@ export function createCliPollingController(deps: CliPollingControllerDeps) {
           throw error
         }
         if (!bindingStillCurrent()) return
-        if (records.length > 0) {
+        const safeRecords = Array.isArray(records) ? records : []
+        if (safeRecords.length > 0) {
           deps.recordDaemonActivity("terminal_output")
         }
-        deps.queueTerminalOutputRecords(records)
+        deps.queueTerminalOutputRecords(safeRecords)
       },
     })
   }
@@ -146,7 +147,8 @@ export function createCliPollingController(deps: CliPollingControllerDeps) {
         }
         if (!bindingStillCurrent()) return
         deps.recordDaemonActivity("runtime_notices")
-        for (const notice of notices) {
+        const safeNotices = Array.isArray(notices) ? notices : []
+        for (const notice of safeNotices) {
           if (!runtimeNoticeShouldRenderInAgentPane(notice.message)) {
             continue
           }
@@ -170,10 +172,15 @@ export function createCliPollingController(deps: CliPollingControllerDeps) {
           return
         }
         const previousSession = deps.getSession()
+        const preFetchRun = deps.getProviderRun()
         const attachmentId = deps.getAttachment()?.id
         const bindingStillCurrent = () => deps.isAttached()
           && deps.getSession().id === previousSession.id
           && deps.getAttachment()?.id === attachmentId
+        const liveProviderRunChanged = (currentRun: RuntimeProviderRun | null) =>
+          preFetchRun === null
+            ? currentRun !== null
+            : (currentRun === null || !deps.sameProviderRun(preFetchRun, currentRun))
         const shouldRefreshWorkflowOutline = deps.workflowScreenActive()
         const previousWorkflowRuntimeSignature = shouldRefreshWorkflowOutline
           ? workflowRuntimeSignature(previousSession)
@@ -210,6 +217,7 @@ export function createCliPollingController(deps: CliPollingControllerDeps) {
             deps.setWorkspaceLiveSyncStatus(status)
             deps.updateSessionChrome()
           } catch (error) {
+            if (!bindingStillCurrent()) return
             deps.logger?.warn("workspace live sync status refresh failed", {
               error: deps.formatError(error),
               session_id: projectedSession.id,
@@ -217,10 +225,11 @@ export function createCliPollingController(deps: CliPollingControllerDeps) {
           }
         }
         if (session.active_provider_run_id) {
-          const activeRun = deps.getProviderRun()
           const run = await deps.tryGetProviderRun(session.active_provider_run_id)
           if (!bindingStillCurrent()) return
-          if (run && (!activeRun || !deps.sameProviderRun(activeRun, run))) {
+          const activeRun = deps.getProviderRun()
+          // Preserve any newer live provider-run update that landed after the poll snapshot began.
+          if (!liveProviderRunChanged(activeRun) && run && (!activeRun || !deps.sameProviderRun(activeRun, run))) {
             deps.logProviderRunDebug("session poll refreshed provider run", run, {
               session_id: session.id,
               previous_provider_run_id: activeRun?.id ?? null,
@@ -245,14 +254,17 @@ export function createCliPollingController(deps: CliPollingControllerDeps) {
             deps.applySessionState(deps.projectSession(deps.getSession(), run))
             deps.updateSessionChrome()
           }
-        } else if (deps.getProviderRun()) {
-          deps.logProviderRunDebug("session poll cleared provider run", deps.getProviderRun(), {
-            session_id: session.id,
-          })
-          deps.setProviderRun(null)
-          deps.updateSessionChrome()
-          if (sessionShouldRecoverMissingActiveProviderRun(session)) {
-            void deps.recoverProviderRun("missing active provider run")
+        } else {
+          const activeRun = deps.getProviderRun()
+          if (activeRun && !liveProviderRunChanged(activeRun)) {
+            deps.logProviderRunDebug("session poll cleared provider run", activeRun, {
+              session_id: session.id,
+            })
+            deps.setProviderRun(null)
+            deps.updateSessionChrome()
+            if (sessionShouldRecoverMissingActiveProviderRun(session)) {
+              void deps.recoverProviderRun("missing active provider run")
+            }
           }
         }
       },

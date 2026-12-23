@@ -9,20 +9,20 @@ import type { ExternalProviderSessionRecord, SliceRecord, RoomListSessionSummary
 import type { RelayStatusView, TerminalView } from "./relay-api.js"
 import type { SessionListEntry } from "./sessions.js"
 import type { LocalKernelPresence } from "./local-kernel-presence.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 import { createWaitingRoomState } from "./waiting-room-state.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 import type {
   RemoteKernelView,
   RemoteMachineView,
   KernelInventory,
 } from "./kernel-inventory-api.js"
-import { createWaitingRoomInventoryRefreshController } from "./waiting-room-inventory-refresh-controller.js"
+import { createRoomListInventoryRefreshController } from "./room-list-inventory-refresh-controller.js"
 import { LocalIpcError } from "./ipc.js"
 import {
-  createWaitingRoomInventoryCache,
-  waitingRoomInventoryCacheScopeKey,
-} from "./waiting-room-inventory-cache.js"
+  createRoomListInventoryCache,
+  roomListInventoryCacheScopeKey,
+} from "./room-list-inventory-cache.js"
 
 import type { MachineAllocationCapability } from "./machine-allocation-api.js"
 
@@ -199,13 +199,13 @@ test("Cloud scope change reloads cache before persisting a fresh direct target",
 
 test("in-flight inventory from the previous Cloud scope is discarded before retry", async () => {
   const directory = mkdtempSync(join(tmpdir(), "chariox-waiting-room-inflight-scope-"))
-  const scopeA = waitingRoomInventoryCacheScopeKey({
+  const scopeA = roomListInventoryCacheScopeKey({
     apiUrl: "https://cloud.example",
     accountId: "account-a",
     userId: "user-a",
     realmId: "realm-a",
   })
-  const scopeB = waitingRoomInventoryCacheScopeKey({
+  const scopeB = roomListInventoryCacheScopeKey({
     apiUrl: "https://cloud.example",
     accountId: "account-b",
     userId: "user-b",
@@ -213,7 +213,7 @@ test("in-flight inventory from the previous Cloud scope is discarded before retr
   })
   let scope = scopeA
   try {
-    const cache = createWaitingRoomInventoryCache(directory, () => 1_000, {}, () => scope)
+    const cache = createRoomListInventoryCache(directory, () => 1_000, {}, () => scope)
     cache.persist(inventory("cached-a", {
       kernelId: "kernel-a",
       sessions: [{ ...session("session-cached-a"), alias: "pr_reviewer" }],
@@ -282,7 +282,7 @@ test("repeated in-flight scope changes settle the refresh as an error", async ()
 
   assert.equal(harness.inventoryStatus(), "error")
   assert.deepEqual(harness.availableSessions(), [])
-  assert.equal(harness.warnings().at(-1)?.message, "waiting room inventory scope changed repeatedly during refresh")
+  assert.equal(harness.warnings().at(-1)?.message, "room list inventory scope changed repeatedly during refresh")
 })
 
 test("direct target projection follows a kernel pivot and rollback", () => {
@@ -358,7 +358,7 @@ test("waiting room inventory refresh reports failures", async () => {
   await harness.controller.refreshNow()
 
   assert.equal(harness.inventoryStatus(), "error")
-  assert.equal(harness.warnings().at(-1)?.message, "waiting room inventory refresh failed")
+  assert.equal(harness.warnings().at(-1)?.message, "room list inventory refresh failed")
   assert.equal(harness.reconcileCount(), 1)
 })
 
@@ -741,7 +741,7 @@ function createHarness(options: {
   let relayStatus: RelayStatusView | null = null
   let remoteMachines: RemoteMachineView[] = []
   let remoteKernels: RemoteKernelView[] = []
-  let projects: WaitingRoomProjectSummary[] = []
+  let projects: RoomListProjectSummary[] = []
   let externalProviderSessions: ExternalProviderSessionRecord[] = []
   let externalProviderSessionsPage = { hasMore: false, nextCursor: null as string | null }
   let machineAllocationCapability: MachineAllocationCapability | null | undefined
@@ -751,7 +751,7 @@ function createHarness(options: {
   const warnings: Array<{ message: string; fields: Record<string, unknown> }> = []
   const snapshots = [...(options.snapshots ?? [inventory("v1")])]
 
-  const controller = createWaitingRoomInventoryRefreshController({
+  const controller = createRoomListInventoryRefreshController({
     isKernelConnected: () => options.connected ?? true,
     ...(options.nowMs ? { nowMs: options.nowMs } : {}),
     ...(options.getSessionPage ? { getSessionPage: options.getSessionPage } : {}),
@@ -759,7 +759,7 @@ function createHarness(options: {
     setInventoryStatus: (status) => {
       inventoryStatus = status
     },
-    getWaitingRoomState: () => startState,
+    getRoomListState: () => startState,
     getInventory: async () => {
       inventoryCalls += 1
       if (options.getInventory) {
@@ -802,7 +802,7 @@ function createHarness(options: {
     setExternalProviderSessionsPage: (page) => {
       externalProviderSessionsPage = page
     },
-    reconcileWaitingRoom: (state) => {
+    reconcileRoomList: (state) => {
       startState = state
       reconcileCount += 1
     },
@@ -891,7 +891,7 @@ function session(id: string): RoomListSessionSummary {
   }
 }
 
-function project(id: string, name: string): WaitingRoomProjectSummary {
+function project(id: string, name: string): RoomListProjectSummary {
   return {
     id,
     owner_user_id: "owner",

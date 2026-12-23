@@ -24,16 +24,20 @@ test("providerRunRecoveryActions reports mismatched session provider runs", () =
   ])
 })
 
-test("providerRunRecoveryActions reports missing active remote worker runs", () => {
-  assert.deepEqual(providerRunRecoveryActions({
-    agent: {
-      id: "agent-1",
-      agent_ref: "A1",
-      state: "Working",
-      remote_execution: {
-        worker_machine_id: "hetzner",
-      },
+test("providerRunRecoveryActions reports missing active remote worker runs only when projected busy", () => {
+  const remoteAgent = {
+    id: "agent-1",
+    agent_ref: "A1",
+    state: "Working",
+    is_processing: true,
+    remote_execution: {
+      worker_machine_id: "hetzner",
     },
+  }
+  assert.deepEqual(providerRunRecoveryActions({ agent: remoteAgent }), [])
+  assert.deepEqual(providerRunRecoveryActions({
+    agent: remoteAgent,
+    agentBusy: true,
   }), [
     "run /kernel remote-runtime and /machine kernels hetzner; reconnect or relaunch the remote/slice worker before sending prompts to that remote/slice agent if no active worker run appears",
   ])
@@ -67,7 +71,7 @@ test("providerRunRecoveryActions uses projected busy state when supplied", () =>
   ])
 })
 
-test("remoteWorkerProviderRunIsMissing shares legacy and projected busy policy", () => {
+test("remoteWorkerProviderRunIsMissing requires projected busy state and ignores stale legacy flags", () => {
   const agent = {
     id: "agent-1",
     agent_ref: "A1",
@@ -78,8 +82,9 @@ test("remoteWorkerProviderRunIsMissing shares legacy and projected busy policy",
     },
   }
 
-  assert.equal(remoteWorkerProviderRunIsMissing({ agent }), true)
+  assert.equal(remoteWorkerProviderRunIsMissing({ agent }), false)
   assert.equal(remoteWorkerProviderRunIsMissing({ agent, agentBusy: false }), false)
+  assert.equal(remoteWorkerProviderRunIsMissing({ agent, agentBusy: true }), true)
   assert.equal(remoteWorkerProviderRunIsMissing({
     agent: {
       ...agent,

@@ -23,7 +23,7 @@ export function selectResponsePaneAgents<T extends ResponsePaneAgent>(
   const firstAgent = agents[0] ?? null
 
   if (split) {
-    const perScreen = Math.max(1, Math.floor(maxAgentsPerScreen))
+    const perScreen = Number.isFinite(maxAgentsPerScreen) ? Math.max(1, Math.floor(maxAgentsPerScreen)) : 3
     const focusedIndex = Math.max(
       0,
       agents.findIndex((agent) => agent.id === focusedAgentId),

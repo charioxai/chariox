@@ -5,11 +5,11 @@ export type AgentFocusTransitionController = {
 }
 
 export function createAgentFocusTransitionController(): AgentFocusTransitionController {
-  let pendingTransition: Promise<void> | null = null
+  const pendingTransitions = new Set<Promise<void>>()
 
   return {
     hasPending() {
-      return pendingTransition !== null
+      return pendingTransitions.size > 0
     },
     async track<T>(operation: () => Promise<T>): Promise<T> {
       const transition = operation()
@@ -17,20 +17,17 @@ export function createAgentFocusTransitionController(): AgentFocusTransitionCont
         () => undefined,
         () => undefined,
       )
-      pendingTransition = completion
+      pendingTransitions.add(completion)
       try {
         return await transition
       } finally {
-        if (pendingTransition === completion) {
-          pendingTransition = null
-        }
+        pendingTransitions.delete(completion)
       }
     },
     async wait() {
-      if (!pendingTransition) {
-        return
+      while (pendingTransitions.size > 0) {
+        await Promise.all([...pendingTransitions])
       }
-      await pendingTransition
     },
   }
 }

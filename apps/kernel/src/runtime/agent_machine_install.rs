@@ -56,6 +56,13 @@ pub(crate) struct AgentInstallDriver {
     pub(crate) status: Arc<
         dyn Fn(&str) -> Result<ManagedContextOutboundOperationStatus, DaemonError> + Send + Sync,
     >,
+    pub(crate) report_stopped: Arc<
+        dyn Fn(
+                ManagedContextTransferTicket,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            + Send
+            + Sync,
+    >,
 }
 
 /// Per-allocation acquiring context + pending transfer ticket cache (backed by durable state).
@@ -171,12 +178,15 @@ impl Drop for WatcherGuard {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum InstallAttemptOutcome {
     /// Transfer finished cleanly or reached a terminal refusal (stop watching).
     Done,
     /// Transient ticket, start, or outbound-transfer failure (claim cleared; retry on next poll).
-    Retry,
+    Retry {
+        /// Set when a retryable transfer failure deferred its `CopyBlock::Stopped` report to Cloud.
+        deferred_stopped_ticket: Option<Box<ManagedContextTransferTicket>>,
+    },
 }
 
 /// The service answers only the kernel that acquired the machine: any other kernel is told once
@@ -334,6 +344,37 @@ async fn watch_acquired_machine_install<FState, StateFut, FTicket, TicketFut>(
     initial_state: &str,
     watch_interval: Duration,
     transfer_poll_interval: Duration,
+    read_machine_state: FState,
+    read_ticket: FTicket,
+) where
+    FState: FnMut(&str) -> StateFut,
+    StateFut: std::future::Future<Output = Result<Option<(String, Option<String>)>, DaemonError>>,
+    FTicket: FnMut(&str) -> TicketFut,
+    TicketFut: std::future::Future<Output = Result<ManagedContextTransferTicket, DaemonError>>,
+{
+    watch_acquired_machine_install_with_max_polls(
+        state,
+        driver,
+        allocation_ref,
+        initial_state,
+        watch_interval,
+        transfer_poll_interval,
+        WATCH_MAX_POLLS,
+        read_machine_state,
+        read_ticket,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn watch_acquired_machine_install_with_max_polls<FState, StateFut, FTicket, TicketFut>(
+    state: &KernelRuntimeState,
+    driver: &AgentInstallDriver,
+    allocation_ref: &str,
+    initial_state: &str,
+    watch_interval: Duration,
+    transfer_poll_interval: Duration,
+    max_polls: usize,
     mut read_machine_state: FState,
     mut read_ticket: FTicket,
 ) where
@@ -343,7 +384,8 @@ async fn watch_acquired_machine_install<FState, StateFut, FTicket, TicketFut>(
     TicketFut: std::future::Future<Output = Result<ManagedContextTransferTicket, DaemonError>>,
 {
     let mut current_state = initial_state.to_string();
-    for attempt in 0..WATCH_MAX_POLLS {
+    let mut last_deferred_stopped_ticket: Option<ManagedContextTransferTicket> = None;
+    for attempt in 0..max_polls {
         if attempt > 0 {
             tokio::time::sleep(watch_interval).await;
             match read_machine_state(allocation_ref).await {
@@ -376,7 +418,14 @@ async fn watch_acquired_machine_install<FState, StateFut, FTicket, TicketFut>(
             .await
             {
                 InstallAttemptOutcome::Done => return,
-                InstallAttemptOutcome::Retry => continue,
+                InstallAttemptOutcome::Retry {
+                    deferred_stopped_ticket,
+                } => {
+                    if let Some(ticket) = deferred_stopped_ticket {
+                        last_deferred_stopped_ticket = Some(*ticket);
+                    }
+                    continue;
+                }
             }
         }
         if !is_pre_ready_install_state(&current_state) {
@@ -384,6 +433,9 @@ async fn watch_acquired_machine_install<FState, StateFut, FTicket, TicketFut>(
             state.forget_agent_install(allocation_ref);
             return;
         }
+    }
+    if let Some(ticket) = last_deferred_stopped_ticket {
+        (driver.report_stopped)(ticket).await;
     }
 }
 
@@ -454,13 +506,15 @@ where
                         serde_json::json!({ "allocation_ref": allocation_ref, "error": error.to_string() }),
                     );
                     state.agent_install_attempts().forget(allocation_ref);
-                    return InstallAttemptOutcome::Retry;
+                    return InstallAttemptOutcome::Retry {
+                        deferred_stopped_ticket: None,
+                    };
                 }
             }
         }
     };
     let context = explicit_install_context(state, allocation_ref);
-    let initial_status = match (driver.start)(ticket, context) {
+    let initial_status = match (driver.start)(ticket.clone(), context) {
         Ok(status) => status,
         Err(error) => {
             crate::logging::warn_with_fields(
@@ -469,7 +523,9 @@ where
                 serde_json::json!({ "allocation_ref": allocation_ref, "error": error.to_string() }),
             );
             state.agent_install_attempts().forget(allocation_ref);
-            return InstallAttemptOutcome::Retry;
+            return InstallAttemptOutcome::Retry {
+                deferred_stopped_ticket: None,
+            };
         }
     };
     let mut status = initial_status;
@@ -493,7 +549,9 @@ where
                         }),
                     );
                     state.agent_install_attempts().forget(allocation_ref);
-                    return InstallAttemptOutcome::Retry;
+                    return InstallAttemptOutcome::Retry {
+                        deferred_stopped_ticket: Some(Box::new(ticket)),
+                    };
                 }
                 crate::logging::warn_with_fields(
                     "cloud.agent_machine_install",
@@ -525,14 +583,18 @@ where
                             }),
                         );
                         state.agent_install_attempts().forget(allocation_ref);
-                        return InstallAttemptOutcome::Retry;
+                        return InstallAttemptOutcome::Retry {
+                            deferred_stopped_ticket: None,
+                        };
                     }
                 }
             }
         }
     }
     state.agent_install_attempts().forget(allocation_ref);
-    InstallAttemptOutcome::Retry
+    InstallAttemptOutcome::Retry {
+        deferred_stopped_ticket: None,
+    }
 }
 
 async fn fetch_machine_state(
@@ -591,6 +653,17 @@ mod tests {
     use crate::managed_bootstrap::ManagedKernelContextPlan;
     use crate::managed_context::outbound_service::ManagedContextTransferTarget;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[allow(clippy::type_complexity)]
+    fn noop_report_stopped() -> Arc<
+        dyn Fn(
+                ManagedContextTransferTicket,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            + Send
+            + Sync,
+    > {
+        Arc::new(|_ticket| Box::pin(async {}))
+    }
 
     fn row(allocation: &str, state: &str) -> ControlPlaneMachineRow {
         ControlPlaneMachineRow {
@@ -810,6 +883,7 @@ mod tests {
                     false,
                 ))
             }),
+            report_stopped: noop_report_stopped(),
         };
         let ticket_calls_clone = Arc::clone(&ticket_calls);
         watch_acquired_machine_install(
@@ -882,6 +956,7 @@ mod tests {
                     ))
                 }
             }),
+            report_stopped: noop_report_stopped(),
         };
         watch_acquired_machine_install(
             &state,
@@ -923,6 +998,7 @@ mod tests {
                     false,
                 ))
             }),
+            report_stopped: noop_report_stopped(),
         };
         watch_acquired_machine_install(
             &state,
@@ -1118,6 +1194,7 @@ mod tests {
                     updated_at_ms: 1,
                 })
             }),
+            report_stopped: noop_report_stopped(),
         };
 
         let seen_state_creds = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -1268,6 +1345,7 @@ mod tests {
                     updated_at_ms: 2,
                 })
             }),
+            report_stopped: noop_report_stopped(),
         };
 
         watch_acquired_machine_install(
@@ -1505,6 +1583,7 @@ mod tests {
                     updated_at_ms: 2,
                 })
             }),
+            report_stopped: noop_report_stopped(),
         };
 
         watch_acquired_machine_install(
@@ -1610,6 +1689,7 @@ mod tests {
                     updated_at_ms: 1,
                 })
             }),
+            report_stopped: noop_report_stopped(),
         });
 
         let seen_get_creds = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -1776,6 +1856,405 @@ mod tests {
             *seen_ticket_creds.lock().unwrap(),
             vec!["rotated-grant-cred"],
             "production watcher sends rotated credential to /control-plane context_transfer automatically"
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_retryable_install_failure_followed_by_success_never_reports_stopped() {
+        use crate::runtime::terminal_pairings::public_key_thumbprint;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp = crate::test_support::TestTempDir::new("chariox-agent-install-defer-stopped");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local cloud fixture server");
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.user_config.state.path = Some(temp.path().join("state.db").display().to_string());
+        config.user_config_path = temp.path().join("config.toml");
+        config.user_config.history.operational.path =
+            Some(temp.path().join("operational.db").display().to_string());
+        config.user_config.artifacts.operational.root =
+            Some(temp.path().join("artifacts").display().to_string());
+        config.user_config.artifacts.operational.index_path =
+            Some(temp.path().join("artifacts.db").display().to_string());
+        config = config.with_session_history_root(temp.path().join("sessions"));
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: api_url.clone(),
+            account_id: "acct-defer".into(),
+            user_id: "owner-defer".into(),
+            realm_id: "realm".into(),
+            machine_id: Some(config.daemon_id.clone()),
+            kernel_credential: Some("synthetic-defer-credential".into()),
+            ..Default::default()
+        });
+        let target_private = crate::transport::relay_crypto::generate_private_key_base64();
+        let target_public =
+            crate::transport::relay_crypto::public_key_from_private_key_base64(&target_private)
+                .expect("valid X25519 target public key");
+        let plan = ManagedKernelContextPlan::all_providers_for_tests(
+            "ctx-defer-stopped",
+            &config.daemon_id,
+            &public_key_thumbprint(&config.relay_public_key),
+        );
+        let ticket = ManagedContextTransferTicket {
+            environment_id: "env-defer".to_string(),
+            context_plan: plan,
+            target: ManagedContextTransferTarget {
+                relay_realm_id: "realm".to_string(),
+                machine_id: "machine-dst".to_string(),
+                kernel_id: "kernel-dst".to_string(),
+                relay_public_key: target_public.clone(),
+                key_thumbprint: public_key_thumbprint(&target_public),
+            },
+        };
+        let ticket_for_server = ticket.clone();
+        let ticket_requests = Arc::new(AtomicUsize::new(0));
+        let ticket_requests_for_server = Arc::clone(&ticket_requests);
+        let reported_reasons = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let reported_for_server = Arc::clone(&reported_reasons);
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut content_len = None;
+                let mut header_end = None;
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some(val) = line
+                                    .split_once(':')
+                                    .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                    .map(|(_, v)| v.trim())
+                                {
+                                    content_len = val.parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len.unwrap_or(0) {
+                            break;
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw[..header_end.unwrap_or(raw.len())]);
+                let body_bytes = &raw[header_end.unwrap_or(raw.len())..];
+                let (status_line, resp_body) =
+                    if head.starts_with("POST /v1/kernels/context/ticket ") {
+                        ticket_requests_for_server.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            serde_json::to_string(&ticket_for_server).expect("serialize ticket"),
+                        )
+                    } else if head.starts_with("POST /v1/kernels/context/report ") {
+                        let payload: serde_json::Value =
+                            serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+                        if let Some(reason) = payload["reason"].as_str() {
+                            reported_for_server.lock().unwrap().push(reason.to_string());
+                        }
+                        ("200 OK", r#"{"recorded":true}"#.to_string())
+                    } else {
+                        ("404 Not Found", r#"{"error":"unexpected"}"#.to_string())
+                    };
+                let http = format!(
+                    "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = socket.write_all(http.as_bytes()).await;
+            }
+        });
+
+        let app = crate::DaemonApp::bootstrap(config).expect("bootstrap test app");
+        let router = Arc::new(
+            crate::runtime::router::CommandRouter::with_interactive_capacity(
+                Arc::new(tokio::sync::Mutex::new(app)),
+                4,
+            ),
+        );
+        let runtime = router.runtime_state();
+        let start_calls = Arc::new(AtomicUsize::new(0));
+        let start_calls_driver = Arc::clone(&start_calls);
+        let saw_retryable_failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_retryable_for_status = Arc::clone(&saw_retryable_failure);
+        let router_for_start = Arc::clone(&router);
+        let router_for_status = Arc::clone(&router);
+        let router_for_report = Arc::clone(&router);
+
+        let driver = AgentInstallDriver {
+            start: Arc::new(move |ticket, context| {
+                let attempt = start_calls_driver.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    // Real production start path: relay is not connected, so outbound fails with
+                    // retryable `managed_context_target_stopped` (CopyBlock::Stopped).
+                    let started = router_for_start
+                        .start_agent_machine_install(ticket, context)
+                        .expect("start_agent_machine_install must accept valid ticket");
+                    Ok(started)
+                } else {
+                    let plan = ticket.context_plan.package_binding();
+                    Ok(ManagedContextOutboundOperationStatus {
+                        context_id: plan.context_id,
+                        plan_digest: plan.plan_digest,
+                        phase: ManagedContextOutboundOperationPhase::Completed,
+                        accepted_bytes: 1,
+                        package_size_bytes: 1,
+                        receipt: None,
+                        failure_code: None,
+                        failure_message: None,
+                        retryable: false,
+                        updated_at_ms: 2,
+                    })
+                }
+            }),
+            status: Arc::new(move |context_id| {
+                let status = router_for_status.agent_machine_install_status(context_id)?;
+                if status.phase == ManagedContextOutboundOperationPhase::Failed && status.retryable
+                {
+                    saw_retryable_for_status.store(true, Ordering::SeqCst);
+                }
+                Ok(status)
+            }),
+            report_stopped: Arc::new(move |ticket| {
+                let router = Arc::clone(&router_for_report);
+                Box::pin(async move {
+                    router.report_agent_machine_install_stopped(ticket).await;
+                })
+            }),
+        };
+
+        let ticket_for_watch = ticket.clone();
+        watch_acquired_machine_install(
+            &runtime,
+            &driver,
+            "env-defer",
+            AWAITING_CONTEXT,
+            Duration::from_millis(80),
+            Duration::from_millis(15),
+            |_allocation| async {
+                Ok(Some((AWAITING_CONTEXT.into(), Some("user_machine".into()))))
+            },
+            move |_allocation| {
+                let ticket_for_watch = ticket_for_watch.clone();
+                async move { Ok(ticket_for_watch) }
+            },
+        )
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        server_task.abort();
+
+        assert!(
+            ticket_requests.load(Ordering::SeqCst) >= 1,
+            "attempt 0 must authorize its transfer ticket through Cloud"
+        );
+        assert!(
+            saw_retryable_failure.load(Ordering::SeqCst),
+            "attempt 0 must observe a real retryable outbound failure before retry"
+        );
+        assert_eq!(
+            start_calls.load(Ordering::SeqCst),
+            2,
+            "watcher must retry the transient failure and succeed on attempt 2"
+        );
+        assert!(
+            reported_reasons.lock().unwrap().is_empty(),
+            "transient retryable failure followed by retry success must never post reason `stopped` to Cloud, saw {:?}",
+            *reported_reasons.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_retryable_install_reports_stopped_once_after_retries_end() {
+        use crate::runtime::terminal_pairings::public_key_thumbprint;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp = crate::test_support::TestTempDir::new("chariox-agent-install-exhaust-stopped");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local cloud fixture server");
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.user_config.state.path = Some(temp.path().join("state.db").display().to_string());
+        config.user_config_path = temp.path().join("config.toml");
+        config.user_config.history.operational.path =
+            Some(temp.path().join("operational.db").display().to_string());
+        config.user_config.artifacts.operational.root =
+            Some(temp.path().join("artifacts").display().to_string());
+        config.user_config.artifacts.operational.index_path =
+            Some(temp.path().join("artifacts.db").display().to_string());
+        config = config.with_session_history_root(temp.path().join("sessions"));
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: api_url.clone(),
+            account_id: "acct-exhaust".into(),
+            user_id: "owner-exhaust".into(),
+            realm_id: "realm".into(),
+            machine_id: Some(config.daemon_id.clone()),
+            kernel_credential: Some("synthetic-exhaust-credential".into()),
+            ..Default::default()
+        });
+        let target_private = crate::transport::relay_crypto::generate_private_key_base64();
+        let target_public =
+            crate::transport::relay_crypto::public_key_from_private_key_base64(&target_private)
+                .expect("valid X25519 target public key");
+        let plan = ManagedKernelContextPlan::all_providers_for_tests(
+            "ctx-exhaust-stopped",
+            &config.daemon_id,
+            &public_key_thumbprint(&config.relay_public_key),
+        );
+        let ticket = ManagedContextTransferTicket {
+            environment_id: "env-exhaust".to_string(),
+            context_plan: plan,
+            target: ManagedContextTransferTarget {
+                relay_realm_id: "realm".to_string(),
+                machine_id: "machine-dst".to_string(),
+                kernel_id: "kernel-dst".to_string(),
+                relay_public_key: target_public.clone(),
+                key_thumbprint: public_key_thumbprint(&target_public),
+            },
+        };
+        let ticket_for_server = ticket.clone();
+        let reported_reasons = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let reported_for_server = Arc::clone(&reported_reasons);
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut content_len = None;
+                let mut header_end = None;
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some(val) = line
+                                    .split_once(':')
+                                    .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                    .map(|(_, v)| v.trim())
+                                {
+                                    content_len = val.parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len.unwrap_or(0) {
+                            break;
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw[..header_end.unwrap_or(raw.len())]);
+                let body_bytes = &raw[header_end.unwrap_or(raw.len())..];
+                let (status_line, resp_body) =
+                    if head.starts_with("POST /v1/kernels/context/ticket ") {
+                        (
+                            "200 OK",
+                            serde_json::to_string(&ticket_for_server).expect("serialize ticket"),
+                        )
+                    } else if head.starts_with("POST /v1/kernels/context/report ") {
+                        let payload: serde_json::Value =
+                            serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+                        if let Some(reason) = payload["reason"].as_str() {
+                            reported_for_server.lock().unwrap().push(reason.to_string());
+                        }
+                        ("200 OK", r#"{"recorded":true}"#.to_string())
+                    } else {
+                        ("404 Not Found", r#"{"error":"unexpected"}"#.to_string())
+                    };
+                let http = format!(
+                    "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = socket.write_all(http.as_bytes()).await;
+            }
+        });
+
+        let app = crate::DaemonApp::bootstrap(config).expect("bootstrap test app");
+        let router = Arc::new(
+            crate::runtime::router::CommandRouter::with_interactive_capacity(
+                Arc::new(tokio::sync::Mutex::new(app)),
+                4,
+            ),
+        );
+        let runtime = router.runtime_state();
+        let start_calls = Arc::new(AtomicUsize::new(0));
+        let start_calls_driver = Arc::clone(&start_calls);
+        let reported_before_second_attempt = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let reported_snapshot_target = Arc::clone(&reported_before_second_attempt);
+        let reported_for_check = Arc::clone(&reported_reasons);
+        let router_for_start = Arc::clone(&router);
+        let router_for_status = Arc::clone(&router);
+        let router_for_report = Arc::clone(&router);
+
+        let driver = AgentInstallDriver {
+            start: Arc::new(move |ticket, context| {
+                let attempt = start_calls_driver.fetch_add(1, Ordering::SeqCst);
+                if attempt == 1 {
+                    *reported_snapshot_target.lock().unwrap() =
+                        reported_for_check.lock().unwrap().clone();
+                }
+                router_for_start.start_agent_machine_install(ticket, context)
+            }),
+            status: Arc::new(move |context_id| {
+                router_for_status.agent_machine_install_status(context_id)
+            }),
+            report_stopped: Arc::new(move |ticket| {
+                let router = Arc::clone(&router_for_report);
+                Box::pin(async move {
+                    router.report_agent_machine_install_stopped(ticket).await;
+                })
+            }),
+        };
+
+        let ticket_for_watch = ticket.clone();
+        watch_acquired_machine_install_with_max_polls(
+            &runtime,
+            &driver,
+            "env-exhaust",
+            AWAITING_CONTEXT,
+            Duration::from_millis(80),
+            Duration::from_millis(15),
+            2,
+            |_allocation| async {
+                Ok(Some((AWAITING_CONTEXT.into(), Some("user_machine".into()))))
+            },
+            move |_allocation| {
+                let ticket_for_watch = ticket_for_watch.clone();
+                async move { Ok(ticket_for_watch) }
+            },
+        )
+        .await;
+
+        server_task.abort();
+
+        assert_eq!(start_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            reported_before_second_attempt.lock().unwrap().is_empty(),
+            "no `stopped` report may be posted while retries remain, saw {:?}",
+            *reported_before_second_attempt.lock().unwrap()
+        );
+        assert_eq!(
+            *reported_reasons.lock().unwrap(),
+            vec!["stopped"],
+            "exhausted retries must report `stopped` once to Cloud"
         );
     }
 }

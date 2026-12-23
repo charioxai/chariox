@@ -26,3 +26,54 @@ test("HTTP gate acceptance exposes status without owner replay state", async () 
   assert.deepEqual(result,{accepted:true,gate_entry:{entry_id:"e",disposition:"ready",next_due_at_ms:1,deadline_ms:10}})
   assert.ok(!JSON.stringify(result).includes("private-business-state"))
 })
+
+test("publication parser guards own-property schema checks, finite numbers, optional regex groups, and bad percent-encoding", async () => {
+  const { validateInput } = await import("./publication-parser.js")
+  assert.throws(() => validateInput({}, { required: ["toString"] }), /missing required field toString/)
+  assert.throws(() => validateInput(null, { required: ["id"] }), /expected object/)
+  assert.throws(() => validateInput({ score: Number.NaN }, { properties: { score: { type: "number" } } }), /expected number/)
+  assert.throws(() => validateInput({ score: Number.POSITIVE_INFINITY }, { properties: { score: { type: "number" } } }), /expected number/)
+
+  const regexPub = {
+    parser: { kind: "regex" as const, source: "path" as const, pattern: "^/items/(?<id>[^/]+)(?:/(?<tag>[^/]+))?$" },
+  }
+  const matched = await parseAndValidateRequest(
+    { method: "POST", url: "/items/42", headers: {}, raw: null },
+    regexPub,
+  ) as Record<string, unknown>
+  assert.equal(matched.id, "42")
+  assert.equal(Object.hasOwn(matched, "tag"), false)
+  await assert.rejects(
+    parseAndValidateRequest({ method: "POST", url: "/items/%E0%A4%A", headers: {}, raw: null }, regexPub),
+    /invalid percent-encoding/,
+  )
+  const templatePub = { parser: { kind: "path_template" as const, template: "/:item/:__proto__" } }
+  const templated = await parseAndValidateRequest(
+    { method: "POST", url: "/widget/safe", headers: {}, raw: null },
+    templatePub,
+  ) as Record<string, unknown>
+  assert.equal(Object.getPrototypeOf(templated), null)
+  assert.equal(templated.item, "widget")
+  await assert.rejects(
+    parseAndValidateRequest({ method: "POST", url: "/%ZZ/safe", headers: {}, raw: null }, templatePub),
+    /invalid percent-encoding/,
+  )
+})
+
+test("origin guard rejects invalid loopback ports, duplicate headers, null queries, and cross-site mutations", async () => {
+  const { foreignRequestReason, invokesTrigger } = await import("@chariox/agent-trigger-gateway/origin-guard")
+  const req = (overrides: Record<string, unknown>) => ({
+    method: "GET",
+    url: "/t/",
+    headers: { host: "127.0.0.1:41000" },
+    query: {},
+    ...overrides,
+  }) as never
+  assert.equal(foreignRequestReason(req({ headers: { host: "127.0.0.1:0" } }), "/t/"), "foreign host")
+  assert.equal(foreignRequestReason(req({ headers: { host: "127.0.0.1:70000" } }), "/t/"), "foreign host")
+  assert.equal(foreignRequestReason(req({ headers: { host: ["127.0.0.1:41000", "evil.example"] } }), "/t/"), "foreign host")
+  assert.equal(foreignRequestReason(req({ headers: { host: "127.0.0.1:41000", origin: ["http://127.0.0.1:41000", "https://evil.example"] } }), "/t/"), "foreign origin")
+  assert.equal(foreignRequestReason(req({ method: "PUT", headers: { host: "127.0.0.1:41000", "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate" } }), "/t/"), "cross-site invocation")
+  assert.equal(invokesTrigger(req({ method: "GET", url: "/t/?prompt=hi", query: null }), "/t/"), false)
+  assert.equal(invokesTrigger(req({ method: "DELETE", url: "/t/" }), "/t/"), true)
+})

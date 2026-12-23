@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! An agent on a phone call (row 1029, B5). The kernel opens the call's audio streams and runs row 1037's voice loop
 //! ([`run_call_voice_duplex`]) on its own thread: caller speech -> transcript -> the bound agent, the agent's words
 //! -> speech -> the caller. The agent talks through its `chariox.call.*` tools, which meet the loop in one
@@ -20,8 +22,9 @@ use super::agent_loop::{
     CallFuture, CallLoopEvent, CallTranscriber, CallTranscriptEvent, CallTranscriptObserver,
     CallTranscriptSpeaker, DuplexConversation, LoopStage,
 };
-use super::alsa_bridge::{AlsaCallBridge, CallAudioCapture};
+use super::alsa_bridge::CallAudioCapture;
 use super::bridge::BridgeHandle;
+use super::bridge::CallAudioBridge;
 use super::live_voice::{run_live_voice, LiveCall, LiveEnd};
 use super::turn_timing::TurnTimer;
 
@@ -129,9 +132,9 @@ impl CallVoiceKit for NoCallVoice {
     }
 }
 
-/// The phone's voice: the DSP call streams (`arecord`/`aplay`), local recognition and the warm Piper worker.
+/// The phone's voice: the call streams its audio bridge opens, local recognition and the warm Piper worker.
 pub struct PhoneVoiceKit {
-    streams: AlsaCallBridge,
+    bridge: Arc<dyn CallAudioBridge>,
     dictation: Arc<crate::dictation::DictationService>,
     voice_dir: PathBuf,
     tts: Arc<super::PersistentPiperEngine>,
@@ -142,9 +145,10 @@ impl PhoneVoiceKit {
     pub fn new(
         state_root: &std::path::Path,
         dictation: Arc<crate::dictation::DictationService>,
+        bridge: Arc<dyn CallAudioBridge>,
     ) -> Self {
         Self {
-            streams: AlsaCallBridge::new(),
+            bridge,
             dictation,
             voice_dir: state_root.join("voice"),
             tts: Arc::new(super::PersistentPiperEngine::new()),
@@ -154,9 +158,10 @@ impl PhoneVoiceKit {
 
 impl CallVoiceKit for PhoneVoiceKit {
     fn open(&self, handle: &BridgeHandle, owner: &str) -> Result<CallVoiceParts, DaemonError> {
+        let (capture, sink) = self.bridge.open_streams(handle)?;
         Ok(CallVoiceParts {
-            capture: Box::new(self.streams.open_capture(handle)?),
-            sink: Arc::new(self.streams.open_sink(handle)?),
+            capture,
+            sink,
             transcriber: Arc::new(super::LocalCallTranscriber::for_phone_call(
                 self.dictation.clone(),
                 owner,
@@ -243,6 +248,8 @@ struct ConversationState {
     live_failure: Option<String>,
     /// Why the agent cannot go on (its provider turn failed, row 1273); the kernel holds the line for the person.
     agent_failed: Option<String>,
+    /// The kernel follows the agent's turns on this call (row 1273).
+    watched: bool,
 }
 
 /// One agent call's meeting point of the voice loop, the agent's tools and the person.
@@ -254,7 +261,13 @@ pub struct AgentConversation {
     state: Mutex<ConversationState>,
     speaker: tokio::sync::Mutex<()>,
     changed: tokio::sync::Notify,
+    speech_ready: Arc<tokio::sync::Notify>,
     cancel: Arc<AtomicBool>,
+    /// True while the person muted an active agent call: silences outbound agent audio and holds
+    /// queued agent speech until unmuted.
+    muted: Arc<AtomicBool>,
+    /// Live playback sink for immediate stop on mute.
+    sink: Mutex<Option<Arc<dyn CallAudioSink>>>,
     /// True while the kernel itself is ending the call (its voice stopped): the agent's summary waits for the
     /// ended record.
     teardown: tokio::sync::watch::Sender<bool>,
@@ -277,10 +290,67 @@ impl AgentConversation {
             state: Mutex::default(),
             speaker: tokio::sync::Mutex::new(()),
             changed: tokio::sync::Notify::new(),
+            speech_ready: Arc::new(tokio::sync::Notify::new()),
             cancel: Arc::new(AtomicBool::new(false)),
+            muted: Arc::new(AtomicBool::new(false)),
+            sink: Mutex::new(None),
             teardown: tokio::sync::watch::Sender::new(false),
             on_line,
         })
+    }
+
+    /// Carries accumulated final transcript lines, sequence counter, and recorded tools from an
+    /// earlier agent segment on the same call (e.g. `take_over` followed by `hand_to_agent`), so
+    /// prior lines survive `read` and persisted history and `seq` stays strictly monotonic.
+    pub(crate) fn carry_transcript_from(&self, prior: &AgentConversation) {
+        let (lines, next_seq, tools_used) = {
+            let prior_state = prior.lock();
+            let max_seq = prior_state
+                .lines
+                .iter()
+                .map(|line| line.seq)
+                .max()
+                .unwrap_or(0);
+            (
+                prior_state.lines.clone(),
+                prior_state.next_seq.max(max_seq),
+                prior_state.tools_used.clone(),
+            )
+        };
+        let mut state = self.lock();
+        state.lines = lines;
+        state.next_seq = next_seq;
+        state.tools_used = tools_used;
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Acquire)
+    }
+
+    pub(super) fn attach_sink(&self, sink: Option<Arc<dyn CallAudioSink>>) {
+        *self
+            .sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sink;
+    }
+
+    /// Silences the agent's speech while muted and resumes when unmuted.
+    pub fn set_muted(&self, muted: bool) {
+        let was_muted = self.muted.swap(muted, Ordering::AcqRel);
+        if muted {
+            let sink = self
+                .sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(sink) = sink {
+                let _ = sink.stop_playback();
+            }
+            self.lock().agent_speaking = false;
+        }
+        if was_muted != muted {
+            self.changed.notify_waiters();
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, ConversationState> {
@@ -374,6 +444,11 @@ impl AgentConversation {
         self.lock().ended
     }
 
+    /// True only the first time: one kernel watchdog follows the agent's turns on this call (row 1273).
+    pub fn start_watch(&self) -> bool {
+        !std::mem::replace(&mut self.lock().watched, true)
+    }
+
     pub fn has_agent_failed(&self) -> bool {
         self.lock().agent_failed.is_some()
     }
@@ -446,6 +521,7 @@ impl AgentConversation {
                     state.timer.mark(CallVoiceStage::ModelFirstToken, now);
                     state.speech.push_back(text.to_string());
                     state.reply = ReplyWindow::Playing;
+                    self.speech_ready.notify_one();
                     text.chars().count()
                 }
             }
@@ -511,6 +587,7 @@ impl AgentConversation {
         if state.ended.is_none() {
             state.speech.push_back(text.trim().to_string());
             state.farewell = true;
+            self.speech_ready.notify_one();
         }
     }
 
@@ -558,6 +635,7 @@ impl AgentConversation {
             state.agent_failed = Some(reason.trim().to_string());
             state.speech.clear();
             state.speech.push_back(AGENT_FAILED_LINE.to_string());
+            self.speech_ready.notify_one();
         }
         let note = match reason.trim() {
             "" => "The call agent stopped responding.",
@@ -573,6 +651,7 @@ impl AgentConversation {
         let mut state = self.lock();
         if state.ended.is_none() {
             state.speech.push_back(text.trim().to_string());
+            self.speech_ready.notify_one();
         }
     }
 
@@ -689,6 +768,9 @@ impl AgentConversation {
 
     /// The next words the agent queued; the voice is speaking from now until it says it stopped.
     pub(super) fn take_speech(&self) -> Option<String> {
+        if self.is_muted() {
+            return None;
+        }
         let mut state = self.lock();
         let next = state.speech.pop_front();
         if next.is_some() {
@@ -697,8 +779,11 @@ impl AgentConversation {
         next
     }
 
-    /// The cascade's next words, held while the caller talks (at most [`HOLD_FOR_CALLER`]); a farewell is not held.
+    /// The cascade's next words, held while muted or while the caller talks (at most [`HOLD_FOR_CALLER`]); a farewell is not held for the caller.
     pub(super) fn take_speech_after_caller(&self, caller_speaking: bool) -> Option<String> {
+        if self.is_muted() {
+            return None;
+        }
         let mut state = self.lock();
         let waited = state
             .speech_queued_at
@@ -888,6 +973,10 @@ impl DuplexConversation for LoopHook {
         self.0.take_speech_after_caller(caller_speaking)
     }
 
+    fn speech_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(Arc::clone(&self.0.speech_ready))
+    }
+
     fn on_stage(&mut self, stage: LoopStage) {
         let now = Instant::now();
         match stage {
@@ -949,6 +1038,33 @@ impl DuplexConversation for LoopHook {
     }
 }
 
+/// Drops outbound agent audio while the call is muted so nothing reaches the caller.
+struct MutedCallAudioSink {
+    inner: Arc<dyn CallAudioSink>,
+    muted: Arc<AtomicBool>,
+}
+
+impl CallAudioSink for MutedCallAudioSink {
+    fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+        if self.muted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.inner.write_16khz_pcm(pcm_16khz_s16le)
+    }
+
+    fn stop_playback(&self) -> Result<(), DaemonError> {
+        self.inner.stop_playback()
+    }
+
+    fn underrun_count(&self) -> u64 {
+        self.inner.underrun_count()
+    }
+
+    fn spawn_count(&self) -> u64 {
+        self.inner.spawn_count()
+    }
+}
+
 /// The voice a call talks through.
 pub enum CallVoiceEngine {
     /// Speech to text, the agent, text to speech on this phone.
@@ -1007,6 +1123,11 @@ pub fn start_voice(
                 tts,
                 ..
             } = parts;
+            let sink: Arc<dyn CallAudioSink> = Arc::new(MutedCallAudioSink {
+                inner: sink,
+                muted: Arc::clone(&conversation.muted),
+            });
+            conversation.attach_sink(Some(Arc::clone(&sink)));
             let (capture, greeting) = match engine {
                 CallVoiceEngine::Cascade => (capture, greeting),
                 CallVoiceEngine::Live(live) => {
@@ -1021,6 +1142,7 @@ pub fn start_voice(
                         deadline,
                     )) {
                         LiveEnd::Ended => {
+                            conversation.attach_sink(None);
                             conversation.lock().agent_speaking = false;
                             conversation.changed.notify_waiters();
                             on_exit();
@@ -1073,6 +1195,7 @@ pub fn start_voice(
                     serde_json::json!({ "call_id": conversation.call_id, "error": error.to_string() }),
                 );
             }
+            conversation.attach_sink(None);
             conversation.lock().agent_speaking = false;
             conversation.changed.notify_waiters();
             // The loop ends by itself on an audio or speech error, the end of the call's audio, or the call's time
@@ -1086,4 +1209,53 @@ pub fn start_voice(
                 true,
             )
         })
+}
+
+#[cfg(test)]
+mod mute_tests {
+    use super::*;
+    use crate::calls::agent_loop::BufferCallAudioSink;
+
+    #[test]
+    fn agent_conversation_mute_stops_playback_holds_speech_and_unmute_resumes() {
+        let conv = AgentConversation::new(
+            "call-mute-1".into(),
+            "sess-1".into(),
+            "agent-1".into(),
+            "Answer the call.".into(),
+            Box::new(|| {}),
+        );
+        let raw_sink = Arc::new(BufferCallAudioSink::new());
+        let gated_sink = Arc::new(MutedCallAudioSink {
+            inner: raw_sink.clone(),
+            muted: Arc::clone(&conv.muted),
+        });
+        conv.attach_sink(Some(gated_sink.clone()));
+        conv.say_for_kernel("Hello caller.");
+
+        // Muting immediately stops playback, drops outbound PCM, and holds queued speech.
+        conv.set_muted(true);
+        assert_eq!(
+            raw_sink.stop_count(),
+            1,
+            "mute must stop active playback immediately"
+        );
+        gated_sink.write_16khz_pcm(&[1_u8; 640]).unwrap();
+        assert!(
+            raw_sink.pcm_bytes().is_empty(),
+            "muted sink must drop outbound agent audio"
+        );
+        assert_eq!(
+            conv.take_speech(),
+            None,
+            "queued agent speech stays held while muted"
+        );
+        assert_eq!(conv.take_speech_after_caller(false), None);
+
+        // Unmuting resumes both speech delivery and outbound audio.
+        conv.set_muted(false);
+        assert_eq!(conv.take_speech().as_deref(), Some("Hello caller."));
+        gated_sink.write_16khz_pcm(&[2_u8; 640]).unwrap();
+        assert_eq!(raw_sink.pcm_bytes().len(), 640);
+    }
 }

@@ -485,6 +485,9 @@ pub(crate) struct ManagedContextOutboundCaller {
     pub session_id: Option<String>,
     /// The launch whose Vault unlock the export takes over, when the client named one.
     pub launch_id: Option<String>,
+    /// True when an automatic retry watcher (`agent_machine_install`) owns retrying transient
+    /// failures and will report `CopyBlock::Stopped` itself if retries exhaust.
+    pub defer_transient_stopped_report: bool,
 }
 
 pub(crate) fn start_managed_context_outbound_operation(
@@ -509,6 +512,14 @@ pub(crate) fn start_managed_context_outbound_operation(
     };
     let context_id = plan.context_id.clone();
     let active = ActiveOutboundOperation::new(store.clone(), context_id.clone());
+    let report_policy = if caller
+        .as_ref()
+        .is_some_and(|caller| caller.defer_transient_stopped_report)
+    {
+        outbound_report::ReportPolicy::DeferTransientStopped
+    } else {
+        outbound_report::ReportPolicy::Immediate
+    };
     tokio::spawn(async move {
         let report = outbound_report::ReportTarget::new(&config, &store, &ticket);
         run_outbound_operation(
@@ -523,7 +534,7 @@ pub(crate) fn start_managed_context_outbound_operation(
         .await;
         // The outcome is read while the transfer still holds its admission; the report to Cloud waits
         // without it, so a retry started after the failure is not turned away by a slow Cloud.
-        let failed = report.capture();
+        let failed = report.capture(report_policy);
         drop(active);
         drop(permit);
         if let Some(failed) = failed {
@@ -531,6 +542,21 @@ pub(crate) fn start_managed_context_outbound_operation(
         }
     });
     Ok(status)
+}
+
+/// Reports a deferred `CopyBlock::Stopped` failure to Cloud once `agent_machine_install` exhausts
+/// automatic retries (no-op if a later attempt succeeded or an explicit/terminal block was already
+/// reported).
+pub(crate) async fn report_deferred_stopped_transfer(
+    config: DaemonConfig,
+    store: ManagedContextOutboundOperationStore,
+    ticket: ManagedContextTransferTicket,
+) {
+    if let Some(failed) = outbound_report::ReportTarget::new(&config, &store, &ticket)
+        .capture(outbound_report::ReportPolicy::DeferredStoppedOnly)
+    {
+        failed.send().await;
+    }
 }
 
 /// The transfer slots a plan holds while it runs.

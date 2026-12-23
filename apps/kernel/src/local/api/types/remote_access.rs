@@ -11,6 +11,10 @@ pub struct ListRemoteMachineKernelsRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApproveRemoteMachineRequest {
     pub machine_ref: String,
+    /// When true (`machines undo_forget`), restore only a machine forgotten on the target kernel;
+    /// never approve a machine that was never forgotten.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forgotten_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

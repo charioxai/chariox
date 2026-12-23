@@ -134,6 +134,29 @@ test("workflow queue command validates action usage", async () => {
   ])
 })
 
+test("workflow queue command rejects empty, fractional, and non-decimal priorities", async () => {
+  const harness = createHarness({
+    createWorkflowPromptQueue: async () => {
+      throw new Error("should not create with invalid priority")
+    },
+    updateWorkflowPromptQueue: async () => {
+      throw new Error("should not update with invalid priority")
+    },
+  })
+
+  await handleWorkflowQueueCommand(harness.deps, ["queue", "create", "urgent", ""])
+  await handleWorkflowQueueCommand(harness.deps, ["queue", "create", "urgent", "1.5"])
+  await handleWorkflowQueueCommand(harness.deps, ["queue", "priority", "default", "   "])
+  await handleWorkflowQueueCommand(harness.deps, ["queue", "priority", "default", "0x10"])
+
+  assert.deepEqual(harness.calls, [
+    "footer:error:usage: /workflow queue create [--workflow <workflow-ref>] <alias> [priority]",
+    "footer:error:usage: /workflow queue create [--workflow <workflow-ref>] <alias> [priority]",
+    "footer:error:usage: /workflow queue priority [--workflow <workflow-ref>] <queue-ref> <priority>",
+    "footer:error:usage: /workflow queue priority [--workflow <workflow-ref>] <queue-ref> <priority>",
+  ])
+})
+
 test("formatWorkflowQueuedPrompt omits empty optional fields", () => {
   assert.equal(
     formatWorkflowQueuedPrompt(queuedPrompt({ source: "watchdog", prompt: "", watchdog_id: null })),

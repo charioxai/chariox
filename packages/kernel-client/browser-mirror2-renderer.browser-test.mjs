@@ -1476,6 +1476,143 @@ test('MP-10 image hydration keeps the existing font-face rule alive', async () =
  }finally{await page.close();}
 });
 
+test('Row 1449: pruned-to-full CSS backfill preserves loaded @font-face rules and cascade order without FOUT', async () => {
+ const page=await viewer();
+ try {
+  // Valid minimal TrueType font bytes so Chrome loads and caches real FontFace instances.
+  const ttf=Buffer.from('AAEAAAAKAIAAAwAgT1MvMkTfQ5sAAAEoAAAAYGNtYXAAPQCxAAABkAAAAFBnbHlmAAAAAAAAAegAAAABaGVhZFdhoeAAAACsAAAANmhoZWEDIf86AAAA5AAAACRobXR4AAAAAAAAAYgAAAAGbG9jYQAAAAAAAAHgAAAABm1heHAAAwACAAABCAAAACBuYW1lyF5UQAAAAewAAADYcG9zdG52ed4AAALEAAAALAABAAAAAQAA+Kk0lF8PPPUAAwPoAAAAAHwlsIAAAAAAfCWwgAAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAEAAAACAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAwAAAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAPz8/PwAA/////wMg/zgAAAMgAMgAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAMAAAADAAAAHAADAAEAAAAcAAMACgAAADQABAAYAAAAAgACAAAAAP//AAD//wABAAAADAAAAAAAHAAAAAAAAAABABD//wAQ//8AAAABAAAAAAAAAAAAAAAAAAAACgB+AAEAAAAAAAEADAAAAAEAAAAAAAIABwAMAAEAAAAAAAMADAAAAAEAAAAAAAQADAAAAAEAAAAAAAYACwATAAMAAQQJAAEAGAAeAAMAAQQJAAIADgA2AAMAAQQJAAMAGAAeAAMAAQQJAAQAGAAeAAMAAQQJAAYAFgBETWlycm9yIEVtcHR5UmVndWxhck1pcnJvckVtcHR5AE0AaQByAHIAbwByACAARQBtAHAAdAB5AFIAZQBnAHUAbABhAHIATQBpAHIAcgBvAHIARQBtAHAAdAB5AAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAQIFZW1wdHk=','base64');
+  const fontId=createHash('sha256').update(ttf).digest('hex');
+  const prunedCss=[
+   '@layer base, utils;',
+   '@font-face{font-family:BackfillA;src:url("mr:r1") format("truetype")}',
+   'p{color:rgb(10, 20, 30)}',
+   '@font-face{font-family:BackfillB;src:url("mr:r1") format("truetype")}',
+   '@layer base{@font-face{font-family:LayerFont;src:url("mr:r1") format("truetype")}.card{margin-top:4px}}',
+   '@layer utils{}',
+  ].join('');
+  const nodes=[
+   {id:'n1',parent:null,kind:'document'},
+   {id:'n2',parent:'n1',kind:'element',tag:'html'},
+   {id:'n3',parent:'n2',kind:'element',tag:'head'},
+   {id:'n4',parent:'n3',kind:'element',tag:'style',css:prunedCss},
+   {id:'n5',parent:'n2',kind:'element',tag:'body'},
+   {id:'n6',parent:'n5',kind:'element',tag:'p',attrs:{class:'lead'}},
+   {id:'n7',parent:'n6',kind:'text',text:'Headline'},
+   {id:'n8',parent:'n5',kind:'element',tag:'div',attrs:{class:'card post'}},
+   {id:'n9',parent:'n8',kind:'text',text:'Card'},
+  ];
+  await apply(page,{...snapshot(nodes),resources:[{key:'r1',resource_id:fontId,mime_type:'font/ttf',data_base64:ttf.toString('base64')}]});
+  const before=await page.evaluate(async()=>{
+   const d=window.r.frame.contentDocument;
+   await Promise.all([...d.fonts].map(f=>f.load()));
+   const sheet=d.querySelector('style').sheet;
+   const topFaces=[...sheet.cssRules].filter(r=>r.type===5);
+   const layerRule=[...sheet.cssRules].find(r=>r.constructor?.name==='CSSLayerBlockRule');
+   const layerFace=layerRule?[...layerRule.cssRules].find(r=>r.type===5):null;
+   window.__bfBefore={
+    topFaces,
+    layerFace,
+    fonts:[...d.fonts].map(f=>({family:f.family,face:f})),
+   };
+   return {loadedCount:[...d.fonts].filter(f=>f.status==='loaded').length,topFaceCount:topFaces.length,hasLayerFace:!!layerFace};
+  });
+  assert.deepEqual(before,{loadedCount:3,topFaceCount:2,hasLayerFace:true});
+
+  // Backfill full unpruned stylesheet: adds rules before, between, after top-level @font-face rules and inside @layer base.
+  const fullCss=[
+   '@layer base, utils;',
+   '.lead{color:rgb(1, 2, 3);padding-left:6px}',
+   '@font-face{font-family:BackfillA;src:url("mr:r1") format("truetype")}',
+   'p{color:rgb(40, 50, 60)}',
+   '.lead{color:rgb(70, 80, 90)}',
+   '@font-face{font-family:BackfillB;src:url("mr:r1") format("truetype")}',
+   '.post{padding-right:14px}',
+   '@layer base{.pre{border:0}@font-face{font-family:LayerFont;src:url("mr:r1") format("truetype")}.card{margin-top:12px}.post{margin-bottom:18px}}',
+   '@layer utils{.post{padding-left:20px}}',
+  ].join('');
+  await apply(page,delta(2,[{op:'css',id:'n4',css:fullCss}]));
+  const afterBackfill=await page.evaluate(()=>{
+   const d=window.r.frame.contentDocument,w=d.defaultView;
+   const sheet=d.querySelector('style').sheet;
+   const topFaces=[...sheet.cssRules].filter(r=>r.type===5);
+   const layerRule=[...sheet.cssRules].find(r=>r.constructor?.name==='CSSLayerBlockRule');
+   const layerFace=layerRule?[...layerRule.cssRules].find(r=>r.type===5):null;
+   const liveFonts=[...d.fonts];
+   const pStyle=w.getComputedStyle(d.querySelector('p'));
+   const cardStyle=w.getComputedStyle(d.querySelector('.card'));
+   return {
+    sameTopFace0:topFaces[0]===window.__bfBefore.topFaces[0],
+    sameTopFace1:topFaces[1]===window.__bfBefore.topFaces[1],
+    sameLayerFace:layerFace===window.__bfBefore.layerFace,
+    allFontsPreservedAndLoaded:window.__bfBefore.fonts.every(({face})=>liveFonts.includes(face)&&face.status==='loaded'),
+    pColor:pStyle.color,
+    pPaddingLeft:pStyle.paddingLeft,
+    cardMarginTop:cardStyle.marginTop,
+    cardMarginBottom:cardStyle.marginBottom,
+    cardPaddingRight:cardStyle.paddingRight,
+    cardPaddingLeft:cardStyle.paddingLeft,
+   };
+  });
+  assert.deepEqual(afterBackfill,{
+   sameTopFace0:true,
+   sameTopFace1:true,
+   sameLayerFace:true,
+   allFontsPreservedAndLoaded:true,
+   pColor:'rgb(70, 80, 90)',
+   pPaddingLeft:'6px',
+   cardMarginTop:'12px',
+   cardMarginBottom:'18px',
+   cardPaddingRight:'14px',
+   cardPaddingLeft:'20px',
+  });
+
+  // Shrinking style rules while keeping @font-face and layer declarations still preserves loaded FontFace instances.
+  const shrunkCss=[
+   '@layer base, utils;',
+   '@font-face{font-family:BackfillA;src:url("mr:r1") format("truetype")}',
+   'p{color:rgb(11, 22, 33)}',
+   '@font-face{font-family:BackfillB;src:url("mr:r1") format("truetype")}',
+   '@layer base{@font-face{font-family:LayerFont;src:url("mr:r1") format("truetype")}}',
+   '@layer utils{}',
+  ].join('');
+  await apply(page,delta(3,[{op:'css',id:'n4',css:shrunkCss}]));
+  const afterShrink=await page.evaluate(()=>{
+   const d=window.r.frame.contentDocument,w=d.defaultView;
+   const sheet=d.querySelector('style').sheet;
+   const topFaces=[...sheet.cssRules].filter(r=>r.type===5);
+   const liveFonts=[...d.fonts];
+   const faceA=window.__bfBefore.fonts.find(x=>x.family==='BackfillA').face;
+   return {
+    sameTopFace0:topFaces[0]===window.__bfBefore.topFaces[0],
+    faceAStillLoaded:liveFonts.includes(faceA)&&faceA.status==='loaded',
+    pColor:w.getComputedStyle(d.querySelector('p')).color,
+   };
+  });
+  assert.deepEqual(afterShrink,{sameTopFace0:true,faceAStillLoaded:true,pColor:'rgb(11, 22, 33)'});
+
+  // Moving a CSSOM-patched <style> node recovers the patched rules on re-attach.
+  await apply(page,delta(4,[{op:'children',id:'n3',children:['n10','n4'],nodes:[{id:'n10',parent:'n3',kind:'element',tag:'style',css:''}]}]));
+  const afterMove=await page.evaluate(()=>{
+   const d=window.r.frame.contentDocument,w=d.defaultView;
+   return w.getComputedStyle(d.querySelector('p')).color;
+  });
+  assert.equal(afterMove,'rgb(11, 22, 33)');
+
+  // Lossy var() shorthand override must fall back cleanly to textContent so shorthand longhands are not dropped.
+  const lossyCss=[
+   '@font-face{font-family:BackfillA;src:url("mr:r1") format("truetype")}',
+   ':root{--bw:3px}p{border:var(--bw) solid rgb(0, 0, 0);border-color:rgb(2, 4, 6)}',
+  ].join('');
+  await apply(page,delta(5,[{op:'css',id:'n4',css:lossyCss}]));
+  const afterLossy=await page.evaluate(()=>{
+   const d=window.r.frame.contentDocument,w=d.defaultView;
+   const st=w.getComputedStyle(d.querySelector('p'));
+   return {bw:st.borderTopWidth,bc:st.borderTopColor};
+  });
+  assert.deepEqual(afterLossy,{bw:'3px',bc:'rgb(2, 4, 6)'});
+ }finally{await page.close();}
+});
+
 test('MP-10 next navigation consumes one preloaded inert sandbox and closes the spare', async () => {
  const page=await viewer();
  try {
@@ -1662,6 +1799,65 @@ test('MP-08/MP-10/MP-11 required font bytes hydrate a previously failed face and
  }finally{await page.close()}
 });
 
+test('Row 1449: unheld mirror-to-mirror navigation holds reveal while required native fonts arrive to prevent visible FOUT CLS, with bounded expiry',async()=>{
+ const page=await viewer();try{
+  const bytes=await readFile(process.env.MIRROR_LAB_FONT??'/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf');
+  const signature=createHash('sha256').update(JSON.stringify(['requirednav','normal','400','100%','U+0-10FFFF'])).digest('hex');
+  await page.evaluate(()=>window.r.requireNativeFonts(true));
+  // 1. Initial painted document (mirror mode already active, not holding for video handover).
+  await apply(page,{...snapshot(page2([{id:'n4',parent:'n3',kind:'text',text:'page one'}])),document_id:'doc-one',sequence:1,ops:[{op:'fonts',id:'n1',required:[]}]});
+  assert.equal(await page.evaluate(()=>window.r.painted),true,'page with no required web fonts paints synchronously');
+
+  // 2. Navigate to doc-two whose PKT 1 names a required native font with resources: [] (kernel-browser-mirror2.mjs:904).
+  const nodes=[
+   {id:'n1',parent:null,kind:'document'},
+   {id:'n2',parent:'n1',kind:'element',tag:'html'},
+   {id:'n3',parent:'n2',kind:'element',tag:'head'},
+   {id:'n4',parent:'n3',kind:'element',tag:'style',css:'@font-face{font-family:RequiredNav;src:url("mr:r1") format("truetype")}body{margin:0;font-family:RequiredNav,sans-serif;font-size:32px}'},
+   {id:'n5',parent:'n2',kind:'element',tag:'body'},
+   {id:'n6',parent:'n5',kind:'element',tag:'h1'},
+   {id:'n7',parent:'n6',kind:'text',text:'PostgreSQL: The World Most Advanced Open Source Relational Database'},
+  ];
+  await apply(page,{...snapshot(nodes),document_id:'doc-two',sequence:2,ops:[{op:'fonts',id:'n1',required:[signature]}]});
+  // Before PKT 2 delivers font bytes, doc-two must stay hidden (previous doc-one stays visible) to avoid FOUT CLS.
+  assert.deepEqual(await page.evaluate(()=>({painted:window.r.painted,vis:getComputedStyle(window.r.frame).visibility})),{painted:false,vis:'hidden'},'unheld navigation must hold reveal until required native font bytes arrive');
+
+  // Attach a layout-shift observer to doc-two before PKT 2 arrives.
+  await page.evaluate(()=>{
+   window.__navShifts=[];
+   const w=window.r.frame.contentWindow;
+   new w.PerformanceObserver(list=>{for(const e of list.getEntries()) if(!e.hadRecentInput) window.__navShifts.push(e.value);}).observe({type:'layout-shift',buffered:true});
+  });
+
+  // PKT 2 delivers the font bytes: doc-two loads the face and reveals cleanly with 0 visible FOUT CLS.
+  await apply(page,{...delta(3),document_id:'doc-two',resources:[{key:'r1',resource_id:createHash('sha256').update(bytes).digest('hex'),mime_type:'font/ttf',data_base64:bytes.toString('base64')}]});
+  await page.waitForFunction(()=>window.r.painted,{},{timeout:1500});
+  const after=await page.evaluate(()=>({
+   vis:getComputedStyle(window.r.frame).visibility,
+   status:[...window.r.frame.contentDocument.fonts][0]?.status,
+   cls:window.__navShifts.reduce((a,b)=>a+b,0),
+  }));
+  assert.equal(after.vis,'visible');
+  assert.equal(after.status,'loaded');
+  assert.equal(after.cls,0,'zero visible FOUT CLS when reveal waits for required native font bytes');
+
+  // 3. Bounded expiry: if a required font never arrives, navigation still reveals cleanly within FONT_PAINT_HOLD_MS.
+  const neverSig=createHash('sha256').update(JSON.stringify(['neverarrives','normal','400','100%','U+0-10FFFF'])).digest('hex');
+  const nodes3=[
+   {id:'n1',parent:null,kind:'document'},
+   {id:'n2',parent:'n1',kind:'element',tag:'html'},
+   {id:'n3',parent:'n2',kind:'element',tag:'head'},
+   {id:'n4',parent:'n3',kind:'element',tag:'style',css:'@font-face{font-family:NeverArrives;src:url("mr:r1") format("truetype")}body{font-family:NeverArrives,sans-serif}'},
+   {id:'n5',parent:'n2',kind:'element',tag:'body'},
+   {id:'n6',parent:'n5',kind:'text',text:'Still reveals after bounded hold'},
+  ];
+  await apply(page,{...snapshot(nodes3),document_id:'doc-three',sequence:4,ops:[{op:'fonts',id:'n1',required:[neverSig]}]});
+  assert.equal(await page.evaluate(()=>window.r.painted),false,'holds initially while waiting for required font');
+  await page.waitForFunction(()=>window.r.painted,{},{timeout:1500});
+  assert.equal(await page.evaluate(()=>getComputedStyle(window.r.frame).visibility),'visible','reveals after bounded hold expires');
+ }finally{await page.close()}
+});
+
 test('MP-08/MP-10/MP-11 a packet received during image decoding invalidates the font handover proof',async()=>{
  const page=await viewer();try{
   await apply(page,snapshot(page2([{id:'n4',parent:'n3',kind:'text',text:'old page'}])));await page.evaluate(()=>window.r.holdForHandover());
@@ -1800,5 +1996,178 @@ test('B3: a click right after unanswered hover moves is written at once, and the
     assert.equal(await page.evaluate(() => window.r.frame.contentDocument.activeElement?.localName), 'input', 'B3: unanswered moves do not withhold the kernel\'s focus');
     await page.mouse.down(); await page.mouse.up(); await frames();
     assert.deepEqual(await page.evaluate(() => window.sent.filter(a => a.kind !== 'move' && a.kind !== 'scroll_to').map(a => a.kind)), ['click'], 'B3: the click is written behind unanswered moves');
+  } finally { await page.close(); }
+});
+
+test('Row 1449: Mirror2Wheel eases independent body scroll containers (html overflow hidden/clip) and preserves CSS Overflow §3.1 propagation', async () => {
+  const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+  try {
+    const runCase = async (css) => {
+      await page.goto(url);
+      await page.evaluate(async () => {
+        window.sent = [];
+        window.r = new Mirror2.BrowserMirror2Renderer(document.getElementById('c'), async (action) => { window.sent.push(action); });
+        await window.r.ready();
+      });
+      await apply(page, snapshot([
+        { id: 'n1', parent: null, kind: 'document' },
+        { id: 'n2', parent: 'n1', kind: 'element', tag: 'html' },
+        { id: 'n3', parent: 'n2', kind: 'element', tag: 'head' },
+        { id: 'n4', parent: 'n3', kind: 'element', tag: 'style', css },
+        { id: 'n5', parent: 'n2', kind: 'element', tag: 'body' },
+        { id: 'n6', parent: 'n5', kind: 'element', tag: 'div', attrs: { id: 'tall', style: 'height:3000px' } },
+      ]));
+      await page.waitForFunction(() => window.r.acceptsInput, {}, { timeout: 3000 });
+      const res = await page.evaluate(async () => {
+        const doc = window.r.frame.contentDocument;
+        const win = window.r.frame.contentWindow;
+        const target = doc.getElementById('tall');
+        const ev = new win.WheelEvent('wheel', { deltaY: 120, deltaMode: 0, bubbles: true, cancelable: true });
+        target.dispatchEvent(ev);
+        const prevented = ev.defaultPrevented;
+        await new Promise(r => win.requestAnimationFrame(() => win.requestAnimationFrame(r)));
+        const midWin = win.scrollY, midBody = doc.body.scrollTop;
+        await new Promise(r => setTimeout(r, 320));
+        await new Promise(r => win.requestAnimationFrame(r));
+        const endWin = win.scrollY, endBody = doc.body.scrollTop;
+        const scrolls = window.sent.filter(a => a.kind === 'scroll_to');
+        return { prevented, midWin, midBody, endWin, endBody, lastScroll: scrolls.at(-1) ?? null };
+      });
+      return res;
+    };
+
+    // Case 1: slack.com pattern — html overflow:hidden, body overflow-y:auto (independent body scroll container)
+    const hidAuto = await runCase('html{height:100%;overflow:hidden}body{margin:0;height:100%;overflow-x:hidden;overflow-y:auto}');
+    assert.equal(hidAuto.prevented, true, `Mirror2Wheel must take wheel on independent body scroller (${JSON.stringify(hidAuto)})`);
+    assert.ok(hidAuto.midBody > 0 && hidAuto.midBody < 120, `body scroll must ease smoothly (${JSON.stringify(hidAuto)})`);
+    assert.ok(Math.abs(hidAuto.endBody - 120) <= 1, `body scroll must land at 120 (${JSON.stringify(hidAuto)})`);
+    assert.equal(hidAuto.endWin, 0);
+    assert.equal(hidAuto.lastScroll?.node_id, 'n5', `scroll_to must target body node id n5 (${JSON.stringify(hidAuto)})`);
+
+    // Case 2: html overflow-x:clip, body overflow-y:auto (independent body scroll container)
+    const clipAuto = await runCase('html{height:100%;overflow-x:clip}body{margin:0;height:100%;overflow-y:auto}');
+    assert.equal(clipAuto.prevented, true, `Mirror2Wheel must take wheel when html has overflow-x:clip (${JSON.stringify(clipAuto)})`);
+    assert.ok(Math.abs(clipAuto.endBody - 120) <= 1, `body scroll must land at 120 (${JSON.stringify(clipAuto)})`);
+    assert.equal(clipAuto.lastScroll?.node_id, 'n5');
+
+    // Case 3: html overflow-x:clip + overflow-y:visible, body overflow-y:hidden (body does NOT propagate to viewport!)
+    const clipBodyHid = await runCase('html{overflow-x:clip;overflow-y:visible}body{margin:0;overflow-y:hidden}');
+    assert.equal(clipBodyHid.prevented, true, `body overflow-y:hidden must not block html viewport scroll when html has overflow-x:clip (${JSON.stringify(clipBodyHid)})`);
+    assert.ok(Math.abs(clipBodyHid.endWin - 120) <= 1, `viewport scroll must land at 120 (${JSON.stringify(clipBodyHid)})`);
+    assert.equal(clipBodyHid.lastScroll?.node_id, null);
+
+    // Case 4: html overflow:visible, body overflow-y:auto (propagates to viewport; regression guard)
+    const visAuto = await runCase('html{height:100%}body{margin:0;height:100%;overflow-y:auto}');
+    assert.equal(visAuto.prevented, true, `propagated body overflow must still ease viewport (${JSON.stringify(visAuto)})`);
+    assert.ok(Math.abs(visAuto.endWin - 120) <= 1, `viewport scroll must land at 120 (${JSON.stringify(visAuto)})`);
+    assert.equal(visAuto.endBody, 0);
+    assert.equal(visAuto.lastScroll?.node_id, null);
+  } finally { await page.close(); }
+});
+
+test('Row 1449: BrowserMirror2Renderer tags WebP video tile Blobs as image/webp and paints them', async () => {
+  const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+  try {
+    await page.goto(url);
+    const webpB64 = await page.evaluate(async () => {
+      window.r = new Mirror2.BrowserMirror2Renderer(document.getElementById('c'), async () => {});
+      await window.r.ready();
+      const c = document.createElement('canvas'); c.width = 120; c.height = 80;
+      const g = c.getContext('2d'); g.fillStyle = '#e11d48'; g.fillRect(0, 0, 120, 80);
+      return c.toDataURL('image/webp', 0.85).split(',')[1];
+    });
+    await apply(page, {
+      ...snapshot(page2([{ id: 'n4', parent: 'n3', kind: 'tile', tag: 'video', attrs: { style: 'display:block;width:120px;height:80px' }, size: [120, 80] }])),
+      tiles: [{ node_id: 'n4', x: 0, y: 0, width: 120, height: 80, data_base64: webpB64 }],
+    });
+    await page.waitForFunction(() => window.r.acceptsInput, {}, { timeout: 3000 });
+    const info = await page.evaluate(async () => {
+      const video = window.r.frame.contentDocument.querySelector('video');
+      const bg = getComputedStyle(video).backgroundImage;
+      const m = /url\("([^"]+)"\)/.exec(bg);
+      const blob = m ? await (await fetch(m[1])).blob() : null;
+      const img = new Image();
+      const dims = await new Promise(resolve => {
+        img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight });
+        img.onerror = () => resolve(null);
+        img.src = m?.[1] ?? '';
+      });
+      return { mime: blob?.type ?? null, dims };
+    });
+    assert.equal(info.mime, 'image/webp', 'WebP tile Blob must carry image/webp MIME type');
+    assert.deepEqual(info.dims, { w: 120, h: 80 }, 'WebP tile Blob must decode at full native size');
+  } finally { await page.close(); }
+});
+
+// Row 1449: sites with CSS `scroll-behavior: smooth` (e.g. shopify.com, github.com) must apply kernel scroll
+// positions instantaneously for the root viewport, nested scroll containers and child frames without triggering
+// smooth-scroll animations that record stale applied positions and echo bogus scroll_to inputs back to the kernel.
+test('Row 1449: kernel-applied scrolls snap instantaneously under scroll-behavior: smooth without echoing scroll_to', async () => {
+  const page = await viewer();
+  try {
+    const css = 'html{scroll-behavior:smooth}body{margin:0;height:4000px}#box{overflow:auto;height:200px;width:300px;scroll-behavior:smooth}#inner{height:2000px}iframe{width:300px;height:200px;border:0}';
+    const frameCss = 'html{scroll-behavior:smooth}body{margin:0;height:2000px}';
+    await apply(page, snapshot([
+      { id: 'n1', parent: null, kind: 'document' },
+      { id: 'n2', parent: 'n1', kind: 'element', tag: 'html' },
+      { id: 'n3', parent: 'n2', kind: 'element', tag: 'head' },
+      { id: 'n4', parent: 'n3', kind: 'element', tag: 'style', css },
+      { id: 'n5', parent: 'n2', kind: 'element', tag: 'body' },
+      { id: 'n6', parent: 'n5', kind: 'element', tag: 'div', attrs: { id: 'box' } },
+      { id: 'n7', parent: 'n6', kind: 'element', tag: 'div', attrs: { id: 'inner' } },
+      { id: 'n8', parent: 'n5', kind: 'frame', tag: 'iframe' },
+      { id: 'n9', parent: 'n8', kind: 'document' },
+      { id: 'n10', parent: 'n9', kind: 'element', tag: 'html' },
+      { id: 'n11', parent: 'n10', kind: 'element', tag: 'head' },
+      { id: 'n12', parent: 'n11', kind: 'element', tag: 'style', css: frameCss },
+      { id: 'n13', parent: 'n10', kind: 'element', tag: 'body' },
+      { id: 'n14', parent: 'n5', kind: 'element', tag: 'p' },
+      { id: 'n15', parent: 'n14', kind: 'text', text: 'v1' },
+    ]));
+    await frames();
+    await page.evaluate(() => { window.sent = []; });
+    await apply(page, delta(2, [
+      { op: 'scroll', id: 'n6', scroll: [0, 600] },
+      { op: 'scroll', id: 'n9', scroll: [0, 400] },
+    ], { scroll: [0, 900] }));
+    const immediate = await page.evaluate(() => {
+      const d = window.r.frame.contentDocument;
+      return {
+        rootY: window.r.frame.contentWindow.scrollY,
+        boxY: d.querySelector('#box').scrollTop,
+        childY: d.querySelector('iframe').contentWindow.scrollY,
+      };
+    });
+    assert.deepEqual(immediate, { rootY: 900, boxY: 600, childY: 400 }, 'kernel-applied scrolls must snap immediately even with scroll-behavior: smooth');
+    await new Promise(r => setTimeout(r, 250));
+    await frames();
+    const afterWait = await page.evaluate(() => ({
+      rootY: window.r.frame.contentWindow.scrollY,
+      boxY: window.r.frame.contentDocument.querySelector('#box').scrollTop,
+      childY: window.r.frame.contentDocument.querySelector('iframe').contentWindow.scrollY,
+      scrollToSent: window.sent.filter(a => a.kind === 'scroll_to'),
+    }));
+    assert.deepEqual(afterWait, { rootY: 900, boxY: 600, childY: 400, scrollToSent: [] }, 'kernel-applied scrolls must not animate or echo scroll_to back to the kernel');
+
+    // Unrelated deltas must not re-dirty documentElement.style when overflow-anchor is already none !important,
+    // while an explicit html style attribute replacement still restores overflow-anchor: none !important.
+    await page.evaluate(() => {
+      window.htmlStyleMutations = 0;
+      const obs = new MutationObserver(recs => { window.htmlStyleMutations += recs.length; });
+      obs.observe(window.r.frame.contentDocument.documentElement, { attributes: true, attributeFilter: ['style'] });
+      window._obs = obs;
+    });
+    await apply(page, delta(3, [{ op: 'text', id: 'n15', text: 'v2' }], { scroll: [0, 900] }));
+    await frames();
+    const unrelatedMutations = await page.evaluate(() => window.htmlStyleMutations);
+    assert.equal(unrelatedMutations, 0, 'unrelated delta must not re-mutate documentElement style attribute');
+    await apply(page, delta(4, [{ op: 'attr', id: 'n2', name: 'style', value: 'color:red' }], { scroll: [0, 900] }));
+    await frames();
+    const anchorAfterAttr = await page.evaluate(() => {
+      window._obs.disconnect();
+      const s = window.r.frame.contentDocument.documentElement.style;
+      return [s.getPropertyValue('overflow-anchor'), s.getPropertyPriority('overflow-anchor')];
+    });
+    assert.deepEqual(anchorAfterAttr, ['none', 'important'], 'html style update still preserves overflow-anchor: none !important');
   } finally { await page.close(); }
 });

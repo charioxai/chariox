@@ -1,5 +1,5 @@
-import { readFile, stat, writeFile } from "node:fs/promises"
-import { basename, dirname, resolve as resolvePath } from "node:path"
+import { lstat, readFile, realpath, stat, writeFile } from "node:fs/promises"
+import { basename, dirname, isAbsolute, relative, resolve as resolvePath, sep } from "node:path"
 
 import type { WorkflowPublicationSnapshot } from "./kernel-types.js"
 import {
@@ -48,10 +48,10 @@ export async function loadWorkflowPublicationBindingsPackage(
   const root = targetStat.isFile() ? dirname(target) : target
   const publicationPackage = parseJsonObject(await readFile(publicationJsonPath, "utf8"), publicationJsonPath)
   const bindingsName = typeof publicationPackage.default_bindings_path === "string" && publicationPackage.default_bindings_path.trim()
-    ? publicationPackage.default_bindings_path
+    ? publicationPackage.default_bindings_path.trim()
     : "bindings.local.json"
-  const snapshotPath = resolvePath(root, "workflow.snapshot.json")
-  const bindingsPath = resolvePath(root, bindingsName)
+  const snapshotPath = await resolveContainedExistingFile(root, "workflow.snapshot.json", "workflow snapshot path")
+  const bindingsPath = await resolveContainedPackagePath(root, bindingsName, "publication bindings path")
   const snapshot = parseJsonObject(await readFile(snapshotPath, "utf8"), snapshotPath) as WorkflowPublicationSnapshot
   const loaded = await readBindingsOrDefault(bindingsPath, snapshot)
   const deploymentContract = await loadDeploymentContract(root, publicationPackage)
@@ -119,7 +119,8 @@ async function loadDeploymentContract(
   const metadata = publicationPackage as WorkflowPublicationPackageContractMetadata
   const path = workflowPublicationDeploymentContractPath(metadata)
   if (!path) throw new Error("publication package v4 is missing deployment_contract")
-  const value = parseJsonObject(await readFile(resolvePath(root, path), "utf8"), path)
+  const contractPath = await resolveContainedExistingFile(root, path, "deployment contract path")
+  const value = parseJsonObject(await readFile(contractPath, "utf8"), path)
   return resolveWorkflowPublicationDeploymentContract(metadata, value).contract
 }
 
@@ -245,6 +246,48 @@ function profileLabel(profile: PublicationProviderModelProfile) {
   const model = profile.model ? `/${profile.model}` : ""
   const effort = profile.effort ? ` effort=${profile.effort}` : ""
   return `${profile.provider}${model}${effort}`
+}
+
+async function resolveContainedPackagePath(root: string, candidate: string, label: string): Promise<string> {
+  if (!candidate || candidate.includes("\0")) {
+    throw new Error(`${label} must stay inside the package directory`)
+  }
+  const fullPath = resolvePath(root, candidate)
+  const rel = relative(root, fullPath)
+  if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
+    throw new Error(`${label} must stay inside the package directory`)
+  }
+  const realRoot = await realpath(root)
+  const parentReal = await realpath(dirname(fullPath)).catch(() => null)
+  if (parentReal) {
+    const parentRel = relative(realRoot, parentReal)
+    if (isAbsolute(parentRel) || parentRel === ".." || parentRel.startsWith(`..${sep}`)) {
+      throw new Error(`${label} must stay inside the package directory`)
+    }
+  }
+  const linkInfo = await lstat(fullPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null
+    throw error
+  })
+  if (linkInfo?.isSymbolicLink()) {
+    const realTarget = await realpath(fullPath)
+    const realRel = relative(realRoot, realTarget)
+    if (!realRel || isAbsolute(realRel) || realRel === ".." || realRel.startsWith(`..${sep}`)) {
+      throw new Error(`${label} must stay inside the package directory`)
+    }
+  }
+  return fullPath
+}
+
+async function resolveContainedExistingFile(root: string, candidate: string, label: string): Promise<string> {
+  const fullPath = await resolveContainedPackagePath(root, candidate, label)
+  const realRoot = await realpath(root)
+  const realTarget = await realpath(fullPath)
+  const realRel = relative(realRoot, realTarget)
+  if (!realRel || isAbsolute(realRel) || realRel === ".." || realRel.startsWith(`..${sep}`)) {
+    throw new Error(`${label} must stay inside the package directory`)
+  }
+  return realTarget
 }
 
 function displayPath(filePath: string) {

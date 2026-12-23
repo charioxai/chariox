@@ -34,15 +34,30 @@ export function visibleRuntimeToolCall(toolCall: WorkflowRuntimeToolCall): Workf
   return visible
 }
 
-function sanitizeAssistantHandoffValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sanitizeAssistantHandoffValue)
+const MAX_HANDOFF_SANITIZE_DEPTH = 64
+
+function sanitizeAssistantHandoffValue(
+  value: unknown,
+  ancestors: WeakSet<object> = new WeakSet(),
+  depth = 0,
+): unknown {
   if (!value || typeof value !== "object") return value
-  const record = value as Record<string, unknown>
-  const sanitized = Object.fromEntries(
-    Object.entries(record).map(([key, entry]) => [key, sanitizeAssistantHandoffValue(entry)]),
-  ) as Record<string, unknown>
-  if (sanitized.completion && typeof sanitized.completion === "object" && !Array.isArray(sanitized.completion)) {
-    delete (sanitized.completion as Record<string, unknown>).summary
+  if (ancestors.has(value)) return "[Circular]"
+  if (depth >= MAX_HANDOFF_SANITIZE_DEPTH) return "[MaxDepth]"
+  ancestors.add(value)
+  try {
+    if (Array.isArray(value)) {
+      return value.map((entry) => sanitizeAssistantHandoffValue(entry, ancestors, depth + 1))
+    }
+    const record = value as Record<string, unknown>
+    const sanitized = Object.fromEntries(
+      Object.entries(record).map(([key, entry]) => [key, sanitizeAssistantHandoffValue(entry, ancestors, depth + 1)]),
+    ) as Record<string, unknown>
+    if (sanitized.completion && typeof sanitized.completion === "object" && !Array.isArray(sanitized.completion)) {
+      delete (sanitized.completion as Record<string, unknown>).summary
+    }
+    return sanitized
+  } finally {
+    ancestors.delete(value)
   }
-  return sanitized
 }

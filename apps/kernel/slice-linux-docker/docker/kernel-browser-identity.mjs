@@ -8,9 +8,12 @@ import { promisify } from 'node:util';
 const platformTokens = { linux: 'X11; Linux x86_64', darwin: 'Macintosh; Intel Mac OS X 10_15_7' };
 
 export function browserMajor(versionOutput) {
-  const match = /(\d+)\.\d+\.\d+\.\d+/.exec(versionOutput);
-  if (!match) throw new Error('MP-08: cannot read the browser version; set CHARIOX_KERNEL_BROWSER_EXECUTABLE to a Chrome or Chromium build');
-  return Number(match[1]);
+  const match = typeof versionOutput === 'string' ? /(\d+)\.\d+\.\d+\.\d+/.exec(versionOutput) : null;
+  const major = match ? Number(match[1]) : NaN;
+  if (!Number.isSafeInteger(major) || major < 1) {
+    throw new Error('MP-08: cannot read the browser version; set CHARIOX_KERNEL_BROWSER_EXECUTABLE to a Chrome or Chromium build');
+  }
+  return major;
 }
 
 export async function readBrowserMajor(binary, environment, run = promisify(execFile)) {
@@ -21,6 +24,7 @@ export async function readBrowserMajor(binary, environment, run = promisify(exec
 export function headlessUserAgent(platform, major) {
   const token = platformTokens[platform];
   if (!token) throw new Error(`MP-08: no headed identity for platform ${platform}`);
+  if (!Number.isSafeInteger(major) || major < 1) throw new Error('MP-08: invalid browser major version');
   return `Mozilla/5.0 (${token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Bundle a TypeScript/JavaScript App for the contained Node.js LTS worker (`runtime.engine: "node"`).
 // Signing and package admission remain in `app-package::v2`.
 import { build, version as esbuildVersion } from 'esbuild';
@@ -68,7 +70,7 @@ try {
   await mkdir(sdkNotices, { recursive: true });
   await writeFile(
     join(sdkNotices, 'LICENSE'),
-    await readFile(resolve(here, '../../LICENSE'), 'utf8'),
+    await readFile(resolve(here, '../app-sdk-js/LICENSE'), 'utf8'),
   );
   await writeFile(
     join(sdkNotices, 'BUILD.json'),

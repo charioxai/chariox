@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import vm from 'node:vm';
-import {nativeFontRequirements} from './kernel-browser-mirror2-fonts.mjs';
+import {nativeFontRequirements, nativeAbsentFonts} from './kernel-browser-mirror2-fonts.mjs';
 import {BrowserPageFonts, scriptFontsBinding, scriptFontsCss} from './browser-page-fonts.mjs';
 import {installScriptFontRecorder} from './browser-page-font-recorder.mjs';
 const hash=value=>createHash('sha256').update(value).digest('hex');
@@ -123,4 +123,95 @@ test('installScriptFontRecorder records valid CSS.registerProperty calls while p
  assert.equal(reports[1].faces.length,1);
  assert.equal(reports[1].faces[0].family,'Custom');
  assert.equal(reports[1].properties.length,2);
+});
+
+test('Row 1449: scriptFontsCss serializes font-variation-settings and font-variant descriptors',()=>{
+ const css=scriptFontsCss([{
+  family:'InterVar',
+  src:'url(/inter.woff2) format("woff2") tech(variations)',
+  base:'https://example.test/',
+  variationSettings:'"wght" 600, "opsz" 14',
+  variant:'small-caps',
+ }]);
+ assert.match(css,/font-variation-settings:"wght" 600, "opsz" 14/);
+ assert.match(css,/font-variant:small-caps/);
+});
+
+test('nativeAbsentFonts scans open shadow roots, skips non-text tags, and caches baseline monospace/serif widths',()=>{
+ let gcsCalls=0, measureCalls=0;
+ const shadowP={localName:'p',fontFamily:'"MissingShadowA", "MissingShadowB", sans-serif'};
+ const host={localName:'my-card',fontFamily:'sans-serif',shadowRoot:{querySelectorAll:()=>[shadowP]}};
+ const lightEls=[
+  {localName:'head',fontFamily:'sans-serif'},
+  {localName:'style',fontFamily:'sans-serif'},
+  ...Array.from({length:50},()=>({localName:'path',fontFamily:'sans-serif'})),
+  {localName:'body',fontFamily:'sans-serif'},
+  host,
+ ];
+ const fakeCtx={
+  font:'',
+  measureText(){
+   measureCalls++;
+   if(this.font.includes('monospace')) return {width:100};
+   if(this.font.includes('serif')) return {width:110};
+   return {width:100};
+  }
+ };
+ const fakeRoot={
+  fonts:new Set(),
+  defaultView:{getComputedStyle(el){gcsCalls++;return {fontFamily:el.fontFamily};}},
+  getElementsByTagName:()=>lightEls,
+  createElement:()=>({getContext:()=>fakeCtx}),
+ };
+ const absent=nativeAbsentFonts(fakeRoot,new Map());
+ assert.deepEqual(absent,['missingshadowa','missingshadowb']);
+ // Only body, host, and shadowP (3 elements), skipping head, style, and all 50 <path> elements.
+ assert.equal(gcsCalls,3);
+ // 2 baseline measurements (monospace + serif) + 2 probes per missing family = 6 (instead of 8 without caching).
+ assert.equal(measureCalls,6);
+});
+
+
+test('nativeAbsentFonts scans nested open Shadow DOM, ignores errored @font-face entries, and parses single-quoted stacks',()=>{
+ const nestedShadowEl={id:'nested'};
+ const nestedHost={id:'nested-host',shadowRoot:{querySelectorAll:()=>[nestedShadowEl]}};
+ const outerShadowEl={id:'outer'};
+ const lightHost={id:'light-host',shadowRoot:{querySelectorAll:()=>[outerShadowEl,nestedHost]}};
+ const lightEl={id:'light'};
+ const stacks=new Map([
+  [lightEl,"'Segoe UI', \"LoadedFace\", \"BrokenFace\", sans-serif"],
+  [lightHost,'sans-serif'],
+  [outerShadowEl,'"SF Pro Display", Menlo, monospace'],
+  [nestedHost,'sans-serif'],
+  [nestedShadowEl,"'Helvetica Neue', Consolas, sans-serif"],
+ ]);
+ const installedFamilies=new Set(['dejavu sans']);
+ const root={
+  fonts:new Set([
+   {family:'"LoadedFace"',status:'loaded'},
+   {family:'"BrokenFace"',status:'error'},
+  ]),
+  defaultView:{getComputedStyle:el=>({fontFamily:stacks.get(el)??'sans-serif'})},
+  getElementsByTagName:()=>[lightEl,lightHost],
+  createElement:()=>({
+   getContext:()=>({
+    font:'',
+    measureText(){
+     const m=/^64px "([^"]+)", (monospace|serif)$/.exec(this.font);
+     if(m&&installedFamilies.has(m[1])) return {width:123};
+     return {width:this.font.endsWith('monospace')?100:200};
+    },
+   }),
+  }),
+ };
+ const installed=new Map();
+ assert.deepEqual(nativeAbsentFonts(root,installed),[
+  'brokenface',
+  'consolas',
+  'helvetica neue',
+  'menlo',
+  'segoe ui',
+  'sf pro display',
+ ]);
+ assert.equal(installed.has('loadedface'),false,'loaded @font-face family must not be probed or shadowed');
 });

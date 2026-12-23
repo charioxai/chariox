@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel voice: spoken output (text-to-speech) and voice capability discovery.
 use super::*;
 
@@ -64,6 +66,22 @@ pub enum VoiceCommand {
 #[serde(deny_unknown_fields)]
 pub struct VoiceRequest {
     pub command: VoiceCommand,
+}
+
+impl VoiceRequest {
+    /// Non-secret speech-output settings commands an agent may execute through the owner's tool seam.
+    /// Audio synthesis, playback, App bindings, and Vault secret operations stay with the person.
+    pub fn open_to_agents(&self) -> bool {
+        matches!(
+            self.command,
+            VoiceCommand::Status
+                | VoiceCommand::DownloadModel
+                | VoiceCommand::SetService { .. }
+                | VoiceCommand::ClearService
+                | VoiceCommand::SetVoice { .. }
+                | VoiceCommand::SetLanguage { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

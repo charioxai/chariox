@@ -17,7 +17,7 @@ export function discardPacket(packet,root=process.env.CHARIOX_BROWSER_DISPLAY_PA
 // L3: live workers; an event that can change any leased frame's verdict
 // retires every record at once (a record only feeds auto encodes and leases).
 const live=new Set();
-export function retireNativeStates(){for(const worker of live)worker.retireState();}
+export function retireNativeStates(){for(const worker of [...live])worker.retireState();}
 const notSent=(message='MP-11: native control unavailable')=>Object.assign(Error(message),{dispatched:false});
 // MP-08/MP-10/MP-11: two full native RGB rasters (PNG + WebP repair),
 // base64 and metadata at the admitted 2560x1600 geometry fit within32 MiB.
@@ -47,7 +47,9 @@ export class NativeWorkerControl {
  }
  validate(header){const pending=this.pending.get(header.reply);if(!Number.isSafeInteger(header.reply)||!pending||!Number.isSafeInteger(header.length)||header.length<1||header.length>pending.limit)throw Error('MP-11: native reply binding');}
  receive(header,bytes){
-  const waiter=this.pending.get(header.reply);this.pending.delete(header.reply);
+  const waiter=this.pending.get(header.reply);
+  if(!waiter)return;
+  this.pending.delete(header.reply);
   try{
    const value=JSON.parse(bytes);
    // MP-10 (#933 review 7): a full worker queue refuses one request softly.
@@ -85,7 +87,7 @@ export class NativeWorkerControl {
   catch{this.fence();}
  }
  // A retirement that cannot be delivered leaves nothing to trust: close and kill the worker.
- fence(){this.close();if(this.fenced)return;this.fenced=true;this.child.kill('SIGKILL');}
+ fence(){this.close();if(this.fenced)return;this.fenced=true;try{this.child.kill('SIGKILL');}catch(error){if(error?.code!=='ESRCH')throw error;}}
  // L3: grant the worker the frames after the one Node is publishing now;
  // the kernel binds the same lease from this frame's reply.
  grant(lease){
@@ -151,5 +153,5 @@ export class NativeWorkerControl {
  }
  delivered(encoder,revision){this.notify({delivered:encoder,revision});}
  commit(encoder,serial,admit=true){this.notify({commit:encoder,serial,...(admit?{}:{admit:false})});}
- close(){if(this.closed)return;this.closed=true;live.delete(this);if(this.flushScheduled!==null)clearImmediate(this.flushScheduled);this.flushScheduled=null;this.notifications=[];for(const p of this.pending.values())p.reject(Error('MP-11: native worker closed'));this.pending.clear();for(const entry of this.autos.values()){if(entry.done&&!entry.taken)discardPacket(entry.done.packet);entry.reject(Error('MP-11: native worker closed'));}this.autos.clear();this.auto=null;}
+ close(){if(this.closed)return;this.closed=true;live.delete(this);if(this.flushScheduled!==null)clearImmediate(this.flushScheduled);this.flushScheduled=null;this.notifications=[];for(const p of this.pending.values())p.reject(Error('MP-11: native worker closed'));this.pending.clear();for(const entry of this.autos.values()){if(entry.done&&!entry.taken)discardPacket(entry.done.packet);entry.reject(Error('MP-11: native worker closed'));}this.autos.clear();this.auto=null;this.lease=null;}
 }

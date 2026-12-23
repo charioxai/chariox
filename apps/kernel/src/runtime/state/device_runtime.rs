@@ -5,15 +5,47 @@
 use super::*;
 use crate::config::vault_kind::VaultKind;
 use crate::config::{UserCredentialSourceConfig, VaultUseBinding, VaultUseTarget};
+use crate::device::connectivity_guard::{
+    ConnectivityChange, CONNECTIVITY_AGENT_APPROVAL_TIMEOUT_SECS, DEVICE_GUARD_OPERATION_PREFIX,
+};
+use crate::device::{PairingAnswer, PairingAsk, PairingAsker, PairingQuestion};
 use crate::local::{
-    CameraAgentPolicy, CameraCommand, DeviceCommand, DeviceResult, KernelConnectionClass,
-    VaultSecretStatus, WifiCommand, WIFI_PASSWORD_WAIT,
+    AirplaneCommand, BluetoothCommand, CameraAgentPolicy, CameraCommand, DeviceCommand,
+    DeviceResult, KernelConnectionClass, MobileCommand, VaultSecretStatus, WifiCommand,
+    WIFI_PASSWORD_WAIT,
 };
 use crate::runtime::command::KernelCommand;
 use crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE;
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
+use std::sync::Arc;
 
 const CAMERA_APPROVAL_TIMEOUT_SECS: u64 = 120;
+pub(crate) const BLUETOOTH_PAIR_OPERATION: &str = "bluetooth-pair:";
+const BLUETOOTH_PAIR_CARD_PREFIX: &str = "bluetooth-pair-";
+const BLUETOOTH_PAIR_CHOICE: &str = "pair";
+const BLUETOOTH_DECLINE_CHOICE: &str = "do_not_pair";
+const BLUETOOTH_CODE_CHOICE: &str = "code";
+
+/// A pairing card still waiting when BlueZ cancels its question or the pairing ends: it leaves
+/// every client.
+struct OpenPairingCard<'a> {
+    state: &'a KernelRuntimeState,
+    id: &'a str,
+    waiting: bool,
+}
+
+impl Drop for OpenPairingCard<'_> {
+    fn drop(&mut self) {
+        if !self.waiting {
+            return;
+        }
+        let _ = self.state.owned.settle_card_condition_met(
+            ACCESS_INTERACTION_SCOPE,
+            self.id,
+            "pairing_ended".into(),
+        );
+    }
+}
 
 fn refusal(code: &str, message: impl Into<String>) -> DaemonError {
     DaemonError::MachineRequest {
@@ -23,12 +55,31 @@ fn refusal(code: &str, message: impl Into<String>) -> DaemonError {
 }
 
 fn is_agent_caller(caller: &KernelCommand) -> bool {
-    caller.caller.connection_class == Some(KernelConnectionClass::KernelAgent)
-        || caller
-            .caller
-            .metaagent_id
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
+    matches!(
+        caller.caller.connection_class,
+        Some(KernelConnectionClass::KernelAgent | KernelConnectionClass::ExternalAgent)
+    ) || caller
+        .caller
+        .metaagent_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+fn connectivity_actor_label(caller: &KernelCommand) -> String {
+    if let Some(meta) = caller
+        .caller
+        .metaagent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return meta.to_owned();
+    }
+    match caller.caller.connection_class {
+        Some(KernelConnectionClass::ExternalAgent) => "An external agent".into(),
+        Some(KernelConnectionClass::KernelAgent) => "An agent".into(),
+        _ => "A remote session".into(),
+    }
 }
 
 fn camera_actor_label(caller: &KernelCommand) -> String {
@@ -85,12 +136,46 @@ impl KernelRuntimeState {
         self.owned.device.handle(command).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn device_request_for_caller(
         &self,
         services: &crate::device::DeviceServices,
         caller: &KernelCommand,
         command: DeviceCommand,
     ) -> Result<DeviceResult, DaemonError> {
+        self.device_request_for_caller_inner(services, None, caller, true, command)
+            .await
+    }
+
+    pub(crate) async fn device_request_for_caller_arc(
+        &self,
+        services: Arc<crate::device::DeviceServices>,
+        caller: &KernelCommand,
+        from_device_screen: bool,
+        command: DeviceCommand,
+    ) -> Result<DeviceResult, DaemonError> {
+        let services_ref = Arc::clone(&services);
+        self.device_request_for_caller_inner(
+            &services_ref,
+            Some(services),
+            caller,
+            from_device_screen,
+            command,
+        )
+        .await
+    }
+
+    async fn device_request_for_caller_inner(
+        &self,
+        services: &crate::device::DeviceServices,
+        services_arc: Option<Arc<crate::device::DeviceServices>>,
+        caller: &KernelCommand,
+        from_device_screen: bool,
+        command: DeviceCommand,
+    ) -> Result<DeviceResult, DaemonError> {
+        if let DeviceCommand::Location(location) = command {
+            return self.location_request(services, caller, location).await;
+        }
         if let DeviceCommand::Camera(camera) = command {
             return self
                 .camera_request_for_caller(services, caller, camera)
@@ -107,6 +192,15 @@ impl KernelRuntimeState {
                 "Only the machine owner can manage Wi-Fi.",
             ));
         }
+        if let (Some(change), Some(guarded_services)) = (
+            ConnectivityChange::classify_disable(&command),
+            services_arc.filter(|_| is_agent_caller(caller) || !from_device_screen),
+        ) {
+            return self
+                .guarded_connectivity_disable(guarded_services, caller, change, command)
+                .await;
+        }
+        let restored = ConnectivityChange::classify_restore(&command);
         let is_lock_command = matches!(
             command,
             DeviceCommand::Lock(crate::local::LockCommand::Lock)
@@ -119,58 +213,86 @@ impl KernelRuntimeState {
             }) => (*request_password, *selection_id),
             _ => (false, None),
         };
+        let pairing = match &command {
+            DeviceCommand::Bluetooth(BluetoothCommand::Pair { .. }) => {
+                // A person's tap on Pair is their yes. Anyone else's pairing waits for one.
+                if !caller.is_terminal_caller() {
+                    self.ask_to_pair(services, &command).await?;
+                }
+                Some(self.bluetooth_pairing_asker())
+            }
+            _ => None,
+        };
         let result = services
-            .handle_with_wifi(command, |ssid, handle| async move {
-                let target = VaultUseTarget::Wifi { ssid: ssid.clone() };
-                self.require_unlocked_vault().map_err(|_| {
-                    refusal(
-                        "wifi_vault_locked",
-                        "Unlock the Vault and try joining again.",
-                    )
-                })?;
-                let id = match handle {
-                    Some(id) if !replace => id,
-                    requested => {
-                        let entries = crate::credential::load_user_credentials()?;
-                        let mut matches = entries.into_iter().filter(|entry| {
-                            requested.as_ref().is_none_or(|id| id == &entry.id)
-                                && matches!(&entry.source, UserCredentialSourceConfig::Vault { .. })
-                                && VaultKind::of(entry) == Some(VaultKind::Password)
-                                && entry
-                                    .metadata
-                                    .as_ref()
-                                    .and_then(|m| m.use_binding.as_ref())
-                                    .is_some_and(|binding| {
-                                        binding.target == target
-                                            && binding.value_kind
-                                                == crate::config::VaultValueKind::Secret
-                                    })
-                        });
-                        let first = matches.next();
-                        // Never turn a stale selection into a new entry or update another one.
-                        if requested.is_some() && first.is_none() {
-                            return Err(refusal(
-                                "wifi_password_required",
-                                format!("Choose a Vault password saved for {ssid} and try again."),
-                            ));
-                        }
-                        if matches.next().is_some() {
-                            return Err(refusal(
-                                "wifi_password_ambiguous",
-                                format!("Choose which saved Wi-Fi password to use for {ssid}."),
-                            ));
-                        }
-                        match first {
-                            Some(entry) if !replace => entry.id,
-                            previous => {
-                                self.ask_wifi_password(&ssid, target.clone(), previous, selection)
+            .handle_asking(
+                command,
+                |ssid, handle| async move {
+                    let target = VaultUseTarget::Wifi { ssid: ssid.clone() };
+                    self.require_unlocked_vault().map_err(|_| {
+                        refusal(
+                            "wifi_vault_locked",
+                            "Unlock the Vault and try joining again.",
+                        )
+                    })?;
+                    let id = match handle {
+                        Some(id) if !replace => id,
+                        requested => {
+                            let entries = crate::credential::load_user_credentials()?;
+                            let mut matches = entries.into_iter().filter(|entry| {
+                                requested.as_ref().is_none_or(|id| id == &entry.id)
+                                    && matches!(
+                                        &entry.source,
+                                        UserCredentialSourceConfig::Vault { .. }
+                                    )
+                                    && VaultKind::of(entry) == Some(VaultKind::Password)
+                                    && entry
+                                        .metadata
+                                        .as_ref()
+                                        .and_then(|m| m.use_binding.as_ref())
+                                        .is_some_and(|binding| {
+                                            binding.target == target
+                                                && binding.value_kind
+                                                    == crate::config::VaultValueKind::Secret
+                                        })
+                            });
+                            let first = matches.next();
+                            // Never turn a stale selection into a new entry or update another one.
+                            if requested.is_some() && first.is_none() {
+                                return Err(refusal(
+                                    "wifi_password_required",
+                                    format!(
+                                        "Choose a Vault password saved for {ssid} and try again."
+                                    ),
+                                ));
+                            }
+                            if matches.next().is_some() {
+                                return Err(refusal(
+                                    "wifi_password_ambiguous",
+                                    format!("Choose which saved Wi-Fi password to use for {ssid}."),
+                                ));
+                            }
+                            match first {
+                                Some(entry) if !replace => entry.id,
+                                previous => {
+                                    self.ask_wifi_password(
+                                        &ssid,
+                                        target.clone(),
+                                        previous,
+                                        selection,
+                                    )
                                     .await?
+                                }
                             }
                         }
-                    }
-                };
-                let actor = caller.caller.metaagent_id.as_deref().unwrap_or(&user);
-                self.read_vault_value_for_use(actor, Default::default(), &id, &target, || Ok(()))
+                    };
+                    let actor = caller.caller.metaagent_id.as_deref().unwrap_or(&user);
+                    self.read_vault_value_for_use(
+                        actor,
+                        Default::default(),
+                        &id,
+                        &target,
+                        || Ok(()),
+                    )
                     .await
                     .map(Some)
                     .map_err(|_| {
@@ -179,7 +301,9 @@ impl KernelRuntimeState {
                             format!("Choose a Vault password saved for {ssid} and try again."),
                         )
                     })
-            })
+                },
+                pairing,
+            )
             .await;
         if is_lock_command
             && matches!(
@@ -189,7 +313,366 @@ impl KernelRuntimeState {
         {
             self.on_device_screen_locked().await;
         }
+        if let (Some(restored), Ok(ref device_result)) = (restored, &result) {
+            self.reconcile_restored_connectivity(services, restored, device_result)
+                .await;
+        }
         result
+    }
+
+    async fn reconcile_restored_connectivity(
+        &self,
+        services: &crate::device::DeviceServices,
+        restored: ConnectivityChange,
+        result: &DeviceResult,
+    ) {
+        let mut to_clear = vec![restored];
+        if let DeviceResult::Airplane { airplane } = result {
+            if !airplane.enabled {
+                if airplane.wifi {
+                    to_clear.push(ConnectivityChange::WifiOff);
+                }
+                // AirplaneState.mobile only reflects WwanEnabled, not mobile data autoconnect.
+                // Clear a pending MobileDataOff revert only when actual mobile data is enabled.
+                if airplane.mobile
+                    && services
+                        .connectivity_guard()
+                        .has_pending(ConnectivityChange::MobileDataOff)
+                        .await
+                    && matches!(
+                        services
+                            .handle(DeviceCommand::Mobile(MobileCommand::Status))
+                            .await,
+                        Ok(DeviceResult::Mobile { mobile }) if mobile.data_enabled
+                    )
+                {
+                    to_clear.push(ConnectivityChange::MobileDataOff);
+                }
+            }
+        }
+        for item in to_clear {
+            let cleared = services.connectivity_guard().clear_restored(item).await;
+            if cleared.changed {
+                let _ = services.sync_pending_connectivity_revert().await;
+            }
+            if let Some(old_id) = cleared.dismissed_interaction_id {
+                let _ = self
+                    .timeout_runtime_interaction(ACCESS_INTERACTION_SCOPE, &old_id)
+                    .await;
+            }
+        }
+    }
+
+    async fn guarded_connectivity_disable(
+        &self,
+        services: Arc<crate::device::DeviceServices>,
+        caller: &KernelCommand,
+        change: ConnectivityChange,
+        command: DeviceCommand,
+    ) -> Result<DeviceResult, DaemonError> {
+        match change {
+            ConnectivityChange::WifiOff => {
+                let current = services
+                    .handle(DeviceCommand::Wifi(WifiCommand::Status {}))
+                    .await?;
+                if matches!(&current, DeviceResult::Wifi { wifi } if !wifi.enabled) {
+                    return Ok(current);
+                }
+            }
+            ConnectivityChange::MobileDataOff => {
+                let current = services
+                    .handle(DeviceCommand::Mobile(MobileCommand::Status))
+                    .await?;
+                if matches!(&current, DeviceResult::Mobile { mobile } if !mobile.data_enabled) {
+                    return Ok(current);
+                }
+            }
+            ConnectivityChange::AirplaneOn => {
+                let current = services
+                    .handle(DeviceCommand::Airplane(AirplaneCommand::Status))
+                    .await?;
+                if matches!(&current, DeviceResult::Airplane { airplane } if airplane.enabled) {
+                    return Ok(current);
+                }
+            }
+        }
+
+        let owner = self.owned.config_projection.local_owner_user_id();
+        let revert_wait = services.connectivity_revert_wait();
+        let revert_secs = revert_wait.as_secs().max(1);
+        let agent = is_agent_caller(caller);
+        let actor = connectivity_actor_label(caller);
+
+        if agent {
+            self.request_connectivity_agent_approval(&owner, &actor, change, revert_secs)
+                .await?;
+        }
+
+        let revert_at_ms = crate::session::unix_epoch_ms()
+            .saturating_add(revert_wait.as_millis().min(u64::MAX as u128) as u64);
+        let preview = services
+            .connectivity_guard()
+            .preview_disable(change, revert_at_ms)
+            .await;
+        services
+            .save_pending_connectivity_revert(Some(&preview))
+            .await?;
+
+        let result = match services.handle(command).await {
+            Ok(result) => result,
+            Err(error) => {
+                // A failing disable call can still have flipped the radio off before a later
+                // status read failed. Attempt immediate restoration; if that succeeds, sync disk
+                // from the current in-memory guard (never stale pre-call state). If immediate
+                // restoration fails, keep the durable restore point and run bounded retries.
+                let mut rollback =
+                    crate::device::connectivity_guard::PendingConnectivityRevert::default();
+                rollback.record(change);
+                match services.revert_steps(rollback).await {
+                    Ok(()) => {
+                        let _ = services.sync_pending_connectivity_revert().await;
+                    }
+                    Err((_unrestored, _revert_error)) => {
+                        let recovery_id =
+                            format!("connectivity-recover-{:016x}", rand::random::<u64>());
+                        let committed = services
+                            .connectivity_guard()
+                            .commit_disable(change, revert_at_ms, recovery_id)
+                            .await;
+                        if let Some(old_id) = committed.superseded_interaction_id {
+                            let _ = self
+                                .timeout_runtime_interaction(ACCESS_INTERACTION_SCOPE, &old_id)
+                                .await;
+                        }
+                        let _ = services.sync_pending_connectivity_revert().await;
+                        let bg_services = Arc::clone(&services);
+                        let generation = committed.generation;
+                        let cancel_rx = committed.cancel_rx;
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = cancel_rx => {}
+                                _ = tokio::time::sleep(revert_wait) => {
+                                    if let Some((snapshot, recovery_cancel)) = bg_services
+                                        .connectivity_guard()
+                                        .begin_recovery(generation)
+                                        .await
+                                    {
+                                        bg_services
+                                            .drive_connectivity_recovery(
+                                                generation,
+                                                snapshot,
+                                                recovery_cancel,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                return Err(error);
+            }
+        };
+
+        let interaction_id = format!("connectivity-revert-{:016x}", rand::random::<u64>());
+        let committed = services
+            .connectivity_guard()
+            .commit_disable(change, revert_at_ms, interaction_id.clone())
+            .await;
+        if let Some(old_id) = committed.superseded_interaction_id {
+            let _ = self
+                .timeout_runtime_interaction(ACCESS_INTERACTION_SCOPE, &old_id)
+                .await;
+        }
+        let _ = services.sync_pending_connectivity_revert().await;
+
+        let state_label = camera_card_copy(committed.snapshot.state_copy_key());
+        let summary = if agent {
+            camera_card_copy("connectivity_summary_agent").replace("{actor}", &actor)
+        } else {
+            camera_card_copy("connectivity_summary_remote").to_owned()
+        };
+        let title = camera_card_copy("connectivity_revert_title").replace("{state}", state_label);
+        let message = camera_card_copy("connectivity_revert_message")
+            .replace("{summary}", &summary)
+            .replace("{seconds}", &revert_secs.to_string());
+        let interaction = RuntimeInteraction::for_kernel_operation(
+            &interaction_id,
+            format!("{DEVICE_GUARD_OPERATION_PREFIX}{interaction_id}"),
+            title,
+            message,
+            vec![
+                RuntimeInteractionChoice::new(
+                    "keep",
+                    camera_card_copy("connectivity_revert_keep"),
+                    "keep",
+                    Some(RuntimeInteractionChoiceStyle::Primary),
+                ),
+                RuntimeInteractionChoice::new(
+                    "revert",
+                    camera_card_copy("connectivity_revert_now"),
+                    "revert",
+                    Some(RuntimeInteractionChoiceStyle::Danger),
+                ),
+            ],
+        )
+        .with_timeout_sec(revert_secs);
+
+        let receiver = match self
+            .create_kernel_operation_interaction(
+                InteractionSurface::named("card_action"),
+                ACCESS_INTERACTION_SCOPE,
+                &owner,
+                interaction,
+            )
+            .await
+        {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                // Fail safe: never leave a remote/agent connectivity cut active without a guard.
+                if let Some((snapshot, recovery_cancel)) = services
+                    .connectivity_guard()
+                    .begin_recovery(committed.generation)
+                    .await
+                {
+                    let bg_services = Arc::clone(&services);
+                    let generation = committed.generation;
+                    tokio::spawn(async move {
+                        bg_services
+                            .drive_connectivity_recovery(generation, snapshot, recovery_cancel)
+                            .await;
+                    });
+                }
+                return Err(error);
+            }
+        };
+
+        let state = self.clone();
+        let generation = committed.generation;
+        let cancel_rx = committed.cancel_rx;
+        tokio::spawn(async move {
+            enum Outcome {
+                Cancelled,
+                Keep,
+                RevertNow,
+                TimedOut,
+            }
+            let outcome = tokio::select! {
+                _ = cancel_rx => Outcome::Cancelled,
+                answer = receiver => match answer {
+                    Ok(resolution) if resolution.explicit_choice() == Some("keep") => Outcome::Keep,
+                    _ => Outcome::RevertNow,
+                },
+                _ = tokio::time::sleep(revert_wait) => Outcome::TimedOut,
+            };
+            match outcome {
+                Outcome::Cancelled => {}
+                Outcome::Keep => {
+                    if services
+                        .connectivity_guard()
+                        .confirm_generation(generation)
+                        .await
+                    {
+                        let _ = services.sync_pending_connectivity_revert().await;
+                    }
+                }
+                Outcome::RevertNow => {
+                    if let Some((snapshot, recovery_cancel)) = services
+                        .connectivity_guard()
+                        .begin_recovery(generation)
+                        .await
+                    {
+                        services
+                            .drive_connectivity_recovery(generation, snapshot, recovery_cancel)
+                            .await;
+                    }
+                }
+                Outcome::TimedOut => {
+                    let _ = state
+                        .timeout_runtime_interaction(ACCESS_INTERACTION_SCOPE, &interaction_id)
+                        .await;
+                    if let Some((snapshot, recovery_cancel)) = services
+                        .connectivity_guard()
+                        .begin_recovery(generation)
+                        .await
+                    {
+                        services
+                            .drive_connectivity_recovery(generation, snapshot, recovery_cancel)
+                            .await;
+                    }
+                }
+            }
+        });
+
+        Ok(result)
+    }
+
+    async fn request_connectivity_agent_approval(
+        &self,
+        owner: &str,
+        actor: &str,
+        change: ConnectivityChange,
+        revert_secs: u64,
+    ) -> Result<(), DaemonError> {
+        let id = format!("connectivity-approve-{:016x}", rand::random::<u64>());
+        let action = camera_card_copy(change.action_copy_key());
+        let title = camera_card_copy("connectivity_agent_title")
+            .replace("{actor}", actor)
+            .replace("{action}", action);
+        let message = camera_card_copy("connectivity_agent_message")
+            .replace("{actor}", actor)
+            .replace("{action}", action)
+            .replace("{seconds}", &revert_secs.to_string());
+        let interaction = RuntimeInteraction::for_kernel_operation(
+            &id,
+            format!("{DEVICE_GUARD_OPERATION_PREFIX}{id}"),
+            title,
+            message,
+            vec![
+                RuntimeInteractionChoice::new(
+                    "allow",
+                    camera_card_copy("connectivity_agent_allow"),
+                    "allow",
+                    Some(RuntimeInteractionChoiceStyle::Primary),
+                ),
+                RuntimeInteractionChoice::new(
+                    "deny",
+                    camera_card_copy("connectivity_agent_deny"),
+                    "deny",
+                    Some(RuntimeInteractionChoiceStyle::Danger),
+                ),
+            ],
+        )
+        .with_timeout_sec(CONNECTIVITY_AGENT_APPROVAL_TIMEOUT_SECS);
+        let receiver = self
+            .create_kernel_operation_interaction(
+                InteractionSurface::named("card_action"),
+                ACCESS_INTERACTION_SCOPE,
+                owner,
+                interaction,
+            )
+            .await?;
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(CONNECTIVITY_AGENT_APPROVAL_TIMEOUT_SECS),
+            receiver,
+        )
+        .await
+        {
+            Ok(Ok(resolution)) if resolution.explicit_choice() == Some("allow") => Ok(()),
+            Ok(Ok(_)) => Err(refusal(
+                "connectivity_change_denied",
+                "Connectivity change was denied by the owner.",
+            )),
+            _ => {
+                let _ = self
+                    .timeout_runtime_interaction(ACCESS_INTERACTION_SCOPE, &id)
+                    .await;
+                Err(refusal(
+                    "connectivity_change_denied",
+                    "Connectivity change timed out without owner approval.",
+                ))
+            }
+        }
     }
 
     /// Stops in-flight voice conversations and discards buffered dictation uploads started from
@@ -200,6 +683,148 @@ impl KernelRuntimeState {
             .voice_conversations
             .end_device_screen_conversations("This device was locked.")
             .await;
+    }
+
+    /// Asks the person whether to pair before anyone but them starts a pairing.
+    async fn ask_to_pair(
+        &self,
+        services: &crate::device::DeviceServices,
+        command: &DeviceCommand,
+    ) -> Result<(), DaemonError> {
+        let DeviceCommand::Bluetooth(BluetoothCommand::Pair { address }) = command else {
+            return Ok(());
+        };
+        let status = services
+            .handle(DeviceCommand::Bluetooth(BluetoothCommand::Status))
+            .await?;
+        let crate::local::DeviceResult::Bluetooth { bluetooth } = status else {
+            return Ok(());
+        };
+        // An unknown device is refused by the pairing itself, which says to scan.
+        let Some(device) = bluetooth
+            .devices
+            .into_iter()
+            .find(|device| device.address.eq_ignore_ascii_case(address))
+        else {
+            return Ok(());
+        };
+        let question = PairingQuestion {
+            device: device.name,
+            ask: PairingAsk::Pair,
+        };
+        match self.ask_bluetooth_pairing(question).await {
+            PairingAnswer::Pair(_) => Ok(()),
+            PairingAnswer::DoNotPair => Err(refusal(
+                "bluetooth_pairing_declined",
+                "The person chose not to pair this device.",
+            )),
+            PairingAnswer::Unanswered => Err(refusal(
+                "bluetooth_pairing_timeout",
+                "Nobody answered the pairing card in time.",
+            )),
+        }
+    }
+
+    fn bluetooth_pairing_asker(&self) -> PairingAsker {
+        let state = self.clone();
+        Arc::new(move |question| {
+            let state = state.clone();
+            Box::pin(async move { state.ask_bluetooth_pairing(question).await })
+        })
+    }
+
+    /// One card on every client of the owner; the first answer counts. Dropping the returned
+    /// future withdraws the card everywhere.
+    async fn ask_bluetooth_pairing(&self, question: PairingQuestion) -> PairingAnswer {
+        let copy = |key: &str| {
+            crate::session::runtime_card_copy("card_action", key)
+                .expect("registered Bluetooth pairing card wording")
+                .replace("{device}", &question.device)
+        };
+        let id = format!("{BLUETOOTH_PAIR_CARD_PREFIX}{:016x}", rand::random::<u64>());
+        let message = match &question.ask {
+            PairingAsk::Pair => copy("bluetooth_pair_message"),
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            PairingAsk::Compare(code) => copy("bluetooth_pair_compare").replace("{code}", code),
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            PairingAsk::TypeOnDevice(code) => copy("bluetooth_pair_type").replace("{code}", code),
+            PairingAsk::EnterCode => copy("bluetooth_pair_enter"),
+        };
+        let pair = RuntimeInteractionChoice::new(
+            BLUETOOTH_PAIR_CHOICE,
+            copy("bluetooth_pair_allow"),
+            BLUETOOTH_PAIR_CHOICE,
+            Some(RuntimeInteractionChoiceStyle::Primary),
+        );
+        let decline = RuntimeInteractionChoice::new(
+            BLUETOOTH_DECLINE_CHOICE,
+            copy("bluetooth_pair_deny"),
+            BLUETOOTH_DECLINE_CHOICE,
+            Some(RuntimeInteractionChoiceStyle::Danger),
+        );
+        let choices = match &question.ask {
+            // The code is typed into the card: its reply is the yes.
+            PairingAsk::EnterCode => vec![decline],
+            // The device answers once the code is typed on it; the person can only stop it.
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            PairingAsk::TypeOnDevice(_) => vec![decline],
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            PairingAsk::Compare(_) => vec![pair, decline],
+            PairingAsk::Pair => vec![pair, decline],
+        };
+        let mut interaction = RuntimeInteraction::for_kernel_operation(
+            &id,
+            format!("{BLUETOOTH_PAIR_OPERATION}{id}"),
+            copy("bluetooth_pair_title"),
+            message,
+            choices,
+        )
+        .with_timeout_sec(crate::device::PAIRING_ANSWER_WAIT.as_secs());
+        if question.ask == PairingAsk::EnterCode {
+            // The code is the answer: clients take a typed reply on a choice card.
+            interaction = interaction.into_choice().with_text_reply(
+                crate::session::RuntimeInteractionCustomChoice::new(
+                    BLUETOOTH_CODE_CHOICE,
+                    copy("bluetooth_pair_code_label"),
+                    None,
+                    Some(1),
+                    Some(16),
+                ),
+            );
+        }
+        let owner = self.owned.config_projection.local_owner_user_id();
+        let Ok(answer) = self
+            .create_kernel_operation_interaction(
+                InteractionSurface::named("card_action"),
+                ACCESS_INTERACTION_SCOPE,
+                &owner,
+                interaction,
+            )
+            .await
+        else {
+            crate::logging::warn_with_fields(
+                "device.bluetooth",
+                "the pairing card could not open",
+                serde_json::json!({ "card_id": id }),
+            );
+            return PairingAnswer::DoNotPair;
+        };
+        let mut open = OpenPairingCard {
+            state: self,
+            id: &id,
+            waiting: true,
+        };
+        let resolution = answer.await;
+        open.waiting = false;
+        let Ok(resolution) = resolution else {
+            return PairingAnswer::Unanswered;
+        };
+        match resolution.explicit_choice() {
+            Some(BLUETOOTH_PAIR_CHOICE) => PairingAnswer::Pair(None),
+            Some(BLUETOOTH_CODE_CHOICE) => PairingAnswer::Pair(resolution.reply.clone()),
+            Some(_) => PairingAnswer::DoNotPair,
+            None => PairingAnswer::Unanswered,
+        }
     }
 
     async fn ask_wifi_password(
@@ -257,6 +882,45 @@ impl KernelRuntimeState {
                 format!("No password was saved for {ssid}. Try again."),
             )),
         }
+    }
+
+    async fn location_request(
+        &self,
+        services: &crate::device::DeviceServices,
+        caller: &KernelCommand,
+        command: crate::local::LocationCommand,
+    ) -> Result<DeviceResult, DaemonError> {
+        use crate::local::LocationCommand as L;
+        let owner = self.kernel_owner_user_id();
+        let user = crate::runtime::command::command_caller_user_id(caller);
+        let denied = || {
+            refusal(
+                "location_denied",
+                "Use Location from the device or ask an agent on this machine.",
+            )
+        };
+        if user != owner && user != crate::session::DEFAULT_LOCAL_USER_ID {
+            return Err(denied());
+        }
+        if matches!(command, L::Status {}) {
+            return services.location_for(command, None).await;
+        }
+        if caller.is_terminal_caller() {
+            if matches!(command, L::Current {} | L::Summary {} | L::Track { .. })
+                && !caller.same_computer
+            {
+                return Err(denied());
+            }
+            return services.location_for(command, None).await;
+        }
+        let run = caller.provider_run_id.as_deref().ok_or_else(denied)?;
+        let reach = self.reach_caller_for_run(run)?;
+        if caller.reach_caller_id().as_deref() != Some(reach.id.as_str())
+            || matches!(command, L::SetEnabled { .. } | L::SetAgents { .. })
+        {
+            return Err(denied());
+        }
+        services.location_for(command, Some(reach.harness)).await
     }
 
     async fn camera_request_for_caller(
@@ -317,7 +981,7 @@ impl KernelRuntimeState {
             .replace("{action}", action_desc);
         let interaction = RuntimeInteraction::for_kernel_operation(
             &id,
-            &id,
+            format!("{DEVICE_GUARD_OPERATION_PREFIX}{id}"),
             title,
             message,
             vec![
@@ -369,5 +1033,9 @@ impl KernelRuntimeState {
 
     pub(crate) fn device_services(&self) -> &crate::device::DeviceServices {
         &self.owned.device
+    }
+
+    pub(crate) fn device_services_arc(&self) -> Arc<crate::device::DeviceServices> {
+        Arc::clone(&self.owned.device)
     }
 }

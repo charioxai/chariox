@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1026: the person document's sync (docs/PROTOCOL.md, "The person document"): one
 //! request carries entries both ways; the `person_doc` kernel resource carries the kernel's
 //! sequence and the appearance preview an agent shows; the agents' appearance tools.
@@ -10,7 +12,7 @@ fn person_doc_1026_snapshot_and_hash() {
     let bytes = include_bytes!("person-doc-1026.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "0b16fffbcb62bcddca76992cb83f9a02f8bb98989ee3897713d9d5e1569c37c0"
+        "9bf9ea8ab3d80da191307e50f61a3638dc93583f38a88a3651350c0c94579b25"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

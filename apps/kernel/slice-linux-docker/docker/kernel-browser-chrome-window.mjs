@@ -95,10 +95,10 @@ export class ChromeWindows {
     this.bound = null;
     this.byWindowId.clear();
     this.host.timing?.(`chrome_window_retired ${reason}`, performance.timeOrigin + performance.now());
-    if (hadMain) for (const listener of this.listeners) listener({window_generation: mainGen, reason});
+    if (hadMain) for (const listener of [...this.listeners]) listener({window_generation: mainGen, reason});
     for (const entry of extra) {
       if (entry.tabbed.window_generation !== mainGen) {
-        for (const listener of this.listeners) listener({window_generation: entry.tabbed.window_generation, chrome_window_id: entry.tabbed.chrome_window_id, reason});
+        for (const listener of [...this.listeners]) listener({window_generation: entry.tabbed.window_generation, chrome_window_id: entry.tabbed.chrome_window_id, reason});
       }
     }
     this.host.stateSignal?.notify();
@@ -111,7 +111,7 @@ export class ChromeWindows {
     if (!entry) return;
     this.byWindowId.delete(windowId);
     this.host.timing?.(`chrome_window_retired ${reason}`, performance.timeOrigin + performance.now());
-    for (const listener of this.listeners) listener({window_generation: entry.tabbed.window_generation, chrome_window_id: windowId, reason});
+    for (const listener of [...this.listeners]) listener({window_generation: entry.tabbed.window_generation, chrome_window_id: windowId, reason});
     this.host.stateSignal?.notify();
   }
   /** The page rect moved under an unchanged band: page-bound bindings go stale, the band keeps its generation. */
@@ -120,7 +120,7 @@ export class ChromeWindows {
     retireNativeStates();
     const {window_generation} = this.bound.tabbed; this.pageEpoch++;
     this.host.timing?.('chrome_window_page_retired', performance.timeOrigin + performance.now());
-    for (const listener of this.listeners) listener({window_generation, reason: 'page_geometry_changed'});
+    for (const listener of [...this.listeners]) listener({window_generation, reason: 'page_geometry_changed'});
   }
   current() {
     if (!this.bound || !this.bound.tabbed.isCurrent()) throw new UserDomainRefusal('stale_reference');
@@ -411,16 +411,19 @@ export class ChromeWindows {
   /** The omnibox dropdown's WebUI: visibility and geometry only (never its content). */
   async readOmnibox() {
     const connection = this.host.browser.connection;
-    if (!connection) return null;
+    if (!connection) { this.omniboxSession = null; this.omniboxConnection = null; return null; }
+    if (this.omniboxConnection !== connection) { this.omniboxSession = null; this.omniboxConnection = connection; }
     try {
       if (!this.omniboxSession) {
         const target = (await connection.send('Target.getTargets')).targetInfos.find(t => t.type === 'browser_ui' && t.url === OMNIBOX_POPUP_URL);
-        if (!target) return null;
-        this.omniboxSession = (await connection.send('Target.attachToTarget', {targetId: target.targetId, flatten: true})).sessionId;
+        if (!target || this.host.browser.connection !== connection) return null;
+        const {sessionId} = await connection.send('Target.attachToTarget', {targetId: target.targetId, flatten: true});
+        if (this.host.browser.connection !== connection) return null;
+        this.omniboxSession = sessionId;
       }
       const {result} = await connection.send('Runtime.evaluate', {expression: 'JSON.stringify([document.visibilityState,screenX,screenY,innerWidth,innerHeight,outerWidth,outerHeight])', returnByValue: true}, this.omniboxSession);
       return JSON.parse(result.value);
-    } catch { this.omniboxSession = null; return null; }
+    } catch { if (this.omniboxConnection === connection) this.omniboxSession = null; return null; }
   }
   /** Protocol 530: refresh the auxiliary windows of the current tabbed binding (a live band polls
    * its own worker's inventory). A moved or resized tabbed window (e.g. fitted for a native page
@@ -500,21 +503,28 @@ export class ChromeWindows {
   watch(read, interval = INVENTORY_BACKSTOP_MS, wakes = null) {
     const watcher = this.watcher ??= {reads: new Set(), timer: null, running: false, again: false, offs: new Set()};
     watcher.reads.add(read);
-    const arm = () => { clearTimeout(watcher.timer); watcher.timer = setTimeout(tick, interval).unref(); };
+    const arm = () => {
+      clearTimeout(watcher.timer);
+      if (this.watcher !== watcher || !watcher.reads.size) return;
+      watcher.timer = setTimeout(tick, interval).unref();
+    };
     const tick = async () => {
       clearTimeout(watcher.timer); watcher.running = true;
       try { await this.observeRows(); } finally { watcher.running = false; }
-      if (!watcher.reads.size) return;
+      if (this.watcher !== watcher || !watcher.reads.size) return;
       if (watcher.again) { watcher.again = false; void tick(); } else arm();
     };
-    const wake = () => { if (watcher.running) watcher.again = true; else if (watcher.reads.size) void tick(); };
+    const wake = () => { if (this.watcher !== watcher) return; if (watcher.running) watcher.again = true; else if (watcher.reads.size) void tick(); };
     const off = wakes?.(wake);
     if (off) watcher.offs.add(off);
     if (!watcher.timer && !watcher.running) arm();
+    let stopped = false;
     return () => {
+      if (stopped) return;
+      stopped = true;
       watcher.reads.delete(read);
       if (off) { watcher.offs.delete(off); off(); }
-      if (!watcher.reads.size) { clearTimeout(watcher.timer); this.watcher = null; }
+      if (!watcher.reads.size && this.watcher === watcher) { clearTimeout(watcher.timer); this.watcher = null; }
     };
   }
   /** One read of the watched inventory now (a band input's reply sees the menu it opened). */

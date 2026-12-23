@@ -33,6 +33,44 @@ pub(super) fn advance_floor(
     u64::try_from(floor).map_err(|_| OutboxError::Corrupt)
 }
 
+/// Makes room for `needed` receipts at the receipt ceiling. Deletes the oldest
+/// settled App events that occurred before `before` and raises the replay floor
+/// past the newest deleted one, so none of them can be accepted again. Refuses
+/// when receipts still in flight, or not older than the new event, hold the ceiling.
+pub(super) fn release_settled(
+    tx: &Connection,
+    owner: &str,
+    installation: &str,
+    needed: i64,
+    before: u64,
+) -> Result<()> {
+    const OLDEST_SETTLED: &str = "SELECT sequence,occurred_at_ms FROM app_outbox
+        WHERE owner_id=?1 AND installation_id=?2 AND source_kind='app_event'
+        AND state IN ('delivered','failed','expired') AND occurred_at_ms<?3
+        ORDER BY occurred_at_ms,sequence LIMIT ?4";
+    let selection = params![owner, installation, time(before)?, needed];
+    let (released, newest): (i64, Option<i64>) = tx.query_row(
+        &format!("SELECT count(*),max(occurred_at_ms) FROM ({OLDEST_SETTLED})"),
+        selection,
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let Some(newest) = newest.filter(|_| released == needed) else {
+        return Err(OutboxError::Limit);
+    };
+    tx.execute(
+        &format!(
+            "DELETE FROM app_outbox WHERE sequence IN (SELECT sequence FROM ({OLDEST_SETTLED}))"
+        ),
+        selection,
+    )?;
+    tx.execute(
+        "UPDATE app_outbox_replay_floors SET minimum_occurred_at_ms=max(minimum_occurred_at_ms,?3)
+         WHERE owner_id=?1 AND installation_id=?2",
+        params![owner, installation, newest + 1],
+    )?;
+    Ok(())
+}
+
 impl AppOutbox {
     /// Trusted kernel housekeeping on its existing committing writer. It works
     /// for paused/revoked/uninstalled Apps, but cannot queue or execute anything.

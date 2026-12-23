@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# No target filter. Check the dependencies of every supported platform.
+[licenses]
+allow = [
+  "0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause",
+  "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0", "ISC",
+  "MIT", "MIT-0", "Unicode-3.0", "Unlicense", "Zlib",
+]
+exceptions = [
+  { crate = "chariox-kernel", allow = ["AGPL-3.0-only"] },
+  { crate = "chariox-kernel-display", allow = ["AGPL-3.0-only"] },
+  { crate = "chariox-relay", allow = ["AGPL-3.0-only"] },
+  { crate = "chariox-aegs-dummy", allow = ["AGPL-3.0-only"] },
+  { crate = "chariox-kernel-release-tests", allow = ["AGPL-3.0-only"] },
+  { crate = "chariox-app-runtime", allow = ["AGPL-3.0-only"] },
+  { crate = "chariox-app-wasm-worker", allow = ["AGPL-3.0-only"] },
+  { crate = "chariox-app-node-worker", allow = ["AGPL-3.0-only"] },
+]

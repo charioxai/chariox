@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -16,6 +18,7 @@ const MODEL_BYTES: &[u8] = b"pretend this is a speech model, long enough to resu
 
 struct ScriptedEngine {
     heard: Mutex<Vec<(usize, Option<String>)>>,
+    choices: Mutex<Vec<crate::dictation::languages::RecognitionLanguages>>,
     text: String,
     fail: bool,
     released: AtomicUsize,
@@ -34,6 +37,7 @@ impl SpeechEngine for ScriptedEngine {
             .lock()
             .unwrap()
             .push((samples.len(), language.map(str::to_string)));
+        self.choices.lock().unwrap().push(languages.clone());
         if self.fail {
             return Err("cannot start the speech model".to_string());
         }
@@ -119,6 +123,7 @@ fn service(
 ) -> (Arc<DictationService>, Arc<ScriptedEngine>) {
     let engine = Arc::new(ScriptedEngine {
         heard: Mutex::new(Vec::new()),
+        choices: Mutex::new(Vec::new()),
         text: text.to_string(),
         fail: text == FAILING,
         released: AtomicUsize::new(0),
@@ -463,9 +468,99 @@ fn recordings_are_bounded_and_ordered() {
         }
     };
     assert_eq!(outcome, AudioError::TooLong);
+    let preserved = uploads
+        .take(OWNER, "a")
+        .expect("hitting the two-minute limit preserves captured audio for transcription");
+    assert_eq!(
+        preserved.len(),
+        crate::local::DICTATION_MAX_AUDIO_BYTES,
+        "upload is capped cleanly at DICTATION_MAX_AUDIO_BYTES without discarding speech"
+    );
+}
+
+#[tokio::test]
+async fn row_1422_oversized_dictation_preserves_captured_audio_for_transcription() {
+    let dir = crate::test_temp_dir::TestTempDir::new("dictation-row1422-limit");
+    std::fs::write(dir.path().join("model.bin"), MODEL_BYTES).unwrap();
+    let (svc, engine) = service(
+        dir.path(),
+        spec_for("http://127.0.0.1:9/m".into(), MODEL_BYTES),
+        "captured before limit",
+    );
+    svc.handle_with_vault(
+        OWNER,
+        DictationCommand::SetService {
+            service: DictationProvider::Local,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Stream chunks up to and past the 120-second cap (DICTATION_MAX_AUDIO_BYTES).
+    let chunk_samples = 100_000; // 200,000 bytes (< 256 KiB chunk cap)
+    let chunk_bytes = chunk_samples * 2;
+    let chunk_b64 = pcm_base64(chunk_samples);
+    let mut offset = 0u64;
+    let mut saw_too_long = false;
+    while offset <= crate::local::DICTATION_MAX_AUDIO_BYTES as u64 {
+        match svc
+            .handle_with_vault(
+                OWNER,
+                DictationCommand::AppendAudio {
+                    upload_id: "long-rec".into(),
+                    offset,
+                    pcm_base64: chunk_b64.clone(),
+                },
+                None,
+            )
+            .await
+        {
+            Ok(DictationResult::AudioAccepted { received_bytes, .. }) => {
+                offset = received_bytes;
+            }
+            Err(error) => {
+                assert_eq!(code(error), "dictation_audio_too_long");
+                saw_too_long = true;
+                break;
+            }
+            other => panic!("unexpected append result: {other:?}"),
+        }
+    }
     assert!(
-        uploads.take(OWNER, "a").is_err(),
-        "an oversized recording is discarded"
+        saw_too_long,
+        "append past two minutes must report dictation_audio_too_long"
+    );
+    assert!(
+        offset + chunk_bytes as u64 > crate::local::DICTATION_MAX_AUDIO_BYTES as u64,
+        "overflow happened right at the two-minute boundary"
+    );
+
+    // Transcribing the upload immediately afterward must succeed with the full two-minute prefix preserved.
+    let transcript = svc
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "long-rec".into(),
+                context: None,
+            },
+            None,
+        )
+        .await
+        .expect("captured audio up to the two-minute limit must still transcribe");
+    assert_eq!(
+        transcript,
+        DictationResult::Transcript {
+            text: "captured before limit".into(),
+            language: "en".into(),
+        }
+    );
+    let heard = engine.heard.lock().unwrap();
+    assert_eq!(heard.len(), 1);
+    assert!(
+        heard[0].0 >= crate::local::DICTATION_MAX_AUDIO_BYTES / 2,
+        "engine must receive the full preserved two-minute recording (got {} samples)",
+        heard[0].0
     );
 }
 
@@ -724,9 +819,10 @@ async fn phone_stt_checks_the_model_and_the_persons_languages() {
 }
 
 #[tokio::test]
-async fn phone_stt_freezes_the_primary_or_first_detected_language_for_the_conversation() {
+async fn phone_stt_detects_among_chosen_languages_on_each_whisper_turn() {
     use crate::calls::{CallTranscriber, LocalCallTranscriber};
-    let dir = crate::test_temp_dir::TestTempDir::new("one-caller-language");
+    use crate::dictation::languages::RecognitionLanguages;
+    let dir = crate::test_temp_dir::TestTempDir::new("whisper-per-turn-languages");
     let spec = spec_for(String::new(), MODEL_BYTES);
     std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
     let (service, engine) = service(dir.path(), spec, "hello");
@@ -739,6 +835,17 @@ async fn phone_stt_freezes_the_primary_or_first_detected_language_for_the_conver
     for caller in [&first, &first, &second, &second] {
         caller.transcribe_16khz_pcm(&[1; 32000]).await.unwrap();
     }
+    let choices = engine.choices.lock().unwrap().clone();
+    let chosen = RecognitionLanguages::Only(vec!["es".into(), "en".into()]);
+    assert_eq!(
+        choices,
+        [
+            chosen.clone(),
+            chosen,
+            RecognitionLanguages::Auto,
+            RecognitionLanguages::Auto,
+        ]
+    );
     let hints: Vec<_> = engine
         .heard
         .lock()
@@ -746,15 +853,7 @@ async fn phone_stt_freezes_the_primary_or_first_detected_language_for_the_conver
         .iter()
         .map(|(_, code)| code.clone())
         .collect();
-    assert_eq!(
-        hints,
-        [
-            Some("es".into()),
-            Some("es".into()),
-            None,
-            Some("en".into())
-        ]
-    );
+    assert_eq!(hints, [None, None, None, None]);
 }
 
 fn create_sparse_parakeet_model(dir: &Path) {
@@ -949,4 +1048,244 @@ async fn phone_stt_parakeet_call_filters_unsupported_remote_languages() {
             .unwrap(),
         "hola mundo"
     );
+}
+
+fn synthetic_voiced_buffer(segments_ms: &[(usize, f32)]) -> Vec<f32> {
+    let mut out = Vec::new();
+    let mut sample_index = 0usize;
+    for &(ms, amp) in segments_ms {
+        let count = (DICTATION_SAMPLE_RATE_HZ as usize) * ms / 1000;
+        for _ in 0..count {
+            let t = sample_index as f32 / DICTATION_SAMPLE_RATE_HZ as f32;
+            let s = if amp > 0.0 {
+                amp * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+            } else {
+                0.0
+            };
+            out.push(s);
+            sample_index += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn split_pause_segments_splits_bilingual_clauses_and_preserves_noisy_speech() {
+    // 3 clauses (4.0 s, 4.5 s, 4.0 s) separated by 160 ms pauses -> 3 spans.
+    let clean = synthetic_voiced_buffer(&[
+        (4_000, 0.14),
+        (160, 0.0),
+        (4_500, 0.14),
+        (160, 0.0),
+        (4_000, 0.14),
+    ]);
+    let spans = audio::split_pause_segments(&clean);
+    assert_eq!(
+        spans.len(),
+        3,
+        "expected 3 clause spans across two 160 ms pauses, got {spans:?}"
+    );
+    assert_eq!(spans[0].0, 0);
+    assert_eq!(spans[2].1, clean.len());
+    for pair in spans.windows(2) {
+        assert!(pair[0].0 < pair[0].1 && pair[1].0 < pair[1].1);
+        assert!(pair[0].1 >= pair[1].0, "adjacent spans must not skip audio");
+    }
+
+    // Adding continuous -26 dBFS background noise (+6 dB SNR) keeps noise floor above -38 dBFS,
+    // so noisy speech must NEVER be chopped mid-utterance.
+    let mut noisy = clean.clone();
+    for (idx, sample) in noisy.iter_mut().enumerate() {
+        let t = idx as f32 / DICTATION_SAMPLE_RATE_HZ as f32;
+        *sample =
+            (*sample + 0.07 * (2.0 * std::f32::consts::PI * 130.0 * t).sin()).clamp(-1.0, 1.0);
+    }
+    let noisy_spans = audio::split_pause_segments(&noisy);
+    assert_eq!(
+        noisy_spans,
+        vec![(0, noisy.len())],
+        "continuous cafe/street noise above -38 dBFS must stay one untouched span"
+    );
+}
+
+#[test]
+fn split_pause_segments_handles_short_clauses_tight_pauses_and_deepest_valley_nms() {
+    // 1. Short 2.0 s EN -> 80 ms silence -> 2.0 s ES must split cleanly into 2 spans.
+    let short_switch = synthetic_voiced_buffer(&[(2_000, 0.14), (80, 0.0), (2_000, 0.14)]);
+    let short_spans = audio::split_pause_segments(&short_switch);
+    assert_eq!(
+        short_spans.len(),
+        2,
+        "expected 2 spans across an 80 ms pause between 2.0 s clauses, got {short_spans:?}"
+    );
+    assert_eq!(short_spans[0].0, 0);
+    assert_eq!(short_spans[1].1, short_switch.len());
+
+    // 2. Shallow 90 ms breath (-40 dBFS, amp ~0.014) at 2.6 s followed 0.8 s later by a deep
+    //    140 ms silence at 3.4 s: deepest-valley NMS must choose the 3.4 s pause, not the earlier
+    //    shallow dip.
+    let nms_buf = synthetic_voiced_buffer(&[
+        (2_600, 0.14),
+        (90, 0.014),
+        (710, 0.14),
+        (140, 0.0),
+        (3_000, 0.14),
+    ]);
+    let nms_spans = audio::split_pause_segments(&nms_buf);
+    assert_eq!(
+        nms_spans.len(),
+        2,
+        "expected deepest-valley NMS to pick only the deep 3.4 s pause, got {nms_spans:?}"
+    );
+    let split_center_ms =
+        ((nms_spans[0].1 + nms_spans[1].0) / 2) * 1000 / DICTATION_SAMPLE_RATE_HZ as usize;
+    assert!(
+        (3_350..=3_600).contains(&split_center_ms),
+        "expected split center near 3470 ms (deep silence), got {split_center_ms} ms"
+    );
+
+    // 3. Outer zero-padding (250 ms leading/trailing) must not create spurious boundary cuts or
+    //    allow a split less than 1.0 s before actual speech ends.
+    let padded_short = synthetic_voiced_buffer(&[(250, 0.0), (2_200, 0.14), (250, 0.0)]);
+    assert_eq!(
+        audio::split_pause_segments(&padded_short),
+        vec![(0, padded_short.len())],
+        "outer zero-padding around a single clause must stay one span"
+    );
+    let padded_tiny_tail = synthetic_voiced_buffer(&[
+        (250, 0.0),
+        (2_400, 0.14),
+        (100, 0.0),
+        (800, 0.14),
+        (250, 0.0),
+    ]);
+    assert_eq!(
+        audio::split_pause_segments(&padded_tiny_tail),
+        vec![(0, padded_tiny_tail.len())],
+        "trailing outer silence must not count toward MIN_TAIL_FRAMES"
+    );
+}
+
+#[test]
+fn merge_same_language_spans_collapses_monolingual_and_preserves_switches() {
+    let spans = vec![(0, 40_000), (39_680, 90_000), (89_680, 140_000)];
+    let mono = audio::merge_same_language_spans(&spans, &["en".into(), "en".into(), "en".into()]);
+    assert_eq!(mono, vec![(0, 140_000, "en".to_string())]);
+
+    let switched = audio::merge_same_language_spans(
+        &[
+            (0, 40_000),
+            (39_680, 75_000),
+            (74_680, 110_000),
+            (109_680, 150_000),
+        ],
+        &["en".into(), "es".into(), "es".into(), "en".into()],
+    );
+    assert_eq!(
+        switched,
+        vec![
+            (0, 40_000, "en".to_string()),
+            (39_680, 110_000, "es".to_string()),
+            (109_680, 150_000, "en".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn parakeet_multilang_splits_clauses_only_when_multiple_languages_allowed() {
+    let bilingual = synthetic_voiced_buffer(&[
+        (4_000, 0.14),
+        (160, 0.0),
+        (4_500, 0.14),
+        (160, 0.0),
+        (4_000, 0.14),
+    ]);
+    let single = languages::RecognitionLanguages::Only(vec!["en".into()]);
+    assert_eq!(
+        parakeet::decode_spans_for_languages(&bilingual, &single),
+        vec![(0, bilingual.len())],
+        "single-language dictation must keep whole-utterance decoding"
+    );
+
+    let dual = languages::RecognitionLanguages::Only(vec!["en".into(), "es".into()]);
+    assert_eq!(
+        parakeet::decode_spans_for_languages(&bilingual, &dual).len(),
+        3,
+        "bilingual dictation must split on inter-clause pauses to prevent Conformer language bleed"
+    );
+
+    assert_eq!(
+        parakeet::decode_spans_for_languages(&bilingual, &languages::RecognitionLanguages::Auto)
+            .len(),
+        3,
+        "auto-detect dictation must also split pause-separated clauses"
+    );
+}
+
+#[test]
+fn whisper_multilang_collapses_monolingual_to_single_decode_and_splits_code_switches() {
+    let samples = synthetic_voiced_buffer(&[
+        (4_000, 0.14),
+        (160, 0.0),
+        (4_500, 0.14),
+        (160, 0.0),
+        (4_000, 0.14),
+    ]);
+    let spans = audio::split_pause_segments(&samples);
+    assert_eq!(spans.len(), 3);
+
+    // Monolingual utterance: all 3 spans detect "en" -> collapses to 1 whole-buffer decode.
+    let mut mono_calls = Vec::new();
+    let mut unit_ctx = ();
+    let mono_out = engine::transcribe_multilang_spans(
+        &mut unit_ctx,
+        &samples,
+        &spans,
+        |_ctx, _span| Ok("en".to_string()),
+        |_ctx, slice, lang| {
+            mono_calls.push((slice.len(), lang.to_string()));
+            Ok(Transcription {
+                text: "whole utterance".to_string(),
+                language: lang.to_string(),
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(mono_calls, vec![(samples.len(), "en".to_string())]);
+    assert_eq!(mono_out.text, "whole utterance");
+    assert_eq!(mono_out.language, "en");
+
+    // Code-switched EN -> ES -> EN: decodes each language run separately with its own language.
+    let detected_seq = ["en", "es", "en"];
+    let mut detect_idx = 0usize;
+    let mut switch_calls = Vec::new();
+    let switch_out = engine::transcribe_multilang_spans(
+        &mut unit_ctx,
+        &samples,
+        &spans,
+        |_ctx, _span| {
+            let lang = detected_seq[detect_idx].to_string();
+            detect_idx += 1;
+            Ok(lang)
+        },
+        |_ctx, _slice, lang| {
+            switch_calls.push(lang.to_string());
+            let phrase = match lang {
+                "es" => "Esto parece tener sentido.",
+                _ if switch_calls.len() == 1 => "Many people don't think about them.",
+                _ => "The find also grants insight.",
+            };
+            Ok(Transcription {
+                text: phrase.to_string(),
+                language: lang.to_string(),
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(switch_calls, vec!["en", "es", "en"]);
+    assert_eq!(
+        switch_out.text,
+        "Many people don't think about them. Esto parece tener sentido. The find also grants insight."
+    );
+    assert_eq!(switch_out.language, "es");
 }

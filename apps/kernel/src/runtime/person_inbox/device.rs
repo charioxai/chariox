@@ -1,5 +1,5 @@
 //! Conditions of the kernel's own machine that only the person can end (a battery that runs low,
-//! a SIM that waits for its PIN) are Inbox notices for as long as they last: raised when the
+//! a SIM that waits for its PIN, calls that stopped ringing) are Inbox notices for as long as they last: raised when the
 //! condition begins, removed when it ends. Their words are the registered copy of the notice
 //! card, as for the machine events of the connected service.
 use super::*;
@@ -11,6 +11,7 @@ fn key(condition: DeviceCondition) -> &'static str {
     match condition {
         DeviceCondition::BatteryLow => "battery_low",
         DeviceCondition::SimPinRequired => "sim_pin_required",
+        DeviceCondition::IncomingCallsFailed => "incoming_calls_failed",
     }
 }
 

@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Where the phone prompt sits: above the Dock on the Desk, at the bottom while a window is open, above the keyboard while typing.
+// The card itself (+, settings pill, speaker, microphone, Send) is laid out by the shared prompt styles; this sheet adds only what a
+// phone needs on top of them: the folded "Show prompt" pill and touch-sized attachment removal.
+export const phonePromptStyles = `
+@media (max-width: 700px) {
+  .terminal-os .shell > .desktop {
+    --phone-prompt-reserve: calc(var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
+  }
+  .terminal-os .shell > .desktop > .window-layer {
+    --phone-prompt-reserve: calc(env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
+  }
+  /* content-visibility: hidden is non-inherited (avoids ~98-node dock recalcs on prompt focus/blur) while excluding the hidden dock from Tab focus and the accessibility tree. */
+  .terminal-os .shell > .dock[data-phone-typing="true"] { transform: translate3d(0, 110%, 0); opacity: 0; content-visibility: hidden; transition: none; }
+  .terminal-os .shell > .prompt-bar {
+    position: fixed; grid-area: auto; top: auto; bottom: 0;
+    left: max(var(--density-gap), env(safe-area-inset-left)); right: max(var(--density-gap), env(safe-area-inset-right)); width: auto; height: auto;
+    padding: 0; transform: translateY(calc(-1 * (var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius))));
+    contain: layout style;
+    transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1);
+  }
+  .terminal-os .shell[data-phone-window="true"] > .prompt-bar {
+    transform: translateY(calc(-1 * (env(safe-area-inset-bottom) + var(--density-radius))));
+  }
+  .terminal-os .shell > .prompt-bar[data-phone-typing="true"] {
+    transform: translate3d(0, calc(-1 * (max(env(safe-area-inset-bottom), var(--phone-keyboard-inset, 0px)) + var(--density-radius))), 0);
+    transition: none;
+  }
+  .terminal-os .shell > .prompt-bar[data-phone-typing="true"][data-inapp-keyboard="true"] {
+    transform: translate3d(0, calc(-1 * (var(--px) * 284 + env(safe-area-inset-bottom) + var(--density-radius))), 0);
+  }
+  /* Row 1070: typing above the keyboard, the access and effort summary is hidden and gives its width to the model name; it keeps its height, so the chip does not move. */
+  .terminal-os .shell .prompt-bar[data-phone-typing="true"] .phone-model-summary { visibility: hidden; pointer-events: none; flex: none; width: 0; }
+  .terminal-os .shell .prompt-bar[data-phone-folded="true"] { left: auto; }
+  .terminal-os .shell .prompt-bar[data-phone-folded="true"] > :not(.phone-show-prompt, style) { display: none; }
+  .terminal-os .phone-show-prompt { min-height: var(--touch-target); padding-inline: 0.875rem; border: var(--rule); border-radius: 1rem; background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow); }
+  .terminal-os .prompt-bar .prompt-file-tile { width: 6.375rem; grid-template-columns: 3.5rem var(--touch-target); }
+  .terminal-os .prompt-bar .prompt-file-name { right: var(--touch-target); pointer-events: none; }
+  .terminal-os .prompt-bar .prompt-file-remove { position: static; grid-column: 2; width: var(--touch-target); height: var(--touch-target); opacity: 1; }
+  .terminal-os .dictation-dismiss { min-height: var(--touch-target); min-width: var(--touch-target); }
+}
+`

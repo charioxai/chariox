@@ -581,10 +581,11 @@ fn cancelling_a_batch_member_cancels_its_pending_aggregate_and_members() {
                 operation: Operation::Cancel {
                     owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
                     id: first.entry_id.clone(),
-                    reason: "creator cancelled".into()
+                    reason: "creator cancelled".into(),
                 },
-                response: send
-            }
+                response: send,
+            },
+            &Default::default(),
         ));
         let Outcome::Entry(cancelled) = receive.recv().unwrap().unwrap() else {
             panic!("entry result")
@@ -744,6 +745,7 @@ fn enrollment_reowns_every_gate_entry_state_and_module_in_place() {
             },
             response,
         },
+        &Default::default(),
     );
     match rx.recv().unwrap().unwrap() {
         Outcome::Entry(entry) => assert_eq!(entry.disposition, Disposition::Cancelled),

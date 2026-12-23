@@ -89,20 +89,7 @@ impl Default for PersistedTransferState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedTransfer {
     capability_sha256: String,
-    #[serde(default = "legacy_plan_binding")]
     plan: crate::managed_context::package::ManagedContextPlanBinding,
-    #[serde(
-        default,
-        rename = "context_id",
-        skip_serializing_if = "String::is_empty"
-    )]
-    legacy_context_id: String,
-    #[serde(
-        default,
-        rename = "project_id",
-        skip_serializing_if = "String::is_empty"
-    )]
-    legacy_project_id: String,
     target_environment_id: String,
     target_kernel_id: String,
     target_key_thumbprint: String,
@@ -126,24 +113,6 @@ struct PersistedTransfer {
     import_started_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure_code: Option<String>,
-}
-
-fn legacy_plan_binding() -> crate::managed_context::package::ManagedContextPlanBinding {
-    use crate::managed_context::package::{
-        ManagedContextDevelopmentSelection, ManagedContextGitCredentialSelection,
-        ManagedContextKernelSelection, ManagedContextPlanBinding,
-        ManagedContextProviderAccountSelection,
-    };
-    ManagedContextPlanBinding {
-        destination: None,
-        context_id: "legacy-pending-migration".to_string(),
-        plan_digest: format!("sha256:{}", "0".repeat(64)),
-        kernel_context: ManagedContextKernelSelection::Empty,
-        development: ManagedContextDevelopmentSelection::Empty,
-        provider_accounts: ManagedContextProviderAccountSelection::None,
-        git_credentials: ManagedContextGitCredentialSelection::None,
-        event_connections: Default::default(),
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -321,8 +290,6 @@ impl ManagedContextTransferStore {
             PersistedTransfer {
                 capability_sha256,
                 plan: request.plan,
-                legacy_context_id: String::new(),
-                legacy_project_id: String::new(),
                 target_environment_id: request.target_environment_id,
                 target_kernel_id: request.target_kernel_id,
                 target_key_thumbprint: request.target_key_thumbprint,
@@ -837,35 +804,7 @@ impl ManagedContextTransferStore {
             return Ok(());
         }
         let legacy_version = state.schema_version;
-        if legacy_version <= 2 {
-            for (transfer_id, entry) in std::mem::take(&mut state.entries) {
-                if entry.phase == ManagedContextTransferPhase::Consumed {
-                    let context_id = if entry.legacy_context_id.is_empty() {
-                        format!("legacy-v{legacy_version}-{transfer_id}")
-                    } else {
-                        entry.legacy_context_id.clone()
-                    };
-                    state.consumed_context_ids.insert(context_id);
-                    self.cleanup_transfer_artifacts(&transfer_id)?;
-                    continue;
-                }
-
-                crate::managed_context::development::cleanup_development_context_publication_staging(
-                    &entry.destination_root,
-                    &transfer_id,
-                )?;
-                if matches!(
-                    entry.phase,
-                    ManagedContextTransferPhase::Importing | ManagedContextTransferPhase::Failed
-                ) {
-                    crate::managed_context::development::cleanup_legacy_development_context_publication(
-                        &entry.destination_root,
-                        &transfer_id,
-                    )?;
-                }
-                self.cleanup_transfer_artifacts(&transfer_id)?;
-            }
-        } else if legacy_version < 5 {
+        if legacy_version < 5 {
             let mut applied_contexts = Vec::new();
             for (transfer_id, entry) in &state.entries {
                 if entry.phase != ManagedContextTransferPhase::Consumed {

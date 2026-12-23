@@ -13,9 +13,20 @@ export const triggerIdentityPath = (deploymentsFile: string) => join(dirname(dep
  */
 export async function pairTriggerIngress(deploymentsFile: string, pairingLink: string): Promise<{kernelId: string; identityFile: string}> {
   const config = loadSelfHostedAdmissionConfig(deploymentsFile)
-  const payload = JSON.parse(Buffer.from(pairingLink.trim().split(".")[1] ?? "", "base64url").toString("utf8")) as {target_daemon_id?: string; terminal_id?: string}
-  const kernelId = payload.target_daemon_id
+  const parts = pairingLink.trim().split(".")
+  if (parts.length !== 2 || parts[0] !== "chariox-terminal-pair-v1" || !parts[1]) {
+    throw Error("that is not a terminal pairing link")
+  }
+  const parsed = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as unknown
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw Error("that is not a terminal pairing link")
+  }
+  const payload = parsed as {target_daemon_id?: unknown; terminal_id?: unknown}
+  const kernelId = typeof payload.target_daemon_id === "string" ? payload.target_daemon_id.trim() : ""
   if (!kernelId) throw Error("that is not a terminal pairing link")
+  if (payload.terminal_id !== undefined && payload.terminal_id !== null && typeof payload.terminal_id !== "string") {
+    throw Error("that is not a terminal pairing link")
+  }
   if (!config.deployments.some(item => item.kernelId === kernelId)) throw Error(`no deployment in ${deploymentsFile} belongs to kernel ${kernelId}`)
   const identityFile = triggerIdentityPath(deploymentsFile)
   const key = existsSync(identityFile) ? loadTriggerIdentity(identityFile)! : createTriggerIdentity(identityFile)

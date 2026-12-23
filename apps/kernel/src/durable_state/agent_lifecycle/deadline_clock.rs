@@ -1,7 +1,8 @@
 //! A deadline measures kernel uptime: the time a kernel is stopped is not counted.
 //!
-//! The deadline tick leaves a heartbeat while any deadline is armed. A starting kernel
-//! moves every armed deadline later by the time since that heartbeat.
+//! Arming a deadline, coarse heartbeats while a deadline is armed, and graceful
+//! shutdown leave a heartbeat. A starting kernel moves every armed deadline
+//! later by the time since that heartbeat.
 use super::*;
 use crate::local::AgentDeadlineState;
 
@@ -143,4 +144,21 @@ pub(super) fn worker_kept_held(
         deadlines::save(db, &deadline)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+impl DurableKernelStateStore {
+    pub(crate) fn deadline_clock_last_seen_ms(&self) -> Option<u64> {
+        let db = self.lock_connection("test.deadline_clock_last_seen").ok()?;
+        let value: Option<i64> = db
+            .query_row(
+                "SELECT last_seen_ms FROM agent_deadline_clock WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        value.and_then(|v| u64::try_from(v).ok())
+    }
 }

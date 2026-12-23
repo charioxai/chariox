@@ -26,9 +26,9 @@ export const CHARIOX_ASCII_ART = [
 ].join("\n")
 
 export const SESSION_NEW_HELP_TEXT = "Use arrows to choose a project, provider, model, variant, worktree, theme, or remote inventory. Enter on a project opens its sessions. E renames, R restores, A archives, and D deletes the selected project or session. Type / for commands, such as /credential vault unlock."
-export const SESSION_NEW_PLACEHOLDER = "Use the waiting room arrows to choose your next session"
-export const SESSION_NEW_FOOTER_HINT = `Waiting room • arrows move • Enter confirms • E rename • A archive • D delete • R restore • ${HOTKEY_TOGGLE_LABEL} hotkeys`
-export const SESSION_NEW_ERROR_HINT = "No session attached. Use the waiting room to create or join a session."
+export const SESSION_NEW_PLACEHOLDER = "Use the Room list arrows to choose your next session"
+export const SESSION_NEW_FOOTER_HINT = `Room list • arrows move • Enter confirms • E rename • A archive • D delete • R restore • ${HOTKEY_TOGGLE_LABEL} hotkeys`
+export const SESSION_NEW_ERROR_HINT = "No session attached. Use the Room list to create or join a session."
 
 export type SessionListEntry = {
   id: string
@@ -96,6 +96,15 @@ export {
   type SessionBootstrapDecision,
 }
 
+function nonBlankAlias(alias?: string | null): string | null {
+  return typeof alias === "string" && alias.trim().length > 0 ? alias : null
+}
+
+function normalizeAttachmentCount(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return 0
+  return Math.floor(value)
+}
+
 export function formatSessionList(sessions: SessionListEntry[], currentSessionId?: string) {
   if (sessions.length === 0) {
     return "No sessions found."
@@ -104,16 +113,19 @@ export function formatSessionList(sessions: SessionListEntry[], currentSessionId
   return [
     "Sessions",
     ...sessions.map((session) => {
-      const name = session.alias ? `\`${session.alias}\` (\`${session.id}\`)` : `\`${session.id}\``
-      const location = path.basename(session.worktree_id) || session.worktree_id
-      const attachmentCount = session.connected_cli_count ?? 0
+      const alias = nonBlankAlias(session.alias)
+      const name = alias ? `\`${alias}\` (\`${session.id}\`)` : `\`${session.id}\``
+      const worktree = typeof session.worktree_id === "string" ? session.worktree_id : ""
+      const location = path.basename(worktree) || worktree
+      const attachmentCount = normalizeAttachmentCount(session.connected_cli_count)
       const attachments = `${attachmentCount} ${attachmentCount === 1 ? "CLI" : "CLIs"}`
       const home = formatSessionHomeKernel(session)
       const liveSync = formatWorkspaceLiveSyncModeCompactLabel(session.workspace_live_sync_mode)
       const remote = formatSessionRemoteActivity(session)
       const next = formatSessionActivityNext(session)
       const current = session.id === currentSessionId ? " - current" : ""
-      return `- ${name} - ${session.status.toLowerCase()} - ${attachments} - ${location}${home}${remote}${next}${current}`
+      const status = typeof session.status === "string" ? session.status.toLowerCase() : "unknown"
+      return `- ${name} - ${status} - ${attachments} - ${location}${home}${remote}${next}${current}`
     }),
   ].join("\n")
 }
@@ -134,11 +146,12 @@ function formatSessionActivityNext(session: Pick<SessionListEntry, "activity">):
 }
 
 export function formatSessionDisplayLabel(session: { id: string; alias?: string | null }) {
-  return session.alias ?? session.id
+  return nonBlankAlias(session.alias) ?? session.id
 }
 
 export function sessionBrowserTitle(session: { id: string; alias?: string | null }) {
-  return (session.alias ? `${session.id} (${session.alias})` : session.id).slice(0, 30)
+  const alias = nonBlankAlias(session.alias)
+  return (alias ? `${session.id} (${alias})` : session.id).slice(0, 30)
 }
 
 export function sessionBrowserStatus(session: Pick<SessionListEntry, "status" | "activity">) {

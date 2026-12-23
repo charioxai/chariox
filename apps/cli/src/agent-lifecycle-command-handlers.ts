@@ -114,8 +114,8 @@ export async function handleAgentFocusCommand(
   deps: AgentLifecycleCommandHandlerDeps,
   args: string[],
 ): Promise<void> {
-  const reference = args[1]
-  if (!reference) {
+  const reference = args[1]?.trim()
+  if (!reference || args.length > 2) {
     deps.flashFooter("usage: /agent focus <agent-ref>", "error")
     return
   }
@@ -201,6 +201,7 @@ async function applyFocusedAgentSession(
     deps.setProviderRunState(null)
   }
   if (launchDecision.action === "launch_provider_run" && launchDecision.targetAgentId) {
+    const targetSessionId = nextSession.id
     const run = await deps.launchAgentProviderRun(
       launchDecision.launch.provider,
       launchDecision.launch.model,
@@ -208,7 +209,10 @@ async function applyFocusedAgentSession(
       launchDecision.targetAgentId,
       agent?.account_profile ?? undefined,
     )
+    if (deps.sessionState().id !== targetSessionId) return
     deps.setProviderRunState(run)
-    deps.applySessionState(await deps.refreshSessionState(nextSession.id))
+    const refreshed = await deps.refreshSessionState(targetSessionId)
+    if (deps.sessionState().id !== targetSessionId) return
+    deps.applySessionState(refreshed)
   }
 }

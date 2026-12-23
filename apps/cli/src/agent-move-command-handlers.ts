@@ -32,12 +32,12 @@ export async function handleAgentMoveCommand(
   deps: AgentMoveCommandHandlerDeps,
   args: string[],
 ): Promise<void> {
-  const destination = args[1]
-  if (!destination || args.length > 3) {
+  const destination = args[1]?.trim()
+  if (!destination || args.length > 3 || (args.length === 3 && !args[2]?.trim())) {
     deps.flashFooter(usage, "error")
     return
   }
-  const resolved = deps.resolveSessionAgent(args[2])
+  const resolved = deps.resolveSessionAgent(args[2]?.trim())
   if (resolved.error || !resolved.agent) {
     deps.flashFooter(resolved.error ?? usage, "error")
     return
@@ -55,12 +55,20 @@ export async function handleAgentMoveCommand(
   }
   const target = destination === "home" ? null : destination
   const where = target === null ? "home" : `to ${target}`
+  const initialWorkerId = agent.remote_execution?.worker_kernel_id ?? null
   deps.flashFooter(`moving ${label} ${where}`, "info")
-  void reportMove(deps, deps.sessionState().id, agent.id, label, target)
+  void reportMove(deps, deps.sessionState().id, agent.id, label, target, initialWorkerId)
 }
 
 /** Reports a Move in the Room it was requested in, whichever Room is shown by the time it settles. */
-async function reportMove(deps: AgentMoveCommandHandlerDeps, roomId: string, agentId: string, label: string, target: string | null): Promise<void> {
+async function reportMove(
+  deps: AgentMoveCommandHandlerDeps,
+  roomId: string,
+  agentId: string,
+  label: string,
+  target: string | null,
+  initialWorkerId: string | null,
+): Promise<void> {
   const where = target === null ? "home" : `to ${target}`
   let moved: AgentInstance
   try {
@@ -69,13 +77,13 @@ async function reportMove(deps: AgentMoveCommandHandlerDeps, roomId: string, age
     deps.flashFooter(deps.formatError(error), "error")
     return
   }
-  if (moved.agent_move?.state !== "waiting_for_turn") {
+  if (moved?.agent_move?.state !== "waiting_for_turn") {
     await showMoved(deps, roomId, label, where)
     return
   }
   deps.flashFooter(`moving ${label} ${where} after its current turn; /agent move cancel stops it`, "info")
   try {
-    await watchMove(deps, roomId, agentId, label, target)
+    await watchMove(deps, roomId, agentId, label, target, initialWorkerId)
   } catch (error) {
     deps.flashFooter(`cannot follow the move of ${label} ${where}: ${deps.formatError(error)}; the kernel may still complete it, /agent move cancel stops it`, "error")
   }
@@ -102,12 +110,19 @@ function isShown(deps: AgentMoveCommandHandlerDeps, roomId: string): boolean {
 }
 
 /** Follows a Move the kernel holds until it moves the agent, fails or is cancelled. */
-async function watchMove(deps: AgentMoveCommandHandlerDeps, roomId: string, agentId: string, label: string, target: string | null): Promise<void> {
+async function watchMove(
+  deps: AgentMoveCommandHandlerDeps,
+  roomId: string,
+  agentId: string,
+  label: string,
+  target: string | null,
+  initialWorkerId: string | null,
+): Promise<void> {
   const where = target === null ? "home" : `to ${target}`
   for (;;) {
     await deps.pause(moveStatusPollMs)
     const session = await deps.refreshSessionState(roomId)
-    const agent = session.agents?.find(candidate => candidate.id === agentId)
+    const agent = Array.isArray(session?.agents) ? session.agents.find(candidate => candidate.id === agentId) : undefined
     if (!agent) throw new Error("the agent is no longer in its Room")
     const status = agent.agent_move
     if (status?.state === "failed") {
@@ -116,8 +131,12 @@ async function watchMove(deps: AgentMoveCommandHandlerDeps, roomId: string, agen
     }
     if (!status) {
       // The kernel clears the status when the agent moved and when the move was cancelled.
+      const currentWorkerId = agent.remote_execution?.worker_kernel_id ?? null
       const away = Boolean(agent.remote_execution)
-      if (away === (target !== null)) {
+      const reachedTarget = target === null
+        ? !away
+        : away && (initialWorkerId === null || currentWorkerId !== initialWorkerId)
+      if (reachedTarget) {
         await showMoved(deps, roomId, label, where)
       } else {
         deps.flashFooter(`move of ${label} ${where} cancelled`, "info")

@@ -157,6 +157,10 @@ for (const [tag, request, status] of [
       request(fakeClient({ [tag]: { ...receipt, session_id: "other" } }), "session-1", "attachment-1", "agent-1", "queued-1"),
       /did not confirm this queued prompt/,
     )
+    await assert.rejects(
+      request(fakeClient({ [tag]: { session_id: "session-1", prompt: null } }), "session-1", "attachment-1", "agent-1", "queued-1"),
+      /did not confirm this queued prompt/,
+    )
   })
 }
 

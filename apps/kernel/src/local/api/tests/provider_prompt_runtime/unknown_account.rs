@@ -149,7 +149,11 @@ done
             }))
             .unwrap()
         {
-            LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+            LocalDaemonResponse::SessionCreated {
+                session,
+                agent: Some(agent),
+                ..
+            } => (session, agent),
             _ => panic!("expected session"),
         };
         self.harness

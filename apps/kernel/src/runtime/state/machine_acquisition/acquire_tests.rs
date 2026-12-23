@@ -99,6 +99,7 @@ async fn the_owner_lists_options_rents_reads_and_releases_one_machine() {
         MachineAcquisitionRequest::Options {
             query: None,
             region: None,
+            architecture: None,
             min_vcpu: None,
             min_ram_gb: None,
             max_rate_per_minute_micros: None,
@@ -123,6 +124,7 @@ async fn the_owner_lists_options_rents_reads_and_releases_one_machine() {
         &state,
         MachineAcquisitionRequest::Status {
             allocation_ref: Some(reference.clone()),
+            request_id: None,
         },
         None,
     )
@@ -275,6 +277,7 @@ async fn an_unknown_allocation_is_refused_in_plain_words() {
     for request in [
         MachineAcquisitionRequest::Status {
             allocation_ref: Some("unknown-machine".into()),
+            request_id: None,
         },
         MachineAcquisitionRequest::Release {
             allocation_ref: "unknown-machine".into(),
@@ -857,6 +860,7 @@ async fn inventory_discovery_after_lost_response_and_restart_recovers_original_r
         &state,
         MachineAcquisitionRequest::Status {
             allocation_ref: Some("allocation-1".into()),
+            request_id: None,
         },
         Some(&grant),
     )
@@ -1055,6 +1059,7 @@ async fn racing_retry_from_other_room_with_empty_inventory_preserves_first_posti
         &state,
         MachineAcquisitionRequest::Status {
             allocation_ref: Some("allocation-1".into()),
+            request_id: None,
         },
         Some(&grant),
     )

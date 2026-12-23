@@ -83,3 +83,12 @@ test('MP-08/MP-10/MP-11 overlapping large media uses the union and still checks 
  const receipt=assertAttestationPixels(raw,reference,media,[]);assert(receipt.proof_pixels>0);
  raw.pixels[(75*100+2)*4]++;assert.throws(()=>assertAttestationPixels(raw,reference,media,[]),/mismatch/);
 });
+
+test('row 1449: assertAttestationPixels rejects zero/non-positive dimensions and missing reference/pixels, and attestationPlan validates scale', () => {
+ assert.throws(() => assertAttestationPixels({ width: 0, height: 0, pixels: Buffer.alloc(0) }, { width: 0, height: 0, pixels: Buffer.alloc(0) }, [], []), /geometry/);
+ assert.throws(() => assertAttestationPixels({ width: 10, height: 10, pixels: Buffer.alloc(400) }, null, [], []), /geometry/);
+ assert.throws(() => assertAttestationPixels({ width: 10, height: 10, pixels: null }, { width: 10, height: 10, pixels: Buffer.alloc(400) }, [], []), /geometry/);
+ for (const badScale of [0, -1, NaN, Infinity]) {
+  assert.throws(() => attestationPlan(region, [], badScale), /geometry/);
+ }
+});

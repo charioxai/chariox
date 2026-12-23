@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-11: shared room admission and the subtree control policy.
 use crate::{agent::AgentInstance, error::DaemonError};
 
@@ -162,6 +164,18 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
         {
             Ok(())
         }
+        Some("agent")
+            if matches!(
+                (
+                    tokens.get(1).map(String::as_str),
+                    tokens.get(2).map(String::as_str),
+                ),
+                (Some("sub-agents"), Some("hide" | "show" | "unhide"))
+                    | (Some("wait"), Some("cancel" | "cancel-all"))
+            ) =>
+        {
+            Ok(())
+        }
         Some("workflow" | "workflows") if tokens.get(1).map(String::as_str) != Some("pane") => {
             Ok(())
         }
@@ -243,7 +257,9 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
         {
             Ok(())
         }
-        // What `--room` and `--slice` accept for the caller, and the owner's Rooms it creates or deletes; the slice lifecycle stays out.
+        // What `--room` and `--slice` accept for the caller, and the owner's Rooms it creates or deletes.
+        // `slice` stays list-only here; the person's Slices page (inspect/start/stop/delete, any
+        // machine) is the `slices` service command (rows 1142–1143), admitted with the service families.
         Some("room")
             if matches!(
                 tokens.get(1).map(String::as_str),
@@ -254,6 +270,10 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
         }
         Some("camera") => Ok(()),
         Some("slice") if tokens.len() == 2 && matches!(tokens[1].as_str(), "list" | "ls") => Ok(()),
+        // Rows 883/908: screen change polling and batched UI actions stay on-demand.
+        Some("ui") if matches!(tokens.get(1).map(String::as_str), Some("changes" | "batch")) => {
+            Ok(())
+        }
         _ => Err(denied("command is outside the regular room surface")),
     }
 }
@@ -297,6 +317,8 @@ pub(crate) fn command_doc(mut value: serde_json::Value) -> serde_json::Value {
                 "the owner's Vault, for ordinary secrets"
             } else if tokens.first().map(String::as_str) == Some("goal") {
                 "owner agents in this room (non-owner agents cannot control goals)"
+            } else if tokens.first().map(String::as_str) == Some("ui") {
+                "the person's open screens for this turn's sender"
             } else if tokens.first().map(String::as_str) == Some("extension") {
                 "self on the user's request in this turn, or a direct child for an App you hold"
             } else {

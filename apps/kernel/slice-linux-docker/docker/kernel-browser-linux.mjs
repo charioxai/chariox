@@ -18,7 +18,10 @@ const VA_DRIVER_DIRECTORIES = ["/usr/lib/x86_64-linux-gnu/dri", "/usr/lib/aarch6
 export function hardwareVideoDecode(environment, fs = { accessSync, readdirSync }) {
   const usable = (directory, test) => { try { return fs.readdirSync(directory).some(test); } catch { return false; } };
   const renderNode = usable("/dev/dri", name => { if (!/^renderD\d+$/.test(name)) return false; try { fs.accessSync(`/dev/dri/${name}`, constants.R_OK | constants.W_OK); return true; } catch { return false; } });
-  const drivers = environment.LIBVA_DRIVERS_PATH ? environment.LIBVA_DRIVERS_PATH.split(":") : VA_DRIVER_DIRECTORIES;
+  const rawDrivers = typeof environment?.LIBVA_DRIVERS_PATH === "string"
+    ? environment.LIBVA_DRIVERS_PATH.split(":").filter(Boolean)
+    : [];
+  const drivers = rawDrivers.length > 0 ? rawDrivers : VA_DRIVER_DIRECTORIES;
   return renderNode && drivers.some(directory => usable(directory, name => name.endsWith("_drv_video.so")));
 }
 export function videoDecodeArguments(environment, fs) {
@@ -51,7 +54,23 @@ const script = [
   '/usr/bin/mount -t overlay overlay -o "lowerdir=$layer:/etc" /etc; /usr/bin/mount --bind "$temporary" /tmp; export TMPDIR=/tmp; exec "$launcher" --user --map-user="$uid" --map-group="$gid" -- "$@"',
 ].join("\n");
 function requireStorageRoot(storage) {
-  if (typeof storage !== "string" || !storage.startsWith("/") || storage === "/" || storage.split("/").some(part => part === "." || part === "..")) throw new Error("MP-11: missing or invalid WASM App storage root");
+  if (typeof storage !== "string" || !storage.startsWith("/") || storage === "/" || storage.includes("\0") || storage.split("/").some(part => part === "." || part === "..")) throw new Error("MP-11: missing or invalid WASM App storage root");
+}
+function requireMountPath(value, label, { forbidOverlayDelimiters = false } = {}) {
+  if (
+    typeof value !== "string"
+    || !value.startsWith("/")
+    || value.includes("\0")
+    || value.split("/").some(part => part === "." || part === "..")
+    || (forbidOverlayDelimiters && (value.includes(":") || value.includes(",")))
+  ) {
+    throw new Error(`MP-11: invalid browser ${label} path`);
+  }
+}
+function requireBinaryPath(binary) {
+  if (typeof binary !== "string" || !binary.trim() || binary.includes("\0")) {
+    throw new Error("MP-11: invalid browser binary path");
+  }
 }
 // Ubuntu >= 23.10 restricts unprivileged user namespaces through AppArmor unless a
 // profile allows them (Chrome's own package installs one for its binary only).
@@ -67,6 +86,9 @@ export function policyNamespaceAvailable(run = spawnSync, launcher = namespaceLa
 }
 export function policyLaunch(layer, temporary, binary, args, uid = process.getuid(), gid = process.getgid(), launcher = namespaceLauncher(), storage) {
   requireStorageRoot(storage);
+  requireMountPath(layer, "policy layer", { forbidOverlayDelimiters: true });
+  requireMountPath(temporary, "temporary");
+  requireBinaryPath(binary);
   if (!Number.isSafeInteger(uid) || uid <= 0 || !Number.isSafeInteger(gid) || gid < 0) throw new Error("MP-11: invalid browser user");
   return { command: launcher, args: ["--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c", script, "chariox-browser", launcher, layer, temporary, String(uid), String(gid), storage, binary, "--disable-setuid-sandbox", ...args] };
 }
@@ -83,6 +105,10 @@ export function requireRootPolicyNamespace(user, run = spawnSync, launcher = nam
 }
 export function rootPolicyLaunch(layer, temporary, binary, args, user, workspace, launcher = namespaceLauncher(), storage) {
   requireStorageRoot(storage);
+  requireMountPath(layer, "policy layer", { forbidOverlayDelimiters: true });
+  requireMountPath(temporary, "temporary");
+  requireMountPath(workspace, "workspace");
+  requireBinaryPath(binary);
   if (![user?.uid,user?.gid].every(n=>Number.isSafeInteger(n)&&n>0)) throw new Error('MP-11: invalid browser user');
   const rootScript = script
     .replace('storage=$6; shift 6', 'storage=$6; workspace=$7; shift 7')

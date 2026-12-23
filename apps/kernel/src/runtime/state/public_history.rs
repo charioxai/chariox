@@ -5,30 +5,10 @@ use crate::history::{HistoryEvent, HistoryEventKind};
 use crate::session::SessionStatus;
 use crate::transport::runtime_tools::{HistorySearchArgs, RuntimeToolResult};
 
-impl room_secret_observation::RoomSecretObservations {
-    pub(super) fn public_history_document(
-        &self,
-        event: &HistoryEvent,
-        owner: &str,
-    ) -> Option<PublicHistoryDocument> {
-        if crate::history::public_history::is_internal_protocol_event(event) {
-            return None;
-        }
-        if !matches!(
-            event.kind,
-            HistoryEventKind::UserPrompt
-                | HistoryEventKind::ProviderOutput
-                | HistoryEventKind::ProviderTool
-                | HistoryEventKind::ProviderError
-        ) || event
-            .metadata
-            .get("legacy_history_import")
-            .and_then(|v| v.as_bool())
-            == Some(true)
-        {
-            return None;
-        }
-        if [
+pub(super) fn is_public_history_event(event: &HistoryEvent) -> bool {
+    !crate::history::public_history::is_internal_protocol_event(event)
+        && ![
+            "legacy_history_import",
             "private",
             "protected",
             "hidden",
@@ -37,11 +17,26 @@ impl room_secret_observation::RoomSecretObservations {
         ]
         .iter()
         .any(|key| event.metadata.get(*key).and_then(|v| v.as_bool()) == Some(true))
-            || event
-                .metadata
-                .get("visibility")
-                .and_then(|v| v.as_str())
-                .is_some_and(|v| matches!(v, "private" | "protected" | "hidden"))
+        && !matches!(
+            event.metadata.get("visibility").and_then(|v| v.as_str()),
+            Some("private" | "protected" | "hidden")
+        )
+}
+
+impl room_secret_observation::RoomSecretObservations {
+    pub(super) fn public_history_document(
+        &self,
+        event: &HistoryEvent,
+        owner: &str,
+    ) -> Option<PublicHistoryDocument> {
+        if !is_public_history_event(event)
+            || !matches!(
+                event.kind,
+                HistoryEventKind::UserPrompt
+                    | HistoryEventKind::ProviderOutput
+                    | HistoryEventKind::ProviderTool
+                    | HistoryEventKind::ProviderError
+            )
         {
             return None;
         }
@@ -533,27 +528,45 @@ impl KernelRuntimeState {
                     hit.as_ref().map_or(args.agent_ref.as_deref().unwrap_or(agent.id()), |h| h.agent_id.as_str()),
                 )?;
                 let turn_ref = hit.and_then(|h| h.turn_id).or(args.turn_ref.clone());
-                let mut events = state.owned.operational_history_store.public_history_turn_locked(
+                let turn = state.owned.operational_history_store.public_history_turn_locked(
                     room.owner_user_id(), room.id(), target.id(), turn_ref.as_deref(),
                     args.turns_back.unwrap_or(0), args.limit.unwrap_or(200),
                 )?;
+                let mut events = turn.events;
                 drop(_guard);
                 let _guard = state.finish_public_history_snapshot(&session, &agent, &room, None, revision)?;
                 for event in &mut events {
                     event.text = state.owned.room_secret_observations
                         .scrub_text_or_withhold(room.id(), &event.text);
                 }
-                if events.is_empty() && args.turn_ref.is_some() {
+                let settlement = match turn.prompt_id.as_deref() {
+                    Some(turn_id) => state
+                        .owned
+                        .operational_history_store
+                        .load_prompt_settlement_event(room.id(), target.id(), turn_id)?,
+                    None => None,
+                };
+                let error_outcome = settlement
+                    .and_then(|event| state.public_turn_failure(room.id(), &event));
+                if events.is_empty() && args.turn_ref.is_some() && error_outcome.is_none() {
                     return Ok(RuntimeToolResult {
                         ok: false,
                         payload: serde_json::json!({"error":"Public history turn is unavailable; pass a prompt id, a turn id or a chariox.history.search hit's event_ref"}),
                     });
                 }
                 events.reverse();
-                Ok(RuntimeToolResult {
-                    ok: true,
-                    payload: serde_json::json!({"agent_id":target.id(),"events":events,"redaction_version":crate::history::public_history::PUBLIC_HISTORY_VERSION}),
-                })
+                let mut payload = serde_json::json!({
+                    "agent_id": target.id(),
+                    "events": events,
+                    "redaction_version": crate::history::public_history::PUBLIC_HISTORY_VERSION,
+                });
+                if let Some(outcome) = error_outcome {
+                    if !outcome.reason.trim().is_empty() {
+                        payload["failure_reason"] = serde_json::json!(outcome.reason);
+                    }
+                    payload["outcome"] = serde_json::json!(outcome);
+                }
+                Ok(RuntimeToolResult { ok: true, payload })
             })
             .await
             .map_err(|_| history_failed("history turn did not complete"))?

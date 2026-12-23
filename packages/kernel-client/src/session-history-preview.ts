@@ -35,6 +35,9 @@ export function formatTranscriptPreview(
   transcriptEntries: readonly Pick<TranscriptEntry, "role" | "text" | "hidden">[],
   limit = DEFAULT_TRANSCRIPT_PREVIEW_LINE_LIMIT,
 ): string {
+  if (!Array.isArray(transcriptEntries)) {
+    return ""
+  }
   const lines = transcriptEntries
     .filter((entry) => entry && !entry.hidden)
     .map(previewLineForTranscriptEntry)
@@ -111,6 +114,9 @@ export function transcriptEntryPreviewLabel(role: TranscriptEntry["role"]): stri
 }
 
 function firstNormalizedLine(text: string): string | null {
+  if (typeof text !== "string") {
+    return null
+  }
   const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim()
   return normalized ? normalized.split("\n")[0] ?? null : null
 }

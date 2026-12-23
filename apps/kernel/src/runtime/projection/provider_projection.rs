@@ -610,6 +610,7 @@ impl ProviderCatalogProjectionStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn update(&self, catalog: OpenCodeProviderCatalog) {
         self.update_scoped("", catalog);
     }
@@ -640,6 +641,7 @@ impl ProviderCatalogProjectionStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn update_scoped(&self, cache_key: &str, catalog: OpenCodeProviderCatalog) {
         let changed = {
             let mut catalogs = self
@@ -668,6 +670,20 @@ impl ProviderCatalogProjectionStore {
 
     pub(crate) fn cached(&self) -> Option<OpenCodeProviderCatalog> {
         self.cached_scoped("")
+    }
+
+    /// Warming an unchanged provisional copy twice buys nothing. Ordinary
+    /// reads still revalidate provisional copies and enforce their own TTL.
+    pub(crate) fn warmed_at(&self, cache_key: &str, executable_revision: &str) -> Option<Instant> {
+        self.catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cache_key)
+            .filter(|entry| {
+                entry.generation == self.invalidation_generation()
+                    && entry.executable_revision.as_deref() == Some(executable_revision)
+            })
+            .map(|entry| entry.cached_at)
     }
 
     pub(crate) fn cached_scoped(&self, cache_key: &str) -> Option<OpenCodeProviderCatalog> {
@@ -959,8 +975,11 @@ impl ProviderCatalogProjectionStore {
         drop(failures);
         // MP-08 / MP-10 / MP-11: account metadata is read fresh separately.
         // Keep scoped model metadata for the existing stale-while-refresh path,
-        // so account changes do not block on provider model discovery. The
-        // generation fence still rejects fresh reads and older refresh jobs.
+        // so changes such as a rename do not block on provider model discovery.
+        // The generation fence still rejects fresh reads and older refresh jobs.
+        // An account added, removed or signed in or out moves the catalog
+        // revision instead (`provider_catalog_revision`), so its stale copy is
+        // never served.
         self.changed();
     }
 

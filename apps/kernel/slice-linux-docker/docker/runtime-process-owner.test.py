@@ -130,6 +130,22 @@ class RuntimeSignalTests(unittest.TestCase):
                 outsider.wait(timeout=5)
                 owner.close()
 
+    def test_malformed_non_dict_oversized_and_non_ascii_records_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = pathlib.Path(directory) / 'owner.json'
+            for payload in (
+                json.dumps([1, 2, 3]),
+                json.dumps({'pid': 42, 'start': '²'}),
+                json.dumps({'pid': 42, 'start': ''}),
+                '{' + ' ' * 5000 + '}',
+            ):
+                record.write_text(payload)
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / 'runtime-process-owner.py'), 'stop', '--record', str(record)],
+                    capture_output=True,
+                )
+                self.assertEqual(result.returncode, 2, payload[:40])
+
 
 if __name__ == '__main__':
     unittest.main()

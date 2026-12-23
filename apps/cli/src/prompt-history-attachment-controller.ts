@@ -15,6 +15,7 @@ export function createPromptHistoryAttachmentController(
   deps: PromptHistoryAttachmentControllerDeps,
 ): PromptHistoryAttachmentController {
   let hydratedSessionId: string | null | undefined
+  let generation = 0
 
   return {
     sync() {
@@ -22,6 +23,7 @@ export function createPromptHistoryAttachmentController(
       if (attachedSessionId === hydratedSessionId) {
         return null
       }
+      const epoch = ++generation
       hydratedSessionId = attachedSessionId
       deps.restorePromptHistory(attachedSessionId)
       if (!attachedSessionId) {
@@ -29,7 +31,7 @@ export function createPromptHistoryAttachmentController(
         return null
       }
       return deps.hydratePromptHistory(attachedSessionId).catch((error) => {
-        if (!deps.isCurrentSession(attachedSessionId)) {
+        if (epoch !== generation || !deps.isCurrentSession(attachedSessionId)) {
           return
         }
         deps.warnHydrationError?.(attachedSessionId, error)

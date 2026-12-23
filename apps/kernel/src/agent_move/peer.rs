@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! This carrier is confined to authenticated, encrypted kernel peers.
 use super::{AgentMoveArtifactKind, AgentMoveCapture, AgentMoveIdentity, AgentMoveMaterialization};
 use crate::transport::relay_peer::RemoteSkillSyncContext;
@@ -152,7 +154,7 @@ mod tests {
         let bytes = include_bytes!("protocol-639-241.json");
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
-            "eabac07a794ca25fe5f718721900ef8166e1c9319061b9b91f073d3b1f0e56db"
+            "7c69976bcd874d0aabe4154f8e444c38c0b33743abf85f2fa1528f6fabf3c5a3"
         );
         let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(

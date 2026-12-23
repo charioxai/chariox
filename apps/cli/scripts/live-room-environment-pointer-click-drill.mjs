@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
+import { generateKeyPairSync } from "node:crypto"
 import { drillEnvironment, drillOwner } from "../../../scripts/lib/drill-docker-owner.mjs"
 import { bindProviderMcpFixture, PROVIDER_MCP_FIXTURE_MODEL } from './lib/provider-mcp-fixture.mjs'
 import { publicRuntimeDiagnostic, publicProviderRun } from "../../kernel/slice-linux-docker/docker/public-runtime-diagnostics.mjs"
@@ -202,7 +205,8 @@ const { kernelPort, relayPort } = await makeAvailablePorts({
   )).every(Boolean),
 })
 const relayScopedIssuer = `${runId}-issuer`
-const relayScopedSecret = `${runId}-scoped-secret`
+const { privateKey } = generateKeyPairSync("ed25519")
+const testIssuer = relayTestIssuer({ privateKey, audience: `ws://127.0.0.1:${relayPort}`, realms: "local-dev" })
 const homeDaemonId = `${runId}-home`
 const daemonRelayToken = scopedRelayToken({
   subject: homeDaemonId,
@@ -327,7 +331,7 @@ async function run() {
         CHARIOX_RELAY_PORT: String(relayPort),
         CHARIOX_RELAY_OUTGOING_QUEUE_CAPACITY: String(relayQueueCapacity),
         CHARIOX_RELAY_SCOPED_ISSUER: relayScopedIssuer,
-        CHARIOX_RELAY_SCOPED_HMAC_SECRET: relayScopedSecret,
+        ...testIssuer.env,
       },
       stdio: ["ignore", "pipe", "pipe"],
     })
@@ -2190,7 +2194,7 @@ function redactDrillSecrets(value) {
 function scopedRelayToken({ subject, subjectKind, actions, userId = null }) {
   return roomDrillRelayToken({
     issuer: relayScopedIssuer,
-    secret: relayScopedSecret,
+    testIssuer,
     machineId: `${runId}-machine`,
     subject,
     subjectKind,
@@ -2277,7 +2281,7 @@ async function runCompanionIfConfigured({ environment, localNoticeIds, remoteNot
       relayUrl: `ws://127.0.0.1:${relayPort}`,
       relayToken: remoteTuiRelayToken,
       relayScopedIssuer,
-      relayScopedSecret,
+      relayScopedSecret: privateKey.export({ format: "pem", type: "pkcs8" }),
       daemonId: homeDaemonId,
       machineId: `${runId}-machine`,
       sessionId,

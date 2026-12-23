@@ -36,6 +36,8 @@ pub struct AgentBinding {
     pub live_voice: LiveVoiceSettings,
     /// Resolved owner identity, own numbers, matched peer, and contacts summary (row 1371).
     pub context: CallContext,
+    /// Optional person-editable system prompt additions for this agent, composed after Chariox defaults (row 1281).
+    pub system_prompt_additions: Option<String>,
 }
 
 pub(super) struct AgentCall {
@@ -50,6 +52,8 @@ pub(super) struct AgentCall {
     context: CallContext,
     /// Original agent binding kept so transient call-agent turn stalls can retry with full context.
     binding: AgentBinding,
+    /// Person-editable system prompt additions captured at call bind (used when outgoing voice starts on answer).
+    system_prompt_additions: Option<String>,
     /// The agent that asked for this call (`request_call`): it gets the outcome and the summary.
     requester: Option<crate::local::CallRequester>,
 }
@@ -112,9 +116,24 @@ fn bind(snapshot: &mut CallSnapshot, binding: &AgentBinding) {
     snapshot.handler = agent_handler(binding);
     snapshot.audio_owner = Some(CallAudioOwner::Agent);
     snapshot.audit.instruction = Some(binding.instruction.clone());
+    snapshot.audit.system_prompt_version =
+        Some(super::system_prompt::CALL_AGENT_DEFAULT_PROMPT_VERSION.to_owned());
     if snapshot.contact_name.is_none() {
         snapshot.contact_name = binding.context.peer_display_name().map(str::to_owned);
     }
+    crate::logging::info_with_fields(
+        "calls.agent",
+        "bound call agent with system prompt version",
+        serde_json::json!({
+            "call_id": snapshot.call_id,
+            "agent_id": binding.agent_id,
+            "system_prompt_version": super::system_prompt::CALL_AGENT_DEFAULT_PROMPT_VERSION,
+            "has_prompt_additions": binding
+                .system_prompt_additions
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty()),
+        }),
+    );
 }
 
 fn greeting(direction: CallDirection, opening: Option<&str>, context: &CallContext) -> String {
@@ -174,6 +193,7 @@ impl CallService {
         direction: CallDirection,
         owner_id: &str,
         context: &CallContext,
+        system_prompt_additions: Option<&str>,
     ) -> (CallVoiceEngine, VoiceAudit) {
         let (provider_id, voice) = match plan {
             LiveVoicePick::StepByStep { reason } => {
@@ -186,6 +206,7 @@ impl CallService {
             incoming: direction == CallDirection::Incoming,
             instruction: &conversation.instruction,
             context,
+            system_prompt_additions,
         };
         let backoffs = &self.live_voice.start_retry_backoffs;
         let max_attempts = backoffs.len() + 1;
@@ -306,6 +327,7 @@ impl CallService {
                 }
             });
         });
+        conversation.set_muted(tracked.snapshot.audio.muted);
         start_voice(
             Arc::clone(conversation),
             parts,
@@ -462,6 +484,7 @@ impl CallService {
                 CallDirection::Incoming,
                 &binding.owner_id,
                 &binding.context,
+                binding.system_prompt_additions.as_deref(),
             )
             .await;
         if let Err(error) = self
@@ -521,6 +544,7 @@ impl CallService {
                     owner_id: binding.owner_id.clone(),
                     context: binding.context.clone(),
                     binding: binding.clone(),
+                    system_prompt_additions: binding.system_prompt_additions.clone(),
                     requester: None,
                 },
             );
@@ -612,6 +636,7 @@ impl CallService {
                     owner_id: binding.owner_id.clone(),
                     context: binding.context.clone(),
                     binding: binding.clone(),
+                    system_prompt_additions: binding.system_prompt_additions.clone(),
                     requester: None,
                 },
             );
@@ -648,10 +673,13 @@ impl CallService {
                         call.voice_plan.clone(),
                         call.owner_id.clone(),
                         call.context.clone(),
+                        call.system_prompt_additions.clone(),
                     )
                 })
         };
-        let Some((conversation, greeting, plan, owner_id, context)) = pending else {
+        let Some((conversation, greeting, plan, owner_id, context, system_prompt_additions)) =
+            pending
+        else {
             return;
         };
         let (engine, voice_audit) = self
@@ -663,6 +691,7 @@ impl CallService {
                 CallDirection::Outgoing,
                 &owner_id,
                 &context,
+                system_prompt_additions.as_deref(),
             )
             .await;
         let still_agent_owned = || {
@@ -754,7 +783,21 @@ impl CallService {
             .map(|(call_id, call)| (call_id.clone(), call.conversation.clone()))
     }
 
-    fn prune_ended_agent_calls_for(&self, session_id: &str, agent_id: &str) {
+    /// Updates mute state on an active agent call so Mute silences agent speech immediately and
+    /// Unmute resumes it.
+    pub(super) fn set_agent_audio_muted(&self, call_id: &str, muted: bool) {
+        if let Some(conversation) = self
+            .agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(call_id)
+            .map(|call| Arc::clone(&call.conversation))
+        {
+            conversation.set_muted(muted);
+        }
+    }
+
+    pub(super) fn prune_ended_agent_calls_for(&self, session_id: &str, agent_id: &str) {
         let open: std::collections::BTreeSet<String> = self.lock().calls.keys().cloned().collect();
         self.agent_calls
             .lock()
@@ -892,6 +935,168 @@ impl CallService {
         let _ = actor;
         self.finish_action(call_id, Some(snapshot))
             .ok_or_else(|| refuse("call_not_found", "The call ended.", false))
+    }
+
+    /// The person hands an active person-handled call to the configured call agent mid-call:
+    /// the handset microphone is cut and the agent's live voice (or cascade fallback) takes over (row 1425).
+    pub async fn hand_to_agent(
+        &self,
+        call_id: &str,
+        binding: AgentBinding,
+        actor: CallActor,
+    ) -> Result<(CallSnapshot, Arc<AgentConversation>), DaemonError> {
+        // Answer returns while the handset bridge starts; wait before reserving the action
+        // so the person can still hang up during startup and the bridge handle is settled.
+        self.audio_settled().await;
+        let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
+            (CallState::Active, CallHandler::Person) => Ok(()),
+            (CallState::Active, CallHandler::Agent { .. } | CallHandler::AutoAnswer) => {
+                Err(refuse(
+                    "call_already_agent",
+                    "The assistant is already handling this call.",
+                    false,
+                ))
+            }
+            (CallState::Dialing | CallState::RingingOut, _) => Err(refuse(
+                "call_not_active",
+                "Wait until the call connects before handing it to the assistant.",
+                false,
+            )),
+            _ => Err(refuse(
+                "call_not_active",
+                "Only an active call can be handed to the assistant.",
+                false,
+            )),
+        })?;
+        if let Err(error) = self.agent_busy() {
+            self.finish_action(call_id, None);
+            return Err(error);
+        }
+        let has_bridge = self
+            .lock()
+            .active_calls
+            .get(&(tracked.modem_id.clone(), tracked.modem_call_id.clone()))
+            .and_then(|active| active.bridge.as_ref())
+            .is_some();
+        if !has_bridge {
+            self.finish_action(call_id, None);
+            return Err(refuse(
+                "calls_voice_unavailable",
+                "The call has no call audio on this phone.",
+                false,
+            ));
+        }
+        let plan = match self
+            .plan_call_voice(&binding.owner_id, &binding.live_voice)
+            .await
+        {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.finish_action(call_id, None);
+                return Err(error);
+            }
+        };
+        // Detach any active remote client audio stream before the agent takes ownership of the line.
+        self.stop_remote_audio(call_id, "handed_to_agent");
+        let conversation = self.new_conversation(call_id, &binding, &plan);
+        // Preserve transcript lines, monotonic sequence numbers, and recorded tools across repeated handoffs.
+        if let Some(prior) = self.conversation(call_id) {
+            conversation.carry_transcript_from(&prior);
+        }
+        let greeting = greeting(
+            tracked.snapshot.direction,
+            binding.opening.as_deref(),
+            &binding.context,
+        );
+        // Connect the live voice before cutting the handset mic so the caller hears no dead air on setup.
+        let (engine, voice_audit) = self
+            .start_engine(
+                call_id,
+                &conversation,
+                plan.clone(),
+                &greeting,
+                tracked.snapshot.direction,
+                &binding.owner_id,
+                &binding.context,
+                binding.system_prompt_additions.as_deref(),
+            )
+            .await;
+        let bridge = Arc::clone(&self.bridge);
+        let modem_call_id = tracked.modem_call_id.clone();
+        let cut = tokio::task::spawn_blocking(move || bridge.hand_to_kernel_voice(&modem_call_id))
+            .await
+            .map_err(|error| refuse("call_hand_to_agent_failed", error.to_string(), true))
+            .and_then(|res| res);
+        if let Err(error) = cut {
+            crate::logging::warn_with_fields(
+                "calls.audio",
+                "could not switch call audio from handset to assistant",
+                serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
+            );
+            engine.close().await;
+            self.finish_action(call_id, None);
+            return Err(refuse(
+                "call_hand_to_agent_failed",
+                "Could not switch the call audio to the assistant; try again.",
+                true,
+            ));
+        }
+        let voice = match self
+            .open_voice(
+                &tracked,
+                &conversation,
+                greeting.clone(),
+                engine,
+                &binding.owner_id,
+            )
+            .await
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                // Restore the handset mic so the person can keep talking if the voice loop failed to open.
+                let bridge = Arc::clone(&self.bridge);
+                let modem_call_id = tracked.modem_call_id.clone();
+                let _ = tokio::task::spawn_blocking(move || bridge.hand_to_person(&modem_call_id))
+                    .await;
+                self.finish_action(call_id, None);
+                return Err(error);
+            }
+        };
+        conversation.note("The person handed the call to the assistant.");
+        let mut snapshot = tracked.snapshot;
+        snapshot.audit.handler_chosen_by = Some(actor);
+        snapshot.audit.disclosure_played = true;
+        bind(&mut snapshot, &binding);
+        voice_audit.apply(&mut snapshot);
+        self.prune_ended_agent_calls_for(&binding.session_id, &binding.agent_id);
+        self.agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                call_id.to_string(),
+                AgentCall {
+                    conversation: conversation.clone(),
+                    voice: Some(voice),
+                    greeting,
+                    voice_plan: plan,
+                    owner_id: binding.owner_id.clone(),
+                    context: binding.context.clone(),
+                    requester: None,
+                    binding: binding.clone(),
+                    system_prompt_additions: binding.system_prompt_additions.clone(),
+                },
+            );
+        let Some(snapshot) = self.finish_action(call_id, Some(snapshot)) else {
+            conversation.end(ConversationEnd::CallEnded);
+            self.join_voice(call_id).await;
+            self.agent_calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(call_id);
+            return Err(refuse("call_not_found", "The call ended.", false));
+        };
+        self.record_contact_lookup(call_id, snapshot.contact_name.as_deref());
+        Ok((snapshot, conversation))
     }
 
     /// The person's guidance: to the agent talking on the call now, or kept for the agent that answers a ringing

@@ -37,8 +37,9 @@ export async function invokeAgentTrigger(request: FastifyRequest, reply: Fastify
       if (request.method !== "POST" || typeof prompt !== "string" || !prompt.trim()) return reply.code(400).send({error: "invalid request body"})
       result = await sendPageMessage(prompt, operations)
     } else {
-      const url = new URL(request.url, "https://ingress.local")
-      result = await invokeHttpTrigger({method: request.method, path: `/${path}`, search: url.search, query: request.query as Record<string, unknown>,
+      const queryIdx = request.url.indexOf("?")
+      const search = queryIdx === -1 ? "" : request.url.slice(queryIdx)
+      result = await invokeHttpTrigger({method: request.method, path: `/${path}`, search, query: request.query as Record<string, unknown>,
         headers: request.headers, body: decoded.body, raw, contentType}, operations, base)
     }
     if (result.status !== 503) {
@@ -47,9 +48,16 @@ export async function invokeAgentTrigger(request: FastifyRequest, reply: Fastify
       return reply.send(result.body)
     }
   } catch (error) {
-    const status = (error as {statusCode?: number}).statusCode
+    const rawStatus = (error as {statusCode?: unknown}).statusCode
+    const status = typeof rawStatus === "number" && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : undefined
     if (status && status !== 503) return reply.code(status).send({error: status === 502 ? "delivery unconfirmed; check agent history before sending again" : "agent request refused"})
-  } finally { await kernel?.close() }
+  } finally {
+    try {
+      await kernel?.close()
+    } catch {
+      // Teardown errors after an already-settled invocation must not override the HTTP reply.
+    }
+  }
   reply.code(503).header("Retry-After", "5")
   return String(request.headers.accept).includes("text/html")
     ? reply.type("text/html; charset=utf-8").send(agentTriggerErrorPage("agent offline", base))

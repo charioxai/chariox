@@ -15,9 +15,10 @@ export class RoomSharedDisplay {
   this.chromium={desktop:{binding:()=>this.surface}};
   this.display=new DesktopDisplay(this,options);this.sessions=new DisplaySessions(this,sessions);
  }
+  clearTimers(){for(const timer of this.timers.values())clearTimeout(timer);this.timers.clear();}
  armDisplayExpiry(stream) {
   clearTimeout(this.timers.get(stream));
-  const timer=setTimeout(()=>{this.timers.delete(stream);void this.removeDisplay(stream)},Math.max(1,stream.expires-Date.now()));timer.unref?.();this.timers.set(stream,timer);
+  const timer=setTimeout(()=>{this.timers.delete(stream);void this.removeDisplay(stream).catch(()=>{})},Math.max(1,stream.expires-Date.now()));timer.unref?.();this.timers.set(stream,timer);
  }
  async removeDisplay(stream){clearTimeout(this.timers.get(stream));this.timers.delete(stream);await this.display.remove(stream)}
  // The Room queue orders binding and lifecycle work. A frame pump leaves it
@@ -42,7 +43,7 @@ export class RoomSharedDisplay {
   const traced=this.displays.get(command.display_subscription_id??command.subscription_id);
   if(traced&&command.op!=='screenshot'&&command.op!=='display_subscribe'){traced.producer?.wakeReady?.();await traced.pumpTail;}
   this.timing.event?.('room_display_binding',{at:started,viewer:traced?.timingViewer??0,delivery:traced?.timingDelivery??0});
-  if(this.surface!==surface){await this.display.close();this.surface=surface;}
+  if(this.surface!==surface){this.clearTimers();await this.display.close();this.surface=surface;}
   if(this.policyKey!==policy){await this.display.retireSource();this.policyKey=policy;this.protection=command.policy;}
   if(command.op==='display_subscribe'){
    if(command.target&&(command.target.kind!=='desktop'||command.target.surface_id!==surface.surface_id||command.target.generation!==surface.generation))throw new UserDomainRefusal('stale_reference');
@@ -83,5 +84,5 @@ export class RoomSharedDisplay {
   if(traced)traced.pumpTail=pump.catch(()=>{});
   release();return pump;
  }
- async close(){await this.pending;try{await this.display.close()}finally{for(const timer of this.timers.values())clearTimeout(timer);this.timers.clear();this.timing.flush?.()}}
+ close(){return this.closing??=(async()=>{await this.pending;try{await this.display.close()}finally{this.clearTimers();this.timing.flush?.()}})();}
 }

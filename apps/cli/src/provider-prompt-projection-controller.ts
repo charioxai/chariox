@@ -15,7 +15,7 @@ import {
 import {
   derivePromptProviderSelection,
 } from "@chariox/kernel-client/prompt-provider-selection"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 
 export type ProviderPromptProjectionDefaults = {
   provider?: string
@@ -27,7 +27,7 @@ export type ProviderPromptProjectionDefaults = {
 export type ProviderPromptProjectionControllerDeps = {
   getProviderRun: () => RuntimeProviderRun | null
   getFocusedAgent: () => AgentInstance | null
-  getWaitingRoomState: () => WaitingRoomState
+  getRoomListState: () => RoomListState
   getDefaults: () => ProviderPromptProjectionDefaults
   getProviderCatalog: () => ProviderCatalog
 }
@@ -40,7 +40,7 @@ export function createProviderPromptProjectionController(
     const options = {
       providerRun: deps.getProviderRun(),
       focusedAgent: deps.getFocusedAgent(),
-      startState: deps.getWaitingRoomState(),
+      startState: deps.getRoomListState(),
       defaultModel: defaults.model,
       defaultEffort: defaults.effort,
     }
@@ -61,7 +61,7 @@ export function createProviderPromptProjectionController(
       provider: selection.provider ?? defaults.provider ?? "",
       accountProfile: deps.getProviderRun()?.account_profile
         ?? deps.getFocusedAgent()?.account_profile
-        ?? deps.getWaitingRoomState().accountProfileId
+        ?? deps.getRoomListState().accountProfileId
         ?? defaults.accountProfile
         ?? "default",
       model: selection.model ?? defaults.model,

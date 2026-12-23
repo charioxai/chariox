@@ -41,11 +41,11 @@ const isCount = (value: unknown): value is number => Number.isSafeInteger(value)
 
 // The `person_doc` resource's data, checked.
 export function readPersonDocResource(data: unknown): PersonDocResourceData {
-  if (typeof data !== "object" || data === null) throw new Error("the person_doc resource is an object")
+  if (typeof data !== "object" || data === null || Array.isArray(data)) throw new Error("the person_doc resource is an object")
   const { sequence, preview } = data as { readonly sequence?: unknown; readonly preview?: unknown }
   if (!isCount(sequence)) throw new Error("person_doc.sequence is a non-negative integer")
   if (preview === null) return { sequence, preview: null }
-  if (typeof preview !== "object" || preview === undefined) throw new Error("person_doc.preview is an object or null")
+  if (typeof preview !== "object" || preview === undefined || Array.isArray(preview)) throw new Error("person_doc.preview is an object or null")
   const { tokens, seconds, ends_at_ms: endsAtMs, by } = preview as Partial<Record<keyof PersonDocPreview, unknown>>
   if (typeof tokens !== "object" || tokens === null || Array.isArray(tokens) || !Object.values(tokens).every(value => typeof value === "string")) {
     throw new Error("person_doc.preview.tokens maps token names to values")
@@ -62,7 +62,7 @@ export const PERSON_DOC_ENTRY_REFUSED = "person_doc_entry_refused"
 
 // The fields of a `PersonDocSynced` answer, each entry checked by the engine.
 export function readPersonDocSynced(answer: unknown): PersonDocSynced {
-  if (typeof answer !== "object" || answer === null) throw new Error("PersonDocSynced is an object")
+  if (typeof answer !== "object" || answer === null || Array.isArray(answer)) throw new Error("PersonDocSynced is an object")
   const { entries, sequence, missing } = answer as {
     readonly entries?: unknown
     readonly sequence?: unknown

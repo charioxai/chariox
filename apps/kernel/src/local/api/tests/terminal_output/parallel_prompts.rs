@@ -10,7 +10,11 @@ fn terminal_output_drain_streams_parallel_agent_prompts_for_same_attachment() {
         ))
         .expect("session should be created")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let attachment = match harness

@@ -11,6 +11,16 @@ current release and the previous release (636 and 629), plus the new target
 discontinued and re-provisioned when that simplifies the code, regardless of
 whether an older protocol shipped.
 
+### Kernel per-subsystem CPU attribution (local1048)
+
+`DaemonHealth.projection.process` (`KernelProcessHealthSnapshot`) adds an optional `cpu` field (`KernelCpuAttributionSnapshot`: `cpu_percent_x10`, `window_ms`, `total_cpu_ms`, `thread_count`, `tokio_worker_threads`, and `subsystems` entries for `provider_runs`, `mcp`, `history`, `relay`, `pollers`, `durable`, and `other`), also returned in the owner-agent `kernel status` command response. Minimum-client decision: because `cpu` is additive and optional (`serde(default, skip_serializing_if = "Option::is_none")`), existing web and CLI clients ignore it safely and do not require raising their minimum kernel protocol version.
+
+### Machine option architecture (local 1049 / relay peer unchanged)
+
+`MachineOption` carries optional `architecture` (for example `"x86_64"` or `"arm64"`; omitted means `"x86_64"`), and `MachineAcquisitionRequest::Options` accepts an optional `architecture` filter (normalizing `"aarch64"` to `"arm64"` and `"amd64"` to `"x86_64"`, with omitted option architecture matching `"x86_64"`). `query` matching also searches `option.architecture`.
+
+Minimum-client decision: no web or CLI minimum-protocol bump is required because both fields are optional on the wire and default to existing x86_64 behavior when omitted. Cloud gates emitting `MachineOption.architecture` on `relayTargetLocalDaemonProtocolVersion >= 1049` because older kernels deserialize `MachineOption` with `#[serde(deny_unknown_fields)]`. The shape snapshot is `apps/kernel/src/local/api/tests/protocol_shapes/machine-option-architecture-1049.json`.
+
 ### Machine resource protection (local1006 / peer445)
 
 `UserConfig.config.kernel.resource_protection` and the corresponding
@@ -125,8 +135,9 @@ While registration is refused, `RelayStatus.registration_refused` gives the
 reason, next step, first refusal time and scheduled retry time in Unix
 milliseconds. The kernel announces the refusal once to the attached owner
 and retries consecutive identical refusals after 15 s, then every 30 s, so a
-relay replaced under a refused kernel registers it within a minute. Rejected
-credentials use the existing credential renewal path.
+relay replaced under a refused kernel registers it within a minute. The first
+refusal of a grant is answered at once with a new one from Cloud; if the relay
+refuses that too, the same schedule applies.
 
 ### MP-08 / MP-09 / MP-10 / MP-11 artifact read pages (local993 / peer432)
 
@@ -1120,6 +1131,22 @@ A new request replaces the pending profile, and an ordinary profile update super
 headless CLI accepts `chariox agent settings [set] <agent> [--session ROOM]`. It uses
 `GetAgentSettings {session_id?, agent}` to read settings by ID, reference or alias, including
 for a sub-agent. An ambiguous name requires a Room or agent ID.
+
+The user setting `browser.h264` (`true` by default; `SetUserConfigValue`, read back in `GetUserConfig` as
+`config.browser.h264`) says whether Browser and screen video may be H.264, the codec that can use the OpenH264 Video
+Codec provided by Cisco Systems, Inc. Off, the kernel takes `avc1.420033` out of every `display_subscribe` offer and
+picks VP8 (or VP9) from what is left: it neither downloads nor loads OpenH264, and uses no hardware H.264. A Tab crop
+(`tab_display`) is H.264 only and is refused with `tab_video_h264_off`; the page mirror goes on, with its videos in VP8,
+and `chrome_window` is null, so a client draws its own toolbar. A Room's screen runs in its slice, whose kernel does not
+know the setting: the home kernel removes H.264 from the offer it forwards. A change ends the running streams with the
+same `display_retired` refusal as a navigation, and each viewer subscribes again. A Computer screen in VP8 needs PyAV
+on the machine; without it the refusal says to turn the setting on or install the library.
+
+Three known limits of the setting. The web client's Room browser card decodes only H.264, so with the setting off it shows
+the message that says to turn H.264 back on, not the page. The setting does not reach a slice's own screen viewer
+(Selkies): it always encodes H.264, in software with x264, never with OpenH264. Last, a slice's kernel
+does not know the setting: once a Room browser in a slice was watched in H.264, its encoder goes on with VP8 after the
+setting is switched off, and keeps Cisco's OpenH264 loaded, unused, while that encoder process lives.
 
 When a turn ends with the usage-limit outcome, the kernel records `AgentInstance.usage_limit_stop`
 `{prompt_id, provider, account_profile, account_label, stopped_at_ms, resumes_at_ms?, refused?,
@@ -4638,8 +4665,9 @@ Workflow trigger and deployment direction:
   from an agent driving a Room through reach settles any open card of the person, in any of
   their Rooms and from any agent depth, except the cards the person keeps for every choice:
   secret entry (credential prompts, secret inputs, hand-offs), Vault unlock, passkey choices
-  (access grants, sudo, critical approvals), Vault card payments and any card marked critical.
-  Those are refused with
+  (access grants, sudo, critical approvals), Vault card payments, App confirmations (an App's
+  person-confirmed action and a remote assistant's App action, rows 1177 and 1182) and any card
+  marked critical. Those are refused with
   `kernel_access_human_only` and stay open; outside events carry them as pointers and every
   other card as a question. `ListOwnerInteractions {}` (terminals and local grant holders)
   answers `OwnerInteractionsListed { interactions }`, oldest first: each `OwnerInteraction` has
@@ -7472,6 +7500,13 @@ opening the workflow editor and read run history with `ListWorkflowRuns`. A Room
 reports `connected_cli_count`. Attachments are created with `AttachToSession` or
 `AttachSessionView`, and the creating client receives its own attachment ID.
 
+`GetSessionState` and the state inside `AttachSessionView` answer `viewer_owns_room`
+(local 1051): whether the caller owns this Room, as the kernel decides it. An invited
+guest gets `false`. A client offers the Room's Browser, Terminal, Files and Extensions
+only when it is `true`, never from comparing user ids, because a client without a Cloud
+sign-in knows no user id. An absent field means `false`. The kernel checks every request
+for those views again, so the field only decides what a client shows.
+
 `ListFinishedRoomWork {session_id, before}` reads the finished work visible to the
 caller, 32 entries at a time from newest to oldest; `FinishedRoomWork.work` names each
 entry by `work_id` (local 1023). Omit `before` for the first page. Use
@@ -9546,6 +9581,27 @@ refused; across kernels a delivery caused by the subscription itself is answered
 Relay peer 449 carries the source's `options` and the subscription's `options` and `once` between kernels.
 `person-inbox-1012.json` and its SHA-256 test pin the shape.
 
+### The Inbox as the Notification Center lists it — local 1049
+
+`ListInboxCards {filter}` answers `InboxCards {kernel_id, machine, entries, mutes}`: this kernel's Inbox as the
+Notification Center shows it, for the same callers as `GetPersonInbox` (the person's terminals, the owner's agents
+and an outside agent with the owner's grant). `filter` narrows the list and refuses unknown fields: `origin`
+(`room_agent`, `assistant`, `app`, `chariox`), `app_id`, `section` (`needs_you`, `apps`, `information`), `unread`
+(needs-you cards and unread notices only), `card_ids` (these cards, snoozed or not) and `snoozed` (only the cards
+snoozed now; otherwise snoozed cards are hidden until their time). Each `InboxCardEntry` is `{card, section, group?,
+rank, actions}`. `group` is the Room, the App or "Machine access" the center groups it under. `rank` (`[i64; 3]`)
+orders cards over every machine: Needs you, then Apps, then the rest; high priority first; newest first. Each
+`InboxCardAction` is `{id, label, run}`, where `id` is `read`, `unread`, `dismiss` or a choice id, and `run` is either
+`send {request, takes_reply?}` (the exact `RespondToInteraction` or `SetInboxCardState` to send to the card's
+kernel; with `takes_reply` the typed answer goes in `custom_reply`) or `person_only {reason}` (only the person does
+it, in Chariox). The reason comes from the same rule the answer path applies (`kernel_access_human_only`): secret
+entry, Vault unlock, passkey choices, Vault card payments, App confirmations and critical cards stay the person's own,
+so a listing never offers an action the kernel then refuses. `mutes` names the agents whose notices arrive read. A
+client asks every owned machine through the gateway (`kernel: "all"`), merges by `rank` and names each machine as
+its gateway does. Agents reach it through the `notifications` room command (`list_inbox`, `show`, `act`,
+`clear_group`); outside agents through `chariox inbox` and the events MCP inbox tools. `inbox-cards-1049.json` and its
+SHA-256 test pin the shape.
+
 ### Model names — local 1012
 
 A model of a provider catalog (`GetProviderCatalog`, the `provider_catalog_changed` event) may list
@@ -9732,7 +9788,8 @@ and error codes.
 ### Provider CLI updates — local 1040 / relay peer 463
 
 A kernel reports the provider CLI installs it launches from, one row per install on its machine, and one row for
-itself, with the newest official release of each. Nothing installs unless the person asks for it.
+itself, with the newest official release of each. Nothing installs unless the person, or an agent with the
+owner's authority (the owner's agents and approved external agents, `docs/KERNEL_ACCESS.md`), asks for it.
 
 - `ListComponentUpdates { check_now }` answers `ComponentUpdates { entries }` at once. `check_now: true` also asks for a
   release check; requests coalesce (one check at a time, and an install checked by any kernel of the machine within the

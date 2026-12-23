@@ -1,11 +1,12 @@
 import type { CommandCenterItem } from "./command-center-types.js"
 
 export function filterCommandCenterItems(items: CommandCenterItem[], query: string) {
-  if (!query) {
+  const normalized = query.trim().toLowerCase()
+  if (!normalized) {
     return items
   }
   return items
-    .map((item) => ({ item, score: scoreCommandCenterItem(item, query) }))
+    .map((item) => ({ item, score: scoreCommandCenterItem(item, normalized) }))
     .filter((entry) => entry.score > 0)
     // On a tie the shorter command wins, so "/app cancel" beats "/app publisher cancel".
     .sort((left, right) => right.score - left.score

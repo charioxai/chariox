@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Service parity room commands (Rows 1139–1141): `files`, `notifications` and `machines`, found through
 //! chariox.commands.docs/search and run with chariox.room.run_command, never listed as tools. Each runs the
 //! same kernel request the person's UI button uses.
@@ -17,6 +19,8 @@ pub(crate) fn service_family(first: &str) -> Option<&'static str> {
         "files" => FILES,
         "notifications" => NOTIFICATIONS,
         "machines" => MACHINES,
+        "voice" => super::voice_slices_tools::VOICE,
+        "slices" => super::voice_slices_tools::SLICES,
         _ => return None,
     })
 }
@@ -164,6 +168,9 @@ pub(crate) enum FilesCommand {
     SyncPause(FolderSyncArgs),
     SyncResume(FolderSyncArgs),
     SyncRemove(FolderSyncArgs),
+    PathInUse {
+        path: String,
+    },
 }
 
 /// One folder sync, on this machine or another of the owner's.
@@ -190,7 +197,35 @@ pub(crate) struct TrashSelection {
 #[derive(serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum NotificationsCommand {
+    /// Every machine's cards as the Notification Center lists them (row 1247), or one machine's.
     ListInbox {
+        #[serde(default)]
+        machine: Option<String>,
+        #[serde(default)]
+        origin: Option<crate::local::PersonInboxCardOriginKind>,
+        #[serde(default)]
+        app_id: Option<String>,
+        #[serde(default)]
+        section: Option<crate::local::InboxSection>,
+        #[serde(default)]
+        unread: bool,
+        #[serde(default)]
+        snoozed: bool,
+    },
+    /// One card in full, with the actions it takes.
+    Show(CardsArgs),
+    /// One of a card's listed actions: an answer, or read, unread or dismiss.
+    Act {
+        card_ids: Vec<String>,
+        choice: String,
+        #[serde(default)]
+        reply: Option<String>,
+        #[serde(default)]
+        machine: Option<String>,
+    },
+    /// Dismiss one group's notices; a card that waits for an answer stays.
+    ClearGroup {
+        group: String,
         #[serde(default)]
         machine: Option<String>,
     },
@@ -320,15 +355,18 @@ pub(crate) enum MachinesCommand {
         #[serde(default)]
         machine: Option<String>,
     },
-    /// A machine forgotten on this kernel, named by its id or a name no other forgotten machine has.
+    /// A machine forgotten on this kernel (or `machine`), named by its id or a unique name.
     UndoForget {
         machine_ref: String,
+        #[serde(default)]
+        machine: Option<String>,
     },
     ForgetGateway {
         name: String,
         #[serde(default)]
         machine: Option<String>,
     },
+    Identity,
 }
 
 #[derive(serde::Deserialize)]
@@ -356,17 +394,32 @@ impl KernelRuntimeState {
         &self,
         machine_ref: &str,
     ) -> Option<crate::config::PersistedMachineRegistration> {
+        self.take_forgotten_remote_machine_strict(machine_ref).ok()
+    }
+
+    /// Atomically resolves and removes a forgotten remote machine by id or unambiguous display
+    /// name; refuses unknown or ambiguous names without disturbing any entry.
+    pub(crate) fn take_forgotten_remote_machine_strict(
+        &self,
+        machine_ref: &str,
+    ) -> Result<crate::config::PersistedMachineRegistration, String> {
         let mut map = self
             .owned
             .forgotten_remote_machines
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = forgotten_key(&map, machine_ref).ok()?;
-        map.remove(&key)
+        let key = forgotten_key(&map, machine_ref)?;
+        map.remove(&key).ok_or_else(|| {
+            format!(
+                "no machine named `{}` was forgotten on this kernel",
+                machine_ref.trim()
+            )
+        })
     }
 
     /// The id of the machine `machine_ref` names among those forgotten on this kernel: its id, or
     /// a display name no other forgotten machine shares.
+    #[cfg(test)]
     pub(crate) fn forgotten_remote_machine_id(&self, machine_ref: &str) -> Result<String, String> {
         let map = self
             .owned

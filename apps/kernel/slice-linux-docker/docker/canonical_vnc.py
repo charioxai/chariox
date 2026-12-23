@@ -26,10 +26,12 @@ class VncGeometry:
             self.socket.sendall(b"\x01")  # Shared observer, never displace viewers.
             init = self.read(24)
             self.size = struct.unpack(">HH", init[:4])
+            if self.size[0] == 0 or self.size[1] == 0:
+                raise VncGeometryError("invalid private framebuffer geometry")
+            if init[4] not in (8, 16, 32):
+                raise VncGeometryError("unsupported private framebuffer pixel format")
             self.pixel_bytes = init[4] // 8
             self.discarded_pixel_bytes = 0
-            if self.pixel_bytes not in (1, 2, 4):
-                raise VncGeometryError("unsupported private framebuffer pixel format")
             length = struct.unpack(">I", init[20:24])[0]
             if length > 4096:
                 raise VncGeometryError("private framebuffer name too large")
@@ -43,7 +45,10 @@ class VncGeometry:
     def read(self, length):
         result = bytearray()
         while len(result) < length:
-            self.socket.settimeout(min(2, self.remaining()))
+            rem = self.remaining()
+            if rem <= 0:
+                raise VncGeometryError("private framebuffer deadline expired")
+            self.socket.settimeout(min(2, rem))
             part = self.socket.recv(length - len(result))
             if not part:
                 raise VncGeometryError("private framebuffer closed")
@@ -66,6 +71,8 @@ class VncGeometry:
         for _ in range(count):
             _, _, width, height, encoding = struct.unpack(">HHHHi", self.read(12))
             if encoding == -223:
+                if width == 0 or height == 0:
+                    raise VncGeometryError("invalid private framebuffer resize")
                 self.size = width, height
             elif encoding == 0 and width <= 32 and height <= 32 and self.discarded_pixel_bytes + width * height * self.pixel_bytes <= 4096:
                 length = width * height * self.pixel_bytes

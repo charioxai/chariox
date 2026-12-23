@@ -54,9 +54,9 @@ export function createPrimaryTranscriptEntryController(deps: PrimaryTranscriptEn
     transcriptAgentId: string | null = deps.getVisibleTranscriptAgentId(),
   ) => {
     const scrollbox = deps.getScrollbox()
-    const previousScrollTop = scrollbox?.scrollTop ?? 0
-    const previousScrollHeight = scrollbox?.scrollHeight ?? 0
-    const previousViewportHeight = scrollbox?.height ?? 0
+    const previousScrollTop = finiteNonNegative(scrollbox?.scrollTop)
+    const previousScrollHeight = finiteNonNegative(scrollbox?.scrollHeight)
+    const previousViewportHeight = finiteNonNegative(scrollbox?.height)
     const projection = projectCompactTranscriptDisplayState(
       nextEntries,
       deps.collapsedTurnIdsForAgent(transcriptAgentId),
@@ -67,17 +67,17 @@ export function createPrimaryTranscriptEntryController(deps: PrimaryTranscriptEn
     deps.setMountedTranscriptAgentId(transcriptAgentId)
 
     if (scrollbox && deps.getScrollbox() === scrollbox) {
-      const nextScrollTop = computeTranscriptRebuildScrollTop({
+      const nextScrollTop = finiteNonNegative(computeTranscriptRebuildScrollTop({
         previousScrollTop,
         previousScrollHeight,
-        nextScrollHeight: scrollbox.scrollHeight,
+        nextScrollHeight: finiteNonNegative(scrollbox.scrollHeight),
         viewportHeight: previousViewportHeight,
-      })
-      scrollbox.scrollTo({ x: scrollbox.scrollLeft, y: nextScrollTop })
+      }))
+      scrollbox.scrollTo({ x: finiteNonNegative(scrollbox.scrollLeft), y: nextScrollTop })
       scrollbox.requestRender()
-      deps.setLastScrollTop(scrollbox.scrollTop)
+      deps.setLastScrollTop(finiteNonNegative(scrollbox.scrollTop))
     } else {
-      deps.setLastScrollTop(deps.getScrollbox()?.scrollTop ?? 0)
+      deps.setLastScrollTop(finiteNonNegative(deps.getScrollbox()?.scrollTop))
     }
     deps.syncVisibleTranscriptPreview(transcriptAgentId, projection.entries)
   }
@@ -90,9 +90,9 @@ export function createPrimaryTranscriptEntryController(deps: PrimaryTranscriptEn
 
     const currentEntries = compactTranscriptDisplayEntries(deps.getEntries())
     const scrollbox = deps.getScrollbox()
-    const previousScrollHeight = scrollbox?.scrollHeight ?? 0
-    const previousScrollTop = scrollbox?.scrollTop ?? 0
-    const previousViewportHeight = scrollbox?.height ?? 0
+    const previousScrollHeight = finiteNonNegative(scrollbox?.scrollHeight)
+    const previousScrollTop = finiteNonNegative(scrollbox?.scrollTop)
+    const previousViewportHeight = finiteNonNegative(scrollbox?.height)
     const projection = projectCompactTranscriptDisplayState(
       stitchPrependedHistoryTranscript(sanitizedEntries, currentEntries) as TranscriptEntry[],
       deps.collapsedTurnIdsForAgent(deps.getVisibleTranscriptAgentId()),
@@ -115,4 +115,8 @@ export function createPrimaryTranscriptEntryController(deps: PrimaryTranscriptEn
     replaceEntries,
     prependEntries,
   }
+}
+
+function finiteNonNegative(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0
 }

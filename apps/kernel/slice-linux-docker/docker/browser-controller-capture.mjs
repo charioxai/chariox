@@ -62,8 +62,9 @@ export async function captureBrowserValue({
   timeoutMs = 10_000,
   signal,
   now = Date.now,
-  sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+  sleep,
 }) {
+  assertNotCancelled(signal);
   const backendNodeId = backendNode(nodeRef);
   if (revealNodeRef !== null) backendNode(revealNodeRef);
   if (read !== "node" && read !== "clipboard" && read !== "qr") throw invalid("capture read must be node, clipboard or qr");
@@ -91,7 +92,7 @@ export async function captureBrowserValue({
             : "the element showed no new value; pass the reveal button as reveal_node_ref or point at the element that holds the value",
         );
       }
-      await sleep(POLL_INTERVAL_MS);
+      await waitInterval(POLL_INTERVAL_MS, signal, sleep);
     }
   };
   const clickTarget = async (ref, role) => {
@@ -114,9 +115,16 @@ export async function captureBrowserValue({
     await callOnNode(connection, sessionId, backendNodeId, false, INSTALL_CLIPBOARD_RECORDER, [slot, expectedDocumentUrl]);
     try {
       await clickTarget(nodeRef, "copy");
-      return await poll(() => callOnNode(connection, sessionId, backendNodeId, false, `function(slot) { return this.ownerDocument?.defaultView?.[slot]?.text ?? null; }`, [slot]));
+      return await poll(() => evalMainWorld(connection, sessionId, `(() => {
+        if (globalThis.location?.href !== ${JSON.stringify(expectedDocumentUrl)}) return { changed: true };
+        return { value: globalThis[${JSON.stringify(slot)}]?.text ?? null };
+      })()`));
     } finally {
-      await callOnNode(connection, sessionId, backendNodeId, false, `function(slot) { this.ownerDocument?.defaultView?.[slot]?.restore(); return true; }`, [slot]).catch(() => {});
+      await connection.send("Runtime.evaluate", {
+        expression: `globalThis[${JSON.stringify(slot)}]?.restore(); true`,
+        returnByValue: true,
+        awaitPromise: false,
+      }, sessionId).catch(() => {});
     }
   }
   const shown = () => callOnNode(connection, sessionId, backendNodeId, true, READ_NODE_VALUE, [expectedDocumentUrl]);
@@ -169,10 +177,15 @@ const INSTALL_CLIPBOARD_RECORDER = `function(slot, expectedDocumentUrl) {
   const record = (text) => { if (state.text === null && typeof text === "string" && text.trim()) state.text = text.trim(); };
   if (typeof original === "function") {
     // The system clipboard may refuse an unfocused page; the copy itself succeeded for the kernel.
-    clipboard.writeText = function(text) { record(String(text)); original.call(clipboard, text).catch(() => undefined); return Promise.resolve(); };
+    clipboard.writeText = function(text) {
+      record(String(text));
+      Promise.resolve().then(() => original.call(clipboard, text)).catch(() => undefined);
+      return Promise.resolve();
+    };
   }
   const onCopy = (event) => {
-    const active = view.document.activeElement;
+    let active = view.document.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
     const field = active && typeof active.selectionStart === "number" ? active.value.slice(active.selectionStart, active.selectionEnd) : "";
     record(event.clipboardData?.getData("text/plain") || field || String(view.getSelection?.() ?? ""));
   };
@@ -211,6 +224,50 @@ export async function realUrlOfObserved(connection, sessionId, nodeRef, observed
   } finally {
     if (objectId) await connection.send("Runtime.releaseObject", { objectId }, sessionId).catch(() => {});
   }
+}
+
+async function evalMainWorld(connection, sessionId, expression) {
+  const response = await connection.send("Runtime.evaluate", {
+    expression,
+    returnByValue: true,
+    awaitPromise: false,
+  }, sessionId);
+  // Page exception text can quote the secret: report a fixed reason only.
+  if (response?.exceptionDetails) throw captureFailure("browser_capture_failed", "the element could not be read");
+  const result = response?.result?.value;
+  if (result?.changed === true) throw captureFailure("browser_secret_target_changed", "the page changed before capture; observe it again");
+  return result && typeof result === "object" && "value" in result ? result.value : result;
+}
+
+async function waitInterval(milliseconds, signal, sleep) {
+  assertNotCancelled(signal);
+  if (!signal) {
+    if (sleep) { await sleep(milliseconds); return; }
+    await new Promise((resolve) => setTimeout(resolve, milliseconds));
+    return;
+  }
+  if (!sleep) {
+    await new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, milliseconds);
+      signal.addEventListener("abort", finish, { once: true });
+    });
+    assertNotCancelled(signal);
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    const onAbort = () => resolve();
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(sleep(milliseconds)).then(
+      () => { signal.removeEventListener("abort", onAbort); resolve(); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+  assertNotCancelled(signal);
 }
 
 async function callOnNode(connection, sessionId, backendNodeId, isolated, functionDeclaration, args) {

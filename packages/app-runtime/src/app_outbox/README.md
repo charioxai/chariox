@@ -126,11 +126,14 @@ remains until normal terminal reclamation is eligible.
 
 Clock rollback never lowers the durable floor. A large forward clock error can
 therefore reject new work until corrected time catches up; the kernel must not
-silently reopen an old replay window. The 4096 receipt ceiling remains an explicit
-rolling rate budget (roughly 136 accepted events/day over a full 30-day window),
-with backpressure when full. Exact retained retries still resolve. This is bounded
-retention, not unlimited throughput; representative Slack load must inform any
-future capacity change.
+silently reopen an old replay window. At the 4096 receipt ceiling, admission
+deletes the oldest settled (delivered, failed or expired) App events that occurred
+before the new one and raises the floor past the newest deleted occurrence, in the
+same transaction. A replay of a deleted event is then rejected as too old, so
+exactly-once holds without waiting 30 days. Admission refuses only when receipts
+still in flight, or settled ones not older than the new event, hold the ceiling.
+Settled receipts hold no body, so the 16 MiB body ceiling stays plain backpressure.
+Exact retained retries still resolve.
 
 The kernel pump retains one shared background pass and its App admission permit
 through blocking completion. Current worker/catalog leases gate new queue work;

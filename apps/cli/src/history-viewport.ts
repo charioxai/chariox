@@ -29,14 +29,20 @@ export function findPrependedHistoryMergedHeadId(
   return head.id
 }
 
+function finiteOrZero(value: number): number {
+  return Number.isFinite(value) ? value : 0
+}
+
 export function computePrependedHistoryScrollTop(
   previousScrollTop: number,
   previousScrollHeight: number,
   nextScrollHeight: number,
   viewportHeight: number,
 ) {
-  const heightDelta = Math.max(0, nextScrollHeight - previousScrollHeight)
-  return clampScrollTop(previousScrollTop + heightDelta, nextScrollHeight, viewportHeight)
+  const heightDelta = Number.isFinite(previousScrollHeight) && Number.isFinite(nextScrollHeight)
+    ? Math.max(0, nextScrollHeight - previousScrollHeight)
+    : 0
+  return clampScrollTop(finiteOrZero(previousScrollTop) + heightDelta, nextScrollHeight, viewportHeight)
 }
 
 export function computeAnchoredScrollTop(
@@ -45,7 +51,12 @@ export function computeAnchoredScrollTop(
   nextScrollHeight: number,
   viewportHeight: number,
 ) {
-  if (anchorViewportOffset === null || nextAnchorY === null) {
+  if (
+    anchorViewportOffset === null
+    || nextAnchorY === null
+    || !Number.isFinite(anchorViewportOffset)
+    || !Number.isFinite(nextAnchorY)
+  ) {
     return null
   }
   return clampScrollTop(nextAnchorY - anchorViewportOffset, nextScrollHeight, viewportHeight)
@@ -57,8 +68,10 @@ export function computeCollapsedHistoryScrollTop(
   nextScrollHeight: number,
   viewportHeight: number,
 ) {
-  const heightDelta = Math.max(0, previousScrollHeight - nextScrollHeight)
-  return clampScrollTop(previousScrollTop - heightDelta, nextScrollHeight, viewportHeight)
+  const heightDelta = Number.isFinite(previousScrollHeight) && Number.isFinite(nextScrollHeight)
+    ? Math.max(0, previousScrollHeight - nextScrollHeight)
+    : 0
+  return clampScrollTop(finiteOrZero(previousScrollTop) - heightDelta, nextScrollHeight, viewportHeight)
 }
 
 export function clampScrollTop(
@@ -66,8 +79,8 @@ export function clampScrollTop(
   scrollHeight: number,
   viewportHeight: number,
 ) {
-  const maxScrollTop = Math.max(0, scrollHeight - viewportHeight)
-  return Math.max(0, Math.min(scrollTop, maxScrollTop))
+  const maxScrollTop = Math.max(0, finiteOrZero(scrollHeight) - finiteOrZero(viewportHeight))
+  return Math.max(0, Math.min(finiteOrZero(scrollTop), maxScrollTop))
 }
 
 export function findTurnPromptScrollTarget(
@@ -75,19 +88,21 @@ export function findTurnPromptScrollTarget(
   scrollTop: number,
   direction: "previous" | "next",
 ) {
-  if (promptOffsets.length === 0) {
+  const offsets = promptOffsets.filter((offset) => Number.isFinite(offset))
+  if (offsets.length === 0) {
     return null
   }
 
-  if (promptOffsets.length === 1) {
-    return promptOffsets[0]
+  if (offsets.length === 1) {
+    return offsets[0]
   }
 
+  const safeScrollTop = finiteOrZero(scrollTop)
   // Find which prompt is currently in view (at or just above the scroll position)
   let currentIndex = 0
-  for (let i = 0; i < promptOffsets.length; i++) {
-    const offset = promptOffsets[i]
-    if (offset !== undefined && offset <= scrollTop + 5) {
+  for (let i = 0; i < offsets.length; i++) {
+    const offset = offsets[i]
+    if (offset !== undefined && offset <= safeScrollTop + 5) {
       currentIndex = i
     } else {
       break
@@ -97,13 +112,13 @@ export function findTurnPromptScrollTarget(
   if (direction === "previous") {
     // Already at the first prompt, stay there
     const prevIndex = Math.max(0, currentIndex - 1)
-    return promptOffsets[prevIndex] ?? null
+    return offsets[prevIndex] ?? null
   }
 
   // direction === "next"
   // Already at the last prompt, stay there
-  const nextIndex = Math.min(promptOffsets.length - 1, currentIndex + 1)
-  return promptOffsets[nextIndex] ?? null
+  const nextIndex = Math.min(offsets.length - 1, currentIndex + 1)
+  return offsets[nextIndex] ?? null
 }
 
 export function promptTurnNavigationDirectionForKey(options: {

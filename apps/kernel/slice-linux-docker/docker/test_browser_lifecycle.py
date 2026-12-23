@@ -262,6 +262,24 @@ with open({str(root / "launch.lock")!r}, "w") as f:
         record, _port, _escaped = self.start_browser()
         self.assertTrue(self.lifecycle.same_process(record["browser"]))
 
+    def test_malformed_record_bool_pid_and_truncated_stat_fail_closed(self):
+        for bad_pid in (0, -1, True, False, "42"):
+            with self.assertRaises(ValueError):
+                self.lifecycle.identity(bad_pid)
+        for bad_record in (None, "bad", {}, {"pid": True}, {"pid": 0}):
+            self.assertFalse(self.lifecycle.same_process(bad_record))
+        bad_stat = self.root / "bad-stat"
+        bad_stat.write_text("42 (truncated")
+        self.assertIsNone(self.lifecycle.parse_proc_stat_fields(bad_stat))
+        with patch.object(self.lifecycle, "parse_proc_stat_fields", return_value=["S"]):
+            with self.assertRaises(ProcessLookupError):
+                self.lifecycle.identity(os.getpid())
+        record_file = self.root / "too-big.json"
+        record_file.write_text('"' + 'a' * 100 + '"')
+        os.chmod(record_file, 0o600)
+        with self.assertRaisesRegex(RuntimeError, "invalid browser lifecycle record"):
+            self.lifecycle.read_json(record_file, maximum_bytes=16)
+
 
 if __name__ == "__main__":
     unittest.main()

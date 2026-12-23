@@ -24,7 +24,7 @@ export function parseArgs(args: string[]): CliOptions {
     const arg = args[index] ?? ""
     const next = () => {
       const value = args[index + 1]
-      if (!value || value.startsWith("-")) {
+      if (!value || !value.trim() || value.startsWith("-")) {
         throw new Error(`missing value for ${arg}`)
       }
       index += 1
@@ -135,11 +135,20 @@ export function parseArgs(args: string[]): CliOptions {
 }
 
 export function defaultKernelEndpoint(): string {
-  if (process.env.CHARIOX_KERNEL_URL) {
-    return process.env.CHARIOX_KERNEL_URL
+  const configuredUrl = process.env.CHARIOX_KERNEL_URL?.trim()
+  if (configuredUrl) {
+    return configuredUrl
   }
-  const host = process.env.CHARIOX_KERNEL_HOST ?? "127.0.0.1"
-  const port = process.env.CHARIOX_KERNEL_PORT ?? "43118"
+  const rawHost = (process.env.CHARIOX_KERNEL_HOST ?? "127.0.0.1").trim() || "127.0.0.1"
+  const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost
+  const rawPort = (process.env.CHARIOX_KERNEL_PORT ?? "43118").trim() || "43118"
+  if (!/^\d+$/.test(rawPort)) {
+    throw new Error(`invalid CHARIOX_KERNEL_PORT: ${rawPort}`)
+  }
+  const port = Number(rawPort)
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`invalid CHARIOX_KERNEL_PORT: ${rawPort}`)
+  }
   return `ws://${host}:${port}/kernel`
 }
 
@@ -151,7 +160,10 @@ export function resolveConfiguredCloudRelayApiUrl(preferences: CharioxPreference
 }
 
 export function applyProviderPreferenceDefaults(options: CliOptions, preferences: CharioxPreferences): CliOptions {
-  const configuredProviderPreferences = options.provider ? preferences.providers?.[options.provider] : undefined
+  const providers = preferences.providers
+  const configuredProviderPreferences = options.provider && providers && Object.hasOwn(providers, options.provider)
+    ? providers[options.provider]
+    : undefined
   if (options.model === "default") {
     options.model = configuredProviderPreferences?.model ?? options.model
   }
@@ -213,24 +225,42 @@ function applyTerminalPairingLinkOptions(options: CliOptions, pairingLink: strin
 
 export function parseTerminalPairingLink(pairingLink: string) {
   const payload = pairingLink.trim().replace(/^chariox-terminal-pair-v1[.]/, "")
-  let decoded: Record<string, unknown>
+  let parsedJson: unknown
   try {
-    decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Record<string, unknown>
+    parsedJson = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"))
   } catch (error) {
     throw new Error(`invalid terminal pairing link: ${error instanceof Error ? error.message : String(error)}`)
   }
-  const relayUrl = typeof decoded.relay_url === "string" ? decoded.relay_url : ""
-  const relayToken = typeof decoded.relay_token === "string" ? decoded.relay_token : ""
-  const targetDaemonId = typeof decoded.target_daemon_id === "string" ? decoded.target_daemon_id : ""
-  if (!relayUrl || !relayToken || !targetDaemonId) {
+  if (typeof parsedJson !== "object" || parsedJson === null || Array.isArray(parsedJson)) {
+    throw new Error("invalid terminal pairing link: payload must be a JSON object")
+  }
+  const decoded = parsedJson as Record<string, unknown>
+  const ownString = (key: string): string => (
+    Object.hasOwn(decoded, key) && typeof decoded[key] === "string" ? decoded[key] : ""
+  )
+  const relayUrl = ownString("relay_url")
+  const relayToken = ownString("relay_token")
+  const targetDaemonId = ownString("target_daemon_id")
+  if (!relayUrl.trim() || !relayToken.trim() || !targetDaemonId.trim()) {
     throw new Error("invalid terminal pairing link: missing relay target details")
   }
+  let parsedRelayUrl: URL
+  try {
+    parsedRelayUrl = new URL(relayUrl)
+  } catch {
+    throw new Error("invalid terminal pairing link: invalid relay_url")
+  }
+  if (parsedRelayUrl.protocol !== "wss:" && parsedRelayUrl.protocol !== "ws:") {
+    throw new Error("invalid terminal pairing link: relay_url must use ws:// or wss://")
+  }
+  const targetDaemonAlias = ownString("target_daemon_alias")
+  const terminalId = ownString("terminal_id")
   return {
     relayUrl,
     relayToken,
     targetDaemonId,
-    targetDaemonAlias: typeof decoded.target_daemon_alias === "string" ? decoded.target_daemon_alias : undefined,
-    terminalId: typeof decoded.terminal_id === "string" ? decoded.terminal_id : undefined,
+    targetDaemonAlias: targetDaemonAlias || undefined,
+    terminalId: terminalId || undefined,
   }
 }
 
@@ -246,7 +276,7 @@ function printUsage() {
     "  /goal [--interval N] <objective>  run a durable goal (1–60 minutes; default 10)",
     "  /goal pause|resume|cancel|interval <N>|edit <objective>  control the focused goal",
     "  /exit                 exit the CLI",
-    "  /waiting              go to the waiting room",
+    "  /waiting              go to the Room list",
     "  /provider <name>      select the provider backend",
     "  /provider status [n]  show auth status for the current or named provider",
     "  /provider login [n]   start provider-native login for the current or named provider",

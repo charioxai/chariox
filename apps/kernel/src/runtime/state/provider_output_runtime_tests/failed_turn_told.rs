@@ -545,3 +545,282 @@ async fn row1477_prior_handled_child_task_does_not_suppress_subsequent_failure_e
         "unhandled second failure on a reused child must escalate even though an earlier task from that child was handled: {escalated:?}"
     );
 }
+
+#[tokio::test]
+async fn row1438_failed_turn_without_answer_surfaces_reason_across_room_agents_listing_status_and_history(
+) {
+    let team = team_with("row1438-surfaces", None, false).await;
+    let prompt = lead_turn_started_by_a_message(&team).await;
+
+    fail_turn(&team.runtime, &team.room, &team.parent, &prompt, stall()).await;
+
+    // 1. `room agents <room-id>` (`owner_room_agents`) must expose the EndFailedTurn reason
+    //    both on the agent row (`failure_reason` / `failure`) and on `work.reason`.
+    let listed = team
+        .runtime
+        .owner_room_agents(&team.child, &team.room)
+        .expect("owner_room_agents succeeds");
+    let lead_row = listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == team.parent)
+        .expect("lead agent is listed in room agents");
+    assert_eq!(lead_row["state"], "Error", "{lead_row}");
+    assert!(
+        lead_row["failure_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(STALL_REASON)),
+        "room agents must include failure_reason: {lead_row}"
+    );
+    assert!(
+        lead_row["failure"]["outcome"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(STALL_REASON)),
+        "room agents must include failure.outcome.reason: {lead_row}"
+    );
+    assert_eq!(lead_row["work"]["state"], "cancelled", "{lead_row}");
+    assert!(
+        lead_row["work"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(STALL_REASON)),
+        "room agents work must include EndFailedTurn reason: {lead_row}"
+    );
+
+    // 2. `chariox.list_session_agents` must preserve `failure_reason` on the compact row.
+    let child_token = team
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&team.child_run)
+        .unwrap()
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_owned();
+    let list_result = team
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &child_token,
+            "chariox.list_session_agents",
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    assert!(list_result.ok, "{:?}", list_result.payload);
+    let listed_lead = list_result.payload["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == team.parent)
+        .expect("lead in list_session_agents");
+    assert_eq!(listed_lead["state"], "error", "{listed_lead}");
+    assert!(
+        listed_lead["failure_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(STALL_REASON)),
+        "list_session_agents must include failure_reason: {listed_lead}"
+    );
+
+    // 3. `chariox.get_session_agent` must still return `failure_reason` even when in-memory
+    //    `completed_git_turn_snapshots` has no entry (e.g. missing git snapshot or post-restart).
+    team.runtime
+        .owned
+        .completed_git_turn_snapshots
+        .clear_for_test();
+    let get_result = team
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &child_token,
+            "chariox.get_session_agent",
+            serde_json::json!({"agent": team.parent}),
+        )
+        .await
+        .unwrap();
+    assert!(get_result.ok, "{:?}", get_result.payload);
+    let agent = &get_result.payload["agent"];
+    assert_eq!(agent["state"], "error", "{agent}");
+    assert!(
+        agent["failure_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(STALL_REASON)),
+        "get_session_agent must keep failure_reason without in-memory git snapshot: {agent}"
+    );
+    assert!(
+        agent["failure"]["outcome"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(STALL_REASON)),
+        "get_session_agent must keep failure.outcome.reason: {agent}"
+    );
+
+    // 4. `chariox.history.turn` on the failed turn with zero assistant output must return
+    //    `ok: true` with `outcome` and `failure_reason`.
+    let turn_result = team
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &child_token,
+            "chariox.history.turn",
+            serde_json::json!({
+                "agent_ref": team.parent,
+                "turn_ref": prompt,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        turn_result.ok,
+        "history.turn on a failed turn with no final message must succeed: {:?}",
+        turn_result.payload
+    );
+    assert!(
+        turn_result.payload["failure_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(STALL_REASON)),
+        "history.turn must include failure_reason: {}",
+        turn_result.payload
+    );
+    assert!(
+        turn_result.payload["outcome"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(STALL_REASON)),
+        "history.turn must include outcome.reason: {}",
+        turn_result.payload
+    );
+}
+
+#[tokio::test]
+async fn row1438_failed_turn_reason_redacts_registered_room_secrets_across_surfaces() {
+    let team = team_with("row1438-redaction", None, false).await;
+    let prompt = lead_turn_started_by_a_message(&team).await;
+    let secret = "row1438-synthetic-vault-secret-token";
+    team.runtime
+        .owned
+        .room_secret_observations
+        .register(&team.room, secret)
+        .unwrap();
+
+    let reason = format!("{STALL_REASON} ({secret})");
+    let outcome =
+        crate::provider::TurnOutcome::new(crate::provider::TurnOutcomeKind::Other, true, &reason);
+    fail_turn(&team.runtime, &team.room, &team.parent, &prompt, outcome).await;
+
+    let listed = team
+        .runtime
+        .owner_room_agents(&team.child, &team.room)
+        .expect("owner_room_agents succeeds");
+    assert!(!listed.to_string().contains(secret), "{listed}");
+
+    let child_token = team
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&team.child_run)
+        .unwrap()
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_owned();
+    for (tool, args) in [
+        ("chariox.list_session_agents", serde_json::json!({})),
+        (
+            "chariox.get_session_agent",
+            serde_json::json!({"agent": team.parent}),
+        ),
+        (
+            "chariox.history.turn",
+            serde_json::json!({"agent_ref": team.parent, "turn_ref": prompt}),
+        ),
+    ] {
+        let result = team
+            .runtime
+            .dispatch_authenticated_runtime_tool_call(&child_token, tool, args)
+            .await
+            .unwrap();
+        assert!(result.ok, "{tool}: {:?}", result.payload);
+        assert!(
+            !result.payload.to_string().contains(secret),
+            "{tool} leaked secret: {}",
+            result.payload
+        );
+    }
+}
+
+#[tokio::test]
+async fn row1438_failed_inbox_turn_counts_between_visible_turns() {
+    let team = team_with("row1438-offset", None, false).await;
+    let room = team
+        .runtime
+        .owned
+        .session_store
+        .get_session(&team.room)
+        .unwrap();
+    let append_visible = |id: &str| {
+        team.runtime
+            .owned
+            .operational_history_store
+            .append_operational_event(
+                crate::history::HistoryEventKind::ProviderOutput,
+                Some(crate::history::HistoryEventRole::Assistant),
+                Some(format!("Visible answer {id}")),
+                Default::default(),
+                crate::history::HistoryEventTurnContext {
+                    session_id: Some(team.room.clone()),
+                    agent_id: Some(team.parent.clone()),
+                    prompt_id: Some(id.into()),
+                    turn_id: Some(format!("native-{id}")),
+                    public_history_owner_user_id: Some(room.owner_user_id().into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    append_visible("turn-a");
+    let prompt = lead_turn_started_by_a_message(&team).await;
+    fail_turn(&team.runtime, &team.room, &team.parent, &prompt, stall()).await;
+    let token = team
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&team.child_run)
+        .unwrap()
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_owned();
+    for later in [false, true] {
+        if later {
+            append_visible("turn-c");
+        }
+        let offset = usize::from(later);
+        for (reference, back, expected) in [
+            (None, 0, later.then_some("turn-c")),
+            (None, offset, None),
+            (Some(prompt.as_str()), 0, None),
+            (None, offset + 1, Some("turn-a")),
+            (Some("native-turn-a"), 0, Some("turn-a")),
+        ] {
+            let result = team
+                .runtime
+                .dispatch_authenticated_runtime_tool_call(
+                    &token,
+                    "chariox.history.turn",
+                    serde_json::json!({
+                        "agent_ref":team.parent, "turn_ref":reference, "turns_back":back,
+                    }),
+                )
+                .await
+                .unwrap();
+            let payload = result.payload;
+            assert!(result.ok, "{payload}");
+            if let Some(id) = expected {
+                assert_eq!(payload["events"][0]["turn_id"], id, "{payload}");
+                assert!(payload.get("failure_reason").is_none(), "{payload}");
+            } else {
+                assert_eq!(payload["events"], serde_json::json!([]), "{payload}");
+                assert!(
+                    payload["failure_reason"]
+                        .as_str()
+                        .is_some_and(|s| s.contains(STALL_REASON)),
+                    "{payload}"
+                );
+            }
+        }
+    }
+}

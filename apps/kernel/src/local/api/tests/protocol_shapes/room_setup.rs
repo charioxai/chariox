@@ -126,3 +126,64 @@ fn room_setup_requests_and_responses_wire_shape() {
     });
     assert_eq!(updated["RoomSetupUpdated"]["session"], json(&session));
 }
+
+#[test]
+fn create_session_no_default_agent_wire_shape() {
+    let plain = crate::session::CreateSessionRequest::new("/work/app", "/work/app");
+    assert!(json(&plain).get("no_default_agent").is_none());
+    let plain_decoded: crate::session::CreateSessionRequest =
+        serde_json::from_value(json(&plain)).unwrap();
+    assert!(!plain_decoded.no_default_agent);
+
+    let request = LocalDaemonRequest::CreateSession(
+        crate::session::CreateSessionRequest::new("/work/app", "/work/app")
+            .with_no_default_agent(true),
+    );
+    let encoded = json(&request);
+    assert_eq!(
+        encoded.pointer("/CreateSession/no_default_agent"),
+        Some(&serde_json::json!(true))
+    );
+    let decoded: LocalDaemonRequest = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, request);
+
+    let session = crate::session::RuntimeSession::new(
+        "s-no-default",
+        crate::session::ProjectId::test(),
+        None,
+        "/w",
+        "/w",
+        "m",
+        "k",
+    );
+    let without_agent = LocalDaemonResponse::SessionCreated {
+        session: session.clone(),
+        agent: None,
+        event_subscription_error: None,
+    };
+    let without_agent_json = json(&without_agent);
+    assert!(without_agent_json["SessionCreated"].get("agent").is_none());
+    let decoded_without: LocalDaemonResponse = serde_json::from_value(without_agent_json).unwrap();
+    assert_eq!(decoded_without, without_agent);
+
+    let agent = crate::agent::AgentInstance::new(
+        "agent-1",
+        "agent-ref-1",
+        "s-no-default",
+        Some("agent-1".into()),
+        "dev-stub",
+        None,
+        None,
+        None,
+        crate::agent::GridPosition::new(0, 0, 1, 1),
+    );
+    let with_agent = LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(agent.clone()),
+        event_subscription_error: None,
+    };
+    let with_agent_json = json(&with_agent);
+    assert_eq!(with_agent_json["SessionCreated"]["agent"], json(&agent));
+    let decoded_with: LocalDaemonResponse = serde_json::from_value(with_agent_json).unwrap();
+    assert_eq!(decoded_with, with_agent);
+}

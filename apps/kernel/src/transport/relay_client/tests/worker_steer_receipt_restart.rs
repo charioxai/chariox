@@ -245,6 +245,31 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
     );
     let worker_provider_run_id = accepted.worker_provider_run_id.clone();
 
+    // The worker takes a steer only into a running turn; the receipt is active earlier.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            {
+                let mut worker = app_worker.lock().await;
+                let leased = RemoteLeaseRuntime::new(&mut worker)
+                    .leased_agent_snapshot_for_test(&leased_agent.id)
+                    .expect("the worker runs the leased agent");
+                if worker
+                    .prompt_owner_active_prompt_for_agent(
+                        &leased.backing_session_id,
+                        &leased.backing_agent_id,
+                    )
+                    .expect("worker active prompt should load")
+                    .is_some_and(|prompt| prompt.status() == crate::session::PromptStatus::Running)
+                {
+                    break;
+                }
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the worker's turn should be running before it is steered");
+
     let steer_id = "home-queued-steer-before-worker-restart";
     state_worker
         .write()
@@ -419,8 +444,10 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
         "old worker registration must be gone before restoring its state"
     );
 
+    // In a real restart the old process and its state lock are gone together; here the old
+    // worker's last background tasks may hold the lock a moment longer.
     let restarted_worker = Arc::new(Mutex::new(
-        DaemonApp::bootstrap(worker_config.clone()).expect("worker should restore same state"),
+        crate::test_support::bootstrap_after_test_owner_exit(worker_config.clone()).await,
     ));
     let restarted_state = restarted_worker.lock().await.relay_client_state();
     let (shutdown_restarted_tx, shutdown_restarted_rx) = watch::channel(false);

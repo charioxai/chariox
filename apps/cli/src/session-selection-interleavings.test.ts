@@ -177,7 +177,7 @@ test("MP-08 / MP-10 OWNER-24 a lookup of the attached session cannot reopen it o
   assert.ok(paths > 20, `explored ${paths} paths`)
 })
 
-test("MP-08 / MP-10 OWNER-24 selections from the waiting room show their own placeholder", async t => {
+test("MP-08 / MP-10 OWNER-24 selections from the Room list show their own placeholder", async t => {
   const paths = await explore(["session-b", "session-c"], 2, false)
   t.diagnostic(`explored ${paths} paths`)
   assert.ok(paths > 20, `explored ${paths} paths`)

@@ -85,3 +85,38 @@ test("DEV inspector consumes release and repeat events without refreshing, scrol
   assert.equal(prevented, 11)
   assert.equal(stopped, 11)
 })
+
+test("DEV inspector ignores stale refresh failures after close or Room switch and rejects null responses cleanly", async () => {
+  const notices: string[] = []
+  let hidden = 0
+  let session = "room-1"
+  let rejectRefresh!: (error: Error) => void
+  let call = 0
+  const client = {
+    send: async () => {
+      call += 1
+      if (call === 1) return { AppViewInspected: view }
+      if (call === 2) return new Promise((_, reject) => { rejectRefresh = reject })
+      return null
+    },
+  }
+  const controller = createAppActionsController({
+    client: () => client, session: () => session,
+    show: () => {}, hide: () => { hidden += 1 }, scroll: () => {},
+    notify: message => notices.push(message),
+  })
+  await controller.handle(["actions", "toggle"])
+  // Modified keys must not trigger plain close/refresh shortcuts.
+  controller.handleKey({ name: "a", ctrl: true })
+  assert.equal(controller.ownsInput(), true)
+  controller.handleKey({ name: "r" })
+  controller.handleKey({ name: "escape" })
+  assert.equal(hidden, 1)
+  rejectRefresh(new Error("late failure"))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(hidden, 1)
+  assert.deepEqual(notices, [])
+
+  session = "room-2"
+  await assert.rejects(controller.handle(["actions", "toggle"]), /did not return an App view inspection/)
+})

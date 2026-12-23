@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-11: direct loopback admission over real sockets and real dispatch.
 
 use super::super::daemon_requests::{handle_daemon_request, RelayRequestOutcome};
@@ -71,7 +73,7 @@ impl Browser {
 
 pub(super) struct Kernel {
     pub(super) direct: Arc<LocalBrowserDirect>,
-    projection: crate::runtime::projection::DaemonConfigProjectionStore,
+    pub(super) projection: crate::runtime::projection::DaemonConfigProjectionStore,
     daemon_id: String,
     daemon_public_key: String,
     _shutdown: watch::Sender<bool>,
@@ -90,12 +92,33 @@ impl Kernel {
         self.direct.refresh_authority();
     }
 
+    pub(super) fn update_config(&self, change: impl FnOnce(&mut DaemonConfig)) {
+        let mut config = self.projection.snapshot();
+        change(&mut config);
+        self.projection.update(config);
+        self.direct.refresh_authority();
+    }
+
     pub(super) fn configure_self_hosted_relay(&self) {
         let mut config = self.projection.snapshot();
         config.cloud_relay = None;
         config.relay_url = Some("ws://127.0.0.1:1/relay".into());
         self.projection.update(config);
         self.direct.refresh_authority();
+    }
+
+    /// Links an account whose relay is `relay_url`; `removed`: the account removed this kernel.
+    pub(super) fn link_account_relay(&self, relay_url: &str, removed: bool) {
+        let mut config = self.projection.snapshot();
+        config.relay_url = None;
+        config.cloud_relay = Some(PersistedCloudRelayProfile {
+            relay_url: relay_url.into(),
+            user_id: "owner".into(),
+            realm_id: "realm".into(),
+            kernel_removal_pending: removed,
+            ..Default::default()
+        });
+        self.projection.update(config);
     }
 
     /// `paired_at_start: false` pairs only after the carrier exists, as when a
@@ -117,9 +140,17 @@ impl Kernel {
         )
     }
 
+    /// A kernel no account was ever linked to, started with this Cloud address.
+    pub(super) fn never_linked(cloud_sign_in_origin: String) -> Self {
+        let mut config = DaemonConfig::for_tests();
+        config.cloud_sign_in_origin = Some(cloud_sign_in_origin);
+        let rtc = rtc::RtcEndpoint::new(Some(0), Arc::new(rtc::host_addresses));
+        Self::start(config, Some(0), rtc)
+    }
+
     fn build_with_rtc(paired_at_start: bool, port: Option<u16>, rtc: rtc::RtcEndpoint) -> Self {
         let mut config = DaemonConfig::for_tests();
-        config.cloud_relay = Some(PersistedCloudRelayProfile {
+        let profile = PersistedCloudRelayProfile {
             kernel_credential: None,
             kernel_id: None,
             kernel_public_key_thumbprint: None,
@@ -140,17 +171,26 @@ impl Kernel {
             kernel_unlinked: false,
             kernel_removal_pending: false,
             token_expires_at_ms: None,
-        });
+            direct_lease_public_key: None,
+        };
+        if paired_at_start {
+            config.cloud_relay = Some(profile);
+            return Self::start(config, port, rtc);
+        }
+        let kernel = Self::start(config, port, rtc);
+        let mut paired = kernel.projection.snapshot();
+        paired.cloud_relay = Some(profile);
+        kernel.projection.update(paired);
+        kernel
+    }
+
+    fn start(config: DaemonConfig, port: Option<u16>, rtc: rtc::RtcEndpoint) -> Self {
         let scratch = Scratch(
             std::path::PathBuf::from(config.user_config.state.path.as_ref().unwrap())
                 .parent()
                 .unwrap()
                 .to_path_buf(),
         );
-        let profile = config.cloud_relay.clone();
-        if !paired_at_start {
-            config.cloud_relay = None;
-        }
         let daemon_id = config.daemon_id.clone();
         let daemon_public_key = config.relay_public_key.clone();
         let app = DaemonApp::bootstrap(config).unwrap();
@@ -169,11 +209,6 @@ impl Kernel {
             port,
             rtc,
         );
-        if !paired_at_start {
-            let mut paired = projection.snapshot();
-            paired.cloud_relay = profile;
-            projection.update(paired);
-        }
         Self {
             direct,
             projection,
@@ -310,6 +345,17 @@ async fn connect(
     )
     .await;
     let verdict = next_json(&mut socket).await;
+    if verdict["kind"] == "local_connected" {
+        assert!(
+            kernel
+                .direct
+                .leases
+                .lock()
+                .unwrap()
+                .contains_key(&grant.grant),
+            "connected was acknowledged before the lease became renewable"
+        );
+    }
     (socket, verdict)
 }
 
@@ -774,6 +820,7 @@ fn mp11_authority_tracks_pairing_origin_and_kernel_key() {
         kernel_unlinked: false,
         kernel_removal_pending: false,
         token_expires_at_ms: None,
+        direct_lease_public_key: None,
     });
     let paired = current_authority(&config).unwrap();
     assert_eq!(paired.origin, ORIGIN);
@@ -795,7 +842,7 @@ fn mp11_authority_tracks_pairing_origin_and_kernel_key() {
 }
 
 #[test]
-fn mp08_mp11_local_browser_wire_is_bound_to_protocol473() {
+fn local_browser_wire_includes_direct_renewal() {
     use sha2::{Digest, Sha256};
     assert_eq!(
         crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
@@ -829,6 +876,7 @@ fn mp08_mp11_local_browser_wire_is_bound_to_protocol473() {
     )
     .is_err());
     let wire = serde_json::json!({
+        "local_protocol": crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
         "path": LOCAL_BROWSER_PATH,
         "default_port": configured_port(None),
         "request": {"local_browser_connect": {}},
@@ -836,6 +884,10 @@ fn mp08_mp11_local_browser_wire_is_bound_to_protocol473() {
         "terminal_renew_request": {"local_terminal_renew": {"grant": "grant", "sequence": 1}},
         "terminal_response": ["LocalTerminalConnectIssued", "endpoint", "grant", "kernel_id", "endpoint_epoch", "expires_at_ms", "expires_in_ms", "paired_origin"],
         "terminal_renew_response": ["LocalTerminalLeaseRenewed", "expires_at_ms", "expires_in_ms", "next_sequence"],
+        "direct_renew_request": {"kind": "direct_renew", "sequence": 1, "proof": "signed"},
+        "direct_renew_response": ["direct_renewed", "next_sequence", "expires_at_ms", "expires_in_ms"],
+        "direct_lease_ms": 300_000,
+        "screen_signal": {"path": signal::PATH, "request": ["screen_offer_v1", "target", "admission", "ice", "offer"], "ice": ["host", "stun", "turn"], "response": ["screen_answer_v1", "offer_nonce", "LocalBrowserConnectIssued"]},
         "renew_request": {"local_browser_renew": {"grant": "grant", "sequence": 1}},
         "renew_response": ["LocalBrowserLeaseRenewed", "expires_at_ms", "expires_in_ms", "next_sequence"],
         "lease_ms": GRANT_TTL_MS,
@@ -847,7 +899,7 @@ fn mp08_mp11_local_browser_wire_is_bound_to_protocol473() {
     });
     assert_eq!(
         format!("{:x}", Sha256::digest(serde_json::to_vec(&wire).unwrap())),
-        "a7aa8101f39b0aa2f17c80e6e9a5c03692b206453bdf5460e13874ea6bb6fe7a"
+        "1c0a6bf943781b018ed95d8af880523b5cddbaf997c691c957fd6770aa007563"
     );
 }
 
@@ -924,19 +976,6 @@ fn mp11_renewal_requires_relay_live_same_key_user_and_one_use_sequence() {
         );
         let (mut socket, verdict) = connect(&kernel, &browser, &grant).await;
         assert_eq!(verdict["kind"], "local_connected");
-        // Wait for the session's lease registration.
-        for _ in 0..100 {
-            if kernel
-                .direct
-                .leases
-                .lock()
-                .unwrap()
-                .contains_key(&grant.grant)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
         assert!(
             renew(&kernel, &browser, browser.identity(), &grant, 1, false)
                 .await
@@ -1029,18 +1068,6 @@ fn mp08_mp11_renewal_with_a_new_cloud_subject_keeps_the_session_caller() {
         let grant = kernel.mint(&browser, browser.identity()).await.unwrap();
         let (_socket, verdict) = connect(&kernel, &browser, &grant).await;
         assert_eq!(verdict["kind"], "local_connected");
-        for _ in 0..100 {
-            if kernel
-                .direct
-                .leases
-                .lock()
-                .unwrap()
-                .contains_key(&grant.grant)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
         let mut renewed = browser.identity();
         renewed.subject = "browser:user-1:next-lease-token".into();
         renewed.expires_at_ms = crate::session::unix_epoch_ms() + 20_000;
@@ -1077,18 +1104,6 @@ fn mp11_relay_renewal_extends_the_socket_only_to_short_identity_expiry() {
             .expires_at_ms = crate::session::unix_epoch_ms() + 300;
         let (mut socket, verdict) = connect(&kernel, &browser, &grant).await;
         assert_eq!(verdict["kind"], "local_connected");
-        for _ in 0..100 {
-            if kernel
-                .direct
-                .leases
-                .lock()
-                .unwrap()
-                .contains_key(&grant.grant)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
         let mut short = browser.identity();
         short.expires_at_ms = crate::session::unix_epoch_ms() + 900;
         assert!(renew(&kernel, &browser, short.clone(), &grant, 1, true)
@@ -1128,22 +1143,35 @@ fn mp11_relay_renewal_extends_the_socket_only_to_short_identity_expiry() {
     });
 }
 
-/// Redeems a grant over its loopback endpoint and waits until the kernel holds its lease: only a redeemed grant renews.
-async fn redeemed(kernel: &Kernel, browser: &Browser, grant: &Grant) -> ClientSocket {
-    let (socket, verdict) = connect(kernel, browser, grant).await;
-    assert_eq!(verdict["kind"], "local_connected");
-    for _ in 0..100 {
-        if kernel
+#[test]
+fn abandoning_admission_retires_the_lease_before_session_start() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        let browser = Browser::new();
+        let grant = kernel.mint(&browser, browser.identity()).await.unwrap();
+        let identity = browser.identity();
+        let proof = identity.public_key_thumbprint.as_deref().unwrap();
+        let redeemed = kernel.direct.redeem_grant(&grant.grant, proof).unwrap();
+        let active = kernel.direct.activate_lease(redeemed);
+        assert!(kernel
             .direct
             .leases
             .lock()
             .unwrap()
-            .contains_key(&grant.grant)
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+            .contains_key(&grant.grant));
+        drop(active);
+        assert!(kernel
+            .direct
+            .renew_lease(&identity, &grant.grant, 1)
+            .is_err());
+        assert!(kernel.direct.redeem_grant(&grant.grant, proof).is_err());
+    });
+}
+
+/// Only a grant redeemed over its loopback endpoint can renew.
+async fn redeemed(kernel: &Kernel, browser: &Browser, grant: &Grant) -> ClientSocket {
+    let (socket, verdict) = connect(kernel, browser, grant).await;
+    assert_eq!(verdict["kind"], "local_connected");
     socket
 }
 
@@ -1165,20 +1193,7 @@ fn renewed_lease(browser: &Browser, outcome: RelayRequestOutcome) -> serde_json:
 
 async fn admitted_lease(kernel: &Kernel, browser: &Browser) -> (ClientSocket, Grant) {
     let grant = kernel.mint(browser, browser.identity()).await.unwrap();
-    let (socket, verdict) = connect(kernel, browser, &grant).await;
-    assert_eq!(verdict["kind"], "local_connected");
-    for _ in 0..100 {
-        if kernel
-            .direct
-            .leases
-            .lock()
-            .unwrap()
-            .contains_key(&grant.grant)
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    let socket = redeemed(kernel, browser, &grant).await;
     (socket, grant)
 }
 
@@ -1552,7 +1567,7 @@ fn every_retry_of_a_pending_command_is_answered_when_it_finishes() {
 
 // MP-08/MP-11: an ordinary paired CLI identity may outlive its explicit
 // terminal lease. Only authenticated relay renewal extends that short lease.
-async fn terminal_request(
+pub(super) async fn terminal_request(
     kernel: &Kernel,
     terminal: &Browser,
     identity: RelayCallerIdentity,
@@ -2077,7 +2092,7 @@ fn mp08_local_browser_expires_in_1014_snapshot_and_hash() {
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "69f945171b51f232d0563fd2a6fe3b9b7eff39f829f26bc343e59ee63046a8f7"
+        "c4ab4fbb199b28a78ca68f0cb1976d24f0f99302edb8809be1f88ba3a5bd38d2"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(
@@ -2833,4 +2848,115 @@ fn mp11_one_sessions_ending_does_not_cancel_the_mutations_another_session_queued
             "B's queued mutation was cancelled by A's session ending ({closed})"
         );
     });
+}
+
+#[test]
+fn direct_renew_uses_the_open_screen_and_rechecks_its_authority() {
+    crate::test_support::isolated_env_test!();
+    large_stack(async {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let key = SigningKey::from_bytes(&rand::random());
+        let other = SigningKey::from_bytes(&rand::random());
+        // This test runs in its own process.
+        unsafe {
+            std::env::set_var(
+                "CHARIOX_DIRECT_LEASE_PUBLIC_KEY",
+                URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes()),
+            )
+        };
+        let kernel = Kernel::new();
+        // The key pinned on the machine wins over the one Cloud sent.
+        let mut config = kernel.projection.snapshot();
+        config.cloud_relay.as_mut().unwrap().direct_lease_public_key =
+            Some(URL_SAFE_NO_PAD.encode(other.verifying_key().as_bytes()));
+        kernel.projection.update(config);
+        let browser = Browser::new();
+        let identity = browser.identity();
+        let now = crate::session::unix_epoch_ms();
+        let scope = serde_json::json!({
+            "account_id": "account-1", "realm_id": identity.realm_id,
+            "user_id": identity.user_id, "subject": identity.subject,
+            "target_id": kernel.daemon_id, "public_key_thumbprint": identity.public_key_thumbprint,
+            "token_id": "renewal", "issued_at_ms": now, "expires_at_ms": now + 300_000,
+        });
+        let sign = |key: &SigningKey, scope: &serde_json::Value| {
+            let encoded = URL_SAFE_NO_PAD.encode(scope.to_string());
+            let signature = key.sign(format!("chariox-direct-lease-v1.{encoded}").as_bytes());
+            serde_json::json!({
+                "kind": "direct_renew", "sequence": 1,
+                "proof": format!("{encoded}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes())),
+            })
+        };
+        let grant = kernel.mint(&browser, identity.clone()).await.unwrap();
+        let (mut socket, verdict) = connect(&kernel, &browser, &grant).await;
+        assert_eq!(verdict["kind"], "local_connected");
+        let request = sign(&key, &scope);
+        send_json(&mut socket, request.clone()).await;
+        let reply = next_json(&mut socket).await;
+        assert_eq!(reply["kind"], "direct_renewed");
+        assert_eq!(reply["next_sequence"], 2);
+        assert_eq!(reply["expires_at_ms"], now + 300_000);
+        send_json(&mut socket, request.clone()).await;
+        assert_eq!(next_json(&mut socket).await["kind"], "close");
+
+        let mut refused = vec![sign(&other, &scope)];
+        for field in [
+            "account_id",
+            "realm_id",
+            "user_id",
+            "subject",
+            "target_id",
+            "public_key_thumbprint",
+        ] {
+            let mut foreign = scope.clone();
+            foreign[field] = "different".into();
+            refused.push(sign(&key, &foreign));
+        }
+        for issued in [now - 301_000, now + 60_000] {
+            let mut invalid = scope.clone();
+            invalid["issued_at_ms"] = issued.into();
+            invalid["expires_at_ms"] = (issued + 300_000).into();
+            refused.push(sign(&key, &invalid));
+        }
+        for invalid in refused {
+            let grant = kernel.mint(&browser, browser.identity()).await.unwrap();
+            let (mut socket, verdict) = connect(&kernel, &browser, &grant).await;
+            assert_eq!(verdict["kind"], "local_connected");
+            send_json(&mut socket, invalid).await;
+            assert_eq!(next_json(&mut socket).await["kind"], "close");
+        }
+
+        let grant = kernel.mint(&browser, browser.identity()).await.unwrap();
+        let (mut socket, _) = connect(&kernel, &browser, &grant).await;
+        send_json(&mut socket, request).await;
+        assert_eq!(next_json(&mut socket).await["kind"], "direct_renewed");
+        let mut revoked = kernel.projection.snapshot();
+        revoked.cloud_relay.as_mut().unwrap().kernel_removal_pending = true;
+        kernel.projection.update(revoked);
+        assert_eq!(
+            next_json(&mut socket).await["reason"],
+            "local browser authority revoked"
+        );
+    });
+}
+
+mod screen_signal;
+
+#[test]
+fn local_browser_revocation_uses_config_watch_without_250ms_poll() {
+    let source = std::fs::read_to_string(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/transport/relay_client/local_browser.rs"),
+    )
+    .expect("local_browser.rs should be readable");
+    assert!(
+        !source.contains("AUTHORITY_POLL_INTERVAL"),
+        "local_browser must rely on the config update observer instead of polling every 250 ms"
+    );
+    assert!(
+        source.contains("observe_relay_config_updates"),
+        "local_browser must stay subscribed to config updates for immediate revocation"
+    );
 }

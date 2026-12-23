@@ -97,13 +97,19 @@ function invocationArtifacts(input: unknown): unknown[] {
   return Array.isArray(artifacts) ? artifacts : []
 }
 
+function normalizePollMs(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
+    ? Math.min(value, 60_000)
+    : 500
+}
+
 async function waitForWorkflowRun(
   client: LocalIpcClient,
   publication: WorkflowPublicationConfig,
   workflowRunId: string,
 ) {
   const timeoutMs = publicationWaitTimeoutMs(publication)
-  const pollMs = publication.poll_ms ?? 500
+  const pollMs = normalizePollMs(publication.poll_ms)
   const deadline = Date.now() + timeoutMs
   let latest: WorkflowRun | null = null
   while (Date.now() < deadline) {

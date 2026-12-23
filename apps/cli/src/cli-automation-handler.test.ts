@@ -4,7 +4,7 @@ import test from "node:test"
 import { createCliAutomationActionHandler } from "./cli-automation-handler.js"
 import type { QueuedPromptStripItem } from "@chariox/kernel-client/queued-prompt-strip-state"
 import type { AgentInstance, CliOptions, ExternalProviderSessionRecord, RuntimeSession } from "./cli-types.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 import type { WorkspaceScreenMode } from "./workspace-screen.js"
 
 test("automation action handler switches attached workspace screens through app deps", async () => {
@@ -270,7 +270,7 @@ test("automation action handler activates waiting room when already detached", a
 })
 
 test("automation action handler activates a selected unattached agent", async () => {
-  let startState: WaitingRoomState = waitingRoomFixture()
+  let startState: RoomListState = waitingRoomFixture()
   let activated = false
   const handler = createCliAutomationActionHandler({
     ...baseDeps(),
@@ -305,7 +305,7 @@ test("automation action handler activates a selected unattached agent", async ()
 })
 
 test("automation action handler indexes unattached agents in shared projected order", async () => {
-  let startState: WaitingRoomState = waitingRoomFixture()
+  let startState: RoomListState = waitingRoomFixture()
   let activated = false
   const handler = createCliAutomationActionHandler({
     ...baseDeps(),
@@ -340,7 +340,7 @@ test("automation action handler indexes unattached agents in shared projected or
 })
 
 test("automation action handler clamps stale unattached agent indexes", async () => {
-  let startState: WaitingRoomState = waitingRoomFixture()
+  let startState: RoomListState = waitingRoomFixture()
   let activated = false
   const handler = createCliAutomationActionHandler({
     ...baseDeps(),
@@ -375,7 +375,7 @@ test("automation action handler clamps stale unattached agent indexes", async ()
 })
 
 test("automation action handler sets waiting room launch placement", async () => {
-  let startState: WaitingRoomState = waitingRoomFixture()
+  let startState: RoomListState = waitingRoomFixture()
   const handler = createCliAutomationActionHandler({
     ...baseDeps(),
     startState: () => startState,
@@ -409,7 +409,7 @@ test("automation action handler sets waiting room launch placement", async () =>
 })
 
 test("automation action handler sets waiting room project launch selection", async () => {
-  let startState: WaitingRoomState = waitingRoomFixture()
+  let startState: RoomListState = waitingRoomFixture()
   const handler = createCliAutomationActionHandler({
     ...baseDeps(),
     startState: () => startState,
@@ -437,7 +437,7 @@ test("automation action handler sets waiting room project launch selection", asy
 })
 
 test("automation action handler drives project selection and lifecycle through TUI controllers", async () => {
-  let startState: WaitingRoomState = waitingRoomFixture()
+  let startState: RoomListState = waitingRoomFixture()
   const lifecycle: string[] = []
   const handler = createCliAutomationActionHandler({
     ...baseDeps(),
@@ -477,8 +477,8 @@ test("automation action handler drives project selection and lifecycle through T
 })
 
 test("automation exposes an archived project before resolving its lifecycle index", async () => {
-  let startState: WaitingRoomState = waitingRoomFixture()
-  const lifecycleStates: WaitingRoomState[] = []
+  let startState: RoomListState = waitingRoomFixture()
+  const lifecycleStates: RoomListState[] = []
   const projects = [
     {
       id: "project-active",
@@ -761,7 +761,7 @@ function externalSession(
   }
 }
 
-function waitingRoomFixture(): WaitingRoomState {
+function waitingRoomFixture(): RoomListState {
   return {
     focus: "new",
     sessionIndex: 0,

@@ -11,11 +11,16 @@ import {
   personDocAssetHashes,
   personDocHash,
   personDocPositionBetween,
+  readPersonAssetChunk,
+  readPersonAssetWritten,
+  readPersonDocResource,
+  readPersonDocSynced,
   resolvePersonDoc,
   validatePersonDocEntry,
   type PersonDocEntry,
   type PersonDocStamp,
 } from "./index.js"
+import { isPersonDocStamp } from "./person-doc-stamp.js"
 
 interface Vectors {
   readonly clock: readonly {
@@ -56,6 +61,39 @@ test("person doc clock never goes backwards and passes every stamp it observes",
       clock = next
     })
   }
+  const base: PersonDocStamp = { ms: 100, n: 2, r: "0123456789abcdef" }
+  const remote: PersonDocStamp = { ms: 100, n: 5, r: "fedcba9876543210" }
+  for (const badNow of [Number.NaN, Number.POSITIVE_INFINITY, -50, 105.7]) {
+    const next = nextPersonDocStamp(base, badNow)
+    assert.ok(isPersonDocStamp(next))
+    assert.ok(comparePersonDocStamps(next, base) > 0)
+    const obs = observePersonDocStamp(base, remote, badNow)
+    assert.ok(isPersonDocStamp(obs))
+    assert.ok(comparePersonDocStamps(obs, remote) > 0)
+  }
+})
+
+test("person doc clock normalizes fractional and non-finite wall times and readers reject array or out-of-bounds payloads", () => {
+  const clock: PersonDocStamp = { ms: 1000, n: 2, r: "0123456789abcdef" }
+  const remote: PersonDocStamp = { ms: 1050, n: 1, r: "fedcba9876543210" }
+
+  const fractional = nextPersonDocStamp(clock, 1200.9)
+  assert.deepEqual(fractional, { ms: 1200, n: 0, r: clock.r })
+  assert.equal(isPersonDocStamp(fractional), true)
+
+  const nanObserved = observePersonDocStamp(clock, remote, Number.NaN)
+  assert.deepEqual(nanObserved, { ms: 1050, n: 2, r: clock.r })
+  assert.equal(isPersonDocStamp(nanObserved), true)
+
+  assert.throws(() => readPersonDocResource([]), /person_doc resource is an object/)
+  assert.throws(() => readPersonDocResource({ sequence: 1, preview: [] }), /person_doc\.preview is an object or null/)
+  assert.throws(() => readPersonDocSynced([]), /PersonDocSynced is an object/)
+  assert.throws(() => readPersonAssetChunk([]), /PersonAssetChunk is an object/)
+  assert.throws(() => readPersonAssetWritten([]), /PersonAssetWritten is an object/)
+  assert.throws(
+    () => readPersonAssetChunk({ sha256: "a".repeat(64), offset: 12, size: 10, data_base64: "", eof: true }),
+    /PersonAssetChunk has offset/,
+  )
 })
 
 test("person doc dock positions fall strictly between their neighbours", () => {

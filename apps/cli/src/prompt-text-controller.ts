@@ -26,14 +26,14 @@ export function createPromptTextController(
   options: PromptTextControllerOptions,
 ): PromptTextController {
   let snapshot = options.initialText
-  let muting = false
+  let mutingDepth = 0
 
   const withMutedMutation = (mutate: () => void) => {
-    muting = true
+    mutingDepth += 1
     try {
       mutate()
     } finally {
-      muting = false
+      mutingDepth = Math.max(0, mutingDepth - 1)
     }
   }
 
@@ -63,7 +63,7 @@ export function createPromptTextController(
       snapshot = text
     },
     isProgrammaticMutation() {
-      return muting
+      return mutingDepth > 0
     },
     syncSnapshot() {
       snapshot = options.getPromptInput()?.plainText ?? ""

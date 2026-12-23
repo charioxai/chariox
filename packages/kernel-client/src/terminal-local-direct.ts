@@ -165,9 +165,10 @@ export class TerminalLocalDirect {
     try {
       const { bodies: [body] } = await this.authorize([{ local_terminal_connect: {} }], expectedKey)
       const grant = body?.LocalTerminalConnectIssued as WsGrant | undefined
-      if (!grant || !endpointPattern.test(grant.endpoint) || Number(new URL(grant.endpoint).port) > 65535
-        || grant.kernel_id !== this.input.target.daemon_id || !grant.grant || !grant.endpoint_epoch
-        || grant.expires_at_ms <= Date.now() || grant.expires_at_ms > Date.now() + 40_000) throw Error("invalid terminal direct grant")
+      if (!grant || typeof grant.endpoint !== "string" || !endpointPattern.test(grant.endpoint) || Number(new URL(grant.endpoint).port) > 65535
+        || grant.kernel_id !== this.input.target.daemon_id || typeof grant.grant !== "string" || !grant.grant
+        || typeof grant.endpoint_epoch !== "string" || !grant.endpoint_epoch
+        || !isValidGrantExpiry(grant.expires_at_ms, Date.now())) throw Error("invalid terminal direct grant")
       validatePairedOrigin(grant.paired_origin)
       const socket = await this.proveWs(grant, expectedKey)
       if (this.closed || this.epoch !== epoch || !this.input.eligible()) { socket.terminate(); return null }
@@ -188,8 +189,9 @@ export class TerminalLocalDirect {
       this.lastRelayRttMs = rpcRttMs
       const grant = body?.LocalTerminalConnectIssued as RtcGrant | undefined
       if (!grant || typeof grant.answer !== "string" || !grant.answer
-        || grant.kernel_id !== this.input.target.daemon_id || !grant.grant || !grant.endpoint_epoch
-        || grant.expires_at_ms <= Date.now() || grant.expires_at_ms > Date.now() + 40_000) {
+        || grant.kernel_id !== this.input.target.daemon_id || typeof grant.grant !== "string" || !grant.grant
+        || typeof grant.endpoint_epoch !== "string" || !grant.endpoint_epoch
+        || !isValidGrantExpiry(grant.expires_at_ms, Date.now())) {
         throw Error("invalid terminal rtc grant")
       }
       validatePairedOrigin(grant.paired_origin)
@@ -296,10 +298,10 @@ export class TerminalLocalDirect {
       } })), leases[0]!.key)
       for (const [index, lease] of leases.entries()) {
         const reply = replies[index]?.LocalTerminalLeaseRenewed as { expires_at_ms?: number; next_sequence?: number } | undefined
-        if (lease.key !== leases[0]!.key || reply?.next_sequence !== attempts[index]! + 1
-          || !reply.expires_at_ms || reply.expires_at_ms <= Date.now()) {
+        const validExpiry = typeof reply?.expires_at_ms === "number" && Number.isFinite(reply.expires_at_ms) && reply.expires_at_ms > Date.now()
+        if (lease.key !== leases[0]!.key || reply?.next_sequence !== attempts[index]! + 1 || !validExpiry) {
           this.diagnose({ cause: "lease_response_refused", sequenceMatches: reply?.next_sequence === attempts[index]! + 1,
-            expired: !reply?.expires_at_ms || reply.expires_at_ms <= Date.now() })
+            expired: !validExpiry })
           lease.socket.terminate()
           continue
         }
@@ -400,7 +402,7 @@ export class TerminalLocalDirect {
       }
       if (frame.kind === "local_connected" && challenge !== null && frame.daemon_public_key === expectedKey) {
         const proof = JSON.parse(this.input.identity.decrypt(frame.proof as EncryptedRelayPayload, expectedKey))
-        if (proof.grant !== grant.grant || proof.challenge !== challenge) { reject(Error("terminal kernel proof mismatch")); return }
+        if (!isPlainRecord(proof) || proof.grant !== grant.grant || proof.challenge !== challenge) { reject(Error("terminal kernel proof mismatch")); return }
         resolve(socket); return
       }
       reject(Error("terminal direct proof refused"))
@@ -422,7 +424,9 @@ export class TerminalLocalDirect {
         try {
           const raw = String(data)
           if (raw.length > 16 * 1024) throw Error("oversized handshake frame")
-          const frame = JSON.parse(raw) as Record<string, unknown>
+          const parsed = JSON.parse(raw)
+          if (!isPlainRecord(parsed)) throw Error("invalid terminal direct handshake frame")
+          const frame = parsed
           if (frame.kind === "local_challenge" && challenge === null) {
             if (frame.kernel_id !== grant.kernel_id || frame.endpoint_epoch !== grant.endpoint_epoch || typeof frame.challenge !== "string") {
               finish(Error("terminal endpoint identity mismatch")); return
@@ -435,7 +439,7 @@ export class TerminalLocalDirect {
           }
           if (frame.kind === "local_connected" && challenge !== null && frame.daemon_public_key === expectedKey) {
             const proof = JSON.parse(this.input.identity.decrypt(frame.proof as EncryptedRelayPayload, expectedKey))
-            if (proof.grant !== grant.grant || proof.challenge !== challenge) {
+            if (!isPlainRecord(proof) || proof.grant !== grant.grant || proof.challenge !== challenge) {
               finish(Error("terminal kernel proof mismatch")); return
             }
             finish(null, socket)
@@ -472,8 +476,13 @@ export class TerminalLocalDirect {
       const timer = setTimeout(() => finish(Error("terminal authorization timed out")), 5_000)
       timer.unref()
       const onMessage = (data: WebSocket.RawData) => {
-        try { if (data.toString().length > 16 * 1024) throw Error("oversized authorization frame"); frame(socket, JSON.parse(String(data)), result => finish(null, result), error => finish(error)) }
-        catch { finish(Error("invalid terminal authorization frame")) }
+        try {
+          const text = data.toString()
+          if (text.length > 16 * 1024) throw Error("oversized authorization frame")
+          const parsed = JSON.parse(text)
+          if (!isPlainRecord(parsed)) throw Error("invalid terminal authorization frame")
+          frame(socket, parsed, result => finish(null, result), error => finish(error))
+        } catch { finish(Error("invalid terminal authorization frame")) }
       }
       const onError = () => finish(Error("terminal authorization unavailable"))
       const onClose = () => finish(Error("terminal authorization closed"))
@@ -493,9 +502,18 @@ export class TerminalLocalDirect {
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function isValidGrantExpiry(expiresAtMs: unknown, nowMs: number): boolean {
+  return typeof expiresAtMs === "number" && Number.isFinite(expiresAtMs) && expiresAtMs > nowMs && expiresAtMs <= nowMs + 40_000
+}
+
 function validatePairedOrigin(pairedOrigin: string): void {
+  if (typeof pairedOrigin !== "string") throw Error("invalid paired terminal Origin")
   const origin = new URL(pairedOrigin)
-  if (origin.origin !== pairedOrigin || (origin.protocol !== "https:"
+  if (origin.origin !== pairedOrigin || origin.username !== "" || origin.password !== "" || (origin.protocol !== "https:"
     && !(origin.protocol === "http:" && ["localhost", "127.0.0.1"].includes(origin.hostname)))) {
     throw Error("invalid paired terminal Origin")
   }

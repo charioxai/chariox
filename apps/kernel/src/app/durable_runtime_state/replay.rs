@@ -424,15 +424,27 @@ impl<'a> ReplayState<'a> {
                 if !self.session_belongs_to_current_kernel(&session) {
                     return Ok(());
                 }
-                let default_agent: AgentInstance = decode_durable_payload_field(
-                    event,
-                    "default_agent",
-                    "durable_state.restore_default_agent",
-                )?;
-                self.mark_agent_external_provider_sessions_attached(&default_agent);
+                let default_agent = if event
+                    .payload
+                    .get("default_agent")
+                    .is_some_and(|value| !value.is_null())
+                {
+                    Some(decode_durable_payload_field::<AgentInstance>(
+                        event,
+                        "default_agent",
+                        "durable_state.restore_default_agent",
+                    )?)
+                } else {
+                    None
+                };
+                if let Some(default_agent) = default_agent.as_ref() {
+                    self.mark_agent_external_provider_sessions_attached(default_agent);
+                }
                 self.prompt_state_owner.restore_session_state(&session);
                 let session = self.sessions.restore_session(session);
-                self.agents.restore_agent(default_agent);
+                if let Some(default_agent) = default_agent {
+                    self.agents.restore_agent(default_agent);
+                }
                 self.update_session_projection(session);
             }
             "session.activity.updated" => {

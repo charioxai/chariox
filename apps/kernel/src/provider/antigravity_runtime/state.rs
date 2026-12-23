@@ -15,16 +15,6 @@ use crate::usage_accounting::Usage as AccountingUsage;
 
 use super::process::{stop_child, AntigravityChild, AntigravityOutput};
 use super::steer_hooks::AntigravitySteerChannel;
-use super::watchdog::AntigravityTurnWatchdog;
-
-#[derive(Debug, Clone)]
-pub(super) struct ActiveAntigravityPromptRetry {
-    pub(super) prompt_blocks: Vec<Value>,
-    pub(super) session_append_context: String,
-    pub(super) session_append_hash: Option<String>,
-    pub(super) hidden_base: Option<String>,
-    pub(super) pending_hidden_base: Option<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AntigravityRunSelection {
@@ -49,6 +39,69 @@ pub(super) struct AntigravityToolCallMeta {
     /// while ACP never sent a terminal `tool_call_update` for this backgrounded tool.
     #[serde(default)]
     pub(super) superseded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum AntigravityTurnChunkStream {
+    Output,
+    Reasoning,
+    Other,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct AntigravityTurnSegments {
+    pub(super) output_segment: u64,
+    pub(super) reasoning_segment: u64,
+    pub(super) emitted_output: bool,
+    pub(super) emitted_reasoning: bool,
+    pub(super) last_stream: Option<AntigravityTurnChunkStream>,
+}
+
+impl AntigravityTurnSegments {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn next_output_merge_key(&mut self, provider_run_id: &str, turn_key: u64) -> String {
+        if self.emitted_output && self.last_stream != Some(AntigravityTurnChunkStream::Output) {
+            self.output_segment += 1;
+        }
+        self.emitted_output = true;
+        self.last_stream = Some(AntigravityTurnChunkStream::Output);
+        if self.output_segment == 0 {
+            format!("antigravity-output:{provider_run_id}:{turn_key}")
+        } else {
+            format!(
+                "antigravity-output:{provider_run_id}:{turn_key}:{}",
+                self.output_segment
+            )
+        }
+    }
+
+    pub(super) fn next_reasoning_merge_key(
+        &mut self,
+        provider_run_id: &str,
+        turn_key: u64,
+    ) -> String {
+        if self.emitted_reasoning && self.last_stream != Some(AntigravityTurnChunkStream::Reasoning)
+        {
+            self.reasoning_segment += 1;
+        }
+        self.emitted_reasoning = true;
+        self.last_stream = Some(AntigravityTurnChunkStream::Reasoning);
+        if self.reasoning_segment == 0 {
+            format!("antigravity-reasoning:{provider_run_id}:{turn_key}")
+        } else {
+            format!(
+                "antigravity-reasoning:{provider_run_id}:{turn_key}:{}",
+                self.reasoning_segment
+            )
+        }
+    }
+
+    pub(super) fn mark_interleaved_event(&mut self) {
+        self.last_stream = Some(AntigravityTurnChunkStream::Other);
+    }
 }
 
 pub struct AntigravityRuntimeState {
@@ -84,15 +137,19 @@ pub struct AntigravityRuntimeState {
     pub(super) active_execution_mode: AgentExecutionMode,
     pub(super) active_permission_level: AgentPermissionLevel,
     pub(super) active_prompt_request_id: Option<u64>,
-    pub(super) active_prompt_retry: Option<ActiveAntigravityPromptRetry>,
     pub(super) active_tool_ids: BTreeSet<String>,
     pub(super) turn_emitted_assistant_output: bool,
+    /// Tracks output/reasoning merge-key segments within one turn so post-tool
+    /// closing summaries keep a distinct merge_key below tool calls instead of
+    /// folding back into earlier pre-tool prose.
+    pub(super) turn_segments: AntigravityTurnSegments,
     /// `agy acp` reports a turn's backend error (an account verification check, a used-up
     /// quota) as one `\n⚠ <message>\n` text chunk and then a plain `end_turn`. Holds that
     /// message while it is the turn's last output, so the turn fails with it.
     pub(super) turn_error_banner: Option<String>,
-    pub(super) turn_watchdog: AntigravityTurnWatchdog,
-    pub(super) steer_rejected_while_paused_at: Option<std::time::Instant>,
+    /// Last positive `usage_update.used` value seen in the active turn so repeated identical
+    /// usage heartbeats during an out-of-quota loop are not miscounted as new progress.
+    pub(super) last_turn_usage_used: Option<u64>,
     pub(super) cancel_requested_at: Option<std::time::Instant>,
     pub(super) result_number: u64,
     pub(super) stdout_closed: bool,

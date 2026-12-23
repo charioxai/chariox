@@ -19,7 +19,7 @@ use self::stated_wait::stated_wait;
 /// What a backstop timer's label starts with; the delivery of its firing reads it.
 pub(super) const BACKSTOP_LABEL: &str = "backstop for a stated wait";
 
-fn is_kernel_backstop(wake: &AgentWake) -> bool {
+pub(super) fn is_kernel_backstop(wake: &AgentWake) -> bool {
     wake.kind == "timer" && wake.detail["kernel_origin"] == "stated_wait_backstop"
 }
 

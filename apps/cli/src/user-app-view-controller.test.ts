@@ -28,7 +28,7 @@ function harness() {
 }
 function key(name:string, sequence?:string, extra:any={}) { return {name,sequence,...extra,preventDefault(){},stopPropagation(){}} }
 
-test("waiting-room App opens client-native view without session and closes on dispose", async () => {
+test("room-list App opens client-native view without session and closes on dispose", async () => {
   const h = harness()
   try { assert.equal(await h.controller.handle(["open","fixture"]),true)
     assert.deepEqual(h.requests[0],{OpenUserAppView:{installation_id:"fixture"}})
@@ -124,4 +124,35 @@ test("actual TUI slash handler opens user-domain App views with and without a Ro
     assert.deepEqual(room,[])
     assert.equal(h.requests.filter(r=>r.OpenUserAppView).length,2)
   } finally {await h.controller.dispose()}
+})
+
+test("user-app-view controller rejects null envelopes, non-array interactions, and kernel switch during close by id", async () => {
+  const h = harness()
+  try {
+    h.setClient({ async send() { return { UserAppViewsListed: null } } })
+    await assert.rejects(h.controller.handle(["views"]), /did not confirm/)
+
+    h.setClient({ async send() { return { UserAppViewsChanged: { cursor: 1, views: [], interactions: "bad" } } } })
+    await assert.rejects(h.controller.handle(["view", "answer", "a", "deny"]), /No such pending App approval choice/)
+
+    let releaseList!: () => void
+    const gate = new Promise<void>((resolve) => { releaseList = resolve })
+    const foreignCalls: unknown[] = []
+    h.setClient({
+      async send(request: any) {
+        if (request.ListUserAppViews) {
+          await gate
+          return { UserAppViewsListed: { views: [view] } }
+        }
+        return { UserAppViewClosed: { view_id: "v" } }
+      },
+    })
+    const closing = h.controller.handle(["view", "close", "v"])
+    h.setClient({ async send(request: any) { foreignCalls.push(request); return { UserAppViewClosed: { view_id: "v" } } } })
+    releaseList()
+    await assert.rejects(closing, /previous kernel/)
+    assert.deepEqual(foreignCalls, [])
+  } finally {
+    await h.controller.dispose()
+  }
 })

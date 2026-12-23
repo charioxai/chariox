@@ -1,8 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Run with an isolated systemd unit and a clean environment. The kernel and relay use fresh homes,
 // loopback ports and a per-run signing key. The loopback Cloud endpoint records publication and renewal.
+import { relayTestIssuer } from "../lib/relay-test-issuer.mjs"
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { createHmac, randomBytes, randomUUID } from "node:crypto"
+import { randomUUID } from "node:crypto"
 import { accessSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, writeFileSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
 import { join, resolve } from "node:path"
@@ -23,7 +25,7 @@ mkdirSync(stateRoot, { recursive: true, mode: 0o700 })
 mkdirSync(evidence, { recursive: true, mode: 0o700 })
 const root = mkdtempSync(join(stateRoot, "drill-"))
 const children = [], clients = [], reports = [], renewals = []
-const realm = `execstall-${randomUUID()}`, secret = randomBytes(32).toString("base64url")
+const realm = `execstall-${randomUUID()}`, testIssuer = relayTestIssuer()
 const deadline = 60_000
 const env = { PATH: "/usr/local/bin:/usr/bin:/bin", SHELL: "/bin/bash", IS_SANDBOX: "1" }
 const wait = async (check, label, limit = 20_000) => {
@@ -76,14 +78,12 @@ async function stop(child) {
   }
 }
 function token(subject, kind, actions, target, thumbprint) {
-  const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")
   const now = Math.floor(Date.now() / 1000)
-  const b = Buffer.from(JSON.stringify({
+  return testIssuer.sign({
     iss: realm, realm_id: realm, sub: subject, subject_kind: kind, allowed_actions: actions,
     allowed_targets: target ? [target] : null, public_key_thumbprint: thumbprint,
     iat: now - 1, exp: now + (kind === "kernel" ? 72 : 900), jti: randomUUID(), user_id: "local",
-  })).toString("base64url")
-  return `${h}.${b}.${createHmac("sha256", secret).update(`${h}.${b}`).digest("base64url")}`
+  })
 }
 let cloud
 try {
@@ -102,7 +102,7 @@ try {
   const relayUrl = `ws://127.0.0.1:${relayPort}`
   const runRelay = () => start(relayBinary, [], {
     CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_STUN_ADDRESS: "off",
-    CHARIOX_RELAY_SCOPED_ISSUER: realm, CHARIOX_RELAY_SCOPED_HMAC_SECRET: secret,
+    CHARIOX_RELAY_SCOPED_ISSUER: realm, ...testIssuer.env,
   }, "relay")
   const relay = await runRelay()
   // The real gateway startup path waits for the fixture to answer readiness. The first

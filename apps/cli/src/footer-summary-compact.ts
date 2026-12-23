@@ -29,7 +29,11 @@ const LOW_PRIORITY_SEGMENTS = [
 ]
 
 export function compactFooterSummary(summary: string, maxWidth: number | null | undefined): string {
-  const width = Math.floor(maxWidth ?? 0)
+  if (typeof summary !== "string") return ""
+  if (typeof maxWidth !== "number" || !Number.isFinite(maxWidth)) {
+    return summary
+  }
+  const width = Math.floor(maxWidth)
   if (width <= 0 || summary.length <= width) {
     return summary
   }

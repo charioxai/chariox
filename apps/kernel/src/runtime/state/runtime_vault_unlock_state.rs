@@ -263,6 +263,29 @@ impl KernelRuntimeState {
         Ok(request.with_provider_credential_env(credentials))
     }
 
+    /// Prepares a provider launch request using already-available credentials without opening a
+    /// Vault unlock card or waiting for owner interaction. Background pre-warm calls this so a
+    /// locked Vault or unconfigured account silently defers launch until an explicit turn or a
+    /// post-unlock attach.
+    pub(super) async fn prepare_provider_launch_request_if_vault_unlocked(
+        &self,
+        request: crate::provider::LaunchProviderRequest,
+    ) -> Result<crate::provider::LaunchProviderRequest, DaemonError> {
+        let config = self.owned.config_projection.snapshot();
+        let request = self
+            .resolve_provider_launch_account_authority(request)
+            .await?;
+        let request = self.owned.prepare_provider_launch_account(request)?;
+        let mut request = self
+            .owned
+            .prepare_provider_launch_request(request, config.runtime_mcp_url())?;
+        let credentials = std::mem::take(&mut request.provider_credential_env);
+        let credentials = self
+            .checked_claude_credentials(&request, credentials)
+            .await?;
+        Ok(request.with_provider_credential_env(credentials))
+    }
+
     /// The human part of an idle provider reload: hold the returned guard
     /// across `reload_agent_provider_if_idle` so the reload never prompts.
     pub(super) async fn unlock_vault_for_agent_reload(

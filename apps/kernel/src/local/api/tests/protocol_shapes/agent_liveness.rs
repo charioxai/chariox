@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! What an agent waits on and the agents the health report flags are part of the client wire.
 use crate::runtime::projection::{AgentRuntimeActivity, AgentRuntimeProjectionHealthSnapshot};
 use sha2::{Digest, Sha256};
@@ -26,7 +28,7 @@ fn waiting_events_wait_without_long_notice_and_question_task_are_bound_to_protoc
     let bytes = include_bytes!("agent-waiting-events-1011.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "c2be9ccdc42d56f3d6338e02d6a5089e5b15e7f64ae64c7a67e0a49f792fb851"
+        "1576509beeeb638b03e56f5a2c332ea728cd8c847db21408836ee1586c2c09fe"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(
@@ -66,7 +68,7 @@ fn declared_wait_and_adopted_command_are_bound_to_protocol1024() {
     let bytes = include_bytes!("agent-declared-wait-1024.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "ee10ad950f7cc72494c0fca0e623eac6e7708090d4c0ffbcc958cd9a9d8e291b"
+        "b7539d19882081b79ef5269d98b595153651358ba66b6141e5c7200e8b01771b"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(

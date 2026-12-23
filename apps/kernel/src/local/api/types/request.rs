@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -343,9 +345,12 @@ pub enum LocalDaemonRequest {
     GetPaneFeed(GetPaneFeedRequest),
     ReportPaneSettings(ReportPaneSettingsRequest),
     GetPersonInbox(GetPersonInboxRequest),
+    ListInboxCards(ListInboxCardsRequest),
     SyncPersonDoc(SyncPersonDocRequest),
     ReadPersonAsset(ReadPersonAssetRequest),
     WritePersonAsset(WritePersonAssetRequest),
+    ReadLocalUiState(ReadLocalUiStateRequest),
+    SaveLocalUiState(SaveLocalUiStateRequest),
     SetInboxCardState(SetInboxCardStateRequest),
     SetInboxMute(SetInboxMuteRequest),
     SetAppNotificationRule(SetAppNotificationRuleRequest),
@@ -478,6 +483,7 @@ pub enum LocalDaemonRequest {
     SyncRemoteExtensionManifest(SyncRemoteExtensionManifestRequest),
     ListHomeExtensionAudit(ListHomeExtensionAuditRequest),
     HideAgent(HideAgentRequest),
+    HideSubAgents(HideSubAgentsRequest),
     SetAgentParent(SetAgentParentRequest),
     DestroyAgent(DestroyAgentRequest),
     DeleteFinishedAgents(DeleteFinishedAgentsRequest),

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Owner machine acquisition: the options, acquire, status and release requests and their answers.
 use super::*;
 use sha2::{Digest, Sha256};
@@ -7,7 +9,7 @@ fn machine_acquire_snapshot_and_hash() {
     let bytes = include_bytes!("machine-acquire-1015.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "c72df4f9feb24537075dbe16f2833cba105286c97b674c7cf5c2f6bc1c2c827d"
+        "1a87b35d90a4ab375240a907b590bad809c8cded7c217d8dbf0ceae55927a52e"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -27,6 +29,33 @@ fn machine_acquire_snapshot_and_hash() {
         serde_json::json!({"MachineAcquisition":{"action":"options","token":"must-not-travel"}})
     )
     .is_err());
+    assert!(serde_json::from_value::<LocalDaemonResponse>(
+        serde_json::json!({"MachineAcquisition":{"result":{"request_id":"try-1","status":"allocated","message":"ok","unexpected":true}}})
+    )
+    .is_err());
+}
+
+#[test]
+fn machine_option_architecture_snapshot_and_hash() {
+    let bytes = include_bytes!("machine-option-architecture-1049.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "3753bd82a27fc81f430c0fc557fcbeb4414e9e4e8798f97c6a867051e941e413"
+    );
+    let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);
+    assert_eq!(
+        fixture["relay_peer_protocol_version"],
+        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION
+    );
+    for shape in fixture["requests"].as_array().unwrap() {
+        let request: LocalDaemonRequest = serde_json::from_value(shape.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), *shape);
+    }
+    for shape in fixture["responses"].as_array().unwrap() {
+        let response: LocalDaemonResponse = serde_json::from_value(shape.clone()).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), *shape);
+    }
 }
 
 /// A response carries exactly one of `option` (a named choice) and `offer` (the service's default);

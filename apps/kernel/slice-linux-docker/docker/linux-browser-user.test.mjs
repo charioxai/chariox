@@ -29,6 +29,13 @@ test('MP-11 root browser environment has its own home and no inherited secrets o
  assert.equal(command.binary,'/usr/bin/setpriv');assert(command.args.includes('--clear-groups'));
  assert(command.args.includes('--reuid=991'));
 });
+test('Row 912: root browser environment forwards LIBVA_DRIVERS_PATH alongside LIBVA_DRIVER_NAME while stripping secrets',()=>{
+ const user=new LinuxBrowserUser('/private/kernel',{uid:991,gid:990});user.home='/browser/home';
+ const env=user.environment({PATH:'/bin:/usr/bin',LIBVA_DRIVER_NAME:'iHD',LIBVA_DRIVERS_PATH:'/custom/dri:/usr/lib/x86_64-linux-gnu/dri',CLAUDE_CODE_OAUTH_TOKEN:'synthetic'});
+ assert.equal(env.LIBVA_DRIVER_NAME,'iHD');
+ assert.equal(env.LIBVA_DRIVERS_PATH,'/custom/dri:/usr/lib/x86_64-linux-gnu/dri');
+ assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN,undefined);
+});
 test('MP-08 root owns policy mounts and drops uid before sandboxed Chrome inherits CDP pipes',()=>{
  const launch=rootPolicyLaunch('/private/policy','/browser/runtime','/usr/bin/chrome',['--remote-debugging-pipe'],{uid:991,gid:990},'/kernel/private-namespace',undefined,'/fixture/app-wasm-state-test');
  assert.match(launch.command,/unshare$/);
@@ -37,7 +44,7 @@ test('MP-08 root owns policy mounts and drops uid before sandboxed Chrome inheri
  assert(!launch.args.some(arg=>/--no-sandbox|--disable-setuid-sandbox/.test(arg)));
  assert(launch.args.includes('--remote-debugging-pipe'));
  assert.doesNotThrow(()=>launchEnvironment({},0));
- assert.throws(()=>rootPolicyLaunch('/a','/b','/c',[],{uid:0,gid:0},undefined,undefined,'/fixture/app-wasm-state-test'),/invalid browser user/);
+ assert.throws(()=>rootPolicyLaunch('/a','/b','/c',[],{uid:0,gid:0},'/kernel/private-namespace',undefined,'/fixture/app-wasm-state-test'),/invalid browser user/);
 });
 
 test('MP-11 a host must support private mounts and actually use the dedicated uid',()=>{
@@ -155,6 +162,30 @@ test('row 61 U3 a missing, forged or foreign record never removes a dir',async t
   assert.equal(await exists(nodePath.join(target,'owner.json')),true);
   assert.deepEqual(result.removed,[]);
  }finally{await rm(top,{recursive:true,force:true});}
+});
+
+test('row 1449: malformed SingletonLock without host-pid delimiter does not block reclaim and failed owner.json rename cleans tmp', async () => {
+ const { top, base, kernel } = await reclaimFixture();
+ try {
+  const a = await kernel('home-malformed-lock');
+  const profile = await a.user.directory('profile');
+  // A symlink without Chromium's "<host>-<pid>" format must not be treated as a live process lock.
+  await symlink(String(process.pid), nodePath.join(profile, 'SingletonLock'));
+  await rm(nodePath.join(top, 'home-malformed-lock'), { recursive: true });
+  const swept = await sweepBrowserHomes(base, { owner: me.uid });
+  assert.deepEqual(swept.removed, [nodePath.basename(a.dir)]);
+
+  // If owner.json is a directory so rename(tmp, owner.json) fails, prepare() must clean up owner.json.<pid>.tmp.
+  const bRoot = nodePath.join(top, 'home-bad-owner', 'state', 'kernel-browser', 'k');
+  await mkdirP(bRoot, { recursive: true });
+  const bUser = new LinuxBrowserUser(bRoot, me, base, { owner: me.uid, group: me.gid });
+  await mkdirP(nodePath.join(bUser.root, 'owner.json'), { recursive: true });
+  await assert.rejects(bUser.prepare(), { code: 'browser_user_unavailable' });
+  const leftover = (await readdir(bUser.root)).filter(name => name.endsWith('.tmp'));
+  assert.deepEqual(leftover, [], 'failed writeOwnerRecord must unlink its temporary file');
+ } finally {
+  await rm(top, { recursive: true, force: true });
+ }
 });
 
 test('row 61 U4 reclaiming never follows a symlink inside the browser dir',async()=>{

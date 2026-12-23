@@ -28,6 +28,15 @@ export function createConnectionHealthWatchdogController<TimerHandle>(
   let lastActivityAt = options.now()
   let consecutiveSilentPolls = 0
   let interval: TimerHandle | undefined
+  const intervalMs = typeof options.intervalMs === "number" && Number.isFinite(options.intervalMs) && options.intervalMs > 0
+    ? options.intervalMs
+    : 1_000
+  const silenceWindowMs = typeof options.silenceWindowMs === "number" && Number.isFinite(options.silenceWindowMs) && options.silenceWindowMs >= 0
+    ? options.silenceWindowMs
+    : 0
+  const silentThreshold = typeof options.silentThreshold === "number" && Number.isFinite(options.silentThreshold) && options.silentThreshold >= 1
+    ? Math.floor(options.silentThreshold)
+    : 1
 
   const stop = () => {
     if (interval === undefined) {
@@ -44,15 +53,15 @@ export function createConnectionHealthWatchdogController<TimerHandle>(
       now: options.now(),
       lastDaemonActivityAt: lastActivityAt,
       consecutiveSilentPolls,
-      silentThreshold: options.silentThreshold,
-      silenceWindowMs: options.silenceWindowMs,
+      silentThreshold,
+      silenceWindowMs,
     })
     consecutiveSilentPolls = decision.nextConsecutiveSilentPolls
     if (!decision.shouldRecover) {
       return
     }
-    options.onRecover(decision)
     consecutiveSilentPolls = 0
+    options.onRecover(decision)
   }
 
   return {
@@ -71,7 +80,7 @@ export function createConnectionHealthWatchdogController<TimerHandle>(
           return
         }
         check()
-      }, options.intervalMs)
+      }, intervalMs)
     },
     stop,
   }

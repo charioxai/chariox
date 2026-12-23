@@ -59,7 +59,13 @@ export function resolveSessionBrowserKeyAction(options: {
   if (event.name === "down") {
     return { action: "move", delta: 1 }
   }
-  if (options.sessionCount <= 0 || options.selectedIndex < 0 || options.selectedIndex >= options.sessionCount) {
+  if (
+    !Number.isInteger(options.sessionCount)
+    || options.sessionCount <= 0
+    || !Number.isInteger(options.selectedIndex)
+    || options.selectedIndex < 0
+    || options.selectedIndex >= options.sessionCount
+  ) {
     return { action: "empty" }
   }
   if (event.name === "return" || event.name === "enter") {
@@ -75,10 +81,13 @@ export function resolveSessionBrowserKeyAction(options: {
 }
 
 export function nextSessionBrowserIndex(index: number, delta: number, sessionCount: number): number {
-  if (sessionCount <= 0) {
+  if (!Number.isInteger(sessionCount) || sessionCount <= 0) {
     return index
   }
-  const next = index + delta
+  if (!Number.isFinite(index) || !Number.isFinite(delta)) {
+    return 0
+  }
+  const next = Math.trunc(index) + Math.trunc(delta)
   return ((next % sessionCount) + sessionCount) % sessionCount
 }
 
@@ -97,9 +106,17 @@ export function sessionBrowserPreviewSessions<T extends SessionBrowserSession>(
   limit = DEFAULT_SESSION_BROWSER_PREVIEW_LIMIT,
   options: SessionBrowserVisibilityOptions = {},
 ): T[] {
-  return sessionBrowserVisibleSessions(sessions, options).slice(0, Math.max(0, limit))
+  const normalizedLimit = Number.isNaN(limit) || limit <= 0
+    ? 0
+    : limit === Number.POSITIVE_INFINITY
+      ? sessions.length
+      : Math.trunc(limit)
+  return sessionBrowserVisibleSessions(sessions, options).slice(0, normalizedLimit)
 }
 
 export function clampSessionBrowserIndex(index: number, sessionCount: number): number {
-  return Math.min(Math.max(0, index), Math.max(0, sessionCount - 1))
+  if (!Number.isFinite(sessionCount) || sessionCount <= 0 || !Number.isFinite(index)) {
+    return 0
+  }
+  return Math.min(Math.max(0, Math.trunc(index)), Math.max(0, Math.trunc(sessionCount) - 1))
 }

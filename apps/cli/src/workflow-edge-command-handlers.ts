@@ -52,8 +52,8 @@ export async function handleWorkflowEdgeCommand(
   const action = args[1]
   if (action === "add") {
     const parsedArgs = parseWorkflowEdgeAddArgs(args.slice(2), context.selectedWorkflowRef())
-    const { workflowRef, fromRef, toRef, handoffSchemaRef } = parsedArgs
-    if (!workflowRef || !fromRef || !toRef) {
+    const { workflowRef, fromRef, toRef, handoffSchemaRef, invalid } = parsedArgs
+    if (invalid || !workflowRef || !fromRef || !toRef) {
       deps.flashFooter(workflowEdgeAddUsage, "error")
       return
     }
@@ -65,10 +65,14 @@ export async function handleWorkflowEdgeCommand(
     return
   }
   if (action === "remove") {
-    const explicitWorkflowRef = args.length >= 4 ? args[2] : null
+    if (args.length > 4) {
+      deps.flashFooter("usage: /workflow edge remove [workflow-ref] <edge-id>", "error")
+      return
+    }
+    const explicitWorkflowRef = args.length >= 4 ? args[2]?.trim() || null : null
     const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
-    const edgeId = explicitWorkflowRef ? args[3] : args[2]
-    if (!workflowRef || !edgeId) {
+    const edgeId = (args.length >= 4 ? args[3] : args[2])?.trim()
+    if (!workflowRef || !edgeId || (args.length >= 4 && !explicitWorkflowRef)) {
       deps.flashFooter("usage: /workflow edge remove [workflow-ref] <edge-id>", "error")
       return
     }
@@ -88,9 +92,13 @@ export async function handleWorkflowEdgeShorthandCommand(
   deps: WorkflowEdgeCommandDeps,
   args: readonly string[],
 ): Promise<void> {
-  const workflowRef = args[0]!
-  const fromRef = args[1]!
-  const toRef = args[2]!
+  const workflowRef = args[0]?.trim()
+  const fromRef = args[1]?.trim()
+  const toRef = args[2]?.trim()
+  if (!workflowRef || !fromRef || !toRef || args.length > 3) {
+    deps.flashFooter(workflowEdgeAddUsage, "error")
+    return
+  }
   await createWorkflowEdge(deps, workflowRef, fromRef, toRef, true)
 }
 
@@ -145,19 +153,32 @@ const workflowEdgeAddUsage = "usage: /workflow edge add [workflow-ref] <from-nod
 
 function parseWorkflowEdgeAddArgs(args: readonly string[], selectedWorkflowRef: string | null) {
   let handoffSchemaRef: string | null = null
+  let invalid = false
   const positional: string[] = []
   for (let index = 0; index < args.length; index += 1) {
-    const value = args[index]
-    if (!value) continue
+    const value = args[index]?.trim()
+    if (!value) {
+      invalid = true
+      continue
+    }
     if (value === "--handoff-schema") {
-      handoffSchemaRef = args[index + 1] ?? null
+      const schemaValue = args[index + 1]?.trim()
+      if (!schemaValue) {
+        invalid = true
+        break
+      }
+      handoffSchemaRef = schemaValue
       index += 1
       continue
     }
     positional.push(value)
   }
+  if (positional.length > 3) {
+    invalid = true
+  }
   const explicitWorkflowRef = positional.length >= 3 ? positional[0] ?? null : null
   return {
+    invalid,
     explicitWorkflowRef,
     workflowRef: explicitWorkflowRef ?? selectedWorkflowRef,
     fromRef: explicitWorkflowRef ? positional[1] : positional[0],

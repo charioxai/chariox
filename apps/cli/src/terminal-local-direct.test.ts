@@ -8,13 +8,12 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { spawn } from "node:child_process"
 import { WebSocket, WebSocketServer } from "ws"
-import { LocalIpcError, RelayClientIdentity, TerminalRtcSocket } from "@chariox/kernel-client/ipc"
-import { createECDH } from "node:crypto"
+import { LocalIpcError, TerminalRtcSocket } from "@chariox/kernel-client/ipc"
 import { LocalIpcClient } from "./ipc.js"
+import { createTestRelayIdentity as identity } from "./relay-identity.test-support.js"
 
 // The production relay crypto class is exported by ipc; generate runtime-only
 // identities for this fixture, never read a linked provider profile.
-const identity = () => { const ec = createECDH("prime256v1"); ec.generateKeys(); return new RelayClientIdentity(ec.getPrivateKey()) }
 
 type Fixture = { client: LocalIpcClient; origins: string[]; grants: number; admitted: number; directCloses: number
   directForeignFrames: number; renewals: number; leaseRenewals: number; expiredRelayConnects: number }

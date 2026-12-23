@@ -130,6 +130,7 @@ pub(super) enum WriterDisposition {
 pub(super) fn execute(
     connection: &mut Connection,
     request: AppEventQueueRequest,
+    event_writes: &super::DurableEventWriteTracker,
 ) -> WriterDisposition {
     let result = apply(connection, &request.prepared, &request.budget);
     let disposition = if matches!(&result, Err(AppEventDeliveryError::CommitUnknown)) {
@@ -137,6 +138,9 @@ pub(super) fn execute(
     } else {
         WriterDisposition::Continue
     };
+    if result.is_ok() {
+        event_writes.sync_from_connection(connection);
+    }
     let _ = request.response.send(result);
     disposition
 }

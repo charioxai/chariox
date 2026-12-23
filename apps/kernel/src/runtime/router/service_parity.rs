@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! CommandRouter dispatch for the service parity room commands (Rows 1139–1141).
 //! Each command executes the same `LocalDaemonRequest` the person's UI button uses, locally or on
 //! another kernel of the owner via `kernel_gateway::forward_audited`.
@@ -7,10 +9,10 @@ use crate::local::{
     ApproveRemoteMachineRequest, CreateFolderSyncRequest, CreateWorkspaceDirectoryRequest,
     ForgetGatewayKernelRequest, ForgetRemoteMachineRequest, GetFolderSyncStatusRequest,
     GetKernelResourceTelemetryRequest, GetMachineRoomResourcesRequest,
-    GetManagedContextLaunchTargetRequest, GetManagedContextTransferStatusRequest,
-    GetPersonInboxRequest, InboxCardChange, ListFolderSyncsRequest,
-    ListNotificationSubscriptionsRequest, ListProviderProcessesRequest, ListRemoteMachinesRequest,
-    ListSessionsRequest, LocalDaemonRequest, NotificationSubscriptionChange, PersonInboxOrigin,
+    GetManagedContextLaunchTargetRequest, GetManagedContextTransferStatusRequest, InboxCardChange,
+    InboxCardFilter, ListFolderSyncsRequest, ListNotificationSubscriptionsRequest,
+    ListProviderProcessesRequest, ListRemoteMachinesRequest, ListSessionsRequest,
+    LocalDaemonRequest, NotificationSubscriptionChange, PersonInboxOrigin,
     ReadNotificationTraceRequest, RemoveFolderSyncRequest, RemoveNotificationSubscriptionRequest,
     RunSessionProcessRemotelyRequest, SetFolderSyncPausedRequest, SetInboxCardStateRequest,
     SetInboxMuteRequest, StartManagedContextTransferRequest, StartSessionProcessNowRequest,
@@ -24,6 +26,7 @@ use crate::runtime::state::service_parity_tools::{
     CardsArgs, FilesCommand, FolderSyncArgs, MachinesCommand, NotificationsCommand, ProcessArgs,
     SubscriptionArgs, TrashSelection, FILES, MACHINES, NOTIFICATIONS,
 };
+use crate::runtime::state::voice_slices_tools::{SLICES, VOICE};
 use crate::transport::runtime_tools::RuntimeToolResult;
 
 pub(super) fn bad_args(tool: &'static str, detail: impl std::fmt::Display) -> DaemonError {
@@ -53,6 +56,16 @@ fn machine_arg(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+fn one_card(card_ids: Vec<String>) -> Result<String, DaemonError> {
+    match require_non_empty_list(NOTIFICATIONS, "card_ids", Some(card_ids))?.as_slice() {
+        [card_id] => Ok(card_id.clone()),
+        _ => Err(bad_args(
+            NOTIFICATIONS,
+            "`card_ids` names one card for show and act",
+        )),
+    }
 }
 
 fn require_non_empty_list(
@@ -128,6 +141,14 @@ impl CommandRouter {
                 .map(|payload| RuntimeToolResult { ok: true, payload }),
             MACHINES => self
                 .parity_machines_manage(&reach, arguments)
+                .await
+                .map(|payload| RuntimeToolResult { ok: true, payload }),
+            VOICE => self
+                .voice_command(&reach, arguments)
+                .await
+                .map(|payload| RuntimeToolResult { ok: true, payload }),
+            SLICES => self
+                .slices_command(&reach, arguments)
                 .await
                 .map(|payload| RuntimeToolResult { ok: true, payload }),
             _ => Err(bad_args(canonical_tool, "unknown service command")),
@@ -275,6 +296,23 @@ impl CommandRouter {
                 });
                 self.files_sync_request(reach, machine, request).await
             }
+            FilesCommand::PathInUse { path } => {
+                let raw = non_empty(FILES, "path", path)?;
+                let report = tokio::task::spawn_blocking(move || {
+                    crate::runtime::path_in_use::check_path_in_use(&raw)
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: FILES,
+                    message: format!("path_in_use task failed: {error}"),
+                })??;
+                let payload =
+                    serde_json::to_value(report).map_err(|error| DaemonError::LocalTransport {
+                        operation: FILES,
+                        message: format!("encode path_in_use report: {error}"),
+                    })?;
+                Ok(RuntimeToolResult { ok: true, payload })
+            }
         }
     }
 
@@ -329,11 +367,91 @@ impl CommandRouter {
                 },
             ))
         };
-        let (machine, request) = match command {
-            NotificationsCommand::ListInbox { machine } => (
+        let named = |machine: &Option<String>| {
+            machine
+                .as_deref()
+                .map(str::trim)
+                .filter(|machine| !machine.is_empty())
+                .map(str::to_owned)
+        };
+        // Without a machine, a card is changed on the machine that holds it.
+        let anywhere = match &command {
+            NotificationsCommand::MarkRead(CardsArgs { card_ids, machine })
+                if named(machine).is_none() =>
+            {
+                Some((card_ids.clone(), InboxCardChange::Read { read: true }))
+            }
+            NotificationsCommand::MarkUnread(CardsArgs { card_ids, machine })
+                if named(machine).is_none() =>
+            {
+                Some((card_ids.clone(), InboxCardChange::Read { read: false }))
+            }
+            NotificationsCommand::Dismiss(CardsArgs { card_ids, machine })
+                if named(machine).is_none() =>
+            {
+                Some((card_ids.clone(), InboxCardChange::Dismiss {}))
+            }
+            NotificationsCommand::Snooze {
+                card_ids,
+                until_ms,
                 machine,
-                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
-            ),
+            } if named(machine).is_none() => Some((
+                card_ids.clone(),
+                InboxCardChange::Snooze {
+                    until_ms: *until_ms,
+                },
+            )),
+            _ => None,
+        };
+        if let Some((card_ids, change)) = anywhere {
+            let card_ids = require_non_empty_list(NOTIFICATIONS, "card_ids", Some(card_ids))?;
+            return self.inbox_change(reach, card_ids, change).await;
+        }
+        let (machine, request) = match command {
+            NotificationsCommand::ListInbox {
+                machine,
+                origin,
+                app_id,
+                section,
+                unread,
+                snoozed,
+            } => {
+                let filter = InboxCardFilter {
+                    origin,
+                    app_id,
+                    section,
+                    unread,
+                    card_ids: Vec::new(),
+                    snoozed,
+                };
+                return self
+                    .inbox_list(reach, named(&machine).as_deref(), filter)
+                    .await;
+            }
+            NotificationsCommand::Show(CardsArgs { card_ids, machine }) => {
+                let card_id = one_card(card_ids)?;
+                return self
+                    .inbox_show(reach, named(&machine).as_deref(), &card_id)
+                    .await;
+            }
+            NotificationsCommand::Act {
+                card_ids,
+                choice,
+                reply,
+                machine,
+            } => {
+                let card_id = one_card(card_ids)?;
+                let choice = non_empty(NOTIFICATIONS, "choice", choice)?;
+                return self
+                    .inbox_act(reach, named(&machine).as_deref(), &card_id, &choice, reply)
+                    .await;
+            }
+            NotificationsCommand::ClearGroup { group, machine } => {
+                let group = non_empty(NOTIFICATIONS, "group", group)?;
+                return self
+                    .inbox_clear_group(reach, named(&machine).as_deref(), &group)
+                    .await;
+            }
             NotificationsCommand::MarkRead(CardsArgs { card_ids, machine }) => (
                 machine,
                 cards(card_ids, InboxCardChange::Read { read: true })?,
@@ -634,26 +752,51 @@ impl CommandRouter {
                     machine_ref: non_empty(MACHINES, "machine_ref", machine_ref)?,
                 }),
             ),
-            // Undo restores only a machine forgotten here, named without ambiguity; approving a
-            // machine that was never forgotten stays the person's own Approve (row 1141 review, P2).
-            MachinesCommand::UndoForget { machine_ref } => {
-                let machine_id = self
-                    .runtime_state
-                    .forgotten_remote_machine_id(&non_empty(MACHINES, "machine_ref", machine_ref)?)
-                    .map_err(|message| bad_args(MACHINES, message))?;
-                (
-                    None,
-                    LocalDaemonRequest::ApproveRemoteMachine(ApproveRemoteMachineRequest {
-                        machine_ref: machine_id,
-                    }),
-                )
-            }
+            // Undo restores only a machine forgotten on the target kernel, named without
+            // ambiguity; approving a machine that was never forgotten stays the person's own
+            // Approve (row 1141 review, P2).
+            MachinesCommand::UndoForget {
+                machine_ref,
+                machine,
+            } => (
+                machine,
+                LocalDaemonRequest::ApproveRemoteMachine(ApproveRemoteMachineRequest {
+                    machine_ref: non_empty(MACHINES, "machine_ref", machine_ref)?,
+                    forgotten_only: true,
+                }),
+            ),
             MachinesCommand::ForgetGateway { name, machine } => (
                 machine,
                 LocalDaemonRequest::ForgetGatewayKernel(ForgetGatewayKernelRequest {
                     name: non_empty(MACHINES, "name", name)?,
                 }),
             ),
+            MachinesCommand::Identity => {
+                let config = self.config_projection.snapshot();
+                let started_at_ms = self.kernel_started_at_ms;
+                let machine_alias = config.machine_name();
+                let daemon_id = config.daemon_id;
+                let machine_id = config.host_machine_id;
+                let identity = tokio::task::spawn_blocking(move || {
+                    crate::runtime::kernel_process_identity::collect_runtime_identity(
+                        daemon_id,
+                        machine_id,
+                        machine_alias,
+                        started_at_ms,
+                    )
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: MACHINES,
+                    message: format!("machines identity task failed: {error}"),
+                })?;
+                return serde_json::to_value(identity).map_err(|error| {
+                    DaemonError::LocalTransport {
+                        operation: MACHINES,
+                        message: format!("encode kernel identity: {error}"),
+                    }
+                });
+            }
         };
         self.dispatch_owner_parity_request(
             reach,

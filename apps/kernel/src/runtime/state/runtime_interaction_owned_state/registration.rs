@@ -142,6 +142,9 @@ impl KernelRuntimeOwnedState {
         if session_id == crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE {
             if interaction.kernel_operation_id().is_some_and(|id| {
                 id.starts_with(crate::runtime::state::calls_runtime::CALL_OPERATION_PREFIX)
+                    || id.starts_with(
+                        crate::runtime::state::device_runtime::BLUETOOTH_PAIR_OPERATION,
+                    )
             }) {
                 return self.register_kernel_wide_call_interaction(
                     kind,
@@ -156,6 +159,18 @@ impl KernelRuntimeOwnedState {
                 id.starts_with(crate::runtime::client_app_view_confirm::REMOTE_ASSISTANT_OPERATION)
             }) {
                 return self.register_kernel_wide_app_interaction(
+                    kind,
+                    interaction,
+                    responder,
+                    kernel_operation_owner,
+                    forwarding,
+                    terminal_credential_owner,
+                );
+            }
+            if interaction.kernel_operation_id().is_some_and(|id| {
+                id.starts_with(crate::device::connectivity_guard::DEVICE_GUARD_OPERATION_PREFIX)
+            }) {
+                return self.register_kernel_wide_device_interaction(
                     kind,
                     interaction,
                     responder,

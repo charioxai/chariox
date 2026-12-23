@@ -1,0 +1,24 @@
+--- a/dist/chunks/mermaid.core/chunk-EJLWFMJV.mjs
++++ b/dist/chunks/mermaid.core/chunk-EJLWFMJV.mjs
+@@ -62,13 +62,6 @@
+     layoutAlgorithms[loader.name] = loader;
+   }
+ }, "registerLayoutLoaders");
+-var elkLayoutLoaders = /* @__PURE__ */ __name(() => {
+-  const loader = /* @__PURE__ */ __name(async () => await import("./elk-QONTBCTQ.mjs"), "loader");
+-  return [
+-    { name: "elk", loader, algorithm: "elk.layered" },
+-    ...ELK_ALGORITHMS.map((algorithm) => ({ name: algorithm, loader, algorithm }))
+-  ];
+-}, "elkLayoutLoaders");
+ var registerDefaultLayoutLoaders = /* @__PURE__ */ __name(() => {
+   registerLayoutLoaders([
+     {
+@@ -87,7 +80,6 @@
+         name: "cose-bilkent",
+         loader: /* @__PURE__ */ __name(async () => await import("./cose-bilkent-JH36ORCC.mjs"), "loader")
+       },
+-      ...elkLayoutLoaders()
+     ] : []
+   ]);
+ }, "registerDefaultLayoutLoaders");

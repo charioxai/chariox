@@ -26,12 +26,19 @@ impl DeviceEnvironment {
     }
 }
 
+#[path = "connectivity_guard.rs"]
+pub(crate) mod connectivity_guard;
 #[path = "lock.rs"]
 pub(crate) mod lock;
+#[path = "pairing.rs"]
+mod pairing;
 #[path = "panel.rs"]
 mod panel;
 #[path = "phone_number.rs"]
 mod phone_number;
+pub(crate) use pairing::{
+    PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT,
+};
 pub(crate) use panel::{Followed, PanelWatch};
 
 pub(crate) fn same_phone_number(one: &str, other: &str) -> bool {
@@ -39,6 +46,7 @@ pub(crate) fn same_phone_number(one: &str, other: &str) -> bool {
 }
 
 pub struct DeviceServices {
+    connectivity_guard: connectivity_guard::ConnectivityGuard,
     lock: lock::LockController,
     panels: panel::Panels,
 }
@@ -56,9 +64,52 @@ impl DeviceServices {
     pub(crate) async fn save_shell_notification_ids(&self, _ids: &impl serde::Serialize) {}
     pub fn new(environment: DeviceEnvironment) -> Self {
         Self {
+            connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             lock: lock::LockController::new(environment.lock_state_path),
             panels: panel::Panels::new(),
         }
+    }
+
+    pub(crate) async fn mobile_data_cut(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn connectivity_revert_wait(&self) -> std::time::Duration {
+        connectivity_guard::DEFAULT_CONNECTIVITY_REVERT_WAIT
+    }
+
+    pub(crate) fn connectivity_guard(&self) -> &connectivity_guard::ConnectivityGuard {
+        &self.connectivity_guard
+    }
+
+    pub(crate) async fn save_pending_connectivity_revert(
+        &self,
+        _pending: Option<&connectivity_guard::PendingConnectivityRevert>,
+    ) -> Result<(), DaemonError> {
+        Ok(())
+    }
+
+    pub(crate) async fn sync_pending_connectivity_revert(&self) -> Result<(), DaemonError> {
+        Ok(())
+    }
+
+    pub(crate) async fn drive_connectivity_recovery(
+        self: std::sync::Arc<Self>,
+        _generation: u64,
+        _initial: connectivity_guard::PendingConnectivityRevert,
+        _cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    ) {
+    }
+
+    /// Only the device-event task runs it, which runs off Linux only in tests.
+    #[cfg(test)]
+    pub(crate) async fn recover_pending_connectivity_revert(self: std::sync::Arc<Self>) {}
+
+    pub(crate) async fn revert_steps(
+        &self,
+        _snapshot: connectivity_guard::PendingConnectivityRevert,
+    ) -> Result<(), (connectivity_guard::PendingConnectivityRevert, DaemonError)> {
+        Ok(())
     }
 
     pub(crate) fn is_locked(&self) -> bool {
@@ -94,6 +145,9 @@ impl DeviceServices {
     #[cfg(test)]
     pub(crate) async fn watch_lock_state(&self) {}
 
+    #[cfg(test)]
+    pub(crate) fn set_call_active(&self, _active: bool) {}
+
     /// Nothing is followed off Linux, where no area has a service: the watch hears only of
     /// the requests made through the kernel, which are all refused.
     pub(crate) fn follow(&self, followed: Followed) -> PanelWatch {
@@ -104,15 +158,24 @@ impl DeviceServices {
         self.panels.mark(Followed::Area(DeviceArea::Contacts))
     }
 
-    pub(crate) async fn handle_with_wifi<F>(
+    pub(crate) async fn handle_asking<F>(
         &self,
         command: DeviceCommand,
         _password: impl FnOnce(String, Option<String>) -> F,
+        _pairing: Option<PairingAsker>,
     ) -> Result<DeviceResult, DaemonError>
     where
         F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
     {
         self.handle(command).await
+    }
+
+    pub(crate) async fn location_for(
+        &self,
+        command: crate::local::LocationCommand,
+        _agent: Option<String>,
+    ) -> Result<DeviceResult, DaemonError> {
+        self.handle(DeviceCommand::Location(command)).await
     }
 
     pub(crate) fn camera_policy(&self) -> crate::local::CameraPolicy {
@@ -191,6 +254,7 @@ impl DeviceServices {
             | DeviceCommand::Display(_)
             | DeviceCommand::Power(_)
             | DeviceCommand::Contacts(_)
+            | DeviceCommand::Location(_)
             | DeviceCommand::Camera(_) => Err(DaemonError::MachineRequest {
                 code: "device_unsupported".to_owned(),
                 message: NEEDS_LINUX.to_owned(),
@@ -217,6 +281,12 @@ pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
 #[cfg(test)]
 impl DeviceServices {
     pub(crate) async fn watch_events(&self, _signals: tokio::sync::mpsc::Sender<DeviceSignal>) {}
+
+    pub(crate) async fn watch_telephony_health(
+        &self,
+        _signals: tokio::sync::mpsc::Sender<DeviceSignal>,
+    ) {
+    }
 }
 
 /// Freedesktop notification urgency level (mirror of `device::shell` on non-Linux targets).

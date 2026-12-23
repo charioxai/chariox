@@ -10,7 +10,7 @@ export type TabFocusCycleContext = {
   commandCenterQuery: string
 }
 
-export type WaitingRoomKeyContext = TabFocusCycleContext
+export type RoomListKeyContext = TabFocusCycleContext
 
 export type HotkeysToggleMatch = {
   matched: boolean
@@ -67,15 +67,16 @@ export function shouldCycleFocusOnTabEvent(
   if (!context.attached || context.hotkeysOpen) {
     return false
   }
-  if (context.promptFocused && (context.commandCenterOpen || context.commandCenterQuery.startsWith("/"))) {
+  const query = typeof context.commandCenterQuery === "string" ? context.commandCenterQuery : ""
+  if (context.promptFocused && (context.commandCenterOpen || query.startsWith("/"))) {
     return false
   }
   return true
 }
 
-export function shouldHandleWaitingRoomKeyEvent(
+export function shouldHandleRoomListKeyEvent(
   event: ShortcutEvent,
-  context: WaitingRoomKeyContext,
+  context: RoomListKeyContext,
 ) {
   if (context.attached || context.hotkeysOpen) {
     return false
@@ -83,7 +84,8 @@ export function shouldHandleWaitingRoomKeyEvent(
   if (context.commandCenterOpen) {
     return false
   }
-  if (context.promptFocused && context.commandCenterQuery.trim().length > 0) {
+  const query = typeof context.commandCenterQuery === "string" ? context.commandCenterQuery : ""
+  if (context.promptFocused && query.trim().length > 0) {
     return false
   }
   return true

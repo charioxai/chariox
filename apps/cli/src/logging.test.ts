@@ -5,6 +5,7 @@ import path from "node:path"
 import test from "node:test"
 
 import {
+  createProcessLogger,
   defaultLogDir,
   formatLogRecord,
   readAllLogRecords,
@@ -116,6 +117,62 @@ test("seedLogOffsets and readLogTail only return appended records", () => {
     assert.equal(tail.length, 1)
     assert.equal(tail[0]?.message, "appended")
     assert.match(formatLogRecord(tail[0]!), /session=session-1/)
+  } finally {
+    rmSync(logDir, { recursive: true, force: true })
+  }
+})
+
+test("logging guards non-finite timestamps, non-object NDJSON lines, negative tail offsets, and path traversal processKind", () => {
+  assert.match(
+    formatLogRecord({
+      timestamp_ms: Number.NaN,
+      level: "warn",
+      process_kind: "cli",
+      pid: 1,
+      component: "test",
+      message: "bad-ts",
+    }),
+    /^\[invalid-time\] WARN cli test bad-ts$/,
+  )
+
+  const logDir = mkdtempSync(path.join(tmpdir(), "chariox-cli-log-guards-"))
+  try {
+    const filePath = path.join(logDir, "mixed.ndjson")
+    writeFileSync(
+      filePath,
+      [
+        "null",
+        "123",
+        "[1,2]",
+        JSON.stringify({ timestamp_ms: Number.NaN, level: "info", process_kind: "cli", pid: 1, component: "c", message: "nan" }),
+        JSON.stringify({ timestamp_ms: 50, level: "info", process_kind: "cli", pid: 1, component: "c", message: "ok" }),
+      ].join("\n") + "\n",
+      "utf8",
+    )
+    const all = readAllLogRecords(logDir)
+    assert.deepEqual(all.map((r) => r.message), ["ok", "nan"])
+
+    const offsets = new Map<string, number>([[filePath, -10]])
+    const tail = readLogTail(logDir, offsets)
+    assert.deepEqual(tail.map((r) => r.message), ["ok", "nan"])
+
+    const prevLogDir = process.env.CHARIOX_LOG_DIR
+    const prevLevel = process.env.CHARIOX_LOG_LEVEL
+    try {
+      process.env.CHARIOX_LOG_DIR = logDir
+      process.env.CHARIOX_LOG_LEVEL = "info"
+      const logger = createProcessLogger("../escape/kind", "test")
+      logger.info("inside")
+      const records = readAllLogRecords(logDir)
+      const created = records.find((r) => r.message === "inside")
+      assert.ok(created && typeof created.log_path === "string")
+      assert.equal(path.dirname(created.log_path), logDir)
+    } finally {
+      if (prevLogDir === undefined) delete process.env.CHARIOX_LOG_DIR
+      else process.env.CHARIOX_LOG_DIR = prevLogDir
+      if (prevLevel === undefined) delete process.env.CHARIOX_LOG_LEVEL
+      else process.env.CHARIOX_LOG_LEVEL = prevLevel
+    }
   } finally {
     rmSync(logDir, { recursive: true, force: true })
   }

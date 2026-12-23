@@ -496,8 +496,6 @@ impl KernelRuntimeState {
                     &dispatch.prompt_id,
                 )?;
                 let ended_id = ended.id().to_string();
-                self.owned
-                    .clear_active_provider_run_session_pointer(&dispatch.session_id, &ended_id)?;
                 self.owned.provider_run_projection.update(ended);
                 Ok(Some(ended_id))
             },
@@ -505,6 +503,8 @@ impl KernelRuntimeState {
         else {
             return Ok(None);
         };
+        self.owned
+            .clear_active_provider_run_session_pointer(&dispatch.session_id, &ended_run_id)?;
         if let Err(error) = self.retire_provider_run_process(&ended_run_id).await {
             crate::logging::warn_with_fields(
                 "daemon.provider",
@@ -1059,11 +1059,30 @@ impl KernelRuntimeState {
             // acknowledgement timeout. A person's card holds the start for as long as it is open.
             let mut prompt_written = false;
             let mut injection_attempted = false;
+            // A message from the queue may be with Claude from its first typed text on, not
+            // while an attempt only waits: until then it stays queued, whatever happens.
+            let write_started = std::sync::atomic::AtomicBool::new(false);
+            let from_queue = receipt_policy == SteerReceipt::AwaitedFromQueue;
+            let before_prompt_write = || {
+                if from_queue {
+                    owned.hold_local_queued_prompt_steer(dispatch, true)?;
+                }
+                write_started.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            };
+            let may_have_arrived =
+                || !from_queue || write_started.load(std::sync::atomic::Ordering::Relaxed);
+            let unconfirmed = || DaemonError::ProviderPromptSteerUnconfirmed {
+                provider_run_id: dispatch.provider_run_id.clone(),
+            };
             let mut input_recorded = false;
             let mut deadline =
                 tokio::time::Instant::now() + prompt_timer(crate::provider::CLAUDE_START_BUDGET);
             loop {
                 if self.is_shutting_down() {
+                    if from_queue && may_have_arrived() {
+                        return Err(unconfirmed());
+                    }
                     return Ok(PromptDispatchAcceptance::Dropped);
                 }
                 let room_guard = owned
@@ -1071,13 +1090,16 @@ impl KernelRuntimeState {
                     .barrier(&dispatch.session_id)?
                     .read_owned()
                     .await;
+                // Text typed by an earlier attempt stays typed, whatever fails after it. The
+                // attempt that starts the write fails only when nothing went out.
+                let typed_before = from_queue && may_have_arrived();
                 let attempt = self
                     .with_app_side_effect(|app| {
                         match owned.ensure_prompt_dispatch_matches_active_prompt(dispatch) {
                             Ok(true) => {}
                             Ok(false) => return Ok(None),
                             Err(DaemonError::ProviderPromptSteerRejected { .. })
-                                if injection_attempted =>
+                                if injection_attempted && may_have_arrived() =>
                             {
                                 // A previous pass may have written the steer and still be
                                 // waiting for its hook acknowledgement.
@@ -1125,12 +1147,16 @@ impl KernelRuntimeState {
                                     .map(|handoff| handoff.render_switch_hidden(room))
                                     .unwrap_or_default()
                             },
+                            &before_prompt_write,
                         )
                         .map(Some)
                     })
-                    .await?;
+                    .await;
                 drop(room_guard);
-                let Some(attempt) = attempt else {
+                if typed_before && !matches!(&attempt, Ok(Some(_))) {
+                    return Err(unconfirmed());
+                }
+                let Some(attempt) = attempt? else {
                     // Cancellation owns the prompt now, or the send boundary withdrew it.
                     // Release the run lane
                     // so its abort can clear a still-unacknowledged composer.
@@ -1149,13 +1175,17 @@ impl KernelRuntimeState {
                             .get("CHARIOX_CLAUDE_NATIVE_CONTEXT_RECEIPTS")
                             .is_some_and(|v| v == "1")
                         {
-                            Box::pin(self.pump_owned_provider_output(
+                            let pumped = Box::pin(self.pump_owned_provider_output(
                                 &dispatch.session_id,
                                 &dispatch.provider_run_id,
                                 Vec::new(),
                                 true,
                             ))
-                            .await?;
+                            .await;
+                            if pumped.is_err() && from_queue && may_have_arrived() {
+                                return Err(unconfirmed());
+                            }
+                            pumped?;
                         }
 
                         if let Some(message) =
@@ -1185,6 +1215,10 @@ impl KernelRuntimeState {
                                 &dispatch.prompt_id,
                             )
                         {
+                            // Claude may still take what is written: it is not sent again.
+                            if from_queue && may_have_arrived() {
+                                return Err(unconfirmed());
+                            }
                             return Err(prompt_ack_timeout_error(
                                 dispatch,
                                 !prompt_written,
@@ -1243,6 +1277,9 @@ impl KernelRuntimeState {
             if !owned_for_write.bind_agent_event_submission(&dispatch_for_write)? {
                 return Ok(PromptDispatchAcceptance::Dropped);
             }
+            if receipt_policy == SteerReceipt::AwaitedFromQueue {
+                owned_for_write.hold_local_queued_prompt_steer(&dispatch_for_write, true)?;
+            }
             if let Some(input) = &terminal_input_for_write {
                 owned_for_write.terminal_stream.record_input(
                     &dispatch_for_write.session_id,
@@ -1261,6 +1298,10 @@ impl KernelRuntimeState {
                     operation: "write provider PTY input",
                     message: error.to_string(),
                 })??,
+                // The blocked write may still go through: this message is not sent again.
+                Err(_) if receipt_policy == SteerReceipt::AwaitedFromQueue => {
+                    return Err(DaemonError::ProviderPromptSteerUnconfirmed { provider_run_id });
+                }
                 Err(_) => {
                     return Err(DaemonError::PtyWrite {
                         provider_run_id,
@@ -1753,10 +1794,7 @@ impl KernelRuntimeState {
             });
         }
         for (settlement, prompt) in dispatches.stopped_task_settlements {
-            let state = self.clone();
-            tokio::spawn(async move {
-                state.finish_stopped_agent_task(settlement, &prompt).await;
-            });
+            self.spawn_stopped_task_settlement(settlement, prompt, None);
         }
         for task in dispatches.starting_metaagent_tasks {
             let state = self.clone();
@@ -2315,31 +2353,6 @@ impl KernelRuntimeState {
             }
             if let Err(error) = state.enqueue_prompt_dispatch(&dispatch).await {
                 let _ = state.fail_prompt_dispatch(dispatch, error).await;
-            }
-        });
-    }
-
-    pub(crate) fn spawn_queued_prompt_steer_dispatch(
-        &self,
-        dispatch: crate::app::KernelPromptDispatch,
-        provider_runtime_lanes: ProviderRunOperationLanes,
-    ) {
-        let state = self.clone();
-        tokio::spawn(async move {
-            let _permit = provider_runtime_lanes
-                .acquire(&dispatch.provider_run_id)
-                .await;
-            if let Err(error) = state.enqueue_prompt_dispatch(&dispatch).await {
-                let recipients = state
-                    .owned
-                    .attachment_store
-                    .list_session_attachment_ids(&dispatch.session_id);
-                state.owned.record_notice(
-                    &dispatch.session_id,
-                    Some(&dispatch.provider_run_id),
-                    recipients,
-                    format!("Queued prompt steer dispatch failed: {error}"),
-                );
             }
         });
     }
@@ -4848,6 +4861,272 @@ pub(in crate::runtime::state) mod tests {
             None,
             "the next run must not resume a session the CLI could not open"
         );
+    }
+
+    /// An idle Claude CLI process that exceeds `provider_process_idle_ttl_ms`
+    /// parks cleanly via `park_run_provider_only` (even while a client is
+    /// attached), terminates the resident OS process, survives subsequent sweeps
+    /// without losing its session ID, and respawns with `--resume` on the next
+    /// prompt.
+    #[tokio::test]
+    async fn the_process_sweep_parks_idle_claude_cli_after_ttl_and_resumes_seamlessly_on_next_turn()
+    {
+        let root = crate::test_support::TestTempDir::new("claude-idle-park-resume");
+        let mut config = DaemonConfig::for_tests();
+        config.provider_process_idle_ttl_ms = 60_000;
+        let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+        let (session_id, agent_id, attachment_id) = {
+            let mut app = app.lock().await;
+            let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new(
+                    root.path().display().to_string(),
+                    root.path().display().to_string(),
+                ))
+                .unwrap();
+            let agent = crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(CreateAgentRequest::new(session.id(), "claude").with_model("sonnet"))
+                .unwrap();
+            let attachment = crate::app::KernelSessionService::new(&mut app)
+                .attach(AttachRequest::new(
+                    session.id(),
+                    "kiosk-attached-client",
+                    ClientCapabilityLevel::FullTerminal,
+                ))
+                .unwrap();
+            (
+                session.id().to_string(),
+                agent.id().to_string(),
+                attachment.id().to_string(),
+            )
+        };
+        let runtime = owned_runtime_state(&app).await;
+        let pid_log = root.path().join("pids.log");
+        let args_log = root.path().join("args.log");
+        let script = format!(
+            "echo $$ >> '{}'; printf '%s\\n' \"$*\" >> '{}'; exec cat >/dev/null",
+            pid_log.display(),
+            args_log.display()
+        );
+        let run = start_fixture_claude_run(
+            &runtime,
+            root.path(),
+            &session_id,
+            &agent_id,
+            "idle-park-run",
+            &script,
+            Some("claude-sess-park-resume"),
+        );
+        runtime
+            .owned
+            .session_store
+            .set_active_provider_run(&session_id, Some(run.id().to_string()))
+            .unwrap();
+        let pid1 = wait_for_pid(&pid_log);
+        assert!(is_zombie_or_running(pid1), "fixture child must be alive");
+
+        // Before TTL elapses: the process must remain running.
+        let before_ttl = runtime
+            .reap_idle_provider_processes(run.last_activity_at_ms().saturating_add(30_000))
+            .await
+            .unwrap();
+        assert_eq!(before_ttl.idle_runs_parked, 0);
+        assert_eq!(
+            runtime
+                .owned
+                .provider_store
+                .get_run(run.id())
+                .unwrap()
+                .state(),
+            crate::provider::ProviderRunState::Running
+        );
+        assert!(is_zombie_or_running(pid1));
+
+        // After TTL elapses: idle Claude CLI parks cleanly and OS child exits.
+        let after_ttl = runtime
+            .reap_idle_provider_processes(run.last_activity_at_ms().saturating_add(60_001))
+            .await
+            .unwrap();
+        assert_eq!(after_ttl.idle_runs_parked, 1);
+        assert_eq!(
+            runtime
+                .owned
+                .provider_store
+                .get_run(run.id())
+                .unwrap()
+                .state(),
+            crate::provider::ProviderRunState::Parked
+        );
+        assert_eq!(
+            runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap()
+                .active_provider_run_id(),
+            None
+        );
+        for _ in 0..50 {
+            if !is_zombie_or_running(pid1) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            !is_zombie_or_running(pid1),
+            "parked Claude CLI process {pid1} must be terminated and reaped"
+        );
+
+        // Subsequent sweep is idempotent and never falsely ends the parked run.
+        let second_sweep = runtime
+            .reap_idle_provider_processes(run.last_activity_at_ms().saturating_add(120_000))
+            .await
+            .unwrap();
+        assert_eq!(second_sweep.idle_runs_parked, 0);
+        assert_eq!(
+            runtime
+                .owned
+                .provider_store
+                .get_run(run.id())
+                .unwrap()
+                .state(),
+            crate::provider::ProviderRunState::Parked
+        );
+        assert_eq!(
+            runtime
+                .owned
+                .agent_store
+                .get_agent(&agent_id)
+                .unwrap()
+                .provider_resume_state()
+                .provider_session_id("claude"),
+            Some("claude-sess-park-resume")
+        );
+
+        // Next prompt resumes the parked run seamlessly and spawns a fresh child
+        // with `--resume claude-sess-park-resume`.
+        let resumed = runtime
+            .owned
+            .resume_provider_run_for_session(&session_id, run.id())
+            .unwrap();
+        assert_eq!(resumed.state(), crate::provider::ProviderRunState::Running);
+        let prompt = PromptQueueItem::new(
+            "prompt-after-park",
+            &attachment_id,
+            &agent_id,
+            "continue our conversation",
+            PromptStatus::Queued,
+        );
+        let _ = runtime
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt_with_queue_policy(
+                &runtime
+                    .owned
+                    .session_store
+                    .get_session(&session_id)
+                    .unwrap(),
+                prompt,
+                false,
+                true,
+            )
+            .unwrap();
+        runtime
+            .enqueue_prompt_dispatch(&dispatch(
+                &session_id,
+                &agent_id,
+                &attachment_id,
+                run.id(),
+                "prompt-after-park",
+                "continue our conversation",
+                None,
+                false,
+            ))
+            .await
+            .unwrap();
+
+        let mut pids = Vec::new();
+        for _ in 0..100 {
+            pids = std::fs::read_to_string(&pid_log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.trim().parse::<u32>().ok())
+                .collect();
+            if pids.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            pids.len() >= 2,
+            "resumed prompt must spawn a fresh Claude process; pids={pids:?}"
+        );
+        let pid2 = pids[1];
+        assert_ne!(pid2, pid1);
+        let args = std::fs::read_to_string(&args_log).unwrap_or_default();
+        let resumed_line = args.lines().nth(1).unwrap_or_default();
+        assert!(
+            resumed_line.contains("--resume claude-sess-park-resume"),
+            "resumed Claude CLI must carry --resume session id, got: {resumed_line:?}"
+        );
+
+        // Clean up the resumed fixture child before TestTempDir drops.
+        let _ = runtime
+            .owned
+            .provider_store
+            .terminate_run_provider_only(&session_id, run.id());
+        runtime.owned.provider_store.clear_runtime(run.id());
+        for _ in 0..50 {
+            if !is_zombie_or_running(pid2) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// A Claude CLI process whose session currently has an active prompt must
+    /// never be parked by the idle reaper, even if `now_ms` is past TTL.
+    #[tokio::test]
+    async fn the_process_sweep_does_not_park_claude_cli_while_prompt_is_active() {
+        let (root, runtime, session_id, agent_id, _attachment_id, _prompt_id, _) =
+            runtime_with_active_prompt_and_history(Some("active work")).await;
+        let pid_file = root.path().join("active-no-park.pid");
+        let run = start_fixture_claude_run(
+            &runtime,
+            root.path(),
+            &session_id,
+            &agent_id,
+            "active-no-park-run",
+            &format!("echo $$ > '{}'; exec cat >/dev/null", pid_file.display()),
+            Some("claude-sess-active"),
+        );
+        let pid = wait_for_pid(&pid_file);
+        let summary = runtime
+            .reap_idle_provider_processes(run.last_activity_at_ms().saturating_add(600_000))
+            .await
+            .unwrap();
+        assert_eq!(summary.idle_runs_parked, 0);
+        assert_eq!(
+            runtime
+                .owned
+                .provider_store
+                .get_run(run.id())
+                .unwrap()
+                .state(),
+            crate::provider::ProviderRunState::Running
+        );
+        assert!(is_zombie_or_running(pid));
+
+        let _ = runtime
+            .owned
+            .provider_store
+            .terminate_run_provider_only(&session_id, run.id());
+        runtime.owned.provider_store.clear_runtime(run.id());
+        for _ in 0..50 {
+            if !is_zombie_or_running(pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// A prompt dispatched to a run whose Claude process died while idle moves

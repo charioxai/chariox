@@ -28,6 +28,8 @@ test('the Linux release kernel is built with native-display and pinned LGPL FFmp
   const buildFfmpeg = readFileSync(new URL('../apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh', import.meta.url), 'utf8');
   assert.match(buildFfmpeg, /--enable-vaapi/);
   assert.match(buildFfmpeg, /--enable-encoder=h264_vaapi/);
+  assert.match(buildFfmpeg, /--enable-v4l2-m2m/);
+  assert.match(buildFfmpeg, /--enable-encoder=h264_v4l2m2m/);
   assert.match(buildFfmpeg, /COPYING\.LGPLv2\.1/);
   assert.match(buildFfmpeg, /COPYING\.VAAPI-MIT/);
   assert.match(buildFfmpeg, /FFMPEG-NOTICE\.txt/);

@@ -47,7 +47,8 @@ const highlighter = createLazyRenderer<HighlightInput>({
   load: async () => {
     const url = highlighterUrl()
     if (!url) return null
-    const module = await import(/* @vite-ignore */ (++loadAttempt === 1 ? url : `${url}?retry=${loadAttempt}`)) as { highlightCode?: (code: string, language: string) => Promise<string | null> }
+    const retrySeparator = url.includes("?") ? "&" : "?"
+    const module = await import(/* @vite-ignore */ (++loadAttempt === 1 ? url : `${url}${retrySeparator}retry=${loadAttempt}`)) as { highlightCode?: (code: string, language: string) => Promise<string | null> }
     const highlightCode = module.highlightCode
     return highlightCode ? (input) => highlightCode(input.code, input.language) : null
   },
@@ -62,7 +63,8 @@ const highlighter = createLazyRenderer<HighlightInput>({
 })
 
 export function highlightLanguage(language: string): string | null {
-  return languageAliases[language.trim().toLowerCase()] ?? null
+  const normalized = language.trim().toLowerCase()
+  return Object.hasOwn(languageAliases, normalized) ? languageAliases[normalized]! : null
 }
 
 export function codeHighlightKey(code: string, language: string): string {

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local protocol-478 drill through the real router and kernel-private state.
 use super::*;
 use crate::local::{
@@ -32,7 +33,7 @@ fn cloud_kernel_ownership_local_router_drill() {
     let claims = {
         use base64::Engine;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-            serde_json::json!({"public_key_thumbprint":key,"exp":4102444800_u64}).to_string(),
+            serde_json::json!({"public_key_thumbprint":key,"exp":4102444800_u64,"aud":"wss://relay.example.test/","realm_id":"realm-a"}).to_string(),
         )
     };
     let fixture = serve_cloud(
@@ -139,6 +140,218 @@ fn cloud_kernel_ownership_local_router_drill() {
     fs::remove_dir_all(root).unwrap();
 }
 
+// Row 1315: Cloud answered 502 to the poll right after the person approved. The login stays open, so the client asks again
+// and gets the approval, and no second login (and no second approval card) is started for the same kernel.
+#[test]
+fn a_cloud_error_during_the_login_poll_keeps_the_login_open_until_the_approval_lands() {
+    use crate::local::CloudRelayLoginPollStatus;
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let temp = crate::test_support::TestTempDir::new("kauth-poll-502");
+    let root = temp.path();
+    std::env::set_var("CHARIOX_HOME", root);
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "kernel-a".into();
+    config.host_machine_id = "machine-fixture".into();
+    config.user_config.state.path = Some(root.join("a/state.db").to_string_lossy().into());
+    let key = crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let profile = serde_json::json!({"email":"owner@example.test", "accountId":"account-a", "userId":"owner-a", "accountSlug":"fixture", "realmId":"realm-a", "relayUrl":"wss://relay.example.test", "issuerId":"fixture", "kernelId":"kernel-a", "machineId":"machine-fixture", "publicKeyThumbprint":key});
+    let harness = LocalRouterTestHarness::with_config(config);
+    // The fixture accepts exactly one start: a second login would fail its path check.
+    let fixture = serve_cloud(
+        listener,
+        vec![
+            ("/auth/device/start", "200 OK", device_start()),
+            (
+                "/auth/device/poll",
+                "502 Bad Gateway",
+                serde_json::json!({"error":"bad gateway"}),
+            ),
+            (
+                "/auth/device/poll",
+                "200 OK",
+                serde_json::json!({"status":"approved", "profile":profile, "kernelCredential":"synthetic-kernel-grant"}),
+            ),
+        ],
+    );
+    harness
+        .dispatch(LocalDaemonRequest::StartCloudRelayLogin(
+            StartCloudRelayLoginRequest {
+                api_url: url.clone(),
+                client_id: None,
+                client_alias: None,
+                machine_id: None,
+            },
+        ))
+        .unwrap();
+    let poll = || {
+        let LocalDaemonResponse::CloudRelayLoginPolled { result } = harness
+            .dispatch(LocalDaemonRequest::PollCloudRelayLogin(
+                PollCloudRelayLoginRequest {
+                    api_url: url.clone(),
+                    device_code: "synthetic-device".into(),
+                    supports_access_denied: None,
+                },
+            ))
+            .expect("a Cloud outage is not an error to the client")
+        else {
+            panic!("expected a poll result");
+        };
+        result
+    };
+    let during_outage = poll();
+    assert_eq!(
+        during_outage.status,
+        CloudRelayLoginPollStatus::AuthorizationPending
+    );
+    assert_eq!(during_outage.interval_seconds, Some(5));
+    assert!(during_outage.profile.is_none());
+    let approved = poll();
+    assert_eq!(approved.status, CloudRelayLoginPollStatus::Approved);
+    assert_eq!(
+        approved
+            .profile
+            .expect("approved profile")
+            .kernel_id
+            .as_deref(),
+        Some("kernel-a")
+    );
+    assert_eq!(fixture.join().unwrap().len(), 3);
+}
+
+// Row 1315: a rate-limited 429 poll backs off instead of failing and restarting the login.
+#[test]
+fn a_rate_limited_429_during_the_login_poll_keeps_the_login_open_until_the_approval_lands() {
+    use crate::local::CloudRelayLoginPollStatus;
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let temp = crate::test_support::TestTempDir::new("kauth-poll-429");
+    let root = temp.path();
+    std::env::set_var("CHARIOX_HOME", root);
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "kernel-a".into();
+    config.host_machine_id = "machine-fixture".into();
+    config.user_config.state.path = Some(root.join("a/state.db").to_string_lossy().into());
+    let key = crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let profile = serde_json::json!({"email":"owner@example.test", "accountId":"account-a", "userId":"owner-a", "accountSlug":"fixture", "realmId":"realm-a", "relayUrl":"wss://relay.example.test", "issuerId":"fixture", "kernelId":"kernel-a", "machineId":"machine-fixture", "publicKeyThumbprint":key});
+    let harness = LocalRouterTestHarness::with_config(config);
+    let fixture = serve_cloud(
+        listener,
+        vec![
+            ("/auth/device/start", "200 OK", device_start()),
+            (
+                "/auth/device/poll",
+                "429 Too Many Requests",
+                serde_json::json!({"error":{"code":"rate_limited","message":"slow down"}}),
+            ),
+            (
+                "/auth/device/poll",
+                "200 OK",
+                serde_json::json!({"status":"approved", "profile":profile, "kernelCredential":"synthetic-kernel-grant"}),
+            ),
+        ],
+    );
+    harness
+        .dispatch(LocalDaemonRequest::StartCloudRelayLogin(
+            StartCloudRelayLoginRequest {
+                api_url: url.clone(),
+                client_id: None,
+                client_alias: None,
+                machine_id: None,
+            },
+        ))
+        .unwrap();
+    let poll = || {
+        let LocalDaemonResponse::CloudRelayLoginPolled { result } = harness
+            .dispatch(LocalDaemonRequest::PollCloudRelayLogin(
+                PollCloudRelayLoginRequest {
+                    api_url: url.clone(),
+                    device_code: "synthetic-device".into(),
+                    supports_access_denied: None,
+                },
+            ))
+            .expect("a 429 rate-limited poll must back off instead of failing the login")
+        else {
+            panic!("expected a poll result");
+        };
+        result
+    };
+    let during_rate_limit = poll();
+    assert_eq!(
+        during_rate_limit.status,
+        CloudRelayLoginPollStatus::AuthorizationPending
+    );
+    assert_eq!(during_rate_limit.interval_seconds, Some(5));
+    assert!(during_rate_limit.profile.is_none());
+    let approved = poll();
+    assert_eq!(approved.status, CloudRelayLoginPollStatus::Approved);
+    assert_eq!(
+        approved
+            .profile
+            .expect("approved profile")
+            .kernel_id
+            .as_deref(),
+        Some("kernel-a")
+    );
+    assert_eq!(fixture.join().unwrap().len(), 3);
+}
+
+// A poll Cloud refuses with a client error repeats until the code expires, so the client sees it at once.
+#[test]
+fn a_client_error_during_the_login_poll_is_an_error_not_a_retry() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let temp = crate::test_support::TestTempDir::new("kauth-poll-404");
+    let root = temp.path();
+    std::env::set_var("CHARIOX_HOME", root);
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "kernel-a".into();
+    config.host_machine_id = "machine-fixture".into();
+    config.user_config.state.path = Some(root.join("a/state.db").to_string_lossy().into());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let harness = LocalRouterTestHarness::with_config(config);
+    let fixture = serve_cloud(
+        listener,
+        vec![
+            ("/auth/device/start", "200 OK", device_start()),
+            (
+                "/auth/device/poll",
+                "404 Not Found",
+                serde_json::json!({"error":{"code":"not_found","message":"unknown device code"}}),
+            ),
+        ],
+    );
+    harness
+        .dispatch(LocalDaemonRequest::StartCloudRelayLogin(
+            StartCloudRelayLoginRequest {
+                api_url: url.clone(),
+                client_id: None,
+                client_alias: None,
+                machine_id: None,
+            },
+        ))
+        .unwrap();
+    let refused = harness
+        .dispatch(LocalDaemonRequest::PollCloudRelayLogin(
+            PollCloudRelayLoginRequest {
+                api_url: url,
+                device_code: "synthetic-device".into(),
+                supports_access_denied: None,
+            },
+        ))
+        .expect_err("a 404 on the poll is not a transient Cloud error");
+    assert!(refused.to_string().contains("404"), "{refused}");
+    assert_eq!(fixture.join().unwrap().len(), 2);
+}
+
 // A kernel linked to one Cloud account refuses an approval for another and withdraws it in Cloud at once: Cloud lists the
 // kernel from the approval on, and a refused enrollment left there opens as a kernel that never connects.
 #[test]
@@ -221,6 +434,142 @@ fn cloud_enrollment_for_another_account_is_withdrawn_in_cloud() {
         serde_json::json!({"kernelCredential":"synthetic-grant-b", "accountId":"account-b", "realmId":"realm-account-b", "kernelId":"kernel-a"}),
         "the refused approval is unlinked with its own credential"
     );
+    drop(harness);
+}
+
+#[test]
+fn unreachable_cloud_unlink_forgets_local_link_and_allows_reenrollment() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let temp = crate::test_support::TestTempDir::new("kauth-unreachable-unlink");
+    let root = temp.path();
+    std::env::set_var("CHARIOX_HOME", root);
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "kernel-a".into();
+    config.host_machine_id = "machine-fixture".into();
+    config.user_config.state.path = Some(root.join("a/state.db").to_string_lossy().into());
+    let key = crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
+    let approval = |account: &str, credential: &str| {
+        serde_json::json!({
+            "status": "approved",
+            "kernelCredential": credential,
+            "profile": {
+                "email": "owner@example.test",
+                "accountId": account,
+                "userId": format!("owner-{account}"),
+                "accountSlug": "fixture",
+                "realmId": format!("realm-{account}"),
+                "relayUrl": "wss://relay.example.test",
+                "issuerId": "fixture",
+                "kernelId": "kernel-a",
+                "machineId": "machine-fixture",
+                "publicKeyThumbprint": key
+            }
+        })
+    };
+
+    // 1. Enroll into Cloud A, then stop Cloud A so its port is completely unreachable.
+    let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener_a.set_nonblocking(true).unwrap();
+    let url_a = format!("http://{}", listener_a.local_addr().unwrap());
+    let harness = LocalRouterTestHarness::with_config(config);
+    let fixture_a = serve_cloud(
+        listener_a,
+        vec![
+            ("/auth/device/start", "200 OK", device_start()),
+            (
+                "/auth/device/poll",
+                "200 OK",
+                approval("account-a", "synthetic-grant-a"),
+            ),
+        ],
+    );
+    harness
+        .dispatch(LocalDaemonRequest::StartCloudRelayLogin(
+            StartCloudRelayLoginRequest {
+                api_url: url_a.clone(),
+                client_id: None,
+                client_alias: None,
+                machine_id: None,
+            },
+        ))
+        .unwrap();
+    harness
+        .dispatch(LocalDaemonRequest::PollCloudRelayLogin(
+            PollCloudRelayLoginRequest {
+                api_url: url_a,
+                device_code: "synthetic-device".into(),
+                supports_access_denied: None,
+            },
+        ))
+        .unwrap();
+    fixture_a.join().unwrap();
+
+    // 2. LogoutCloudRelay while Cloud A is unreachable must succeed locally and clear the link.
+    harness
+        .dispatch(LocalDaemonRequest::LogoutCloudRelay(
+            LogoutCloudRelayRequest {
+                revoke_client: false,
+                revoke_machine: false,
+            },
+        ))
+        .expect("unreachable old Cloud must not block local unlink");
+    assert!(matches!(
+        harness
+            .dispatch(LocalDaemonRequest::CloudRelayStatus(
+                CloudRelayStatusRequest
+            ))
+            .unwrap(),
+        LocalDaemonResponse::CloudRelayStatus { profile: None }
+    ));
+
+    // 3. After dropping the unreachable link, the kernel can enroll into Cloud B cleanly.
+    let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener_b.set_nonblocking(true).unwrap();
+    let url_b = format!("http://{}", listener_b.local_addr().unwrap());
+    let fixture_b = serve_cloud(
+        listener_b,
+        vec![
+            ("/auth/device/start", "200 OK", device_start()),
+            (
+                "/auth/device/poll",
+                "200 OK",
+                approval("account-b", "synthetic-grant-b"),
+            ),
+        ],
+    );
+    harness
+        .dispatch(LocalDaemonRequest::StartCloudRelayLogin(
+            StartCloudRelayLoginRequest {
+                api_url: url_b.clone(),
+                client_id: None,
+                client_alias: None,
+                machine_id: None,
+            },
+        ))
+        .unwrap();
+    harness
+        .dispatch(LocalDaemonRequest::PollCloudRelayLogin(
+            PollCloudRelayLoginRequest {
+                api_url: url_b,
+                device_code: "synthetic-device".into(),
+                supports_access_denied: None,
+            },
+        ))
+        .unwrap();
+    let status = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::CloudRelayStatus(
+                CloudRelayStatusRequest,
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        status["CloudRelayStatus"]["profile"]["account_id"], "account-b",
+        "kernel must enroll into Cloud B after forgetting unreachable Cloud A"
+    );
+    fixture_b.join().unwrap();
     drop(harness);
 }
 
@@ -359,6 +708,191 @@ fn poll_cloud_relay_login_with_dev_stub_rejects_before_persisting_enrolling_or_n
     let requests = fixture.join().unwrap();
     assert_eq!(requests.len(), 1);
     drop(harness);
+}
+
+/// Row 1128: the Rooms this computer's own terminal lists.
+fn rooms_of_this_computer(harness: &LocalRouterTestHarness) -> std::collections::BTreeSet<String> {
+    let LocalDaemonResponse::SessionsListed { sessions } = harness
+        .dispatch_from_this_computer(LocalDaemonRequest::ListSessions(
+            crate::local::ListSessionsRequest,
+        ))
+        .unwrap()
+    else {
+        panic!("expected the Room list");
+    };
+    sessions.iter().map(|room| room.id().to_owned()).collect()
+}
+
+/// Row 1128: a Room the person makes on this computer.
+fn new_room(harness: &LocalRouterTestHarness, label: &str) -> String {
+    let LocalDaemonResponse::SessionCreated { session, .. } = harness
+        .dispatch_from_this_computer(LocalDaemonRequest::CreateSession(
+            harness.fixture_session_request(label),
+        ))
+        .unwrap()
+    else {
+        panic!("expected a new Room");
+    };
+    session.id().to_owned()
+}
+
+/// Row 1128: requests that name a Room by its id, reading it and changing it.
+fn requests_by_room_id(room: &str) -> Vec<LocalDaemonRequest> {
+    vec![
+        LocalDaemonRequest::GetSessionState(crate::local::GetSessionStateRequest {
+            session_id: room.into(),
+        }),
+        LocalDaemonRequest::GetSessionHistoryOutline(
+            crate::local::GetSessionHistoryOutlineRequest {
+                session_id: room.into(),
+                agent_ids: None,
+                latest_prompt_count: Some(4),
+                cursor: None,
+                after_sequence: None,
+                include_prefetched_content: true,
+            },
+        ),
+        LocalDaemonRequest::AliasSession(crate::local::AliasSessionRequest {
+            session_id: room.into(),
+            alias: format!("renamed-{}", rand::random::<u32>()),
+        }),
+    ]
+}
+
+// Row 1128: signing out keeps the person's Rooms usable on their own computer, before and after a
+// restart and without Cloud. Whose Rooms a linked account sees stays as it was.
+#[test]
+fn rooms_stay_usable_after_sign_out_and_a_restart_without_cloud() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let temp = crate::test_support::TestTempDir::new("row1128-signed-out-rooms");
+    std::env::set_var("CHARIOX_HOME", temp.path());
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "kernel-row1128".into();
+    config.host_machine_id = "machine-row1128".into();
+    config.user_config.state.path = Some(temp.path().join("a/state.db").to_string_lossy().into());
+    let account = |name: &str| crate::config::PersistedCloudRelayProfile {
+        // Nothing listens here: Cloud is down for the whole test.
+        api_url: "http://127.0.0.1:1".into(),
+        relay_url: "wss://relay.example.test".into(),
+        account_id: format!("account-{name}"),
+        user_id: format!("person-{name}"),
+        realm_id: format!("realm-{name}"),
+        machine_id: Some("machine-row1128".into()),
+        kernel_id: Some("kernel-row1128".into()),
+        kernel_credential: Some(format!("synthetic-grant-{name}")),
+        ..Default::default()
+    };
+    let link = |harness: &LocalRouterTestHarness, name: &str| {
+        harness
+            .block_on(
+                harness
+                    .runtime_state()
+                    .persist_cloud_relay_profile(Some(account(name))),
+            )
+            .unwrap();
+    };
+    let sign_out = |harness: &LocalRouterTestHarness| {
+        harness
+            .dispatch_from_this_computer(LocalDaemonRequest::LogoutCloudRelay(
+                LogoutCloudRelayRequest {
+                    revoke_client: false,
+                    revoke_machine: false,
+                },
+            ))
+            .unwrap();
+    };
+    // A new kernel process: it knows only what the last one stored.
+    let restart = |harness: LocalRouterTestHarness| {
+        drop(harness);
+        let mut config = config.clone();
+        config.try_load_kernel_cloud_state(false).unwrap();
+        LocalRouterTestHarness::with_config(config)
+    };
+    let usable = |harness: &LocalRouterTestHarness, rooms: &[&String], when: &str| {
+        let listed = rooms_of_this_computer(harness);
+        assert_eq!(
+            listed,
+            rooms.iter().map(|room| (*room).clone()).collect(),
+            "{when}"
+        );
+        for room in rooms {
+            for request in requests_by_room_id(room) {
+                let name = format!("{request:?}");
+                harness
+                    .dispatch_from_this_computer(request)
+                    .unwrap_or_else(|error| panic!("{when}: {name}: {error}"));
+            }
+        }
+    };
+
+    // A computer that was never linked gives its Rooms to the first account.
+    let harness = LocalRouterTestHarness::with_config(config.clone());
+    let before = new_room(&harness, "row1128-before");
+    link(&harness, "a");
+    let during = new_room(&harness, "row1128-during");
+    usable(&harness, &[&before, &during], "while linked");
+
+    sign_out(&harness);
+    usable(&harness, &[&before, &during], "after sign-out");
+    let after = new_room(&harness, "row1128-after");
+    let harness = restart(harness);
+    let first = [&before, &during, &after];
+    usable(&harness, &first, "after sign-out and a restart");
+
+    // The owner is remembered, the right to use Cloud is not.
+    harness.with_app(|app| assert_eq!(app.config().cloud_relay, None));
+    assert!(harness
+        .dispatch_from_this_computer(LocalDaemonRequest::ConnectCloudRelay(
+            ConnectCloudRelayRequest,
+        ))
+        .unwrap_err()
+        .to_string()
+        .contains("cloud relay profile missing"));
+
+    // As before this change, another account does not see what the first one had while linked.
+    link(&harness, "b");
+    let refused = |harness: &LocalRouterTestHarness, when: &str| {
+        let listed = rooms_of_this_computer(harness);
+        for room in [&before, &during] {
+            assert!(!listed.contains(room), "{when}: listed");
+            for request in requests_by_room_id(room) {
+                let name = format!("{request:?}");
+                assert!(
+                    harness.dispatch_from_this_computer(request).is_err(),
+                    "{when}: {name}"
+                );
+            }
+        }
+    };
+    refused(&harness, "the second account");
+    let harness = restart(harness);
+    refused(&harness, "the second account after a restart");
+    let second = new_room(&harness, "row1128-second");
+    sign_out(&harness);
+    usable(&harness, &[&second], "after the second account signed out");
+    refused(&harness, "after the second account signed out");
+
+    // The first account comes back to its own Rooms.
+    link(&harness, "a");
+    usable(&harness, &first, "the first account again");
+    let harness = restart(harness);
+    usable(&harness, &first, "the first account again after a restart");
+
+    // Removed in Cloud, with nobody signing out here: the person keeps their Rooms all the same.
+    harness
+        .block_on(
+            harness.runtime_state().mark_cloud_kernel_removal(
+                account("a"),
+                crate::config::CloudKernelRemoval::Permanent,
+            ),
+        )
+        .unwrap();
+    usable(&harness, &first, "after a removal in Cloud");
+    let harness = restart(harness);
+    usable(&harness, &first, "after a removal in Cloud and a restart");
+    sign_out(&harness);
+    usable(&harness, &first, "after a removal in Cloud and a sign-out");
 }
 
 /// Row 61: a kernel linked to a Cloud fixture that acknowledges one unlink.

@@ -46,6 +46,9 @@ pub(crate) fn focus_projection_refresh(request: &LocalDaemonRequest) -> FocusPro
         LocalDaemonRequest::HideAgent(request) => FocusProjectionRefresh::SnapshotSession {
             session_id: request.session_id.clone(),
         },
+        LocalDaemonRequest::HideSubAgents(request) => FocusProjectionRefresh::SnapshotSession {
+            session_id: request.session_id.clone(),
+        },
         LocalDaemonRequest::DestroyAgent(request) => FocusProjectionRefresh::SnapshotSession {
             session_id: request.session_id.clone(),
         },
@@ -125,7 +128,8 @@ impl SessionProjectionRefresh {
                 | LocalDaemonResponse::AgentFocused { agent } => {
                     vec![agent.session_id().to_string()]
                 }
-                LocalDaemonResponse::AgentOutputSeenAcknowledged { session_id, .. } => {
+                LocalDaemonResponse::AgentOutputSeenAcknowledged { session_id, .. }
+                | LocalDaemonResponse::SubAgentsHidden { session_id, .. } => {
                     vec![session_id.clone()]
                 }
                 LocalDaemonResponse::AgentFocusCycled { agent: Some(agent) } => {
@@ -157,6 +161,7 @@ pub(crate) fn session_projection_refresh(request: &LocalDaemonRequest) -> Sessio
         | LocalDaemonRequest::UpdateAgentProfileAtTurnEnd(_)
         | LocalDaemonRequest::UpdateAgentSubstitutes(_)
         | LocalDaemonRequest::HideAgent(_)
+        | LocalDaemonRequest::HideSubAgents(_)
         | LocalDaemonRequest::DestroyAgent(_)
         | LocalDaemonRequest::DeleteFinishedAgents(_) => {
             SessionProjectionRefresh::SnapshotAgentResponse

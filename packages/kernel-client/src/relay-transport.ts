@@ -8,17 +8,19 @@ import type {
 import { decryptRelayPayload, encryptRelayPayload, type RelayClientIdentity } from "./relay-crypto.js"
 import type { EncryptedRelayPayload } from "./kernel-transport-frames.js"
 
+function requireNonEmptyText(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new Error(`${label} is required`)
+  }
+  return value
+}
+
 export function buildRelayConnectFrame(authToken: string | null, target: RelayTarget | null): RelayConnectFrame {
-  if (!authToken) {
-    throw new Error("relay auth token is required")
-  }
-  if (!target?.daemon_id && !target?.daemon_alias) {
-    throw new Error("relay target daemon id or alias is required")
-  }
+  const token = requireNonEmptyText(authToken, "relay auth token")
   return {
     kind: "client_connect",
-    auth_token: authToken,
-    target: target ?? {},
+    auth_token: token,
+    target: requireRelayTarget(target),
   }
 }
 
@@ -29,30 +31,29 @@ export function normalizeRelayRequest(
   daemonPublicKey: string | null,
   identity?: RelayClientIdentity | null,
 ): { frame: RelayRequestFrame; decryptResponse: (payload: EncryptedRelayPayload) => string } {
+  const resolvedRequestId = requireNonEmptyText(requestId, "relay request id")
   const resolvedTarget = requireRelayTarget(target)
-  if (!daemonPublicKey) {
-    throw new Error("relay daemon public key is required")
-  }
+  const resolvedDaemonPublicKey = requireNonEmptyText(daemonPublicKey, "relay daemon public key")
   const command = relayCommandEnvelope(request) ?? {
-    command_id: requestId,
+    command_id: resolvedRequestId,
     request,
   }
   const plaintext = Buffer.from(JSON.stringify(command), "utf8")
-  const ephemeral = identity ? null : encryptRelayPayload(daemonPublicKey, plaintext)
+  const ephemeral = identity ? null : encryptRelayPayload(resolvedDaemonPublicKey, plaintext)
   const payload = identity
-    ? identity.encrypt(daemonPublicKey, plaintext)
+    ? identity.encrypt(resolvedDaemonPublicKey, plaintext)
     : ephemeral!.payload
   const decryptResponse = identity
-    ? (response: EncryptedRelayPayload) => identity.decrypt(response, daemonPublicKey)
+    ? (response: EncryptedRelayPayload) => identity.decrypt(response, resolvedDaemonPublicKey)
     : (response: EncryptedRelayPayload) => decryptRelayPayloadFromExpectedSender(
       ephemeral!.privateKey,
       response,
-      daemonPublicKey,
+      resolvedDaemonPublicKey,
     )
   return {
     frame: {
       kind: "client_request",
-      request_id: requestId,
+      request_id: resolvedRequestId,
       target: resolvedTarget,
       encrypted_request: payload,
     },
@@ -65,7 +66,13 @@ export function decryptRelayPayloadFromExpectedSender(
   payload: EncryptedRelayPayload,
   expectedSenderPublicKey: string,
 ): string {
-  if (!expectedSenderPublicKey || payload.sender_public_key !== expectedSenderPublicKey) {
+  if (
+    !payload
+    || typeof payload !== "object"
+    || typeof expectedSenderPublicKey !== "string"
+    || expectedSenderPublicKey.trim() === ""
+    || payload.sender_public_key !== expectedSenderPublicKey
+  ) {
     throw new Error("relay sender identity mismatch")
   }
   return decryptRelayPayload(privateKey, payload)
@@ -100,14 +107,32 @@ export function buildRelaySubscribeFrame(input: {
   readonly subscriptionScope?: string | undefined
   readonly heartbeatIntervalMs?: number | undefined
 }): RelaySubscribeFrame {
+  const requestId = requireNonEmptyText(input.requestId, "relay request id")
+  const subscriptionId = requireNonEmptyText(input.subscriptionId, "relay subscription id")
+  const target = requireRelayTarget(input.target)
+  const sessionId = requireNonEmptyText(input.sessionId, "relay session id")
+  const attachmentId = requireNonEmptyText(input.attachmentId, "relay attachment id")
+  const clientPublicKey = requireNonEmptyText(input.clientPublicKey, "relay client public key")
+  if (
+    input.resumeFromEventId !== null
+    && (!Number.isSafeInteger(input.resumeFromEventId) || input.resumeFromEventId < 0)
+  ) {
+    throw new Error("relay resume event id must be a non-negative integer")
+  }
+  if (
+    input.heartbeatIntervalMs !== undefined
+    && (!Number.isSafeInteger(input.heartbeatIntervalMs) || input.heartbeatIntervalMs <= 0)
+  ) {
+    throw new Error("relay heartbeat interval must be a positive integer")
+  }
   const frame: RelaySubscribeFrame = {
     kind: "client_subscribe",
-    request_id: input.requestId,
-    subscription_id: input.subscriptionId,
-    target: requireRelayTarget(input.target),
-    session_id: input.sessionId,
-    attachment_id: input.attachmentId,
-    client_public_key: input.clientPublicKey,
+    request_id: requestId,
+    subscription_id: subscriptionId,
+    target,
+    session_id: sessionId,
+    attachment_id: attachmentId,
+    client_public_key: clientPublicKey,
     resume_from_event_id: input.resumeFromEventId,
   }
   if (input.subscriptionScope) {
@@ -126,14 +151,16 @@ export function buildRelayUnsubscribeFrame(
 ): RelayUnsubscribeFrame {
   return {
     kind: "client_unsubscribe",
-    request_id: requestId,
-    subscription_id: subscriptionId,
-    client_public_key: clientPublicKey,
+    request_id: requireNonEmptyText(requestId, "relay request id"),
+    subscription_id: requireNonEmptyText(subscriptionId, "relay subscription id"),
+    client_public_key: requireNonEmptyText(clientPublicKey, "relay client public key"),
   }
 }
 
 export function requireRelayTarget(target: RelayTarget | null): RelayTarget {
-  if (!target?.daemon_id && !target?.daemon_alias) {
+  const hasId = typeof target?.daemon_id === "string" && target.daemon_id.trim() !== ""
+  const hasAlias = typeof target?.daemon_alias === "string" && target.daemon_alias.trim() !== ""
+  if (!target || (!hasId && !hasAlias)) {
     throw new Error("relay target daemon id or alias is required")
   }
   return target

@@ -24,6 +24,11 @@ import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { LocalIpcClient } from "../../packages/kernel-client/dist/ipc.js"
 import { runDiskCells } from "./process-admission-disk-cells.mjs"
+import {
+  buildProcessAdmissionSpawnChoice,
+  initializeProcessAdmissionProviders,
+  planProcessAdmissionProviders,
+} from "./process-admission-providers.mjs"
 
 const flags = new Map()
 for (let i = 2; i < process.argv.length; i++) flags.set(process.argv[i], process.argv[++i])
@@ -31,7 +36,7 @@ const need = key => { assert.equal(typeof flags.get(key), "string", `${key} is r
 const scenario = need("--scenario")
 assert(["memory", "disk", "temp", "room-isolation", "trim", "trim-live", "disk-volumes", "disk-waits", "disk-replay", "stop-cycles", "runaway", "ui"].includes(scenario), "unknown scenario")
 const kernelBinary = resolve(need("--kernel-binary")), stateRoot = resolve(need("--state-root")), evidence = resolve(need("--evidence-dir"))
-const loginFile = resolve(need("--login-file"))
+const providerPlan = planProcessAdmissionProviders(flags)
 const builds = Number(flags.get("--builds") ?? 5), memoryLimit = flags.get("--mem") ?? "7G"
 const boundrun = flags.get("--boundrun") ?? "/root/.chariox/dev/lanes-miguel-r28/agents/boundrun.sh"
 assert(stateRoot.startsWith("/root/.chariox/dev/"), "state belongs under /root/.chariox/dev")
@@ -314,30 +319,15 @@ try {
   })
   // An attachment that stays quiet is reaped: keep it alive.
   pump = setInterval(() => { rpc({ PumpTerminalOutput: { session_id: sessionId, attachment_id: att.attachment.id } }).catch(() => {}) }, 2000)
-  const claudeProfile = (await rpc({ SetProviderAccountCredential: { provider: "claude", account_profile: "default", value: readFileSync(loginFile, "utf8").trim(), overwrite: true } })).ProviderAccountCredentialStored.account_profile
-  note("login-stored")
-  const agentCount = Number(flags.get("--agents") ?? 1)
-  // --codex-agents 5,4: those agent numbers run Codex (a linked profile, --codex-profile-dir) instead of Claude;
-  // --opencode-agents 3 the same for OpenCode (--opencode-profile-dir, --opencode-model).
-  const codexNumbers = (flags.get("--codex-agents") ?? "").split(",").filter(Boolean).map(Number)
-  const opencodeNumbers = (flags.get("--opencode-agents") ?? "").split(",").filter(Boolean).map(Number)
-  if (codexNumbers.length) {
-    await rpc({ LinkProviderAccountProfile: { provider: "codex", label: "drill-codex", path: resolve(need("--codex-profile-dir")) } })
-    note("codex-linked")
-  }
-  if (opencodeNumbers.length) {
-    const linked = (await rpc({ LinkProviderAccountProfile: { provider: "opencode", label: "drill-opencode", path: resolve(need("--opencode-profile-dir")) } })).ProviderAccountProfile.profile
-    await rpc({ RefreshProviderAccountProfile: { provider: "opencode", account_profile: linked.profile_id } })
-    note("opencode-linked", { profile: linked.profile_id })
-  }
-  const opencodeProfile = opencodeNumbers.length ? (await rpc({ ListProviderAccountProfiles: { provider: "opencode" } })).ProviderAccountProfilesListed.profiles.find(p => p.label === "drill-opencode").profile_id : null
-  const providerOf = n => codexNumbers.includes(n) ? "codex" : opencodeNumbers.includes(n) ? "opencode" : "claude"
+  const providerProfiles = await initializeProcessAdmissionProviders(providerPlan, {
+    rpc,
+    readLoginToken: file => readFileSync(file, "utf8").trim(),
+    note,
+  })
+  const providerOf = n => providerPlan.assignedProvider.get(n) ?? providerPlan.defaultProvider
   const agents = []
-  for (let n = 1; n <= agentCount; n++) {
-    const provider = providerOf(n)
-    const choice = provider === "codex" ? { account_profile: "drill-codex", model: "gpt-6-luna", effort: "low" }
-      : provider === "opencode" ? { account_profile: opencodeProfile, model: flags.get("--opencode-model") ?? "opencode-go/deepseek-v4.1-flash" }
-      : { account_profile: claudeProfile, model: "claude-haiku-5-5" }
+  for (let n = 1; n <= providerPlan.agentCount; n++) {
+    const { provider, choice } = buildProcessAdmissionSpawnChoice(providerPlan, providerProfiles, n)
     const spawned = (await rpc({ SpawnAgent: { session_id: sessionId, provider, ...choice, permission_level: "yolo", alias: `builder${n}` } })).AgentSpawned.agent
     note("agent", { n, provider, id: spawned.id, model: choice.model })
     agents.push(spawned)
@@ -475,9 +465,9 @@ done
     const [file, marker] = spec.split(":")
     const started = Date.now()
     // A Codex agent gets <name>-codex.txt and ends by writing answer-bN.txt (its transcripts are not read).
-    const templateFor = n => readFileSync(resolve(codexNumbers.includes(n) ? file.replace(/\.txt$/, "-codex.txt") : file), "utf8")
+    const templateFor = n => readFileSync(resolve(providerOf(n) === "codex" ? file.replace(/\.txt$/, "-codex.txt") : file), "utf8")
     await Promise.all(agents.map((target, i) => ask(templateFor(i + 1).replaceAll("{N}", String(i + 1)), target)))
-    await Promise.all(agents.map((_, i) => until(() => codexNumbers.includes(i + 1) ? existsSync(join(work, `answer-b${i + 1}.txt`)) : transcripts().includes(`${marker}_b${i + 1}`), `agent ${i + 1} answer ${marker}`, Number(flags.get("--wait-s") ?? 900) * 1000)
+    await Promise.all(agents.map((_, i) => until(() => providerOf(i + 1) === "codex" ? existsSync(join(work, `answer-b${i + 1}.txt`)) : transcripts().includes(`${marker}_b${i + 1}`), `agent ${i + 1} answer ${marker}`, Number(flags.get("--wait-s") ?? 900) * 1000)
       .then(() => note("answered", { agent: i + 1, marker, seconds: ((Date.now() - started) / 1000).toFixed(1) }))))
     report[`round_${marker}_s`] = (Date.now() - started) / 1000
   }

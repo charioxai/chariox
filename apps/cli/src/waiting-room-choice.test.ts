@@ -6,9 +6,9 @@ import { catalogModelOptions } from "./provider-catalog.js"
 import type { SessionListEntry } from "./sessions.js"
 import { waitingRoomChoice, waitingRoomEfforts, waitingRoomModel } from "./waiting-room-choice.js"
 import type {
-  WaitingRoomRemoteState,
-  WaitingRoomState,
-} from "./waiting-room-types.js"
+  RoomListRemoteState,
+  RoomListState,
+} from "./room-list-types.js"
 import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 
 registerKernelProviders()
@@ -91,7 +91,7 @@ test("waiting room choice clamps stale unattached agent indexes", () => {
   ).externalProviderSession?.external_session_id, "claude:recent")
 })
 
-function remoteState(): WaitingRoomRemoteState {
+function remoteState(): RoomListRemoteState {
   return {
     slices: [slice()],
     machines: [{
@@ -132,7 +132,7 @@ function externalSession(
   }
 }
 
-function startState(overrides: Partial<WaitingRoomState> = {}): WaitingRoomState {
+function startState(overrides: Partial<RoomListState> = {}): RoomListState {
   return {
     focus: "new",
     sessionIndex: 0,

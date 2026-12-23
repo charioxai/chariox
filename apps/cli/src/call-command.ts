@@ -30,6 +30,9 @@ export function parseCallArguments(argv: readonly string[]): CallArguments {
     if (!arg.startsWith("--")) { positionals.push(arg); continue }
     const value = VALUE_FLAGS.has(arg) ? argv[++i] : SWITCHES.has(arg) ? true : undefined
     if (value === undefined || flags.has(arg)) throw new CommandFailure("usage", CALL_USAGE)
+    if (typeof value === "string" && (arg === "--kernel" || arg === "--socket") && !value.trim()) {
+      throw new CommandFailure("usage", `${arg} must not be empty`)
+    }
     flags.set(arg, value)
   }
   const most = positionals[0] === "agent" ? 4 : positionals[0] === "instruct" ? 3 : 2
@@ -39,15 +42,36 @@ export function parseCallArguments(argv: readonly string[]): CallArguments {
 
 function positiveInteger(value: string | true | undefined, name: string): number | undefined {
   if (value === undefined) return undefined
+  if (typeof value !== "string" || !/^\d+$/.test(value)) {
+    throw new CommandFailure("usage", `${name} is a positive whole number`)
+  }
   const number = Number(value)
   if (!Number.isSafeInteger(number) || number < 1) throw new CommandFailure("usage", `${name} is a positive whole number`)
   return number
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function ownRecord(value: unknown, key: string): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value) || !Object.hasOwn(value, key)) return undefined
+  const child = value[key]
+  return isPlainRecord(child) ? child : undefined
+}
+
+function callResultOf(response: unknown): unknown {
+  const call = ownRecord(response, "Call")
+  if (!call || !Object.hasOwn(call, "result")) {
+    throw new CommandFailure("kernel_error", "the machine returned an unexpected call response")
+  }
+  return call.result
+}
+
 /** The kernel's `Call` command for `chariox call ACTION [CALL_ID|NUMBER]`. */
 export function callCommandOf({ action, target, text, flags }: CallArguments): Record<string, unknown> {
-  if (NEEDS_CALL.has(action) && !target) throw new CommandFailure("usage", `call ${action} needs the CALL_ID from call status`)
-  if (!NEEDS_CALL.has(action) && action !== "place" && target) throw new CommandFailure("usage", CALL_USAGE)
+  if (NEEDS_CALL.has(action) && !target?.trim()) throw new CommandFailure("usage", `call ${action} needs the CALL_ID from call status`)
+  if (!NEEDS_CALL.has(action) && action !== "place" && target !== undefined) throw new CommandFailure("usage", CALL_USAGE)
   if ((flags.has("--muted") || flags.has("--speaker")) && action !== "route") throw new CommandFailure("usage", "--muted and --speaker belong to call route")
   if ((flags.has("--limit") || flags.has("--before")) && action !== "history") throw new CommandFailure("usage", "--limit and --before belong to call history")
   switch (action) {
@@ -66,29 +90,39 @@ export function callCommandOf({ action, target, text, flags }: CallArguments): R
       return { op: "history", limit: positiveInteger(flags.get("--limit"), "--limit") ?? DEFAULT_HISTORY, ...before === undefined ? {} : { before_ms: before } }
     }
     case "place":
-      if (!target) throw new CommandFailure("usage", "call place needs the NUMBER to dial")
+      if (!target?.trim()) throw new CommandFailure("usage", "call place needs the NUMBER to dial")
       return { op: "place", number: target, handler: { kind: "person" } }
     default: throw new CommandFailure("usage", CALL_USAGE)
   }
 }
 
-type CallStatusResult = { event: "status"; status: { policy: Record<string, unknown> } }
+function validateCallAgentArguments({ target, text, account, flags }: CallArguments): void {
+  if (flags.has("--muted") || flags.has("--speaker")) throw new CommandFailure("usage", "--muted and --speaker belong to call route")
+  if (flags.has("--limit") || flags.has("--before")) throw new CommandFailure("usage", "--limit and --before belong to call history")
+  if (!target?.trim() || (target === "none" ? text !== undefined : !text?.trim()) || (account !== undefined && !account.trim())) {
+    throw new CommandFailure("usage", "call agent needs PROVIDER MODEL [ACCOUNT], or none")
+  }
+}
 
 /** `call agent PROVIDER MODEL [ACCOUNT]` (or `agent none`): the call policy as it is, with the phone's call agent changed. */
-async function setPhoneAgent({ target, text, account }: CallArguments, send: SendRequest): Promise<unknown> {
-  if (!target || (target === "none" ? text : !text)) throw new CommandFailure("usage", "call agent needs PROVIDER MODEL [ACCOUNT], or none")
-  const current = await send({ Call: { command: { op: "status" } } }) as { Call: { result: CallStatusResult } }
-  const policy = { ...current.Call.result.status.policy }
+async function setPhoneAgent(parsed: CallArguments, send: SendRequest): Promise<unknown> {
+  validateCallAgentArguments(parsed)
+  const { target, text, account } = parsed
+  const currentResult = callResultOf(await send({ Call: { command: { op: "status" } } }))
+  const status = ownRecord(currentResult, "status")
+  const existingPolicy = ownRecord(status, "policy")
+  if (!existingPolicy) {
+    throw new CommandFailure("kernel_error", "the machine returned an unexpected call status policy")
+  }
+  const policy: Record<string, unknown> = { ...existingPolicy }
   if (target === "none") delete policy.call_agent
   else policy.call_agent = { provider: target, model: text, account_id: account ?? null }
-  const reply = await send({ Call: { command: { op: "set_policy", policy } } }) as { Call: { result: unknown } }
-  return reply.Call.result
+  return callResultOf(await send({ Call: { command: { op: "set_policy", policy } } }))
 }
 
 export async function runCall(parsed: CallArguments, send: SendRequest): Promise<unknown> {
   if (parsed.action === "agent") return setPhoneAgent(parsed, send)
-  const reply = await send({ Call: { command: callCommandOf(parsed) } }) as { Call: { result: unknown } }
-  return reply.Call.result
+  return callResultOf(await send({ Call: { command: callCommandOf(parsed) } }))
 }
 
 /** `chariox call ...`: the person's phone calls on a kernel with a phone modem. */
@@ -98,6 +132,8 @@ export async function runCallCommand(argv: readonly string[]): Promise<boolean> 
   try {
     if (argv.length === 1 || ["--help", "-h", "help"].includes(argv[1]!)) { console.log(CALL_USAGE); return true }
     const parsed = parseCallArguments(argv.slice(1))
+    if (parsed.action === "agent") validateCallAgentArguments(parsed)
+    else callCommandOf(parsed)
     kernel = parsed.flags.get("--kernel") as string | undefined
     const socket = parsed.flags.get("--socket") as string | undefined
     const result = await withAgentKernel({ socket, kernel }, send => runCall(parsed, send))

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::sync::Arc;
 
 use crate::error::DaemonError;
@@ -125,11 +127,14 @@ impl CommandRouter {
                 Ok(LocalDaemonResponse::Dictation { result })
             }),
             LocalDaemonRequest::Device(request) => boxed_handler(|| async move {
+                let from_device_screen =
+                    self.is_device_screen_caller(&command.caller, command.same_computer);
                 let mut result = self
                     .runtime_state
-                    .device_request_for_caller(
-                        self.runtime_state.device_services(),
+                    .device_request_for_caller_arc(
+                        self.runtime_state.device_services_arc(),
                         &command,
+                        from_device_screen,
                         request.command,
                     )
                     .await?;
@@ -642,8 +647,23 @@ impl CommandRouter {
                     &command.caller,
                 )
             }),
+            LocalDaemonRequest::ListInboxCards(request) => boxed_handler(|| async move {
+                crate::runtime::person_inbox::listing::execute_list_inbox_cards(
+                    &self.runtime_state,
+                    request,
+                    &command.caller,
+                    self.local_daemon_id(),
+                    self.kernel_gateway.own_name(),
+                )
+            }),
             LocalDaemonRequest::SyncPersonDoc(request) => {
                 boxed_handler(|| async move { self.sync_person_doc(&command, request) })
+            }
+            LocalDaemonRequest::ReadLocalUiState(_) => {
+                boxed_handler(|| async move { self.read_local_ui_state(&command) })
+            }
+            LocalDaemonRequest::SaveLocalUiState(request) => {
+                boxed_handler(|| async move { self.save_local_ui_state(&command, request) })
             }
             LocalDaemonRequest::ReadPersonAsset(request) => {
                 boxed_handler(|| async move { self.read_person_asset(&command, request).await })

@@ -43,9 +43,9 @@ export async function handleWorkflowQueueCommand(
     return
   }
   if (action === "create") {
-    const alias = parsed.args[2]
-    const priority = Number(parsed.args[3] ?? "0")
-    if (!alias || !Number.isFinite(priority)) {
+    const alias = parsed.args[2]?.trim()
+    const priority = parsed.args[3] === undefined ? 0 : parseQueuePriority(parsed.args[3])
+    if (!alias || priority === null) {
       deps.flashFooter("usage: /workflow queue create [--workflow <workflow-ref>] <alias> [priority]", "error")
       return
     }
@@ -59,9 +59,9 @@ export async function handleWorkflowQueueCommand(
     return
   }
   if (action === "priority") {
-    const queueRef = parsed.args[2]
-    const priority = Number(parsed.args[3])
-    if (!queueRef || !Number.isFinite(priority)) {
+    const queueRef = parsed.args[2]?.trim()
+    const priority = parseQueuePriority(parsed.args[3])
+    if (!queueRef || priority === null) {
       deps.flashFooter("usage: /workflow queue priority [--workflow <workflow-ref>] <queue-ref> <priority>", "error")
       return
     }
@@ -175,10 +175,11 @@ export async function handleWorkflowQueueCommand(
     }
     const payload = await deps.clearWorkflowPromptQueue(workflowRef, queueRef)
     deps.applySessionState(payload.session)
+    const cleared = Array.isArray(payload.queued_prompts) ? payload.queued_prompts.length : 0
     deps.flashFooter(
-      payload.queued_prompts.length === 0
+      cleared === 0
         ? `workflow queue ${queueRef} already empty`
-        : `cleared ${payload.queued_prompts.length} queued workflow prompt${payload.queued_prompts.length === 1 ? "" : "s"} from ${queueRef}`,
+        : `cleared ${cleared} queued workflow prompt${cleared === 1 ? "" : "s"} from ${queueRef}`,
       "info",
     )
     return
@@ -222,6 +223,15 @@ export function formatWorkflowQueuedPrompt(prompt: WorkflowQueuedPrompt): string
     ? ` prompt=${JSON.stringify(prompt.prompt.length > 50 ? `${prompt.prompt.slice(0, 50)}...` : prompt.prompt)}`
     : ""
   return `${prompt.id} [${prompt.source}] workflow=${prompt.workflow_id} queue=${prompt.queue_id} endpoint=${prompt.endpoint_id} status=${prompt.status}${text}`
+}
+
+function parseQueuePriority(raw: string | undefined): number | null {
+  const trimmed = raw?.trim() ?? ""
+  if (!/^[+-]?\d+$/.test(trimmed)) {
+    return null
+  }
+  const value = Number(trimmed)
+  return Number.isSafeInteger(value) ? value : null
 }
 
 function parseWorkflowQueueArgs(args: readonly string[]): { args: string[]; workflowRef?: string; error?: boolean } {

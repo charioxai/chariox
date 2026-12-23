@@ -94,9 +94,26 @@ export async function sendPageMessage(prompt: string, kernel: HttpTriggerKernel)
   return result.status === "accepted" ? json(202, { firing_id: result.prompt_id, prompt_id: result.prompt_id, outcome: result.outcome }) : refusal(result)
 }
 
+const DEFAULT_SYNC_TIMEOUT_MS = 300_000
+const DEFAULT_POLL_MS = 250
+
+function acceptsHtml(accept: string | string[] | undefined): boolean {
+  if (typeof accept === "string") return accept.includes("text/html")
+  if (Array.isArray(accept)) return accept.some((value) => value.includes("text/html"))
+  return false
+}
+
+function safeEncodeUriComponent(value: string): string {
+  try {
+    return encodeURIComponent(value)
+  } catch {
+    return encodeURIComponent(value.replace(/[\uD800-\uDFFF]/g, "\uFFFD"))
+  }
+}
+
 function refusal(result: Exclude<Invocation, { status: "accepted" }>): HttpTriggerResponse {
   if (result.status === "invalid_input") return json(400, { error: result.message })
-  const [status, error] = refusals[result.status]
+  const [status, error] = Object.hasOwn(refusals, result.status) ? refusals[result.status] : [500, "trigger failed"]
   return json(status, { error }, result.status === "offline" ? { "retry-after": "5" } : result.status === "busy" ? { "retry-after": "10" } : {})
 }
 
@@ -105,10 +122,15 @@ async function answer(result: Invocation, options: AgentHttpOptions, kernel: Htt
   if (result.status !== "accepted") return refusal(result)
   const firing = { firing_id: result.prompt_id, prompt_id: result.prompt_id, outcome: result.outcome, status_url: base }
   if (options.mode === "async") {
-    if (String(request.headers.accept).includes("text/html")) return { status: 303, headers: { "cache-control": "no-store", location: `${base}#firing-${encodeURIComponent(result.prompt_id)}` }, body: "" }
+    if (acceptsHtml(request.headers.accept)) return { status: 303, headers: { "cache-control": "no-store", location: `${base}#firing-${safeEncodeUriComponent(result.prompt_id)}` }, body: "" }
     return json(202, firing)
   }
-  const timeout = options.sync_timeout_ms!, poll = options.poll_ms!
+  const timeout = typeof options.sync_timeout_ms === "number" && Number.isFinite(options.sync_timeout_ms) && options.sync_timeout_ms > 0
+    ? options.sync_timeout_ms
+    : DEFAULT_SYNC_TIMEOUT_MS
+  const poll = typeof options.poll_ms === "number" && Number.isFinite(options.poll_ms) && options.poll_ms > 0
+    ? options.poll_ms
+    : DEFAULT_POLL_MS
   const deadline = Date.now() + timeout
   for (;;) {
     const reply = await kernel.reply(result.prompt_id)
@@ -116,6 +138,6 @@ async function answer(result: Invocation, options: AgentHttpOptions, kernel: Htt
     if (reply.status === "failed") return json(502, { ...firing, status: "failed", error: reply.message })
     const left = deadline - Date.now()
     if (left <= 0) return json(202, { ...firing, status: "timeout", error: `no reply within ${timeout} ms; the agent keeps working` })
-    await sleep(Math.min(poll, left))
+    await sleep(Math.max(1, Math.min(poll, left)))
   }
 }

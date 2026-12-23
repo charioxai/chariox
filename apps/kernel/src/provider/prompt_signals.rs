@@ -72,6 +72,9 @@ pub struct ProviderPromptSignalBatch {
     /// The provider sent a live protocol update (e.g., usage, plan, or ACP session update)
     /// without emitting a visible transcript chunk.
     pub provider_activity: bool,
+    /// The provider's API call failed and it is retrying (Claude `system/api_retry`), with the detail for logs.
+    /// Not output: nothing reached the model. An agent on a call hands the call over at once (row 1273).
+    pub provider_api_retry: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -363,6 +366,9 @@ fn provider_normalized_text_reports_resource_limit(normalized: &str) -> bool {
     let quota_or_billing = normalized.contains("insufficient_quota")
         || normalized.contains("quota exceeded")
         || normalized.contains("quota reached")
+        || normalized.contains("quota limit")
+        || normalized.contains("quota will reset")
+        || normalized.contains("exhausted your capacity")
         || normalized.contains("exceeded your current quota")
         || normalized.contains("billing hard limit")
         || normalized.contains("billing limit")

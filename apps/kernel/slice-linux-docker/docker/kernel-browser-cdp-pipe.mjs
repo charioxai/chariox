@@ -25,14 +25,16 @@ export function connectCdpPipe(input, output, requestTimeoutMs = 5000) {
     },
     send(message) {
       if (socket.readyState !== 1) throw new Error('MD-2: private CDP pipe closed');
-      if (Buffer.byteLength(message) > MAX_MESSAGE || message.includes('\0')) throw new Error('MD-2: private CDP message exceeds limit');
-      if (input.writableLength + pendingBytes + Buffer.byteLength(message) + 1 > MAX_MESSAGE) {
+      if (typeof message !== 'string') throw new Error('MD-2: private CDP message exceeds limit');
+      const messageBytes = Buffer.byteLength(message);
+      if (messageBytes + 1 > MAX_MESSAGE || message.includes('\0')) throw new Error('MD-2: private CDP message exceeds limit');
+      if (input.writableLength + pendingBytes + messageBytes + 1 > MAX_MESSAGE) {
         socket.close('cdp_pipe_backpressure'); throw new Error('MD-2: private CDP pipe backpressure limit');
       }
       // MP-08/MP-10/MP-11: same ordered CDP messages, one write for the
       // concurrent document/visibility fence. No fence result is cached.
       if (!pending.length) queueMicrotask(flush);
-      pending.push(message + '\0'); pendingBytes += Buffer.byteLength(message) + 1;
+      pending.push(message + '\0'); pendingBytes += messageBytes + 1;
     },
     close(reason) {
       if (socket.readyState !== 1) return;
@@ -46,7 +48,11 @@ export function connectCdpPipe(input, output, requestTimeoutMs = 5000) {
   const fail = reason => { buffer = Buffer.alloc(0); size = 0; socket.close(reason); };
   // MP-08/MP-10: a reply above the frame bound (one huge page) fails only its own request:
   // its bytes are skipped to the next delimiter, never buffered. Events and unframed data fail closed.
-  const oversizedReply = part => /^\{"id":(\d{1,15}),"(?:result|error)"/.exec(Buffer.concat([buffer.subarray(0, Math.min(size, 64)), part.subarray(0, 64)]).toString('latin1'))?.[1];
+  const oversizedReply = part => {
+    const prefix = Buffer.concat([buffer.subarray(0, Math.min(size, 256)), part.subarray(0, 256)]).toString('latin1');
+    const match = /^\{(?:(?:"sessionId":"[^"\\]{1,128}",)?"id":(\d{1,15}),"(?:result|error)"|"id":(\d{1,15}),"sessionId":"[^"\\]{1,128}","(?:result|error)")/.exec(prefix);
+    return match?.[1] ?? match?.[2];
+  };
   input.on('error', () => fail('cdp_pipe_write_error'));
   output.on('error', () => fail('cdp_pipe_read_error'));
   output.on('end', () => fail('cdp_pipe_eof'));
@@ -75,8 +81,9 @@ export function connectCdpPipe(input, output, requestTimeoutMs = 5000) {
       }
       part.copy(buffer, size); size = nextSize;
       if (end < 0) return;
-      emit('message', { data: buffer.toString('utf8', 0, size) });
+      const message = buffer.toString('utf8', 0, size);
       size = 0; start = end + 1;
+      emit('message', { data: message });
       if (socket.readyState !== 1 || !connection.isOpen()) { fail('cdp_pipe_eof'); return; }
     }
   });

@@ -15,41 +15,51 @@ export type PatchFileInput = {
 }
 
 export function renderUnifiedDiffHtml(text: string): string {
-  return renderDiffHtml(parseUnifiedDiff(text))
+  return renderDiffHtml(parseUnifiedDiff(typeof text === "string" ? text : ""))
 }
 
 export function renderPatchFilesDiffHtml(files: readonly PatchFileInput[]): string {
-  return renderDiffHtml(files.map(patchFileView))
+  return renderDiffHtml(Array.isArray(files) ? files.map(patchFileView) : [])
+}
+
+function nonNegativeCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
 }
 
 export function renderDiffHtml(files: readonly DiffFileView[]): string {
-  const view = diffView(files)
-  const header = `<div class="freeform-diff-header"><span class="freeform-diff-verb">${escapeHtml(view.verb)}</span>${view.target ? ` <span class="freeform-diff-target">${escapeHtml(view.target)}</span>` : ""} ${stat(view.additions, view.deletions)}</div>`
-  const body = files.map((file) => {
-    const fileRow = files.length > 1
-      ? `<div class="freeform-diff-file"><span class="freeform-diff-path">${escapeHtml(file.path ?? "diff")}</span> ${stat(file.additions, file.deletions)}</div>`
+  const safeFiles = Array.isArray(files) ? files : []
+  const view = diffView(safeFiles)
+  const additions = nonNegativeCount(view.additions)
+  const deletions = nonNegativeCount(view.deletions)
+  const header = `<div class="freeform-diff-header"><span class="freeform-diff-verb">${escapeHtml(view.verb)}</span>${view.target ? ` <span class="freeform-diff-target">${escapeHtml(view.target)}</span>` : ""} ${stat(additions, deletions)}</div>`
+  const body = safeFiles.map((file) => {
+    const fileRows = Array.isArray(file.rows) ? file.rows : []
+    const fileRow = safeFiles.length > 1
+      ? `<div class="freeform-diff-file"><span class="freeform-diff-path">${escapeHtml(file.path ?? "diff")}</span> ${stat(nonNegativeCount(file.additions), nonNegativeCount(file.deletions))}</div>`
       : ""
-    const rows = file.rows.length > 0
-      ? file.rows.slice(0, 400).map(renderRow).join("")
+    const rows = fileRows.length > 0
+      ? fileRows.slice(0, 400).map(renderRow).join("")
       : `<div class="freeform-diff-meta">${file.change === "delete" ? "file deleted" : "no textual changes"}</div>`
-    return `${fileRow}<div class="freeform-diff-lines" tabindex="0">${rows}</div>${renderRemainingRows(file.rows.slice(400))}`
+    return `${fileRow}<div class="freeform-diff-lines" tabindex="0">${rows}</div>${renderRemainingRows(fileRows.slice(400))}`
   }).join("")
-  return `<div class="freeform-diff" data-diff-additions="${view.additions}" data-diff-deletions="${view.deletions}">${header}${body}</div>`
+  return `<div class="freeform-diff" data-diff-additions="${additions}" data-diff-deletions="${deletions}">${header}${body}</div>`
 }
 
 function renderRow(row: DiffRow): string {
   if (row.kind === "gap") return `<div class="freeform-diff-gap" aria-label="unchanged lines">⋮</div>`
   if (row.kind === "meta") return `<div class="freeform-diff-meta">${escapeHtml(row.text)}</div>`
   const sign = row.line === "added" ? "+" : row.line === "removed" ? "-" : ""
-  return `<div class="freeform-diff-row" data-kind="${row.line}"><span class="freeform-diff-ln">${row.number ?? ""}</span><span class="freeform-diff-sign">${sign}</span><span class="freeform-diff-code">${escapeHtml(row.text)}</span></div>`
+  const lineNumber = typeof row.number === "number" && Number.isFinite(row.number) ? row.number : ""
+  return `<div class="freeform-diff-row" data-kind="${escapeHtml(row.line)}"><span class="freeform-diff-ln">${lineNumber}</span><span class="freeform-diff-sign">${sign}</span><span class="freeform-diff-code">${escapeHtml(row.text)}</span></div>`
 }
 
 function stat(additions: number, deletions: number): string {
-  const [plus, minus] = diffStat(additions, deletions).slice(1, -1).split(" ")
-  return `<span class="freeform-diff-stat">(<span class="freeform-diff-add">${plus}</span> <span class="freeform-diff-del">${minus}</span>)</span>`
+  const [plus = "+0", minus = "−0"] = diffStat(nonNegativeCount(additions), nonNegativeCount(deletions)).slice(1, -1).split(" ")
+  return `<span class="freeform-diff-stat">(<span class="freeform-diff-add">${escapeHtml(plus)}</span> <span class="freeform-diff-del">${escapeHtml(minus)}</span>)</span>`
 }
 
 function escapeHtml(value: string): string {
+  if (typeof value !== "string") return ""
   return value.replace(/[&<>"']/g, (match) => `&#${match.charCodeAt(0)};`)
 }
 

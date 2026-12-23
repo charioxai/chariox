@@ -109,9 +109,51 @@ fn account_shell() -> Option<String> {
     None
 }
 
+pub(super) const MACOS_CLIPBOARD_NOTICE_ENV: &str = "CHARIOX_MACOS_CLIPBOARD_NOTICE";
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn macos_clipboard_unavailable_notice(session_type: Option<&str>) -> Option<String> {
+    let session = session_type
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    if session.eq_ignore_ascii_case("aqua") {
+        return None;
+    }
+    Some(format!(
+        "chariox: macOS clipboard (pbpaste/pbcopy) is unavailable because this kernel runs in the {session} session instead of the Aqua desktop session; restart chariox-kernel from your Mac desktop login (gui LaunchAgent) to share the clipboard. Cmd+V in the browser still pastes."
+    ))
+}
+
+/// On macOS, terminals inherit the kernel's launchd bootstrap session. A kernel
+/// started outside the user's `Aqua` desktop session (for example over SSH or in
+/// `Background`) sees an empty pasteboard in `pbpaste`; surface why once per
+/// interactive terminal rather than failing silently.
+#[cfg(target_os = "macos")]
+pub(super) fn macos_clipboard_notice() -> Option<String> {
+    use crate::runtime::bounded_process::BoundedCommandExt as _;
+    static SESSION_TYPE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let session_type = SESSION_TYPE.get_or_init(|| {
+        let output = crate::process_spawn::command("/bin/launchctl")
+            .arg("managername")
+            .bounded_output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (!name.is_empty()).then_some(name)
+    });
+    macos_clipboard_unavailable_notice(session_type.as_deref())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn macos_clipboard_notice() -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::choose_login_shell;
+    use super::{choose_login_shell, macos_clipboard_unavailable_notice};
 
     fn some(path: &str) -> Option<String> {
         Some(path.to_string())
@@ -141,5 +183,22 @@ mod tests {
             some("/bin/bash")
         );
         assert_eq!(choose_login_shell(None, None, None), None);
+    }
+
+    #[test]
+    fn row959_macos_clipboard_notice_explains_non_aqua_session_and_stays_quiet_in_aqua() {
+        assert_eq!(macos_clipboard_unavailable_notice(None), None);
+        assert_eq!(macos_clipboard_unavailable_notice(Some("")), None);
+        assert_eq!(macos_clipboard_unavailable_notice(Some("Aqua")), None);
+        assert_eq!(macos_clipboard_unavailable_notice(Some("Aqua\n")), None);
+        for session in ["Background", "StandardIO", "LoginWindow"] {
+            let notice = macos_clipboard_unavailable_notice(Some(session))
+                .expect("non-Aqua session must explain why pbpaste is empty");
+            assert!(notice.contains("pbpaste/pbcopy"), "{notice}");
+            assert!(notice.contains(session), "{notice}");
+            assert!(notice.contains("Aqua desktop session"), "{notice}");
+            assert!(notice.contains("gui LaunchAgent"), "{notice}");
+            assert!(notice.contains("Cmd+V"), "{notice}");
+        }
     }
 }

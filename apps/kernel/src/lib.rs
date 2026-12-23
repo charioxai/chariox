@@ -1,4 +1,6 @@
 #![recursion_limit = "256"]
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod account_profile;
 pub mod agent;
@@ -26,6 +28,9 @@ pub mod device;
 #[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
 #[path = "device/unsupported.rs"]
 pub mod device;
+// Device service v1: the device packs a machine declares and the socket clients that reach them.
+#[path = "device/interface/mod.rs"]
+pub mod device_interface;
 pub mod dictation;
 pub(crate) mod disk_scan;
 pub(crate) mod durable_prompt_state;
@@ -114,6 +119,11 @@ pub use transport::relay_client::rtc_dial::run_cli_rtc_dial;
 /// This kernel's version: the release a release build was stamped with, else the crate's.
 pub fn release_version() -> &'static str {
     option_env!("CHARIOX_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// Pre-computes this running kernel binary's SHA-256 on a background thread at startup (Row 609).
+pub fn init_runtime_process_identity() {
+    runtime::kernel_process_identity::warm_executable_sha256_async();
 }
 
 #[cfg(test)]

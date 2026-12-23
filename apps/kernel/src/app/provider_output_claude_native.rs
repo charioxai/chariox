@@ -42,6 +42,8 @@ pub(crate) use cancel_fence::fence_cancelled_claude_turn;
 pub(crate) use context_delivery::clear_claude_context_delivery_for_settled_prompt;
 pub(crate) use permission::write_claude_hook_context_response;
 pub(crate) use permission::{claude_permission_title, format_claude_permission_message};
+#[cfg(test)]
+pub(crate) use permission::{write_claude_hook_context_rejection, write_claude_permission_payload};
 pub(crate) use start_screen::{
     claude_headless_owner_decision_pending, claude_headless_prompt_written,
     claude_headless_stuck_screen_line,
@@ -251,6 +253,7 @@ pub(crate) trait NativePromptHandoffPolicy: Send + Sync {
 pub(crate) struct ProviderOutputClaudeNativeBridge<'a> {
     app: &'a mut DaemonApp,
     prompt_handoff: Option<&'a dyn NativePromptHandoffPolicy>,
+    before_prompt_write: Option<&'a dyn Fn() -> Result<(), DaemonError>>,
 }
 
 /// Ctrl-U clears only a managed composer that Claude has not acknowledged.
@@ -607,11 +610,22 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
         Self {
             app,
             prompt_handoff: None,
+            before_prompt_write: None,
         }
     }
 
     pub(crate) fn with_prompt_handoff(mut self, policy: &'a dyn NativePromptHandoffPolicy) -> Self {
         self.prompt_handoff = Some(policy);
+        self
+    }
+
+    /// Runs directly before the prompt's text is first typed into Claude, not while an
+    /// attempt only waits, for a permission for example. Its error stops the write.
+    pub(crate) fn with_before_prompt_write(
+        mut self,
+        before: &'a dyn Fn() -> Result<(), DaemonError>,
+    ) -> Self {
+        self.before_prompt_write = Some(before);
         self
     }
 
@@ -2796,6 +2810,9 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
             operation: "claude_hidden_context_write",
             message: error.to_string(),
         })?;
+        if let Some(before) = self.before_prompt_write {
+            before()?;
+        }
         if !visible.is_empty() {
             let input = if provider_run.provider() == "claude-headless" {
                 normalize_claude_visible_prompt_for_headless(&visible)

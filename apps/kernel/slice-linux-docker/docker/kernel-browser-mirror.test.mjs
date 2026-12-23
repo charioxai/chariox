@@ -153,6 +153,15 @@ test('MP-11: CSS initial probe always closes its trusted blank target',async()=>
  }
 });
 
+test('Row 1449: mirrorInitialStyles preserves primary error and valid styles when Target.closeTarget fails',async()=>{
+ const {mirrorInitialStyles}=await import('./kernel-browser-mirror-styles.mjs');
+ const makeConn=()=>({async send(method){if(method==='Target.createTarget')return {targetId:'blank-css'};if(method==='Target.closeTarget')throw Error('CDP connection closed');return {};}});
+ const failBrowser={async resolvePageTarget(){throw Error('primary probe error');}};
+ await assert.rejects(mirrorInitialStyles(failBrowser,makeConn()),/primary probe error/);
+ const okBrowser={async resolvePageTarget(){return {sessionId:'s',connection:{async send(){return {result:{value:{display:'block'}}};}}};}};
+ assert.deepEqual(await mirrorInitialStyles(okBrowser,makeConn()),{display:'block'});
+});
+
 test('MP-10/MP-11: MP-11 foreign/closed regions display compositor pixels',async()=>{
  for(const reason of ['cross_origin_frame','opaque_shadow']){
   const {service,state,host}=fixture();state.snapshot.nodes[1]={id:'n2',parent:'n1',children:[],kind:'tile',tag:'img',box:{x:5,y:5,width:30,height:20},reason};
@@ -513,4 +522,189 @@ test('Row 1066: inline_initial_packet default wait captures a 320ms cold v2 snap
  } finally {
   service.clear();
  }
+});
+
+test('Row 1449: materializeMirrorResources parses JPEGs with 0xFF fill bytes/standalone markers and caches duplicate-content URLs', async () => {
+  // Minimal valid JPEG: SOI (FF D8), fill bytes + APP0 (FF FF E0 00 04 00 00), standalone TEM (FF 01),
+  // fill bytes + SOF0 (FF FF C0 00 0B 08 00 0C 00 10 01 01 11 00), EOI (FF D9) -> 16x12.
+  const validJpeg = Buffer.from([
+    0xff, 0xd8,
+    0xff, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00,
+    0xff, 0x01,
+    0xff, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x0c, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+    0xff, 0xd9,
+  ]);
+  // Oversized JPEG (width 9000 > 8192) with fill bytes must still be rejected.
+  const hugeJpeg = Buffer.from([
+    0xff, 0xd8,
+    0xff, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x23, 0x28, 0x01, 0x01, 0x11, 0x00,
+    0xff, 0xd9,
+  ]);
+  const bodies = new Map([
+    ['https://cdn.test/a.jpg', validJpeg.toString('base64')],
+    ['https://cdn.test/b.jpg', validJpeg.toString('base64')],
+    ['https://cdn.test/huge.jpg', hugeJpeg.toString('base64')],
+  ]);
+  let contentReads = 0;
+  const connection = {
+    async send(method, params) {
+      if (method === 'Page.getResourceTree') {
+        return {
+          frameTree: {
+            frame: { id: 'f1' },
+            resources: [...bodies.keys()].map(url => ({ url })),
+            childFrames: [],
+          },
+        };
+      }
+      if (method === 'Page.getResourceContent') {
+        contentReads++;
+        return { base64Encoded: true, content: bodies.get(params.url) };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const result = await materializeMirrorResources(connection, 's1', [
+    { key: 'k1', url: 'https://cdn.test/a.jpg', kind: 'image' },
+    { key: 'k2', url: 'https://cdn.test/b.jpg', kind: 'image' },
+    { key: 'k3', url: 'https://cdn.test/b.jpg', kind: 'image' },
+    { key: 'k4', url: 'https://cdn.test/huge.jpg', kind: 'image' },
+  ], []);
+  assert.ok(result.mapped.get('k1'), 'JPEG with 0xFF fill bytes and standalone marker must materialize');
+  assert.equal(result.mapped.get('k2'), result.mapped.get('k1'));
+  assert.equal(result.mapped.get('k3'), result.mapped.get('k1'));
+  assert.equal(result.mapped.get('k4'), null, 'oversized JPEG must still be rejected');
+  assert.equal(result.resources.size, 1);
+  assert.equal([...result.resources.values()][0].mime_type, 'image/jpeg');
+  assert.equal(contentReads, 3, 'duplicate-content URL b.jpg must be cached after its first read (a, b, huge = 3 reads)');
+});
+
+test('row 1449: transient mirrorInitialStyles failure does not poison later world() calls, and dropped inline subscribe fails closed', async () => {
+ const { service, host } = fixture();
+ const { connection } = await host.browser.resolvePageTarget('target');
+ const origSend = connection.send.bind(connection);
+ let createCalls = 0;
+ connection.send = async (method, params, sessionId) => {
+  if (method === 'Target.createTarget') {
+   createCalls++;
+   if (createCalls === 1) throw new Error('transient target create failure');
+   return { targetId: 'blank-target' };
+  }
+  return origSend(method, params, sessionId);
+ };
+ try {
+  await assert.rejects(service.world({ target_id: 'target', document_id: 'd' }), /transient target create failure/);
+  const recovered = await service.world({ target_id: 'target', document_id: 'd' });
+  assert.equal(recovered.contextId, 1);
+  assert.equal(createCalls, 2, 'must retry mirrorInitialStyles after a transient rejection');
+
+  // Dropping a v2 stream while subscribe() waits for inline_initial_packet must fail closed instead of returning a dropped subscription.
+  host.browser.inputCapture = { async hold() { return async () => {}; } };
+  host.browser.documentIdsByTarget = new Map([['target', 'd']]);
+  service.v2.begin = (stream) => {
+   stream.earlyPolicy = host.protection;
+   stream.earlyLayout = service.v2.layoutKey(stream.tab_id);
+   stream.early = new Promise(resolve => setTimeout(() => { service.drop(stream.id); resolve({ sequence: 1 }); }, 20));
+  };
+  await assert.rejects(
+   service.subscribe({ tab_id: 't', generation: 1, device_scale_factor: 1, wire: 2, inline_initial_packet: true, inline_wait_ms: 200 }, 'a'),
+   (error) => error?.code === 'user_domain_stale_reference',
+  );
+ } finally {
+  clearInterval(service.expiry);
+  service.clear();
+ }
+});
+
+test('row 1449: mirror observer locate(), focus(), and activeTarget() terminate when shadowRoot returns host and tolerate iframe SecurityError', async () => {
+ const vm = await import('node:vm');
+ const { mirrorObserverExpression } = await import('./kernel-browser-mirror-observer.mjs');
+
+ const box = { x: 10, y: 10, width: 100, height: 40 };
+ const hostNode = {
+  nodeType: 1,
+  localName: 'div',
+  isConnected: true,
+  attributes: [],
+  childNodes: [],
+  scrollLeft: 0,
+  scrollTop: 0,
+  parentElement: null,
+  hasAttribute: () => false,
+  matches: () => false,
+  contains: (other) => other === hostNode,
+  getBoundingClientRect: () => box,
+  getRootNode: () => documentObj,
+  focus() { documentObj.activeElement = hostNode; },
+ };
+ // Chromium returns the shadow host itself from shadowRoot.elementFromPoint when hitting host background/slotted content.
+ hostNode.shadowRoot = {
+  nodeType: 11,
+  childNodes: [],
+  elementFromPoint: () => hostNode,
+  activeElement: hostNode,
+ };
+ const documentObj = {
+  nodeType: 9,
+  documentElement: hostNode,
+  activeElement: hostNode,
+  styleSheets: [],
+  adoptedStyleSheets: [],
+  baseURI: 'https://example.test/',
+  getAnimations: () => [],
+  getSelection: () => null,
+  elementFromPoint: () => hostNode,
+ };
+ hostNode.ownerDocument = documentObj;
+ documentObj.defaultView = null;
+
+ const sandbox = {
+  document: documentObj,
+  innerWidth: 1280,
+  innerHeight: 800,
+  scrollX: 0,
+  scrollY: 0,
+  MutationObserver: class { observe() {} disconnect() {} },
+  CSSRule: { FONT_FACE_RULE: 5, STYLE_RULE: 1 },
+  getComputedStyle: () => Object.assign(
+   [Symbol.iterator],
+   {
+    [Symbol.iterator]: () => [][Symbol.iterator](),
+    getPropertyValue: () => '',
+    backgroundImage: 'none',
+    appearance: 'none',
+    content: 'none',
+    transform: 'none',
+    paddingLeft: '0px',
+    paddingTop: '0px',
+   },
+  ),
+  WeakMap, WeakSet, Map, Set, Object, Array, JSON, Math, String, Number, Error, URL, RegExp, parseFloat,
+ };
+ sandbox.window = sandbox;
+ sandbox.globalThis = sandbox;
+ const ctx = vm.createContext(sandbox);
+ vm.runInContext('window = globalThis; document.defaultView = window;', ctx);
+ assert.equal(vm.runInContext(mirrorObserverExpression({}), ctx, { timeout: 250 }), true);
+ const snap = vm.runInContext('globalThis.__charioxMirror.read()', ctx, { timeout: 250 });
+ const hostId = snap.root;
+
+ // Before fix, locate() and focus() spin forever when shadowRoot.elementFromPoint / shadowRoot.activeElement returns host.
+ const point = vm.runInContext(`globalThis.__charioxMirror.locate({ node_id: ${JSON.stringify(hostId)} })`, ctx, { timeout: 250 });
+ assert.equal(point.x, 60);
+ assert.equal(point.y, 30);
+ assert.equal(vm.runInContext(`globalThis.__charioxMirror.focus({ node_id: ${JSON.stringify(hostId)} })`, ctx, { timeout: 250 }), true);
+
+ // activeTarget() must not throw uncaught SecurityError if an iframe throws on contentDocument access.
+ const badIframe = {
+  nodeType: 1,
+  localName: 'iframe',
+  isConnected: true,
+  get contentDocument() { throw new Error('SecurityError'); },
+ };
+ documentObj.activeElement = badIframe;
+ assert.throws(
+  () => vm.runInContext('globalThis.__charioxMirror.activeTarget([], false)', ctx, { timeout: 250 }),
+  /unavailable native text focus/,
+ );
 });

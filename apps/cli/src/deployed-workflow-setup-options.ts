@@ -55,23 +55,23 @@ export function parseSetupOptions(
       agentApp = true
       continue
     }
-    const value = requiredArg(argv[index + 1])
-    index += 1
     switch (option) {
-      case "--slug": slug = value; break
-      case "--name": name = value; break
-      case "--mode": mode = parseRuntimeMode(value); break
-      case "--transport": transport = parseTransport(value); break
-      case "--region":
+      case "--slug": slug = requiredArg(argv[++index]); break
+      case "--name": name = requiredArg(argv[++index]); break
+      case "--mode": mode = parseRuntimeMode(requiredArg(argv[++index])); break
+      case "--transport": transport = parseTransport(requiredArg(argv[++index])); break
+      case "--region": {
+        const value = requiredArg(argv[++index])
         if (value !== "eu-central") throw new Error("deployment region must be eu-central")
         break
-      case "--client-request-id": clientRequestId = value; break
-      case "--access": accessKind = parseAccessKind(value); break
-      case "--access-subject": accessSubject = value; break
-      case "--agent-app-assets": agentApp = true; agentAppAssets = value; break
-      case "--app-route": agentApp = true; appRoute = value; break
-      case "--manipulation-level": agentApp = true; manipulationLevel = parseManipulationLevel(value); break
-      case "--replicas": agentApp = true; replicas = parseReplicas(value); break
+      }
+      case "--client-request-id": clientRequestId = requiredArg(argv[++index]); break
+      case "--access": accessKind = parseAccessKind(requiredArg(argv[++index])); break
+      case "--access-subject": accessSubject = requiredArg(argv[++index]); break
+      case "--agent-app-assets": agentApp = true; agentAppAssets = requiredArg(argv[++index]); break
+      case "--app-route": agentApp = true; appRoute = requiredArg(argv[++index]); break
+      case "--manipulation-level": agentApp = true; manipulationLevel = parseManipulationLevel(requiredArg(argv[++index])); break
+      case "--replicas": agentApp = true; replicas = parseReplicas(requiredArg(argv[++index])); break
       default: throw new Error(`unknown deployments setup option ${option}`)
     }
   }
@@ -199,6 +199,9 @@ function publicationConfiguration(
 }
 
 function versionedPublicationAlias(slug: string, revision: number): string {
+  if (!Number.isSafeInteger(revision) || revision < 0) {
+    throw new Error("deployment revision must be a non-negative integer")
+  }
   const suffix = `-r${revision}`
   return `${slug.slice(0, Math.max(1, 72 - suffix.length)).replace(/-+$/, "")}${suffix}`
 }
@@ -271,6 +274,9 @@ function deploymentInitialAccess(
 }
 
 function parseReplicas(value: string): number {
+  if (!/^\d+$/.test(value)) {
+    throw new Error("Agent App replicas must be an integer between 1 and 32")
+  }
   const replicas = Number(value)
   if (!Number.isSafeInteger(replicas) || replicas < 1 || replicas > 32) {
     throw new Error("Agent App replicas must be an integer between 1 and 32")

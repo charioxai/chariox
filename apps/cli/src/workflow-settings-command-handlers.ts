@@ -182,23 +182,27 @@ async function handleWorkflowMaxTurnsCommand(
     return
   }
   const normalized = value.trim().toLowerCase()
+  const parsedCount = /^\d+$/.test(normalized) ? Number(normalized) : Number.NaN
   const nextValue =
     normalized === "off" || normalized === "0"
       ? "0"
-      : Number.isFinite(Number(normalized))
-        ? String(Math.max(1, Math.floor(Number(normalized))))
+      : Number.isSafeInteger(parsedCount) && parsedCount > 0
+        ? String(parsedCount)
         : null
   if (!nextValue) {
     deps.flashFooter("usage: /workflow max-turns <count|off>", "error")
     return
   }
+  const expectedSessionId = deps.sessionState().id
   const payload = await deps.updateSessionConfig(
-    deps.sessionState().id,
+    expectedSessionId,
     attachment.id,
     { [WORKFLOW_MAX_TURNS_CONFIG_KEY]: nextValue },
     false,
   )
-  deps.applySessionState(payload.session)
+  if (deps.sessionState().id === expectedSessionId) {
+    deps.applySessionState(payload.session)
+  }
   deps.flashFooter(
     nextValue === "0"
       ? "workflow max turns disabled"

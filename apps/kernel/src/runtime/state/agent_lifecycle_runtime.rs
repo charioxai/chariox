@@ -161,6 +161,7 @@ impl KernelRuntimeOwnedState {
             run: Some(run.into()),
             now: crate::session::unix_epoch_ms(),
         })?;
+        self.start_pending_goal(room, agent, prompt);
         Ok(())
     }
     /// The provider-visible task identity and retained task context, shared by
@@ -253,6 +254,134 @@ impl KernelRuntimeOwnedState {
         super::agent_task_projection::task_public_outputs(entries, prompt_id, Some(answer_run))
             .iter()
             .any(|text| !text.trim().is_empty())
+    }
+
+    /// True when the provider emitted a real visible answer for `prompt_id` AFTER the
+    /// catalog loader armed its continuation (`armed_provider_output_chars`), excluding
+    /// pre-loader progress text and brief "continue shortly" reload handoff phrases.
+    pub(super) fn entries_have_substantive_answer_for_prompt(
+        entries: &[crate::history::SessionHistoryEntry],
+        prompt_id: &str,
+        answer_run: Option<&str>,
+        armed_provider_output_chars: usize,
+    ) -> bool {
+        let combined =
+            super::agent_task_projection::task_public_outputs(entries, prompt_id, answer_run)
+                .concat();
+        let post_loader: String = combined.chars().skip(armed_provider_output_chars).collect();
+        let trimmed = post_loader.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        !super::provider_mcp_continuation_runtime::is_catalog_reload_handoff_placeholder(trimmed)
+    }
+
+    pub(super) fn source_prompt_has_substantive_answer(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt_id: &str,
+        answer_run: Option<&str>,
+        armed_provider_output_chars: usize,
+    ) -> bool {
+        self.operational_history_store
+            .load_session_history_entries(room, Some(agent))
+            .ok()
+            .is_some_and(|entries| {
+                Self::entries_have_substantive_answer_for_prompt(
+                    &entries,
+                    prompt_id,
+                    answer_run,
+                    armed_provider_output_chars,
+                )
+            })
+    }
+
+    /// Row 1426: true when a turn that armed a catalog continuation did NOT end as an
+    /// explicit waiting-for-reload handoff — either because it emitted a substantive
+    /// post-loader visible answer, OR because it executed any non-loader provider tool
+    /// after the loader armed (even if the turn emitted empty/no final text).
+    pub(super) fn source_prompt_completed_without_reload_handoff(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt_id: &str,
+        answer_run: Option<&str>,
+        armed_provider_tool_keys: &std::collections::BTreeSet<String>,
+        armed_provider_output_chars: usize,
+    ) -> bool {
+        if self.source_prompt_has_substantive_answer(
+            room,
+            agent,
+            prompt_id,
+            answer_run,
+            armed_provider_output_chars,
+        ) {
+            return true;
+        }
+        let Some(run_id) = answer_run else {
+            return false;
+        };
+        self.operational_history_store
+            .load_provider_tool_entries_for_prompt(room, run_id, prompt_id)
+            .ok()
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    !armed_provider_tool_keys.contains(
+                        &super::provider_mcp_continuation_runtime::provider_tool_entry_identity(
+                            entry,
+                        ),
+                    ) && !super::provider_mcp_continuation_runtime::provider_tool_entry_is_catalog_loader(entry)
+                })
+            })
+    }
+
+    /// Row 1426: when a turn that armed a catalog continuation settles cleanly (or is
+    /// cancelled), discard the prompt-replay continuation and preserve only an idle
+    /// provider reload so the refreshed catalog applies to future turns without
+    /// re-running an already-settled prompt.
+    pub(super) fn downgrade_mcp_continuation_to_idle_reload(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt_id: &str,
+    ) -> Option<ProviderReloadReason> {
+        let removed = {
+            let mut pending = self.pending_mcp_continuations.write();
+            let matches = pending.get(agent).is_some_and(|entry| {
+                entry.session_id == room && entry.source_prompt_id.as_deref() == Some(prompt_id)
+            });
+            if matches {
+                pending.remove(agent)
+            } else {
+                None
+            }
+        }?;
+        let mut reloads = self.pending_provider_reloads.write();
+        let reason = reloads.get(agent).map_or_else(
+            || removed.reload_reason.clone(),
+            |previous| removed.reload_reason.clone().merge(&previous.reason),
+        );
+        reloads.insert(
+            agent.to_string(),
+            PendingProviderReload {
+                provisional_meta_activation: false,
+                session_id: room.to_string(),
+                agent_id: agent.to_string(),
+                reason: reason.clone(),
+            },
+        );
+        drop(reloads);
+        crate::logging::info_with_fields(
+            "daemon.provider",
+            "downgraded settled turn catalog continuation to idle-only provider reload",
+            serde_json::json!({
+                "session_id": room,
+                "agent_id": agent,
+                "prompt_id": prompt_id,
+            }),
+        );
+        Some(reason)
     }
 
     /// A Working turn whose end did not reach the ledger. A recorded
@@ -431,7 +560,7 @@ impl KernelRuntimeOwnedState {
     }
     /// The agent ended this loader turn because the kernel promised to refresh its tools and
     /// continue the request: the turn's task names that continuation from here on. `None` when
-    /// the turn was promised none.
+    /// the turn was promised none, or when the turn already produced a substantive visible answer.
     pub(super) fn bind_owed_catalog_continuation(
         &self,
         room: &str,
@@ -439,14 +568,35 @@ impl KernelRuntimeOwnedState {
         prompt: &str,
         run: &str,
     ) -> Result<Option<AgentTaskExecution>, DaemonError> {
-        let owed = self
+        let armed = self
             .pending_mcp_continuations
             .write()
             .get(agent)
-            .is_some_and(|pending| {
+            .filter(|pending| {
                 pending.session_id == room && pending.source_prompt_id.as_deref() == Some(prompt)
+            })
+            .map(|pending| {
+                (
+                    pending.armed_provider_tool_keys.clone(),
+                    pending.armed_provider_output_chars,
+                )
             });
-        if !owed {
+        let Some((armed_provider_tool_keys, armed_provider_output_chars)) = armed else {
+            return Ok(None);
+        };
+        // Row 1426: ONLY an explicit waiting-for-reload handoff may bind a replay
+        // continuation. Any turn that produced a substantive post-loader answer OR ran
+        // post-loader non-loader tools (even with empty/no final text) must settle
+        // cleanly and downgrade to an idle-only provider reload for future turns.
+        if self.source_prompt_completed_without_reload_handoff(
+            room,
+            agent,
+            prompt,
+            Some(run),
+            &armed_provider_tool_keys,
+            armed_provider_output_chars,
+        ) {
+            self.downgrade_mcp_continuation_to_idle_reload(room, agent, prompt);
             return Ok(None);
         }
         self.prepare_catalog_continuation(room, agent, prompt, run)
@@ -477,17 +627,17 @@ impl KernelRuntimeOwnedState {
                     .seal_work(room, agent, prompt.id(), answer_run);
             }
         }
-        if !cancelled {
-            if let Some(task) =
-                self.bind_owed_catalog_continuation(room, agent, prompt.id(), run)?
+        if cancelled {
+            self.downgrade_mcp_continuation_to_idle_reload(room, agent, prompt.id());
+        } else if let Some(task) =
+            self.bind_owed_catalog_continuation(room, agent, prompt.id(), run)?
+        {
+            let next_prompt = format!("task-catalog:{}", prompt.id());
+            if task.state == ExecutionState::Blocked
+                || (task.state == ExecutionState::Working
+                    && task.pending_prompt_id.as_ref() == Some(&next_prompt))
             {
-                let next_prompt = format!("task-catalog:{}", prompt.id());
-                if task.state == ExecutionState::Blocked
-                    || (task.state == ExecutionState::Working
-                        && task.pending_prompt_id.as_ref() == Some(&next_prompt))
-                {
-                    return Ok(Some((task, false)));
-                }
+                return Ok(Some((task, false)));
             }
         }
         // The provider wakes the agent when its background call ends: the task is not finished.
@@ -1455,6 +1605,19 @@ impl KernelRuntimeState {
                 "MP-08/MP-10/MP-11 A02: stopped task resources kept for the ledger sweep");
         }
     }
+    pub(super) fn spawn_stopped_task_settlement(
+        &self,
+        settlement: (AgentTaskExecution, bool),
+        prompt: crate::session::PromptQueueItem,
+        guard: Option<super::agent_task_completion::TaskSettlementGuard>,
+    ) {
+        let guard = guard.or_else(|| self.hold_task_settlement(&settlement.0.task_id));
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            state.finish_stopped_agent_task(settlement, &prompt).await;
+        });
+    }
     /// Settles a turn's task for a caller that holds run lanes (an output pump, a
     /// workflow cancel). The owned work of a cancelled task takes every run lane in
     /// the Room, so a cancelled task finishes on the stopped-task path instead.
@@ -1463,15 +1626,25 @@ impl KernelRuntimeState {
         settlement: Option<(AgentTaskExecution, bool)>,
         source: &crate::session::PromptQueueItem,
     ) -> Result<(), DaemonError> {
+        self.finish_agent_task_settlement_outside_lanes_with_guard(settlement, source, None)
+            .await
+    }
+    pub(super) async fn finish_agent_task_settlement_outside_lanes_with_guard(
+        &self,
+        settlement: Option<(AgentTaskExecution, bool)>,
+        source: &crate::session::PromptQueueItem,
+        guard: Option<super::agent_task_completion::TaskSettlementGuard>,
+    ) -> Result<(), DaemonError> {
         match settlement {
             Some(settlement) if settlement.0.state == ExecutionState::Cancelled => {
-                self.spawn_workflow_prompt_dispatches(WorkflowPromptDispatches {
-                    stopped_task_settlements: vec![(settlement, source.clone())],
-                    ..Default::default()
-                });
+                self.spawn_stopped_task_settlement(settlement, source.clone(), guard);
                 Ok(())
             }
-            settlement => self.finish_agent_task_settlement(settlement, source).await,
+            settlement => {
+                let result = self.finish_agent_task_settlement(settlement, source).await;
+                drop(guard);
+                result
+            }
         }
     }
     /// Settles a task held for background calls, now that they ended, the notification turn
@@ -1626,6 +1799,7 @@ impl KernelRuntimeState {
         let Some((task, correction)) = settlement else {
             return Ok(());
         };
+        let _settlement_guard = self.hold_task_settlement(&task.task_id);
         if task.state != ExecutionState::Working {
             self.owned.agent_wakes.task_settled(&task.task_id);
             Box::pin(self.settle_prompts_steered_into(&task)).await?;
@@ -1701,8 +1875,12 @@ impl KernelRuntimeState {
         }
         let public_answer = self.owned.public_agent_task_answer_after(&task, failure)?;
         if task.state == ExecutionState::Cancelled {
-            Box::pin(self.cancel_agent_task_resources_answering(&task, public_answer.clone()))
-                .await?;
+            Box::pin(self.cancel_agent_task_resources_answering(
+                &task,
+                public_answer.clone(),
+                failure,
+            ))
+            .await?;
         }
         let resources_unsettled = self.owned.agent_task_resources_unsettled(&task)?;
         let publishes_own = !correction
@@ -2822,17 +3000,12 @@ impl KernelRuntimeState {
 #[cfg(test)]
 impl KernelRuntimeState {
     pub(crate) async fn sweep_agent_lifecycle_for_test(&self) -> Result<(), DaemonError> {
-        // Hold the same single-flight gate as scheduled sweeps so a background
-        // schedule_agent_lifecycle_sweep() never overlaps this pass or clobbers sweep_step.
-        let mut run = self.lifecycle_sweeps.acquire_for_test().await;
-        let result = self.sweep_agent_lifecycle().await;
-        let asked_again = run.asked_again();
-        if asked_again {
-            // Release back to Idle before scheduling the coalesced follow-up sweep.
-            drop(run);
+        let run = self.lifecycle_sweeps.acquire().await;
+        let swept = self.sweep_agent_lifecycle().await;
+        if run.finish() {
             self.schedule_agent_lifecycle_sweep();
         }
-        result
+        swept
     }
 
     pub(crate) async fn wait_for_lifecycle_sweeps_idle(&self) {
@@ -2843,7 +3016,13 @@ impl KernelRuntimeState {
         &self,
         now: u64,
     ) -> Result<(), DaemonError> {
-        self.sweep_agent_lifecycle_at(now).await
+        let run = self.lifecycle_sweeps.acquire().await;
+        let swept = self.sweep_agent_lifecycle_at(now).await;
+        self.owned.agent_wakes.sweep_step.leave();
+        if run.finish() {
+            self.schedule_agent_lifecycle_sweep();
+        }
+        swept
     }
 }
 

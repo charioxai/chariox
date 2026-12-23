@@ -194,6 +194,39 @@ fn caller(owner: &str) -> RelayCallerIdentity {
     }
 }
 
+/// What another kernel of the owner answers a request forwarded under `grant_id`: its response,
+/// or the code of its refusal.
+pub(crate) async fn forwarded_answer(
+    router: &CommandRouter,
+    owner: &str,
+    grant_id: &str,
+    command_id: &str,
+    request: LocalDaemonRequest,
+) -> Result<serde_json::Value, String> {
+    let outcome = dispatch_on_behalf_of(
+        router,
+        &AtomicU64::new(1),
+        KernelCaller::for_relay_request(Some(caller(owner)))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        request,
+        Some(command_id.to_owned()),
+        &CommandResultCache::default(),
+        &crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "claude".into(),
+            assistant: false,
+        },
+        "paired-gateway-key",
+    )
+    .await;
+    match outcome {
+        RelayDispatchOutcome::Response(value) => Ok(value),
+        RelayDispatchOutcome::RelayError(error) => Err(error.code),
+    }
+}
+
 async fn dispatch(
     router: &CommandRouter,
     cache: &CommandResultCache,
@@ -2043,7 +2076,7 @@ async fn a_remote_assistants_app_call_is_one_receipt_in_the_gateway_ledger() {
 }
 
 #[tokio::test]
-async fn gateway_forwarded_agent_messages_send_and_set_rules_are_refused() {
+async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_theirs() {
     use crate::local::{
         MessagesAgentRef, MessagesCommand, MessagesRequest, MessagesRules, SmsAutoReplyMode,
         SmsContactRule, SmsRule,
@@ -2096,8 +2129,8 @@ async fn gateway_forwarded_agent_messages_send_and_set_rules_are_refused() {
         },
     });
 
-    // Target half (dispatch_on_behalf_of): reach:<run>, sudo:<win>, and ExternalAgent grants
-    // must all fail closed with HumanOnly, sending 0 SMS and leaving rules untouched.
+    // Target half (dispatch_on_behalf_of): an owner's agent without /sudo sends nothing, and no
+    // forwarded agent proposes a text or changes the rules.
     for grant_id in [
         "reach:remote-run-1",
         "sudo:remote-window-1",
@@ -2115,6 +2148,10 @@ async fn gateway_forwarded_agent_messages_send_and_set_rules_are_refused() {
             ("set_rules", set_rules_req.clone()),
             ("propose", propose_req.clone()),
         ] {
+            let approved = !grant_id.starts_with("reach:");
+            if label == "send" && approved {
+                continue;
+            }
             let outcome = dispatch_on_behalf_of(
                 &router,
                 &AtomicU64::new(1),
@@ -2134,6 +2171,13 @@ async fn gateway_forwarded_agent_messages_send_and_set_rules_are_refused() {
                         crate::runtime::kernel_access::Refusal::HumanOnly.code(),
                         "{grant_id} {label}: unexpected error {error:?}"
                     );
+                    if label == "send" {
+                        assert_eq!(
+                            error.message,
+                            crate::runtime::kernel_access::Refusal::TextNeedsApproval.message(),
+                            "the agent is told how the text can go out"
+                        );
+                    }
                 }
                 RelayDispatchOutcome::Response(value) => {
                     panic!("{grant_id} {label} must be refused, got response: {value}");
@@ -2144,8 +2188,52 @@ async fn gateway_forwarded_agent_messages_send_and_set_rules_are_refused() {
 
     assert!(
         backend.sent_messages().is_empty(),
-        "gateway-forwarded agent sends must send 0 SMS"
+        "a forwarded text without approval must send 0 SMS"
     );
+
+    // Row 1336: /sudo or an approved grant on the origin kernel is the person's approval. The
+    // text goes out once, as the agent's, and a retried delivery is answered from its receipt.
+    for (index, grant_id) in ["sudo:remote-window-1", "grant-that-lives-at-the-origin"]
+        .into_iter()
+        .enumerate()
+    {
+        let on_behalf_of = crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "claude".into(),
+            assistant: false,
+        };
+        for attempt in ["first", "retry"] {
+            let outcome = dispatch_on_behalf_of(
+                &router,
+                &AtomicU64::new(1),
+                KernelCaller::for_relay_request(Some(caller(&owner)))
+                    .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+                send_req.clone(),
+                Some(format!("gw-{grant_id}-approved-send")),
+                &CommandResultCache::default(),
+                &on_behalf_of,
+                "paired-gateway-key",
+            )
+            .await;
+            match outcome {
+                RelayDispatchOutcome::Response(value) => {
+                    let result = &value["Messages"]["result"];
+                    assert_eq!(result["kind"], "sent", "{grant_id} {attempt}: {value}");
+                    assert_eq!(result["message"]["sent_by"], "agent", "{value}");
+                }
+                RelayDispatchOutcome::RelayError(error) => {
+                    panic!("{grant_id} {attempt} must send, got: {error:?}");
+                }
+            }
+            assert_eq!(
+                backend.sent_messages().len(),
+                index + 1,
+                "{grant_id} {attempt}: each approved text goes out exactly once"
+            );
+        }
+    }
     let saved_rules = state.messages_service().get_rules(&owner).unwrap();
     assert_eq!(saved_rules.default_rule.mode, SmsAutoReplyMode::Off);
     assert!(saved_rules.contact_rules.is_empty());
@@ -2215,16 +2303,23 @@ async fn gateway_forwarded_agent_messages_send_and_set_rules_are_refused() {
         }
     }
 
-    // Origin half (authorize_gateway_request): ExternalAgent grant is refused, while owner: stays allowed.
+    // Origin half (authorize_gateway_request): an approved grant forwards a text but never the
+    // rules or a proposal, while owner: stays allowed for all of them.
     let grant = state.insert_access_grant_for_test(session.id());
+    assert!(
+        state.authorize_gateway_request(&grant, &send_req).is_ok(),
+        "the approved agent's text is admitted at the origin"
+    );
     for req in [&send_req, &set_rules_req, &propose_req] {
-        let err = state
-            .authorize_gateway_request(&grant, req)
-            .expect_err("origin gateway must refuse ExternalAgent Messages writes");
-        assert_eq!(
-            crate::runtime::kernel_access::Refusal::of(&err),
-            crate::runtime::kernel_access::Refusal::HumanOnly
-        );
+        if !crate::runtime::state::is_sms_send(req) {
+            let err = state
+                .authorize_gateway_request(&grant, req)
+                .expect_err("origin gateway must refuse ExternalAgent rule writes and proposals");
+            assert_eq!(
+                crate::runtime::kernel_access::Refusal::of(&err),
+                crate::runtime::kernel_access::Refusal::HumanOnly
+            );
+        }
         let owner_grant = format!(
             "{}{owner}",
             crate::runtime::state::reach::OWNER_GRANT_PREFIX

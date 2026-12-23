@@ -241,3 +241,26 @@ async fn mp08_a_parked_room_display_renews_its_leases_through_the_worker() {
         _ = tokio::time::sleep(Duration::from_millis(500)) => panic!("MP-08: a parked Room display never reached the worker"),
     }
 }
+
+#[tokio::test]
+async fn a_room_screen_is_offered_without_h264_while_the_owner_has_it_off() {
+    let (room, _, _sink) = fixture().await;
+    let runtime = &room.runtime;
+    let offer = || vec!["png".to_owned(), "avc1.420033".to_owned(), "vp8".to_owned()];
+    let mut codecs = offer();
+    runtime.admit_room_display_codecs(&mut codecs).unwrap();
+    assert_eq!(codecs, offer());
+
+    let mut config = runtime.owned.config_projection.snapshot();
+    config.user_config.browser.h264 = false;
+    runtime.owned.config_projection.update(config);
+    runtime.admit_room_display_codecs(&mut codecs).unwrap();
+    assert_eq!(codecs, ["png", "vp8"]);
+    assert!(!runtime.admits_codec("avc1.420033") && runtime.admits_codec("vp8"));
+    let refused = runtime
+        .admit_room_display_codecs(&mut vec!["png".to_owned(), "avc1.420033".to_owned()])
+        .unwrap_err();
+    assert!(refused
+        .to_string()
+        .contains("turn H.264 video back on in Settings"));
+}

@@ -201,7 +201,7 @@ async function startStaticSite(port) {
   const pages = new Map([
     ['/about', '<!doctype html><html><head><title>About Chariox Foods</title></head><body><main><h1>About Chariox Foods</h1><p>We build practical grocery tools for neighborhood stores.</p><a href="/contact">Contact us</a></main></body></html>'],
     ['/contact', '<!doctype html><html><head><title>Contact Chariox Foods</title></head><body><main><h1>Contact</h1><p>Email hello@chariox-foods.example for store onboarding.</p><a href="/about">About</a></main></body></html>'],
-    ['/pricing', '<!doctype html><html><head><title>Pricing</title></head><body><main><h1>Pricing</h1><p>Starter, Market, and Fleet plans are available.</p></main></body></html>'],
+    ['/catalog', '<!doctype html><html><head><title>Catalog</title></head><body><main><h1>Catalog</h1><p>Starter, Market, and Fleet editions are available.</p></main></body></html>'],
   ])
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `127.0.0.1:${port}`}`)
@@ -453,7 +453,7 @@ async function main() {
         'You render a static source HTML page according to a URL prompt.',
         'The workflow invocation input is JSON with page, prompt, source_url, and source_html.',
         'Generate a complete standalone HTML document.',
-        'Preserve the source page semantic content, especially headings and contact/about/pricing facts.',
+        'Preserve the source page semantic content, especially headings and contact/about/catalog facts.',
         'Apply the requested visual style strongly.',
         'For green neon on black, use a black background, neon green accents, and include the exact marker text CHARIOX_RENDER_NEON_GREEN in a data attribute or hidden text.',
         'Submit final workflow run output. The output message must be JSON string content shaped exactly as {"kind":"http_response","status":200,"headers":{"content-type":"text/html; charset=utf-8"},"body":"<full html document>"}',

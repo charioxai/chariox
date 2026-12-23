@@ -72,6 +72,7 @@ impl SessionActor {
                 | LocalDaemonRequest::UndoTurn(_)
                 | LocalDaemonRequest::ForkAgent(_)
                 | LocalDaemonRequest::HideAgent(_)
+                | LocalDaemonRequest::HideSubAgents(_)
                 | LocalDaemonRequest::DestroyAgent(_)
                 | LocalDaemonRequest::DeleteFinishedAgents(_)
                 | LocalDaemonRequest::EndSession(_)

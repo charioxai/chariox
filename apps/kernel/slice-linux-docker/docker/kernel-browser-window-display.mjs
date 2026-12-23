@@ -30,37 +30,44 @@ export class WindowPageCapture extends NativeWindowRegionCapture {
   this.occluded=async()=>this.attested&&await this.navigation.holding()||popup?.();
  }
  onCdp(message){
+  if(this.closed)return;
   if(message.method==='Chariox.browserDisconnected')this.fence();
   this.navigation.event(message);
  }
  async close(){this.navigation.close();return super.close();}
  protection(){
   const host=this.host,scale=this.scale,{pageLeft,pageTop}=this.region;let inner=null,innerTarget=null,revision=0;
+  const clearInner=()=>{inner?.retire();inner=innerTarget=null;};
   const front=async()=>{const target=await host.tabGroups?.active?.().catch(()=>null);return {target,tab:[...host.tabs.values()].find(t=>t.target_id===target)};};
   // With a fill target the front Tab's page session measures it (the same fence as a page region). That fence
   // is taken here, before the readback it will judge: a fence made after the readback would refuse it forever.
-  const prepare=async()=>{
-   if(!filled(host)){inner=innerTarget=null;return;}
+  const prepare=async seen=>{
+   if(!filled(host)){clearInner();return;}
    const {target,tab}=await front();
-   if(!tab)return;
+   if(seen!==revision)return;
+   if(!tab){clearInner();return;}
    if(innerTarget!==target){
     const {connection,sessionId}=await host.browser.resolvePageTarget(target);
+    if(seen!==revision)return;
+    clearInner();
     inner=regionProtection({connection,sessionId,policy:host.protection,browser:host.browser,tab,scale},pageLeft,pageTop);innerTarget=target;
    }
-   if(!inner.guard)await inner.refresh();
+   const activeInner=inner;
+   if(!activeInner.guard)await activeInner.refresh();
+   if(seen!==revision&&inner===activeInner)clearInner();
   };
   return {guard:null,beforeAt:-Infinity,
    async refresh(){
-    const seen=revision;await prepare();
+    const seen=revision;await prepare(seen);
     if(seen!==revision)throw Error('MP-11: native window fence retired');
     this.guard={};this.beforeAt=performance.timeOrigin+performance.now();
    },
-   retire(){revision++;this.guard=null;inner?.retire();inner=innerTarget=null;},
+   retire(){revision++;this.guard=null;clearInner();},
    tracker:()=>({targets:filled(host)}),
    // Without a fill target nothing is measured; a readback older than a fence is retried.
    regions:async function(raw){
     if(!this.guard||raw.captured_ms<this.beforeAt)throw retry();
-    if(!filled(host)){inner=innerTarget=null;return [];}
+    if(!filled(host)){clearInner();return [];}
     const {target}=await front();
     if(!inner||innerTarget!==target)throw retry();
     return inner.regions(raw);

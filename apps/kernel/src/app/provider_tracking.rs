@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
-use crate::provider::{AgentEndpointMode, OpenCodeProviderCatalog};
+use crate::provider::AgentEndpointMode;
+#[cfg(test)]
+use crate::provider::OpenCodeProviderCatalog;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TrackedProviderProcess {
@@ -59,6 +62,7 @@ impl ProviderProcessTrackingStore {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct CachedProviderCatalogEntry {
     cached_at: Instant,
@@ -68,10 +72,12 @@ struct CachedProviderCatalogEntry {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProviderCatalogCacheStore {
+    #[cfg(test)]
     inner: Arc<Mutex<Option<CachedProviderCatalogEntry>>>,
 }
 
 impl ProviderCatalogCacheStore {
+    #[cfg(test)]
     pub(crate) fn get_fresh_for_revision(
         &self,
         ttl: Duration,
@@ -94,10 +100,21 @@ impl ProviderCatalogCacheStore {
         (entry.cached_at.elapsed() < ttl).then(|| entry.catalog.clone())
     }
 
+    #[cfg(not(test))]
+    pub(crate) fn get_fresh_for_revision(
+        &self,
+        _ttl: std::time::Duration,
+        _executable_revision: &str,
+    ) -> Option<crate::provider::OpenCodeProviderCatalog> {
+        None
+    }
+
+    #[cfg(test)]
     pub(crate) fn set(&self, catalog: OpenCodeProviderCatalog) {
         self.set_with_revision(None, catalog);
     }
 
+    #[cfg(test)]
     pub(crate) fn set_with_revision(
         &self,
         executable_revision: Option<String>,
@@ -114,9 +131,12 @@ impl ProviderCatalogCacheStore {
     }
 
     pub(crate) fn clear(&self) {
-        *self
-            .inner
-            .lock()
-            .expect("provider catalog cache mutex poisoned") = None;
+        #[cfg(test)]
+        {
+            *self
+                .inner
+                .lock()
+                .expect("provider catalog cache mutex poisoned") = None;
+        }
     }
 }

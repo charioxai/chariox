@@ -496,10 +496,10 @@ impl KernelRuntimeState {
             .filter_map(|owner| {
                 self.owned
                     .durable_state_store
-                    .notification_inventory(owner)
+                    .notification_subscriptions(owner)
                     .ok()
             })
-            .flat_map(|(_, subscriptions, _)| subscriptions)
+            .flatten()
             .filter(|s| {
                 s.target_kind == WorkflowNotificationTargetKind::Agent && s.target_kernel_id == home
             })

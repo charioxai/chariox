@@ -26,14 +26,23 @@ export type TerminalFlags = {
 }
 
 function required(value: Flag, flag: string): string {
-  if (typeof value !== "string") throw new CommandFailure("usage", `${flag} is required for this command`)
+  if (typeof value !== "string" || !value.trim()) throw new CommandFailure("usage", `${flag} is required for this command`)
   return value
 }
 
-function wholeNumber(value: Flag, flag: string, fallback: number): number {
+function optionalNonBlank(value: Flag, flag: string): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== "string" || !value.trim()) throw new CommandFailure("usage", `${flag} must not be empty`)
+  return value
+}
+
+function wholeNumber(value: Flag, flag: string, fallback: number, min = 0): number {
   if (value === undefined) return fallback
+  if (typeof value !== "string" || !/^\d+$/.test(value)) {
+    throw new CommandFailure("usage", `${flag} needs a whole number from ${min}`)
+  }
   const number = Number(value)
-  if (typeof value !== "string" || !Number.isSafeInteger(number) || number < 0) throw new CommandFailure("usage", `${flag} needs a whole number from 0`)
+  if (!Number.isSafeInteger(number) || number < min) throw new CommandFailure("usage", `${flag} needs a whole number from ${min}`)
   return number
 }
 
@@ -77,13 +86,15 @@ function plainPage(output: { data_base64: string; next_offset: number }): { text
 export async function runTerminalVerb(verb: TerminalVerb, positionals: readonly string[], flags: TerminalFlags, send: SendRequest): Promise<unknown> {
   // Without --session the terminal is the kernel's own: it belongs to no Room.
   if (flags.session === undefined && flags.hostAgent !== undefined) throw new CommandFailure("usage", "--host-agent needs --session")
+  const directory = optionalNonBlank(flags.directory, "--directory")
+  const hostAgent = optionalNonBlank(flags.hostAgent, "--host-agent")
   const target: RoomTerminalTarget = flags.session === undefined
-    ? { kernelTerminal: true, ...(typeof flags.directory === "string" && verb === "open" ? { directory: flags.directory } : {}) }
-    : { sessionId: required(flags.session, "--session"), ...(typeof flags.hostAgent === "string" ? { hostAgent: flags.hostAgent } : {}) }
+    ? { kernelTerminal: true, ...(directory !== undefined && verb === "open" ? { directory } : {}) }
+    : { sessionId: required(flags.session, "--session"), ...(hostAgent !== undefined ? { hostAgent } : {}) }
   if (verb === "open") {
     const command = positionals.length ? positionals : undefined
     const reply = await send(openRoomTerminalRequest(target,
-      { cols: wholeNumber(flags.cols, "--cols", DEFAULT_COLS), rows: wholeNumber(flags.rows, "--rows", DEFAULT_ROWS) },
+      { cols: wholeNumber(flags.cols, "--cols", DEFAULT_COLS, 1), rows: wholeNumber(flags.rows, "--rows", DEFAULT_ROWS, 1) },
       { ...(typeof flags.title === "string" ? { title: flags.title } : {}), ...(command ? { command } : {}) }))
     return { terminal: expectRoomTerminalResult(reply, "opened").terminal }
   }

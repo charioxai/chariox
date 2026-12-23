@@ -59,7 +59,11 @@ fn usage_snapshot_scopes_agent_context_and_route_to_the_requested_agent() {
         ))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected session"),
     };
     let request: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
@@ -148,7 +152,11 @@ fn usage_snapshot_uses_agent_projection_and_never_serializes_remote_credentials(
         ))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected session"),
     };
     harness.with_app_mut(|app| {
@@ -295,7 +303,11 @@ fn usage_snapshot_answers_from_the_projection_while_the_provider_service_is_busy
         ))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected session"),
     };
     let providers = harness.with_app_mut(|app| {
@@ -455,7 +467,11 @@ fn model_usage_report_prices_cached_tokens_and_marks_unpriced_models() {
         ))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected session"),
     };
     let usage = |model: &str, input, output| ModelTurnUsage {
@@ -651,7 +667,11 @@ fn row534_subscription_agent_and_account_summary_report_percent_burn_rate_and_to
         ))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected session"),
     };
     harness.with_app_mut(|app| {
@@ -744,7 +764,11 @@ fn row534_credit_agent_reports_currency_cost_and_token_rate() {
         ))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected session"),
     };
     harness.with_app_mut(|app| {
@@ -813,7 +837,11 @@ fn row534_get_agent_settings_self_resolves_calling_agent_and_refuses_non_agent()
         ))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected session"),
     };
 
@@ -929,7 +957,11 @@ fn row534_idle_default_account_agent_retains_subscription_unit_kind() {
         ))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected session"),
     };
     harness.with_app_mut(|app| {
@@ -1129,7 +1161,11 @@ fn row536_three_active_agents_provider_usage_snapshot_lists_top_agents_with_labe
             .dispatch(LocalDaemonRequest::CreateSession(req))
             .unwrap()
         {
-            LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+            LocalDaemonResponse::SessionCreated {
+                session,
+                agent: Some(agent),
+                ..
+            } => (session, agent),
             _ => panic!("expected session"),
         };
         harness
@@ -1341,7 +1377,11 @@ fn row537_no_usage_notification_without_a_setting() {
         .dispatch(LocalDaemonRequest::CreateSession(req))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected session"),
     };
 
@@ -1438,7 +1478,11 @@ fn row537_agent_rate_alert_notifies_once_in_inbox_and_clears_cleanly() {
         .dispatch(LocalDaemonRequest::CreateSession(req))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected session"),
     };
     harness
@@ -1913,7 +1957,11 @@ fn row537_guest_cannot_set_or_see_owner_agent_alert_and_default_alias_canonicali
         ))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected session"),
     };
     harness
@@ -2059,7 +2107,11 @@ fn row537_provider_alias_and_app_turn_evaluation_fire_registered_inbox_notices()
         .dispatch(LocalDaemonRequest::CreateSession(req))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected session"),
     };
     harness.with_app_mut(|app| {

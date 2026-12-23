@@ -22,10 +22,22 @@ export function createTranscriptViewportController(
       return false
     }
     deps.cancelHistoryScrollRestore()
-    const maxScrollTop = Math.max(0, scrollbox.scrollHeight - scrollbox.height)
-    scrollbox.scrollTo({ x: scrollbox.scrollLeft, y: maxScrollTop })
+    const scrollHeight = typeof scrollbox.scrollHeight === "number" && Number.isFinite(scrollbox.scrollHeight)
+      ? scrollbox.scrollHeight
+      : 0
+    const height = typeof scrollbox.height === "number" && Number.isFinite(scrollbox.height)
+      ? scrollbox.height
+      : 0
+    const scrollLeft = typeof scrollbox.scrollLeft === "number" && Number.isFinite(scrollbox.scrollLeft)
+      ? scrollbox.scrollLeft
+      : 0
+    const maxScrollTop = Math.max(0, scrollHeight - height)
+    scrollbox.scrollTo({ x: scrollLeft, y: maxScrollTop })
     scrollbox.requestRender()
-    deps.setLastTranscriptScrollTop(scrollbox.scrollTop)
+    const nextScrollTop = typeof scrollbox.scrollTop === "number" && Number.isFinite(scrollbox.scrollTop)
+      ? scrollbox.scrollTop
+      : maxScrollTop
+    deps.setLastTranscriptScrollTop(nextScrollTop)
     return true
   }
 

@@ -112,10 +112,20 @@ impl DaemonApp {
         agent_id: &str,
         prompt_id: &str,
     ) -> Result<String, DaemonError> {
-        let run = self.with_admission_substitute(session_id, agent_id, Some(prompt_id), |app| {
-            app.launch_prompt_provider_run_for_agent(session_id, agent_id)
-        })?;
+        let run = self.start_prompt_provider_run_for_turn(session_id, agent_id, prompt_id)?;
         self.initialize_prompt_provider_run(run)
+    }
+
+    /// [`Self::ensure_prompt_provider_run_for_turn`] without the provider handshake.
+    pub(crate) fn start_prompt_provider_run_for_turn(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<PromptProviderRun, DaemonError> {
+        self.with_admission_substitute(session_id, agent_id, Some(prompt_id), |app| {
+            app.launch_prompt_provider_run_for_agent(session_id, agent_id)
+        })
     }
 
     fn run_eligible_for_mid_turn_settings_swap(

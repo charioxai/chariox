@@ -121,7 +121,7 @@ test("AT-30: the hosted ingress honours the trigger's route, methods, parser and
   try {
     const fired = await paths.app.inject({url: "/agent-triggers/deployment/ask/what%20changed", headers: {"x-chariox-browser-session": "owner", accept: "application/json"}})
     assert.equal(fired.statusCode, 202)
-    assert.deepEqual((paths.requests[0] as {InvokeAgentTrigger: {input: unknown}}).InvokeAgentTrigger.input, {prompt: "what changed"})
+    assert.deepEqual({...(paths.requests[0] as {InvokeAgentTrigger: {input: object}}).InvokeAgentTrigger.input}, {prompt: "what changed"})
     const sent = await paths.app.inject({method: "POST", url: "/agent-triggers/deployment/send", headers: {"x-chariox-browser-session": "owner", "content-type": "application/json"}, payload: JSON.stringify({prompt: "from the page"})})
     assert.equal(sent.statusCode, 202)
     assert.deepEqual((paths.requests[1] as {InvokeAgentTrigger: {input: unknown}}).InvokeAgentTrigger.input, {prompt: "from the page"})

@@ -181,6 +181,18 @@ impl CompletedGitTurnSnapshotStore {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn clear_for_test(&self) {
+        self.inner
+            .lock()
+            .expect("completed git turn snapshot mutex poisoned")
+            .clear();
+        self.settled_turns
+            .lock()
+            .expect("completed git turn settled map mutex poisoned")
+            .clear();
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "Preserve the existing record_prompt_settlement operation signature and explicit context arguments"

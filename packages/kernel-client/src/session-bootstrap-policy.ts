@@ -12,15 +12,22 @@ export type SessionBootstrapDecision =
   | { action: "attach_existing"; sessionId: string }
   | { action: "none" }
 
+function finiteCreatedAtMs(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0
+}
+
 export function selectAttachableSession<T extends AttachableSessionInput>(
   sessions: readonly T[],
   workspace: string,
   worktree: string,
 ): T | null {
+  if (!Array.isArray(sessions)) {
+    return null
+  }
   return sessions
-    .filter((session) => session.workspace_id === workspace && session.worktree_id === worktree && session.status !== "Ended")
+    .filter((session) => session && session.workspace_id === workspace && session.worktree_id === worktree && session.status !== "Ended")
     .slice()
-    .sort((left, right) => (right.created_at_ms ?? 0) - (left.created_at_ms ?? 0))[0] ?? null
+    .sort((left, right) => finiteCreatedAtMs(right.created_at_ms) - finiteCreatedAtMs(left.created_at_ms))[0] ?? null
 }
 
 export function decideBootstrapAction(
@@ -32,8 +39,9 @@ export function decideBootstrapAction(
   if (options.createSession) {
     return { action: "create" }
   }
-  if (options.sessionId) {
-    return { action: "resolve", sessionRef: options.sessionId }
+  const sessionId = typeof options.sessionId === "string" ? options.sessionId.trim() : ""
+  if (sessionId) {
+    return { action: "resolve", sessionRef: sessionId }
   }
   const existing = selectAttachableSession(sessions, workspace, worktree)
   if (existing) {

@@ -92,7 +92,7 @@ const MATRIX = [
   providerScenario({
     id: "ui-client-projection",
     provider: "opencode",
-    description: "remote worker projection appears in waiting-room/client rows",
+    description: "remote worker projection appears in room-list/client rows",
     classification: "ui-client-projection",
     runtimeSignals: ["client-projection-health", "lease-health", "runtime-projection-health"],
     exitCriteria: [

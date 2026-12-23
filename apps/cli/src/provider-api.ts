@@ -112,6 +112,20 @@ export async function getProviderCommandCatalogs(
   }
 }
 
+function hasOwnVariant(response: unknown, variant: string): boolean {
+  return typeof response === "object"
+    && response !== null
+    && !Array.isArray(response)
+    && Object.prototype.hasOwnProperty.call(response, variant)
+}
+
+function requireArrayField<T>(value: unknown, label: string): T[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`kernel returned a malformed ${label} list`)
+  }
+  return value as T[]
+}
+
 export async function listProviderProcesses(
   client: LocalIpcClient,
   provider?: string | null,
@@ -119,7 +133,10 @@ export async function listProviderProcesses(
   const response = await client.send<Record<string, unknown>>(
     listProviderProcessesRequest(provider),
   )
-  return expectVariant<{ processes: ProviderProcessInfo[] }>(response, "ProviderProcessesListed").processes
+  return requireArrayField<ProviderProcessInfo>(
+    expectVariant<{ processes: ProviderProcessInfo[] }>(response, "ProviderProcessesListed").processes,
+    "provider processes",
+  )
 }
 
 export async function teardownProviderProcesses(
@@ -129,7 +146,10 @@ export async function teardownProviderProcesses(
   const response = await client.send<Record<string, unknown>>(
     teardownProviderProcessesRequest(provider),
   )
-  return expectVariant<{ processes: ProviderProcessInfo[] }>(response, "ProviderProcessesTornDown").processes
+  return requireArrayField<ProviderProcessInfo>(
+    expectVariant<{ processes: ProviderProcessInfo[] }>(response, "ProviderProcessesTornDown").processes,
+    "provider processes",
+  )
 }
 
 export async function getProviderRun(client: LocalIpcClient, providerRunId: string): Promise<RuntimeProviderRun> {
@@ -184,7 +204,7 @@ export async function launchProviderRun(
   agentId?: string | null,
 ): Promise<RuntimeProviderRun> {
   const response = await client.send<Record<string, unknown>>(launchProviderRunRequest(sessionId, provider, accountProfile, model, effort, agentId))
-  const payload = "ProviderRunLaunched" in response
+  const payload = hasOwnVariant(response, "ProviderRunLaunched")
     ? expectVariant<{ provider_run: RuntimeProviderRun }>(response, "ProviderRunLaunched")
     : expectVariant<{ provider_run: RuntimeProviderRun }>(response, "ProviderRunLaunchAccepted")
   return payload.provider_run
@@ -210,9 +230,11 @@ export async function launchProviderRuns(
     provider_runs?: Array<{ provider_run: RuntimeProviderRun }>
     failures?: Array<{ index: number; agent_id?: string | null; message: string }>
   }>(response, "ProviderRunsLaunchAccepted")
+  const rawRuns = payload.provider_runs === undefined ? [] : requireArrayField<{ provider_run: RuntimeProviderRun }>(payload.provider_runs, "provider runs")
+  const rawFailures = payload.failures === undefined ? [] : requireArrayField<{ index: number; agent_id?: string | null; message: string }>(payload.failures, "provider run failures")
   return {
-    providerRuns: (payload.provider_runs ?? []).map((result) => result.provider_run),
-    failures: payload.failures ?? [],
+    providerRuns: rawRuns.map((result) => result.provider_run),
+    failures: rawFailures,
   }
 }
 
@@ -299,8 +321,8 @@ export async function logoutProvider(
   endEverywhere = false,
 ): Promise<ProviderLogoutOutcome> {
   const response = await client.send<Record<string, unknown>>(logoutProviderRequest(provider, accountProfile, endEverywhere))
-  if ("ProviderLoggedOut" in response) {
-    return { kind: "logged_out", result: response.ProviderLoggedOut as ProviderLogoutResult }
+  if (hasOwnVariant(response, "ProviderLoggedOut")) {
+    return { kind: "logged_out", result: expectVariant<ProviderLogoutResult>(response, "ProviderLoggedOut") }
   }
   return {
     kind: "interaction_required",
@@ -310,7 +332,10 @@ export async function logoutProvider(
 
 export async function listProviderAccountProfiles(client: LocalIpcClient, provider?: string | null): Promise<ProviderAccountProfile[]> {
   const response = await client.send<Record<string, unknown>>(listProviderAccountProfilesRequest(provider))
-  return expectVariant<{ profiles: ProviderAccountProfile[] }>(response, "ProviderAccountProfilesListed").profiles
+  return requireArrayField<ProviderAccountProfile>(
+    expectVariant<{ profiles: ProviderAccountProfile[] }>(response, "ProviderAccountProfilesListed").profiles,
+    "provider account profiles",
+  )
 }
 
 /** MP-08 / MP-10 / MP-11: saved observations resolve the launch namespace without token verification. */
@@ -367,13 +392,16 @@ export function providerRunUsesNativeTui(run: RuntimeProviderRun | null | undefi
 
 export async function listProviderAccountCopyOffers(client: LocalIpcClient): Promise<ProviderAccountCopyOffer[]> {
   const response = await client.send<Record<string, unknown>>(listProviderAccountCopyOffersRequest())
-  return expectVariant<{ offers: ProviderAccountCopyOffer[] }>(response, "ProviderAccountCopyOffers").offers
+  return requireArrayField<ProviderAccountCopyOffer>(
+    expectVariant<{ offers: ProviderAccountCopyOffer[] }>(response, "ProviderAccountCopyOffers").offers,
+    "provider account copy offers",
+  )
 }
 export async function copyProviderAccountFromKernel(client: LocalIpcClient, offer: ProviderAccountCopyOffer, operationId: string): Promise<ProviderAccountCopyReceipt | ProviderAccountCopyWait> {
   const status = expectVariant<{status: {daemon_id: string}}>(await client.send<Record<string, unknown>>({RelayStatus: null}), "RelayStatus").status
   if (status.daemon_id !== offer.target_kernel_id) throw new Error("This login copy belongs to the previous machine. Open Account again.")
   const response = await client.send<Record<string, unknown>>(copyProviderAccountFromKernelRequest(offer, operationId))
-  if ("ProviderAccountCopyWaiting" in response) {
+  if (hasOwnVariant(response, "ProviderAccountCopyWaiting")) {
     const wait = expectVariant<{ wait: ProviderAccountCopyWait }>(response, "ProviderAccountCopyWaiting").wait
     if (!wait || typeof wait !== "object" || Array.isArray(wait)
       || !Object.keys(wait).every(key => ["operation_id", "source_kernel_id", "target_kernel_id", "target_label", "expires_at_ms"].includes(key))

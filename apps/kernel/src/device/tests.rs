@@ -83,6 +83,7 @@ async fn areas_report_the_services_this_phone_runs() {
                     reason: "No camera detected on this machine.".into()
                 }
             ),
+            (DeviceArea::Location, available("ModemManager")),
         ]
     );
 }
@@ -143,6 +144,10 @@ async fn a_server_without_phone_services_says_what_is_missing() {
                 "NetworkManager is not running on this machine."
             ),
             (DeviceArea::Camera, "No camera detected on this machine."),
+            (
+                DeviceArea::Location,
+                "ModemManager is not running on this machine."
+            ),
         ]
     );
 }

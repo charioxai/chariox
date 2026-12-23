@@ -1,6 +1,9 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs"
 import { readFile } from "node:fs/promises"
+import { resolve } from "node:path"
 import process from "node:process"
+import { fileURLToPath } from "node:url"
 
 import {
   invokePublicationInput,
@@ -11,7 +14,9 @@ import {
   type WorkflowPublicationConfig,
 } from "./index.js"
 
-type CallOptions = {
+const MAX_STDIN_BYTES = 10 * 1024 * 1024
+
+export type CallOptions = {
   configPath?: string
   packagePath?: string
   hookId?: string
@@ -42,7 +47,7 @@ async function main() {
   }, null, 2)}\n`)
 }
 
-function parseArgs(args: string[]): CallOptions {
+export function parseWorkflowCallArgs(args: string[]): CallOptions {
   const options: CallOptions = {}
   const positionals: string[] = []
   for (let index = 0; index < args.length; index += 1) {
@@ -76,12 +81,26 @@ function parseArgs(args: string[]): CallOptions {
       positionals.push(arg)
     }
   }
+  if (positionals.length > 1) {
+    throw new Error(`unexpected argument: ${positionals[1]}`)
+  }
   if (!options.publicationId && positionals[0]) options.publicationId = positionals[0]
+  if (
+    !options.configPath &&
+    !options.packagePath &&
+    Boolean(options.sessionId) !== Boolean(options.publicationId)
+  ) {
+    throw new Error("--session-id and --publication-id must be provided together")
+  }
   return options
 }
 
+function parseArgs(args: string[]): CallOptions {
+  return parseWorkflowCallArgs(args)
+}
+
 function requireValue(value: string | undefined, option: string) {
-  if (!value) throw new Error(`${option} requires a value`)
+  if (!value || value.trim().length === 0) throw new Error(`${option} requires a value`)
   return value
 }
 
@@ -104,30 +123,70 @@ async function loadPublication(options: CallOptions): Promise<WorkflowPublicatio
 }
 
 async function loadInput(options: CallOptions): Promise<unknown> {
-  if (options.inputJson !== undefined) return JSON.parse(options.inputJson)
+  if (options.inputJson !== undefined) return parseJsonInput(options.inputJson, "--input")
   if (options.inputFile) {
     const text = options.inputFile === "-"
-      ? await readStdin()
+      ? await readWorkflowCallStdin(process.stdin)
       : await readFile(options.inputFile, "utf8")
-    return text.trim() ? JSON.parse(text) : {}
+    return text.trim() ? parseJsonInput(text, options.inputFile === "-" ? "stdin" : `--input-file (${options.inputFile})`) : {}
   }
   if (!process.stdin.isTTY) {
-    const text = await readStdin()
-    return text.trim() ? JSON.parse(text) : {}
+    const text = await readWorkflowCallStdin(process.stdin)
+    return text.trim() ? parseJsonInput(text, "stdin") : {}
   }
   return {}
 }
 
-async function readStdin() {
-  let text = ""
-  for await (const chunk of process.stdin) {
-    text += chunk.toString()
+function parseJsonInput(text: string, source: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch (error) {
+    throw new Error(`invalid JSON from ${source}: ${error instanceof Error ? error.message : String(error)}`)
   }
-  return text
+}
+
+export async function readWorkflowCallStdin(
+  stream: AsyncIterable<Buffer | Uint8Array | string>,
+  maxBytes = MAX_STDIN_BYTES,
+): Promise<string> {
+  const chunks: Buffer[] = []
+  let totalBytes = 0
+  for await (const chunk of stream) {
+    const buffer = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk)
+    totalBytes += buffer.byteLength
+    if (totalBytes > maxBytes) {
+      throw new Error(`stdin input exceeds maximum size of ${maxBytes} bytes`)
+    }
+    chunks.push(buffer)
+  }
+  return Buffer.concat(chunks).toString("utf8")
+}
+
+export function defaultWorkflowCallKernelEndpoint(env: NodeJS.ProcessEnv = process.env): string {
+  const configuredUrl = env.CHARIOX_KERNEL_URL?.trim()
+  if (configuredUrl) return configuredUrl
+  const host = env.CHARIOX_KERNEL_HOST?.trim() || "127.0.0.1"
+  const rawPort = env.CHARIOX_KERNEL_PORT?.trim() || "43118"
+  const port = Number(rawPort)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`CHARIOX_KERNEL_PORT must be an integer between 1 and 65535 (got "${rawPort}")`)
+  }
+  return `ws://${host}:${port}`
 }
 
 function defaultKernelEndpoint() {
-  return process.env.CHARIOX_KERNEL_URL ?? `ws://${process.env.CHARIOX_KERNEL_HOST ?? "127.0.0.1"}:${process.env.CHARIOX_KERNEL_PORT ?? "43118"}`
+  return defaultWorkflowCallKernelEndpoint(process.env)
+}
+
+function isDirectExecution(): boolean {
+  const entry = process.argv[1]
+  if (!entry) return false
+  const selfPath = fileURLToPath(import.meta.url)
+  try {
+    return realpathSync(entry) === realpathSync(selfPath)
+  } catch {
+    return resolve(entry) === resolve(selfPath)
+  }
 }
 
 function printHelp() {
@@ -148,7 +207,9 @@ function printHelp() {
   ].join("\n"))
 }
 
-main().catch((error) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
-  process.exit(1)
-})
+if (isDirectExecution()) {
+  main().catch((error) => {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+    process.exit(1)
+  })
+}

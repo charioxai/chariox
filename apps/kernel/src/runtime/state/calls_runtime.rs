@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1029: the person's phone calls. The call watcher follows ModemManager; a ringing call is one card on the
 //! kernel-wide board (every client of the owner and the Inbox) until it is answered, declined or ends. Every change
 //! is stored in the call history and moves the `calls` kernel resource.
@@ -57,7 +59,7 @@ const CALL_AGENT_NAME: &str = "Call agent";
 const MAX_INSTRUCTION_CHARS: usize = 500;
 /// The ringing card's answers in the audit row.
 const RINGING_CARD_CLIENT: &str = "ringing card";
-/// Bounded wait for EDS Contacts lookup so a cold or stalled bus never delays ringing or pickup.
+/// Bounded wait for EDS Contacts lookup so a cold or stalled bus never delays pickup by the agent.
 const CONTACTS_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
 
 /// Human-readable peer label for notifications: `"Name (number)"`, `"Name"`, `"number"`, or `"an unknown caller"`.
@@ -301,15 +303,38 @@ const AGENT_CHIPS: [(&str, &str, &str); 3] = [
 
 /// The agent's part on the phone's own voice. Every call to a tool before the reply is time the caller waits in
 /// silence (row 1334: a note before the reply cost 0.6 s), so the reply comes first.
-const PHONE_VOICE_ROLE: &str = "The kernel has already told the other side that they are talking to an automated \
+const PHONE_VOICE_ROLE: &str = "The phone has already told the other side that they are talking to an automated \
      assistant. Talk only through chariox.call.speak (wait returns what the caller says next). Reply to the caller \
      first, in one short chariox.call.speak; only after that, show the person notes with chariox.call.note. Use \
      chariox.call.hand_over when the caller needs the person, and end with chariox.call.hang_up {farewell, \
      summary}: the summary is what the person reads afterwards.";
 
+fn looks_like_raw_agent_id(label: &str) -> bool {
+    let trimmed = label.trim();
+    trimmed.len() > 6
+        && trimmed
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("agent-"))
+        && trimmed[6..]
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn plain_requester_label(candidate: Option<&str>) -> String {
+    match candidate.map(str::trim) {
+        Some(name) if !name.is_empty() && !looks_like_raw_agent_id(name) => name.to_owned(),
+        _ => "another assistant".to_owned(),
+    }
+}
+
 /// The prompt that starts the bound agent's turn: that one turn is the call. On a live voice the agent supervises:
 /// the voice talks, the agent follows, steers and answers its questions.
-fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> String {
+fn call_prompt(
+    call: &CallSnapshot,
+    binding: &AgentBinding,
+    live: bool,
+    requested_by: Option<&str>,
+) -> String {
     let who = call_peer_label(call);
     let how = match call.direction {
         crate::local::CallDirection::Incoming => format!("Phone call from {who}"),
@@ -340,10 +365,16 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> Strin
          chariox.call.hang_up summary (which delivers a notification to {owner}); only call chariox.notify_person \
          directly if something urgent must reach {owner} mid-call."
     );
+    let system_prompt =
+        crate::calls::compose_call_agent_system_prompt(binding.system_prompt_additions.as_deref());
+    let instruction_line = match requested_by.map(str::trim).filter(|who| !who.is_empty()) {
+        Some(who) => format!("Requested by {who}: {}", binding.instruction),
+        None => binding.instruction.clone(),
+    };
     format!(
-        "{how} (call {}). {}{}\n\n{context_block}\n\nYou are on the call now. {role}\n\n{messages_guidance}\n\n{}",
+        "{how} (call {}). {}{}\n\n{context_block}\n\nYou are on the call now. {role}\n\n{messages_guidance}\n\n{system_prompt}",
         call.call_id,
-        binding.instruction,
+        instruction_line,
         if call.audit.guidance.is_empty() {
             String::new()
         } else {
@@ -352,7 +383,6 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> Strin
                 call.audit.guidance.join(" / ")
             )
         },
-        crate::calls::agent_call::CALL_RULES,
     )
 }
 
@@ -365,7 +395,7 @@ pub(super) fn call_recovery_prompt(
     lines: &[CallTranscriptLine],
     attempt: u8,
 ) -> String {
-    let base = call_prompt(call, binding, live);
+    let base = call_prompt(call, binding, live, None);
     let max_retries = crate::calls::agent_call::MAX_CALL_AGENT_TURN_RETRIES;
     let recent_start = lines.len().saturating_sub(24);
     let transcript = lines[recent_start..]
@@ -449,6 +479,9 @@ impl KernelRuntimeState {
                         policy: calls.policy(),
                         policy_warning: calls.policy_warning(),
                         call_agent: self.call_agent_status(),
+                        default_system_prompt: Some(
+                            crate::local::CallDefaultSystemPrompt::current(),
+                        ),
                         missed_count: self
                             .owned
                             .durable_state_store
@@ -492,7 +525,7 @@ impl KernelRuntimeState {
                 match calls.place_for_agent(&number, binding.clone(), actor).await {
                     Ok(PlaceOutcome::Placed(call)) => {
                         self.mark_missed_calls_handled_for_callback(&number);
-                        self.submit_call_prompt(&binding, &call).await?;
+                        self.submit_call_prompt(&binding, &call, None).await?;
                         *call
                     }
                     Ok(PlaceOutcome::EmergencyNumber(number)) => {
@@ -533,7 +566,7 @@ impl KernelRuntimeState {
                 let (call, _) = calls
                     .answer_by_agent(&call_id, binding.clone(), actor)
                     .await?;
-                self.submit_call_prompt(&binding, &call).await?;
+                self.submit_call_prompt(&binding, &call, None).await?;
                 call
             }
             CallCommand::TakeOver { call_id } => {
@@ -542,6 +575,28 @@ impl KernelRuntimeState {
                 } else {
                     calls.take_over_for_remote(&call_id, actor).await?
                 }
+            }
+            CallCommand::HandToAgent {
+                call_id,
+                instruction,
+            } => {
+                let peer = calls.open_call(&call_id).and_then(|call| call.number);
+                let context = self.resolve_call_context(peer.as_deref()).await;
+                let binding = if instruction.trim().is_empty() {
+                    self.call_agent_binding(
+                        "The person just handed this active call to you mid-conversation. Briefly greet the caller, explain you are taking over, and help them or take a message.",
+                        Some("I'm taking over the call from here — how can I help?".to_string()),
+                        context,
+                    )
+                    .map_err(|reason| call_error("call_agent_unavailable", &reason))?
+                } else {
+                    self.person_call_agent_binding(&instruction, context)?
+                };
+                let (call, _) = calls
+                    .hand_to_agent(&call_id, binding.clone(), actor)
+                    .await?;
+                self.submit_call_prompt(&binding, &call, None).await?;
+                call
             }
             CallCommand::AttachAudio { call_id } => {
                 let (attached, call) = calls.attach_remote_audio(&call_id).await?;
@@ -654,6 +709,9 @@ impl KernelRuntimeState {
                         policy: calls.policy(),
                         policy_warning: calls.policy_warning(),
                         call_agent: self.call_agent_status(),
+                        default_system_prompt: Some(
+                            crate::local::CallDefaultSystemPrompt::current(),
+                        ),
                         missed_count: 0,
                         open_calls: calls
                             .open_calls()
@@ -694,6 +752,11 @@ impl KernelRuntimeState {
 
     /// Only the private binding identifies the phone's Room. Its name can change, and an
     /// unrelated Room (including one belonging to a previous owner) may have the same name.
+    pub(crate) fn owner_call_agent_ref(&self) -> Option<crate::calls::CallAgentRef> {
+        let owner = self.owned.config_projection.local_owner_user_id();
+        self.phone_room_binding(&owner).ok()
+    }
+
     pub(super) fn phone_room_binding(
         &self,
         owner: &str,
@@ -875,6 +938,15 @@ impl KernelRuntimeState {
     }
 
     async fn fetch_call_contacts(&self) -> Vec<crate::local::ContactSummary> {
+        tokio::time::timeout(CONTACTS_LOOKUP_TIMEOUT, self.read_call_contacts())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// The person's contacts, or `None` when the address book did not answer.
+    async fn read_call_contacts(&self) -> Option<Vec<crate::local::ContactSummary>> {
         let request = self.device_request(crate::local::DeviceCommand::Contacts(
             crate::local::ContactsCommand::List {
                 query: None,
@@ -882,11 +954,52 @@ impl KernelRuntimeState {
                 offset: None,
             },
         ));
-        match tokio::time::timeout(CONTACTS_LOOKUP_TIMEOUT, request).await {
-            Ok(Ok(crate::local::DeviceResult::Contacts {
+        match request.await {
+            Ok(crate::local::DeviceResult::Contacts {
                 contacts: crate::local::ContactsResult::List { contacts, .. },
-            })) => contacts,
-            _ => Vec::new(),
+            }) => Some(contacts),
+            _ => None,
+        }
+    }
+
+    /// Looks up the caller's name beside the call, so a cold address book never holds back the ringing card. The
+    /// name is then on the open call, and on its card while that still waits for the person.
+    fn look_up_caller(&self, call_id: &str) {
+        if !self.owned.calls.begin_contact_lookup(call_id) {
+            return;
+        }
+        let state = self.clone();
+        let call_id = call_id.to_owned();
+        tokio::spawn(async move {
+            let calls = &state.owned.calls;
+            let Some(contacts) = state.read_call_contacts().await else {
+                return calls.retry_contact_lookup(&call_id);
+            };
+            let Some(call) = calls.open_call(&call_id) else {
+                return;
+            };
+            let context = crate::calls::CallContext::from_contacts(
+                &contacts,
+                &state.modem_own_numbers(),
+                call.number.as_deref(),
+            );
+            if let Some(name) = context.peer_display_name() {
+                calls.record_contact_lookup(&call_id, Some(name));
+                state.name_ringing_card(&call_id);
+                calls.changes().record_change();
+            }
+        });
+    }
+
+    /// Puts the open call's contact name on its ringing card; a card that was answered or closed stays gone.
+    fn name_ringing_card(&self, call_id: &str) {
+        let Some(call) = self.owned.calls.open_call(call_id) else {
+            return;
+        };
+        if call.contact_name.is_some() {
+            let card = crate::local::CallCard::new(&call, &self.owned.config_projection.snapshot());
+            self.owned
+                .rename_call_card(&card_id(call_id), card.title(CALL_CARD_TYPE), card);
         }
     }
 
@@ -931,6 +1044,12 @@ impl KernelRuntimeState {
                     .get_session(&bound.session_id)
                     .map(|session| session.owner_user_id().to_string())
                     .unwrap_or_else(|_| self.kernel_owner_user_id());
+                let system_prompt_additions = self
+                    .owned
+                    .calls
+                    .policy()
+                    .prompt_additions_for_agent(&bound.agent_id)
+                    .map(str::to_owned);
                 Ok(AgentBinding {
                     live_voice: self.owned.voice.live_voice(&owner_id),
                     owner_id,
@@ -939,6 +1058,7 @@ impl KernelRuntimeState {
                     instruction: instruction.trim().to_string(),
                     opening,
                     context,
+                    system_prompt_additions,
                 })
             }
             (_, refusal) => Err(refusal.unwrap_or(Cow::Borrowed(CALL_AGENT_NOT_SET_UP))),
@@ -995,6 +1115,7 @@ impl KernelRuntimeState {
                 policy: calls.policy(),
                 policy_warning: calls.policy_warning(),
                 call_agent: self.call_agent_status(),
+                default_system_prompt: Some(crate::local::CallDefaultSystemPrompt::current()),
                 missed_count: self
                     .owned
                     .durable_state_store
@@ -1072,7 +1193,9 @@ impl KernelRuntimeState {
                     "This phone could not set up a Room for the call agent. Try again in Phone settings.",
                 )
             };
-            let LocalDaemonResponse::SessionCreated { agent, .. } = self
+            let LocalDaemonResponse::SessionCreated {
+                agent: Some(agent), ..
+            } = self
                 .create_session_response(request)
                 .await
                 .map_err(room_error)?
@@ -1133,6 +1256,32 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Resolves a plain human display name for the requesting assistant/agent (used only in the call
+    /// agent's prompt, never stored as a raw internal `agent-<id>` token in `CallSnapshot.audit.instruction`).
+    fn call_requester_label(
+        &self,
+        requester: Option<&crate::local::CallRequester>,
+    ) -> Option<String> {
+        let requester = requester?;
+        let candidate = if requester.kernel_id.is_none() {
+            self.owned
+                .session_store
+                .get_session(&requester.session_id)
+                .ok()
+                .and_then(|session| {
+                    session
+                        .assistant()
+                        .map(|assistant| assistant.name.trim())
+                        .filter(|name| !name.is_empty() && !looks_like_raw_agent_id(name))
+                        .map(str::to_owned)
+                        .or_else(|| session.agent_display_name(&requester.agent_id))
+                })
+        } else {
+            None
+        };
+        Some(plain_requester_label(candidate.as_deref()))
+    }
+
     /// `request_call`: the call agent dials for an agent (or the person) with a goal; the outcome goes back to the
     /// requester when the call ends. Emergency numbers are refused with the person's own Call offer.
     pub(crate) async fn request_call(
@@ -1147,23 +1296,17 @@ impl KernelRuntimeState {
         if crate::calls::emergency::is_emergency_number(&dial, &[]) {
             return Ok(CallResult::EmergencyNumber { number: dial });
         }
-        if goal.trim().is_empty() {
+        let plain_goal = goal.trim();
+        if plain_goal.is_empty() {
             return Err(call_error(
                 "call_invalid_instruction",
                 "Say what the call is for.",
             ));
         }
-        let asked_by = match &requester {
-            Some(requester) => format!("Agent {} asks you", requester.agent_id),
-            None => "The person asks you".to_string(),
-        };
+        let requested_by = self.call_requester_label(requester.as_ref());
         let context = self.resolve_call_context(Some(&dial)).await;
         let binding = self
-            .call_agent_binding(
-                &format!("{asked_by} to call {dial}: {}", goal.trim()),
-                None,
-                context,
-            )
+            .call_agent_binding(plain_goal, None, context)
             .map_err(|reason| call_error("call_agent_unavailable", &reason))?;
         let call = match self
             .owned
@@ -1183,7 +1326,8 @@ impl KernelRuntimeState {
         if let Some(requester) = requester {
             self.owned.calls.set_requester(&call.call_id, requester);
         }
-        self.submit_call_prompt(&binding, &call).await?;
+        self.submit_call_prompt(&binding, &call, requested_by.as_deref())
+            .await?;
         self.publish_calls(vec![call.clone()]).await;
         Ok(CallResult::CallRequested {
             request_id: call.call_id.clone(),
@@ -1196,6 +1340,7 @@ impl KernelRuntimeState {
         &self,
         binding: &AgentBinding,
         call: &CallSnapshot,
+        requested_by: Option<&str>,
     ) -> Result<(), DaemonError> {
         let conversation = self.owned.calls.conversation(&call.call_id);
         if let Some(failure) = conversation
@@ -1208,6 +1353,7 @@ impl KernelRuntimeState {
             call,
             binding,
             conversation.is_some_and(|conversation| conversation.is_live()),
+            requested_by,
         );
         self.submit_call_prompt_text(binding, prompt_text).await
     }
@@ -1268,7 +1414,7 @@ impl KernelRuntimeState {
         let who = call_peer_label(call);
         let notice = crate::runtime::person_inbox::PersonNotice {
             title: format!("Call with {who}: live voice couldn't start"),
-            body: Some(failure),
+            body: Some(live_voice_failure_notice_body(&failure)),
             link: None,
             priority: Default::default(),
         };
@@ -1293,7 +1439,24 @@ impl KernelRuntimeState {
             );
         }
     }
+}
 
+fn live_voice_failure_notice_body(failure: &str) -> String {
+    let trimmed = failure.trim();
+    if trimmed.is_empty() {
+        return "Live voice was unavailable, so the phone's voice was used. Fix in Settings → Voice."
+            .to_owned();
+    }
+    if trimmed.contains("Settings → Voice") || trimmed.contains("Settings -> Voice") {
+        trimmed.to_owned()
+    } else if trimmed.ends_with(['.', '!', '?']) {
+        format!("{trimmed} Fix in Settings → Voice.")
+    } else {
+        format!("{trimmed}. Fix in Settings → Voice.")
+    }
+}
+
+impl KernelRuntimeState {
     /// Stores a call's audit row and transcript; a failed write is logged (the call goes on).
     pub(super) fn store_call(&self, call: &CallSnapshot, lines: &[CallTranscriptLine]) {
         if let Err(error) = self.owned.durable_state_store.save_call(call, lines) {
@@ -1314,39 +1477,10 @@ impl KernelRuntimeState {
         if changed.is_empty() {
             return;
         }
-        let needs_contacts = changed.iter().any(|call| {
-            call.contact_name.is_none()
-                && call.number.is_some()
-                && self.owned.calls.needs_contact_lookup(&call.call_id)
-        });
-        let (contacts, own_numbers) = if needs_contacts {
-            (self.fetch_call_contacts().await, self.modem_own_numbers())
-        } else {
-            (Vec::new(), Vec::new())
-        };
         for call in &changed {
             let mut call = call.clone();
-            if call.contact_name.is_none()
-                && call.number.is_some()
-                && self.owned.calls.needs_contact_lookup(&call.call_id)
-            {
-                let resolved_name = if contacts.is_empty() {
-                    None
-                } else {
-                    crate::calls::CallContext::from_contacts(
-                        &contacts,
-                        &own_numbers,
-                        call.number.as_deref(),
-                    )
-                    .peer_display_name()
-                    .map(str::to_owned)
-                };
-                if let Some(name) = resolved_name.as_deref() {
-                    call.contact_name = Some(name.to_owned());
-                }
-                self.owned
-                    .calls
-                    .record_contact_lookup(&call.call_id, resolved_name.as_deref());
+            if call.contact_name.is_none() {
+                self.look_up_caller(&call.call_id);
             }
             if matches!(call.state, CallState::Ended { .. }) {
                 call.audit.tools_used = self.owned.calls.agent_tools_used(&call.call_id);
@@ -1355,6 +1489,8 @@ impl KernelRuntimeState {
             self.store_call(&call, &self.owned.calls.lines(&call.call_id, 0));
             if matches!(call.state, CallState::Ended { .. }) {
                 self.owned.calls.drop_ended_agent_call(&call.call_id).await;
+            } else {
+                self.watch_call_agent(&call.call_id);
             }
             if call.state == CallState::RingingIn {
                 self.ring(&call);
@@ -1409,9 +1545,36 @@ impl KernelRuntimeState {
         );
     }
 
+    /// The phone's own page has drawn the ringing screen with its buttons, `ago_ms` before now: the ring sound may
+    /// start, and one log line for each call that still rings, to compare with that start. The page says when it drew, not that the
+    /// display was lit.
+    pub(crate) fn call_screen_drawn(&self, card: &str, ago_ms: u64) {
+        let drawn_at_ms = crate::session::unix_epoch_ms().saturating_sub(ago_ms);
+        let Some((call, modem_call_id)) = card
+            .strip_prefix(RINGING_CARD_PREFIX)
+            .and_then(|call_id| self.owned.calls.take_screen_drawn(call_id))
+        else {
+            return;
+        };
+        crate::calls::ring_program::tell_screen_drawn(&modem_call_id);
+        crate::logging::info_with_fields(
+            "calls.card",
+            "incoming_call drawn",
+            serde_json::json!({
+                "call_id": call.call_id, "card_id": card, "drawn_at_ms": drawn_at_ms,
+                "after_call_ms": drawn_at_ms.saturating_sub(call.started_at_ms),
+            }),
+        );
+    }
+
     /// The ringing card: Answer or Decline, from any client of the owner. The first answer wins; the card closes
     /// on every client when the call stops ringing.
     fn ring(&self, call: &CallSnapshot) {
+        self.ring_after(call, None);
+    }
+
+    /// `failed` names the card text for the choice that did not go through, when the card comes up again after one.
+    fn ring_after(&self, call: &CallSnapshot, failed: Option<&'static str>) {
         let Some((modem_id, modem_call_id)) = self.owned.calls.modem_identity(&call.call_id) else {
             return;
         };
@@ -1425,7 +1588,7 @@ impl KernelRuntimeState {
                 config.daemon_id
             ),
             card.title(CALL_CARD_TYPE),
-            copy("message", &[]),
+            copy(failed.unwrap_or("message"), &[]),
             vec![
                 RuntimeInteractionChoice::new(
                     "answer",
@@ -1461,6 +1624,16 @@ impl KernelRuntimeState {
         let call_id = call.call_id.clone();
         let owner = self.owned.config_projection.local_owner_user_id();
         tokio::spawn(async move {
+            let mut interaction = interaction;
+            // An agent that cannot reach its service is not offered; the card says why.
+            if state.owned.device.mobile_data_cut().await {
+                interaction = interaction.without_choice("agent_answers");
+                if !matches!(failed, Some("answer_failed" | "decline_failed")) {
+                    let why = card_copy(CALL_CARD_TYPE, "agent_no_data", &[]);
+                    let ringing = card_copy(CALL_CARD_TYPE, "message", &[]);
+                    interaction = interaction.with_message(format!("{ringing}. {why}"));
+                }
+            }
             let answer = match state
                 .create_kernel_operation_interaction(
                     crate::runtime::state::InteractionSurface::named(CALL_CARD_TYPE),
@@ -1485,6 +1658,8 @@ impl KernelRuntimeState {
                 &call_id,
                 state.owned.calls.open_call(&call_id).map(|call| call.state),
             );
+            // The name may have come while the card opened.
+            state.name_ringing_card(&call_id);
             let Ok(resolution) = answer.await else {
                 return log_card_closed(&call_id, "withdrawn");
             };
@@ -1492,6 +1667,7 @@ impl KernelRuntimeState {
                 client: RINGING_CARD_CLIENT.into(),
             };
             let calls = &state.owned.calls;
+            let choice_name = resolution.explicit_choice().map(str::to_owned);
             let changed = match resolution.explicit_choice() {
                 Some("answer") => {
                     if calls.take_pending_remote_card(&call_id) {
@@ -1528,7 +1704,33 @@ impl KernelRuntimeState {
                     log_card_closed(&call_id, reason);
                     state.publish_calls(vec![call]).await;
                 }
-                Err(_) => log_card_closed(&call_id, "action_failed"),
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "calls.card",
+                        "incoming_call action failed",
+                        serde_json::json!({
+                            "call_id": call_id,
+                            "card_id": card_id(&call_id),
+                            "choice": choice_name,
+                            "error": error.to_string(),
+                        }),
+                    );
+                    log_card_closed(&call_id, "action_failed");
+                    // The caller may have hung up during the action, when the call was left alone: a call that is
+                    // over gets no card again.
+                    state.reconcile_calls(ModemSignal::Calls).await;
+                    if let Some(still_ringing) = state.owned.calls.open_call(&call_id) {
+                        if still_ringing.state == CallState::RingingIn {
+                            let failed = match choice_name.as_deref() {
+                                Some("decline") => "decline_failed",
+                                Some("answer") => "answer_failed",
+                                _ => "action_failed",
+                            };
+                            state.ring_after(&still_ringing, Some(failed));
+                            state.owned.calls.changes().record_change();
+                        }
+                    }
+                }
             }
         });
     }
@@ -1552,6 +1754,9 @@ impl KernelRuntimeState {
                 .mark_agent_unavailable(call_id, reason)
                 .ok_or_else(|| call_error("call_not_ringing", "This call is no longer ringing."))
         };
+        if self.owned.device.mobile_data_cut().await {
+            return unavailable(&card_copy(CALL_CARD_TYPE, "agent_no_data", &[]));
+        }
         // Without the person's words the choice's own reply comes back: no instruction, the first chip.
         let reply = reply
             .map(str::trim)
@@ -1588,7 +1793,7 @@ impl KernelRuntimeState {
             .await
         {
             Ok((call, _)) => {
-                if let Err(error) = self.submit_call_prompt(&binding, &call).await {
+                if let Err(error) = self.submit_call_prompt(&binding, &call, None).await {
                     // The modem has answered. Do not leave an open line with no recipient.
                     crate::logging::warn_with_fields(
                         "calls.watcher",
@@ -1640,31 +1845,51 @@ impl KernelRuntimeState {
                     }
                 }
                 self.publish_calls(changed).await;
+                // Only now that the ended calls are stored, and after the ringing card is up.
+                calls.delete_ended_modem_calls().await;
             }
             Err(error) => crate::logging::warn_with_fields(
                 "calls.watcher",
-                "ModemManager's calls could not be read",
+                "Phone calls could not be read on this machine",
                 serde_json::json!({ "error": error.to_string() }),
             ),
         }
     }
 
     /// Follows ModemManager for the kernel's lifetime, on machines that have it.
+    /// Device detection: a device pack that declares telephony says this machine has calls. Without any pack the
+    /// old rule stands: ModemManager's tools being installed.
     pub(crate) async fn run_call_watcher(&self) {
-        if !self.owned.calls.follows_modem_manager() {
-            return;
-        }
-        if !(installed("mmcli") && installed("gdbus")) {
-            crate::logging::info_with_fields(
-                "calls.watcher",
-                "no ModemManager tools on this machine; it has no phone calls",
-                serde_json::json!({}),
-            );
-            return;
-        }
-        tokio::select! {
-            () = follow_modem_manager("gdbus", |signal| self.reconcile_calls(signal)) => {},
-            () = self.keep_call_agent_ready() => {},
+        match self.owned.calls.telephony().clone() {
+            crate::calls::CallTelephony::None => {}
+            crate::calls::CallTelephony::ModemManager { guess } => {
+                if !(installed("mmcli") && installed("gdbus")) {
+                    crate::logging::info_with_fields(
+                        "calls.watcher",
+                        if guess {
+                            "Phone calls are unavailable on this machine"
+                        } else {
+                            "the device pack declares telephony through ModemManager, but its tools are missing"
+                        },
+                        serde_json::json!({}),
+                    );
+                    return;
+                }
+                tokio::select! {
+                    () = follow_modem_manager("gdbus", |signal| self.reconcile_calls(signal)) => {},
+                    () = self.keep_call_agent_ready() => {},
+                }
+            }
+            #[cfg(unix)]
+            crate::calls::CallTelephony::Pack(client) => {
+                tokio::select! {
+                    () = crate::calls::watcher::follow_pack_telephony(
+                        client,
+                        |signal| self.reconcile_calls(signal),
+                    ) => {},
+                    () = self.keep_call_agent_ready() => {},
+                }
+            }
         }
     }
 
@@ -1728,7 +1953,15 @@ impl KernelRuntimeState {
         chosen: &Option<crate::calls::CallAgentChoice>,
         block: crate::calls::CallAgentStartBlock,
     ) {
-        if self.owned.calls.policy().call_agent == *chosen {
+        let same_choice = match (
+            self.owned.calls.policy().call_agent.as_ref(),
+            chosen.as_ref(),
+        ) {
+            (Some(current), Some(target)) => current.same_runtime_target(target),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_choice {
             self.owned.calls.set_start_block(Some(block));
         }
     }
@@ -1861,6 +2094,7 @@ mod card_copy_tests {
                 guidance: Vec::new(),
                 voice_fallback: None,
                 voice_timing: None,
+                system_prompt_version: None,
             },
             agent_unavailable: None,
         };
@@ -1872,8 +2106,9 @@ mod card_copy_tests {
             opening: None,
             live_voice: crate::voice_capabilities::LiveVoiceSettings::default(),
             context: crate::calls::CallContext::default(),
+            system_prompt_additions: None,
         };
-        let prompt = call_prompt(&call, &binding, true);
+        let prompt = call_prompt(&call, &binding, true, None);
         assert!(
             prompt.contains("chariox.notify_person"),
             "call prompt must wire notify_person for message/request delivery: {prompt}"
@@ -1882,6 +2117,86 @@ mod card_copy_tests {
             prompt.to_ascii_lowercase().contains("appointment"),
             "call prompt must explicitly allow taking appointment requests without agreeing: {prompt}"
         );
+    }
+
+    #[test]
+    fn l22_section_1a_requester_label_uses_plain_name_and_hides_raw_agent_ids() {
+        assert_eq!(plain_requester_label(Some("Ops Lead")), "Ops Lead");
+        assert_eq!(plain_requester_label(Some("  Assistant  ")), "Assistant");
+        assert_eq!(
+            plain_requester_label(Some("agent-795369cf1a41f30bb546c64d8a7e90e9")),
+            "another assistant"
+        );
+        assert_eq!(plain_requester_label(Some("agent-2")), "another assistant");
+        assert_eq!(plain_requester_label(Some("   ")), "another assistant");
+        assert_eq!(plain_requester_label(None), "another assistant");
+        assert!(
+            !PHONE_VOICE_ROLE.to_ascii_lowercase().contains("kernel"),
+            "PHONE_VOICE_ROLE must not expose internal kernel wording: {PHONE_VOICE_ROLE}"
+        );
+    }
+
+    #[test]
+    fn l22_section_1a_call_prompt_formats_plain_requester_separately_from_stored_goal() {
+        let call = CallSnapshot {
+            call_id: "call-1a".into(),
+            direction: crate::local::CallDirection::Outgoing,
+            number: Some("+358401234567".into()),
+            contact_name: None,
+            state: CallState::Dialing,
+            handler: crate::local::CallHandler::None,
+            audio: crate::local::CallAudioRoute::default(),
+            audio_owner: None,
+            started_at_ms: 0,
+            answered_at_ms: None,
+            ended_at_ms: None,
+            audit: crate::local::CallAudit {
+                handler_chosen_by: None,
+                ended_by: None,
+                instruction: Some("Ask for the opening hours.".into()),
+                voice_mode: crate::local::CallVoiceMode::Duplex,
+                voice_services: Vec::new(),
+                disclosure_played: false,
+                tools_used: Vec::new(),
+                summary: None,
+                audio_kept: false,
+                guidance: Vec::new(),
+                voice_fallback: None,
+                voice_timing: None,
+                system_prompt_version: None,
+            },
+            agent_unavailable: None,
+        };
+        let binding = AgentBinding {
+            owner_id: "owner-1".into(),
+            session_id: "room-1".into(),
+            agent_id: "agent-1".into(),
+            instruction: "Ask for the opening hours.".into(),
+            opening: None,
+            live_voice: crate::voice_capabilities::LiveVoiceSettings::default(),
+            context: crate::calls::CallContext::default(),
+            system_prompt_additions: None,
+        };
+        let with_requester = call_prompt(&call, &binding, true, Some("Ops Lead"));
+        assert!(
+            with_requester.contains("Requested by Ops Lead: Ask for the opening hours."),
+            "{with_requester}"
+        );
+        assert!(
+            !with_requester.contains("asks you to call"),
+            "{with_requester}"
+        );
+        assert!(!with_requester.contains("agent-1"), "{with_requester}");
+        assert!(
+            !with_requester
+                .replace("call-agent-default-v1", "")
+                .contains("agent-"),
+            "{with_requester}"
+        );
+        let direct = call_prompt(&call, &binding, false, None);
+        assert!(direct.contains("Ask for the opening hours."), "{direct}");
+        assert!(!direct.contains("Requested by"), "{direct}");
+        assert!(!direct.to_ascii_lowercase().contains("kernel"), "{direct}");
     }
 
     #[test]
@@ -1912,6 +2227,9 @@ mod card_copy_tests {
             "agent_answers",
             "instruction_label",
             "instruction_placeholder",
+            "decline_failed",
+            "answer_failed",
+            "action_failed",
         ]
         .into_iter()
         .chain(AGENT_CHIPS.iter().map(|(chip, ..)| *chip))
@@ -2015,6 +2333,20 @@ mod card_copy_tests {
         assert!(
             calls.take_pending_remote_card("call-2"),
             "hand-over card answered from laptop over relay must stay remote"
+        );
+    }
+
+    #[test]
+    fn row1364_live_voice_failure_notice_preserves_reason_and_points_to_voice_settings() {
+        let connection_failure = "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used.";
+        assert_eq!(
+            live_voice_failure_notice_body(connection_failure),
+            "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used. Fix in Settings → Voice."
+        );
+        let already_points = "Live voice was unavailable: Save your OpenAI API key in Settings → Voice to use its live voice. The phone's voice was used.";
+        assert_eq!(
+            live_voice_failure_notice_body(already_points),
+            already_points
         );
     }
 }

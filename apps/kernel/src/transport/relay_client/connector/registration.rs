@@ -3,7 +3,18 @@
 use super::*;
 use crate::local::RelayRegistrationRefusal;
 
-const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
+const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(20);
+/// Transient transport drops during registration (e.g. TCP stall on lossy LTE)
+/// should use normal reconnect backoff rather than triggering permanent refusal
+/// alerts and 15-30 s refusal penalties.
+pub(super) fn is_transient_registration_disconnect(reason: &str) -> bool {
+    matches!(
+        reason,
+        "relay connection idle timeout"
+            | "relay closed before acknowledging registration"
+            | "relay writer ended before registration"
+    )
+}
 /// A refused kernel retries soon, then every 30 s: the relay it dials can be replaced
 /// at any moment, and the kernel must register within a minute of that however long
 /// it was refused. That is still no faster than twice the once-a-minute retry the
@@ -94,13 +105,21 @@ impl RefusalBackoff {
             self.owner_notified = false;
         }
         let next_step = refusal_next_step(&reason, token_refused);
-        let delay = registration_retry_delay(self.attempt, &router.relay_daemon_id());
-        self.attempt = (self.attempt + 1).min(REGISTRATION_RETRY_SECONDS.len() - 1);
+        // A refused token is replaced at once. A relay that refuses the new one too, for example
+        // because it does not know Cloud's signing key, is retried like after any other refusal.
+        let replace_token = token_refused && new_refusal;
+        let delay = if replace_token {
+            Duration::ZERO
+        } else {
+            let delay = registration_retry_delay(self.attempt, &router.relay_daemon_id());
+            self.attempt = (self.attempt + 1).min(REGISTRATION_RETRY_SECONDS.len() - 1);
+            delay
+        };
         let refusal = RelayRegistrationRefusal {
             reason,
             next_step: next_step.into(),
             since_ms,
-            next_retry_at_ms: (!token_refused)
+            next_retry_at_ms: (!replace_token)
                 .then(|| now.saturating_add(delay.as_millis() as u64)),
         };
         let message = refusal.owner_message();

@@ -24,8 +24,9 @@ pub(crate) use device_poll::post_cloud_device_poll;
 pub(crate) use http::{
     acquire_failure, cloud_error_code, cloud_error_is_refusal, cloud_error_is_retryable,
     cloud_error_reason, cloud_url_component, get_cloud_kernel_directory, is_stale_cloud_link_error,
-    normalize_cloud_api_url, post_cloud_acknowledged, post_cloud_json,
-    post_cloud_json_authenticated, post_cloud_json_with_timeout, AcquireFailure,
+    normalize_cloud_api_url, post_cloud_acknowledged, post_cloud_acknowledged_outcome,
+    post_cloud_json, post_cloud_json_authenticated, post_cloud_json_with_timeout,
+    reset_cloud_json_agent, AcquireFailure, CloudAcknowledgementOutcome,
     CLOUD_PRESENCE_REQUEST_TIMEOUT, CLOUD_RELAY_TOKEN_REQUEST_TIMEOUT,
 };
 mod pairing;
@@ -83,6 +84,8 @@ pub(crate) struct CloudRuntimeTokenResponse {
     pub(crate) expires_at: String,
     #[serde(default)]
     pub(crate) store_url: Option<String>,
+    #[serde(default)]
+    pub(crate) direct_lease_public_key: Option<String>,
 }
 
 pub(crate) const MANAGED_SLICE_RELAY_RUNTIME_ACTIONS: [&str; 5] = [

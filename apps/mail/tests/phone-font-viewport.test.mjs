@@ -300,4 +300,88 @@ describe('Row 1158: Mail phone font-size floor (phone readable >=14-16px, deskto
     assert.equal(deskIframeFont, 14, 'desktop HTML iframe remains 14px');
     assert.ok(deskMetrics.overflowX <= 0, `desktop has zero horizontal overflow (got ${deskMetrics.overflowX})`);
   });
+
+  it('L22 §7.2: renders all Mail quick-filter pills at 360x780 with zero clipped text next to the ... button', async (t) => {
+    const chromeBin = findChromeBinary();
+    const pw = await loadPlaywright();
+    if (!chromeBin || !pw) {
+      t.skip('headless Chrome / playwright-core not installed in this environment');
+      return;
+    }
+
+    const { server, url } = await startUiServer();
+    t.after(() => server.close());
+
+    const browser = await pw.chromium.launch({ executablePath: chromeBin, headless: true });
+    t.after(() => browser.close());
+
+    const ctx = await browser.newContext({ viewport: { width: 360, height: 780 } });
+    const page = await ctx.newPage();
+    await page.route('**/app.mjs', (route) => route.fulfill({ status: 200, contentType: 'text/javascript', body: '' }));
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+
+    const measureFilterBar = async (activeFilter) => page.evaluate((filter) => {
+      const shell = document.getElementById('mail-shell');
+      shell.dataset.mobilePane = 'list';
+      const bar = document.getElementById('quick-filter-bar');
+      const moreBtn = document.getElementById('btn-folder-menu');
+      for (const btn of bar.querySelectorAll('button[data-filter]')) {
+        btn.classList.toggle('active', btn.dataset.filter === filter);
+      }
+      const barRect = bar.getBoundingClientRect();
+      const moreRect = moreBtn.getBoundingClientRect();
+      const pills = [...bar.querySelectorAll('button[data-filter]')]
+        .filter((el) => getComputedStyle(el).display !== 'none')
+        .map((el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            filter: el.dataset.filter,
+            text: el.textContent.trim(),
+            fontSize: parseFloat(getComputedStyle(el).fontSize),
+            scrollWidth: el.scrollWidth,
+            clientWidth: el.clientWidth,
+            left: Number(r.left.toFixed(2)),
+            right: Number(r.right.toFixed(2)),
+            width: Number(r.width.toFixed(2)),
+          };
+        });
+      return {
+        overflowX: document.documentElement.scrollWidth - window.innerWidth,
+        barScrollWidth: bar.scrollWidth,
+        barClientWidth: bar.clientWidth,
+        barLeft: Number(barRect.left.toFixed(2)),
+        barRight: Number(barRect.right.toFixed(2)),
+        moreLeft: Number(moreRect.left.toFixed(2)),
+        moreRight: Number(moreRect.right.toFixed(2)),
+        pills,
+      };
+    }, activeFilter);
+
+    for (const activeFilter of ['all', 'attachments']) {
+      const m = await measureFilterBar(activeFilter);
+      assert.ok(m.overflowX <= 0, `active=${activeFilter}: zero horizontal page overflow (got ${m.overflowX})`);
+      assert.ok(m.moreRight <= 360.5, `active=${activeFilter}: ... button stays within 360px (right=${m.moreRight})`);
+      assert.ok(
+        m.barScrollWidth <= m.barClientWidth,
+        `active=${activeFilter}: #quick-filter-bar clips horizontally (scrollWidth=${m.barScrollWidth} > clientWidth=${m.barClientWidth})`,
+      );
+      for (const pill of m.pills) {
+        assert.ok(pill.fontSize >= 14, `active=${activeFilter}: pill "${pill.text}" keeps >=14px font (got ${pill.fontSize})`);
+        assert.ok(
+          pill.scrollWidth <= pill.clientWidth,
+          `active=${activeFilter}: pill "${pill.text}" text clips internally (scrollWidth=${pill.scrollWidth} > clientWidth=${pill.clientWidth})`,
+        );
+        assert.ok(
+          pill.left >= m.barLeft - 0.5 && pill.right <= m.barRight + 0.5,
+          `active=${activeFilter}: pill "${pill.text}" clips outside filter bar (${pill.left}..${pill.right} vs ${m.barLeft}..${m.barRight})`,
+        );
+        assert.ok(
+          pill.right <= m.moreLeft + 0.5,
+          `active=${activeFilter}: pill "${pill.text}" overlaps ... button (${pill.right} > ${m.moreLeft})`,
+        );
+      }
+    }
+
+    await ctx.close();
+  });
 });

@@ -4,4 +4,4 @@
  * preference, or `--api-url`; Setup is built with this value unless `--control-plane-url` says
  * otherwise (scripts/build-chariox-setup.mjs reads it from here).
  */
-export const DEFAULT_CONTROL_PLANE_URL = "https://chariox.com"
+export const DEFAULT_CONTROL_PLANE_URL = "https://staging.chariox.com"

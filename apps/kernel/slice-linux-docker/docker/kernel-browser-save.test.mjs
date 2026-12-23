@@ -159,3 +159,96 @@ test('a save whose document changes during the fetch writes nothing', () => fixt
   assert.equal(await readFile(path.join(f.workspace, 'logo.png'), 'utf8'), 'kept');
   assert.deepEqual(await readdir(f.workspace), ['logo.png']);
 }, { gate: (() => { let frames = 0; return async method => { if (method === 'Page.getFrameTree' && ++frames > 2) throw Object.assign(new Error('moved'), { code: 'stale_document_reference' }); }; })() }));
+
+test('Row 1449: canvas save refuses when host protection state is unknown', () => fixture(async f => {
+  f.host.protection.unknown = true;
+  await assert.rejects(f.save({ url: undefined, node_ref: 'backend:9', path: 'canvas.png' }), { reason: 'save_canvas_unavailable' });
+  assert.deepEqual(await readdir(f.workspace), []);
+}, { node: { canvas: true, url: 'data:image/png;base64,AAEC' } }));
+
+test('Row 1449: data URL with literal percent signs and UTF-8 percent escapes decodes without URIError', () => fixture(async f => {
+  const svg = '<svg width="100%" height="50%">caf%C3%A9 100%25</svg>';
+  const saved = await f.save({ url: `data:image/svg+xml,${svg}`, path: 'icon.svg' });
+  assert.equal(saved.mime_type, 'image/svg+xml');
+  assert.equal(await readFile(path.join(f.workspace, 'icon.svg'), 'utf8'), '<svg width="100%" height="50%">café 100%</svg>');
+}));
+
+test('Row 1449: describeResource resolves SVGAnimatedString href against baseURI', () => fixture(async f => {
+  await f.save({ url: undefined, node_ref: 'backend:7', path: 'svg-img.png' });
+  const call = f.calls.find(entry => entry.method === 'Runtime.callFunctionOn');
+  const describe = new Function(`return (${call.params.functionDeclaration});`)();
+  const svgImage = { nodeType: 1, localName: 'image', baseURI: 'https://img.example/docs/page.html', href: { baseVal: '../logo.png', animVal: '../logo.png' } };
+  assert.deepEqual(describe.call(svgImage), { url: 'https://img.example/logo.png' });
+}));
+
+test('Row 1449: failed fetch that still returns a stream handle closes IO stream before refusing', () => fixture(async f => {
+  await assert.rejects(f.save(), { reason: 'save_fetch_failed' });
+  assert.equal(f.calls.filter(call => call.method === 'IO.close').length, 1, 'failed fetch must release returned stream handle');
+}, { resource: { success: false, stream: 'stream-failed' } }));
+
+test('Row 1449: planWorkspaceFile rejects non-directory parent and non-file final target before fence/rename', async () => {
+  const { planWorkspaceFile } = await import('./kernel-browser-workspace-file.mjs');
+  const root = await mkdtemp(path.join(tmpdir(), 'kernel-workspace-file-'));
+  try {
+    await writeFile(path.join(root, 'blocker'), 'not a dir');
+    await assert.rejects(
+      planWorkspaceFile([root], 'blocker/child.png'),
+      error => error?.reason === 'save_path_invalid',
+    );
+
+    const plan = await planWorkspaceFile([root], 'nested/out.png');
+    await mkdir(path.join(root, 'nested/out.png'), { recursive: true });
+    let fenced = false;
+    await assert.rejects(
+      plan.commit(Buffer.from('hi'), async () => { fenced = true; }),
+      error => error?.reason === 'save_path_invalid',
+    );
+    assert.equal(fenced, false, 'fence must not run when final target is a directory');
+    assert.deepEqual(await readdir(path.join(root, 'nested')), ['out.png']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('inline SVG data URLs with literal % decode cleanly and escapes that are not UTF-8 keep their byte', () => fixture(async f => {
+  const svgUrl = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="50%25"></svg>';
+  const saved = await f.save({ url: svgUrl, path: 'icons/banner.svg' });
+  assert.equal(saved.mime_type, 'image/svg+xml');
+  assert.equal(await readFile(path.join(f.workspace, 'icons/banner.svg'), 'utf8'), '<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="50%"></svg>');
+
+  await f.save({ url: 'data:text/plain,%FF', path: 'icons/byte.txt' });
+  assert.deepEqual([...await readFile(path.join(f.workspace, 'icons/byte.txt'))], [0xff], 'a data URL holds bytes, as in the browser');
+}));
+
+test('node_ref save resolves SVGAnimatedString href.baseVal and blocks canvas save when protection is unknown', () => fixture(async f => {
+  let capturedFn = '';
+  const origResolve = f.host.browser.resolvePageTarget;
+  f.host.browser.resolvePageTarget = async () => {
+    const resolved = await origResolve();
+    return {
+      ...resolved,
+      connection: {
+        async send(method, params, sessionId) {
+          if (method === 'Runtime.callFunctionOn') {
+            capturedFn = params.functionDeclaration;
+            const svgImage = { nodeType: 1, localName: 'image', baseURI: 'https://img.example/docs/page.html', href: { baseVal: '../pic.png' } };
+            const value = new Function(`return (${capturedFn}).call(this)`).call(svgImage);
+            return { result: { value } };
+          }
+          return resolved.connection.send(method, params, sessionId);
+        },
+      },
+    };
+  };
+  const saved = await f.save({ url: undefined, node_ref: 'backend:42', path: 'images/svg-pic.png' });
+  assert.equal(saved.bytes, PNG.length);
+  assert.equal(f.network()[0].params.url, 'https://img.example/pic.png');
+}));
+
+test('canvas save refuses when host protection state is unknown', () => fixture(async f => {
+  f.host.protection.unknown = true;
+  await assert.rejects(
+    f.save({ url: undefined, node_ref: 'backend:7', path: 'images/canvas.png' }),
+    error => error?.reason === 'save_canvas_unavailable' || /save_canvas_unavailable/.test(String(error?.message ?? '')),
+  );
+}, { node: { canvas: true, url: `data:image/png;base64,${PNG.toString('base64')}` } }));

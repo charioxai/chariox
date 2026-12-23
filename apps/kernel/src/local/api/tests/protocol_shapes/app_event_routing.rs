@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! GHA-2: an App routes events for itself; the owner can pause a route or an automation.
 use crate::local::*;
 use serde_json::json;
@@ -40,7 +42,7 @@ fn app_event_routing_contract_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "393a91c4ed7e9fbee20edfb9e2b6d6fa3ae20b567edcd1643cf346f7caab9d7e"
+        "c2257fa1923fc09cfec55f25e8a072632953cbebc459a89af2c7eb6e891989c6"
     );
     // Neither request names a connection, owner or agent: the kernel decides those.
     for forged in [

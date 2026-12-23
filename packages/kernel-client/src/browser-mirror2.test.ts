@@ -5,7 +5,10 @@ import { createDeflateRaw, constants as zlib } from 'node:zlib'
 import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import { validateMirror2Packet, validateMirror2Record, validateMirror2Css, mirror2SandboxCsp, decodeMirror2Records, resolveMirror2Sheets } from './browser-mirror2-security.js'
-import { Mirror2Inflater, browserMirror2MinimumProtocolVersion, attachBrowserMirror2, BrowserMirror2Renderer, kernelScriptingCss, kernelScriptingMedia } from './browser-mirror2.js'
+import { Mirror2Inflater, browserMirror2MinimumProtocolVersion, attachBrowserMirror2, BrowserMirror2Renderer, kernelScriptingCss, kernelScriptingMedia, mirror2TileMime } from './browser-mirror2.js'
+import { Mirror2Navigation } from './browser-mirror2-navigation.js'
+import { mirror2RenderedFontReady } from './browser-mirror2-fonts.js'
+import { restoreMirror2Range } from './browser-mirror2-selection.js'
 import { RelayFrameReceiver } from './relay-frame-transport.js'
 import type { Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
 
@@ -838,4 +841,187 @@ test('MP-08/MP-10/MP-11 native font requirements are bounded and target a known 
  assert.throws(()=>validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],family:'unexpected'}]}as any),new Map()),/unsafe mirror fonts/)
  validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],absent:['-apple-system','segoe ui']}]}),new Map())
  for(const absent of ['x',[1],['a"b'],['a\\b'],['a{b'],[''],['x'.repeat(129)],['a','a'],Array.from({length:65},(_,i)=>`f${i}`)])assert.throws(()=>validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],absent}]}as any),new Map()),/unsafe mirror fonts/)
+})
+
+test('MP-08/MP-10/MP-11 Mirror2Navigation never appends a spare iframe or reveals after close() or preserve()', async () => {
+ const fakeContainer = () => {
+  const frames: any[] = []
+  const container = {
+   frames,
+   append(frame: any) { frames.push(frame) },
+   ownerDocument: {
+    createElement() {
+     const listeners = new Map<string, Set<() => void>>()
+     const frame: any = {
+      inert: false,
+      style: { cssText: '', display: 'block', visibility: 'hidden', pointerEvents: '' },
+      contentDocument: { body: {}, defaultView: { innerHeight: 800, innerWidth: 1280 }, scrollingElement: { scrollHeight: 1600, scrollWidth: 1280 } },
+      setAttribute() {},
+      addEventListener(type: string, fn: () => void) { (listeners.get(type) ?? listeners.set(type, new Set()).get(type)!).add(fn) },
+      removeEventListener(type: string, fn: () => void) { listeners.get(type)?.delete(fn) },
+      remove() { const idx = frames.indexOf(frame); if (idx >= 0) frames.splice(idx, 1) },
+     }
+     return frame
+    },
+   },
+  }
+  return container
+ }
+
+ // Scenario 1: hold() -> present() -> close() -> late release() / present() / prepare() must not leak a spare iframe
+ const c1 = fakeContainer()
+ const nav1 = new Mirror2Navigation(c1 as unknown as HTMLElement)
+ nav1.hold()
+ nav1.present(true)
+ assert.equal(nav1.readyToPresent, true)
+ nav1.close()
+ assert.equal(c1.frames.length, 0)
+ nav1.release()
+ nav1.present(true)
+ assert.equal(nav1.viewportFilled(), false)
+ await nav1.prepare()
+ assert.equal(c1.frames.length, 0, 'closed navigation must not append a spare or replacement iframe')
+ assert.equal(nav1.painted, false)
+
+ // Scenario 2: hold() -> present() -> preserve() -> late release() must not append a spare iframe
+ const c2 = fakeContainer()
+ const nav2 = new Mirror2Navigation(c2 as unknown as HTMLElement)
+ nav2.hold()
+ nav2.present(true)
+ nav2.preserve()
+ assert.equal(c2.frames.length, 1)
+ nav2.release()
+ assert.equal(c2.frames.length, 1, 'preserved navigation must not append a spare iframe on late release()')
+ assert.equal(nav2.frame.style.visibility, 'hidden')
+})
+
+test('Row 1449: mirror2TileMime detects RIFF/WEBP video stills and defaults to image/png', () => {
+ const webp = Uint8Array.from([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20])
+ const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+ const riffAvi = Uint8Array.from([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x41, 0x56, 0x49, 0x20])
+ assert.equal(mirror2TileMime(webp), 'image/webp')
+ assert.equal(mirror2TileMime(png), 'image/png')
+ assert.equal(mirror2TileMime(riffAvi), 'image/png')
+ assert.equal(mirror2TileMime(new Uint8Array([0x52, 0x49])), 'image/png')
+})
+
+test('Row 1449: BrowserMirror2Renderer binds, replaces, and clears src on <input type="image"> without touching other input types', () => {
+  const mkEl = (localName: string, type?: string) => {
+    const attributes = new Map<string, string>()
+    return { nodeType: 1, localName, type, attributes, setAttribute: (name: string, value: string) => attributes.set(name, value), removeAttribute: (name: string) => attributes.delete(name), addEventListener: () => {}, style: {} }
+  }
+  const iframe = mkEl('iframe'), container = { ownerDocument: { createElement: () => iframe }, append: () => {} }
+  const renderer = paintedRenderer(container as unknown as HTMLElement, async () => {}) as unknown as {
+    dom: Map<string, unknown>
+    records: Map<string, Mirror2Record>
+    resources: Map<string, string>
+    op(op: unknown, scrolls: unknown[]): void
+  }
+  const btn = mkEl('input', 'image'), txt = mkEl('input', 'text')
+  renderer.dom.set('n5', btn); renderer.records.set('n5', { id: 'n5', parent: 'n2', kind: 'element', tag: 'input', attrs: { type: 'image' } })
+  renderer.dom.set('n6', txt); renderer.records.set('n6', { id: 'n6', parent: 'n2', kind: 'element', tag: 'input', attrs: { type: 'text' } })
+  renderer.resources.set('r1', 'data:image/svg+xml;base64,AAA')
+  renderer.resources.set('r2', 'data:image/svg+xml;base64,BBB')
+
+  renderer.op({ op: 'res', id: 'n5', res: 'r1' }, [])
+  renderer.op({ op: 'res', id: 'n6', res: 'r1' }, [])
+  assert.equal(btn.attributes.get('src'), 'data:image/svg+xml;base64,AAA')
+  assert.equal(renderer.records.get('n5')?.res, 'r1')
+  assert.equal(txt.attributes.has('src'), false)
+
+  renderer.op({ op: 'res', id: 'n5', res: 'r2' }, [])
+  assert.equal(btn.attributes.get('src'), 'data:image/svg+xml;base64,BBB')
+  assert.equal(renderer.records.get('n5')?.res, 'r2')
+
+  renderer.op({ op: 'res', id: 'n5', res: null }, [])
+  assert.equal(btn.attributes.has('src'), false)
+  assert.equal(renderer.records.get('n5')?.res, undefined)
+})
+
+test('MP-11 resolveMirror2Sheets and validateMirror2Packet fail closed with MP-11 errors on malformed entries instead of TypeError', () => {
+ const known = new Map<string, string>()
+ // resolveMirror2Sheets malformed packet/nodes/ops/adopted/sheets
+ assert.throws(() => resolveMirror2Sheets(null as any, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree()), nodes: 'bad' as any }, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree()), nodes: [null as any] }, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree({ id: 'n3', parent: 'n2', kind: 'shadow', adopted: 'bad' as any })), }, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree()), ops: 'bad' as any }, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree()), ops: [null as any] }, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree()), ops: [{ op: 'children', id: 'n1', children: [], nodes: 'bad' }] as any }, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree()), ops: [{ op: 'adopted', id: 'n1', sheets: 'bad' }] as any }, known), /MP-11: unsafe mirror/)
+
+ // validateMirror2Packet malformed packet/root/ops/resources/tiles/selection/attrs/form
+ assert.throws(() => validateMirror2Packet(null as any, new Map()), /MP-11: mirror packet bounds/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), nodes: [null as any] }, new Map()), /MP-11: unsafe mirror snapshot/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), ops: 'bad' as any }, new Map()), /MP-11: unsafe mirror op/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), resources: [null as any] }, new Map()), /MP-11: executable\/oversized mirror resource/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), tiles: [null as any] }, new Map()), /MP-11: invalid mirror tile/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), selection: false as any }, new Map()), /MP-11: unsafe mirror selection/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), selection: '' as any }, new Map()), /MP-11: unsafe mirror selection/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), selection: [] as any }, new Map()), /MP-11: unsafe mirror selection/)
+ assert.throws(() => validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'element', tag: 'div', attrs: null as any }), /MP-11: unsafe mirror attribute/)
+ assert.throws(() => validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'element', tag: 'input', form: null as any }), /MP-11: unsafe mirror form/)
+})
+
+test('MP-08/MP-10/MP-11 mirror2RenderedFontReady unquotes CSS pseudo content, skips whitespace clearfixes, and handles undefined input values', () => {
+ const checked: Array<[string, string]> = []
+ const makeElement = (localName: string, opts: { before?: string; after?: string; value?: unknown; placeholder?: unknown } = {}) => {
+  const doc: any = {
+   fonts: { check(font: string, text: string) { checked.push([font, text]); return !text.includes('"') } },
+   defaultView: {
+    getComputedStyle(_el: unknown, pseudo?: string) {
+     if (pseudo === '::before' && opts.before !== undefined) return { visibility: 'visible', opacity: '1', font: '16px SubsetIcon', content: opts.before }
+     if (pseudo === '::after' && opts.after !== undefined) return { visibility: 'visible', opacity: '1', font: '16px SubsetIcon', content: opts.after }
+     return { visibility: 'visible', opacity: '1', font: '16px SubsetIcon', content: 'none' }
+    },
+   },
+  }
+  return { localName, ownerDocument: doc, childNodes: [], value: opts.value, placeholder: opts.placeholder } as unknown as Element
+ }
+ const style = { visibility: 'visible', opacity: '1', font: '16px Body' } as unknown as CSSStyleDeclaration
+ // Clearfix ::after { content: " " } and escaped newline ::after { content: "\a" } must not query font readiness for quotes
+ assert.equal(mirror2RenderedFontReady(makeElement('div', { after: '" "' }), style), true)
+ assert.equal(mirror2RenderedFontReady(makeElement('div', { after: '"\\a"' }), style), true)
+ assert.deepEqual(checked, [])
+ // Quoted pseudo content with CSS Level 3 alt text checks only the unquoted visual text
+ assert.equal(mirror2RenderedFontReady(makeElement('span', { before: '"★" / "Star"' }), style), true)
+ assert.deepEqual(checked, [['16px SubsetIcon', '★']])
+ checked.length = 0
+ // Empty input with undefined value/placeholder must not synthesize "undefined"
+ assert.equal(mirror2RenderedFontReady(makeElement('input', { value: undefined, placeholder: undefined }), style), true)
+ assert.deepEqual(checked, [])
+})
+
+test('MP-11 restoreMirror2Range refuses protected ancestors, missing documentElement, and negative offsets', () => {
+ let restoredCalls = 0
+ const textNode: any = { nodeType: 3, textContent: 'secret', childNodes: [] }
+ const maskedSpan: any = { nodeType: 1, childNodes: [textNode], parentNode: null }
+ const root: any = { nodeType: 1, childNodes: [maskedSpan], parentNode: null }
+ textNode.parentNode = maskedSpan
+ maskedSpan.parentNode = root
+ const doc: any = {
+  documentElement: root,
+  createRange() {
+   return {
+    commonAncestorContainer: textNode,
+    setStart() {},
+    setEnd() {},
+    toString() { return 'sec' },
+    intersectsNode() { return true },
+   }
+  },
+  createTreeWalker(start: any) { return { currentNode: start, nextNode: () => null } },
+  getSelection() { return { setBaseAndExtent() { restoredCalls++ } } },
+ }
+ const saved = { anchor: { path: [0, 0], text: 'secret', offset: 0 }, focus: { path: [0, 0], text: 'secret', offset: 3 }, text: 'sec' }
+ // Common ancestor is the text node inside a protected ancestor: must refuse restoration
+ assert.equal(restoreMirror2Range(doc, saved, () => true, node => node === maskedSpan), false)
+ assert.equal(restoredCalls, 0)
+ // Same text node when no ancestor or descendant is protected: restores cleanly
+ assert.equal(restoreMirror2Range(doc, saved, () => true, () => false), true)
+ assert.equal(restoredCalls, 1)
+ // Negative offset must return false cleanly without throwing
+ assert.equal(restoreMirror2Range(doc, { ...saved, anchor: { ...saved.anchor, offset: -1 } }, () => true, () => false), false)
+ // Missing documentElement must return false cleanly
+ assert.equal(restoreMirror2Range({ ...doc, documentElement: null }, saved, () => true, () => false), false)
 })

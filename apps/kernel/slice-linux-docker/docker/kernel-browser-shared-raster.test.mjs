@@ -56,3 +56,53 @@ test('MP-08/MP-10/MP-11 private masking copies are detached from the lease and r
   raw.release();assert.throws(()=>raw.copyPixels(),/retired/);raw=null;
  }finally{raw?.release();await rm(root,{recursive:true,force:true})}
 });
+
+test('Row 1449: SharedRasterPool enforces O_NOFOLLOW/mode checks on raw.pixels and closes fd on checkedFile failure', async () => {
+  const { chmod, mkdtemp, readdir, rm, symlink, writeFile } = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-shared-raster-'));
+  try {
+    const geometry = { width: 4, height: 4 };
+    const size = geometry.width * geometry.height * 4;
+    const released = [];
+    const pool = new SharedRasterPool(root, (slot, serial) => released.push([slot, serial]), geometry);
+
+    // 1) Symlink slot must be rejected by raw.pixels just like copyPixels().
+    const external = path.join(root, 'external.bin');
+    await writeFile(external, Buffer.alloc(size, 7), { mode: 0o600 });
+    await symlink(external, path.join(root, '0'));
+    const symRaw = pool.apply({ slot: 0, serial: 1, width: 4, height: 4, signature: '0123456789abcdef' });
+    assert.throws(() => symRaw.pixels, /ELOOP|shared region/);
+    symRaw.release();
+
+    // 2) World/group-readable slot (0o644) must be rejected by raw.pixels and must not leak an open fd.
+    const slot1 = path.join(root, '1');
+    await writeFile(slot1, Buffer.alloc(size, 5), { mode: 0o644 });
+    await chmod(slot1, 0o644);
+    const badModeRaw = pool.apply({ slot: 1, serial: 2, width: 4, height: 4, signature: '0123456789abcdef' });
+    const fdsBefore = (await readdir('/proc/self/fd')).length;
+    assert.throws(() => badModeRaw.copyPixels(), /shared region owner\/size/);
+    assert.throws(() => badModeRaw.pixels, /shared region owner\/size/);
+    const fdsAfter = (await readdir('/proc/self/fd')).length;
+    assert.equal(fdsAfter, fdsBefore, 'rejected checkedFile() must not leak an open file descriptor');
+    badModeRaw.release();
+
+    // 3) Valid 0o600 slot reads cleanly via pixels, copyPixels, and readRegion, then retires cleanly.
+    const slot2 = path.join(root, '2');
+    const payload = Buffer.alloc(size, 9);
+    await writeFile(slot2, payload, { mode: 0o600 });
+    await chmod(slot2, 0o600);
+    const okRaw = pool.apply({ slot: 2, serial: 3, width: 4, height: 4, signature: '0123456789abcdef' });
+    assert.deepEqual(okRaw.pixels, payload);
+    assert.deepEqual(okRaw.copyPixels(), payload);
+    assert.deepEqual(okRaw.readRegion(0, 0, 2, 2), Buffer.alloc(16, 9));
+    okRaw.release();
+    assert.equal(pool.slots.has(2), false);
+    assert.deepEqual(released, [[0, 1], [1, 2], [2, 3]]);
+    assert.throws(() => okRaw.pixels, /retired raster/);
+    assert.throws(() => okRaw.release(), /duplicate raster release/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

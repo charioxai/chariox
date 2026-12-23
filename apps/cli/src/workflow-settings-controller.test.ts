@@ -42,6 +42,47 @@ test("workflow settings controller updates run output schema refs", async () => 
   }])
 })
 
+test("workflow settings controller aborts mutation and skips stale refresh when Room switches mid-flight", async () => {
+  let activeSession = "session-1"
+  const designOps: unknown[] = []
+  const refreshed: RuntimeSession[] = []
+  const controller = createWorkflowSettingsController({
+    sessionId: () => activeSession,
+    applyWorkflowDesignOp: async (op) => {
+      designOps.push(op)
+      activeSession = "session-2"
+      return { session: { ...session("session-1"), workflows: [workflow()] } }
+    },
+    applyWorkflowSessionRefresh: (nextSession) => {
+      refreshed.push(nextSession)
+    },
+    sendRequest: async () => ({ WorkflowResolved: { workflow: workflow() } }),
+  })
+
+  await controller.setWorkflowFlushContext("workflow-1", true)
+  assert.equal(designOps.length, 1)
+  assert.deepEqual(refreshed, [])
+
+  activeSession = "session-1"
+  const switchingController = createWorkflowSettingsController({
+    sessionId: () => activeSession,
+    applyWorkflowDesignOp: async (op) => {
+      designOps.push(op)
+      return { session: { ...session("session-1"), workflows: [workflow()] } }
+    },
+    applyWorkflowSessionRefresh: () => {},
+    sendRequest: async () => {
+      activeSession = "session-2"
+      return { WorkflowResolved: { workflow: workflow() } }
+    },
+  })
+  await assert.rejects(
+    () => switchingController.setWorkflowRunOutputSchema("workflow-1", "schema-1"),
+    /active Room changed/,
+  )
+  assert.equal(designOps.length, 1)
+})
+
 function createHarness(
   responses: Record<string, Record<string, unknown>>,
   refreshedSessions: RuntimeSession[],

@@ -281,9 +281,65 @@ struct ActivePlayback {
     child: Child,
     stdin: ChildStdin,
     stderr_reader: Option<JoinHandle<()>>,
+    written: bool,
+}
+
+/// A write that follows this much silence resumes playback after a normal pause (an idle caller
+/// turn between replies) rather than recovering from a dropout.
+const PLAYBACK_IDLE_PAUSE: Duration = Duration::from_secs(1);
+/// `aplay` reports the xrun left by that pause right after the resuming write; an underrun line
+/// within this window of such a write is the pause, not a dropout.
+const PAUSE_UNDERRUN_GRACE: Duration = Duration::from_secs(1);
+
+/// Write timing shared by the sink and its stderr reader so `underruns` counts dropouts only.
+#[derive(Default)]
+struct PlaybackPauses {
+    /// Milliseconds since `epoch` of the latest write, plus one (0 = no write yet).
+    last_write_ms: AtomicU64,
+    /// Milliseconds since `epoch` of the latest write that resumed after a pause, plus one.
+    resumed_after_pause_ms: AtomicU64,
+}
+
+impl PlaybackPauses {
+    fn note_write(&self, epoch: Instant) {
+        let now = epoch.elapsed().as_millis() as u64 + 1;
+        let previous = self.last_write_ms.swap(now, Ordering::Relaxed);
+        if previous != 0 && now.saturating_sub(previous) >= PLAYBACK_IDLE_PAUSE.as_millis() as u64 {
+            self.resumed_after_pause_ms.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// Forgets earlier writes: a freshly started `aplay` has no pause behind it.
+    fn reset(&self) {
+        self.last_write_ms.store(0, Ordering::Relaxed);
+        self.resumed_after_pause_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// Consumes the pending pause, if `aplay` reported its underrun within the grace window.
+    fn underrun_is_pause(&self, epoch: Instant) -> bool {
+        let resumed = self.resumed_after_pause_ms.load(Ordering::Relaxed);
+        if resumed == 0 {
+            return false;
+        }
+        let now = epoch.elapsed().as_millis() as u64 + 1;
+        if now.saturating_sub(resumed) > PAUSE_UNDERRUN_GRACE.as_millis() as u64 {
+            return false;
+        }
+        self.resumed_after_pause_ms
+            .compare_exchange(resumed, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
 }
 
 enum WriterCommand {
+    Warm {
+        generation: u64,
+        ack: std::sync::mpsc::SyncSender<Result<(), String>>,
+    },
+    ResetFinished {
+        generation: u64,
+        ack: std::sync::mpsc::SyncSender<()>,
+    },
     Write {
         generation: u64,
         pcm: Vec<u8>,
@@ -300,6 +356,8 @@ enum WriterCommand {
 fn spawn_aplay_process(
     config: &AlsaCallConfig,
     underruns: &Arc<AtomicU64>,
+    pauses: &Arc<PlaybackPauses>,
+    epoch: Instant,
 ) -> Result<ActivePlayback, DaemonError> {
     let mut command = crate::process_spawn::command(&config.aplay_binary);
     command
@@ -340,13 +398,16 @@ fn spawn_aplay_process(
     };
     let stderr_reader = child.stderr.take().and_then(|stderr| {
         let underruns = Arc::clone(underruns);
+        let pauses = Arc::clone(pauses);
         std::thread::Builder::new()
             .name("call-aplay-stderr".to_string())
             .spawn(move || {
                 let mut reader = BufReader::new(stderr);
                 let mut line = String::new();
                 while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                    if line.to_ascii_lowercase().contains("underrun") {
+                    if line.to_ascii_lowercase().contains("underrun")
+                        && !pauses.underrun_is_pause(epoch)
+                    {
                         underruns.fetch_add(1, Ordering::Relaxed);
                     }
                     line.clear();
@@ -358,6 +419,7 @@ fn spawn_aplay_process(
         child,
         stdin,
         stderr_reader,
+        written: false,
     })
 }
 
@@ -411,18 +473,61 @@ fn drain_active_playback(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_aplay_writer(
     config: AlsaCallConfig,
     rx: std::sync::mpsc::Receiver<WriterCommand>,
     generation: Arc<AtomicU64>,
     queued_writes: Arc<AtomicUsize>,
     underruns: Arc<AtomicU64>,
+    pauses: Arc<PlaybackPauses>,
+    epoch: Instant,
     spawns: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
 ) {
     let mut active: Option<ActivePlayback> = None;
+    let ensure_ready = |active: &mut Option<ActivePlayback>| -> Result<(), String> {
+        if let Some(proc) = active.as_mut() {
+            if proc.child.try_wait().ok().flatten().is_some() {
+                kill_active_playback(active.take());
+            }
+        }
+        if active.is_none() {
+            pauses.reset();
+            match spawn_aplay_process(&config, &underruns, &pauses, epoch) {
+                Ok(proc) => {
+                    *active = Some(proc);
+                    spawns.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(())
+    };
     while let Ok(cmd) = rx.recv() {
         match cmd {
+            WriterCommand::Warm {
+                generation: cmd_gen,
+                ack,
+            } => {
+                let res = if cmd_gen != generation.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    ensure_ready(&mut active)
+                };
+                let _ = ack.send(res);
+            }
+            WriterCommand::ResetFinished {
+                generation: cmd_gen,
+                ack,
+            } => {
+                if cmd_gen == generation.load(Ordering::Acquire)
+                    && active.as_ref().is_some_and(|proc| proc.written)
+                {
+                    kill_active_playback(active.take());
+                }
+                let _ = ack.send(());
+            }
             WriterCommand::Write {
                 generation: cmd_gen,
                 pcm,
@@ -431,24 +536,18 @@ fn run_aplay_writer(
                 if cmd_gen != generation.load(Ordering::Acquire) {
                     continue;
                 }
-                if active.is_none() {
-                    match spawn_aplay_process(&config, &underruns) {
-                        Ok(proc) => {
-                            active = Some(proc);
-                            spawns.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(error) => {
-                            *last_error
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                                Some(error.to_string());
-                            continue;
-                        }
-                    }
+                if let Err(message) = ensure_ready(&mut active) {
+                    *last_error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
+                    continue;
                 }
-                let write_result = active
-                    .as_mut()
-                    .map_or(Ok(()), |proc| proc.stdin.write_all(&pcm));
+                pauses.note_write(epoch);
+                let write_result = active.as_mut().map_or(Ok(()), |proc| {
+                    proc.stdin.write_all(&pcm).map(|()| {
+                        proc.written = true;
+                    })
+                });
                 if let Err(error) = write_result {
                     kill_active_playback(active.take());
                     *last_error
@@ -503,11 +602,14 @@ impl AlsaCallAudioSink {
         let generation = Arc::new(AtomicU64::new(0));
         let queued_writes = Arc::new(AtomicUsize::new(0));
         let underruns = Arc::new(AtomicU64::new(0));
+        let pauses = Arc::new(PlaybackPauses::default());
+        let epoch = Instant::now();
         let spawns = Arc::new(AtomicU64::new(0));
         let last_error = Arc::new(Mutex::new(None));
         let thread_gen = Arc::clone(&generation);
         let thread_queued = Arc::clone(&queued_writes);
         let thread_underruns = Arc::clone(&underruns);
+        let thread_pauses = Arc::clone(&pauses);
         let thread_spawns = Arc::clone(&spawns);
         let thread_err = Arc::clone(&last_error);
         let writer = std::thread::Builder::new()
@@ -519,6 +621,8 @@ impl AlsaCallAudioSink {
                     thread_gen,
                     thread_queued,
                     thread_underruns,
+                    thread_pauses,
+                    epoch,
                     thread_spawns,
                     thread_err,
                 );
@@ -543,6 +647,53 @@ impl AlsaCallAudioSink {
 }
 
 impl CallAudioSink for AlsaCallAudioSink {
+    fn warm_playback(&self) -> Result<(), DaemonError> {
+        let Some(sender) = self.tx_lock().clone() else {
+            return Err(super::refuse(
+                "calls_audio_playback_failed",
+                "Call audio playback writer thread is not running.",
+                true,
+            ));
+        };
+        let generation = self.generation.load(Ordering::Acquire);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        sender
+            .send(WriterCommand::Warm {
+                generation,
+                ack: ack_tx,
+            })
+            .map_err(|_| {
+                super::refuse(
+                    "calls_audio_playback_failed",
+                    "Call audio playback writer thread stopped unexpectedly.",
+                    true,
+                )
+            })?;
+        match ack_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(super::refuse("calls_audio_playback_failed", message, true)),
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        let Some(sender) = self.tx_lock().clone() else {
+            return Ok(());
+        };
+        let generation = self.generation.load(Ordering::Acquire);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if sender
+            .send(WriterCommand::ResetFinished {
+                generation,
+                ack: ack_tx,
+            })
+            .is_ok()
+        {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+        }
+        Ok(())
+    }
+
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
         if pcm_16khz_s16le.is_empty() {
             return Ok(());

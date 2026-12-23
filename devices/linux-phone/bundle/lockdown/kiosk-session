@@ -1,0 +1,182 @@
+#!/bin/sh
+# Runs inside phoc as the kernel's owner: the on-screen keyboard, and the Chariox web app in a maximized window. When the app
+# ends (closed, killed or crashed) it is back within a second; phoc itself is restarted by chariox-kiosk.service.
+# phoc itself runs without the session bus (chariox-kiosk.service); everything started here has it.
+case "${DBUS_SESSION_BUS_ADDRESS:-disabled:}" in
+disabled:) DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus" ;;
+esac
+export DBUS_SESSION_BUS_ADDRESS
+
+# phoc can run -E through a shell. Walk only this session's parents, never other compositors on the machine.
+restart_phoc() {
+	pid=$PPID
+	while [ "$pid" -gt 1 ]; do
+		read -r name < "/proc/$pid/comm" || return 1
+		if [ "$name" = phoc ]; then
+			echo "Chromium closed five times in under ten seconds each. Restarting the display." >&2
+			kill -TERM "$pid"
+			return
+		fi
+		pid=$(awk '/^PPid:/ { print $2 }' "/proc/$pid/status") || return 1
+	done
+	return 1
+}
+
+# Prefer the phone's locally served UI bundle on 127.0.0.1 (unified local_browser Mode A:
+# zero Cloud dependency offline, direct /v1/browser to the phone's own kernel).
+# Falls back to CHARIOX_KIOSK_URL when no local UI bundle is installed or the kernel is not up in time; in the second
+# case kiosk-start does not open that address but keeps asking the kernel. `--url` arms one single-use launch that the
+# page claims as this OS user; the URL holds no secret. Never put one in it: every process reads Chromium's command line.
+kiosk_top_inset() {
+	query=${CHARIOX_KIOSK_URL#*\?}
+	[ "$query" != "$CHARIOX_KIOSK_URL" ] || return 0
+	query=${query%%#*}
+	old_ifs=$IFS
+	IFS='&'
+	for pair in $query; do
+		case "$pair" in
+		top_inset=*)
+			val=${pair#top_inset=}
+			case "$val" in
+			''|*[!0-9]*) ;;
+			*) IFS=$old_ifs; printf '%s' "$val"; return 0 ;;
+			esac
+			;;
+		esac
+	done
+	IFS=$old_ifs
+}
+
+local_ui_url() {
+	ui_dir=${CHARIOX_KERNEL_UI_DIR:-/usr/local/share/chariox/web-ui}
+	[ -f "$ui_dir/index.html" ] || return 1
+	ticket_bin=
+	if [ -x "$HOME/.local/bin/chariox-kernel" ]; then
+		ticket_bin="$HOME/.local/bin/chariox-kernel"
+	elif [ -x "$HOME/.local/bin/chariox-cli" ]; then
+		ticket_bin="$HOME/.local/bin/chariox-cli"
+	else
+		return 1
+	fi
+	inset=$(kiosk_top_inset)
+	tries=0
+	while [ "$tries" -lt 75 ]; do
+		if [ -n "$inset" ]; then
+			url=$("$ticket_bin" --local-ui-ticket --url --kiosk --top-inset "$inset" 2>/dev/null)
+		else
+			url=$("$ticket_bin" --local-ui-ticket --url --kiosk 2>/dev/null)
+		fi
+		if [ -n "$url" ]; then
+			if [ "${CHARIOX_KIOSK_AT_SPI:-0}" = "1" ]; then
+				case "$url" in
+				*'#'*) printf '%s&local_wifi=1#%s' "${url%%#*}" "${url#*#}" ;;
+				*) printf '%s&local_wifi=1' "$url" ;;
+				esac
+			else
+				printf '%s' "$url"
+			fi
+			return 0
+		fi
+		tries=$((tries + 1))
+		sleep 0.2
+	done
+	return 1
+}
+
+# The app learns which machine it runs on (machine=, the phone's own Chariox), so its status bar and call screen read
+# this phone. Asked at every start: the id belongs to the Chariox installation, not to the lock-down.
+# Only advertise local_wifi=1 when AT-SPI is enabled (CHARIOX_KIOSK_AT_SPI=1): kiosk-start registers watch_wifi only in
+# that mode; without AT-SPI, advertising local_wifi=1 makes Settings -> Wi-Fi wait for a listener that never runs
+# instead of opening the built-in web Wi-Fi panel.
+app_url() {
+	if local_url=$(local_ui_url); then
+		printf '%s' "$local_url"
+		return
+	fi
+	set -- "$HOME"/.chariox/kernels/active/kernel-*.json
+	[ "$#" -eq 1 ] && [ -f "$1" ] || { printf '%s' "$CHARIOX_KIOSK_URL"; return; }
+	machine=$(basename "$1" .json)
+	local_wifi=
+	if [ "${CHARIOX_KIOSK_AT_SPI:-0}" = "1" ]; then
+		local_wifi='&local_wifi=1'
+	fi
+	local_bootstrap=
+	if [ -n "${CHARIOX_KIOSK_LOCAL_BOOTSTRAP:-}" ] || [ -s "$1" ]; then
+		helper=${CHARIOX_KIOSK_BOOTSTRAP_PY:-/usr/local/libexec/chariox/kiosk_bootstrap.py}
+		if [ -f "$helper" ]; then
+			local_bootstrap=$(python3 "$helper" query-param "$CHARIOX_KIOSK_URL" "$1" "${CHARIOX_KIOSK_LOCAL_BOOTSTRAP:-}" 2>/dev/null || true)
+		fi
+	fi
+	base=${CHARIOX_KIOSK_URL%%#*}
+	case "$base" in
+	*'?'*) sep='&' ;;
+	*) sep='?' ;;
+	esac
+	case "$CHARIOX_KIOSK_URL" in
+	*'#'*) printf '%s%smachine=%s%s%s#%s' "$base" "$sep" "$machine" "$local_wifi" "$local_bootstrap" "${CHARIOX_KIOSK_URL#*#}" ;;
+	*) printf '%s%smachine=%s%s%s' "$base" "$sep" "$machine" "$local_wifi" "$local_bootstrap" ;;
+	esac
+}
+
+osk_data_home=
+if [ -f /usr/local/share/chariox/squeekboard/keyboards/us.yaml ]; then
+	osk_data_home=/usr/local/share/chariox
+fi
+osk_pid=
+kiosk_pid=
+cleaned=0
+cleanup() {
+	[ "$cleaned" -eq 0 ] || return 0
+	cleaned=1
+	if [ -n "$kiosk_pid" ]; then
+		kill -TERM "$kiosk_pid" 2>/dev/null || true
+		wait "$kiosk_pid" 2>/dev/null || true
+		kiosk_pid=
+	fi
+	if [ -n "$osk_pid" ]; then
+		kill -TERM "$osk_pid" 2>/dev/null || true
+		wait "$osk_pid" 2>/dev/null || true
+		osk_pid=
+	fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 0' INT TERM
+
+if [ -n "$osk_data_home" ]; then
+	XDG_DATA_HOME="$osk_data_home" /usr/local/libexec/chariox/kiosk-osk-gate &
+else
+	/usr/local/libexec/chariox/kiosk-osk-gate &
+fi
+osk_pid=$!
+
+a11y_flag=
+if [ "${CHARIOX_KIOSK_AT_SPI:-0}" = "1" ]; then
+	a11y_flag=--force-renderer-accessibility
+fi
+fast_exits=0
+while :; do
+	read -r started _ < /proc/uptime
+	# A maximized app window, not a fullscreen one, with managed policy keeping every other site out of Ctrl+N/Ctrl+T.
+	# Keep Wayland text-input-v3 enabled so third-party sign-in hosts (WorkOS, Cloudflare Access, OAuth) keep squeekboard;
+	# kiosk-osk-gate stops squeekboard while Chariox's own in-app phone keyboard is active so they never stack.
+	/usr/local/libexec/chariox/kiosk-start /usr/bin/chromium --app="$(app_url)" --start-maximized ${CHARIOX_KIOSK_PAGE_SCALE:+"--force-device-scale-factor=$CHARIOX_KIOSK_PAGE_SCALE"} \
+		${a11y_flag:+"$a11y_flag"} --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
+		--no-first-run --noerrdialogs --disable-session-crashed-bubble --disable-infobars \
+		--check-for-update-interval=31536000 --touch-events=enabled \
+		--disable-pinch --overscroll-history-navigation=0 \
+		--user-data-dir="$HOME/.local/share/chariox-kiosk/chromium" &
+	kiosk_pid=$!
+	wait "$kiosk_pid" || true
+	kiosk_pid=
+	# Use uptime so setting the phone clock cannot change the measured run time.
+	if awk -v start="$started" '{ exit !($1 - start < 10) }' /proc/uptime; then
+		fast_exits=$((fast_exits + 1))
+		if [ "$fast_exits" -ge 5 ]; then
+			restart_phoc && exit 0
+			fast_exits=0
+		fi
+	else
+		fast_exits=0
+	fi
+	sleep 1
+done

@@ -9,13 +9,13 @@ use crate::config::{CredentialVaultBackend, CredentialVaultUnlockPolicy};
 pub(crate) mod wording {
     pub(super) const WRONG_PASSPHRASE: &str = "That is not the Vault passphrase. Try again.";
     pub(super) const AWAITING_PASSPHRASE: &str =
-        "This kernel's Vault has no passphrase yet. Choose one to create it.";
+        "This machine's Vault has no passphrase yet. Choose one to create it.";
     pub(super) const LOCKED: &str = "The Vault is locked. Unlock it, then try again.";
-    pub(super) const OWNER_ONLY: &str = "Only the owner of this kernel can unlock its Vault.";
+    pub(super) const OWNER_ONLY: &str = "Only the owner of this machine can unlock its Vault.";
     pub(crate) const EXISTS: &str =
-        "This kernel already has a Vault. Unlock it with its own passphrase.";
+        "This machine already has a Vault. Unlock it with its own passphrase.";
     pub(crate) const NOT_CHARIOX_ENCRYPTED: &str =
-        "This kernel keeps its secrets outside a Chariox Vault.";
+        "This machine keeps its secrets outside a Chariox Vault.";
     pub(super) const CARD_SURFACE: &str =
         "An unlock card is answered in the card; this request names the window it came from.";
 
@@ -60,7 +60,7 @@ pub(crate) fn vault_locked_error_for_path(path: &Path) -> DaemonError {
             "The Vault is locked because it was locked manually. Unlock it, then try again."
         }
         Some(crate::secret::VaultLockReason::KernelRestarted) => {
-            "The Vault is locked because the kernel restarted. Unlock it, then try again."
+            "The Vault is locked because the machine restarted. Unlock it, then try again."
         }
         None => wording::LOCKED,
     };

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Outbound relay peer requests and pending response correlation.
 
 use chariox_relay::protocol::canonical_peer_daemon_id;
@@ -7,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
 
+use super::connection_state::PeerReply;
 use super::*;
 
 static TEMPORARY_PEER_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -99,6 +102,90 @@ impl RelayPeerResponseWaiter {
 pub(super) fn elapsed_ms_u64(started_at: Instant) -> u64 {
     let elapsed_ms = started_at.elapsed().as_millis();
     elapsed_ms.min(u128::from(u64::MAX)) as u64
+}
+
+const RELAY_IDENTITY_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct RelayIdentityRetryContext {
+    router: Arc<crate::runtime::router::CommandRouter>,
+    sent_relay_token: Option<String>,
+    target: ClientTarget,
+    encrypted_request: EncryptedRelayPayload,
+}
+
+async fn refresh_cloud_relay_identity_and_replay(
+    retry: &RelayIdentityRetryContext,
+    state: &Arc<RwLock<RelayClientState>>,
+    peer_direct: &Arc<super::peer_direct::PeerDirectManager>,
+    request_id: &str,
+    response_deadline: Option<tokio::time::Instant>,
+) -> Option<oneshot::Receiver<RelayPeerResponseEnvelope>> {
+    if !crate::runtime::cloud_relay_control::cloud_relay_transport_selected(
+        &retry.router.relay_config_snapshot(),
+    ) {
+        return None;
+    }
+    let refresh_budget = match response_deadline {
+        Some(deadline) => deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(RELAY_IDENTITY_REFRESH_TIMEOUT),
+        None => RELAY_IDENTITY_REFRESH_TIMEOUT,
+    };
+    if refresh_budget.is_zero() {
+        return None;
+    }
+    let Ok(Ok(())) = tokio::time::timeout(
+        refresh_budget,
+        retry
+            .router
+            .ensure_cloud_relay_connection_replacing(retry.sent_relay_token.as_deref()),
+    )
+    .await
+    else {
+        return None;
+    };
+    let refreshed_config = retry.router.relay_config_snapshot();
+    let new_token = refreshed_config
+        .relay_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())?;
+    if retry.sent_relay_token.as_deref() == Some(new_token) {
+        return None;
+    }
+    let mut registration = retry.router.relay_registration();
+    registration.auth_token = new_token.to_string();
+    let (tx, new_rx) = {
+        let mut guard = state.write().await;
+        let tx = guard.outgoing_tx.clone()?;
+        let (new_tx, new_rx) = oneshot::channel();
+        guard.pending_peer_requests.insert(
+            request_id.to_string(),
+            PeerReply {
+                direct: false,
+                sender: new_tx,
+            },
+        );
+        (tx, new_rx)
+    };
+    let reauth = RelayEnvelope::DaemonHeartbeat {
+        daemon_id: retry.router.relay_daemon_id(),
+        registration: Some(registration),
+    };
+    let retry_env = RelayEnvelope::DaemonPeerRequest {
+        request_id: request_id.to_string(),
+        target: retry.target.clone(),
+        encrypted_request: retry.encrypted_request.clone(),
+    };
+    // Both envelopes share the priority FIFO lane so the relay verifies the renewed
+    // registration before forwarding the replayed peer request.
+    if send_outgoing_envelope(&tx, reauth).is_ok() && send_outgoing_envelope(&tx, retry_env).is_ok()
+    {
+        peer_direct.notify_relay_identity_refreshed();
+        return Some(new_rx);
+    }
+    state.write().await.pending_peer_requests.remove(request_id);
+    None
 }
 
 fn relay_transport_error(operation: &'static str, error: RelayError) -> DaemonError {
@@ -246,16 +333,24 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         request,
         RelayPeerRequest::PeerDirectConnect { .. } | RelayPeerRequest::PeerDirectRenew { .. }
     );
-    let (request_id, response_rx, outgoing_tx, encrypted_request, peer_direct, router_opt) = {
+    if !is_peer_direct_signaling {
+        let direct = Arc::clone(&state.read().await.peer_direct);
+        direct
+            .start_paired_link(config, state, &expected_kernel_id, target_public_key)
+            .await;
+    }
+    let (
+        request_id,
+        response_rx,
+        outgoing_tx,
+        encrypted_request,
+        peer_direct,
+        router_opt,
+        sent_direct,
+    ) = {
         let mut guard = state.write().await;
         // No await separates this check from inserting and enqueuing the request.
         authorize()?;
-        let Some(outgoing_tx) = guard.outgoing_tx.clone() else {
-            return Err(DaemonError::LocalTransport {
-                operation: "send relay peer request",
-                message: "relay is not connected".to_string(),
-            });
-        };
         // Sealed only now, so waiting for the state is charged to a forwarded decision.
         request.rebase_decision_budget();
         let plaintext =
@@ -272,10 +367,28 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         )?;
         guard.next_peer_request_id += 1;
         let request_id = format!("daemon-peer-{}", guard.next_peer_request_id);
+        let sent_direct = !is_peer_direct_signaling
+            && guard.peer_direct.try_send_peer_request(
+                &expected_kernel_id,
+                &expected_public_key,
+                &request_id,
+                &encrypted_request,
+            );
+        let outgoing_tx = guard.outgoing_tx.clone();
+        if !sent_direct && outgoing_tx.is_none() {
+            return Err(DaemonError::LocalTransport {
+                operation: "send relay peer request",
+                message: "relay is not connected".to_string(),
+            });
+        }
         let (response_tx, response_rx) = oneshot::channel();
-        guard
-            .pending_peer_requests
-            .insert(request_id.clone(), response_tx);
+        guard.pending_peer_requests.insert(
+            request_id.clone(),
+            PeerReply {
+                direct: sent_direct,
+                sender: response_tx,
+            },
+        );
         (
             request_id,
             response_rx,
@@ -283,6 +396,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
             encrypted_request,
             Arc::clone(&guard.peer_direct),
             guard.router_weak.as_ref().and_then(|w| w.upgrade()),
+            sent_direct,
         )
     };
     let trace = RelayPeerRequestTrace::new(
@@ -294,19 +408,19 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
             .map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0),
     );
-    let sent_direct = !is_peer_direct_signaling
-        && peer_direct.try_send_peer_request(
-            &expected_kernel_id,
-            &expected_public_key,
-            &request_id,
-            &encrypted_request,
-        );
     let relay_fallback = if sent_direct {
         Some((target.clone(), encrypted_request.clone(), Instant::now()))
     } else {
         None
     };
+    let relay_identity_retry = router_opt.as_ref().map(|router| RelayIdentityRetryContext {
+        router: Arc::clone(router),
+        sent_relay_token: router.relay_config_snapshot().relay_token,
+        target: target.clone(),
+        encrypted_request: encrypted_request.clone(),
+    });
     if !sent_direct {
+        let outgoing_tx = outgoing_tx.expect("relay sender checked at enqueue");
         if !is_peer_direct_signaling && router_opt.is_some() {
             peer_direct.ensure_direct_channel_background(
                 router_opt,
@@ -353,6 +467,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
     Ok(RelayPeerResponseWaiter::new(async move {
         let mut active_rx = response_rx;
         let mut fallback = relay_fallback;
+        let mut relay_identity_retry = relay_identity_retry;
         let envelope = loop {
             let response = match response_deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, active_rx).await,
@@ -377,9 +492,12 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
             // If a direct peer channel dropped while this command was in flight,
             // or the responder rejected it because its cached direct lease identity
             // expired before renewal landed, seamlessly replay the exact same
-            // encrypted request over the live authenticated relay. The worker
-            // deduplicates by (sender, encrypted_request) so mutations execute at
-            // most once while reads and replies complete cleanly.
+            // encrypted request over the live authenticated relay. If the relay
+            // path itself rejects with an expired machine/kernel identity on a
+            // Cloud-enrolled kernel, force one token refresh, reauthenticate the
+            // live socket in-order with DaemonHeartbeat, and replay once. The
+            // worker deduplicates by (sender, encrypted_request) so mutations
+            // execute at most once while reads and replies complete cleanly.
             let stale_direct_identity = envelope
                 .error
                 .as_ref()
@@ -409,7 +527,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
                             let (new_tx, new_rx) = oneshot::channel();
                             guard
                                 .pending_peer_requests
-                                .insert(fallback_request_id.clone(), new_tx);
+                                .insert(fallback_request_id.clone(), PeerReply {direct: false, sender: new_tx});
                             Some((tx, new_rx))
                         } else {
                             None
@@ -430,6 +548,21 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
                             .await
                             .pending_peer_requests
                             .remove(&fallback_request_id);
+                    }
+                } else if stale_direct_identity {
+                    if let Some(retry) = relay_identity_retry.take() {
+                        if let Some(new_rx) = refresh_cloud_relay_identity_and_replay(
+                            &retry,
+                            &state,
+                            &peer_direct_for_fallback,
+                            &fallback_request_id,
+                            response_deadline,
+                        )
+                        .await
+                        {
+                            active_rx = new_rx;
+                            continue;
+                        }
                     }
                 }
             }
@@ -1291,7 +1424,7 @@ pub(super) async fn resolve_pending_peer_response(
         .pending_peer_requests
         .remove(&request_id);
     if let Some(sender) = sender {
-        let _ = sender.send(response);
+        let _ = sender.sender.send(response);
     }
 }
 

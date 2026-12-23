@@ -130,7 +130,7 @@ impl KernelRuntimeState {
                 anchor_hidden,
             }),
             RegionObservation::ConditionMet { .. } => Err(region_error(
-                "The browser element is no longer current; take a fresh snapshot",
+                "The browser element is no longer current; inspect the page again",
             )),
             RegionObservation::Unavailable { reason } => Err(region_error(&reason)),
         }
@@ -194,16 +194,16 @@ impl KernelRuntimeState {
             } = response
             else {
                 return Err(region_error(
-                    "The home kernel did not return its bound Room popup region",
+                    "The home machine did not return its bound Room popup region",
                 ));
             };
             if !result.0.ok {
                 return Err(region_error(
-                    "The home kernel refused the bound Room popup region",
+                    "The home machine refused the bound Room popup region",
                 ));
             }
             serde_json::from_value::<RoomPopupRegionReply>(result.0.payload).map_err(|_| {
-                region_error("The home kernel returned an invalid Room popup region")
+                region_error("The home machine returned an invalid Room popup region")
             })?
         } else {
             // A worker must never silently reinterpret a missing home context as a local Room grant.

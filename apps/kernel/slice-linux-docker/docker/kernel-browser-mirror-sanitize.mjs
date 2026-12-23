@@ -5,17 +5,29 @@ import { containsProtected, observationSpellings } from './browser-controller-sn
 export function sanitizeMirrorTree(source, values) {
   const spellings=observationSpellings(values);
   if(!spellings.length)return false;
+  if(!Array.isArray(source?.nodes)||source.nodes.some(node=>!node||typeof node!=='object'))return true;
   // A short value matches as a whole word only, like observation redaction: a link to /keys#key_token_1 stays a DOM node.
   const matches=value=>typeof value==='string'&&containsProtected(value,spellings);
-  const contains=value=>typeof value==='string'?matches(value):value&&typeof value==='object'&&Object.values(value).some(contains);
+  const contains=(value,seen=new WeakSet())=>{
+    if(typeof value==='string')return matches(value);
+    if(!value||typeof value!=='object')return false;
+    if(seen.has(value))return false;
+    seen.add(value);
+    return Object.values(value).some(item=>contains(item,seen));
+  };
   const byId=new Map(source.nodes.map(node=>[node.id,node])),tiles=new Set();
   // A scrubbed style/font can change layout outside its own node. Use the
   // existing full compositor fallback rather than an invented CSS replacement.
-  if(source.fonts.some(contains)||source.nodes.some(node=>contains(node.style)))return true;
+  if((source.fonts!=null&&(!Array.isArray(source.fonts)||source.fonts.some(font=>contains(font))))||source.nodes.some(node=>contains(node.style)))return true;
   for(const node of source.nodes) {
     if(!matches(node.text)&&!contains(node.attributes)&&!contains(node.form)&&!contains(node.pseudo))continue;
     let target=node;
-    while(target&&!['element','tile','mask'].includes(target.kind))target=byId.get(target.parent);
+    const walked=new Set();
+    while(target&&!['element','tile','mask'].includes(target.kind)){
+      if(walked.has(target))return true;
+      walked.add(target);
+      target=byId.get(target.parent);
+    }
     if(!target?.box)return true;
     // Generated text has no measured paint bounds. Preserve all its pixels
     // through the existing compositor fallback instead of cropping the host.

@@ -1,6 +1,9 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Real Linux camera backend using PipeWire + libcamera + GStreamer and sysfs flash LEDs.
-//! Verified against the OnePlus 6 (Mobian 13 / sdm845: imx519 back main, imx376 back
-//! secondary, imx371 front, qcom-camss, leds_qcom_flash white:flash / yellow:flash).
+//! Device quirks (sensors that stall, flash LED names, colour calibration) come from the device pack's `camera`
+//! data ([`CameraQuirks`]). Verified against the OnePlus 6 (Mobian 13 / sdm845: imx519 back main, imx376 back
+//! secondary, imx371 front, qcom-camss, leds_qcom_flash white:flash / yellow:flash) with its pack's values.
 use super::camera::{CameraBackend, CaptureOutput};
 use super::camera_colour::SensorColourProfile;
 use super::camera_thermal::{
@@ -24,13 +27,6 @@ const TIMED_OUT: &str = "Camera operation timed out.";
 /// gave their first picture in 0.4-0.5 s (imx376 and imx371, 12-17, the first captures after a PipeWire restart),
 /// so this is twenty times the measured time; the tool is stopped with an interrupt first (`STOP_GRACE`).
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
-/// Known stall-prone `(node.nick, api.libcamera.path)` pairs excluded from discovery. On the OnePlus 6 (`sdm845`),
-/// the rear `imx519` at `/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a` never delivers a frame through libcamera
-/// 0.4.0's PipeWire node and stopping it with requests still queued aborts PipeWire (`pipeline_handler.cpp:375`),
-/// taking the phone's call audio with it. Scoping to both `device.api == "libcamera"` and the OnePlus 6 device-tree
-/// path keeps working IMX519 cameras on other Linux hardware (e.g. Raspberry Pi) available.
-const STALL_PRONE_LIBCAMERA_SENSORS: [(&str, &str); 1] =
-    [("imx519", "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a")];
 /// How long a tool that has to stop gets to close its stream before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// Pictures a `libcamerasrc` stream has to pass before ending (`identity eos-after` stops on the Nth buffer,
@@ -43,13 +39,16 @@ const VIEWFINDER_IDLE: Duration = Duration::from_secs(5);
 /// A viewfinder pipeline ends itself after this many pictures (about 4-5 minutes at 30 fps), so one that outlives
 /// the kernel cannot hold the camera for good; the next request starts a new one.
 const VIEWFINDER_MAX_PICTURES: u32 = 8000;
-/// Live viewfinder frame-rate cap applied upstream on `libcamerasrc` (`framerate=15/1` -> `FrameDurationLimits`)
-/// and via `videorate` so 30 fps sensors never run software ISP debayering or pixel transforms faster than preview.
+/// Live viewfinder frame-rate cap applied by `videorate drop-only=true` before any pixel transform, so 30 fps
+/// sensors never run scaling, conversion or JPEG encoding faster than preview.
 pub(crate) const VIEWFINDER_MAX_FPS: u32 = 15;
-/// Hard upper bound on viewfinder source resolution negotiated from `libcamerasrc` so digital zoom (`> 2.0x`)
-/// never asks the software ISP to debayer full-sensor frames (e.g. 4K/12MP).
+/// Hard upper bound on the viewfinder pre-crop size `videoscale` produces, so digital zoom (`> 2.0x`) never
+/// converts or encodes full-sensor frames (e.g. 4K/12MP).
 const VIEWFINDER_MAX_SOURCE_W: u32 = 1280;
 const VIEWFINDER_MAX_SOURCE_H: u32 = 960;
+/// Viewfinder source capsfilter: one plain structure (Row 1361). Multi-structure size/rate/format preference lists
+/// made `libcamerasrc` caps negotiation exceed the 10 s preview deadline on the pinned efficiency cores.
+const VIEWFINDER_SOURCE_CAPS: &str = "caps=video/x-raw";
 /// Software thread caps for GStreamer pixel transforms: keep viewfinder and one-shot captures thermally bounded
 /// on mobile SoCs instead of spawning wide multi-stage thread pools across big cores.
 const VIEWFINDER_CONVERT_THREADS: u32 = 1;
@@ -64,10 +63,56 @@ const NODE_LIST_FALLBACK: Duration = Duration::from_secs(600);
 /// How long a sensor that stalled stays out of the camera list while another camera of its side remains.
 const SENSOR_STALL_MEMORY: Duration = Duration::from_secs(600);
 
-const FLASH_LED_CANDIDATES: [&str; 2] = [
-    "/sys/class/leds/white:flash/brightness",
-    "/sys/class/leds/yellow:flash/brightness",
-];
+/// The flash LEDs of the Linux LED class naming convention (`<colour>:flash`), used when the device pack names none.
+const GENERIC_FLASH_LEDS: [&str; 2] = ["white:flash", "yellow:flash"];
+
+/// Device values for the Linux camera backend, from the device pack's `camera` data
+/// (`/usr/lib/chariox/devices/*.json`, `"data": {"camera": {...}}`). A machine without a pack uses none of the quirks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct CameraQuirks {
+    /// `[node.nick, api.libcamera.path]` of sensors left out of discovery: their libcamera node never delivers a
+    /// frame, and stopping it with requests queued aborts PipeWire (and the call audio with it).
+    pub(crate) stall_prone_sensors: Vec<[String; 2]>,
+    /// LED class names under `/sys/class/leds` that light the flash; the generic names when absent.
+    pub(crate) flash_leds: Option<Vec<String>>,
+    /// Colour calibration for sensors without libcamera tuning.
+    pub(crate) colour: Option<super::camera_colour::ColourScope>,
+}
+
+impl CameraQuirks {
+    pub(crate) fn from_devices(devices: &crate::device_interface::DeviceRegistry) -> Self {
+        let Some(data) = devices.data(crate::device_interface::Service::Camera) else {
+            return Self::default();
+        };
+        serde_json::from_value(data.clone()).unwrap_or_else(|error| {
+            crate::logging::warn_with_fields(
+                "device.camera",
+                "the device pack's camera data has the wrong shape; no camera quirks are used",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            Self::default()
+        })
+    }
+
+    fn flash_led_paths(&self) -> Vec<PathBuf> {
+        let names: Vec<&str> = match &self.flash_leds {
+            Some(names) => names.iter().map(String::as_str).collect(),
+            None => GENERIC_FLASH_LEDS.to_vec(),
+        };
+        names
+            .into_iter()
+            .filter(|name| !name.is_empty() && !name.contains('/') && *name != "..")
+            .map(|name| PathBuf::from(format!("/sys/class/leds/{name}/brightness")))
+            .collect()
+    }
+
+    fn stall_prone(&self, nick: &str, path: &str) -> bool {
+        self.stall_prone_sensors
+            .iter()
+            .any(|[stalled_nick, stalled_path]| stalled_nick == nick && stalled_path == path)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct LinuxCameraNode {
@@ -91,6 +136,8 @@ pub(crate) struct LinuxCameraBackend {
     last_pipewire_nodes: Mutex<Option<(Instant, Vec<LinuxCameraNode>)>>,
     /// Brightness files of the torch LEDs.
     flash_leds: Vec<PathBuf>,
+    /// The device pack's camera values.
+    quirks: CameraQuirks,
     /// Whether GStreamer's `libcamerasrc` is installed, asked once. With it libcamera runs inside the capture
     /// process: a stall that makes libcamera abort ends that process, not PipeWire and the call audio with it.
     libcamerasrc: std::sync::OnceLock<bool>,
@@ -115,7 +162,8 @@ impl LinuxCameraBackend {
             capture_timeout,
             stalled: Mutex::new(HashMap::new()),
             last_pipewire_nodes: Mutex::new(None),
-            flash_leds: FLASH_LED_CANDIDATES.iter().map(PathBuf::from).collect(),
+            flash_leds: CameraQuirks::default().flash_led_paths(),
+            quirks: CameraQuirks::default(),
             libcamerasrc: std::sync::OnceLock::new(),
             viewfinder: ViewfinderStream::new(VIEWFINDER_IDLE),
             preview_timeout: PREVIEW_TIMEOUT,
@@ -138,6 +186,13 @@ impl LinuxCameraBackend {
     #[cfg(test)]
     pub(crate) fn with_preview_timeout(mut self, timeout: Duration) -> Self {
         self.preview_timeout = timeout;
+        self
+    }
+
+    /// Uses the device pack's camera values (stall-prone sensors, flash LEDs, colour calibration).
+    pub(crate) fn with_quirks(mut self, quirks: CameraQuirks) -> Self {
+        self.flash_leds = quirks.flash_led_paths();
+        self.quirks = quirks;
         self
     }
 
@@ -213,8 +268,9 @@ impl LinuxCameraBackend {
                 }
                 self.forget_node_list();
                 // PipeWire is running, so its cameras are libcamera sensors that raw v4l2 cannot read (the VFE
-                // nodes fail with "Failed to allocate required memory"): say the service is busy instead.
-                if self.pipewire_running() {
+                // nodes fail with "Failed to allocate required memory"): say the service is busy instead. A machine
+                // without `pw-dump` can never list PipeWire cameras, so it uses its raw v4l2 devices.
+                if self.pipewire_running() && self.pw_dump_installed() {
                     return Err(DaemonError::MachineRequest {
                         code: "camera_unavailable".into(),
                         message: "The camera service is busy. Try again in a moment.".into(),
@@ -232,7 +288,11 @@ impl LinuxCameraBackend {
             _ => return None,
         };
         let parsed = serde_json::from_slice::<Value>(&output).ok()?;
-        Some(parse_pipewire_camera_nodes(&parsed, has_flash))
+        Some(parse_pipewire_camera_nodes(
+            &parsed,
+            has_flash,
+            &self.quirks,
+        ))
     }
 
     /// The list from the last `pw-dump`, while it is young enough to trust.
@@ -309,13 +369,18 @@ impl LinuxCameraBackend {
         libcamera_name: &str,
         plan: ViewfinderPlan,
     ) -> Command {
-        let colour = SensorColourProfile::for_sensor(&node.nick, Some(libcamera_name));
+        let colour = SensorColourProfile::for_sensor(
+            &node.nick,
+            Some(libcamera_name),
+            self.quirks.colour.as_ref(),
+        );
         // Single lightweight viewfinder stream (Row 1443):
-        // - Request `src::stream-role=view-finder` and `framerate=15/1` directly on `libcamerasrc` so
-        //   `libgstlibcamera` sets `FrameDurationLimits` upstream inside `libcamera` SoftISP and picks the
-        //   smallest binned sensor mode matching `plan.source_res` (`<= 1280x960`) in a `jpegenc`-native format.
-        // - Keep `videorate drop-only=true max-rate=15` BEFORE `videoconvert` and `videoscale` so sensors that
-        //   ignore upstream `framerate=15/1` still drop excess frames at zero pixel cost.
+        // - Request `src::stream-role=view-finder` with one plain `video/x-raw` source capsfilter (Row 1361): a list
+        //   of preferred sizes, rates and formats made `libcamerasrc` caps negotiation take ~3 s on big cores and
+        //   > 10 s on the pinned efficiency cores, so the OnePlus 6 front imx371 never delivered a frame. Its SoftISP
+        //   ignored the preferences anyway (always 4096x2160 ABGR8888, no `FrameDurationLimits`).
+        // - `videorate drop-only=true max-rate=15` BEFORE `videoconvert` and `videoscale` caps the rate at zero pixel
+        //   cost, and `videoscale` sets the preview size (`plan.source_res`).
         // - Use one bilinear `videoscale` (`method=1`, `n-threads=2`) with a zero-copy `videocrop` for digital zoom
         //   and one `videoflip` + `jpegenc` (no dual-branch `tee`/`funnel` or Lanczos `method=3` in live preview).
         let mut args = vec![
@@ -327,7 +392,7 @@ impl LinuxCameraBackend {
         args.extend([
             "!".into(),
             "capsfilter".into(),
-            preview_source_caps(plan.source_res, plan.max_fps),
+            VIEWFINDER_SOURCE_CAPS.into(),
             "!".into(),
             "identity".into(),
             format!("eos-after={VIEWFINDER_MAX_PICTURES}"),
@@ -426,6 +491,20 @@ impl LinuxCameraBackend {
         }
     }
 
+    /// Whether `pw-dump` is an executable on the `PATH` the camera tools run with.
+    fn pw_dump_installed(&self) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = self
+            .tool_path
+            .clone()
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        std::env::split_paths(&path).any(|dir| {
+            std::fs::metadata(dir.join("pw-dump"))
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+    }
+
     fn pipewire_running(&self) -> bool {
         self.effective_runtime_dir()
             .is_some_and(|dir| dir.join("pipewire-0").exists())
@@ -468,7 +547,11 @@ impl LinuxCameraBackend {
         output_path: &Path,
         timeout: Duration,
     ) -> Result<u64, DaemonError> {
-        let colour = SensorColourProfile::for_sensor(&node.nick, node.libcamera_name.as_deref());
+        let colour = SensorColourProfile::for_sensor(
+            &node.nick,
+            node.libcamera_name.as_deref(),
+            self.quirks.colour.as_ref(),
+        );
         let mut args = build_source_args(node, 4, self.libcamerasrc_installed(), &colour)?;
         args.extend(build_transform_args(
             node.device.rotation_degrees,
@@ -520,7 +603,11 @@ impl LinuxCameraBackend {
         duration_seconds: u8,
         output_path: &Path,
     ) -> Result<u64, DaemonError> {
-        let colour = SensorColourProfile::for_sensor(&node.nick, node.libcamera_name.as_deref());
+        let colour = SensorColourProfile::for_sensor(
+            &node.nick,
+            node.libcamera_name.as_deref(),
+            self.quirks.colour.as_ref(),
+        );
         let frames = u32::from(duration_seconds.clamp(1, 30)) * 24;
         let mut args = build_source_args(node, frames, self.libcamerasrc_installed(), &colour)?;
         args.extend(build_transform_args(
@@ -876,7 +963,11 @@ impl CameraBackend for LinuxCameraBackend {
     }
 }
 
-pub(crate) fn parse_pipewire_camera_nodes(value: &Value, has_flash: bool) -> Vec<LinuxCameraNode> {
+pub(crate) fn parse_pipewire_camera_nodes(
+    value: &Value,
+    has_flash: bool,
+    quirks: &CameraQuirks,
+) -> Vec<LinuxCameraNode> {
     let Some(items) = value.as_array() else {
         return Vec::new();
     };
@@ -930,10 +1021,7 @@ pub(crate) fn parse_pipewire_camera_nodes(value: &Value, has_flash: bool) -> Vec
             .or_else(|| props.get("device.product.name").and_then(Value::as_str))
             .unwrap_or("camera");
         let libcamera_path = props.get("api.libcamera.path").and_then(Value::as_str);
-        if api == "libcamera"
-            && libcamera_path
-                .is_some_and(|path| STALL_PRONE_LIBCAMERA_SENSORS.contains(&(nick, path)))
-        {
+        if api == "libcamera" && libcamera_path.is_some_and(|path| quirks.stall_prone(nick, path)) {
             continue;
         }
         let id = libcamera_path
@@ -1065,7 +1153,7 @@ fn build_source_args(
 ) -> Result<Vec<String>, DaemonError> {
     if let (true, Some(name)) = (libcamerasrc, &node.libcamera_name) {
         // `libcamerasrc` has no `num-buffers`; `identity eos-after` ends the stream. The first pictures after a
-        // start are black until auto exposure has settled (OnePlus 6: 4 were black, 8 matched 40; 12 keeps margin).
+        // start are black until auto exposure has settled (`LIBCAMERA_SETTLE_FRAMES`).
         let mut args = vec!["libcamerasrc".into(), format!("camera-name={name}")];
         args.extend(colour.source_properties().iter().cloned());
         args.extend([
@@ -1097,7 +1185,7 @@ fn build_source_args(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewfinderPlan {
-    /// Pre-crop, pre-rotation resolution negotiated on `libcamerasrc` and `videoscale` (`<= 1280x960`, or
+    /// Pre-crop, pre-rotation resolution produced by `videoscale` (`<= 1280x960`, or
     /// `<= 640x360` when thermal downshift is active).
     source_res: CameraResolution,
     /// Actual post-crop, pre-rotation resolution emitted by `videocrop` (equals `source_res` at 1.0x zoom).
@@ -1242,33 +1330,6 @@ fn preview_cropped_resolution(source_res: CameraResolution, zoom_tenths: u16) ->
         width: cropped_w,
         height: cropped_h,
     }
-}
-
-/// Ordered GStreamer `capsfilter` preference string placed immediately after `libcamerasrc`:
-/// 1. Exact preview/pre-crop size in a `jpegenc`-native pixel format at `framerate={max_fps}/1`.
-/// 2. Exact preview/pre-crop size in any raw format at `framerate={max_fps}/1`.
-/// 3. Exact preview/pre-crop size in a `jpegenc`-native format at any sensor framerate (for discrete-fps cameras).
-/// 4. Bounded size (`<= 1280x960`) at `framerate={max_fps}/1` (e.g. 4:3-only sensors pick `640x480@15`).
-/// 5. Bounded size (`<= 1280x960`) at any framerate.
-/// 6. Any fixed sensor size in a `jpegenc`-native format at `framerate={max_fps}/1` (keeps upstream framerate
-///    active on fixed-mode SoftISP sensors like OnePlus 6 `imx376` `2560x1600` / `imx371` `4096x2160`).
-/// 7. Any fixed sensor size in any raw format at `framerate={max_fps}/1`.
-/// 8. Unconstrained `video/x-raw` fallback so unusual sensors never fail caps negotiation.
-fn preview_source_caps(target: CameraResolution, max_fps: u32) -> String {
-    let cap_w = target.width.clamp(640, VIEWFINDER_MAX_SOURCE_W);
-    let cap_h = target.height.clamp(480, VIEWFINDER_MAX_SOURCE_H);
-    format!(
-        "caps=\"video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},width={w},height={h},framerate={max_fps}/1;\
-video/x-raw,width={w},height={h},framerate={max_fps}/1;\
-video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},width={w},height={h};\
-video/x-raw,width=[1,{cap_w}],height=[1,{cap_h}],framerate={max_fps}/1;\
-video/x-raw,width=[1,{cap_w}],height=[1,{cap_h}];\
-video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},framerate={max_fps}/1;\
-video/x-raw,framerate={max_fps}/1;\
-video/x-raw\"",
-        w = target.width,
-        h = target.height,
-    )
 }
 
 fn write_photo_atomic(output_path: &Path, bytes: &[u8]) -> std::io::Result<()> {

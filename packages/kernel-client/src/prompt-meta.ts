@@ -108,24 +108,29 @@ export function formatPromptUsageMeta(
   contextLimit: number | null | undefined,
   barWidth = 10,
 ): PromptUsageMeta | null {
-  if (totalTokens == null || totalTokens < 0) {
+  if (typeof totalTokens !== "number" || !Number.isFinite(totalTokens) || totalTokens < 0) {
     return null
   }
 
-  const usagePercent = contextTokens != null && contextTokens >= 0 && contextLimit && contextLimit > 0 && contextTokens <= contextLimit
+  const safeBarWidth = typeof barWidth === "number" && Number.isFinite(barWidth)
+    ? Math.max(0, Math.min(Math.floor(barWidth), 120))
+    : 10
+  const usagePercent = typeof contextTokens === "number" && Number.isFinite(contextTokens) && contextTokens >= 0
+    && typeof contextLimit === "number" && Number.isFinite(contextLimit) && contextLimit > 0
+    && contextTokens <= contextLimit
     ? Math.round((contextTokens / contextLimit) * 100)
     : null
   const clampedPercent = usagePercent == null
     ? 0
     : Math.max(0, Math.min(100, usagePercent))
-  const filledCount = Math.round((clampedPercent / 100) * barWidth)
+  const filledCount = Math.round((clampedPercent / 100) * safeBarWidth)
 
   return {
     tokensLabel: `${promptUsageNumber.format(totalTokens)} tok`,
     usagePercent,
     usageLabel: usagePercent == null ? "" : `${usagePercent}%`,
     barFilled: "=".repeat(filledCount),
-    barEmpty: "-".repeat(Math.max(0, barWidth - filledCount)),
+    barEmpty: "-".repeat(Math.max(0, safeBarWidth - filledCount)),
   }
 }
 
@@ -194,10 +199,10 @@ function toneForProvider(provider: string): PromptMetaTone {
   if (normalized.includes("openai") || normalized.includes("github")) {
     return "info"
   }
-  if (normalized.includes("anthropic") || normalized.includes("claude")) {
+  if (normalized.includes("anthropic")) {
     return "warning"
   }
-  if (normalized.includes("google") || normalized.includes("gemini") || normalized.includes("antigravity") || normalized.includes("deepseek")) {
+  if (normalized.includes("google") || normalized.includes("gemini") || normalized.includes("deepseek")) {
     return "success"
   }
   if (normalized.includes("xai") || normalized.includes("grok")) {

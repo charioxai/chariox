@@ -1,8 +1,12 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { deriveBuiltinVersion } from './pack-builtin-mail.mjs';
 
 const SEMVER_WITH_BUILD = /^\d+\.\d+\.\d+\+b\.[0-9a-f]{12}$/;
@@ -43,4 +47,18 @@ describe('Row 1152: pack-builtin-mail deterministic content-derived version', ()
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+it('the bundled App carries its own licence and those of the npm packages it contains', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pack-builtin-mail-test-'));
+  try {
+    const stage = path.join(root, 'stage');
+    execFileSync(process.execPath, [fileURLToPath(new URL('./pack-builtin-mail.mjs', import.meta.url)), '--bundle-only', '--stage-out', stage]);
+    const notices = fs.readFileSync(path.join(stage, 'THIRD_PARTY_LICENSES.md'), 'utf8');
+    for (const name of ['imapflow', 'mailparser', 'nodemailer']) assert.match(notices, new RegExp(`^${name} \\d`, 'm'));
+    assert.match(notices, /Permission is hereby granted, free of charge/);
+    assert.deepEqual(fs.readFileSync(path.join(stage, 'LICENSE')), fs.readFileSync(new URL('../LICENSE', import.meta.url)));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

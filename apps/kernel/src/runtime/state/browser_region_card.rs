@@ -269,7 +269,7 @@ impl KernelRuntimeState {
                 anchor_hidden,
             )),
             RegionObservation::ConditionMet { .. } => Err(region_error(
-                "browser element is no longer current; take a fresh snapshot",
+                "browser element is no longer current; inspect the page again",
             )),
             RegionObservation::Unavailable { reason } => Err(region_error(&reason)),
         }

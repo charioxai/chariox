@@ -19,7 +19,7 @@ use crate::local::{
 use crate::session::unix_epoch_ms;
 use normalize::{normalize_e164, normalize_inbound_peer, thread_id_for_peer};
 use sms_backend::{ModemSmsItem, SmsBackend};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, watch};
@@ -42,10 +42,22 @@ pub struct IncomingSmsEvent {
     pub matched_rule: SmsRule,
 }
 
+/// One text an approved agent sent under a command id. A retry waits here and gets its answer.
+pub(crate) struct ApprovedSend {
+    to: String,
+    body: String,
+    pub(crate) sent: tokio::sync::Mutex<Option<crate::local::MessagesResult>>,
+}
+
+const APPROVED_SENDS_KEPT: usize = 256;
+
 pub struct MessagesService {
     backend: Arc<dyn SmsBackend>,
     store: Arc<DurableKernelStateStore>,
     notice_lock: Mutex<()>,
+    approved_sends: Mutex<VecDeque<(String, Arc<ApprovedSend>)>>,
+    /// The /sudo window each text sent through another kernel left under, by its command.
+    forwarded_windows: Mutex<VecDeque<(String, String)>>,
     sms_capable: AtomicBool,
     revision_tx: watch::Sender<u64>,
     incoming_tx: broadcast::Sender<IncomingSmsEvent>,
@@ -60,10 +72,69 @@ impl MessagesService {
             backend,
             store,
             notice_lock: Mutex::new(()),
+            approved_sends: Mutex::new(VecDeque::new()),
+            forwarded_windows: Mutex::new(VecDeque::new()),
             sms_capable: AtomicBool::new(initial_capable),
             revision_tx,
             incoming_tx,
         }
+    }
+
+    /// The send a command id stands for (row 1336). Each run of the CLI is a new process, which
+    /// the transport's command cache does not match, so a retry would text twice. Kept in memory
+    /// only: it holds a number and a text.
+    pub(crate) fn approved_send(
+        &self,
+        key: String,
+        to: &str,
+        body: &str,
+    ) -> Result<Arc<ApprovedSend>, DaemonError> {
+        let mut sends = self
+            .approved_sends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, send)) = sends.iter().find(|(kept, _)| *kept == key) {
+            if send.to != to || send.body != body {
+                return Err(refuse(
+                    "duplicate_command_conflict",
+                    "This command id already sent another text. Use a new command id.",
+                    false,
+                ));
+            }
+            return Ok(Arc::clone(send));
+        }
+        if sends.len() == APPROVED_SENDS_KEPT {
+            sends.pop_front();
+        }
+        let send = Arc::new(ApprovedSend {
+            to: to.to_owned(),
+            body: body.to_owned(),
+            sent: tokio::sync::Mutex::new(None),
+        });
+        sends.push_back((key, Arc::clone(&send)));
+        Ok(send)
+    }
+
+    /// Keeps the window a text left this kernel under: its receipt there is read under that window.
+    pub(crate) fn note_forwarded_window(&self, command: String, window: String) {
+        let mut windows = self
+            .forwarded_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        windows.retain(|(kept, _)| *kept != command);
+        if windows.len() == APPROVED_SENDS_KEPT {
+            windows.pop_front();
+        }
+        windows.push_back((command, window));
+    }
+
+    pub(crate) fn forwarded_window(&self, command: &str) -> Option<String> {
+        self.forwarded_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(kept, _)| kept == command)
+            .map(|(_, window)| window.clone())
     }
 
     /// Serialize the unread check and the inbox write, never modem or contact I/O.

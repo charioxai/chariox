@@ -24,7 +24,7 @@ export async function performBrowserAction({
   timeoutMs,
   signal,
   now = Date.now,
-  sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+  sleep = sleepAbortable,
   assertContext = async () => {},
   withInput = operation => operation(),
   inputTimestamp,
@@ -93,14 +93,43 @@ export async function performBrowserAction({
         await releaseObject(connection, sessionId, objectId);
       }
     }
-    await sleep(ACTION_POLL_INTERVAL_MS);
+    await sleep(ACTION_POLL_INTERVAL_MS, signal);
   }
+}
+
+function sleepAbortable(milliseconds, signal) {
+  if (signal?.aborted || milliseconds <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, milliseconds);
+    signal?.addEventListener("abort", done, { once: true });
+  });
 }
 
 export function assertNotCancelled(signal) {
   if (signal?.aborted) {
     throw new BrowserActionError("browser_action_cancelled", "browser action was cancelled");
   }
+}
+
+export function raceNotCancelled(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    Promise.resolve(promise).catch(() => undefined);
+    return Promise.reject(new BrowserActionError("browser_action_cancelled", "browser action was cancelled"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new BrowserActionError("browser_action_cancelled", "browser action was cancelled"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
 }
 
 function normalizeAction(action) {
@@ -284,10 +313,19 @@ export function actionabilityFunction() {
   ) {
     return { state: "not_visible" };
   }
+  const composedParent = (node) => node?.assignedSlot ?? node?.parentElement ?? node?.getRootNode?.()?.host ?? null;
+  let inertAncestor = false;
+  for (let cur = this, depth = 0; cur && depth < 512; cur = composedParent(cur), depth++) {
+    if (cur.hasAttribute?.("inert") || cur.matches?.("[inert]")) {
+      inertAncestor = true;
+      break;
+    }
+  }
   if (
     this.disabled ||
     this.matches?.(":disabled") ||
     this.closest?.("[inert]") ||
+    inertAncestor ||
     this.getAttribute?.("aria-disabled") === "true"
   ) {
     return { state: "disabled" };
@@ -301,10 +339,11 @@ export function actionabilityFunction() {
     hitTarget = nestedTarget;
   }
   let hitInsideTarget = hitTarget === this || this.contains?.(hitTarget);
-  let hitRoot = hitTarget?.getRootNode?.();
-  while (!hitInsideTarget && hitRoot?.host) {
-    hitInsideTarget = hitRoot.host === this || this.contains?.(hitRoot.host);
-    hitRoot = hitRoot.host.getRootNode?.();
+  for (let cur = hitTarget, depth = 0; !hitInsideTarget && cur && depth < 512; cur = composedParent(cur), depth++) {
+    if (cur === this || this.contains?.(cur)) {
+      hitInsideTarget = true;
+      break;
+    }
   }
   if (!hitTarget || !hitInsideTarget) {
     return { state: "obscured" };
@@ -722,19 +761,24 @@ async function dispatchMouseEvent(connection, sessionId, params) {
   const dialogWaiter = typeof connection.waitForEvent === "function"
     ? connection.waitForEvent("Page.javascriptDialogOpening", DIALOG_OPEN_WAIT_MS, sessionId)
     : null;
-  const command = connection.send("Input.dispatchMouseEvent", params, sessionId);
   if (!dialogWaiter) {
-    await command;
+    await connection.send("Input.dispatchMouseEvent", params, sessionId);
     return false;
   }
-  const outcome = await Promise.race([
-    command.then(() => ({ kind: "completed" })),
-    dialogWaiter.promise.then((event) => ({
-      kind: event ? "dialog" : "event_timeout",
-    })),
-  ]);
+  let command;
+  let outcome;
+  try {
+    command = connection.send("Input.dispatchMouseEvent", params, sessionId);
+    outcome = await Promise.race([
+      command.then(() => ({ kind: "completed" })),
+      dialogWaiter.promise.then((event) => ({
+        kind: event ? "dialog" : "event_timeout",
+      })),
+    ]);
+  } finally {
+    if (outcome?.kind !== "dialog") dialogWaiter.cancel();
+  }
   if (outcome.kind === "completed") {
-    dialogWaiter.cancel();
     return false;
   }
   if (outcome.kind === "dialog") {

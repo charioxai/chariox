@@ -974,6 +974,7 @@ fn all_runtime_tool_input_schemas_are_provider_compliant() {
     specs.extend(agent_peek_runtime_tool_specs());
     specs.extend(agent_run_tool_specs());
     specs.extend(agent_event_tool_specs());
+    specs.extend(on_demand_agent_event_tool_specs());
     specs.extend(skill_runtime_tool_specs());
     specs.extend(slice_runtime_tool_specs());
     specs.extend(terminal_runtime_tool_specs());
@@ -1029,6 +1030,7 @@ fn all_runtime_tool_input_schemas_are_provider_compliant() {
 fn every_runtime_tool_schema_satisfies_strict_provider_json_schema_rules() {
     let mut specs = Vec::new();
     specs.extend(agent_event_tool_specs());
+    specs.extend(on_demand_agent_event_tool_specs());
     specs.extend(agent_messaging_runtime_tool_specs());
     specs.extend(agent_peek_runtime_tool_specs());
     specs.extend(agent_run_tool_specs());

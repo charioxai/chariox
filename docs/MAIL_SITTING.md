@@ -68,7 +68,7 @@ All client secrets are entered directly into the deployment Vault / secret store
 ### 3.4 Handing the registrations to the sitting kernel
 
 - The **client IDs** are public. Miguel types them into the agent's Question card (or skips the Google client ID if pasting Google's downloaded client JSON into Vault), and the agent sets `CHARIOX_OAUTH_GOOGLE_CLIENT_ID`, `CHARIOX_OAUTH_MICROSOFT_CLIENT_ID`, `CHARIOX_OAUTH_YAHOO_CLIENT_ID` (and `CHARIOX_OAUTH_AOL_CLIENT_ID` if AOL needs its own app) on the kernel and restarts it.
-- A **client secret** (Google, and Yahoo if it issues one) goes only into the kernel's Vault card for `oauth-client-google` / `oauth-client-yahoo`. The kernel accepts Google's downloaded OAuth client JSON (`{"installed": {...}}` / `{"web": {...}}`), flat JSON (`{"client_id": "...", "client_secret": "..."}`), or the raw client secret alone (paired with the public `CHARIOX_OAUTH_*_CLIENT_ID` env var). It never reads secrets from the environment.
+- A **client secret** (Google, and Yahoo if it issues one) goes only into the kernel's Vault card for `oauth-client-google` / `oauth-client-yahoo`. The kernel accepts Google's downloaded OAuth client JSON (`{"installed": {...}}` / `{"web": {...}}`), flat JSON (`{"client_id": "...", "client_secret": "..."}`), or the raw client secret alone (paired with either the companion Vault entry `oauth-client-<provider>-id` — no kernel restart required — or the public `CHARIOX_OAUTH_*_CLIENT_ID` env var). It never reads secrets from the environment.
 
 ### 3.3 Yahoo / AOL Developer App
 

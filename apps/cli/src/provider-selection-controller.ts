@@ -18,7 +18,7 @@ import {
 } from "./provider-catalog.js"
 import { providerRunUsesNativeTui } from "./provider-api.js"
 import type { ThemeRegistry } from "./theme-registry.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 import {
   deriveWaitingRoomModelSelectionDecision,
   deriveWaitingRoomVariantSelectionDecision,
@@ -26,7 +26,7 @@ import {
 import {
   defaultProviderAccountProfileId,
   resolveProviderAccountSelection,
-} from "./waiting-room-provider-accounts.js"
+} from "./room-list-provider-accounts.js"
 import type { SessionListEntry } from "./sessions.js"
 
 type FooterTone = "info" | "error"
@@ -47,7 +47,7 @@ type ProviderSelectionDefaults = {
 
 type ProviderSelectionControllerDeps = {
   currentProviderSelection: () => CurrentProviderSelection
-  startState: () => WaitingRoomState
+  startState: () => RoomListState
   availableSessions: () => SessionListEntry[]
   providerCatalog: () => ProviderCatalog
   providerAccounts?: () => readonly ProviderAccountProfile[]
@@ -57,7 +57,7 @@ type ProviderSelectionControllerDeps = {
   preferences: () => CharioxPreferences
   defaults: () => ProviderSelectionDefaults
   setDefaults: (selection: ProviderSelectionDefaults) => void
-  reconcileWaitingRoom: (next: WaitingRoomState) => void
+  reconcileWaitingRoom: (next: RoomListState) => void
   isAttached: () => boolean
   focusedAgentId: () => string | null | undefined
   providerRunState: () => RuntimeProviderRun | null
@@ -106,6 +106,7 @@ export function createProviderSelectionController(
     selection: ProviderSelectionDefaults,
     nativeTuiMessage?: string,
   ): Promise<boolean> => {
+    const sessionId = deps.sessionState().id
     const agentId = deps.focusedAgentId()
     if (!agentId) {
       deps.flashFooter("no focused agent to update", "error")
@@ -116,26 +117,37 @@ export function createProviderSelectionController(
       deps.flashFooter(nativeTuiMessage, "error")
       return false
     }
-    const payload = await deps.updateAgentProfile(deps.sessionState().id, agentId, selection)
+    const payload = await deps.updateAgentProfile(sessionId, agentId, selection)
+    if (deps.sessionState().id !== sessionId) {
+      return false
+    }
     deps.applySessionState(payload.session)
-    deps.clearProviderRunState()
+    if (deps.focusedAgentId() === agentId) {
+      deps.clearProviderRunState()
+    }
     return true
   }
 
   const updateFocusedAgentConfig = async (
     options: Parameters<ProviderSelectionControllerDeps["updateAgentConfig"]>[2],
   ): Promise<boolean> => {
+    const sessionId = deps.sessionState().id
     const agentId = deps.focusedAgentId()
     if (!agentId) {
       deps.flashFooter("no focused agent to update", "error")
       return false
     }
-    const payload = await deps.updateAgentConfig(deps.sessionState().id, agentId, options)
+    const payload = await deps.updateAgentConfig(sessionId, agentId, options)
+    if (deps.sessionState().id !== sessionId) {
+      return false
+    }
     deps.applySessionState(payload.session)
     return true
   }
 
   let modelSelectionGeneration = 0
+  let providerSelectionGeneration = 0
+  let accountSelectionGeneration = 0
   return {
     async applyModelSelection(modelId) {
       const generation = ++modelSelectionGeneration
@@ -211,6 +223,7 @@ export function createProviderSelectionController(
       }
     },
     async applyProviderSelection(providerId) {
+      const generation = ++providerSelectionGeneration
       if (!isBackendProviderId(providerId)) {
         deps.flashFooter(`unknown provider: ${providerId}`, "error")
         return
@@ -218,11 +231,17 @@ export function createProviderSelectionController(
       const defaults = deps.defaults()
       const saved = deps.preferences().providers?.[providerId]
       const accountProfile = defaultProviderAccountProfileId(providerAccounts(), providerId)
+      const sessionId = deps.sessionState().id
       let catalog: ProviderCatalog
       try {
         catalog = await loadProviderCatalog(providerId, accountProfile)
       } catch (error) {
-        deps.flashFooter(formatError(error), "error")
+        if (generation === providerSelectionGeneration) {
+          deps.flashFooter(formatError(error), "error")
+        }
+        return
+      }
+      if (generation !== providerSelectionGeneration || deps.sessionState().id !== sessionId) {
         return
       }
       deps.setProviderCatalog?.(catalog)
@@ -300,11 +319,18 @@ export function createProviderSelectionController(
         return
       }
       const profile = selection.profile
+      const generation = ++accountSelectionGeneration
+      const sessionId = deps.sessionState().id
       let catalog: ProviderCatalog
       try {
         catalog = await loadProviderCatalog(provider, profile.profile_id)
       } catch (error) {
-        deps.flashFooter(formatError(error), "error")
+        if (generation === accountSelectionGeneration) {
+          deps.flashFooter(formatError(error), "error")
+        }
+        return
+      }
+      if (generation !== accountSelectionGeneration || (!target && deps.sessionState().id !== sessionId)) {
         return
       }
       if (!target) deps.setProviderCatalog?.(catalog)
@@ -324,7 +350,8 @@ export function createProviderSelectionController(
         if (deps.sessionState().id !== target.sessionId || !deps.sessionState().agents.some(agent => agent.id === target.agentId)) return
         try {
           const payload = await deps.updateAgentProfile(target.sessionId, target.agentId, nextSelection)
-          if (deps.sessionState().id === target.sessionId) deps.applySessionState(payload.session)
+          if (deps.sessionState().id !== target.sessionId) return
+          deps.applySessionState(payload.session)
           if (deps.focusedAgentId() === target.agentId) deps.clearProviderRunState()
           deps.flashFooter(`account set to ${profile.label}`, "info")
         } catch (error) { deps.flashFooter(formatError(error), "error") }

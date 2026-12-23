@@ -552,7 +552,7 @@ impl KernelRuntimeState {
     }
 
     #[cfg(test)]
-    pub(super) async fn apply_owned_structured_output_batch(
+    pub(crate) async fn apply_owned_structured_output_batch(
         &self,
         session_id: &str,
         provider_run_id: &str,
@@ -792,6 +792,13 @@ impl KernelRuntimeState {
             .follow_provider_own_turn(session_id, provider_run_id, &poll_result)
             .await?;
         let provider_run = owned.ensure_provider_run_in_session(session_id, provider_run_id)?;
+        if let Some(detail) = poll_result
+            .provider_api_retry
+            .as_deref()
+            .filter(|_| !poll_result.prompt_completed && poll_result.terminal_failure.is_none())
+        {
+            self.call_agent_provider_retrying(&provider_run, detail);
+        }
         if let Some(request) = poll_result.claude_notification_context.take() {
             self.reply_to_claude_notification_context(session_id, &provider_run, &request)?;
         }

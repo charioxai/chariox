@@ -163,8 +163,11 @@ export function isCompleteSessionSnapshot(
   return typeof session.workspace_id === "string"
     && typeof session.worktree_id === "string"
     && typeof session.created_at_ms === "number"
+    && Number.isFinite(session.created_at_ms)
     && typeof session.status === "string"
     && typeof session.connected_cli_count === "number"
+    && Number.isInteger(session.connected_cli_count)
+    && session.connected_cli_count >= 0
     && Array.isArray(session.agents)
     && Array.isArray(session.workflows)
     && Array.isArray(session.workflow_runs)
@@ -172,6 +175,7 @@ export function isCompleteSessionSnapshot(
     && Array.isArray(session.workflow_consoles)
     && typeof session.config_state === "object"
     && session.config_state !== null
+    && !Array.isArray(session.config_state)
 }
 
 export function resolveLaunchTargetAgent(
@@ -209,9 +213,10 @@ function resolveAgentLaunchSelection<TAgent extends SessionLifecycleLaunchAgent>
     return sessionDefaults
   }
 
+  const targetProvider = targetAgent.provider?.trim()
   return {
-    provider: targetAgent.provider && targetAgent.provider !== "default"
-      ? targetAgent.provider
+    provider: targetProvider && targetProvider !== "default"
+      ? targetProvider
       : sessionDefaults.provider,
     model: targetAgent.model?.trim() || sessionDefaults.model,
     effort: targetAgent.effort?.trim() || sessionDefaults.effort,
@@ -285,8 +290,9 @@ export function resolveSessionAgentDefaults(
   fallback: SessionLifecycleLaunchSelection,
 ): SessionLifecycleLaunchSelection {
   const defaults = session.agent_defaults
+  const defaultProvider = defaults?.provider?.trim()
   return {
-    provider: defaults?.provider?.trim() && defaults.provider !== "default" ? defaults.provider : fallback.provider,
+    provider: defaultProvider && defaultProvider !== "default" ? defaultProvider : fallback.provider,
     model: defaults?.model?.trim() || fallback.model,
     effort: defaults?.effort?.trim() || fallback.effort,
   }

@@ -9,11 +9,16 @@ export async function reconcileComposerCatalogs(cached: Catalogs | undefined, re
   terminalCommands(): Promise<Catalogs["terminalCommandCatalog"]>
 }): Promise<Catalogs> {
   const revisions = await reads.revisions()
-  const unchanged = (key: "provider_catalog" | "provider_commands" | "terminal_commands") => revisions && cached?.catalogRevisions?.[key] === revisions[key]
+  const unchanged = (key: "provider_catalog" | "provider_commands" | "terminal_commands") => {
+    const nextRev = revisions && Object.prototype.hasOwnProperty.call(revisions, key) ? revisions[key] : undefined
+    const cachedRevs = cached?.catalogRevisions
+    const cachedRev = cachedRevs && Object.prototype.hasOwnProperty.call(cachedRevs, key) ? cachedRevs[key] : undefined
+    return typeof nextRev === "string" && nextRev.length > 0 && cachedRev === nextRev
+  }
   const [providerCatalog, providerCommandCatalogs, terminalCommandCatalog] = await Promise.all([
-    unchanged("provider_catalog") ? cached!.providerCatalog : reads.provider(),
-    unchanged("provider_commands") ? cached!.providerCommandCatalogs : reads.providerCommands(),
-    unchanged("terminal_commands") ? cached!.terminalCommandCatalog : reads.terminalCommands(),
+    unchanged("provider_catalog") && cached?.providerCatalog ? cached.providerCatalog : reads.provider(),
+    unchanged("provider_commands") && cached?.providerCommandCatalogs ? cached.providerCommandCatalogs : reads.providerCommands(),
+    unchanged("terminal_commands") && cached?.terminalCommandCatalog ? cached.terminalCommandCatalog : reads.terminalCommands(),
   ])
   return { providerCatalog, providerCommandCatalogs: registerProviderCommandCatalogs(providerCommandCatalogs), terminalCommandCatalog, ...(revisions ? { catalogRevisions: revisions } : {}) }
 }

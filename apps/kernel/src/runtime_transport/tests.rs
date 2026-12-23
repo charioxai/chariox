@@ -4,6 +4,8 @@ use super::*;
 mod agent_cli;
 #[cfg(unix)]
 mod kernel_browser_terminals;
+#[cfg(target_os = "linux")]
+mod location_receipts;
 mod session_feed_events;
 mod task_subscriptions;
 

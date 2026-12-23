@@ -108,6 +108,7 @@ mod tests {
             kernel_unlinked: false,
             kernel_removal_pending: false,
             token_expires_at_ms: None,
+            direct_lease_public_key: None,
         });
         let app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
         let client = LocalDaemonClient::new(app).expect("local daemon client should start");

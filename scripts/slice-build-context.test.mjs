@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-10 / MP-11: supplementary packaging regression checks.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -52,6 +54,26 @@ test('preflight rejects missing files, unmatched globs, ignored inputs and links
     await assert.rejects(validateSliceBuildContext(root), /unsupported ignore file/);
     await rm(join(root, path));
   }
+});
+
+test('the slice image carries the licence texts of what is compiled into it', async () => {
+  const dockerfile = await readFile(new URL(`../${SLICE_DOCKERFILE}`, import.meta.url), 'utf8');
+  const image = dockerfile.slice(dockerfile.lastIndexOf('\nFROM '));
+  assert.match(image, /^COPY LICENSE THIRD_PARTY_LICENSES\.md \/usr\/share\/doc\/chariox\/$/m);
+  assert.match(image, /^COPY scripts\/licensing\/native\/selkies\.md scripts\/licensing\/native\/x264\.md scripts\/licensing\/native\/ffmpeg\.md \/usr\/share\/doc\/chariox-selkies\/$/m);
+});
+
+test('the notices cover the pinned Selkies programs and the x264 and FFmpeg inside them', async () => {
+  const read = path => readFile(new URL(`../${path}`, import.meta.url), 'utf8');
+  const { selkies, pixelflux, pcmflux } = JSON.parse(await read('apps/kernel/slice-linux-docker/selkies.lock.json'));
+  const { x264, ffmpeg } = pixelflux.bundled_sources;
+  const [all, programs, x264Notice, ffmpegNotice] = await Promise.all(['THIRD_PARTY_LICENSES.md', 'scripts/licensing/native/selkies.md', 'scripts/licensing/native/x264.md', 'scripts/licensing/native/ffmpeg.md'].map(read));
+  for (const [notice, revision] of [[programs, selkies.revision], [programs, pixelflux.revision], [programs, pcmflux.revision], [x264Notice, x264.revision], [ffmpegNotice, ffmpeg.revision]]) {
+    assert.ok(notice.includes(revision), `notice of ${revision}`);
+    assert.ok(all.includes(revision), `THIRD_PARTY_LICENSES.md names ${revision}`);
+  }
+  for (const text of [all, x264Notice]) assert.match(text, /Copyright \(C\) 2003-2025 x264 project[\s\S]*GNU GENERAL PUBLIC LICENSE\s+Version 2, June 1991/);
+  for (const text of [all, ffmpegNotice]) assert.match(text, /the FFmpeg developers[\s\S]*GNU LESSER GENERAL PUBLIC LICENSE\s+Version 2\.1, February 1999/);
 });
 
 // MP-08/MP-10/MP-11: Cargo reads every member even for a single-package build.

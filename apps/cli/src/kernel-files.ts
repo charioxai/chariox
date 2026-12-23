@@ -28,9 +28,29 @@ export type SendRequest = (body: Record<string, unknown>) => Promise<unknown>
 type RemoteStat = { path: string; exists: boolean; kind: string | null; size: number | null; sha256: string | null; partial_size: number | null; partial_upload_id: string | null }
 type Transfer = { path: string; size: number; sha256: string; bytes_sent_or_received: number; resumed_from: number; elapsed_ms: number }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function ownRecord(value: unknown, key: string): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value) || !Object.hasOwn(value, key)) return undefined
+  const child = value[key]
+  return isPlainRecord(child) ? child : undefined
+}
+
+function expectEnvelope(response: unknown, key: string): Record<string, unknown> {
+  const payload = ownRecord(response, key)
+  if (!payload) throw new CommandFailure("kernel_error", `the kernel returned an unexpected ${key} response`)
+  return payload
+}
+
 async function remoteStat(send: SendRequest, path: string, withSha256: boolean): Promise<RemoteStat> {
-  const response = await send({ StatKernelFile: { path, with_sha256: withSha256 } }) as { KernelFileStat: { stat: RemoteStat } }
-  return response.KernelFileStat.stat
+  const envelope = expectEnvelope(await send({ StatKernelFile: { path, with_sha256: withSha256 } }), "KernelFileStat")
+  const statRecord = ownRecord(envelope, "stat")
+  if (!statRecord || !Object.hasOwn(statRecord, "exists") || typeof statRecord.exists !== "boolean") {
+    throw new CommandFailure("kernel_error", "the kernel returned an unexpected KernelFileStat payload")
+  }
+  return statRecord as unknown as RemoteStat
 }
 
 async function statLocal(path: string): Promise<Stats | null> {
@@ -150,8 +170,11 @@ async function getFile(send: SendRequest, remotePath: string, localPath: string,
         roundTripMs: Date.now() - probed,
         now: Date.now,
         request: async (offset, length) => {
-          const response = await send({ ReadKernelFile: { path: remotePath, offset, length } }) as { KernelFileChunk: { data_base64: string } }
-          const bytes = Buffer.from(response.KernelFileChunk.data_base64, "base64")
+          const chunk = expectEnvelope(await send({ ReadKernelFile: { path: remotePath, offset, length } }), "KernelFileChunk")
+          if (!Object.hasOwn(chunk, "data_base64") || typeof chunk.data_base64 !== "string") {
+            throw new CommandFailure("kernel_error", "the kernel returned an unexpected KernelFileChunk payload")
+          }
+          const bytes = Buffer.from(chunk.data_base64, "base64")
           if (bytes.length === 0) throw new CommandFailure("file_io_failed", `${remotePath} ended at ${offset} of ${size} bytes; run the same command again to continue`)
           return bytes
         },
@@ -198,8 +221,14 @@ async function putFile(send: SendRequest, localPath: string, remotePath: string,
     const source = await open(localPath, "r")
     let written!: { path: string; complete: boolean }
     const sendChunk = async (offset: number, bytes: Buffer) => {
-      const response = await send({ WriteKernelFile: { path: remotePath, upload_id: uploadId, offset, data_base64: bytes.toString("base64"), total_size: size, sha256, overwrite } }) as { KernelFileWritten: typeof written }
-      return response.KernelFileWritten
+      const reply = expectEnvelope(
+        await send({ WriteKernelFile: { path: remotePath, upload_id: uploadId, offset, data_base64: bytes.toString("base64"), total_size: size, sha256, overwrite } }),
+        "KernelFileWritten",
+      )
+      if (!Object.hasOwn(reply, "complete") || typeof reply.complete !== "boolean" || !Object.hasOwn(reply, "path") || typeof reply.path !== "string") {
+        throw new CommandFailure("kernel_error", "the kernel returned an unexpected KernelFileWritten payload")
+      }
+      return reply as { path: string; complete: boolean }
     }
     // Chunks leave in file order even though the reads of them overlap: the next one may start
     // sending once this one has, without waiting for its answer.
@@ -264,6 +293,11 @@ function parsePeerTargets(rawPeers: readonly string[]): { machine: string; path:
   return targets
 }
 
+function requireNonBlankArg(value: string | undefined, label: string): string {
+  if (!value || !value.trim()) throw new CommandFailure("usage", `${label} must not be empty`)
+  return value
+}
+
 export async function runFilesVerb(
   verb: FilesVerb,
   [first, second]: readonly string[],
@@ -271,30 +305,32 @@ export async function runFilesVerb(
   send: SendRequest,
 ): Promise<unknown> {
   switch (verb) {
-    case "stat": return remoteStat(send, first!, flags.sha256)
-    case "ls": return (await send({ ListKernelDirectory: { path: first! } }) as { KernelDirectoryListed: unknown }).KernelDirectoryListed
+    case "stat": return remoteStat(send, requireNonBlankArg(first, "path"), flags.sha256)
+    case "ls": return expectEnvelope(await send({ ListKernelDirectory: { path: requireNonBlankArg(first, "path") } }), "KernelDirectoryListed")
     // The launcher runs from the repository; a relative local path means the agent's directory.
-    case "get": return getFile(send, first!, resolve(terminalCwd(), second!), flags.overwrite)
-    case "put": return putFile(send, resolve(terminalCwd(), first!), second!, flags.overwrite)
+    case "get": return getFile(send, requireNonBlankArg(first, "remote path"), resolve(terminalCwd(), requireNonBlankArg(second, "local path")), flags.overwrite)
+    case "put": return putFile(send, resolve(terminalCwd(), requireNonBlankArg(first, "local path")), requireNonBlankArg(second, "remote path"), flags.overwrite)
     case "sync-create": {
+      const path = requireNonBlankArg(first, "path")
+      if (flags.name !== undefined && !flags.name.trim()) throw new CommandFailure("usage", "--name must not be empty")
       const machines = parsePeerTargets(flags.peers ?? [])
-      return (await send({
+      return expectEnvelope(await send({
         CreateFolderSync: {
           ...(flags.name ? { name: flags.name } : {}),
-          path: first!,
+          path,
           machines,
         },
-      }) as { FolderSync: unknown }).FolderSync
+      }), "FolderSync")
     }
     case "sync-list":
-      return (await send({ ListFolderSyncs: {} }) as { FolderSyncs: unknown }).FolderSyncs
+      return expectEnvelope(await send({ ListFolderSyncs: {} }), "FolderSyncs")
     case "sync-status":
-      return (await send({ GetFolderSyncStatus: { sync_id: first! } }) as { FolderSync: unknown }).FolderSync
+      return expectEnvelope(await send({ GetFolderSyncStatus: { sync_id: requireNonBlankArg(first, "sync id") } }), "FolderSync")
     case "sync-pause":
-      return (await send({ SetFolderSyncPaused: { sync_id: first!, paused: true } }) as { FolderSync: unknown }).FolderSync
+      return expectEnvelope(await send({ SetFolderSyncPaused: { sync_id: requireNonBlankArg(first, "sync id"), paused: true } }), "FolderSync")
     case "sync-resume":
-      return (await send({ SetFolderSyncPaused: { sync_id: first!, paused: false } }) as { FolderSync: unknown }).FolderSync
+      return expectEnvelope(await send({ SetFolderSyncPaused: { sync_id: requireNonBlankArg(first, "sync id"), paused: false } }), "FolderSync")
     case "sync-remove":
-      return (await send({ RemoveFolderSync: { sync_id: first! } }) as { FolderSyncRemoved: unknown }).FolderSyncRemoved
+      return expectEnvelope(await send({ RemoveFolderSync: { sync_id: requireNonBlankArg(first, "sync id") } }), "FolderSyncRemoved")
   }
 }

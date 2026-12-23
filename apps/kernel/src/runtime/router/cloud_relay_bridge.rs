@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::CommandRouter;
 use crate::error::DaemonError;
 use crate::runtime::cloud_api_client::{
@@ -50,6 +52,7 @@ impl CommandRouter {
     pub(crate) async fn publish_cloud_kernel_presence(
         &self,
         online: bool,
+        route: Option<&crate::runtime::cloud_relay_control::DirectScreenRoute>,
         registration: Option<&chariox_relay::protocol::DaemonRegistration>,
     ) -> Result<(), DaemonError> {
         let config = self.config_projection.snapshot();
@@ -60,6 +63,10 @@ impl CommandRouter {
         else {
             return Ok(());
         };
+        if let Some(route) = route.filter(|_| online) {
+            body["metadata"]["direct_signal_url"] = route.url.as_str().into();
+            body["metadata"]["direct_signal_network"] = route.network.as_str().into();
+        }
         if !online {
             let relay = self.relay_state.read().await;
             let url = config.relay_url.as_deref();

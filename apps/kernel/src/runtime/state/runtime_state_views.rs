@@ -6,8 +6,17 @@ use super::*;
 
 #[derive(serde::Serialize)]
 pub(crate) struct AgentInspectionFailure {
+    #[serde(skip)]
+    pub(super) prompt_id: Option<String>,
     outcome: crate::provider::TurnOutcome,
     finished_at_ms: u64,
+}
+
+impl AgentInspectionFailure {
+    pub(super) fn reason(&self) -> Option<&str> {
+        let reason = self.outcome.reason.trim();
+        (!reason.is_empty()).then_some(reason)
+    }
 }
 
 impl KernelRuntimeState {
@@ -180,6 +189,29 @@ impl KernelRuntimeState {
         self.agent_activity_for_session_with_unread(session, None)
     }
 
+    pub(super) fn public_turn_failure(
+        &self,
+        room: &str,
+        event: &crate::history::HistoryEvent,
+    ) -> Option<crate::provider::TurnOutcome> {
+        if !super::public_history::is_public_history_event(event) {
+            return None;
+        }
+        let value = event
+            .metadata
+            .get(crate::history::TURN_OUTCOME_METADATA_KEY)?;
+        let mut outcome: crate::provider::TurnOutcome =
+            serde_json::from_value(value.clone()).ok()?;
+        if !outcome.is_error() {
+            return None;
+        }
+        outcome.reason = self
+            .owned
+            .room_secret_observations
+            .scrub_text_or_withhold(room, &outcome.reason);
+        Some(outcome)
+    }
+
     pub(crate) fn agent_inspection_status(
         &self,
         agent: &crate::agent::AgentInstance,
@@ -194,8 +226,7 @@ impl KernelRuntimeState {
         }
 
         let state = crate::runtime::projection::agent_state_label(agent, activity);
-        if matches!(state, "working" | "waiting") || activity.is_some_and(|activity| activity.busy)
-        {
+        if state == "working" || activity.is_some_and(|activity| activity.busy) {
             return Ok((state, None));
         }
 
@@ -206,17 +237,13 @@ impl KernelRuntimeState {
             .operational_history_store
             .load_latest_agent_settlement_event(agent.session_id(), agent.id())?
             .and_then(|event| {
-                use crate::history::{
-                    PROMPT_SETTLED_AT_MS_METADATA_KEY, TURN_OUTCOME_METADATA_KEY,
-                };
-                let outcome: crate::provider::TurnOutcome =
-                    serde_json::from_value(event.metadata.get(TURN_OUTCOME_METADATA_KEY)?.clone())
-                        .ok()?;
+                let outcome = self.public_turn_failure(agent.session_id(), &event)?;
                 let finished_at_ms = event
                     .metadata
-                    .get(PROMPT_SETTLED_AT_MS_METADATA_KEY)?
+                    .get(crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY)?
                     .as_u64()?;
-                outcome.is_error().then_some(AgentInspectionFailure {
+                Some(AgentInspectionFailure {
+                    prompt_id: event.prompt_id,
                     outcome,
                     finished_at_ms,
                 })

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { randomUUID } from "node:crypto";
 
 // Prompt defaults live only with the open dialog. The shared prompt shows its
@@ -9,13 +11,18 @@ export class BrowserDialogDefaults {
     this.byTarget = new Map();
     this.dialogs = new Map();
     this.permissions = new Map();
+    this.passwordSaves = new Map();
     this.answering = new Set();
   }
 
   observe(message, targetId, documentId) {
+    if (message?.method === "Chariox.browserDisconnected") {
+      this.clear();
+      return;
+    }
     if (!targetId) return;
     if (message.method === "Page.javascriptDialogOpening") {
-      this.byTarget.delete(targetId);
+      this.delete(targetId);
       const { type, message: text, url } = message.params ?? {};
       if (!["alert", "confirm", "prompt", "beforeunload"].includes(type)) return;
       let origin = "null";
@@ -37,8 +44,7 @@ export class BrowserDialogDefaults {
       message.method === "Inspector.targetCrashed" ||
       (message.method === "Page.frameNavigated" && !message.params?.frame?.parentId)
     ) {
-      this.byTarget.delete(targetId);
-      this.dialogs.delete(targetId);
+      this.delete(targetId);
     }
   }
 
@@ -47,8 +53,24 @@ export class BrowserDialogDefaults {
     return entry?.documentId === documentId ? entry.text : undefined;
   }
 
-  pending() { return [...this.dialogs.values(), ...this.permissions.values()].map(dialog => ({ ...dialog })); }
-  current(targetId, dialogId, documentId) {
+  pending(currentDocumentForTarget) {
+    const saves = [...this.passwordSaves.values()].map(dialog => {
+      const currentDoc = typeof currentDocumentForTarget === "function"
+        ? currentDocumentForTarget(dialog.target_id)
+        : null;
+      return { ...dialog, ...(typeof currentDoc === "string" && currentDoc ? { document_id: currentDoc } : {}) };
+    });
+    return [...this.dialogs.values(), ...this.permissions.values(), ...saves].map(dialog => ({ ...dialog }));
+  }
+  current(targetId, dialogId, documentId, currentDocumentForTarget) {
+    const save = this.passwordSaves.get(dialogId);
+    if (save) {
+      if (save.target_id !== targetId) return false;
+      const currentDoc = typeof currentDocumentForTarget === "function"
+        ? currentDocumentForTarget(targetId)
+        : null;
+      return save.document_id === documentId || (typeof currentDoc === "string" && currentDoc === documentId);
+    }
     const dialog = this.permissions.get(dialogId) ?? this.dialogs.get(targetId);
     return dialog?.dialog_id === dialogId && dialog.target_id === targetId && dialog.document_id === documentId;
   }
@@ -58,6 +80,11 @@ export class BrowserDialogDefaults {
     return true;
   }
   release(dialogId) { this.answering.delete(dialogId); }
-  delete(targetId) { this.byTarget.delete(targetId); this.dialogs.delete(targetId); }
-  clear() { this.byTarget.clear(); this.dialogs.clear(); this.permissions.clear(); this.answering.clear(); }
+  delete(targetId) {
+    const prev = this.dialogs.get(targetId);
+    if (prev) this.answering.delete(prev.dialog_id);
+    this.byTarget.delete(targetId);
+    this.dialogs.delete(targetId);
+  }
+  clear() { this.byTarget.clear(); this.dialogs.clear(); this.permissions.clear(); this.passwordSaves.clear(); this.answering.clear(); }
 }

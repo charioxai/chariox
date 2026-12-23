@@ -169,6 +169,7 @@ fn claude_question_interaction(
         None,
         None,
     )
+    .with_card_type("Question")
 }
 
 /// The call's own input with the person's answers added, which is how Claude

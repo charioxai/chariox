@@ -12,7 +12,46 @@ import { decodeTerminalOutput, terminalOutputJson } from "./terminal-output-wire
 
 const RELAY_NONCE_LEN = 12
 const RELAY_TAG_LEN = 16
+const RELAY_PRIVATE_KEY_LEN = 32
 const RELAY_INFO = Buffer.from("chariox-relay-v1", "utf8")
+
+function requirePrivateKeyBuffer(privateKey: Buffer): Buffer {
+  if (!(privateKey instanceof Uint8Array) || privateKey.byteLength !== RELAY_PRIVATE_KEY_LEN) {
+    throw new Error("invalid relay private key")
+  }
+  return Buffer.from(privateKey)
+}
+
+function requireRelayPayload(payload: EncryptedRelayPayload): EncryptedRelayPayload {
+  if (
+    !payload || typeof payload !== "object" || Array.isArray(payload)
+    || typeof payload.sender_public_key !== "string" || !payload.sender_public_key
+    || typeof payload.nonce !== "string"
+    || typeof payload.ciphertext !== "string"
+  ) {
+    throw new Error("invalid relay payload")
+  }
+  return payload
+}
+
+export function padRelayPrivateKeyScalar(scalar: Uint8Array): Buffer {
+  if (!(scalar instanceof Uint8Array) || scalar.byteLength === 0 || scalar.byteLength > RELAY_PRIVATE_KEY_LEN) {
+    throw new Error("invalid relay private key")
+  }
+  const padded = Buffer.alloc(RELAY_PRIVATE_KEY_LEN)
+  padded.set(scalar, RELAY_PRIVATE_KEY_LEN - scalar.byteLength)
+  return padded
+}
+
+function fixedWidthGeneratedPrivateKey(ecdh: ReturnType<typeof createECDH>): Buffer {
+  // OpenSSL omits leading zero bytes from generated scalars; expose fixed-width 32-byte P-256 keys.
+  const scalar = ecdh.getPrivateKey()
+  try {
+    return padRelayPrivateKeyScalar(scalar)
+  } finally {
+    scalar.fill(0)
+  }
+}
 
 export function encryptRelayPayload(
   peerPublicKeyBase64: string,
@@ -20,7 +59,7 @@ export function encryptRelayPayload(
 ): { privateKey: Buffer; payload: EncryptedRelayPayload } {
   const ecdh = createECDH("prime256v1")
   const publicKey = ecdh.generateKeys()
-  const privateKey = ecdh.getPrivateKey()
+  const privateKey = fixedWidthGeneratedPrivateKey(ecdh)
   const sharedSecret = ecdh.computeSecret(Buffer.from(peerPublicKeyBase64, "base64"))
   const key = deriveRelayKey(sharedSecret)
   const nonce = randomBytes(RELAY_NONCE_LEN)
@@ -37,15 +76,17 @@ export function encryptRelayPayload(
 }
 
 export function decryptRelayPayload(privateKey: Buffer, payload: EncryptedRelayPayload): string {
+  const checkedKey = requirePrivateKeyBuffer(privateKey)
+  const checkedPayload = requireRelayPayload(payload)
   const ecdh = createECDH("prime256v1")
-  ecdh.setPrivateKey(privateKey)
-  const sharedSecret = ecdh.computeSecret(Buffer.from(payload.sender_public_key, "base64"))
+  ecdh.setPrivateKey(checkedKey)
+  const sharedSecret = ecdh.computeSecret(Buffer.from(checkedPayload.sender_public_key, "base64"))
   const key = deriveRelayKey(sharedSecret)
-  const nonce = Buffer.from(payload.nonce, "base64")
+  const nonce = Buffer.from(checkedPayload.nonce, "base64")
   if (nonce.length !== RELAY_NONCE_LEN) {
     throw new Error("invalid relay nonce")
   }
-  const ciphertext = Buffer.from(payload.ciphertext, "base64")
+  const ciphertext = Buffer.from(checkedPayload.ciphertext, "base64")
   if (ciphertext.length < RELAY_TAG_LEN) {
     throw new Error("invalid relay ciphertext")
   }
@@ -69,7 +110,7 @@ export class RelayClientIdentity {
   readonly #privateKey: Buffer
 
   constructor(privateKey: Buffer) {
-    this.#privateKey = Buffer.from(privateKey)
+    this.#privateKey = requirePrivateKeyBuffer(privateKey)
     this.publicKeyBase64 = relayPublicKeyFromPrivateKey(this.#privateKey)
     this.publicKeyThumbprint = relayPublicKeyThumbprint(this.publicKeyBase64)
   }
@@ -84,10 +125,11 @@ export class RelayClientIdentity {
   }
 
   decrypt(payload: EncryptedRelayPayload, expectedSenderPublicKey?: string): string {
-    if (expectedSenderPublicKey !== undefined && payload.sender_public_key !== expectedSenderPublicKey) {
+    const checked = requireRelayPayload(payload)
+    if (expectedSenderPublicKey !== undefined && checked.sender_public_key !== expectedSenderPublicKey) {
       throw new Error("relay sender identity mismatch")
     }
-    return decryptRelayPayload(this.#privateKey, payload)
+    return decryptRelayPayload(this.#privateKey, checked)
   }
 }
 
@@ -99,14 +141,14 @@ export function createRelayKeypair(): { privateKey: Buffer; publicKeyBase64: str
   const ecdh = createECDH("prime256v1")
   const publicKey = ecdh.generateKeys()
   return {
-    privateKey: ecdh.getPrivateKey(),
+    privateKey: fixedWidthGeneratedPrivateKey(ecdh),
     publicKeyBase64: publicKey.toString("base64"),
   }
 }
 
 export function relayPublicKeyFromPrivateKey(privateKey: Buffer): string {
   const ecdh = createECDH("prime256v1")
-  ecdh.setPrivateKey(privateKey)
+  ecdh.setPrivateKey(requirePrivateKeyBuffer(privateKey))
   return ecdh.getPublicKey().toString("base64")
 }
 

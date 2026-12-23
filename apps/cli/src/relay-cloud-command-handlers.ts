@@ -148,12 +148,12 @@ async function issueRelayCloudClientToken(deps: RelayCloudCommandHandlerDeps, cl
     deps.appendNotice("cloud is not linked. Run /cloud first.")
     return
   }
-  const targetDaemonAlias = cloudArgs[0]
-  if (!targetDaemonAlias) {
+  const targetDaemonAlias = cloudArgs[0]?.trim()
+  if (!targetDaemonAlias || cloudArgs.length > 2 || (cloudArgs.length === 2 && !cloudArgs[1]?.trim())) {
     deps.flashFooter("usage: /relay cloud client-token <target-daemon-alias> [session-id]", "error")
     return
   }
-  const sessionId = cloudArgs[1] ?? deps.sessionState().id ?? null
+  const sessionId = (cloudArgs.length === 2 ? cloudArgs[1]?.trim() : deps.sessionState().id) ?? null
   const issued = await deps.issueCloudClientRelayToken(profile, targetDaemonAlias, { sessionId })
   if (issued.profile && deps.saveCloudRelayProfile) {
     await deps.saveCloudRelayProfile(issued.profile)
@@ -166,13 +166,18 @@ async function issueRelayCloudClientToken(deps: RelayCloudCommandHandlerDeps, cl
       ...(issued.targetDaemonId ? [`target_daemon_id=${issued.targetDaemonId}`] : []),
       ...(issued.issuer ? [`issuer_endpoint=${issued.issuer.endpoint}`, `issuer_daemon_id=${issued.issuer.daemonId}`] : []),
       ...(sessionId ? [`session_id=${sessionId}`] : []),
-      "next=select the target kernel in the waiting room to attach with this CLI key",
+      "next=select the target kernel in the room list to attach with this CLI key",
     ].join("\n"),
   )
   deps.appendNotice(`cloud client token minted for ${targetDaemonAlias}`)
 }
 
 async function logoutRelayCloud(deps: RelayCloudCommandHandlerDeps, cloudArgs: string[]): Promise<void> {
+  const unknownFlag = cloudArgs.find((arg) => arg !== "--revoke-client" && arg !== "--revoke-machine")
+  if (unknownFlag !== undefined) {
+    deps.flashFooter("usage: /relay cloud logout|disable [--revoke-client] [--revoke-machine]", "error")
+    return
+  }
   const options = {
     revokeClient: cloudArgs.includes("--revoke-client"),
     revokeMachine: cloudArgs.includes("--revoke-machine"),

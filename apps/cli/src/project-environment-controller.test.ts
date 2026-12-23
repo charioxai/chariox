@@ -1251,7 +1251,7 @@ test("returning to a kernel shows its own Environment again", async () => {
   assert.ok(!h.text().includes("Mac B"), h.text())
 })
 
-// The Waiting Room opens a new connection each time it returns to a kernel; the kernel is the same.
+// The Room list opens a new connection each time it returns to a kernel; the kernel is the same.
 for (const kind of ["import", "draft", "check"] as const) {
   test(`${kind} on kernel A survives a switch to B and a return to A through a new connection, and Stop ends the original ID there`, async () => {
     const initial = environment({ exists: kind !== "draft" })

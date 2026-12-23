@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[test]
@@ -24,7 +26,7 @@ fn room_history_and_machine_resource_protocol_shapes() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "7f03f7dcd14d1263fc6f52bb00734edb9d59397b18607c5c3a73730ddf710cfc"
+        "5287619bb89048094920d526db41d86998e603007854fc9f8961efbb2ace9426"
     );
 }
 use sha2::{Digest, Sha256};
@@ -111,6 +113,7 @@ fn mp08_mp11_session_state_and_snapshot_hash_required_room_workflows() {
     let inventory = crate::runtime::projection::RoomWorkflowInventory::project(&room, "local");
     let state = LocalDaemonResponse::SessionState {
         room_workflows: inventory.clone(),
+        viewer_owns_room: true,
         session: room.clone(),
         agent_activity: std::collections::BTreeMap::new(),
         agent_activity_revision: 0,
@@ -142,7 +145,7 @@ fn mp08_mp11_session_state_and_snapshot_hash_required_room_workflows() {
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(serde_json::to_vec(&shape).unwrap())),
-        "628cb03a194b3ab41a12f55d462e9b4cef488981355582dd32c3c7acbb67fe8e"
+        "115f7a511d2606134804a8fd04d7662b3004afecbaff45ab02879e15c216f532"
     );
 }
 

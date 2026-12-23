@@ -387,6 +387,12 @@ export function createCliSessionLifecycleComposition(deps: CliSessionLifecycleCo
     renderer: deps.renderer,
     sleep: deps.sleep,
     exitProcess: (exitCode) => process.exit(exitCode),
+    onModeRestoreFailed: (step, error) => {
+      deps.appLogger?.warn("terminal mode restore failed during exit", {
+        step,
+        error: deps.formatError(error),
+      })
+    },
     onRendererDestroyFailed: (error) => {
       deps.appLogger?.warn("renderer destroy failed during exit", {
         error: deps.formatError(error),

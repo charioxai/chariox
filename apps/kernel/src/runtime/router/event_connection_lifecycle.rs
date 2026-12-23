@@ -343,47 +343,63 @@ impl CommandRouter {
         &self,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        let mut reconciliation = tokio::time::interval(AUTHORIZATION_RECONCILIATION_INTERVAL);
-        reconciliation.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let registry = self.runtime_state.event_connection_registry();
         loop {
             if *shutdown.borrow() {
                 return;
             }
-            tokio::select! {
-                _ = reconciliation.tick() => {
-                    let result = tokio::select! {
-                        result = self.reconcile_pending_event_connections() => result,
-                        changed = shutdown.changed() => {
-                            if changed.is_err() || *shutdown.borrow() {
-                                return;
-                            }
-                            continue;
-                        }
-                    };
-                    match result {
-                        Ok(summary) if summary.completed != 0 => {
-                            crate::logging::info_with_fields(
-                                "daemon.event_connection_reconciliation",
-                                "event connection authorization completed in background",
-                                serde_json::json!({
-                                    "completed_count": summary.completed,
-                                    "attempted_count": summary.attempted,
-                                }),
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            crate::logging::warn_with_fields(
-                                "daemon.event_connection_reconciliation",
-                                "event connection authorization registry reconciliation failed",
-                                serde_json::json!({"error": error.to_string()}),
-                            );
-                        }
-                    }
-                }
+            let notified = registry.authorization_notified();
+            tokio::pin!(notified);
+            let result = tokio::select! {
+                result = self.reconcile_pending_event_connections() => result,
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         return;
+                    }
+                    continue;
+                }
+            };
+            let idle = match result {
+                Ok(summary) => {
+                    if summary.completed != 0 {
+                        crate::logging::info_with_fields(
+                            "daemon.event_connection_reconciliation",
+                            "event connection authorization completed in background",
+                            serde_json::json!({
+                                "completed_count": summary.completed,
+                                "attempted_count": summary.attempted,
+                            }),
+                        );
+                    }
+                    summary.attempted == 0 && !registry.has_pending_authorizations()
+                }
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "daemon.event_connection_reconciliation",
+                        "event connection authorization registry reconciliation failed",
+                        serde_json::json!({"error": error.to_string()}),
+                    );
+                    false
+                }
+            };
+            if idle {
+                // Park indefinitely when no pending authorizations exist; start_authorization wakes immediately.
+                tokio::select! {
+                    _ = &mut notified => {}
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return;
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(AUTHORIZATION_RECONCILIATION_INTERVAL) => {}
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return;
+                        }
                     }
                 }
             }
@@ -393,7 +409,7 @@ impl CommandRouter {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadyRefreshCursor, READY_REFRESH_BATCH_SIZE};
+    use super::{Arc, Mutex, ReadyRefreshCursor, READY_REFRESH_BATCH_SIZE};
 
     #[test]
     fn fewer_ready_connections_than_a_batch_keep_their_order() {
@@ -420,5 +436,63 @@ mod tests {
         for _ in 0..3 {
             assert!(!cursor.next_batch(without_7.clone()).contains(&7));
         }
+    }
+
+    #[tokio::test]
+    async fn authorization_reconciler_wakes_immediately_when_authorization_starts() {
+        crate::test_support::isolated_env_test!();
+        let app = Arc::new(Mutex::new(
+            crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+                .expect("daemon bootstrap should succeed"),
+        ));
+        let router = super::CommandRouter::with_interactive_capacity_from_app(Arc::clone(&app), 16);
+        let runtime_state = router.runtime_state();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let captured = crate::logging::capture::start();
+        let task = tokio::spawn({
+            let router = router.clone();
+            async move {
+                router
+                    .run_event_connection_authorization_reconciler(shutdown_rx)
+                    .await;
+            }
+        });
+        // Let the reconciler complete its initial empty pass and park.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        runtime_state
+            .event_connection_registry()
+            .start_authorization(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "owner-1",
+                chariox_event_protocol::AegsAuthorizationFlow {
+                    generator_id: "dev.chariox.test".into(),
+                    connection_id: Some("conn-wake-test".into()),
+                    status: "pending".into(),
+                    authorization_url: Some("https://example.invalid/auth".into()),
+                    user_code: None,
+                    expires_at_ms: Some(crate::session::unix_epoch_ms() + 60_000),
+                },
+            )
+            .expect("start_authorization should succeed");
+        // Must wake and attempt reconciliation well below the 2 s polling interval.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        let mut observed = false;
+        while std::time::Instant::now() < deadline {
+            if captured
+                .records()
+                .iter()
+                .any(|line| line.contains("pending event connection authorization reconciliation"))
+            {
+                observed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let _ = shutdown_tx.send(true);
+        let _ = task.await;
+        assert!(
+            observed,
+            "event connection reconciler must wake immediately via Notify on start_authorization rather than waiting for the 2 s timer"
+        );
     }
 }

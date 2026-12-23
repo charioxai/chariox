@@ -890,3 +890,135 @@ test("row 11: kernels list --all, kernels unlink, and kernels undo-unlink route 
     await kernel.close()
   }
 })
+
+test("row 1486: exec --stdin streams chunks live before EOF and past 64 KiB instead of buffering", async () => {
+  const input = new PassThrough()
+  const received: Buffer[] = []
+  const stdoutChunks: Buffer[] = []
+  let resolveFirstWrite!: () => void
+  const firstWrite = new Promise<void>(resolve => { resolveFirstWrite = resolve })
+  let resolveStdinClosed!: () => void
+  const stdinClosed = new Promise<void>(resolve => { resolveStdinClosed = resolve })
+  let accepted = 0
+  let cursor = 0
+  const pendingOutput: { stream: "stdout"; data: Buffer }[] = []
+  let wakeRead: (() => void) | undefined
+
+  const kernel = await startFakeKernel((socket, frame) => {
+    assert.ok("RunCommand" in frame.request)
+    const command = frame.request.RunCommand as { target: unknown; operation: Record<string, unknown> }
+    assert.deepEqual(command.target, { kind: "kernel" })
+    const op = command.operation
+    const answer = (result: unknown) => replyWith(socket, frame, { response: { RunCommand: { result } } })
+    switch (op.operation) {
+      case "exec_open":
+        return answer({ result: "exec_opened", exec_id: "exec-stream-1486" })
+      case "exec_write": {
+        const bytes = Buffer.from(op.data_base64 as string, "base64")
+        assert.equal(op.offset, accepted)
+        accepted += bytes.length
+        received.push(bytes)
+        pendingOutput.push({ stream: "stdout", data: bytes })
+        if (received.length === 1) resolveFirstWrite()
+        wakeRead?.(); wakeRead = undefined
+        return answer({ result: "exec_input", next_offset: accepted })
+      }
+      case "exec_stdin_close":
+        assert.equal(op.offset, accepted)
+        resolveStdinClosed()
+        wakeRead?.(); wakeRead = undefined
+        return answer({ result: "exec_input", next_offset: accepted })
+      case "exec_read": {
+        const respond = (done: boolean) => {
+          const chunks = pendingOutput.splice(0).map(item => ({ cursor: ++cursor, stream: item.stream, data_base64: item.data.toString("base64") }))
+          answer({ result: "exec_output", output: { chunks, next_cursor: cursor, outcome: done ? { kind: "exited", code: 0 } : null } })
+        }
+        if (pendingOutput.length > 0) return respond(false)
+        void Promise.race([
+          stdinClosed.then(() => true),
+          new Promise<false>(resolve => { wakeRead = () => resolve(false) }),
+        ]).then(done => respond(done && pendingOutput.length === 0))
+        return
+      }
+      case "exec_close":
+        return answer({ result: "exec_closed" })
+      default:
+        assert.fail(`unexpected operation: ${String(op.operation)}`)
+    }
+  })
+
+  const stdinDesc = Object.getOwnPropertyDescriptor(process, "stdin")!
+  const savedOut = process.stdout.write.bind(process.stdout)
+  const savedErr = process.stderr.write.bind(process.stderr)
+  const savedCode = process.exitCode
+  const stderrChunks: string[] = []
+  Object.defineProperty(process, "stdin", { configurable: true, get: () => input })
+  process.stdout.write = ((chunk: string | Uint8Array, cb?: (err?: Error | null) => void) => {
+    stdoutChunks.push(Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(chunk))
+    if (typeof cb === "function") cb(null)
+    return true
+  }) as typeof process.stdout.write
+  process.stderr.write = ((chunk: string | Uint8Array) => { stderrChunks.push(String(chunk)); return true }) as typeof process.stderr.write
+
+  try {
+    process.exitCode = undefined
+    const running = runKernelsCommand(["exec", "--stdin", "--timeout", "5", "--socket", kernel.path, "--", "cat"])
+    const first = Buffer.from("chunk-1-before-eof\n")
+    input.write(first)
+    // Stdin is still open: exec_open and exec_write must arrive immediately without waiting for EOF.
+    const streamedBeforeEof = await Promise.race([
+      firstWrite.then(() => true),
+      new Promise<false>(resolve => setTimeout(() => resolve(false), 1000)),
+    ])
+    if (!streamedBeforeEof) input.end()
+    assert.equal(streamedBeforeEof, true, `exec --stdin buffered until EOF instead of streaming; stderr=${stderrChunks.join("")}`)
+    assert.deepEqual(Buffer.concat(received), first)
+
+    // Stream a second chunk larger than the old 64 KiB inline cap and then close stdin.
+    const large = Buffer.alloc(80 * 1024, 0x78)
+    input.end(large)
+    await running
+    assert.equal(process.exitCode, 0, `stderr: ${stderrChunks.join("")}`)
+    assert.equal(Buffer.concat(received).length, first.length + large.length)
+    assert.deepEqual(Buffer.concat(stdoutChunks), Buffer.concat([first, large]))
+  } finally {
+    Object.defineProperty(process, "stdin", stdinDesc)
+    process.stdout.write = savedOut
+    process.stderr.write = savedErr
+    process.exitCode = savedCode
+    input.destroy()
+    await kernel.close()
+  }
+})
+
+test("row 1486: exec --stdin exits cleanly and destroys open stdin when the remote command finishes early", async () => {
+  const input = new PassThrough()
+  const kernel = await startFakeKernel((socket, frame) => {
+    const command = frame.request.RunCommand as { operation: { operation: string } }
+    const op = command.operation.operation
+    const answer = (result: unknown) => replyWith(socket, frame, { response: { RunCommand: { result } } })
+    if (op === "exec_open") return answer({ result: "exec_opened", exec_id: "exec-early-1486" })
+    if (op === "exec_read") return answer({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: { kind: "exited", code: 0 } } })
+    if (op === "exec_close") return answer({ result: "exec_closed" })
+    answer({ result: "exec_input", next_offset: 0 })
+  })
+  const stdinDesc = Object.getOwnPropertyDescriptor(process, "stdin")!
+  const savedCode = process.exitCode
+  Object.defineProperty(process, "stdin", { configurable: true, get: () => input })
+  try {
+    process.exitCode = undefined
+    const finished = await Promise.race([
+      runKernelsCommand(["exec", "--stdin", "--timeout", "5", "--socket", kernel.path, "--", "true"]).then(() => true),
+      new Promise<false>(resolve => setTimeout(() => resolve(false), 1000)),
+    ])
+    if (!finished) input.end()
+    assert.equal(finished, true, "exec --stdin must not block waiting for stdin EOF when the remote command exits early")
+    assert.equal(process.exitCode, 0)
+    assert.equal(input.destroyed, true)
+  } finally {
+    Object.defineProperty(process, "stdin", stdinDesc)
+    process.exitCode = savedCode
+    input.destroy()
+    await kernel.close()
+  }
+})

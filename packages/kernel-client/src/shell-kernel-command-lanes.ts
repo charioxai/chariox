@@ -70,21 +70,40 @@ function commandLaneInspectionTarget(lane: CommandLaneIssue): string {
   }
 }
 
+function nonNegativeFiniteInt(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0
+}
+
 function summarizeCommandLanes(
   kind: CommandLaneKind,
   lanes: readonly { lane_id: string; queue_limit: number; queued_commands: number }[],
 ): CommandLaneKindSummary {
-  const saturatedLanes = lanes
-    .filter((lane) => lane.queue_limit > 0 && lane.queued_commands >= lane.queue_limit)
-    .map((lane) => ({
-      kind,
-      laneId: lane.lane_id,
-      queued: lane.queued_commands,
-      limit: lane.queue_limit,
-    }))
+  if (!Array.isArray(lanes)) {
+    return { lanes: 0, queued: 0, saturatedLanes: [] }
+  }
+  const saturatedLanes: CommandLaneIssue[] = []
+  let queuedTotal = 0
+  let validLanes = 0
+  for (const lane of lanes) {
+    if (!lane || typeof lane !== "object") {
+      continue
+    }
+    validLanes += 1
+    const limit = nonNegativeFiniteInt(lane.queue_limit)
+    const queued = nonNegativeFiniteInt(lane.queued_commands)
+    queuedTotal += queued
+    if (limit > 0 && queued >= limit) {
+      saturatedLanes.push({
+        kind,
+        laneId: typeof lane.lane_id === "string" ? lane.lane_id : "",
+        queued,
+        limit,
+      })
+    }
+  }
   return {
-    lanes: lanes.length,
-    queued: lanes.reduce((sum, lane) => sum + lane.queued_commands, 0),
+    lanes: validLanes,
+    queued: queuedTotal,
     saturatedLanes,
   }
 }

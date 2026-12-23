@@ -26,8 +26,11 @@ type DetachedKernelConnectControllerOptions = {
 export function createDetachedKernelConnectController(
   options: DetachedKernelConnectControllerOptions,
 ) {
+  let connectGeneration = 0
   const connect = async (isActive: () => boolean = () => true) => {
     if (!isActive()) return
+    const generation = ++connectGeneration
+    const stillActive = () => generation === connectGeneration && isActive()
     options.logInfo?.("connecting detached cli to configured kernel endpoint")
     options.flashFooter("connecting to kernel...", "info")
     const [catalog, commandCatalogs, configuredDefaults] = await Promise.all([
@@ -37,7 +40,7 @@ export function createDetachedKernelConnectController(
         ? options.getConfiguredProviderLaunchDefaults().catch(() => ({}))
         : Promise.resolve(undefined),
     ])
-    if (!isActive()) return
+    if (!stillActive()) return
     options.invalidateWaitingRoomInventory()
     options.setProviderCatalog(catalog)
     options.setProviderCommandCatalogs(commandCatalogs)
@@ -47,7 +50,7 @@ export function createDetachedKernelConnectController(
       options.applyLaunchDefaults?.(configuredDefaults)
     }
     await options.refreshWaitingRoomData()
-    if (isActive()) options.flashFooter("connected to kernel", "info")
+    if (stillActive()) options.flashFooter("connected to kernel", "info")
   }
 
   return { connect }

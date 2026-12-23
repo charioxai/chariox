@@ -48,3 +48,27 @@ test("/room terminal hands the screen to the terminal and takes it back on detac
   assert.equal(events[1], "resume")
   assert.match(events[2]!, /^info: Detached from terminal term-1; it keeps running/)
 })
+
+test("/room terminal rejects blank sessionId and drops stale list notice after Room switch", async () => {
+  const blank = harness({ sessionId: () => "   " })
+  await handleRoomTerminalSlash(blank.deps, ["list"])
+  assert.deepEqual(blank.events, ["error: Attach to a Room session to use its terminals"])
+  assert.equal(blank.kernel.requests.length, 0)
+
+  let activeRoom = "room-1"
+  let releaseList!: () => void
+  const gate = new Promise<void>((resolve) => { releaseList = resolve })
+  const base = harness()
+  const switched = harness({
+    sessionId: () => activeRoom,
+    send: async (request) => {
+      await gate
+      return base.kernel.send(request)
+    },
+  })
+  const pending = handleRoomTerminalSlash(switched.deps, ["list"])
+  activeRoom = "room-2"
+  releaseList()
+  await pending
+  assert.deepEqual(switched.events, [])
+})

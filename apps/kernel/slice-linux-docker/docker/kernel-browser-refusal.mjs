@@ -10,19 +10,24 @@ export class UserDomainRefusal extends Error {
   }
 }
 // Region capture failures the person can act on. Not policy refusals: the code and text reach the viewer as written.
-const captureMessages = {
-  view_resized: 'The page view changed size; select the region again',
-};
+const captureMessages = new Map([
+  ['view_resized', 'The page view changed size; select the region again'],
+]);
 export class CaptureRefusal extends Error {
   constructor(reason) {
-    super(captureMessages[reason]);
+    const text = captureMessages.get(reason);
+    if (!text) throw new TypeError('Unknown capture refusal reason');
+    super(text);
     this.code = 'capture_' + reason;
   }
 }
 // MP-08/MP-10/MP-11: a fixed, pre-dispatch coordinate refusal an agent can act on.
 export class PointerOutsideViewport extends Error {
   constructor(viewport) {
-    const size = viewport ? ` ${viewport.css_width}x${viewport.css_height}` : '';
+    const hasDims = viewport
+      && typeof viewport.css_width === 'number' && Number.isFinite(viewport.css_width)
+      && typeof viewport.css_height === 'number' && Number.isFinite(viewport.css_height);
+    const size = hasDims ? ` ${viewport.css_width}x${viewport.css_height}` : '';
     super(`MD-2: pointer outside viewport; x/y are CSS pixels inside this tab's page${size} (screenshot pixels / device_scale_factor)`);
   }
 }
@@ -91,7 +96,15 @@ const transientTargetGonePattern =
 // True when a tab-groups extension or Browser.getWindowForTarget failure comes from a
 // transient service-worker reload or closed-tab race rather than cancellation, browser disconnect, or a bug.
 export function isTransientTabGroupsError(error, { stale = false, connection = null } = {}) {
-  if (!error || error instanceof UserDomainRefusal || isProgramError(error)) return false;
+  if (
+    !error
+    || error instanceof UserDomainRefusal
+    || error instanceof AgentToolRefusal
+    || error instanceof ResizeRefusal
+    || error instanceof CaptureRefusal
+    || error instanceof PointerOutsideViewport
+    || isProgramError(error)
+  ) return false;
   if (error.code === 'browser_action_cancelled' || error.code === 'browser_cdp_disconnected') return false;
   if (connection?.isOpen?.() === false) return false;
   if (error.code === 'browser_target_not_found') return true;

@@ -154,3 +154,37 @@ test('row-1362 display-hardware.jsonl stays bounded and rotates across restarts'
   assert(latest.at(-1).diagnostic.startsWith('gpu_probe_79_'),'newest hardware diagnostic must be retained');
  }finally{if(old===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_TIMING;else process.env.CHARIOX_BROWSER_DISPLAY_TIMING=old;rmSync(root,{recursive:true,force:true})}
 });
+
+test('row-1449 batched timing flushes within small maxBytes caps and timing.event guards fields', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'chariox-r1449-timing-')), old = process.env.CHARIOX_BROWSER_DISPLAY_TIMING;
+  const file = path.join(root, 'display-timing.jsonl'), backup = path.join(root, 'display-timing.jsonl.1');
+  const totalBytes = () => (existsSync(file) ? statSync(file).size : 0) + (existsSync(backup) ? statSync(backup).size : 0);
+  try {
+    process.env.CHARIOX_BROWSER_DISPLAY_TIMING = '1';
+    const cap = 2048;
+    const timing = displayTiming(root, { maxBytes: cap });
+    // Emit 60 records without manual per-record flush(): batching must flush before exceeding cap/2 instead of dropping the batch.
+    for (let i = 0; i < 60; i++) timing('batched_stage', i, i + 1);
+    timing.flush();
+    assert(existsSync(file), 'batched records under small maxBytes cap must not be dropped');
+    assert(totalBytes() <= cap, `total bytes ${totalBytes()} must stay <= ${cap}`);
+    const rows = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(rows.at(-1).started_ms, 59);
+
+    // timing.event must never throw on missing fields and must not allow fields to overwrite stage or timing keys.
+    assert.doesNotThrow(() => timing.event('empty_event'));
+    assert.doesNotThrow(() => timing.batch(null));
+    timing.event('protected_stage', { at: 10, stage: 999, started_ms: -1, ended_ms: -1, duration_ms: -1, seq: 42 });
+    timing.flush();
+    const after = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+    const ev = after.at(-1);
+    assert.equal(ev.stage, 'protected_stage');
+    assert.equal(ev.started_ms, 10);
+    assert.equal(ev.seq, 42);
+    assert(ev.ended_ms >= 10 && ev.duration_ms === ev.ended_ms - ev.started_ms);
+  } finally {
+    if (old === undefined) delete process.env.CHARIOX_BROWSER_DISPLAY_TIMING;
+    else process.env.CHARIOX_BROWSER_DISPLAY_TIMING = old;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

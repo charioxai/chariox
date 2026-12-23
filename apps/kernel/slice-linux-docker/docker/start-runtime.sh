@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 set -Eeuo pipefail
 
 ROOT="${CHARIOX_SLICE_ROOT:-/opt/chariox-slice}"
@@ -46,12 +49,6 @@ mkdir -p "$BROWSER_DOWNLOAD_DIR"
 mkdir -p "$KERNEL_HOME" /tmp/chariox-slice-state
 mkdir -p "$KERNEL_HOME/daemon"
 install -d -m 0700 "$PROVIDER_HOME" "$PRIVATE_RUNTIME_ROOT"
-# MP-08/MP-10/MP-11: download Cisco's binary at installation, outside the
-# source kit/image. A warm restart verifies and reuses the kernel-owned cache.
-if [[ "${CHARIOX_SLICE_DISPLAY_MODE:-}" == "headed" && -z "${CHARIOX_BROWSER_DISPLAY_OPENH264:-}" ]]; then
-  CHARIOX_BROWSER_DISPLAY_OPENH264="$(python3 "$ROOT/install-display-codec.py" --root "$PRIVATE_RUNTIME_ROOT/display-codecs")"
-  export CHARIOX_BROWSER_DISPLAY_OPENH264
-fi
 # A protected layout captures /home/slice, which must never hold provider state.
 # Every managed run also binds the shared provider HOME, so default accounts kept
 # there would be readable by runs that select another account. Keep them in the
@@ -120,6 +117,11 @@ screen -L -Logfile "$PROVIDER_BRIDGE_LOG" -dmS chariox-slice-provider-bridge env
   CHARIOX_SLICE_PROVIDER_BRIDGE_PORT_RANGES="$CODEX_PORT_RANGE,$OPENCODE_PORT_RANGE" \
   CHARIOX_SLICE_PROVIDER_BRIDGE_READY_FILE="$PROVIDER_BRIDGE_READY_FILE" \
   python3 "$ROOT/runtime-process-owner.py" run --record "$PRIVATE_RUNTIME_ROOT/bridge-owner.json" -- node "$ROOT/provider-port-bridge.mjs"
+# screen -dmS returns before its session is listed, so an unlisted session is not yet an exited bridge.
+if ! wait_for_screen_session chariox-slice-provider-bridge "provider bridge"; then
+  cat "$PROVIDER_BRIDGE_LOG" >&2 || true
+  exit 1
+fi
 for attempt in $(seq 1 40); do
   if [[ -s "$PROVIDER_BRIDGE_READY_FILE" ]]; then
     break

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Prompt activity, transcript, terminal fan-out, history, and workspace-claim side effects.
 //!
 //! Prompt lifecycle state transitions stay in `prompt`; this module owns the observable side
@@ -1385,8 +1387,6 @@ impl KernelRuntimeOwnedState {
                     .with_phase(crate::app::ActiveTurnPhase::AwaitingFirstOutput),
                 )
             });
-        // Preserve already-observed tools if note_prompt_started runs after the provider
-        // already began emitting tool updates for this exact same prompt (e.g. PTY/native hook ack).
         let incoming_prompt_id = active_turn
             .as_ref()
             .map(|incoming| incoming.prompt_id.as_str());
@@ -1401,38 +1401,26 @@ impl KernelRuntimeOwnedState {
         });
         {
             let mut prompt_activity = self.prompt_activity.write();
-            let same_turn = same_active_turn
-                || incoming_prompt_id.is_some()
-                    && prompt_activity
-                        .get(provider_run_id)
-                        .and_then(|existing| existing.prompt_id.as_deref())
-                        == incoming_prompt_id;
-            let preserved = if same_turn {
-                prompt_activity.get(provider_run_id).map(|existing| {
-                    (
-                        existing.active_tools.clone(),
-                        existing.active_tool_started_at_ms.clone(),
-                        existing.active_background_tools.clone(),
-                    )
-                })
-            } else {
-                None
-            };
-            let (active_tools, active_tool_started_at_ms, active_background_tools) =
-                preserved.unwrap_or_default();
-            prompt_activity.insert(
-                provider_run_id.to_string(),
-                crate::app::ActivePromptState {
-                    prompt_id: incoming_prompt_id.map(str::to_owned),
-                    last_output_at: None,
-                    saw_response_content: false,
-                    completion_recorded: false,
-                    settlement_requested: false,
-                    active_tools,
-                    active_tool_started_at_ms,
-                    active_background_tools,
-                },
-            );
+            let activity = prompt_activity
+                .entry(provider_run_id.to_owned())
+                .or_default();
+            // The PTY reader can deliver a response between worker admission
+            // and the write acknowledgement. Starting the same prompt again
+            // must not erase that response or restart its quiet window.
+            let same_prompt =
+                incoming_prompt_id.is_some() && activity.prompt_id.as_deref() == incoming_prompt_id;
+            if !same_prompt {
+                if same_active_turn {
+                    // Early tool updates can precede their prompt association.
+                    activity.last_output_at = None;
+                    activity.saw_response_content = false;
+                } else {
+                    *activity = Default::default();
+                }
+                activity.prompt_id = incoming_prompt_id.map(str::to_owned);
+            }
+            activity.completion_recorded = false;
+            activity.settlement_requested = false;
         }
         if let Some(turn) = active_turn {
             if let Err(error) =
@@ -1667,10 +1655,28 @@ impl KernelRuntimeOwnedState {
         workflow_run_id: &str,
         workflow_node_run_id: &str,
     ) -> Result<(), DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        self.acquire_workflow_node_workspace_claim_in(
+            &session,
+            claim_id,
+            agent_id,
+            workflow_run_id,
+            workflow_node_run_id,
+        )
+    }
+
+    /// Reads no session itself: queue promotion calls it while it holds the prompt state.
+    fn acquire_workflow_node_workspace_claim_in(
+        &self,
+        session: &crate::session::RuntimeSession,
+        claim_id: &str,
+        agent_id: &str,
+        workflow_run_id: &str,
+        workflow_node_run_id: &str,
+    ) -> Result<(), DaemonError> {
         if self.prompt_workspace_claims.contains(claim_id) {
             return Ok(());
         }
-        let session = self.session_store.get_session(session_id)?;
         let agent = self.agent_store.get_agent(agent_id)?;
         let workspace_id = session.workspace_id().to_string();
         let worktree_id = agent
@@ -1680,7 +1686,7 @@ impl KernelRuntimeOwnedState {
         let claim = self.workspace_coordinator.acquire_worktree_write_claim(
             workspace_id,
             worktree_id,
-            session_id,
+            session.id(),
             Some(format!("{workflow_run_id}:{workflow_node_run_id}")),
             "workflow_node_dispatch",
         )?;
@@ -1691,7 +1697,7 @@ impl KernelRuntimeOwnedState {
 
     pub(super) fn ensure_workflow_prompt_workspace_claim(
         &self,
-        session_id: &str,
+        session: &crate::session::RuntimeSession,
         prompt: &crate::session::PromptQueueItem,
     ) -> Result<Option<bool>, DaemonError> {
         let (Some(workflow_run_id), Some(workflow_node_run_id)) =
@@ -1700,20 +1706,20 @@ impl KernelRuntimeOwnedState {
             return Ok(None);
         };
         let claim_id =
-            self.workflow_dispatch_claim_id(session_id, workflow_run_id, workflow_node_run_id);
+            self.workflow_dispatch_claim_id(session.id(), workflow_run_id, workflow_node_run_id);
         // The launch path keys the same node's claim by provider run, not by node.
         let owner = format!("{workflow_run_id}:{workflow_node_run_id}");
         if self.prompt_workspace_claims.contains(&claim_id)
             || self.prompt_workspace_claims.any_matching(|claim| {
-                claim.session_id == session_id
+                claim.session_id == session.id()
                     && claim.attachment_id.as_deref() == Some(owner.as_str())
                     && claim.operation == "workflow_node_dispatch"
             })
         {
             return Ok(Some(false));
         }
-        self.acquire_workflow_node_workspace_claim(
-            session_id,
+        self.acquire_workflow_node_workspace_claim_in(
+            session,
             &claim_id,
             prompt.target_agent_id(),
             workflow_run_id,

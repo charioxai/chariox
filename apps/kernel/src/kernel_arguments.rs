@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Argument admission runs before logging, identity, broker or runtime setup.
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -10,6 +12,8 @@ pub enum Command {
     ProtocolVersion,
     HandoverFormat,
     CheckState(Option<PathBuf>),
+    ExportDirectIdentity(PathBuf),
+    ApproveDirectPeer(PathBuf),
     PrepareProtectedSliceIdentity(u16),
     OwnerManagedEnroll,
     OwnerManagedReady,
@@ -26,6 +30,8 @@ CHARIOX_KERNEL_HOST, CHARIOX_KERNEL_PORT and the Chariox configuration.
   --source-commit                       Print the commit this binary was built from and exit
   --print-local-daemon-protocol-version  Print the shared protocol version and exit
   --check-state [--home DIR]            Check startup state replay without starting the kernel
+  --export-direct-identity FILE         Save this machine’s public pairing identity in a new file
+  --approve-direct-peer FILE            Approve a trusted machine from its public identity file
   --handover-format                     Print the hot-reload handover format and exit
   --prepare-protected-slice-identity PORT
                                         Prepare a protected slice identity";
@@ -44,6 +50,15 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
         ("--source-commit", 1) => Ok(Command::SourceCommit),
         ("--print-local-daemon-protocol-version", 1) => Ok(Command::ProtocolVersion),
         ("--handover-format", 1) => Ok(Command::HandoverFormat),
+        ("--export-direct-identity", 2) if !args[1].is_empty() => {
+            Ok(Command::ExportDirectIdentity(PathBuf::from(&args[1])))
+        }
+        ("--approve-direct-peer", 2) if !args[1].is_empty() => {
+            Ok(Command::ApproveDirectPeer(PathBuf::from(&args[1])))
+        }
+        ("--export-direct-identity" | "--approve-direct-peer", _) => {
+            Err(format!("{first} requires exactly one file path"))
+        }
         ("--check-state", 1) => Ok(Command::CheckState(None)),
         ("--check-state", 3) if args[1] == "--home" && !args[2].is_empty() => {
             Ok(Command::CheckState(Some(PathBuf::from(&args[2]))))
@@ -108,6 +123,16 @@ mod tests {
                 parse(vec!["--owner-managed-device-enroll-stdin".into()]),
                 Ok(Command::OwnerManagedDeviceEnroll)
             ));
+        }
+    }
+
+    #[test]
+    fn direct_signal_pairing_commands_require_one_path() {
+        for flag in ["--export-direct-identity", "--approve-direct-peer"] {
+            assert!(parse(vec![flag.into(), "public.json".into()]).is_ok());
+            assert!(parse(vec![flag.into()]).is_err());
+            assert!(parse(vec![flag.into(), "".into()]).is_err());
+            assert!(parse(vec![flag.into(), "a".into(), "b".into()]).is_err());
         }
     }
 

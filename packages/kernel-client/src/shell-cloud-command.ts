@@ -52,8 +52,12 @@ export async function executeCloudCommand(
       return { ok: false, message: "usage: cloud invite create [max-uses|--max-uses n] [--level private|transparent|full]" }
     }
     const maxUsesIndex = args.findIndex((value) => value === "--max-uses")
-    const maxUses = parsePositiveInt(maxUsesIndex >= 0 ? args[maxUsesIndex + 1] : args[0]) ?? 1
-    if (!Number.isFinite(maxUses) || maxUses <= 0) {
+    const hasPositionalMaxUses = maxUsesIndex < 0 && args[0] !== undefined && !args[0].startsWith("--")
+    const rawMaxUses = maxUsesIndex >= 0 ? args[maxUsesIndex + 1] : (hasPositionalMaxUses ? args[0] : undefined)
+    const maxUses = maxUsesIndex >= 0 || hasPositionalMaxUses
+      ? parsePositiveInt(rawMaxUses)
+      : 1
+    if (maxUses === null || !Number.isFinite(maxUses) || maxUses <= 0) {
       return { ok: false, message: "usage: cloud invite create [max-uses|--max-uses n] [--level private|transparent|full]" }
     }
     const localResponse = await deps.client.send(createSessionInviteRequest(context.sessionId, null, maxUses, collaborationLevel))
@@ -139,22 +143,22 @@ export async function executeCloudCommand(
   return { ok: false, message: "usage: cloud invite create|accept | cloud members | cloud collaborators | cloud status" }
 }
 
-function parsePositiveInt(value: string | undefined): number | null | undefined {
-  if (value === undefined) return undefined
-  const parsed = Number.parseInt(value, 10)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+function parsePositiveInt(value: string | undefined): number | null {
+  if (typeof value !== "string" || !/^[1-9][0-9]*$/.test(value)) return null
+  const parsed = Number(value)
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : null
 }
 
 export function parseCollaborationLevel(args: readonly string[]): CollaborationLevel | null {
   const levelIndex = args.findIndex((value) => value === "--level")
-  const raw = levelIndex >= 0 ? args[levelIndex + 1] : undefined
-  if (raw === undefined) return "private"
+  if (levelIndex < 0) return "private"
+  const raw = args[levelIndex + 1]
   if (raw === "private" || raw === "transparent" || raw === "full") return raw
   return null
 }
 
 function expectVariant<T>(response: Record<string, unknown>, variant: string): T {
-  if (!(variant in response)) {
+  if (!response || typeof response !== "object" || Array.isArray(response) || !Object.hasOwn(response, variant)) {
     throw new Error(`unexpected response variant: expected ${variant}`)
   }
   return response[variant] as T

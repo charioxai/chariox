@@ -41,7 +41,7 @@ export function formatGrepTranscriptUpdate(update: ToolTranscriptUpdate) {
 }
 
 function readGrepInput(input: unknown) {
-  if (!input || typeof input !== "object") {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
     return null
   }
 
@@ -80,7 +80,9 @@ function parseGrepOutput(output: string, input: { path?: string; include?: strin
     }
     if (!line.startsWith("  ") && line.endsWith(":")) {
       currentFile = line.slice(0, -1)
-      files.set(currentFile, [])
+      if (!files.has(currentFile)) {
+        files.set(currentFile, [])
+      }
       continue
     }
     if (currentFile) {
@@ -93,7 +95,9 @@ function parseGrepOutput(output: string, input: { path?: string; include?: strin
   }
 
   const entries = [...files.entries()]
-  const totalMatches = matchCount > 0 ? matchCount : entries.reduce((sum, [, fileLines]) => sum + fileLines.length, 0)
+  const totalMatches = Number.isSafeInteger(matchCount) && matchCount > 0
+    ? matchCount
+    : entries.reduce((sum, [, fileLines]) => sum + fileLines.length, 0)
   const summary = entries.length === 1
     ? ` in ${displayGrepPath(entries[0]![0], input.path)} (${totalMatches} matches)`
     : ` (${totalMatches} matches in ${entries.length} files)`

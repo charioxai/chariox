@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Who answers for a workflow, how a run stands and the requests that change them are part of the client wire.
 use crate::local::LocalDaemonRequest;
 use crate::session::{WorkflowResponsible, WorkflowRunOutcome};
@@ -10,7 +12,7 @@ fn workflow_responsible_run_outcome_and_requests_are_bound_to_protocol1011() {
     let bytes = include_bytes!("workflow-responsible-1011.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "bb3fe4823f3c29aafc5f03cf339460b523a59286c48cb7f0401d1ab09cbf840e"
+        "d5155aeb648ef901587131bd33bdc5064056bdbafa8176ff872a67fc0ed8e077"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(

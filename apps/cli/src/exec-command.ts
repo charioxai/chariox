@@ -69,10 +69,32 @@ function recoveryRead<T>(pending: Promise<T>, remaining: number, failure: unknow
   })
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function ownRecord(value: unknown, key: string): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value) || !Object.hasOwn(value, key)) return undefined
+  const child = value[key]
+  return isPlainRecord(child) ? child : undefined
+}
+
 /** One command, concurrent bounded pipes, and no replay of an uncertain start. */
 export async function runExec(options: ExecOptions, send: SendRequest, io: ExecIo): Promise<number> {
-  if ((options.session && options.workspace) || options.command.length === 0 || (options.hostAgent && !options.session)
-    || ((options.directory !== undefined || options.stdinFile !== undefined) && Boolean(options.session || options.workspace))) {
+  const blankOptional = (value: string | undefined) => value !== undefined && !value.trim()
+  if (
+    (options.session && options.workspace)
+    || options.command.length === 0
+    || !options.command[0]?.trim()
+    || (options.hostAgent && !options.session)
+    || ((options.directory !== undefined || options.stdinFile !== undefined) && Boolean(options.session || options.workspace))
+    || blankOptional(options.session)
+    || blankOptional(options.workspace)
+    || blankOptional(options.hostAgent)
+    || blankOptional(options.directory)
+    || blankOptional(options.stdinFile)
+    || (options.timeoutSeconds !== undefined && (!Number.isFinite(options.timeoutSeconds) || options.timeoutSeconds <= 0))
+  ) {
     throw new CommandFailure("usage", "Usage: chariox exec [--kernel NAME] [--session ROOM [--host-agent AGENT] | --workspace PATH] [--timeout SECONDS] -- argv...")
   }
   const target: CommandTarget = options.session
@@ -80,14 +102,19 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
       ? { kind: "agent_slice", session_id: options.session, agent_id: options.hostAgent }
       : { kind: "room_workspace", session_id: options.session }
     : { kind: "kernel" }
-  const request = async (operation: RunCommandOperation) => {
+  const request = async (operation: RunCommandOperation): Promise<RunCommandResult> => {
     const body = runCommandRequest(target, operation)
     try {
       const response = await withProtocolMinimum(() => send(body), {
         capability: "Command execution", requestVariant: "RunCommand",
         minimumProtocolVersion: runCommandMinimumProtocolVersion,
-      }) as Reply
-      return response.RunCommand.result
+      })
+      const runCommand = ownRecord(response, "RunCommand")
+      const result = ownRecord(runCommand, "result")
+      if (!result || !Object.hasOwn(result, "result") || typeof result.result !== "string") {
+        throw new CommandFailure("kernel_error", "kernel returned an unexpected RunCommand response")
+      }
+      return result as unknown as RunCommandResult
     } catch (error) {
       if (error instanceof KernelProtocolMinimumError) throw new CommandFailure("kernel_incompatible", error.message)
       const failure = failureOf(error)
@@ -247,7 +274,10 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
       for (;;) {
         const response = await readOutput(1000)
         if (response.result !== "exec_output") throw new Error("kernel returned no exec output")
-        const output = response.output
+        const output = ownRecord(response, "output") as (Extract<RunCommandResult, { result: "exec_output" }>["output"]) | undefined
+        if (!output || !Object.hasOwn(output, "chunks") || !Array.isArray(output.chunks) || typeof output.next_cursor !== "number" || !Number.isSafeInteger(output.next_cursor)) {
+          throw new Error("kernel returned malformed exec output")
+        }
         const consumed = new AbortController()
         const renewing = (async () => {
           while (!consumed.signal.aborted) {

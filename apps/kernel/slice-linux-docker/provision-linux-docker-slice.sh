@@ -1,4 +1,7 @@
 #!/bin/bash -p
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 set -Eeuo pipefail
 
 # MP-08/MP-11: image production and slice execution use one configured engine.
@@ -1050,10 +1053,12 @@ refresh_saved_state_runtime() {
 probe_provider_sandbox_compatibility() {
   [[ "$SLICE_ALLOW_PROVIDER_SANDBOX_COMPATIBILITY" == "1" ]] || return 0
   log "probing nested provider sandbox compatibility"
-  if ! run_with_timeout 30 docker exec -u slice "$SLICE_NAME" \
+  local probe_status=0
+  # No --die-with-parent: docker exec's own starter is the first parent. When it exits just after
+  # bwrap armed that option, the kernel kills bwrap without a word and a good slice fails to start.
+  run_with_timeout 30 docker exec -u slice "$SLICE_NAME" \
     setpriv --no-new-privs \
     bwrap \
-      --die-with-parent \
       --new-session \
       --unshare-user \
       --disable-userns \
@@ -1062,8 +1067,13 @@ probe_provider_sandbox_compatibility() {
       --ro-bind / / \
       --proc /proc \
       --dev /dev \
-      -- /bin/true; then
-    fail "provider sandbox compatibility probe failed; the selected Docker security boundary cannot create the Bubblewrap namespace required by provider sandboxes. On restricted Ubuntu hosts, load chariox-slice-provider.apparmor and select it with CHARIOX_SLICE_APPARMOR_PROFILE"
+      -- /bin/true || probe_status=$?
+  if [[ "$probe_status" -eq 124 ]]; then
+    fail "provider sandbox compatibility probe failed: it did not finish within 30 seconds; Docker or this machine is too busy, start the slice again"
+  elif [[ "$probe_status" -gt 128 ]]; then
+    fail "provider sandbox compatibility probe failed: it was stopped by signal $((probe_status - 128)) before it finished; start the slice again"
+  elif [[ "$probe_status" -ne 0 ]]; then
+    fail "provider sandbox compatibility probe failed with status $probe_status; the selected Docker security boundary cannot create the Bubblewrap namespace required by provider sandboxes. On restricted Ubuntu hosts, load chariox-slice-provider.apparmor and select it with CHARIOX_SLICE_APPARMOR_PROFILE"
   fi
   log "provider sandbox compatibility probe passed"
 }
@@ -1404,7 +1414,7 @@ start_slice_services() {
 ensure_auth_target_container() {
   require_docker
   if ! container_exists; then
-    fail "container $SLICE_NAME does not exist"
+    fail "slice container $SLICE_NAME does not exist; start the slice before importing or removing provider auth"
   fi
   apply_container_process_limit
   verify_container_nofile_limit
