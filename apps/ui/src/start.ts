@@ -4,6 +4,32 @@ import { isLocalUiBootCandidate } from "@chariox/ui-web-platform/local-ui-boot"
 import { connectLocalUi } from "@chariox/ui-web-platform/local-ui-session"
 import { isFailedLoad, mayReloadForScreens, startLoadFailedEvent } from "./start-reload.js"
 
+/** Maximum time to wait for optional on-demand device screens (call screen, keyboard, SIM sheet) before starting the shell. */
+export const onDemandScreensTimeoutMs = 10_000
+
+export type OnDemandScreensOutcome =
+  | null
+  | { readonly error: unknown }
+  | { readonly timedOut: true }
+
+/** Waits for optional on-demand device screens up to `timeoutMs` so a hanging chunk never traps the opening screen. */
+export async function waitForOnDemandScreens(
+  onDemand: Promise<null | { readonly error: unknown }> | null | undefined,
+  view: Pick<Window, "setTimeout" | "clearTimeout"> = globalThis as unknown as Window,
+  timeoutMs = onDemandScreensTimeoutMs,
+): Promise<OnDemandScreensOutcome> {
+  if (!onDemand) return null
+  let timer: number | undefined
+  const timeout = new Promise<{ readonly timedOut: true }>(resolve => {
+    timer = view.setTimeout(() => resolve({ timedOut: true }), timeoutMs)
+  })
+  try {
+    return await Promise.race([onDemand, timeout])
+  } finally {
+    if (timer !== undefined) view.clearTimeout(timer)
+  }
+}
+
 export async function startTerminalOs(document: Document, onFailure = showTerminalStartupFailure): Promise<void> {
   const local = isLocalUiBootCandidate(document.location, document.documentElement)
   try {
@@ -16,10 +42,14 @@ export async function startTerminalOs(document: Document, onFailure = showTermin
     const screens = local ? import("./device-screens.js") : null
     const onDemand = screens?.then(part => part.loadScreensOnDemand(phone)).then(() => null, (error: unknown) => ({ error }))
     const [{ mount }] = await Promise.all([import("./mount.js"), screens?.then(part => part.loadScreensOfEveryStart(phone))])
-    const lost = await onDemand
+    const lost = await waitForOnDemandScreens(onDemand, document.defaultView ?? (globalThis as unknown as Window))
     if (lost) {
-      if (isFailedLoad(lost.error) && mayReloadForScreens(document.defaultView!)) { askForReload(document); return }
-      console.error("[ui] started without a part it draws on demand (call screen, keyboard, SIM sheet): the code did not load", lost.error)
+      if ("timedOut" in lost) {
+        console.error("[ui] started without waiting for a part it draws on demand (call screen, keyboard, SIM sheet): still loading after 10 s")
+      } else {
+        if (isFailedLoad(lost.error) && mayReloadForScreens(document.defaultView!)) { askForReload(document); return }
+        console.error("[ui] started without a part it draws on demand (call screen, keyboard, SIM sheet): the code did not load", lost.error)
+      }
     }
     await mount(document, connection)
   } catch (error) {

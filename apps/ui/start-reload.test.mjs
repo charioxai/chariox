@@ -189,6 +189,19 @@ test("a device's own page starts without a part it draws on demand after five re
   }))
 })
 
+test("row 1709: a phone's page starts after the on-demand wait limit when an on-demand part hangs in loading", async t => {
+  await Promise.all([[callScreen, phonePage], [keyboard, phonePage], [simSheet, phonePage], [lockScreen, devicePage]].map(async ([part, path]) => {
+    assert.ok(part, path)
+    const { page, loads, logs, started } = await open(t, file => file === part ? 120_000 : undefined, path, hurry)
+    await started()
+    assert.equal(loads.length, 1, "hanging on-demand part starts the shell without reloading")
+    await quiet(page)
+    assert.equal(loads.length, 1)
+    assert.equal(logs.filter(line => line.includes("started without waiting for a part")).length, 1)
+    assert.ok(await page.evaluate(() => document.querySelector("[data-terminal-os]")?.childElementCount) > 0, "the page is empty")
+  }))
+})
+
 test("a phone's page does not start without its lock screen, however often that fails", async t => {
   assert.ok(lockScreen)
   const { loads, logs, started, page } = await open(t, (file, load) => file === lockScreen && load < 7 ? "abort" : undefined, phonePage, hurry)
