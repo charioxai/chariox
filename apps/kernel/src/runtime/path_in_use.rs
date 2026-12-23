@@ -143,10 +143,10 @@ fn process_uses_path(proc_dir: &Path, target: &Path) -> bool {
             }
         }
     }
-    if let Ok(maps) = std::fs::read_to_string(proc_dir.join("maps")) {
-        for line in maps.lines() {
+    if let Ok(maps) = std::fs::read(proc_dir.join("maps")) {
+        for line in maps.split(|byte| *byte == b'\n') {
             if let Some(mapped) = parse_maps_pathname(line) {
-                if candidate_matches_target(Path::new(mapped), target) {
+                if candidate_matches_target(&mapped, target) {
                     return true;
                 }
             }
@@ -176,20 +176,15 @@ fn candidate_matches_target(candidate: &Path, target: &Path) -> bool {
 
 /// Extracts the file pathname (field 6 onward, preserving spaces) from a `/proc/<pid>/maps` line.
 #[cfg(any(target_os = "linux", test))]
-fn parse_maps_pathname(line: &str) -> Option<&str> {
-    let mut rest = line;
-    for _ in 0..5 {
-        rest = rest.trim_start_matches([' ', '\t']);
-        let next = rest.find([' ', '\t'])?;
-        rest = &rest[next..];
-    }
-    let path = rest.trim_start_matches([' ', '\t']);
-    path.starts_with('/').then_some(path)
+fn parse_maps_pathname(line: &[u8]) -> Option<PathBuf> {
+    let (_, path) = crate::runtime::proc_file::after_fields(line, 5)?;
+    path.starts_with(b"/")
+        .then(|| crate::runtime::proc_file::path(path))
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn read_process_name(proc_dir: &Path) -> String {
-    if let Ok(comm) = std::fs::read_to_string(proc_dir.join("comm")) {
+    if let Ok(comm) = crate::runtime::proc_file::text(proc_dir.join("comm")) {
         let trimmed = comm.trim_end_matches(['\r', '\n']);
         if !trimmed.is_empty() {
             return trimmed.to_owned();
@@ -225,16 +220,16 @@ mod tests {
     fn row242_maps_pathname_preserves_spaces_and_ignores_anonymous_regions() {
         assert_eq!(
             parse_maps_pathname(
-                "7f0000-7f1000 r-xp 00000000 08:01 1234   /tmp/my folder/lib test.so (deleted)"
+                b"7f0000-7f1000 r-xp 00000000 08:01 1234   /tmp/my folder/lib test.so (deleted)"
             ),
-            Some("/tmp/my folder/lib test.so (deleted)")
+            Some(PathBuf::from("/tmp/my folder/lib test.so (deleted)"))
         );
         assert_eq!(
-            parse_maps_pathname("7f0000-7f1000 rw-p 00000000 00:00 0   [heap]"),
+            parse_maps_pathname(b"7f0000-7f1000 rw-p 00000000 00:00 0   [heap]"),
             None
         );
         assert_eq!(
-            parse_maps_pathname("7f0000-7f1000 rw-p 00000000 00:00 0"),
+            parse_maps_pathname(b"7f0000-7f1000 rw-p 00000000 00:00 0"),
             None
         );
     }
@@ -275,6 +270,27 @@ mod tests {
             vec![PathProcess {
                 pid: 2001,
                 name: "worker-bin".into(),
+            }]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row1979_names_that_are_no_text_hide_neither_the_process_nor_the_file() {
+        let temp = TestTempDir::new("row1979-proc");
+        let target = temp.path().join("work");
+        let process = temp.path().join("proc/2001");
+        std::fs::create_dir_all(&process).unwrap();
+        std::fs::write(process.join("comm"), b"w\xff\n").unwrap();
+        let mut maps =
+            b"7f00-7f10 r-xp 0 08:01 12   /other/\xff.so\n7f20-7f30 r-xp 0 08:01 13   ".to_vec();
+        maps.extend_from_slice(target.join("lib.so\n").as_os_str().as_encoded_bytes());
+        std::fs::write(process.join("maps"), maps).unwrap();
+        assert_eq!(
+            find_processes_using_path_in_proc(&temp.path().join("proc"), &target).unwrap(),
+            vec![PathProcess {
+                pid: 2001,
+                name: "w\u{fffd}".into(),
             }]
         );
     }

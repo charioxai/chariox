@@ -115,7 +115,7 @@ fn writable(pid: u32, fd: &std::ffi::OsStr) -> bool {
 
 #[cfg(target_os = "linux")]
 fn group(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = crate::runtime::proc_file::text(format!("/proc/{pid}/stat")).ok()?;
     // After the command name: state, parent, group.
     stat.rsplit_once(')')?
         .1
@@ -239,5 +239,17 @@ impl Writers {
             pid,
             in_run_group: group.is_some() && group == run_group,
         });
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn row1979_the_group_of_a_writer_whose_name_is_no_text_is_known() {
+        use std::os::unix::process::CommandExt;
+        let odd = crate::runtime::proc_file::OddlyNamed::start(|command| {
+            command.process_group(0);
+        });
+        assert_eq!(super::group(odd.pid()), Some(odd.pid()));
     }
 }

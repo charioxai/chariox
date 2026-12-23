@@ -355,7 +355,7 @@ fn inspect_linux(pid: u32) -> io::Result<Inspected> {
     #[cfg(test)]
     fault::check(pid)?;
     let path = format!("/proc/{pid}");
-    let stat = std::fs::read_to_string(format!("{path}/stat")).map_err(classify)?;
+    let stat = crate::runtime::proc_file::text(format!("{path}/stat")).map_err(classify)?;
     let (parent, start) = parse_stat(&stat)?;
     let uid = std::fs::metadata(&path).map_err(classify)?.uid();
     let exe_result = {
@@ -377,7 +377,8 @@ fn inspect_linux(pid: u32) -> io::Result<Inspected> {
     let executable = match exe_result.map_err(classify) {
         Ok(target) => Ok(Some(target.to_string_lossy().into_owned())),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            let status = std::fs::read_to_string(format!("{path}/status")).map_err(classify)?;
+            let status =
+                crate::runtime::proc_file::text(format!("{path}/status")).map_err(classify)?;
             let owner = status
                 .lines()
                 .find_map(|line| line.strip_prefix("Uid:"))
@@ -393,7 +394,7 @@ fn inspect_linux(pid: u32) -> io::Result<Inspected> {
         Err(error) => return Err(error),
     };
     // Count the refusal only after confirming the process is still there.
-    let after = std::fs::read_to_string(format!("{path}/stat")).map_err(classify)?;
+    let after = crate::runtime::proc_file::text(format!("{path}/stat")).map_err(classify)?;
     if parse_stat(&after)?.1 != start {
         return Err(gone());
     }
@@ -588,7 +589,8 @@ pub(crate) fn peer(_: &tokio::net::UnixStream) -> Result<ProcessIdentity, PeerId
 /// level from the kernel's view down to the process's own.
 #[cfg(target_os = "linux")]
 pub(crate) fn in_nested_pid_namespace(pid: u32) -> io::Result<bool> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).map_err(classify)?;
+    let status =
+        crate::runtime::proc_file::text(format!("/proc/{pid}/status")).map_err(classify)?;
     let levels = status
         .lines()
         .find_map(|line| line.strip_prefix("NSpid:"))
@@ -736,6 +738,16 @@ mod tests {
         different_exec.version = different_exec.version.wrapping_add(1);
         assert!(!different_exec.alive());
         assert!(holder(&identity, u32::MAX).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row1979_a_process_whose_name_is_no_text_has_an_identity() {
+        let odd = crate::runtime::proc_file::OddlyNamed::start(|_| {});
+        let (identity, parent) = inspect(odd.pid()).unwrap();
+        assert_eq!((identity.pid, parent), (odd.pid(), std::process::id()));
+        assert!(identity.alive());
+        assert!(!in_nested_pid_namespace(odd.pid()).unwrap());
     }
 
     #[test]

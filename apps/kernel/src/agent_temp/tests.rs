@@ -88,6 +88,45 @@ fn a_unix_socket_bound_by_relative_name_survives_its_holder_changing_cwd() {
     }
 }
 
+/// Row 1979: one socket or mapped file on the machine whose name is no text.
+#[cfg(target_os = "linux")]
+#[test]
+fn names_that_are_no_text_neither_stop_the_sweep_nor_lose_what_is_in_use() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let scratch = Scratch::new("odd");
+    let folder = agent_folder(&scratch);
+    let odd = |name: &[u8]| folder.join(std::ffi::OsStr::from_bytes(name));
+    let socket = odd(b"live\xff.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let mapped = odd(b"mapped\xff.bin");
+    fs::write(&mapped, b"in use").unwrap();
+    let file = fs::File::open(&mapped).unwrap();
+    // SAFETY: a new read-only mapping of one page, only ever unmapped again.
+    let page = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            1,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(page, libc::MAP_FAILED);
+    // From here only the mapping holds the file.
+    drop(file);
+    fs::write(folder.join("stale.txt"), b"disposable").unwrap();
+    let held = held_paths().expect("an odd socket name does not hide what is in use");
+    trim(&scratch.0.join("t"), later(2 * HOUR), HOUR, &held);
+    // SAFETY: the mapping made above.
+    unsafe { libc::munmap(page, 1) };
+    assert!(UnixStream::connect(&socket).is_ok());
+    assert!(mapped.exists(), "the sweep removed a mapped file");
+    assert!(!folder.join("stale.txt").exists());
+}
+
 struct Scratch(PathBuf);
 impl Scratch {
     fn new(name: &str) -> Self {

@@ -357,7 +357,7 @@ fn linux_refresh(
 /// Whether `pid` is a process rather than one of its threads.
 #[cfg(target_os = "linux")]
 fn thread_group_leader(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+    crate::runtime::proc_file::text(format!("/proc/{pid}/status")).is_ok_and(|status| {
         status
             .lines()
             .find_map(|line| line.strip_prefix("Tgid:"))
@@ -499,6 +499,13 @@ fn linux_identity(stat: &str) -> Option<Process> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row1979_a_process_whose_name_is_no_text_is_told_from_a_thread() {
+        let odd = crate::runtime::proc_file::OddlyNamed::start(|_| {});
+        assert!(thread_group_leader(odd.pid()));
+    }
+
     #[test]
     fn md2_group_membership_rejects_foreign_reused_and_unsafe_ids() {
         let mut group = OwnedProcessGroup {

@@ -438,7 +438,7 @@ pub(crate) fn held_paths() -> Option<HeldPaths> {
                 match std::fs::read_link(base.join("ns/net")) {
                     Ok(network) => {
                         if !tables.contains(&network) {
-                            match std::fs::read_to_string(base.join("net/unix")) {
+                            match std::fs::read(base.join("net/unix")) {
                                 Ok(table) => {
                                     for (_, path) in bound_socket_paths(&table) {
                                         if path.is_absolute() {
@@ -463,12 +463,12 @@ pub(crate) fn held_paths() -> Option<HeldPaths> {
             held.paths
                 .extend(targets.into_iter().filter(|path| path.is_absolute()));
         }
-        if let Ok(maps) = std::fs::read_to_string(base.join("maps")) {
-            held.paths.extend(
-                maps.lines()
-                    .filter_map(|line| line.split_once('/'))
-                    .map(|(_, path)| PathBuf::from(format!("/{path}"))),
-            );
+        if let Ok(maps) = std::fs::read(base.join("maps")) {
+            held.paths
+                .extend(maps.split(|byte| *byte == b'\n').filter_map(|line| {
+                    let start = line.iter().position(|byte| *byte == b'/')?;
+                    Some(crate::runtime::proc_file::path(&line[start..]))
+                }));
         }
     }
     Some(held)
@@ -476,27 +476,18 @@ pub(crate) fn held_paths() -> Option<HeldPaths> {
 
 /// The inode and reported name of each bound socket in a `/proc/net/unix` table.
 #[cfg(target_os = "linux")]
-fn bound_socket_paths(table: &str) -> impl Iterator<Item = (u64, PathBuf)> + '_ {
-    table.lines().filter_map(|line| {
-        let mut rest = line;
-        let mut inode = None;
+fn bound_socket_paths(table: &[u8]) -> impl Iterator<Item = (u64, PathBuf)> + '_ {
+    table.split(|byte| *byte == b'\n').filter_map(|line| {
         // Seven fixed fields precede the path (the seventh is the inode);
         // preserve spaces inside the path.
-        for field in 0..7 {
-            rest = rest.trim_start();
-            let end = rest.find(char::is_whitespace)?;
-            if field == 6 {
-                inode = rest[..end].parse().ok();
-            }
-            rest = &rest[end..];
-        }
-        let path = rest.trim_start();
+        let (inode, path) = crate::runtime::proc_file::after_fields(line, 7)?;
+        let inode = std::str::from_utf8(inode).ok()?.parse().ok()?;
         // `@...` can name an abstract socket or a relative filesystem socket.
         // Preserve matching filesystem endpoints when the table is ambiguous.
         if path.is_empty() {
             return None;
         }
-        Some((inode?, PathBuf::from(path)))
+        Some((inode, crate::runtime::proc_file::path(path)))
     })
 }
 

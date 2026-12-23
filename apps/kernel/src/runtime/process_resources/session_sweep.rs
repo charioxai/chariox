@@ -91,7 +91,7 @@ fn parent_links() -> Vec<(i32, i32)> {
         .flatten()
         .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
         .filter_map(|pid| {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let stat = crate::runtime::proc_file::text(format!("/proc/{pid}/stat")).ok()?;
             let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
             (!fields.next()?.starts_with('Z')).then_some(())?;
             Some((pid, fields.next()?.parse().ok()?))
@@ -196,7 +196,7 @@ fn session_members(
 /// closing parenthesis.
 #[cfg(target_os = "linux")]
 fn session_of(pid: i32) -> Option<i32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = crate::runtime::proc_file::text(format!("/proc/{pid}/stat")).ok()?;
     let after_command = &stat[stat.rfind(')')? + 1..];
     let mut fields = after_command.split_whitespace();
     // A zombie runs nothing; it only waits to be reaped.
@@ -209,6 +209,20 @@ fn session_of(pid: i32) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row1979_the_sweep_finds_a_process_whose_name_is_no_text() {
+        use std::os::unix::process::CommandExt;
+        let odd = crate::runtime::proc_file::OddlyNamed::start(|command| unsafe {
+            command.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        });
+        let pid = odd.pid() as i32;
+        assert_eq!(proc_session_members(pid), [pid]);
+    }
 
     #[test]
     fn ps_sweep_stops_a_job_after_its_session_leader_exits() {

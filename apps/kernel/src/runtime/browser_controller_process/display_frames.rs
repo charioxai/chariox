@@ -526,7 +526,7 @@ fn peer_parent(stream: &UnixStream) -> Option<u32> {
     if status != 0 || credentials.pid <= 1 || credentials.uid != unsafe { libc::geteuid() } {
         return None;
     }
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", credentials.pid)).ok()?;
+    let stat = crate::runtime::proc_file::text(format!("/proc/{}/stat", credentials.pid)).ok()?;
     stat.rsplit_once(')')?
         .1
         .split_whitespace()
@@ -550,6 +550,28 @@ mod unavailable_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row1979_the_parent_of_a_connected_process_whose_name_is_no_text_is_known() {
+        let temp = crate::test_support::TestTempDir::new("frames-odd");
+        let path = temp.path().join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut child = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import socket,sys\nopen('/proc/self/comm','wb').write(b'm\\xff')\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[1])\nsys.stdin.read()",
+            ])
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let parent = peer_parent(&stream);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(parent, Some(std::process::id()));
+    }
 
     // A long TMPDIR (a kernel started inside deep state) used to put frames.sock past the Unix
     // socket path limit (108 bytes) so the kernel silently ran without the native channel.

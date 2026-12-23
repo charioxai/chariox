@@ -1334,7 +1334,7 @@ fn other_memory_consumers(exclude_pid: u32) -> Vec<(String, u64)> {
         if rss_bytes == 0 {
             continue;
         }
-        let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
+        let Ok(comm) = crate::runtime::proc_file::text(dir.join("comm")) else {
             continue;
         };
         let name = comm.trim();

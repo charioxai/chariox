@@ -397,7 +397,7 @@ mod linux {
         Some(
             pids.into_iter()
                 .filter_map(|pid| {
-                    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                    let stat = crate::runtime::proc_file::text(format!("/proc/{pid}/stat")).ok()?;
                     let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
                     (!fields.next()?.starts_with('Z')).then_some(())?;
                     let started = fields.nth(18)?.parse::<u64>().ok()?;

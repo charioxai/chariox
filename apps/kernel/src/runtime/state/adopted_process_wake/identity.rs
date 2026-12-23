@@ -17,7 +17,7 @@ pub(crate) struct Stat {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn stat(pid: u32) -> Option<Stat> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let text = crate::runtime::proc_file::text(format!("/proc/{pid}/stat")).ok()?;
     let fields: Vec<&str> = text[text.rfind(')')? + 1..].split_whitespace().collect();
     let ended = matches!(fields.first().copied(), Some("Z" | "X"));
     Some(Stat {
@@ -450,6 +450,15 @@ pub(crate) fn signal_tree(pid: u32, start_ticks: u64, sig: libc::c_int) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row1979_a_process_whose_name_is_no_text_is_running() {
+        let odd = crate::runtime::proc_file::OddlyNamed::start(|_| {});
+        let seen = stat(odd.pid()).unwrap();
+        assert_eq!(seen.parent, std::process::id());
+        assert!(running(odd.pid(), seen.start_ticks));
+    }
 
     #[test]
     fn a_wait_status_reads_as_the_shell_reports_it() {
