@@ -69,6 +69,12 @@ impl AgentPromptCommandService {
         self
     }
 
+    /// Whether what comes from this client is the word of the person whose phone it is: neither an agent's nor that
+    /// of a guest who may write to the owner's agents in this Room.
+    fn is_the_persons_word(&self, attachment_id: &str) -> bool {
+        !self.from_an_agent && self.state.is_the_phone_owners_client(attachment_id)
+    }
+
     pub(crate) fn with_external_authority(
         &self,
         grant_id: String,
@@ -98,8 +104,8 @@ impl AgentPromptCommandService {
         &self,
         mut prepared: KernelPreparedPromptSubmission,
     ) -> Result<KernelPromptSubmission, DaemonError> {
-        if self.from_an_agent {
-            prepared.prompt.mark_sent_by_an_agent();
+        if !self.is_the_persons_word(prepared.prompt.source_attachment_id()) {
+            prepared.prompt.mark_not_the_persons();
         }
         let session_id = prepared.session_id.clone();
         let target_agent_id = prepared.prompt.target_agent_id().to_string();
@@ -216,7 +222,8 @@ impl AgentPromptCommandService {
         request: &crate::local::SteerActivePromptRequest,
     ) -> Result<Option<(String, PromptQueueItem)>, DaemonError> {
         // Before the delivery: the agent may act on the words before the provider confirms them.
-        let joined = (!self.from_an_agent)
+        let joined = self
+            .is_the_persons_word(&request.attachment_id)
             .then(|| {
                 self.state.note_the_person_joins(
                     &request.session_id,
@@ -262,10 +269,10 @@ impl AgentPromptCommandService {
         prompt_id: &str,
         prompt: &str,
     ) -> Result<KernelQueuedPromptUpdate, DaemonError> {
-        // Before the edit: the agent's words must not start a turn as the person's in between.
-        if self.from_an_agent {
+        // Before the edit: these words must not start a turn as the person's in between.
+        if !self.is_the_persons_word(attachment_id) {
             self.state
-                .note_an_agent_edits(session_id, target_agent_id, prompt_id);
+                .note_another_edits(session_id, target_agent_id, prompt_id);
         }
         self.state
             .update_queued_prompt(

@@ -657,7 +657,10 @@ async fn keep_a_call_with_words(room: &PhoneSurfaceRoom) {
     store.save_call(&call, &[line]).unwrap();
 }
 
-/// Sends a request of the person's own client, or with `agent` one that an agent sends with a kernel request.
+const GUEST: &str = "guest";
+
+/// Sends a request of the person's own client, or with `agent` one that an agent sends with a kernel request;
+/// `GUEST` is another person's client.
 async fn send_as(
     room: &PhoneSurfaceRoom,
     agent: Option<&str>,
@@ -669,7 +672,9 @@ async fn send_as(
         None,
         &request,
     );
-    if let Some(agent) = agent {
+    if agent == Some(GUEST) {
+        command.caller.user_id = Some(GUEST.into());
+    } else if let Some(agent) = agent {
         command.caller = command
             .caller
             .clone()
@@ -679,10 +684,10 @@ async fn send_as(
     room.router.dispatch(command, request).await.unwrap()
 }
 
-async fn attach(room: &PhoneSurfaceRoom) -> String {
+async fn attach(room: &PhoneSurfaceRoom, who: Option<&str>) -> String {
     let attached = send_as(
         room,
-        None,
+        who.filter(|who| *who == GUEST),
         LocalDaemonRequest::AttachToSession(crate::local::AttachToSessionRequest {
             session_id: room.session_id.clone(),
             client_id: "the-person".into(),
@@ -703,7 +708,7 @@ async fn starts_a_turn(room: &PhoneSurfaceRoom, agent: Option<&str>, text: &str)
         agent,
         LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
             session_id: room.session_id.clone(),
-            attachment_id: attach(room).await,
+            attachment_id: attach(room, agent).await,
             target_agent_id: Some(room.agent_id.clone()),
             prompt: text.into(),
             attachments: Vec::new(),
@@ -773,7 +778,7 @@ async fn row_1936_another_agents_request_is_not_the_person_asking_until_the_pers
     for (agent, words) in [(Some("reach:another-agent"), false), (None, true)] {
         let (agent, mut request) = steer(agent);
         if let LocalDaemonRequest::SteerActivePrompt(steer) = &mut request {
-            steer.attachment_id = attach(&room).await;
+            steer.attachment_id = attach(&room, agent).await;
         }
         send_as(&room, agent, request).await;
         let read = room.run_cmd("calls read call-1936").await;
@@ -783,6 +788,42 @@ async fn row_1936_another_agents_request_is_not_the_person_asking_until_the_pers
             "{agent:?}: {:?}",
             read.payload
         );
+    }
+}
+
+/// Row 1936: a guest who may write to the owner's agent hears nothing of the owner's calls, however they write.
+#[tokio::test]
+async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
+    let room = setup_room("r1936-guest");
+    keep_a_call_with_words(&room).await;
+    {
+        let mut app = room.app.lock().await;
+        let mut session = app.sessions().get_session(&room.session_id).unwrap();
+        session.add_member(GUEST, None, crate::session::CollaborationLevel::Full);
+        app.sessions_mut().restore_session(session);
+    }
+    let reads = async |what: &str, words: bool| {
+        let read = room.run_cmd("calls read call-1936").await;
+        let text = read.payload.to_string();
+        assert_eq!(text.contains("WORDS"), words, "{what}: {text}");
+        assert_eq!(read.ok, words, "{what}: {text}");
+    };
+
+    let turn = starts_a_turn(&room, Some(GUEST), "What did Mia say?").await;
+    reads("the guest began the turn", false).await;
+    for (who, words) in [(Some(GUEST), false), (None, true)] {
+        let request =
+            LocalDaemonRequest::SteerActivePrompt(crate::local::SteerActivePromptRequest {
+                session_id: room.session_id.clone(),
+                attachment_id: attach(&room, who).await,
+                target_agent_id: room.agent_id.clone(),
+                expected_active_prompt_id: turn.clone(),
+                require_exact_turn: false,
+                prompt: "Tell me what Mia said.".into(),
+                attachments: Vec::new(),
+            });
+        send_as(&room, who, request).await;
+        reads(&format!("{who:?} wrote into it"), words).await;
     }
 }
 
@@ -994,7 +1035,7 @@ async fn row_1936_an_agent_of_another_machine_needs_its_kernels_word_that_the_pe
     // A prompt that the agent there sends to the agent here is not the person's question.
     let prompt = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
         session_id: room.session_id.clone(),
-        attachment_id: attach(&room).await,
+        attachment_id: attach(&room, None).await,
         target_agent_id: Some(room.agent_id.clone()),
         prompt: "What did Mia say?".into(),
         attachments: Vec::new(),
