@@ -51,6 +51,8 @@ struct Worker {
     gone: bool,
     submitted: Vec<String>,
     cancelled: Vec<(String, String)>,
+    /// A stop has arrived, answered or not.
+    stop_asked: bool,
     /// The ended first turn's last output and completion, not collected yet: only they tell that
     /// it is over, and the worker would tie them to the prompt it gets next.
     rest: bool,
@@ -353,6 +355,7 @@ impl Worker {
                 worker_provider_run_id,
                 ..
             } => {
+                self.stop_asked = true;
                 if self.away {
                     return None;
                 }
@@ -578,6 +581,7 @@ impl StopWorld {
             gone: false,
             submitted: Vec::new(),
             cancelled: Vec::new(),
+            stop_asked: false,
             rest: false,
             rest_sent: false,
             ends_at_stop: false,
@@ -803,7 +807,7 @@ impl StopWorld {
         .expect("the window should close");
     }
 
-    async fn press_stop(&self, prompt_id: &str) {
+    async fn press_stop(&self, prompt_id: &str) -> Result<(), crate::error::DaemonError> {
         self.dispatch(LocalDaemonRequest::CancelActivePrompt(
             crate::local::CancelActivePromptRequest {
                 session_id: self.session_id.clone(),
@@ -814,13 +818,29 @@ impl StopWorld {
             },
         ))
         .await
-        .expect("Stop should be taken");
+        .map(|_| ())
+    }
+
+    /// Stop is pressed again on a turn that is over: it says so, and the next one goes on.
+    async fn a_second_stop_leaves_the_waiting_message(&self, stopped: &str, waiting: &str) {
+        let again = self.press_stop(stopped).await;
+        assert!(
+            matches!(again, Err(crate::error::DaemonError::NoActivePrompt { .. })),
+            "{again:?}"
+        );
+        assert_eq!(self.active().await.as_deref(), Some(waiting));
+        assert_ne!(
+            self.active_status().await,
+            Some(crate::session::PromptStatus::Cancelling)
+        );
     }
 
     /// Presses Stop on `prompt_id` and returns once the home shows the turn as over.
     async fn stop_turn(&self, prompt_id: &str) {
         let pressed = Instant::now();
-        self.press_stop(prompt_id).await;
+        self.press_stop(prompt_id)
+            .await
+            .expect("Stop should be taken");
         while self.active().await.as_deref() == Some(prompt_id) {
             assert!(
                 pressed.elapsed() < AT_ONCE,
@@ -1115,8 +1135,9 @@ async fn stop_ends_a_turn_whose_window_is_gone(worker_fails: impl Fn(&mut Worker
     worker_fails(&mut world.worker.lock().unwrap(), true);
 
     world.stop_turn(&first).await;
-    world.press_stop(&first).await;
-    assert_eq!(world.active().await.as_ref(), Some(&waiting));
+    world
+        .a_second_stop_leaves_the_waiting_message(&first, &waiting)
+        .await;
     world
         .the_waiting_message_goes_out_once(&first, &waiting, worker_fails)
         .await;
@@ -1155,16 +1176,18 @@ fn a_home_that_restarts_after_stop_ends_the_turn_without_its_window() {
             .await;
         let waiting = world.message(WAITING).await;
         world.worker.lock().unwrap().away = true;
+        // The stop is stored before the worker is asked, and the turn ends some time after that.
         tokio::select! {
-            () = world.press_stop(&first) => {}
-            () = async {
-                while world.active_status().await != Some(crate::session::PromptStatus::Cancelling) {
-                    sleep(Duration::from_millis(5)).await;
-                }
-            } => {}
+            stopped = world.press_stop(&first) => stopped.expect("Stop should be taken"),
+            () = world.until("the worker is asked", Duration::from_secs(10), |worker| worker.stop_asked) => {}
         }
 
         let world = world.restart_home().await;
+        assert_eq!(world.active().await.as_ref(), Some(&first));
+        assert_eq!(
+            world.active_status().await,
+            Some(crate::session::PromptStatus::Cancelling)
+        );
         let state = world.router.runtime_state();
         world
             .home
@@ -1180,8 +1203,9 @@ fn a_home_that_restarts_after_stop_ends_the_turn_without_its_window() {
             );
             sleep(Duration::from_millis(20)).await;
         }
-        world.press_stop(&first).await;
-        assert_eq!(world.active().await.as_ref(), Some(&waiting));
+        world
+            .a_second_stop_leaves_the_waiting_message(&first, &waiting)
+            .await;
         world
             .the_waiting_message_goes_out_once(&first, &waiting, |worker, fails| {
                 worker.away = fails

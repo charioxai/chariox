@@ -1532,6 +1532,33 @@ mod receipt_reconciliation {
         assert_eq!(active.prompt(), fixture.successor_prompt.prompt());
         assert_eq!(active.id(), fixture.successor_prompt_id.as_str());
         assert_eq!(active.pending_prompt_id(), None);
+        // The ending of the stopped turn comes once more: its successor goes on.
+        let late = fixture
+            .runtime
+            .finalize_expected_remote_prompt_cancellation_and_advance(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &fixture.dispatch.source_attachment_id,
+                Some(&fixture.dispatch.prompt_id),
+            );
+        assert!(matches!(
+            late,
+            Err(crate::error::DaemonError::NoActivePrompt { .. })
+        ));
+        let session = fixture
+            .runtime
+            .owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .expect("home session should remain available");
+        let still_active = fixture
+            .runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &fixture.agent_id)
+            .expect("the successor should still be active");
+        assert_eq!(still_active.id(), active.id());
+        assert_eq!(still_active.status(), active.status());
         assert!(
             claim.release_or_restart(),
             "queued dispatch should wake its owner"
