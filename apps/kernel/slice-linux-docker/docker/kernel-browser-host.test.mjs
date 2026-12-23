@@ -7062,8 +7062,14 @@ test("Row 1764: an App's sound starts the browser, plays in its keepalive window
   assert.equal(host.usedAt, usedAt, "sound does not keep the shown Tab awake");
   assert.equal(host.watched(), false);
   assert.deepEqual(scheduleHostRequest({ method: "host.sound", params: { action: "play" } }), { kind: "bridge" });
+  host.tabGroups = { startAudioCapture: async () => null, stopAudioCapture: async () => {} };
+  assert.equal((await ask({ action: "play", source, volume: 0.15, listener: true })).result.state, "playing");
+  assert.deepEqual([host.audio.size, host.watched()], [1, false], "nor does the recording for a screen elsewhere");
+  assert.equal((await ask({ action: "play", source, volume: 0.15 })).result.state, "playing");
+  assert.equal(host.audio.size, 0);
 
-  const waiting = ask({ action: "wait", after: played.result.signal, wait_ms: 5_000 });
+  const now = await ask({ action: "wait", after: null, wait_ms: 0 });
+  const waiting = ask({ action: "wait", after: now.result.signal, wait_ms: 5_000 });
   await host.request({ op: "stop" });
   const { result } = await waiting;
   assert.deepEqual([result.state, result.reason], ["failed", "browser_stopped"], "a stopped browser is told at once");

@@ -459,6 +459,7 @@ fn a_screen_that_closed_pauses_its_sound_and_one_that_is_not_open_gets_none() {
 fn the_press_that_starts_a_sound_says_where_not_the_pages_that_only_wait() {
     let sounds = AppSounds::default();
     let asks = |operation: &str| json!({ "kind": "human", "id": ME, "operation_id": operation });
+    sounds.listens(on("laptop"));
     sounds.used(here());
     let press = sounds.pressed("press", on("laptop"));
     sounds.asked_by(&[asks("a page that waits")]);
@@ -474,4 +475,18 @@ fn the_press_that_starts_a_sound_says_where_not_the_pages_that_only_wait() {
         None,
         "nobody pressed: this machine"
     );
+}
+
+#[test]
+fn a_client_that_cannot_play_does_not_take_the_sound() {
+    let sounds = AppSounds::default();
+    sounds.used(on("terminal"));
+    assert_eq!(sounds.place(ME), here());
+    let laptop = sounds.listens(on("laptop"));
+    sounds.used(on("laptop"));
+    sounds.used(on("terminal"));
+    assert_eq!(sounds.place(ME), on("laptop"), "where it was before");
+    sounds.leaves(laptop);
+    sounds.used(on("laptop"));
+    assert_eq!(sounds.place(ME), on("laptop"), "it only loads again");
 }

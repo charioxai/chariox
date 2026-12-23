@@ -3398,16 +3398,20 @@ async fn row_1764_what_an_app_plays_is_heard_on_the_screen_the_person_used_and_o
         .unwrap();
     assert_eq!(kind(&next_change(&mut events).await.1), "idle");
 
-    let request = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
-    let command = KernelCommand::from_local_request_with_caller(
-        "written-on-the-laptop",
-        KernelCommandSource::RelayClient,
-        owner(),
-        None,
-        None,
-        &request,
-    );
-    runtime.note_sound_place(&command);
+    // The terminal program on another computer writes last, but it has no sound.
+    let mut terminal = owner();
+    terminal.client_id = Some("client-terminal".into());
+    for (id, writer) in [("laptop", owner()), ("terminal", terminal)] {
+        let request = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
+        runtime.note_sound_place(&KernelCommand::from_local_request_with_caller(
+            id,
+            KernelCommandSource::RelayClient,
+            writer,
+            None,
+            None,
+            &request,
+        ));
+    }
     let play = serde_json::from_value(json!({ "action": "play", "list": { "items": [
         { "id": "one", "title": "one", "source": { "kind": "song", "grantId": grant, "path": "one.wav" } }
     ] } }))

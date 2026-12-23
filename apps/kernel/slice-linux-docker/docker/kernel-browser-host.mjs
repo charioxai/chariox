@@ -1951,9 +1951,9 @@ export class KernelBrowserHost {
       await hold.pending;
     }
   }
-  // A viewer stream that is not parked watches the owned window.
+  // A viewer stream that is not parked watches the owned window. The recording of an App's sound is no viewer.
   watched() {
-    return this.mirror.streams.size > 0 || this.audio.size > 0 || [...this.displays.values()].some(stream => !stream.parked);
+    return this.mirror.streams.size > 0 || this.audio.size > (this.soundListener.on ? 1 : 0) || [...this.displays.values()].some(stream => !stream.parked);
   }
   isTabActiveOrProtected(tab, now = Date.now()) {
     if (!tab) return true;

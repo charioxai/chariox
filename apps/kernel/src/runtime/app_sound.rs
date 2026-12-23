@@ -369,19 +369,25 @@ impl AppSounds {
 
     /// The App asks for these calls. An agent's is none of them: its sound is heard where the person was last.
     pub(crate) fn asked_by(&self, callers: &[Value]) {
-        let mut inner = self.lock();
-        let place = callers.iter().rev().find_map(|caller| {
-            let operation = caller["operation_id"].as_str()?;
-            inner.presses.get(operation).cloned()
-        });
-        if let Some(place) = place {
-            inner.used.insert(place.person, place.screen);
+        let pressed = {
+            let inner = self.lock();
+            callers.iter().rev().find_map(|caller| {
+                let operation = caller["operation_id"].as_str()?;
+                inner.presses.get(operation).cloned()
+            })
+        };
+        if let Some(place) = pressed {
+            self.used(place);
         }
     }
 
-    /// The person wrote something there: what starts next is heard there.
+    /// The person did something there: what starts next is heard there. What cannot play, as a terminal on another
+    /// computer, changes nothing.
     pub(crate) fn used(&self, place: Place) {
-        self.lock().used.insert(place.person, place.screen);
+        let mut inner = self.lock();
+        if inner.is_open(&place) {
+            inner.used.insert(place.person, place.screen);
+        }
     }
 
     pub(crate) fn place(&self, person: &str) -> Place {

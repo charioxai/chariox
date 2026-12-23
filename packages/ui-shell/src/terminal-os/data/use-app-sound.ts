@@ -57,9 +57,10 @@ export function playAppSound(navigator: Pick<Navigator, "watchKernelFeed">, kern
   return () => { stop(); silent() }
 }
 
-/** `kernelIds`: the person's machines, one per line. */
+/** `kernelIds`: the person's machines, one per line. A browser that cannot decode says nothing: the sound stays where it is heard. */
 export function useAppSound(navigator: Navigator, kernelIds: string): void {
   useEffect(() => {
+    if (!("AudioDecoder" in globalThis)) return
     const stops = kernelIds.split("\n").filter(Boolean).map(id => playAppSound(navigator, id as KernelId))
     return () => { for (const stop of stops) stop() }
   }, [navigator, kernelIds])

@@ -92,6 +92,10 @@ export class AppSoundListener {
     this.held = null; // { targetId, id }
   }
 
+  get on() {
+    return this.held !== null;
+  }
+
   async set(on) {
     const targetId = this.target();
     if (on && this.held?.targetId === targetId) return;
