@@ -28,12 +28,19 @@ export function appInstallSummary(install: AppInstallPrompt): { readonly action:
     const dynamic = tcp["allowDynamicHosts"] === true
     const rawPorts = Array.isArray(tcp["allowedPorts"]) ? tcp["allowedPorts"] : []
     const ports = Array.from(new Set(rawPorts.filter((p): p is number => typeof p === "number" && Number.isInteger(p) && p >= 1 && p <= 65535))).sort((a, b) => a - b)
-    if (dynamic || ports.length > 0) {
-      const target = dynamic ? "any server you choose" : "network servers"
-      const suffix = ports.length === 0 ? "" : ` (${ports.length === 1 ? `port ${ports[0]}` : `ports ${ports.join(", ")}`})`
-      access.push(`Connects to ${target}${suffix}`)
+    if (dynamic) {
+      if (ports.length === 0) {
+        access.push("Looks up DNS records for any server")
+      } else {
+        const suffix = ports.length === 1 ? `port ${ports[0]}` : `ports ${ports.join(", ")}`
+        access.push(`Connects to any server (${suffix})`)
+      }
+    } else {
+      const prefixes = Array.from(new Set(strings(tcp["dnsSrvPrefixes"]).map((prefix) => prefix.trim())))
+      if (prefixes.length > 0) access.push(`Looks up DNS SRV records (${prefixes.join(", ")})`)
     }
   }
+  if (capabilities["deviceCamera"] === true) access.push("Use this machine's camera")
   for (const mode of strings(capabilities["clipboard"])) access.push(mode === "write" ? "Write to your clipboard" : "Read your clipboard")
   if (strings(capabilities["externalFiles"]).length > 0) access.push("Open files you choose")
   for (const kind of ["workflows", "agents"] as const) {

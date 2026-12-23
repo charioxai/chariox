@@ -87,33 +87,41 @@ test("an update and a reinstall say so, and an App with no capabilities says it 
   assert.deepEqual(appInstallSummary(appInstallFromWire({ ...wire, review: { ...review, capabilities: {} } })!).access, ["No access beyond its own data"])
 })
 
-test("capabilities.tcp names server reachability and ports in plain words instead of no-access fallback", () => {
-  const summarize = (tcp: unknown) =>
-    appInstallSummary(appInstallFromWire({ request_id: "i-tcp", operation: "install", review: { appId: "com.chariox.mail", version: "0.1.4", capabilities: { tcp } } })!).access
+test("capabilities.tcp and capabilities.deviceCamera report actual access in plain words", () => {
+  const summarize = (capabilities: Record<string, unknown>) =>
+    appInstallSummary(appInstallFromWire({ request_id: "i-tcp", operation: "install", review: { appId: "com.chariox.mail", version: "0.1.4", capabilities } })!).access
 
   assert.deepEqual(
-    summarize({ allowedPorts: [143, 443, 465, 587, 993, 2525], allowDynamicHosts: true, requireTls: true, allowStartTls: true }),
-    ["Connects to any server you choose (ports 143, 443, 465, 587, 993, 2525)"],
+    summarize({ tcp: { allowedPorts: [143, 443, 465, 587, 993, 2525], allowDynamicHosts: true, requireTls: true, allowStartTls: true } }),
+    ["Connects to any server (ports 143, 443, 465, 587, 993, 2525)"],
   )
   assert.deepEqual(
-    summarize({ allowedPorts: [443], allowDynamicHosts: true, requireTls: true }),
-    ["Connects to any server you choose (port 443)"],
+    summarize({ tcp: { allowedPorts: [443], allowDynamicHosts: true, requireTls: true } }),
+    ["Connects to any server (port 443)"],
   )
   assert.deepEqual(
-    summarize({ allowedPorts: [993, 465, 993], allowDynamicHosts: true }),
-    ["Connects to any server you choose (ports 465, 993)"],
+    summarize({ tcp: { allowedPorts: [993, 465, 993], allowDynamicHosts: true } }),
+    ["Connects to any server (ports 465, 993)"],
   )
   assert.deepEqual(
-    summarize({ allowedPorts: [443], allowDynamicHosts: false }),
-    ["Connects to network servers (port 443)"],
+    summarize({ tcp: { allowDynamicHosts: true, allowedPorts: [] } }),
+    ["Looks up DNS records for any server"],
   )
   assert.deepEqual(
-    summarize({ allowDynamicHosts: true, allowedPorts: [] }),
-    ["Connects to any server you choose"],
-  )
-  assert.deepEqual(
-    summarize({ allowedPorts: [0, 70000, -1], allowDynamicHosts: false }),
+    summarize({ tcp: { allowedPorts: [443], allowDynamicHosts: false } }),
     ["No access beyond its own data"],
+  )
+  assert.deepEqual(
+    summarize({ tcp: { allowedPorts: [443], allowDynamicHosts: false, dnsSrvPrefixes: ["_imaps._tcp", "_imaps._tcp"] } }),
+    ["Looks up DNS SRV records (_imaps._tcp)"],
+  )
+  assert.deepEqual(
+    summarize({ tcp: { allowedPorts: [0, 70000, -1], allowDynamicHosts: false } }),
+    ["No access beyond its own data"],
+  )
+  assert.deepEqual(
+    summarize({ deviceCamera: true }),
+    ["Use this machine's camera"],
   )
 })
 
