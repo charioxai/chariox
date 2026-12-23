@@ -1579,13 +1579,19 @@ impl KernelRuntimeState {
                 None
             };
             let shown_failure = crate::terminal::user_facing_dispatch_failure(&error);
-            let provider_termination =
-                crate::provider::is_opencode_server_stall_error(&adapter_key, &error).then(|| {
+            let provider_name = owned
+                .provider_store
+                .get_run(&dispatch.provider_run_id)
+                .map(|run| run.provider().to_string())
+                .unwrap_or_else(|_| adapter_key.clone());
+            let provider_termination = crate::provider::is_unresponsive_provider_error(&error)
+                .then(|| {
                     let reason = owned.scrub_room_provider_diagnostic(
                         &dispatch.session_id,
                         format!("Provider prompt dispatch failed: {error}"),
                     );
-                    crate::provider::ProviderRunTermination::unresponsive_provider(
+                    crate::provider::ProviderRunTermination::unresponsive_provider_for(
+                        &provider_name,
                         &reason,
                         crate::session::unix_epoch_ms(),
                     )

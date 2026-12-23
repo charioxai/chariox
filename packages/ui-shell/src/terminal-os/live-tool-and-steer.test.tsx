@@ -127,3 +127,41 @@ test("a settled turn keeps the message nobody confirmed and says so in full righ
     if (answer) assert.match(html, /ap-final/, "the answer is still the answer")
   }
 })
+
+test("row 1509: failed unresponsive turn explains why in plain words with next step and clears running tool indicators at once", () => {
+  const now = Date.now()
+  const failedTurn = {
+    turn_id: "turn-hung",
+    started_at_ms: now - 45_000,
+    completed_at_ms: now,
+    lifecycle: "failed",
+    outcome: {
+      kind: "stream_ended",
+      retryable: true,
+      reason: "OpenCode stopped responding, so Chariox stopped this reply. Send your message again to continue.",
+    },
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Check build status" } },
+    entries: [
+      {
+        entry_index: 2,
+        entry: {
+          kind: "provider_tool",
+          text: JSON.stringify({ tool: "run_command", status: "running", input: { command: "pnpm test" } }),
+          merge_key: "tool:call-1",
+        },
+      },
+    ],
+  } as unknown as SessionHistoryOutlineTurn
+  const html = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      transcript={{ turns: [failedTurn], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.match(html, /The provider stopped responding\./, "plain headline appears in conversation")
+  assert.match(html, /OpenCode stopped responding, so Chariox stopped this reply\./, "provider-specific plain explanation appears")
+  assert.match(html, /Send your message again to continue\./, "next step appears in conversation")
+  assert.doesNotMatch(html, /ap-call-running|data-status="running"|class="[^"]*running[^"]*"/, "failed turn must clear every running indicator at once")
+  assert.doesNotMatch(html, /ap-clock-time/, "failed turn must not leave a live elapsed clock ticking")
+})

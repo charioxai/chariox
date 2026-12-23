@@ -824,3 +824,207 @@ async fn row1438_failed_inbox_turn_counts_between_visible_turns() {
         }
     }
 }
+
+/// Row 1509: a built-in stand-in provider (`unresponsive-structured`) accepts a prompt and then
+/// stops answering structured output polls. Chariox settles the turn with a plain-language
+/// `StreamEnded` notice + next step, fails any in-progress tool call, and clears running state at
+/// once — for every provider.
+#[tokio::test]
+async fn row1509_unresponsive_standin_tells_the_conversation_and_clears_running_state() {
+    let worktree = crate::test_support::TestWorktree::new("row1509-unresponsive-standin");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-row1509",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should attach");
+    let request = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "dev-stub",
+        "unresponsive-structured",
+        "default",
+        "unresponsive-structured",
+    )
+    .with_agent_id(agent.id());
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        "provider-run-row1509-unresponsive",
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "unresponsive-structured".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("test-unresponsive-structured".to_string()),
+        },
+    );
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.sessions
+        .set_active_provider_run(session.id(), Some(run.id().to_string()))
+        .expect("active provider run should be set");
+    app.update_provider_run_projection(run.clone());
+    let prompt = crate::session::PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment.id(),
+        agent.id(),
+        "Check build status\n",
+        crate::session::PromptStatus::Queued,
+    );
+    app.prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+        .expect("prompt should start");
+    let prompt_id = app
+        .prompt_owner_active_prompt_for_agent_snapshot(session.id(), agent.id())
+        .expect("prompt state should load")
+        .expect("prompt should be active")
+        .id()
+        .to_string();
+    app.mark_active_prompt_delivery(
+        session.id(),
+        agent.id(),
+        &prompt_id,
+        crate::session::DurablePromptDeliveryPhase::Delivered,
+        Some(run.id().to_string()),
+        None,
+    )
+    .expect("structured prompt dispatch should be durable");
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let tool_bytes = serde_json::to_vec(&serde_json::json!({
+        "id": "tool-call-1",
+        "tool": "run_command",
+        "status": "running",
+        "input": {"command": "pnpm test"}
+    }))
+    .unwrap();
+    runtime
+        .owned
+        .prompt_activity
+        .write()
+        .entry(run.id().to_string())
+        .or_default()
+        .observe_provider_tool(Some("tool-call-1"), &tool_bytes);
+    assert!(
+        runtime
+            .owned
+            .prompt_activity
+            .read()
+            .get(run.id())
+            .is_some_and(|state| state.has_active_provider_tools()),
+        "running tool must be active before provider stops responding"
+    );
+
+    // Drive the real structured output pump through the built-in `unresponsive-structured`
+    // stand-in until repeated unresponsive poll failures settle the turn.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut settled_error = None;
+    while tokio::time::Instant::now() < deadline {
+        runtime
+            .owned
+            .structured_output_records
+            .mark_output_ready(run.id().to_string());
+        match runtime
+            .pump_owned_structured_provider_output(
+                session.id(),
+                run.id(),
+                vec![attachment.id().to_string()],
+            )
+            .await
+        {
+            Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(15)).await,
+            Err(error) => {
+                settled_error = Some(error);
+                break;
+            }
+        }
+    }
+    let settled_error =
+        settled_error.expect("unresponsive-structured stand-in must settle after repeated polls");
+    assert!(
+        crate::provider::is_unresponsive_provider_error(&settled_error),
+        "built-in stand-in error must classify as unresponsive: {settled_error:?}"
+    );
+
+    // 1. Running state is cleared immediately.
+    assert!(
+        runtime
+            .owned
+            .session_snapshot(session.id())
+            .unwrap()
+            .active_prompt_for_agent(agent.id())
+            .is_none(),
+        "active prompt must clear immediately when Chariox ends an unresponsive turn"
+    );
+
+    // 2. Agent activity records StreamEnded with plain-language notice + next step.
+    let session_state = runtime.owned.session_snapshot(session.id()).unwrap();
+    let activity = runtime.agent_activity_for_session(&session_state);
+    let completed = activity
+        .get(agent.id())
+        .and_then(|entry| entry.last_completed_turn.as_ref())
+        .expect("settled turn must appear in agent activity");
+    assert_eq!(
+        completed.settlement_status,
+        crate::git_observer::CompletedTurnSettlementStatus::Failed
+    );
+    let failure = completed
+        .provider_termination
+        .as_ref()
+        .and_then(|termination| termination.failure.as_ref())
+        .expect("unresponsive turn must record TurnOutcome");
+    assert_eq!(
+        (failure.kind, failure.retryable),
+        (crate::provider::TurnOutcomeKind::StreamEnded, true)
+    );
+    assert!(
+        failure.reason.contains("stopped responding")
+            && failure
+                .reason
+                .contains("Send your message again to continue."),
+        "expected plain-language notice + next step, got {:?}",
+        failure.reason
+    );
+
+    // 3. Pending tool call is settled and no longer left running.
+    assert!(
+        !runtime
+            .owned
+            .prompt_activity
+            .read()
+            .get(run.id())
+            .is_some_and(|state| state.has_active_provider_tools()),
+        "in-progress tool calls must be settled when an unresponsive turn ends"
+    );
+
+    // 4. Every registered provider gets a plain-language notice with next step.
+    for descriptor in crate::provider::PROVIDERS {
+        let termination = crate::provider::ProviderRunTermination::unresponsive_provider_for(
+            descriptor.id,
+            "timed out waiting for response",
+            1_000,
+        );
+        let outcome = termination.failure.expect("outcome must be present");
+        assert_eq!(outcome.kind, crate::provider::TurnOutcomeKind::StreamEnded);
+        assert!(outcome.retryable);
+        assert!(
+            outcome.reason.contains(descriptor.display_name)
+                && outcome.reason.contains("stopped responding")
+                && outcome
+                    .reason
+                    .contains("Send your message again to continue."),
+            "provider {} produced unexpected notice: {:?}",
+            descriptor.id,
+            outcome.reason
+        );
+    }
+}

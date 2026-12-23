@@ -186,19 +186,24 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
         if expected_prompt_id.is_some_and(|expected_prompt_id| prompt.id() != expected_prompt_id) {
             return Ok(false);
         };
-        if let Some(termination) = provider_termination.as_ref() {
-            super::provider_output_fanout::ProviderOutputFanout::new(self.app).fail_pending_tools(
-                &self.prompt_activity,
-                session_id,
-                provider_run_id,
-                termination,
-            );
-        }
         let run = self.provider_store.get_run(provider_run_id)?;
         let failure = provider_termination
             .as_ref()
             .and_then(|termination| termination.failure.clone())
             .unwrap_or_else(|| crate::provider::TurnOutcome::classify(run.adapter_key(), message));
+        if failure.is_error() {
+            let tool_reason = provider_termination
+                .as_ref()
+                .map(|termination| termination.reason.as_str())
+                .unwrap_or_else(|| failure.reason.as_str());
+            super::provider_output_fanout::ProviderOutputFanout::new(self.app)
+                .fail_pending_tools_with_reason(
+                    &self.prompt_activity,
+                    session_id,
+                    provider_run_id,
+                    tool_reason,
+                );
+        }
         let diagnosed = self
             .provider_store
             .record_terminal_diagnostic(provider_run_id, message.to_string())?;
