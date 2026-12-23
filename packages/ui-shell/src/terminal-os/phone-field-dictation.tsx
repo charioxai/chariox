@@ -3,7 +3,7 @@
 // Universal phone text-field dictation pill (row 1360): lazy-loaded with PhonePromptLayout so it adds
 // 0 B to the initial bundle while giving any focused text field outside the Prompt bar / Messages compose
 // a glass-consistent Dictate mic pill with Listening/Stop/Transcribing, plain errors, and no keyboard popup.
-import { memo, useEffect, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
@@ -261,7 +261,8 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
 
   // Anchor from the visual viewport bottom via `top` (matching PhoneSheetControls's coordinate system)
   // so the pill sits directly above Wayland squeekboard / mobile OSKs even when innerHeight === visualViewport.height.
-  useEffect(() => {
+  // Before the first picture, so it never shows at the foot of the screen first.
+  useLayoutEffect(() => {
     const view = focusedField?.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null)
     const viewport = view?.visualViewport
     if (!visible || !view || !viewport) { setViewportBottom(null); return }
@@ -269,7 +270,15 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
     const update = () => {
       raf = 0
       if (view.document.hidden) return
-      const bottom = Math.round(viewport.offsetTop + viewport.height)
+      // The prompt keeps its Send button and its microphone free: the pill lies above it. Under a sheet the prompt cannot be pressed.
+      const bar = view.document.querySelector<HTMLElement>(".prompt-bar"), prompt = bar && !bar.closest("[inert]") ? bar.getBoundingClientRect() : null
+      const visibleBottom = viewport.offsetTop + viewport.height
+      const free = prompt && prompt.height > 0 && prompt.top > viewport.offsetTop ? Math.min(visibleBottom, prompt.top) : visibleBottom
+      // Nor does it lie on the field that is being written in: then it goes above that field.
+      const target = (focusedField ?? recordingFieldRef.current)?.getBoundingClientRect()
+      const height = view.document.querySelector<HTMLElement>("[data-phone-field-dictation]")?.offsetHeight ?? 0
+      const under = target && target.top < free && target.bottom > free - height && target.top - height > viewport.offsetTop
+      const bottom = Math.round(under ? target.top : free)
       setViewportBottom(bottom > 0 ? bottom : null)
     }
     const schedule = () => {

@@ -103,3 +103,38 @@ test("Row 1456: PhoneFieldDictation does not mount over the composer mic when Te
     "Returning focus to Terminal dismisses any previously shown field Dictate pill",
   )
 })
+
+test("Row 1650: the Dictate pill lies above the prompt and its Send button, and above the keyboard when that is higher", async t => {
+  const dom = new JSDOM(`<!doctype html><body><div class="terminal-os"><div class="shell"><input type="search" aria-label="Search"><div class="layer"><div class="prompt-bar"><button class="send-button">Send</button></div></div></div></div></body>`, { url: "https://chariox.test/", pretendToBeVisual: true })
+  const win = dom.window, doc = win.document
+  const previous = { window: globalThis.window, document: globalThis.document, HTMLElement: globalThis.HTMLElement, IS_REACT_ACT_ENVIRONMENT: (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT }
+  Object.assign(globalThis, { window: win, document: doc, HTMLElement: win.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true })
+  const viewport = Object.assign(new win.EventTarget(), { offsetTop: 0, height: 844 })
+  Object.defineProperty(win, "visualViewport", { value: viewport })
+  const bar = doc.querySelector<HTMLElement>(".prompt-bar")!, field = doc.querySelector("input")!
+  bar.getBoundingClientRect = () => ({ top: 784, height: 52, bottom: 836, left: 8, right: 382, width: 374, x: 8, y: 784, toJSON: () => ({}) })
+  const root = createRoot(doc.body.appendChild(doc.createElement("div")))
+  t.after(() => { act(() => { root.unmount() }); Object.assign(globalThis, previous); dom.window.close() })
+  const foot = () => /calc\((\d+)px/.exec(doc.querySelector<HTMLElement>("[data-phone-field-dictation]")!.style.top)?.[1]
+  const resized = async () => { await act(async () => { viewport.dispatchEvent(new win.Event("resize")) }); await settle() }
+
+  await act(async () => { root.render(<PhoneFieldDictation />) })
+  await act(async () => { field.focus() })
+  assert.equal(foot(), "784", "above the prompt from its first picture")
+  viewport.height = 524
+  await resized()
+  assert.equal(foot(), "524", "above the keyboard that covers the prompt")
+  viewport.height = 844
+  doc.querySelector<HTMLElement>(".layer")!.setAttribute("inert", "")
+  await resized()
+  assert.equal(foot(), "844", "a prompt under a sheet cannot be pressed and keeps no place")
+  doc.querySelector<HTMLElement>(".layer")!.removeAttribute("inert")
+  Object.defineProperty(win.HTMLElement.prototype, "offsetHeight", { configurable: true, get: () => 52 })
+  let top = 600
+  field.getBoundingClientRect = () => ({ top, height: 44, bottom: top + 44, left: 8, right: 382, width: 374, x: 8, y: top, toJSON: () => ({}) })
+  await resized()
+  assert.equal(foot(), "784", "a field higher up does not move it")
+  top = 736
+  await resized()
+  assert.equal(foot(), "736", "above the field that would lie under it")
+})
