@@ -150,4 +150,7 @@ test("row 1764: only a refused press says so, and only while the same is shown",
   await page.evaluate(sound => globalThis.lock.show(0, sound), { ...one, title: "Two" })
   await bar.getByText("The Tones").waitFor()
   assert.equal(await refused.count(), 0, "the next song has its artist again")
+  await page.evaluate(sound => globalThis.lock.show(0, sound), { ...one, playing: false })
+  await bar.getByRole("button", { name: "Play", exact: true }).waitFor()
+  assert.equal(await refused.count(), 0, "and what was refused once is not refused when it comes back")
 })

@@ -188,9 +188,10 @@ const LockSound = memo(function LockSound({ navigator, kernelId, value }: {
     try { await navigator.requestKernel(kernelId, deviceLockRequest({ action }) as unknown as Record<string, unknown>) }
     catch (error) { setRefused(shown); throw error }
   })
-  const sound = parseLockScreenSound(value)
+  const sound = parseLockScreenSound(value), shown = JSON.stringify(sound), failed = refused === shown
+  // What changed since is not refused, also when the same comes back later.
+  if (refused !== null && !failed) setRefused(null)
   if (!sound) return null
-  const shown = JSON.stringify(sound), failed = refused === shown
   const line = failed ? "Did not work. Try again." : sound.line
   return (
     <section className="device-lock-notif-card device-lock-sound" aria-label="Now playing" data-lock-sound={sound.playing ? "playing" : "paused"}>
