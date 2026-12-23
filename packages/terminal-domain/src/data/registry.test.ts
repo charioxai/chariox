@@ -29,6 +29,8 @@ const transcript = { turns: [], cursor: null, paging: false, revision: "r", blob
 const fixtures: Readonly<Record<string, unknown>> = {
   kernels: [{ kernelId: "k1", displayName: "Studio", issuer: "cloud", machineName: "box", machineId: "m", relay_token: secret, passphrase: secret }],
   "kernel.terminals": [{ terminal_id: "t1", scope: "kernel", title: "Terminal 1", program: "/bin/bash", working_directory: "/home/me", cols: 80, rows: 24, status: { state: "running", token: secret }, driver: { state: "free", api_key: secret }, opened_by: { kind: "user", password: secret }, user_interacted: true, created_at_ms: 1, output_offset: 0, secret }],
+  "room.collaborators": ["Ada", "Ben"],
+  "room.extensions": { agents: [{ id: "a1", label: "agent-1", token: secret }], rows: [{ key: "mcp:search", kind: "mcp", name: "search", detail: "Finds pages", credentialRequired: false, runtime: null, api_token: secret }], applied: ["mcp:search"], password: secret },
   room_list: snapshot,
   "room.view": { title: "Room", agents: [agent], transcripts: { a1: transcript }, secret },
   "room.finished_work": [{ work_id: "work", agent_id: "a1", state: "completed", reason: "Finished", last_progress_at_ms: 1, api_token: secret }],
@@ -145,7 +147,7 @@ test("dp-S2 sanitize drops secret-shaped fields wherever they are, for every res
 
 test("dp-S2 sanitize refuses a value of the wrong shape instead of storing it", () => {
   // A list resource keeps an empty list: the kernel said there is nothing.
-  const lists = new Set(["kernels", "app.agent_permissions", "agents.search", "kernel.terminals", "room.finished_work", "files.transfers", "vault.entries", "accounts", "accounts.copies", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs", "rooms.archived"])
+  const lists = new Set(["kernels", "app.agent_permissions", "agents.search", "kernel.terminals", "room.finished_work", "room.collaborators", "files.transfers", "vault.entries", "accounts", "accounts.copies", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs", "rooms.archived"])
   for (const resource of resources) for (const wrong of [null, "text", 7, []]) assert.ok(resource.sanitize(wrong) === undefined || (Array.isArray(wrong) && lists.has(resource.name)), `${resource.name} kept ${JSON.stringify(wrong)}`)
   assert.deepEqual(resources.find(resource => resource.name === "kernels")!.sanitize([]), [], "an empty directory is a value")
   assert.ok(resources.find(resource => resource.name === "room_list")!.sanitize({ ...snapshot, sessions_next_cursor: "more" }) === undefined, "a page of the Room list is not the Room list")

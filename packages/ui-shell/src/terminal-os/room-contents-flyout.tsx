@@ -47,7 +47,7 @@ export const RoomContentsFlyout = memo(function RoomContentsFlyout({ navigator, 
   const [branch, setBranch] = useState<{ readonly kind: Branch; readonly anchor: HTMLElement; readonly keyboard?: boolean } | null>(null)
   const [details, setDetails] = useState<{ readonly agent: AgentSummary; readonly anchor: HTMLElement } | null>(null)
   const members = useRoomCollaborators(navigator, kernel.id, entry.room.id, true)
-  const collaborators = members.phase === "ready" ? members.names : []
+  const collaborators = members ?? []
   const [action, setAction] = useState<{ readonly kind: RoomChange["kind"]; readonly anchor: HTMLElement } | null>(null)
   const [deletingAgent, setDeletingAgent] = useState<AgentSummary | null>(null)
   const [busy, setBusy] = useState(false)

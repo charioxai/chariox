@@ -3,29 +3,35 @@
 // The Room's Extensions view: pick one of the Room's agents and tick the MCPs, Scripts and
 // Connectors it may use, in the prototype's Node-extensions panel. Skills are not here:
 // they are used through `$` in the prompt.
-import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
+import { Fragment, memo, useEffect, useMemo, useRef, useState, useLayoutEffect } from "react"
 import { reportUiError } from "./ui-error.js"
 
-import { heldViewLink, type KernelId, type Navigator } from "@chariox/terminal-domain"
+import { heldViewLink, roomExtensionsResource, type KernelId, type Navigator } from "@chariox/terminal-domain"
 
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { extensionGroups, extensionsChanged, startRoomExtensions, type RoomExtensionsSession } from "./room-extensions-session.js"
 import { useStore } from "./use-store.js"
+import { useDataStore } from "./data/data-context.js"
 
 export const RoomExtensions = memo(function RoomExtensions({ navigator, kernelId, roomId, agentId, fixedAgent = false, onChanged }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agentId: string | null; readonly fixedAgent?: boolean; /** The kernel accepted a grant or revoke: the agents' audit has a new entry. */ readonly onChanged: () => void }) {
+  const store = useDataStore()
   const [session, setSession] = useState<RoomExtensionsSession | null>(null)
   // The agent the person had in the prompt when the view opened; choosing another is the view's own business.
   const opening = useRef(agentId)
   const fixedId = fixedAgent ? agentId : null
   const onChangedRef = useRef(onChanged)
   onChangedRef.current = onChanged
-  useEffect(() => {
+  // Before the first picture, so a remembered list is on it.
+  useLayoutEffect(() => {
     const link = heldViewLink(navigator, kernelId)
-    const started = startRoomExtensions(link, roomId, fixedAgent ? fixedId : opening.current, () => onChangedRef.current(), fixedAgent)
+    const started = startRoomExtensions(link, roomId, fixedAgent ? fixedId : opening.current, () => onChangedRef.current(), fixedAgent, {
+      read: agent => { const view = store.view(roomExtensionsResource, kernelId, { roomId, agentId: agent }); return view.state === "data" ? view.data : null },
+      save: (agent, extensions) => store.put(roomExtensionsResource, kernelId, { roomId, agentId: agent }, extensions),
+    })
     setSession(started)
     return () => { started.close(); void link.close() }
-  }, [navigator, kernelId, roomId, fixedAgent, fixedId])
+  }, [navigator, store, kernelId, roomId, fixedAgent, fixedId])
   return session ? <Panel session={session} fixedAgent={fixedAgent} /> : null
 })
 
@@ -57,8 +63,8 @@ const Panel = memo(function Panel({ session, fixedAgent }: { readonly session: R
       <label className="workflow-inspector-text"><span>Search extensions</span>
         <input data-extension-search value={state.search} placeholder="Name, description, adapter" onChange={event => session.search(event.target.value)} />
       </label>
-      {state.phase === "loading" ? <div className="workflow-extensions-loading"><span className="agent-dot working" aria-hidden="true" />Loading extensions</div> : null}
-      {state.phase === "ready" ? (
+      {state.phase === "loading" && !state.listed ? <div className="workflow-extensions-loading"><span className="agent-dot working" aria-hidden="true" />Loading extensions</div> : null}
+      {state.phase !== "failed" && state.listed ? (
         <div className="workflow-extensions-sections">
           {extensionGroups.map(group => {
             const rows = rowsByKind.get(group.kind) ?? []

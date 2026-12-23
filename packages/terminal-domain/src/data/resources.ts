@@ -427,6 +427,41 @@ export const finishedRoomWorkResource = defineResource<readonly FinishedRoomWork
   merge: mergeValue,
 })
 
+const names = (value: unknown): value is readonly string[] => Array.isArray(value) && value.every(name => typeof name === "string")
+
+/** The names of the people in a Room; read again whenever a window that shows them opens. */
+export const roomCollaboratorsResource = defineResource<readonly string[], { readonly roomId: string }>({
+  name: "room.collaborators", scope: "room", params: roomParams, cache: "memory", maxBytes: 64 * 1024,
+  schema: 1, revision: "kernel-request", feed: null, owners: ["sidebar"],
+  sanitize: value => names(value) ? [...value] : undefined,
+  merge: mergeValue,
+})
+
+export type ExtensionRowKind = "mcp" | "script" | "connector"
+/** What an agent's workspace has installed and which of it the agent may use, as the Room's Extensions view shows it. */
+export interface RoomExtensions {
+  readonly agents: readonly { readonly id: string; readonly label: string }[]
+  readonly rows: readonly { readonly key: string; readonly kind: ExtensionRowKind; readonly name: string; readonly detail: string; readonly credentialRequired: boolean; readonly runtime: string | null }[]
+  readonly applied: readonly string[]
+}
+
+export const roomExtensionsResource = defineResource<RoomExtensions, { readonly roomId: string; readonly agentId: string }>({
+  name: "room.extensions", scope: "room", params: { encode: params => JSON.stringify([params.roomId, params.agentId]) }, cache: "memory", maxBytes: 256 * 1024,
+  schema: 1, revision: "kernel-request", feed: null, owners: ["room", "workflow"],
+  sanitize: value => {
+    if (!isRecord(value) || !Array.isArray(value.agents) || !Array.isArray(value.rows) || !names(value.applied)) return undefined
+    return {
+      agents: value.agents.filter(isRecord).map(agent => ({ id: String(agent.id), label: String(agent.label) })),
+      rows: value.rows.filter(isRecord).map(row => ({
+        key: String(row.key), kind: row.kind as ExtensionRowKind, name: String(row.name), detail: String(row.detail ?? ""),
+        credentialRequired: row.credentialRequired === true, runtime: typeof row.runtime === "string" ? row.runtime : null,
+      })),
+      applied: [...value.applied],
+    }
+  },
+  merge: mergeValue,
+})
+
 export const machineRoomResources = defineResource<{
   readonly processes: readonly unknown[]
   readonly disk_usage: readonly unknown[]
@@ -544,4 +579,4 @@ export const slicesResource = defineResource<readonly SliceRecord[], undefined>(
 })
 
 /** Every resource the layer knows, by the name used in storage; the window resources' decoders load with their windows (window-resources.ts). */
-export const resources: readonly AnyResource[] = [kernelsResource, pendingKernelRemovalsResource, roomListResource, roomViewResource, launchCatalogResource, filesExistenceResource, remoteJobPolicyResource, offloadWithoutAskingResource, usageLimitResumeResource, browserH264Resource, assistantToolLoadingResource, roomAgentToolLoadingResource, desktopAppsResource, roomAppsResource, roomWorkflowsResource, finishedRoomWorkResource, machineRoomResources, deviceLockResource, personInboxResource, ownerViewResource, skillsCatalogResource, slicesResource, agentsSearchResource, personDocResource, kernelTerminalsResource, componentUpdatesResource, kernelSourcesResource, kernelAccessGrantsResource, deviceAreasResource, deviceLocationResource, deviceCameraResource, phoneStatusResource, messagesStatusResource, ...windowResources]
+export const resources: readonly AnyResource[] = [kernelsResource, pendingKernelRemovalsResource, roomListResource, roomViewResource, launchCatalogResource, filesExistenceResource, remoteJobPolicyResource, offloadWithoutAskingResource, usageLimitResumeResource, browserH264Resource, assistantToolLoadingResource, roomAgentToolLoadingResource, desktopAppsResource, roomAppsResource, roomWorkflowsResource, finishedRoomWorkResource, roomCollaboratorsResource, roomExtensionsResource, machineRoomResources, deviceLockResource, personInboxResource, ownerViewResource, skillsCatalogResource, slicesResource, agentsSearchResource, personDocResource, kernelTerminalsResource, componentUpdatesResource, kernelSourcesResource, kernelAccessGrantsResource, deviceAreasResource, deviceLocationResource, deviceCameraResource, phoneStatusResource, messagesStatusResource, ...windowResources]

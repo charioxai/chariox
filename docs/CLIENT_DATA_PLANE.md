@@ -68,6 +68,8 @@ The feed column names the subscription that supplies new data. A dash means the 
 | `project.environment` | kernel | persist | kernel-poll | — | environment |
 | `room_list` | kernel | persist | kernel-feed | room_list | sidebar, project, room, new-room |
 | `room.apps` | room | persist | kernel-feed | app_installations | room |
+| `room.collaborators` | room | memory | kernel-request | — | sidebar |
+| `room.extensions` | room | memory | kernel-request | — | room, workflow |
 | `room.finished_work` | room | memory | kernel-request | — | room |
 | `rooms.archived` | kernel | memory | kernel-feed | archived_rooms | settings |
 | `room.remote_jobs` | room | persist | kernel-poll | — | room |
