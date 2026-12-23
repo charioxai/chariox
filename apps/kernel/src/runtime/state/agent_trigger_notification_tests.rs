@@ -3510,6 +3510,65 @@ async fn a_proven_remote_steer_rejection_removes_its_provisional_lineage() {
     }
 }
 
+/// A notification sent into a running turn on another machine that restarted inside the delivery:
+/// it is not sent again, the conversation says so and the notification counts as not confirmed.
+#[tokio::test]
+async fn a_remote_steer_the_worker_lost_inside_its_delivery_is_not_sent_again() {
+    let rig = rig().await;
+    let workflow = rig.workflow_with_exit("pipeline");
+    let source = rig.register(&workflow);
+    rig.runtime
+        .create_agent_trigger(rig.request(&source), "local")
+        .await
+        .unwrap();
+    rig.complete(&workflow, "first", "released");
+    rig.pass().await;
+    let owned = &rig.runtime.owned;
+    let room = owned.session_store.get_session(&rig.session_id).unwrap();
+    let queued = owned.prompt_state_owner.state_parts(&room, &rig.agent_id).1[0]
+        .id()
+        .to_owned();
+    let (prepared, reservation) = rig.remote_steer_intent(&queued);
+    prepared.prompt.release_remote_steer(reservation);
+    let receipt = crate::transport::relay_peer::LeasedPromptReceipt {
+        home_prompt_id: queued.clone(),
+        worker_provider_run_id: "notification-run".into(),
+        phase: crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(
+            crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
+        ),
+        target_home_prompt_id: Some(prepared.target_active_prompt_id.clone()),
+        execution_lease_id: Some("notification-lease".into()),
+    };
+    for _ in 0..2 {
+        owned
+            .reconcile_remote_queued_prompt_steer_receipt(
+                &rig.session_id,
+                &rig.agent_id,
+                &queued,
+                &receipt,
+            )
+            .unwrap();
+    }
+    assert!(
+        rig.queued_prompts().is_empty(),
+        "{:?}",
+        rig.queued_prompts()
+    );
+    let events = owned
+        .operational_history_store
+        .load_session_events(&rig.session_id, Some(&rig.agent_id))
+        .unwrap();
+    let with = |text: &str| {
+        events
+            .iter()
+            .filter(|event| format!("{event:?}").contains(text))
+            .count()
+    };
+    assert_eq!(with(super::steer_delivery_notes::TURN_ENDED_FIRST), 1);
+    rig.pass().await;
+    assert!(rig.queued_prompts().is_empty(), "it is not fired again");
+}
+
 #[tokio::test]
 async fn r7_app_agent_receipts_recognize_local_and_remote_general_steer() {
     use crate::durable_state::app_automations::AppAutomationMutation;

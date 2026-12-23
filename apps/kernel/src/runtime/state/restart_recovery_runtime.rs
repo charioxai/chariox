@@ -8917,6 +8917,119 @@ mod tests {
         }
     }
 
+    /// Row 1766: a failed turn holds the queue until the person answers. Stop answers it like
+    /// Cancel on its card: the waiting message stays and goes on. Base: Stop threw it away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_of_a_failed_turn_lets_the_waiting_message_go() {
+        use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+
+        let worktree = crate::test_support::TestWorktree::new("row1766-stop-failed-turn");
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let worktree_str = worktree.path().to_string_lossy().into_owned();
+        let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+        let (session, _) = KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new("workspace-r1766", &worktree_str))
+            .expect("session should create");
+        let agent = KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(session.id(), "dev-stub").with_worktree(&worktree_str),
+            )
+            .expect("agent should create");
+        let attachment = KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "attachment-r1766",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("attachment should attach");
+        let store = app.durable_state_store();
+        let begin = |prompt: &str| {
+            store
+                .agent_lifecycle(Operation::Begin {
+                    owner: session.owner_user_id().to_string(),
+                    room: session.id().to_string(),
+                    agent: agent.id().to_string(),
+                    prompt: prompt.to_string(),
+                    run: None,
+                    now: crate::session::unix_epoch_ms(),
+                })
+                .expect("task should begin");
+        };
+        let failed = "prompt-r1766-failed";
+        begin(failed);
+        store
+            .agent_lifecycle(Operation::BlockInterrupted {
+                task: failed.into(),
+                prompt: failed.into(),
+                reason: "could not start; waiting for the person".into(),
+            })
+            .expect("task should block");
+        let waiting = PromptQueueItem::new(
+            "pending-r1766",
+            attachment.id(),
+            agent.id(),
+            "message behind the failed turn",
+            PromptStatus::Queued,
+        )
+        .with_durable_operation("op-r1766", "fp-r1766");
+        let crate::session::PromptSubmissionOutcome::Queued { prompt: waiting } = app
+            .prompt_owner_submit_prepared_prompt(session.id(), waiting, true)
+            .expect("message should queue")
+        else {
+            panic!("message must wait");
+        };
+        begin(waiting.id());
+        let runtime = crate::runtime::router::CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(app)),
+            1,
+        )
+        .runtime_state();
+
+        let answer = runtime
+            .cancel_parked_agent_task(
+                &crate::local::CancelActivePromptRequest {
+                    session_id: session.id().to_string(),
+                    attachment_id: attachment.id().to_string(),
+                    target_agent_id: Some(agent.id().to_string()),
+                    expected_prompt_id: None,
+                    expected_stop_ends: None,
+                },
+                agent.id(),
+            )
+            .await
+            .expect("Stop should end the failed turn");
+        assert!(answer.is_some(), "Stop ended nothing");
+        let task = |prompt: &str| store.agent_task(prompt).unwrap().expect("task");
+        assert_eq!(task(failed).state, ExecutionState::Cancelled);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .expect("session should load");
+            let (_, queued) = runtime
+                .owned
+                .prompt_state_owner
+                .state_parts(&session, agent.id());
+            if queued.iter().all(|prompt| prompt.id() != waiting.id()) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the waiting message never went on: {queued:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_ne!(
+            task(waiting.id()).state,
+            ExecutionState::Cancelled,
+            "Stop threw the waiting message away"
+        );
+    }
+
     /// Row 865: when the owner resumes a blocked task that is holding a queued successor after
     /// restart, the resumed task's continuation starts first while the successor stays queued
     /// behind it.

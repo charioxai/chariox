@@ -1701,6 +1701,19 @@ fn a_prompt_that_cannot_start_on_a_worker_says_why() {
     );
     assert!(unreachable.retryable);
     assert!(unreachable.reason.contains("is not connected"));
+
+    let no_answer = remote_dispatch_failure_outcome(
+        &DaemonError::LocalTransport {
+            operation: "reach the worker before sending",
+            message: "timed out waiting for relay peer response after 60000ms".to_string(),
+        },
+        "kernel-lab",
+    );
+    assert!(no_answer.retryable);
+    assert_eq!(
+        no_answer.reason,
+        "The other machine could not be reached in time, so the message was not sent. Send it again."
+    );
 }
 
 // MP-08/MP-10/MP-11: failed idle admission must retry through the real peer

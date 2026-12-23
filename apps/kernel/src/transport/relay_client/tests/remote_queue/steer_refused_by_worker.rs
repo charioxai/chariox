@@ -32,7 +32,7 @@ impl RemoteQueueFixture {
     }
 
     /// The worker's process ends and starts again on the same state.
-    async fn restart_worker(&mut self) -> Box<dyn std::any::Any + Send + Sync> {
+    pub(super) async fn restart_worker(&mut self) -> Box<dyn std::any::Any + Send + Sync> {
         let _ = self.shutdown_worker.send(true);
         (&mut self.connector_worker)
             .await
@@ -81,7 +81,7 @@ impl RemoteQueueFixture {
         Box::new(recovery)
     }
 
-    async fn project_first_completion(&self, first: &str, worker_run_id: String) {
+    pub(super) async fn project_first_completion(&self, first: &str, worker_run_id: String) {
         let event = RelayPeerEvent::LeasedRuntimeProjection {
             home_session_id: self.session_id.clone(),
             home_agent_id: self.agent_id.clone(),

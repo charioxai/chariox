@@ -1198,6 +1198,93 @@ async fn wake_reaches_a_leased_agent_after_its_worker_restarts() {
     );
 }
 
+#[test]
+fn an_urgent_message_the_worker_lost_inside_its_delivery_ends_with_the_restart() {
+    run_test(urgent_message_the_worker_lost_inside_its_delivery_ends_with_the_restart);
+}
+
+/// The worker restarts while it hands an agent's urgent message to the running turn: nobody
+/// knows whether the turn had it. It ends as undelivered, is not sent again, and the next
+/// message goes on. Base: the home asked the worker for ever and held every later message.
+async fn urgent_message_the_worker_lost_inside_its_delivery_ends_with_the_restart() {
+    let _tools = with_room_tools();
+    let mut fixture = LiveWorker::start().await;
+    let worker = start_agent_worker(&fixture, agent_worker_state(&fixture)).await;
+    let room = fixture.rooms[0].clone();
+    let attachment = owner_attachment(&fixture, &room).await;
+    let leased = spawn_on_agent_worker(&mut fixture, &room).await;
+    run_turn(&fixture, &room, &attachment, &leased, "MP-10 A10 busy turn").await;
+    let running = {
+        let app = fixture.home.app.lock().await;
+        let session = app.sessions().get_session(&room).unwrap();
+        app.prompt_state_owner()
+            .active_prompt_for_agent(&session, &leased)
+            .expect("the busy leased turn")
+            .id()
+            .to_string()
+    };
+    worker.run_for(&fixture, &leased, &running).await;
+    let store = store(&fixture).await;
+    let lost = urgent_message(&store, &room, &leased, "a10-urgent-interrupted");
+    let steer = format!("agent-event-{leased}-{}", lost.sequence);
+    let remote = binding(&fixture, &leased).await;
+    // The worker stored that it began and got no further before it stopped.
+    assert!(
+        crate::app::RemoteLeaseRuntime::new(&mut *worker.router.app.lock().await)
+            .reserve_leased_prompt_steer(
+                &remote.leased_agent_id,
+                &steer,
+                &running,
+                remote.active_worker_provider_run_id.as_deref().unwrap(),
+            )
+            .unwrap()
+    );
+    worker
+        .router
+        .app
+        .lock()
+        .await
+        .relay_client_state()
+        .write()
+        .await
+        .test_lose_next_leased_steer_response();
+    let _ = fixture
+        .home
+        .runtime_state
+        .deliver_agent_inbox_for_test(&room, &leased)
+        .await;
+    let held = store
+        .agent_event_for_prompt(&room, &leased, &steer)
+        .unwrap()
+        .map(|event| event.state);
+    let worker = worker.restart(&fixture).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let ended = loop {
+        let event = store
+            .agent_inbox(&room, &leased, 0)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.sequence == lost.sequence);
+        if event
+            .as_ref()
+            .is_none_or(|event| !matches!(event.state.as_str(), "uncertain" | "submitting"))
+            || tokio::time::Instant::now() > deadline
+        {
+            break event.map(|event| event.state);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    worker.stop().await;
+    fixture.stop().await;
+    assert_eq!(held.as_deref(), Some("uncertain"));
+    assert_ne!(ended.as_deref(), Some("uncertain"), "held for ever");
+    assert_ne!(ended.as_deref(), Some("pending"), "it is not sent again");
+    assert!(
+        !ended.as_deref().is_some_and(is_delivered),
+        "nobody can say that it arrived: {ended:?}"
+    );
+}
+
 /// The owner opens a sudo window for `agent` through the real entry and
 /// answers the passkey popup; returns the owner and the verification time.
 async fn open_leased_sudo(
