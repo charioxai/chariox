@@ -1513,7 +1513,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     };
                     super::supervision::cancel_intent(tx, &mut t, reason)?;
                     if !deadline {
-                        t.reason = "Room ended or agent removed".into();
+                        t.reason = super::ROOM_ENDED_OR_AGENT_REMOVED_REASON.into();
                     }
                     t.revision += 1;
                     save(tx, &t)?;

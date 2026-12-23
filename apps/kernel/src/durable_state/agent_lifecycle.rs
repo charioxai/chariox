@@ -1,5 +1,7 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: home-owned task/inbox transactions.
 //! No provider I/O occurs here. Intent commits precede every dispatch.
+pub(crate) const ROOM_ENDED_OR_AGENT_REMOVED_REASON: &str = "Room ended or agent removed";
+
 #[cfg(test)]
 mod batch_task_tests;
 #[cfg(test)]

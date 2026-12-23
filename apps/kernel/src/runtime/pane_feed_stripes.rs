@@ -235,6 +235,17 @@ fn tasks(session: &RuntimeSession, agent_id: &str) -> Vec<PaneStripe> {
     let mut stripes = Vec::new();
     for task in &tasks {
         if Some(task.task_id.as_str()) == latest && task.state == ExecutionState::Cancelled {
+            if task.goal.is_none()
+                && session.status() != crate::session::SessionStatus::Ended
+                && task.reason
+                    == crate::durable_state::agent_lifecycle::ROOM_ENDED_OR_AGENT_REMOVED_REASON
+                && session
+                    .agents()
+                    .iter()
+                    .any(|agent| agent.id() == agent_id && !agent.archived())
+            {
+                continue;
+            }
             let kind = if task.goal.is_some() {
                 "/goal"
             } else {
