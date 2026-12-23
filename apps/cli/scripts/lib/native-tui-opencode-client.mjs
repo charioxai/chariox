@@ -1,7 +1,5 @@
-import { spawn } from "node:child_process"
 import { readdir, readFile } from "node:fs/promises"
-
-const RUN_TIMEOUT_MS = 240_000
+import { basename } from "node:path"
 
 export function clientPassword(commandLine, environment, proxyUrl) {
   const args = commandLine.split("\0")
@@ -22,53 +20,36 @@ export async function openCodeClientPassword(proxyUrl) {
   throw new Error(`no OpenCode client is connected to ${proxyUrl}`)
 }
 
-/** Sends one message to the same conversation through the proxy, with OpenCode's own `run` command. */
-export async function runOpenCodeMessage({ proxyUrl, providerSessionId, worktree, prompt, file }) {
-  const executable = process.env.CHARIOX_OPENCODE_BIN?.trim() || "opencode"
+async function post(proxyUrl, path, body) {
   const password = await openCodeClientPassword(proxyUrl)
-  await new Promise((resolve, reject) => {
-    const child = spawn(executable, [
-      "run",
-      "--server",
-      proxyUrl,
-      "--session",
-      providerSessionId,
-      ...(file ? ["--file", file] : []),
-      prompt,
-    ], {
-      cwd: worktree,
-      env: { ...process.env, OPENCODE_PASSWORD: password },
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    let output = ""
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM")
-      reject(new Error(`opencode run timed out\n${output}`))
-    }, RUN_TIMEOUT_MS)
-    child.stdout.on("data", (chunk) => { output += chunk.toString("utf8") })
-    child.stderr.on("data", (chunk) => { output += chunk.toString("utf8") })
-    child.once("error", (error) => {
-      clearTimeout(timer)
-      reject(error)
-    })
-    child.once("exit", (code, signal) => {
-      clearTimeout(timer)
-      if (code === 0) resolve()
-      else reject(new Error(`opencode run exited with ${signal ?? code}\n${output}`))
-    })
-  })
-}
-
-/** What OpenCode's client sends when a person enters `/name arguments`. */
-export async function runOpenCodeCommand({ proxyUrl, providerSessionId, name, text }) {
-  const password = await openCodeClientPassword(proxyUrl)
-  const response = await fetch(`${proxyUrl}/api/session/${providerSessionId}/command`, {
+  const response = await fetch(`${proxyUrl}${path}`, {
     method: "POST",
     headers: {
       authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`,
       "content-type": "application/json",
     },
-    body: JSON.stringify({ name, text }),
+    body: JSON.stringify(body),
   })
-  if (!response.ok) throw new Error(`OpenCode command answered ${response.status}: ${await response.text()}`)
+  if (!response.ok) throw new Error(`OpenCode answered ${response.status} to ${path}: ${await response.text()}`)
+}
+
+/**
+ * What OpenCode's client sends when a person enters a message. OpenCode's own `run`
+ * cannot stand in for it: it refuses every permission question and waits for a
+ * message id that the kernel replaces.
+ */
+export async function runOpenCodeMessage({ proxyUrl, providerSessionId, prompt, file }) {
+  await post(proxyUrl, `/api/session/${providerSessionId}/prompt`, {
+    text: prompt,
+    files: file
+      ? [{ uri: `data:text/plain;base64,${(await readFile(file)).toString("base64")}`, name: basename(file) }]
+      : [],
+    agents: [],
+    delivery: "steer",
+  })
+}
+
+/** What OpenCode's client sends when a person enters `/name arguments`. */
+export async function runOpenCodeCommand({ proxyUrl, providerSessionId, name, text }) {
+  await post(proxyUrl, `/api/session/${providerSessionId}/command`, { name, text })
 }

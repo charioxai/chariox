@@ -322,30 +322,33 @@ async function runProvider(provider, options) {
         providerSessionId,
         worktree,
         file: textPath,
-        prompt: `Reply with exactly ${nativeMarker} and nothing else.`,
+        prompt: "Reply with exactly the text of the attached file and nothing else.",
       })
     } else if (provider === "claude") {
       await screenStuff(claudeScreen, `@${imagePath} Reply with exactly ${nativeMarker} and nothing else.`)
       await sleep(250)
       await screenStuff(claudeScreen, "\r")
     }
-    await waitForLogOccurrences(logs.proxy, provider === "codex" ? "attachmentCount\":1" : "native_prompt_attachments_observed", 1)
+    await waitForLogOccurrences(logs.proxy, provider === "codex" ? "attachmentCount\":1" : provider === "opencode" ? "attachments\":1" : "native_prompt_attachments_observed", 1)
     await waitForHistoryOutput(client, sessionId, attachment.id, agent.id, nativeMarker)
-    if (provider !== "claude") {
+    if (provider === "codex") {
       await waitForLogOccurrences(logs.proxy, "attachments_forwarded", 1)
     }
 
     const charioxAttachmentPath = path.join(root, `${provider}-chariox-note.txt`)
     await writeFile(charioxAttachmentPath, `${charioxMarker}\n`)
-    const charioxPrompt = provider === "claude"
-      ? `Reply with exactly ${charioxMarker} and nothing else.`
+    const charioxPrompt = provider === "opencode"
+      ? "Reply with exactly the text of the attached file and nothing else."
       : `Reply with exactly ${charioxMarker} and nothing else.`
     await client.send(submitPromptRequest(sessionId, attachment.id, agent.id, charioxPrompt, [
       provider === "codex" || provider === "claude"
         ? { url: imagePath, mime: "image/png", filename: path.basename(imagePath) }
         : { url: `file://${charioxAttachmentPath}`, mime: "text/plain", filename: path.basename(charioxAttachmentPath) },
     ]))
-    await waitForLogOccurrences(logs.proxy, "attachments_forwarded", provider === "claude" ? 1 : 2)
+    // OpenCode gets a file from the kernel, past the proxy; its answer shows that it arrived.
+    if (provider !== "opencode") {
+      await waitForLogOccurrences(logs.proxy, "attachments_forwarded", provider === "claude" ? 1 : 2)
+    }
     await waitForHistoryOutput(client, sessionId, attachment.id, agent.id, charioxMarker)
 
     succeeded = true

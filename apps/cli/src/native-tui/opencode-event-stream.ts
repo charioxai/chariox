@@ -17,7 +17,8 @@ export function requestHeadersForFetch(request: IncomingMessage): Headers {
   return headers
 }
 
-export function createSseHiddenInstructionRedactor(): Transform {
+/** `before` may name a frame that the client must see ahead of the given one. */
+export function createSseHiddenInstructionRedactor(before: (frame: string) => string | null = () => null): Transform {
   let carry = ""
   const decoder = new StringDecoder("utf8")
   return new Transform({
@@ -28,6 +29,8 @@ export function createSseHiddenInstructionRedactor(): Transform {
         if (!separator) break
         const frame = carry.slice(0, separator.index)
         const delimiter = carry.slice(separator.index, separator.index + separator.length)
+        const inserted = before(frame)
+        if (inserted) this.push(`${inserted}\n\n`)
         this.push(redactHiddenInstructions(frame))
         this.push(delimiter)
         carry = carry.slice(separator.index + separator.length)

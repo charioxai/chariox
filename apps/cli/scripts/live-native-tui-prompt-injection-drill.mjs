@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { setTimeout as sleep } from "node:timers/promises"
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from "./lib/drill-artifacts.mjs"
-import { runOpenCodeMessage } from "./lib/native-tui-opencode-client.mjs"
+import { screenStuff, waitForScreenMatch } from "./lib/drill-runtime-helpers.mjs"
+import { openCodeClientPassword } from "./lib/native-tui-opencode-client.mjs"
 
 import { LocalIpcClient } from "../dist/ipc.js"
 import {
@@ -204,6 +205,20 @@ async function assertNativeTuiDidNotShowHiddenInstructions(logFile) {
   }
 }
 
+/** Types in OpenCode's own window, as a person does. */
+async function typeInOpenCode(screenName, renderedFile, text) {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    await screenStuff(screenName, text)
+    const shown = await waitForScreenMatch(screenName, renderedFile, new RegExp(text.split(" ", 1)[0]), 5_000).catch(() => null)
+    if (shown) {
+      await screenStuff(screenName, "\r")
+      return
+    }
+    await screenStuff(screenName, "\u0015")
+  }
+  throw new Error("OpenCode's window did not take the typed text")
+}
+
 async function runProvider(provider, options) {
   const root = path.join("/tmp", `arb-native-injection-${provider}-${process.pid}-${Date.now()}`)
   const kernelPort = await makePort()
@@ -218,6 +233,7 @@ async function runProvider(provider, options) {
     proxy: path.join(root, "native.proxy.log"),
   }
   const outputMarker = `${marker}_${provider}_VISIBLE_PROMPT`
+  const typedMarker = `TYPED${process.pid}`
   let daemon = null
   let client = null
   let succeeded = false
@@ -288,9 +304,6 @@ async function runProvider(provider, options) {
     const proxyUrl = provider === "opencode"
       ? (await waitForFileMatch(logs.native, /proxy:\s+(http:\/\/127\.0\.0\.1:\d+)/)).match[1]
       : null
-    const providerSessionId = provider === "opencode"
-      ? (await waitForFileMatch(logs.native, /opencode sess:\s+([^\s]+)/)).match[1]
-      : null
     const claudeScreen = provider === "claude"
       ? (await waitForFileMatch(logs.native, /screen:\s+(chariox-claude-[^\s]+)/)).match[1]
       : null
@@ -306,7 +319,9 @@ async function runProvider(provider, options) {
     const agent = await waitForNamedAgent(client, sessionId, alias)
 
     if (provider === "opencode") {
-      await runOpenCodeMessage({ proxyUrl, providerSessionId, worktree, prompt: `Reply with exactly ${outputMarker} and nothing else.` })
+      await openCodeClientPassword(proxyUrl)
+      logs.rendered = path.join(root, "opencode-hardcopy.txt")
+      await typeInOpenCode(screenNative, logs.rendered, `${typedMarker} Reply with exactly ${outputMarker} and nothing else.`)
     } else if (provider === "claude") {
       await client.send(submitPromptRequest(
         sessionId,
@@ -317,8 +332,17 @@ async function runProvider(provider, options) {
       ))
     }
     await waitForHistoryOutput(client, sessionId, attachment.id, agent.id, outputMarker)
-    if (provider !== "claude") {
+    if (provider === "codex") {
       await waitForProxyHiddenForward(logs.proxy)
+    }
+    if (provider === "opencode") {
+      // The window must show the typed message once: its own copy goes when the kernel's message arrives.
+      await sleep(2_000)
+      const { text } = await waitForScreenMatch(screenNative, logs.rendered, new RegExp(`${typedMarker} Reply`))
+      const shown = text.split(`${typedMarker} Reply`).length - 1
+      console.log(text.split("\n").filter((line) => line.trim()).join("\n"))
+      if (shown !== 1) throw new Error(`OpenCode's window shows the typed message ${shown} times`)
+      await assertNativeTuiDidNotShowHiddenInstructions(logs.rendered)
     }
     if (provider === "claude") {
       const prompts = await waitForClaudeNativePrompts(nativeClaude, [outputMarker], 120_000, { providerTranscript: true })

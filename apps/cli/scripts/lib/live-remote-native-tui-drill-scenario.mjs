@@ -1102,7 +1102,7 @@ export async function runProviderScenario({
       if (provider !== "claude") {
         await waitForLogOccurrences(
           logs.proxyA,
-          provider === "codex" ? "attachmentCount\":1" : "native_prompt_attachments_observed",
+          provider === "codex" ? "attachmentCount\":1" : "attachments\":1",
           1,
         )
       } else {

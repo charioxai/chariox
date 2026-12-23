@@ -35,6 +35,7 @@ import {
   type OpenCodePromptBody,
   shouldApplyNativeSelection,
 } from "./opencode-prompt.js"
+import { TypedMessages } from "./opencode-typed-messages.js"
 import { getNativeProviderRun } from "./provider-run-control.js"
 
 type OpenCodeProxyDebug = (label: string, payload: unknown) => void
@@ -47,6 +48,7 @@ type OpenCodeProxyState = {
   chosenSelection: NativeProviderSelection | null
   lastNativeSelection: NativeProviderSelection | null
   initialModel: { providerID: string; id: string; variant?: string } | null
+  typedMessages: TypedMessages
 }
 
 type OpenCodeProxyOptions = {
@@ -75,6 +77,7 @@ export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise
     chosenSelection: null,
     lastNativeSelection: null,
     initialModel: null,
+    typedMessages: new TypedMessages(),
   }
   const authorization = Buffer.from(`Basic ${Buffer.from(`opencode:${options.password}`).toString("base64")}`)
   const server = http.createServer((request, response) => {
@@ -191,7 +194,7 @@ async function handleProxyRequest(
     sendEmpty(response)
     return
   }
-  await proxyToOpenCode(request, response, target, session && !session[2] && method === "GET" ? state.initialModel : null)
+  await proxyToOpenCode(request, response, target, state, session && !session[2] && method === "GET" ? state.initialModel : null)
 }
 
 async function submitNativePrompt(
@@ -224,9 +227,17 @@ async function submitNativePrompt(
     options.debug("selection_applied", { model: updated.model, variant: updated.variant })
   }
   if (selection) state.lastNativeSelection = selection
-  await sendWithRecoveredAttachment(() => options.client.send<Record<string, unknown>>(
-    submitPromptRequest(options.sessionId, options.attachmentId, options.agentId, text, attachments),
-  ), options.recovery)
+  // Before the kernel answers: its message can arrive earlier than the answer.
+  if (typeof body.id === "string") state.typedMessages.add(body.id, text)
+  try {
+    await sendWithRecoveredAttachment(() => options.client.send<Record<string, unknown>>(
+      submitPromptRequest(options.sessionId, options.attachmentId, options.agentId, text, attachments),
+    ), options.recovery)
+  } catch (error) {
+    // The client removes a refused message itself.
+    if (typeof body.id === "string") state.typedMessages.remove(body.id)
+    throw error
+  }
   sendJson(response, 200, {
     data: {
       id: typeof body.id === "string" ? body.id : "",
@@ -242,6 +253,7 @@ async function proxyToOpenCode(
   request: IncomingMessage,
   response: ServerResponse,
   target: URL,
+  state: OpenCodeProxyState,
   sessionModel: OpenCodeProxyState["initialModel"],
 ): Promise<void> {
   const method = request.method ?? "GET"
@@ -277,7 +289,7 @@ async function proxyToOpenCode(
   await new Promise<void>((resolve, reject) => {
     Readable.fromWeb(upstream.body as never)
       .once("error", (error) => ended.signal.aborted ? resolve() : reject(error))
-      .pipe(events ? createSseHiddenInstructionRedactor() : createHiddenInstructionRedactor())
+      .pipe(events ? createSseHiddenInstructionRedactor((frame) => state.typedMessages.cancelCopyBefore(frame, state.providerSessionId)) : createHiddenInstructionRedactor())
       .once("end", resolve)
       .pipe(response)
   })

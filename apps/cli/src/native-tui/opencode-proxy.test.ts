@@ -72,14 +72,57 @@ test("hidden instructions never reach the client, in answers and in events", asy
   }
 })
 
+test("the client's own copy of a typed message goes when the kernel's message arrives", async (t) => {
+  const h = await harness(t)
+  const enqueued = (inboxID: string, text: string, sessionID = "ses_1") => ({
+    id: `evt_${inboxID}`, created: 5, type: "session.inbox.enqueued",
+    data: { inboxID, sessionID, item: { type: "user", payload: { text }, delivery: "queue" } },
+  })
+  const read = async () => (await (await h.call("GET", "/api/event")).text()).split("\n\n").filter(Boolean)
+    .map((frame) => JSON.parse(frame.replace(/^data: /, ""))).map((event) => [event.type, event.data.inboxID])
+  await h.call("POST", `${own}/prompt`, { id: "msg_typed", text: "read public docs" })
+  await h.call("POST", `${own}/prompt`, { id: "msg_again", text: "read public docs" })
+  h.events.push(
+    enqueued("msg_other", "from somebody else"),
+    enqueued("msg_foreign", "read public docs", "ses_other"),
+    enqueued("msg_kernel", "read public docs"),
+  )
+  const expected = [
+    ["session.inbox.enqueued", "msg_other"],
+    ["session.inbox.enqueued", "msg_foreign"],
+    ["session.inbox.cancelled", "msg_typed"],
+    ["session.inbox.enqueued", "msg_kernel"],
+  ]
+  assert.deepEqual(await read(), expected)
+  assert.deepEqual(await read(), expected, "a second reader sees the same")
+  h.events.splice(0, 3, enqueued("msg_kernel_2", "read public docs"))
+  assert.deepEqual(await read(), [["session.inbox.cancelled", "msg_again"], ["session.inbox.enqueued", "msg_kernel_2"]])
+})
+
+test("a refused message is not mistaken for a later one with the same words", async (t) => {
+  const h = await harness(t)
+  h.refuse(true)
+  assert.equal((await h.call("POST", `${own}/prompt`, { id: "msg_refused", text: "hello" })).status, 502)
+  h.refuse(false)
+  await h.call("POST", `${own}/prompt`, { id: "msg_later", text: "hello" })
+  h.events.push({ id: "evt_1", created: 5, type: "session.inbox.enqueued",
+    data: { inboxID: "msg_kernel", sessionID: "ses_1", item: { type: "user", payload: { text: "hello" } } } })
+  const text = await (await h.call("GET", "/api/event")).text()
+  assert.match(text, /"session.inbox.cancelled","data":\{"sessionID":"ses_1","inboxID":"msg_later"\}/)
+  assert.doesNotMatch(text, /msg_refused/)
+})
+
 async function harness(t: TestContext) {
+  const events: unknown[] = []
+  let refused = false
   const upstreamRequests: string[] = []
   const hidden = `visible ${hiddenInstructionsStart}secret words${hiddenInstructionsEnd}`
   const upstream = http.createServer((request, response) => {
     upstreamRequests.push(`${request.method} ${request.url}`)
     if (request.url === "/api/event") {
       response.writeHead(200, { "content-type": "text/event-stream" })
-      response.end(`data: ${JSON.stringify({ type: "message", text: hidden })}\n\n`)
+      const shown = events.length ? events : [{ type: "message", text: hidden }]
+      response.end(shown.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""))
       return
     }
     response.setHeader("content-type", "application/json")
@@ -102,6 +145,7 @@ async function harness(t: TestContext) {
         run = { ...run, model: request.UpdateProviderRunSelection.model }
         return { ProviderRunSelectionUpdated: { provider_run: run } }
       }
+      if (refused) throw new Error("refused")
       return { PromptSubmitted: {} }
     } } as unknown as LocalIpcClient,
   })
@@ -111,7 +155,8 @@ async function harness(t: TestContext) {
   })
   const url = (path: string) => `http://127.0.0.1:${port(proxy.server)}${path}`
   return {
-    requests, upstream: upstreamRequests, url,
+    requests, upstream: upstreamRequests, url, events,
+    refuse: (value: boolean) => { refused = value },
     call: (method: string, path: string, body?: unknown) => fetch(url(path), {
       method,
       headers: { authorization: `Basic ${btoa("opencode:made-up")}`, "content-type": "application/json" },
