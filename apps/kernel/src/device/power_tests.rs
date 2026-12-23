@@ -363,7 +363,7 @@ async fn a_upower_that_never_answers_ends_the_request() {
         code(refused),
         refusal(
             "power_unavailable",
-            "UPower did not answer in time. Try again."
+            "The battery service of this machine did not answer in time. Try again."
         )
     );
 }
@@ -379,7 +379,7 @@ async fn a_machine_without_upower_says_so() {
         code(refused),
         refusal(
             "power_unavailable",
-            "UPower does not answer. Check that it runs on this machine, then try again."
+            "The battery service of this machine does not answer. Try again, and restart the machine if it stays this way."
         )
     );
     assert!(

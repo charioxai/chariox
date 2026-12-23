@@ -2,7 +2,8 @@
 //! switch, the same networks in range and the same saved networks.
 use super::signals::{Place, Watched};
 use super::{
-    error_name, log_debug, log_warn, properties, refusal_name, timed_out, uncached, vanished,
+    error_name, log_debug, log_warn, properties, refusal_name, refusals, timed_out, uncached,
+    vanished,
 };
 use crate::error::DaemonError;
 use crate::local::{WifiCommand, WifiNetwork, WifiSecurity, WifiState};
@@ -723,10 +724,11 @@ impl<'a> Wifi<'a> {
             let change = match tokio::time::timeout_at(deadline, changes.next()).await {
                 Ok(Some(change)) => change,
                 Ok(None) => {
-                    return Err(failure(
-                        "wifi_unavailable",
-                        "NetworkManager stopped answering while joining. Try again.".to_owned(),
-                    ))
+                    log_warn(
+                        "NetworkManager stopped answering while joining",
+                        serde_json::json!({}),
+                    );
+                    return Err(failure("wifi_unavailable", refusals::WIFI.unanswered()));
                 }
                 Err(_) => {
                     return Err(failure(
@@ -1001,45 +1003,30 @@ fn not_in_range(ssid: &str) -> DaemonError {
     )
 }
 
-/// NetworkManager's refusal in plain words: a permission refusal says how to grant it, and what
-/// NetworkManager itself said goes to the log.
+/// NetworkManager's refusal in plain words; what NetworkManager itself said goes to the log.
 fn refused(error: zbus::Error) -> DaemonError {
     if timed_out(&error) {
-        return failure(
-            "wifi_unavailable",
-            "NetworkManager did not answer in time. Try again.".to_owned(),
-        );
+        return failure("wifi_unavailable", refusals::WIFI.timed_out());
     }
     match refusal_name(&error).as_deref() {
         Some(
             "org.freedesktop.NetworkManager.PermissionDenied"
             | "org.freedesktop.NetworkManager.Settings.PermissionDenied"
             | "org.freedesktop.DBus.Error.AccessDenied",
-        ) => failure(
-            "device_permission_denied",
-            "This machine does not let Chariox change Wi-Fi. Allow the kernel's user to manage NetworkManager (polkit).".to_owned(),
-        ),
+        ) => refusals::WIFI.not_allowed("change Wi-Fi"),
         Some(name) if name.starts_with(SERVICE) => {
             log_warn(
                 "NetworkManager refused a Wi-Fi request",
                 serde_json::json!({"error": error_name(&error)}),
             );
-            failure(
-                "wifi_refused",
-                "NetworkManager refused that; its reason is in the kernel's log. Try again."
-                    .to_owned(),
-            )
+            failure("wifi_refused", refusals::WIFI.refused())
         }
         _ => {
             log_warn(
                 "NetworkManager does not answer a Wi-Fi request",
                 serde_json::json!({"error": error_name(&error)}),
             );
-            failure(
-                "wifi_unavailable",
-                "NetworkManager does not answer. Check that it runs on this machine, then try again."
-                    .to_owned(),
-            )
+            failure("wifi_unavailable", refusals::WIFI.unanswered())
         }
     }
 }

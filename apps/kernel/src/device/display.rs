@@ -2,7 +2,7 @@
 //! shell sets it, so it needs no special permission. logind changes a backlight only for the
 //! session in the foreground of a seat, and the kernel runs outside that session, so it names
 //! the foreground session of its own user.
-use super::{log_warn, refusal_name, timed_out, uncached, vanished, Tell};
+use super::{log_warn, refusal_name, refusals, timed_out, uncached, vanished, Tell};
 use crate::error::DaemonError;
 use crate::local::{DisplayCommand, DisplayState};
 use std::future::Future;
@@ -302,23 +302,11 @@ impl Refusal {
     /// The refusal in plain words.
     fn says(self) -> DaemonError {
         match self {
-            Self::TimedOut => failure(
-                "display_unavailable",
-                "logind did not answer in time. Try again.",
-            ),
+            Self::TimedOut => failure("display_unavailable", &refusals::SCREEN.timed_out()),
             Self::NoSession => no_session(),
-            Self::PermissionDenied => failure(
-                "device_permission_denied",
-                "This machine does not let Chariox change the screen brightness. Run the kernel as the user who is signed in on the screen.",
-            ),
-            Self::Refused => failure(
-                "display_refused",
-                "logind refused that; its reason is in the kernel's log. Try again.",
-            ),
-            Self::Unavailable => failure(
-                "display_unavailable",
-                "logind does not answer. Check that it runs on this machine, then try again.",
-            ),
+            Self::PermissionDenied => refusals::SCREEN.not_allowed("change the screen brightness"),
+            Self::Refused => failure("display_refused", &refusals::SCREEN.refused()),
+            Self::Unavailable => failure("display_unavailable", &refusals::SCREEN.unanswered()),
         }
     }
 }

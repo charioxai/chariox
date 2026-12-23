@@ -1078,7 +1078,7 @@ async fn a_puk_locked_sim_sends_the_person_to_their_carrier() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_permission_says_how_to_grant_it() {
+async fn a_refused_permission_says_what_to_do() {
     let phone = phone(Setup {
         wwan_enabled: false,
         ..Setup::default()
@@ -1092,7 +1092,7 @@ async fn a_refused_permission_says_how_to_grant_it() {
         refusal,
         (
             "device_permission_denied".to_owned(),
-            "This machine does not let Chariox change mobile data or the SIM. Allow the kernel's user to manage ModemManager and NetworkManager (polkit).".to_owned()
+            "This machine does not let Chariox change mobile data or the SIM. Use the machine's own settings, or ask whoever set it up to allow this for Chariox.".to_owned()
         )
     );
 }

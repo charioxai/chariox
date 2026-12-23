@@ -7,7 +7,7 @@
 //! which write what a service said, the log here tells the name of a refusal and never its
 //! text, which could quote a contact.
 use super::vcard::{self, Card, Fields, Line};
-use super::{error_name, log_debug, log_warn, refusal_name, timed_out, uncached, Tell};
+use super::{error_name, log_debug, log_warn, refusal_name, refusals, timed_out, uncached, Tell};
 use crate::error::DaemonError;
 use crate::local::{
     Contact, ContactEmail, ContactImportAction, ContactImportPreviewItem, ContactPhone,
@@ -1321,7 +1321,7 @@ fn is_contact_not_found(error: &zbus::Error) -> bool {
 fn no_local_book() -> DaemonError {
     failure(
         "contacts_absent",
-        "evolution-data-server keeps no address book on this machine for the kernel's user. Open the phone's contacts app once so that it is set up, then try again.",
+        "This machine has no address book yet. Open the phone's contacts app once so that it is set up, then try again.",
     )
 }
 
@@ -1336,16 +1336,13 @@ fn opening(error: zbus::Error) -> DaemonError {
 /// EDS's refusal in plain words.
 fn refused(error: zbus::Error) -> DaemonError {
     if timed_out(&error) {
-        return failure(
-            "contacts_unavailable",
-            "evolution-data-server did not answer in time. Try again.",
-        );
+        return failure("contacts_unavailable", &refusals::CONTACTS.timed_out());
     }
     match refusal_name(&error).as_deref() {
         // Neither running nor installed to be started.
         Some("org.freedesktop.DBus.Error.ServiceUnknown") => failure(
             "contacts_absent",
-            "This machine has no address book: evolution-data-server is not installed for the kernel's user. That is normal for a server; contacts are kept on a phone or a desktop.",
+            "This machine has no address book. That is normal for a server; contacts are kept on a phone or a desktop.",
         ),
         Some(name) if CONTACT_NOT_FOUND.contains(&name) => not_found(),
         Some(name)
@@ -1360,7 +1357,7 @@ fn refused(error: zbus::Error) -> DaemonError {
             );
             failure(
                 "contacts_refused",
-                "evolution-data-server refused that; the kernel's log names its reason. Try again.",
+                &refusals::CONTACTS.refused(),
             )
         }
         _ => {
@@ -1370,7 +1367,7 @@ fn refused(error: zbus::Error) -> DaemonError {
             );
             failure(
                 "contacts_unavailable",
-                "evolution-data-server does not answer. Try again in a moment.",
+                &refusals::CONTACTS.unanswered(),
             )
         }
     }

@@ -1392,7 +1392,7 @@ async fn a_scan_with_wifi_off_says_to_turn_it_on() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_permission_says_how_to_grant_it() {
+async fn a_refused_permission_says_what_to_do() {
     let forget_home = WifiCommand::Forget {
         ssid: "Home".into(),
     };
@@ -1407,6 +1407,7 @@ async fn a_refused_permission_says_how_to_grant_it() {
         (Deny::Settings, forget_home),
         (Deny::Bus, WifiCommand::SetEnabled { enabled: false }),
     ] {
+        let log = crate::logging::capture::start();
         let phone = phone(Setup {
             deny: Some(deny),
             ..Setup::default()
@@ -1419,8 +1420,17 @@ async fn a_refused_permission_says_how_to_grant_it() {
             refusal,
             (
                 "device_permission_denied".to_owned(),
-                "This machine does not let Chariox change Wi-Fi. Allow the kernel's user to manage NetworkManager (polkit).".to_owned()
+                "This machine does not let Chariox change Wi-Fi. Use the machine's own settings, or ask whoever set it up to allow this for Chariox.".to_owned()
             )
+        );
+        assert!(
+            logged(
+                &log,
+                "the service does not give Chariox the right to change it",
+                "NetworkManager"
+            ),
+            "{:?}",
+            log.records()
         );
     }
 }
@@ -1443,7 +1453,7 @@ async fn a_refusal_logs_only_the_dbus_name_and_never_a_password() {
         refusal,
         (
             "wifi_refused".to_owned(),
-            "NetworkManager refused that; its reason is in the kernel's log. Try again.".to_owned()
+            "The Wi-Fi service of this machine refused it. Try again.".to_owned()
         )
     );
     assert!(
@@ -1477,7 +1487,7 @@ async fn a_network_manager_that_never_answers_ends_the_request() {
         refusal,
         (
             "wifi_unavailable".to_owned(),
-            "NetworkManager did not answer in time. Try again.".to_owned()
+            "The Wi-Fi service of this machine did not answer in time. Try again.".to_owned()
         )
     );
 }

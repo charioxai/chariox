@@ -64,6 +64,7 @@ mod power;
 #[cfg(test)]
 mod power_tests;
 mod preferences;
+mod refusals;
 mod shell;
 #[cfg(test)]
 mod shell_tests;

@@ -28,8 +28,17 @@ pub(super) enum Source<'a> {
     GeoClue,
 }
 
-fn unavailable(_: zbus::Error) -> String {
-    "ModemManager could not provide GPS. Check Location permissions and try again.".into()
+fn unavailable(error: zbus::Error) -> String {
+    log_refusal(&error);
+    "The location service of this machine could not provide GPS. Check Location permissions and try again.".into()
+}
+
+/// The person reads plain words; the program and what it said go to the log.
+fn log_refusal(error: &zbus::Error) {
+    crate::device::log_warn(
+        "ModemManager refused a GPS request",
+        serde_json::json!({"error": crate::device::error_name(error)}),
+    );
 }
 
 impl<'a> Source<'a> {
@@ -150,6 +159,7 @@ impl<'a> Source<'a> {
                 restored = proxy
                     .call::<_, _, ()>("SetGpsRefreshRate", &(previous_rate,))
                     .await
+                    .inspect_err(log_refusal)
                     .is_ok();
             }
             if added != 0 {
@@ -157,10 +167,13 @@ impl<'a> Source<'a> {
                 proxy
                     .call::<_, _, ()>("Setup", &(enabled & !added, false))
                     .await
-                    .map_err(|_| "GPS did not switch off. Check ModemManager.".to_owned())?;
+                    .map_err(|error| {
+                        log_refusal(&error);
+                        "GPS did not switch off. Try again.".to_owned()
+                    })?;
             }
             if !restored {
-                return Err("Could not restore the GPS refresh rate. Check ModemManager.".into());
+                return Err("Could not restore the GPS refresh rate. Try again.".into());
             }
         }
         Ok(())

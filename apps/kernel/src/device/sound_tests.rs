@@ -654,7 +654,7 @@ async fn a_machine_without_pipewire_has_no_sound() {
         code(refused),
         refusal(
             "sound_absent",
-            "PipeWire is not running for this kernel's user. A machine without sound has nothing to set here."
+            "This machine has no sound, so there is nothing to set here."
         )
     );
     assert_eq!(
@@ -686,7 +686,7 @@ async fn a_machine_missing_either_tool_says_what_to_install() {
             code(refused),
             refusal(
                 "sound_absent",
-                "The PipeWire tools pw-dump and wpctl are not installed on this machine. Install them (Debian: pipewire-bin and wireplumber), then try again."
+                "This machine lacks the programs Chariox needs to change its sound. Ask an agent to install them, then try again."
             ),
             "{tools:?}"
         );
@@ -716,7 +716,7 @@ async fn sound_is_an_available_area_with_pipewire_and_both_tools() {
     );
 }
 
-const UNAVAILABLE: &str = "PipeWire does not answer. Check that PipeWire and WirePlumber run for this kernel's user, then try again.";
+const UNAVAILABLE: &str = "The sound service of this machine does not answer. Try again, and restart the machine if it stays this way.";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pipewire_that_cannot_be_reached_says_so_in_plain_words() {
@@ -784,7 +784,7 @@ async fn a_change_wireplumber_refuses_is_reported_without_its_raw_words() {
         code(refused),
         refusal(
             "sound_refused",
-            "WirePlumber refused that; its reason is in the kernel's log. Try again."
+            "The sound service of this machine refused it. Try again."
         )
     );
     assert!(
@@ -809,6 +809,7 @@ async fn a_tool_that_never_ends_is_stopped_and_the_request_answers() {
         ..Setup::default()
     });
     phone.now("hangs");
+    let log = crate::logging::capture::start();
     let started = std::time::Instant::now();
 
     let refused = phone.sound(SoundCommand::Status).await.unwrap_err();
@@ -817,8 +818,13 @@ async fn a_tool_that_never_ends_is_stopped_and_the_request_answers() {
         code(refused),
         refusal(
             "sound_unavailable",
-            "PipeWire did not answer in time. Try again."
+            "The sound service of this machine did not answer in time. Try again."
         )
+    );
+    assert!(
+        logged(&log, "the service did not answer in time", "PipeWire"),
+        "{:?}",
+        log.records()
     );
     assert!(started.elapsed() < Duration::from_secs(10));
 }

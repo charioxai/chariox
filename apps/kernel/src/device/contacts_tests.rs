@@ -1152,7 +1152,7 @@ async fn a_machine_without_evolution_data_server_has_no_address_book() {
             code(refused.unwrap_err()),
             refusal(
                 "contacts_absent",
-                "This machine has no address book: evolution-data-server is not installed for the kernel's user. That is normal for a server; contacts are kept on a phone or a desktop.",
+                "This machine has no address book. That is normal for a server; contacts are kept on a phone or a desktop.",
             )
         );
     }
@@ -1174,7 +1174,7 @@ async fn an_evolution_data_server_without_its_local_address_book_says_so() {
         code(refused.unwrap_err()),
         refusal(
             "contacts_absent",
-            "evolution-data-server keeps no address book on this machine for the kernel's user. Open the phone's contacts app once so that it is set up, then try again.",
+            "This machine has no address book yet. Open the phone's contacts app once so that it is set up, then try again.",
         )
     );
     assert!(desktop.calls().is_empty());
@@ -1222,7 +1222,7 @@ async fn an_address_book_that_never_answers_ends_the_request() {
         code(refused.unwrap_err()),
         refusal(
             "contacts_unavailable",
-            "evolution-data-server did not answer in time. Try again."
+            "The contacts service of this machine did not answer in time. Try again."
         )
     );
 }
@@ -1240,7 +1240,7 @@ async fn a_refusal_of_the_address_books_own_is_told_in_plain_words() {
         code(refused.unwrap_err()),
         refusal(
             "contacts_refused",
-            "evolution-data-server refused that; the kernel's log names its reason. Try again."
+            "The contacts service of this machine refused it. Try again."
         )
     );
     // The log names the refusal and holds none of its words, nor the contact.

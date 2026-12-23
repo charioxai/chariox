@@ -57,7 +57,7 @@ async function renderListState(client: KernelContactsClient): Promise<{ readonly
 
 test("Row 1145: a machine with no address book shows a clean no-address-book state, never the kernel's wording", async () => {
   const absent = await renderListState(failingListClient(kernelFailure(
-    "This machine has no address book: evolution-data-server is not installed for the kernel's user. That is normal for a server; contacts are kept on a phone or a desktop.",
+    "This machine has no address book. That is normal for a server; contacts are kept on a phone or a desktop.",
     "contacts_absent",
   )))
   try {

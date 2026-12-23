@@ -2,7 +2,7 @@
 //! UPower's display device is the one battery the shell shows, combined from every battery the
 //! machine has. Read only.
 use super::signals::{Place, Watched};
-use super::{log_warn, properties, timed_out};
+use super::{log_warn, properties, refusals, timed_out};
 use crate::error::DaemonError;
 use crate::local::{BatteryState, BatteryWarning, NotChargingReason, PowerCommand, PowerState};
 use std::collections::HashMap;
@@ -348,19 +348,13 @@ impl<'a> Power<'a> {
             .await
             .map_err(|error| {
                 if timed_out(&error) {
-                    return failure(
-                        "power_unavailable",
-                        "UPower did not answer in time. Try again.",
-                    );
+                    return failure("power_unavailable", &refusals::BATTERY.timed_out());
                 }
                 log_warn(
                     "UPower does not answer a battery request",
                     serde_json::json!({"error": error.to_string()}),
                 );
-                failure(
-                    "power_unavailable",
-                    "UPower does not answer. Check that it runs on this machine, then try again.",
-                )
+                failure("power_unavailable", &refusals::BATTERY.unanswered())
             })
     }
 }

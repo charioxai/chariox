@@ -247,9 +247,9 @@ show the person the code alone.
 | Code | Meaning and next step |
 |---|---|
 | `device_bus_unavailable`, `device_unsupported` | This machine has no system bus (for contacts: no session bus), or is not Linux. Not a phone: say so, do not retry. |
-| `device_permission_denied` | The machine's setup does not let the kernel's user change this area. The message says what to allow. Tell the person; do not work around it. |
+| `device_permission_denied` | The machine's setup does not let the kernel's user change this area: NetworkManager and ModemManager need a polkit rule, Bluetooth needs the user in the group BlueZ lets on the system bus (usually `bluetooth`), and brightness needs the user signed in on the screen. Tell the person; do not work around it. |
 | `wifi_absent`, `bluetooth_absent`, `mobile_absent` | The machine has no such radio or modem. |
-| `sound_absent`, `display_absent` | The machine has no PipeWire sound (or lacks its tools `pw-dump` and `wpctl`), or no screen backlight. The message says which. Normal for a server: say so, do not retry. |
+| `sound_absent`, `display_absent` | The machine has no PipeWire sound (or lacks its tools `pw-dump` and `wpctl`, on Debian `pipewire-bin` and `wireplumber`), or no screen backlight. The area's `reason` says which. Normal for a server: say so, do not retry. |
 | `power_no_battery` | The machine has no battery, which is normal for a desktop or a server. Say so, do not retry. |
 | `wifi_off`, `bluetooth_off` | Turn it on with `set_enabled`, then repeat the command. |
 | `wifi_network_not_in_range` | `scan`, read `status`, and ask the person to move closer if it is still missing. |

@@ -2,8 +2,8 @@
 //! switch, the same scan and the same paired devices.
 use super::signals::{Place, Watched};
 use super::{
-    error_name, log_debug, log_warn, refusal_name, timed_out, uncached, DeviceEnvironment,
-    PairingAnswer, PairingAsk, PairingAsker, PairingQuestion,
+    error_name, log_debug, log_warn, refusal_name, refusals, timed_out, uncached,
+    DeviceEnvironment, PairingAnswer, PairingAsk, PairingAsker, PairingQuestion,
 };
 use crate::error::DaemonError;
 use crate::local::{BluetoothCommand, BluetoothDevice, BluetoothDeviceKind, BluetoothState};
@@ -937,40 +937,28 @@ fn link_refused(error: zbus::Error, name: &str) -> DaemonError {
     }
 }
 
-/// BlueZ's refusal in plain words: a bus policy refusal says how to grant access, and what BlueZ
-/// itself said goes to the log.
+/// BlueZ's refusal in plain words; what BlueZ itself said goes to the log.
 fn refused(error: zbus::Error) -> DaemonError {
     if timed_out(&error) {
-        return failure(
-            "bluetooth_unavailable",
-            "BlueZ did not answer in time. Try again.".to_owned(),
-        );
+        return failure("bluetooth_unavailable", refusals::BLUETOOTH.timed_out());
     }
     match refusal_name(&error).as_deref() {
-        Some("org.freedesktop.DBus.Error.AccessDenied") => failure(
-            "device_permission_denied",
-            "This machine does not let Chariox use Bluetooth. Add the kernel's user to the group BlueZ lets on the system bus (usually bluetooth), then restart the kernel.".to_owned(),
-        ),
+        Some("org.freedesktop.DBus.Error.AccessDenied") => {
+            refusals::BLUETOOTH.not_allowed("use Bluetooth")
+        }
         Some(name) if name.starts_with(BLUEZ_ERROR) => {
             log_warn(
                 "BlueZ refused a Bluetooth request",
                 serde_json::json!({"error": error.to_string()}),
             );
-            failure(
-                "bluetooth_refused",
-                "BlueZ refused that; its reason is in the kernel's log. Try again.".to_owned(),
-            )
+            failure("bluetooth_refused", refusals::BLUETOOTH.refused())
         }
         _ => {
             log_warn(
                 "BlueZ does not answer a Bluetooth request",
                 serde_json::json!({"error": error.to_string()}),
             );
-            failure(
-                "bluetooth_unavailable",
-                "BlueZ does not answer. Check that it runs on this machine, then try again."
-                    .to_owned(),
-            )
+            failure("bluetooth_unavailable", refusals::BLUETOOTH.unanswered())
         }
     }
 }
