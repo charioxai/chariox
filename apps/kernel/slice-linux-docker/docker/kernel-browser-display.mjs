@@ -627,7 +627,7 @@ export class DisplayStream {
     if (!this.viewParked || this.watchParked || !this.keepsChain) return;
     const before = this.standbyOpen;
     this.openStandby(this.now() + STANDBY_ARMED_MS);
-    if (before) { this.standbySkipped = 0; this.standbyChanged = false; }
+    if (before) this.standbyChanged = false; // a picture left out after the click before stays owed: the running capture brings no other one
     this.standbyUntil = this.standbyArmedUntil + STANDBY_LIMIT_MS;
     this.standbyLeft = STANDBY_CHANGED;
   }

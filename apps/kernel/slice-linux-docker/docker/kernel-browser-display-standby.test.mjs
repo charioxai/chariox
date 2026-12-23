@@ -168,3 +168,11 @@ test('row 1448 a left out unchanged picture is made up for when no change follow
   let sent = 0; for (let i = 0; i < 4; i++) if (await late.credit() > 0) sent++;
   assert.equal(sent, 1); assert.equal(late.log.at(-1), 'pause'); assert.deepEqual(late.invalidated, []);
 });
+
+test('row 1448 a second click before the switch does not forget the picture that was left out', async () => {
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  const r = rig({ sizes: [1700] }); r.stream.park(true); r.after(100); r.source.unchanged = true; r.stream.armForInput(); await turn();
+  r.after(150); r.stream.armForInput(); await turn(); assert.equal(r.keys.length, 0, 'the capture already runs, so the second click brings no new picture');
+  r.stream.park(false); await new Promise(resolve => setTimeout(resolve, 130)); await turn();
+  assert.equal(r.stream.producer.take()?.encoded.data_base64.length, 1700); assert.deepEqual(r.invalidated, []);
+});
