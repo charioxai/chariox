@@ -20,6 +20,7 @@ ${shell} :is(.provider-menu,.session-flyout-panel)[data-phone-sheet] {
   border-radius: var(--pane-curve);
   corner-shape: var(--cut, round);
   background: var(--lens);
+  color: var(--ink);
   border-color: var(--edge);
   box-shadow: var(--lift) !important;
   backdrop-filter: var(--frost);
@@ -45,6 +46,7 @@ ${shell} .phone-controls > :not(.phone-switch-edge) {
   border-radius: var(--pane-curve);
   corner-shape: var(--cut, round);
   background: var(--lens);
+  color: var(--ink);
   border-color: var(--edge);
   box-shadow: var(--lift) !important;
 }
@@ -59,7 +61,6 @@ ${shell} .window-header {
   border-color: var(--edge);
   box-shadow: var(--glass-shine-top) !important;
 }
-${shell} .toast { color: var(--ink); }
 ${shell} .app-view-agent-prompt-input {
   background: var(--card-glass);
   border-radius: var(--button-curve);
@@ -105,6 +106,7 @@ ${shell} :is(.tab-subwindow,.app-dev-mode-panel,.app-view-agent-pane.placement-f
   border-radius: var(--pane-curve);
   corner-shape: var(--cut, round);
   background: var(--lens);
+  color: var(--ink);
   border-color: var(--edge);
   box-shadow: var(--lift) !important;
 }
