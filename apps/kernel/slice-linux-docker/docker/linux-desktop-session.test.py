@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import signal
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +12,14 @@ spec.loader.exec_module(session)
 
 
 class SessionTests(unittest.TestCase):
+    def test_a_process_whose_name_is_not_utf8_is_identified(self):
+        read_text = Path.read_text
+        with tempfile.NamedTemporaryFile() as stat:
+            stat.write(b'42 (a) \xff) S 7 ' + b'1 ' * 17 + b'987654 0')
+            stat.flush()
+            with patch.object(session.Path, 'read_text', lambda path, **options: read_text(Path(stat.name), **options)):
+                self.assertEqual(session.identity(42), {'pid': 42, 'parent': 7, 'started': '987654'})
+
     def test_invalid_targets_never_reach_kill(self):
         with patch.object(session.os, 'kill') as kill:
             for pid in [0, 1, -1, None, float('nan'), float('inf'), 1.1, 2147483648]:

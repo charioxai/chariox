@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A private D-Bus for device tests: the real daemon, a socket in the test's own directory.
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use zbus::Connection;
@@ -15,15 +16,15 @@ pub(crate) struct PrivateBus {
 
 impl PrivateBus {
     pub(crate) fn start(dir: &std::path::Path, name: &str) -> Self {
-        let socket = dir.join(name);
         // The isolated Vault environment can nest TMPDIR beyond the Unix socket
         // path limit. Both the daemon and the client use the same short Linux path.
         let handle = std::fs::File::open(dir).unwrap();
-        let address = format!(
-            "unix:path=/proc/{}/fd/{}/{name}",
+        let socket = format!(
+            "/proc/{}/fd/{}/{name}",
             std::process::id(),
             handle.as_raw_fd()
         );
+        let address = format!("unix:path={socket}");
         // The standard session config lists the host's activatable services, including its
         // address book. Only services supplied by the test should exist on this bus.
         let config = dir.join(format!("{name}.conf"));
@@ -50,10 +51,11 @@ impl PrivateBus {
             .spawn()
             .expect("device tests need dbus-daemon (Debian package dbus-daemon)");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !socket.exists() {
+        // The daemon creates the file before it listens, so only a connection proves it is ready.
+        while UnixStream::connect(&socket).is_err() {
             assert!(
                 Instant::now() < deadline,
-                "dbus-daemon did not open {socket:?}"
+                "dbus-daemon did not accept a connection on {socket}"
             );
             std::thread::sleep(Duration::from_millis(20));
         }

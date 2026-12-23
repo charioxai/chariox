@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -26,6 +28,23 @@ class BrowserOverlayAdmissionTests(unittest.TestCase):
         self.assertTrue(matches(b'chromium\0--user-data-dir\0/tmp/profile\0', '/tmp/profile'))
         self.assertFalse(matches(b'chromium\0--user-data-dir=/tmp/profile-other\0', '/tmp/profile'))
         self.assertFalse(matches(b'chromium\0--user-data-dir\0', '/tmp/profile'))
+
+    def test_the_census_reads_past_a_process_name_that_is_not_utf8(self):
+        with tempfile.TemporaryDirectory(prefix='browser-overlay-proc-') as directory:
+            proc = Path(directory)
+            (proc / 'sys/kernel/random').mkdir(parents=True)
+            (proc / 'sys/kernel/random/boot_id').write_text('boot')
+            (proc / 'self/ns').mkdir(parents=True)
+            (proc / 'self/ns/pid').symlink_to('pid:[1]')
+            for pid, command in ((41, b'other\0'), (42, b'chromium\0--user-data-dir=/tmp/profile\0')):
+                (proc / str(pid)).mkdir()
+                (proc / str(pid) / 'stat').write_bytes(b'%d (a) \xff) S ' % pid + b'1 ' * 20)
+                (proc / str(pid) / 'cmdline').write_bytes(command)
+            census = subprocess.run(
+                [sys.executable, '-c', admission.CENSUS.replace('/proc', directory), '/tmp/profile', str(os.getuid())],
+                env={**os.environ, 'CHARIOX_BROWSER_LIFECYCLE_ROOT': str(proc / 'none')}, capture_output=True, text=True, timeout=10)
+            self.assertEqual(census.returncode, 0, census.stderr)
+            self.assertEqual(json.loads(census.stdout), {'disposition': 'unowned', 'profileProcessCount': 1})
 
     def test_record_read_is_bounded_private_and_rejects_symlink(self):
         read = self.census_function('read_record')

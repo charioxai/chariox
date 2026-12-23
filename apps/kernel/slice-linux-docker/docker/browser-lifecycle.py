@@ -17,7 +17,8 @@ import uuid
 
 
 def parse_proc_stat_fields(path):
-    text = Path(path).read_text()
+    # A process name may hold bytes that are not UTF-8; it is not used here.
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
     end = text.rfind(") ")
     if end < 0:
         return None

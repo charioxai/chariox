@@ -49,10 +49,11 @@ def binding():
         try:
             if path.stat().st_uid != uid:
                 continue
-            started = parse_proc_started((path / 'stat').read_text())
+            # A process name may hold bytes that are not UTF-8; it is not used here.
+            started = parse_proc_started((path / 'stat').read_text(encoding='utf-8', errors='replace'))
             if started is not None:
                 processes.append({'pid': int(path.name), 'started': started})
-        except (OSError, UnicodeDecodeError):
+        except OSError:
             continue
     return processes
 
