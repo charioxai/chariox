@@ -71,6 +71,13 @@ impl KernelRuntimeState {
         }
         self.owned.record_woken_waits(&waiting, &attempt);
         self.mark_prompt_events_shown(room, agent, shown)?;
+        let wrote = prompt
+            .a_guest_wrote()
+            .then(|| {
+                let guest = crate::session::PromptWriter::Guest;
+                self.note_someone_writes(room, agent, Ok((guest, Some(active.id()))))
+            })
+            .flatten();
         let result = self
             .steer_remote_agent_message_for_turn(
                 room,
@@ -81,6 +88,9 @@ impl KernelRuntimeState {
             )
             .await;
         let receipt = leased_steer_receipt(&result);
+        if receipt == "rejected" {
+            self.note_it_did_not_arrive(room, agent, wrote);
+        }
         if receipt == "accepted" {
             self.owned
                 .durable_state_store

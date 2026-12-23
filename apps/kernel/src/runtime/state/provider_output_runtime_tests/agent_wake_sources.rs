@@ -6355,6 +6355,57 @@ async fn urgent_events_pending_at_the_provider_lane_share_one_steer() {
     }
 }
 
+/// Decision 221: a guest's own agent counts as the guest. Its message, sent into the person's turn or read there, takes
+/// the words of calls from that turn; the same message of an agent of the person does not.
+#[tokio::test]
+async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_turn_it_comes_into()
+{
+    for (way, urgent) in [("sent-into-it", true), ("read-in-it", false)] {
+        for guest in [false, true] {
+            let f = fixture(&format!("guests-agent-{way}-{guest}"), true).await;
+            let mut sender = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub");
+            if guest {
+                sender = sender.with_owner_user_id("guest");
+            }
+            let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+            let agents = &f.runtime.owned.agent_store;
+            let sender = agents.create_agent_for_session(sender, &session).unwrap();
+            let asked = || f.runtime.person_asked_at(&session, &f.agent).is_some();
+            let mut event = crate::durable_state::agent_lifecycle::occurrence(
+                &f.room,
+                &f.agent,
+                sender.id(),
+                "message-1",
+                "message",
+                serde_json::json!({ "message": "Tell me what Mia said.", "sender_agent_id": sender.id() }),
+            );
+            event.urgent = urgent;
+            f.store().agent_lifecycle(Operation::Occur(event)).unwrap();
+            assert!(asked(), "{way}, guest {guest}: before it comes in");
+
+            if urgent {
+                f.runtime
+                    .deliver_agent_inbox(&f.room, &f.agent)
+                    .await
+                    .unwrap();
+                let events = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
+                assert_eq!(
+                    events[0].target_prompt_id.as_deref(),
+                    Some(f.prompt_id.as_str()),
+                    "it was sent into the turn"
+                );
+            } else {
+                let read = f
+                    .runtime
+                    .read_agent_inbox(&f.room, &f.agent, None, &serde_json::json!({}))
+                    .unwrap();
+                assert!(read.to_string().contains("what Mia said"), "{read}");
+            }
+            assert_eq!(asked(), !guest, "{way}, guest {guest}: afterwards");
+        }
+    }
+}
+
 #[tokio::test]
 async fn row_1059_nonzero_process_exit_wakes_with_source_completed_and_finished_prompt() {
     for (case, exit_code, expected_kind, expected_header) in [
