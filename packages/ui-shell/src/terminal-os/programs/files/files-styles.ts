@@ -181,6 +181,7 @@ export const phoneFilesStyles = `
   .terminal-os [data-files-finder-mode=icons] .phone-file-row button:first-child { flex-direction: column; justify-content: flex-start; padding-block-start: calc(var(--density-gap) * 1.5); text-align: center; }
   .terminal-os [data-files-finder-mode=icons] .phone-file-row button:last-child { position: absolute; inset-block-start: 0; inset-inline-end: 0; }
   .terminal-os [data-files-finder-mode=icons] .phone-file-row .files-glyph { flex-basis: calc(var(--px) * 40); width: calc(var(--px) * 40); height: calc(var(--px) * 40); }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row .files-glyph-file { width: auto; min-width: calc(var(--px) * 40); border-radius: var(--density-radius); white-space: nowrap; }
   .terminal-os [data-files-finder-mode=icons] .phone-file-row .files-glyph + span { display: -webkit-box; width: 100%; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
   .terminal-os [data-files-finder-mode=icons] .phone-file-row small { display: none; }
   .terminal-os .shell > .phone-bar-host[data-has-window-menu="true"] ~ .desktop .files-window[data-cached-window=files] .files-toolbar [data-phone-service-menu] { display: none; }
