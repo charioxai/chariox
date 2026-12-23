@@ -10,7 +10,6 @@ pub(crate) const CLAUDE_OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 pub(crate) const CLAUDE_SETUP_TOKEN_LIFETIME_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
 /// Warn the owner 30 days before a one-year Claude setup token reaches its end date.
 pub(crate) const CLAUDE_SETUP_TOKEN_EXPIRY_WARNING_WINDOW_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
-const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClaudeSetupTokenExpiryStatus {
@@ -409,6 +408,8 @@ fn canonical_label(provider: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
 
     // MP-08 / MP-09 / MP-10 / MP-11: adapter aliases must resolve the
     // canonical profile's existing Vault handle, never a second credential.

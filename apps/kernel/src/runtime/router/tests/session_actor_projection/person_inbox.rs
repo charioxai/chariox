@@ -949,6 +949,8 @@ async fn dismissed_machine_notice_stays_closed_and_stale_sign_in_notices_auto_cl
 
 #[test]
 fn person_inbox_warns_before_claude_setup_token_year_ends_and_clears_on_renewal() {
+    use crate::local::{InboxCardChange, SetInboxCardStateRequest};
+
     crate::test_support::isolated_env_test!();
     let _guard = crate::env_lock::lock();
     let root = std::env::temp_dir().join(format!(
