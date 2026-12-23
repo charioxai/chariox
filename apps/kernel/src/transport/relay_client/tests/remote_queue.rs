@@ -472,4 +472,5 @@ fn remote_cancel_reconciles_a_prompt_the_worker_never_started() {
 }
 
 mod leased_popup;
+mod steer_order;
 mod steer_refused_by_worker;

@@ -6,7 +6,7 @@ use super::*;
 const WAITING: &str = "WAITING_MESSAGE_MARKER\n";
 
 impl RemoteQueueFixture {
-    async fn set_worker_turn(&self, status: PromptStatus) {
+    pub(super) async fn set_worker_turn(&self, status: PromptStatus) {
         let mut worker = self.app_worker.lock().await;
         let leased = RemoteLeaseRuntime::new(&mut worker)
             .leased_agent_snapshot_for_test(&self.leased_agent_id)
