@@ -71,7 +71,11 @@ for (const compact of [false, true]) {
 
     let onPcm: ((pcm: Uint8Array) => void) | null = null
     const recorder: DictationRecorder = {
-      async begin() { return { stop: async () => speech, abort() {} } },
+      // A phone records in one piece, a desktop streams; both hear the sound through this callback.
+      async begin(cb) {
+        onPcm = cb ?? null
+        return { stop: async () => speech, abort() {} }
+      },
       async beginLive(cb) {
         onPcm = cb
         return { stop: async () => {}, abort() {} }
