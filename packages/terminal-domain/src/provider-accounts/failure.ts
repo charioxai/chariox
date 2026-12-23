@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { plainKernelFailure } from "../failure/plain-kernel-failure.js"
+
 /** Account failures are classified by protocol code; diagnostic messages never enter the UI. */
 export function providerAccountFailure(error: unknown, fallback = "Could not update the account. Try again.", label?: string): string {
   if (error instanceof ProviderAccountActionError) return error.message
@@ -8,7 +10,7 @@ export function providerAccountFailure(error: unknown, fallback = "Could not upd
     case "provider_account_name_taken": return label ? `An account named ${label} already exists. Choose another name.` : "An account with that name already exists. Choose another name."
     case "provider_account_in_use": {
       const detail = error !== null && typeof error === "object" && "message" in error && typeof error.message === "string" ? error.message.trim() : ""
-      return detail || "An agent still uses this account. Choose another account for it or delete the agent first."
+      return plainKernelFailure(detail) || "An agent still uses this account. Choose another account for it or delete the agent first."
     }
     case "provider_account_duplicate": return "This account is already signed in under another profile. Use a different account."
     case "provider_login_code_incomplete": return "The code looks incomplete. Copy the whole code, including # and the part after it."

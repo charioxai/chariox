@@ -99,4 +99,6 @@ test("the offered Vault entries are the owner's secrets bound to exactly that si
 test("row 1809: providerAccountFailure preserves plain-word provider_account_in_use refusal naming the Room", () => {
   const message = "An agent in Room Design still uses this account. Choose another account for it or delete the agent first."
   assert.equal(providerAccountFailure({ code: "provider_account_in_use", message }), message)
+  // The kernel link adds its own code behind the sentence.
+  assert.equal(providerAccountFailure({ code: "provider_account_in_use", message: `${message} (code=provider_account_in_use retryable=false)` }), message)
 })
