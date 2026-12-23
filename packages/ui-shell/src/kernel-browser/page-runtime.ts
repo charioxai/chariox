@@ -8,7 +8,7 @@ import { browserInputRefused, browserVideoInterrupted, browserViewInterrupted } 
 import { type BrowserViewport } from "./input.js"
 import { browserReadCadence } from "./read-cadence.js"
 import { watchElement, type Watched } from "./watched.js"
-import { pageScreenIsBlanked } from "../terminal-os/page-screen-blank.js"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "../terminal-os/page-screen-blank.js"
 import { attachBrowserMirror } from "../kernel/browser-mirror.js"
 import { attachBrowserMirror2, type Mirror2Packet } from "../kernel/browser-mirror2.js"
 import { Mirror2Retention } from "../kernel/browser-mirror2-retention.js"
@@ -207,15 +207,18 @@ export function startBrowserPage(options: {
   // subscribed again (one snapshot, the painted frame held meanwhile) when it is seen. The display streams follow `watched` themselves.
   // A short hide (a tab switch and back) keeps the subscription: only a hide that outlasts the grace releases it.
   let hideTimer:ReturnType<typeof setTimeout>|undefined
-  // Row 1826: the machine pauses the sound of a page nobody watches. On a dark screen the person still listens: a page
-  // that plays keeps its stream (its pictures rest already), and gives it back once it has stopped playing.
-  let mediaPlaying=false
-  const releaseAfterGrace=()=>{hideTimer=setTimeout(()=>{hideTimer=undefined;if(mediaPlaying&&pageScreenIsBlanked())releaseAfterGrace();else restartMirror?.(UNWATCHED)},options.hideGraceMs??60_000)}
+  const releaseAfterGrace=()=>{clearTimeout(hideTimer);hideTimer=setTimeout(()=>{hideTimer=undefined;restartMirror?.(UNWATCHED)},options.hideGraceMs??60_000)}
+  // Row 1826: on a dark screen the person may still listen, and the machine pauses the sound of a page without a viewer. The
+  // page that was seen when the screen went dark keeps its stream, its pictures at rest, until the screen is on again. (What
+  // plays is no guide: `media_playing` misses some players, and it is false between two tracks.)
+  let keptInDark=false
+  const stopBlanked=onPageScreenBlanked(()=>{if(keptInDark&&!pageScreenIsBlanked()){keptInDark=false;if(!watched.value)releaseAfterGrace()}})
   let resizedAt=-Infinity,resizeRetries=0,resizeApplied=false
   const unwatch=watched.subscribe(value=>{
     clearTimeout(hideTimer);hideTimer=undefined
     if(value){restoreChromeFocus(true);mirror2?.wake?.()}
-    if(!value)releaseAfterGrace()
+    keptInDark=!value&&pageScreenIsBlanked()
+    if(!value&&!keptInDark)releaseAfterGrace()
     // Row 486: a hidden page keeps one long poll; a flush ends the others now (the kernel admits 64 pending replies for all viewers).
     if(!value)void mirror2?.synchronize?.().catch(()=>{})
   })
@@ -507,7 +510,7 @@ export function startBrowserPage(options: {
           if(!active||!current)return
           if(!bgMode&&!packet.fallback)epoch={tab_id:packet.tab_id,generation:packet.generation,document_id:packet.document_id,subscription_id:packet.subscription_id,sequence:packet.sequence}
           if(packet.fallback){kernelFallback=true;if(!bgMode)mirrorSelection=undefined;settle(packet.fallback);return}
-          if(!bgMode&&typeof packet.media_playing==='boolean'){mediaPlaying=packet.media_playing;options.onMediaPlaying?.(mediaPlaying)}
+          if(!bgMode&&typeof packet.media_playing==='boolean')options.onMediaPlaying?.(packet.media_playing)
           present(packet)
         },presented:present},{preserveFrameOnFailure:true,retention,preattachedSubscription,liveCredits:()=>watched.value?Number.POSITIVE_INFINITY:1})
       own=attached
@@ -920,6 +923,6 @@ export function startBrowserPage(options: {
       if(!display&&!transition?.showing){if(active)options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
       sendDisplayInput(value)
     },
-    async close() {active=false;closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
+    async close() {active=false;stopBlanked();closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
   }
 }

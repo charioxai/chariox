@@ -265,12 +265,12 @@ test("row 1524: only a video that moves in the shown page holds the screen, neve
   assert.equal(moving, false, "a page that ends holds nothing")
 })
 
-test("row 1826: music goes on while the screen is dark: a page that plays keeps its stream until it has stopped", async t => {
+test("row 1826: music goes on while the screen is dark: the page that was seen keeps its stream, whatever says it plays", async t => {
   t.after(() => setPageScreenBlanked(false))
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)) }
-  const minute = async () => { t.mock.timers.tick(60_000); await settle() }
-  const open = async (dark: boolean) => {
+  const minutes = async (count: number) => { for (let i = 0; i < count; i++) { t.mock.timers.tick(60_000); await settle() } }
+  const open = async () => {
     const watched = makeWatched(true), { container, canvas } = makeFakeDom()
     let packet!: (packet: unknown) => void, released = 0
     const page = startBrowserPage({
@@ -288,21 +288,33 @@ test("row 1826: music goes on while the screen is dark: a page that plays keeps 
     })
     t.after(() => page.close())
     await settle()
-    packet({ ...completePacket, media_playing: true })
-    await settle()
-    setPageScreenBlanked(dark)
-    watched.set(false)
-    return { says: (media_playing: boolean) => packet({ ...completePacket, sequence: 2, media_playing }), released: () => released }
+    let sequence = 1
+    return { watched, close: () => page.close(), says: (media_playing: boolean) => packet({ ...completePacket, sequence: sequence++, media_playing }), released: () => released }
   }
 
-  const music = await open(true)
-  for (let i = 0; i < 5; i++) await minute()
-  assert.equal(music.released(), 0, "five minutes in the dark")
-  music.says(false)
-  await minute()
-  assert.equal(music.released(), 1, "it has stopped: released like any hidden page")
+  const playlist = await open(), uncounted = await open(), hiddenBefore = await open(), closed = await open()
+  playlist.says(true); uncounted.says(false); hiddenBefore.says(true)
+  hiddenBefore.watched.set(false)
+  t.mock.timers.tick(30_000)
+  setPageScreenBlanked(true)
+  for (const page of [playlist, uncounted, closed]) page.watched.set(false)
+  await minutes(2)
+  assert.equal(hiddenBefore.released(), 1, "hidden before the dark: released as before")
+  playlist.says(false); await minutes(2); playlist.says(true)
+  await minutes(5)
+  assert.equal(playlist.released(), 0, "the gap between two tracks releases nothing")
+  assert.equal(uncounted.released(), 0, "nor does a player the machine does not count")
+  await closed.close()
+  const afterClose = closed.released()
 
-  const hidden = await open(false)
-  await minute()
-  assert.equal(hidden.released(), 1, "a page hidden with the screen on is released as before")
+  // The screen comes on: one page is seen again, the other was hidden meanwhile and never is.
+  setPageScreenBlanked(false)
+  playlist.watched.set(true)
+  await minutes(1)
+  assert.equal(playlist.released(), 0, "seen again")
+  assert.equal(uncounted.released(), 1, "still hidden with the screen on: released after the grace")
+  assert.equal(closed.released(), afterClose, "a closed page hears nothing more")
+  playlist.watched.set(false)
+  await minutes(1)
+  assert.equal(playlist.released(), 1, "hidden with the screen on: released as before")
 })
