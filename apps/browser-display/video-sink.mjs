@@ -1,7 +1,7 @@
 // MP-08/MP-10/MP-11: whole video goes to the compositor; repairs keep an
 // canvas overlay until the next complete decoded video image (key or delta).
 // No producer or protection-policy changes.
-const SUSTAINED_FRAMES=8,SUSTAINED_MS=250,SUSTAINED_WAITING=3,FIRST_PRESENT_MS=250;
+const SUSTAINED_FRAMES=8,SUSTAINED_MS=250,SUSTAINED_WAITING=3,FIRST_PRESENT_MS=250,FRONT_MS=1200;
 export class VideoSink {
  constructor(canvas,onTiming,{direct=false,paced=false,offscreen=false,skipDraw=false,sinkWritable=null,sinkFactory=null}={}){
   this.canvas=canvas;this.onTiming=onTiming;this.overlayRevision=0;this.direct=direct;this.paced=paced&&direct;this.offscreen=Boolean(offscreen)&&direct&&!this.paced;this.workerCanvas=false;this.skipDraw=Boolean(skipDraw);this.sinkWritable=sinkWritable??null;this.sinkFactory=typeof sinkFactory==='function'?sinkFactory:null;this.externalSink=false;this.canvasFull=false;this.skippedDraw=false;this.frameDrawn=false;this.pending=[];this.closed=false;this.overlayActive=false;this.presentationJobs=new Map();this.presentationMarks=new Map();this.lastPresentedTimestamp=-Infinity;
@@ -50,10 +50,18 @@ export class VideoSink {
   this.canvasOpacity=this.canvas.style.opacity;this.canvasBackground=this.canvas.style.background;this.canvas.style.background='transparent';
   if(document.defaultView?.getComputedStyle(this.canvas).position==='static'){this.canvasPosition=this.canvas.style.position;this.canvas.style.position='relative';}
   parent.insertBefore(video,this.canvas);
+  // Row 1448: see armFront. Its own canvas, so nothing about the sink canvas changes.
+  let front=null;
+  if(workerCanvas&&typeof decoder.setFront==='function'){
+   try{front=document.createElement('canvas');front.width=1;front.height=1;decoder.setFront(front.transferControlToOffscreen());}catch{front=null;}
+  }
+  if(front){front.hidden=true;front.setAttribute?.('aria-hidden','true');Object.assign(front.style,{position:'absolute',pointerEvents:'none'});parent.insertBefore(front,this.canvas);}
+  this.front=front;
   const sync=()=>{
    video.hidden=this.canvas.hidden;
+   if(front&&!front.hidden&&!this.canvas.hidden)this.dropFrontAfterPaint();
    const style=document.defaultView?.getComputedStyle(this.canvas);
-   Object.assign(video.style,{
+   const box={
     left:`${this.canvas.offsetLeft??0}px`,
     top:`${this.canvas.offsetTop??0}px`,
     width:`${this.canvas.offsetWidth??this.canvas.width}px`,
@@ -62,7 +70,14 @@ export class VideoSink {
     visibility:style?.visibility&&style.visibility!=='visible'?style.visibility:'',
     display:style?.display==='none'?'none':'',
     zIndex:style?.zIndex&&style.zIndex!=='auto'?style.zIndex:'',
-   });
+   };
+   Object.assign(video.style,box);
+   // The front canvas is on the screen exactly while the sink canvas is still hidden. A hidden element measures 0x0 and
+   // "not displayed", so take the place the page has already given it.
+   if(front){
+    const own=this.canvas.style;
+    Object.assign(front.style,this.canvas.hidden?{left:own.left||'0px',top:own.top||'0px',width:own.width||'100%',height:own.height||'100%',objectFit:box.objectFit,visibility:'',display:'',zIndex:box.zIndex}:box);
+   }
   };
   sync();
   if(globalThis.ResizeObserver){this.resize=new ResizeObserver(sync);this.resize.observe(this.canvas);this.resize.observe(parent);}
@@ -78,6 +93,25 @@ export class VideoSink {
   this.retiredRevision=undefined;this.awaitingFirst=true;clearTimeout(this.firstTimer);this.firstTimer=undefined;this.firstRevision=undefined;
   if(track){this.observePresentation(video);video.play().catch(()=>{});}
   return Boolean(track);
+ }
+ // Row 1448: the first picture after the kernel's switch to video waited for the page: its decode, the message that ends the
+ // page copy, that copy's teardown and a style change, about 40 ms. For a short time after a click, an empty canvas lies over
+ // the page copy; the worker puts the marked picture there itself. It leaves once the sink canvas is on the screen.
+ armFront(ms=FRONT_MS){
+  if(this.closed||!this.front||!this.canvas.hidden)return;
+  clearTimeout(this.frontTimer);this.frontTimer=setTimeout(()=>this.dropFront(),ms);
+  if(!this.front.hidden)return;
+  this.decoder.showFront(true);this.front.hidden=false;
+ }
+ dropFront(){
+  clearTimeout(this.frontTimer);this.frontTimer=undefined;
+  if(!this.front||this.front.hidden)return;
+  this.front.hidden=true;this.decoder?.showFront?.(false);
+ }
+ dropFrontAfterPaint(){
+  const view=this.canvas.ownerDocument?.defaultView,front=this.front;
+  if(!view?.requestAnimationFrame||this.canvas.ownerDocument.hidden){this.dropFront();return;}
+  view.requestAnimationFrame(()=>view.requestAnimationFrame(()=>{if(this.front===front&&!this.canvas.hidden)this.dropFront();}));
  }
  restoreStyle(){
   if(this.canvasPosition!==undefined){if(this.canvas.style.position==='relative')this.canvas.style.position=this.canvasPosition;this.canvasPosition=undefined;}
@@ -113,7 +147,7 @@ export class VideoSink {
   this.onTiming('client_present',job.outcome.writtenAt,{sequence:job.sequence,...mark,decodedAt:job.outcome.decodedAt,writtenAt:job.outcome.writtenAt,mediaTimestamp:timestamp});
   for(const [older,pending]of this.presentationJobs)if(older<timestamp){this.presentationJobs.delete(older);this.onTiming('client_present_drop',pending.outcome.decodedAt,{sequence:pending.sequence});}
  }
- stopTrack(){if(this.videoCallback!==undefined)this.video?.cancelVideoFrameCallback?.(this.videoCallback);this.videoCallback=undefined;this.presentationJobs.clear();this.presentationMarks.clear();this.lastPresentedTimestamp=-Infinity;this.resize?.disconnect();this.mutation?.disconnect();this.resize=null;this.mutation=null;this.track?.stop();this.track=null;this.workerCanvas=false;if(this.video){this.video.pause?.();this.video.srcObject=null;this.video.remove();this.video=null;}this.restoreStyle();}
+ stopTrack(){if(this.videoCallback!==undefined)this.video?.cancelVideoFrameCallback?.(this.videoCallback);this.videoCallback=undefined;this.presentationJobs.clear();this.presentationMarks.clear();this.lastPresentedTimestamp=-Infinity;this.resize?.disconnect();this.mutation?.disconnect();this.resize=null;this.mutation=null;this.track?.stop();this.track=null;this.workerCanvas=false;clearTimeout(this.frontTimer);this.frontTimer=undefined;this.front?.remove();this.front=null;if(this.video){this.video.pause?.();this.video.srcObject=null;this.video.remove();this.video=null;}this.restoreStyle();}
  // Called only after the ordered video job passed the worker geometry check.
  async commit(result,frame){
   const image=result.image??result;

@@ -49,6 +49,16 @@ const inWorker=typeof WorkerGlobalScope!=='undefined'&&globalThis instanceof Wor
 if(inWorker){
  const channels=new Map();let writer=null,offscreen=null,offscreenCtx=null,parts=null,writing=Promise.resolve(),lastTimestamp=0,lastSinkFrame=null,lastWriteAt=-Infinity;
  const recentWrites=[];
+ // Row 1448: the front canvas lies over the page copy for a moment after a click, empty. The first picture the kernel sends
+ // for its own switch to video goes there straight from here; the page takes over with the sink canvas a little later.
+ let front=null,frontOn=false,frontShown=false;
+ const toFront=(reveal,width,height)=>{
+  if(!frontOn||!front||!(frontShown||reveal))return;
+  frontShown=true;
+  if(front.canvas.width!==width)front.canvas.width=width;
+  if(front.canvas.height!==height)front.canvas.height=height;
+  front.drawImage(offscreen,0,0);
+ };
  let noCard;
  // With a graphics card drawImage is the fast way and a copy back to memory the slow one.
  const withoutGraphicsCard=()=>{
@@ -64,6 +74,12 @@ if(inWorker){
  self.onmessage=({data})=>{
   if(data.op==='sink'){lastSinkFrame?.close();lastSinkFrame=null;lastWriteAt=-Infinity;recentWrites.length=0;offscreen=null;offscreenCtx=null;parts=null;writer=data.writable.getWriter();return;}
   if(data.op==='canvas'){lastSinkFrame?.close();lastSinkFrame=null;writer=null;offscreen=data.canvas??null;offscreenCtx=offscreen?offscreen.getContext('2d',data.options??{alpha:false}):null;parts=offscreenCtx&&withoutGraphicsCard()?new PartPainter(offscreenCtx):null;return;}
+  if(data.op==='front'){
+   if(data.canvas)front=data.canvas.getContext('2d');
+   frontOn=data.on===true;frontShown=false;
+   if(front&&!data.canvas)front.clearRect(0,0,front.canvas.width,front.canvas.height);
+   return;
+  }
   if(data.op==='last'){const f=lastSinkFrame?lastSinkFrame.clone():null;if(f)self.postMessage({id:data.id,frame:f},[f]);else self.postMessage({id:data.id,frame:null});return;}
   if(data.op==='write'){const f=data.frame;if(writer&&f){const ts=Math.max(Math.round(mono()*1000),lastTimestamp+1);lastTimestamp=ts;let out=f;try{if(typeof VideoFrame!=='undefined'){out=new VideoFrame(f,{timestamp:ts});f.close();}}catch{out=f;}writing=writing.then(async()=>{try{await writer.ready;await writer.write(out);}catch{}finally{out.close();}});}else f?.close();return;}
   const {id,codec,key,sequence,width,height,bytes}=data,channel=data.channel??0;
@@ -98,6 +114,7 @@ if(inWorker){
          catch{parts=null;context.drawImage(frame,0,0,job.width,job.height);}
          if(channels.get(channel)!==current||offscreenCtx!==context){frame.close();return;}
         }else context.drawImage(frame,0,0,job.width,job.height);
+        toFront(job.reveal,job.width,job.height);
         const committedAt=now();
         lastSinkFrame?.close();lastSinkFrame=frame.clone();
         frame.close();
@@ -156,6 +173,8 @@ export class WorkerVideoDecoder {
  }
  setSink(writable){this.worker.postMessage({op:'sink',writable},[writable]);}
  setCanvas(canvas,options){this.worker.postMessage({op:'canvas',canvas,options},canvas?[canvas]:[]);}
+ setFront(canvas){this.worker.postMessage({op:'front',canvas,on:false},[canvas]);}
+ showFront(on){if(!this.closed)this.worker.postMessage({op:'front',on});}
  writeSink(frame){if(!this.closed)this.worker.postMessage({op:'write',frame},[frame]);else frame?.close?.();}
  lastSinkFrame(){
   if(this.closed)return Promise.resolve(null);
@@ -170,7 +189,7 @@ export class WorkerVideoDecoder {
   return new Promise((resolve,reject)=>{
    const id=++this.next,timer=setTimeout(()=>{this.jobs.delete(id);this.channels.set(channel,(this.channels.get(channel)??1)-1);reject(Error('MD-DISPLAY: worker decode timeout'));this.close()},5000);
    this.jobs.set(id,{channel,sink,resolve,reject,timer});this.channels.set(channel,(this.channels.get(channel)??0)+1);
-   try{this.worker.postMessage({id,channel,codec:frame.codec,key:frame.key,sequence:frame.sequence,width:frame.width,height:frame.height,cssWidth:frame.css_width,cssHeight:frame.css_height,sink,noReturn,bytes},[bytes.buffer])}catch(error){clearTimeout(timer);this.jobs.delete(id);this.channels.set(channel,(this.channels.get(channel)??1)-1);reject(error);this.close()}
+   try{this.worker.postMessage({id,channel,codec:frame.codec,key:frame.key,sequence:frame.sequence,width:frame.width,height:frame.height,cssWidth:frame.css_width,cssHeight:frame.css_height,...(frame.reveal===true?{reveal:true}:{}),sink,noReturn,bytes},[bytes.buffer])}catch(error){clearTimeout(timer);this.jobs.delete(id);this.channels.set(channel,(this.channels.get(channel)??1)-1);reject(error);this.close()}
   });
  }
  reset(channel){

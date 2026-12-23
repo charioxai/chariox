@@ -471,3 +471,23 @@ test('a picture drawn by the worker stays on the screen when the display closes,
   assert.equal(canvas.style.opacity,'','the canvas that stays is visible');
  }finally{globalThis.OffscreenCanvas=prior;}
 });
+test('row 1448 the front canvas lies over the page copy only after a press and leaves once the video is on the screen',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const nodes=[],shown=[],rafs=[];let observe;const prior=globalThis.MutationObserver;globalThis.MutationObserver=class{constructor(f){observe=f}observe(){}disconnect(){}};
+ const make=()=>{const node={width:8,height:8,style:{},dataset:{},hidden:false,removed:false,setAttribute(){},remove(){node.removed=true},getContext:()=>({clearRect(){}}),transferControlToOffscreen:()=>node};nodes.push(node);return node;};
+ const document={defaultView:{getComputedStyle:node=>({position:'absolute',objectFit:'fill',display:node.hidden?'none':'block'}),requestAnimationFrame:f=>rafs.push(f)},createElement:make};
+ // As in a browser: a hidden canvas measures 0x0 and is not displayed, while its style already holds its place.
+ const canvas=make();Object.assign(canvas,{hidden:true,offsetLeft:0,offsetTop:0,offsetWidth:0,offsetHeight:0,style:{left:'3px',top:'4px',width:'8px',height:'9px'}});canvas.ownerDocument=document;canvas.parentElement={style:{},insertBefore(){}};
+ const sink=new VideoSink(canvas,()=>{},{direct:true,offscreen:true});
+ try{
+  sink.setup({setCanvas(){},setFront(){},showFront:on=>shown.push(on)});const front=nodes[2];
+  assert.equal(front.hidden,true);assert.equal(front.style.pointerEvents,'none');
+  sink.armFront();sink.armFront();assert.equal(front.hidden,false);assert.deepEqual(shown,[true]);
+  assert.deepEqual([front.style.left,front.style.top,front.style.width,front.style.height,front.style.display],['3px','4px','8px','9px',''],'it can be seen while the video canvas is hidden');
+  t.mock.timers.tick(1200);assert.equal(front.hidden,true,'a press that changes nothing');assert.deepEqual(shown,[true,false]);
+  sink.armFront();canvas.hidden=false;observe();assert.equal(front.hidden,false,'the video canvas is not on the screen yet');
+  rafs.shift()();rafs.shift()();assert.equal(front.hidden,true);assert.deepEqual(shown,[true,false,true,false]);
+  sink.armFront();assert.equal(front.hidden,true,'video is showing already');
+  sink.close();assert.equal(front.removed,true);
+ }finally{sink.close();globalThis.MutationObserver=prior;}
+});

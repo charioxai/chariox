@@ -114,7 +114,7 @@ interface PipelinedDisplay {
  readonly binding?:Mirror2RegionBinding; readonly error:unknown; readonly running:boolean
  /** Pushed displays only (protocol 720 Tab display). */
  park?(parked:boolean):Promise<unknown>
- readonly presenter?:{videoSink:{snapshot(context:CanvasRenderingContext2D):boolean|void;last?:VideoFrame|null;writeExternalFrame?(frame:VideoFrame):void}}
+ readonly presenter?:{videoSink:{snapshot(context:CanvasRenderingContext2D):boolean|void;last?:VideoFrame|null;writeExternalFrame?(frame:VideoFrame):void;armFront?():void}}
 }
 type PresenterModule={attachBrowserDisplay(canvas:HTMLCanvasElement,transport:object,tab:object,options:object):Promise<PipelinedDisplay>}
 let nextTimingStream=0
@@ -273,6 +273,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   // The kernel unparks a Tab display at the Tab's next commit; its first frame then needs no request.
   tabDisplay:(display.binding as {tab_display?:unknown}|undefined)?.tab_display===true&&typeof display.park==='function',
   park:(parked:boolean)=>display.park?display.park(parked):Promise.reject(Error('Browser display cannot park')),
+  armReveal:()=>{if(!closed)display.presenter?.videoSink.armFront?.()},
   blank:()=>{const sink=display.presenter?.videoSink;return !!sink&&canvasIsBlank(canvas,context=>sink.snapshot(context))},
   close(options?:{preserveFrame?:boolean;suspend?:boolean;skipRemote?:boolean}){
    return closing ??= (async()=>{

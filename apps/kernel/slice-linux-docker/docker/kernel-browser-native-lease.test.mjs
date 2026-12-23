@@ -201,3 +201,15 @@ test('L3 unprotected Tab display keeps continuous H.264 chain across clean adopt
   assert.ok(s.keyAt>0,'unparking Tab display refreshes keyAt for settling window');
  }finally{await s.close()}
 });
+
+test('row 1448 only the first picture after the kernel\'s own switch to video is marked, and no lease repeats the mark',async()=>{
+ const {s}=stream('visible_page');const granted=[];s.tabDisplay=true;s.producer={holdsVideo:false,dropPending(){},invalidate(){},retireUnsent(){},async close(){}};
+ try{
+  assert.equal('reveal' in await s.frame(source(null,true,true),'d',0),false,'an ordinary picture');
+  s.revealNext=true;
+  const first=await s.frame(source(offer(granted)),'d',1);assert.equal(first.reveal,true);
+  assert.ok(first[directLease]());assert.equal('reveal' in granted[0].template,false,'the worker sends later pictures from this template');
+  assert.equal(s.revealNext,false);assert.equal('reveal' in await s.frame(source(null),'d',2),false);
+  s.viewParked=false;s.revealNext=true;s.park(true);assert.equal(s.revealNext,false,'a page shown as a copy again is not switched');
+ }finally{await s.close()}
+});

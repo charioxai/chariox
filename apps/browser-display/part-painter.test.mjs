@@ -75,7 +75,7 @@ function worker({card=false}={}){
   VideoDecoder:class{constructor(c){this.c=c;this.state='unconfigured';decoders.push(this)}configure(){this.state='configured'}decode(chunk){this.at=chunk.timestamp}close(){this.state='closed'}}});
  vm.runInNewContext(source.slice(0,source.indexOf('export class')),scope);
  const canvas={width:W,height:H,getContext:()=>s};scope.onmessage({data:{op:'canvas',canvas}});let id=0;
- return {s,messages,show(f){id++;scope.onmessage({data:{id,channel:8,codec:'avc1.420033',key:id===1,sequence:id,width:W,height:H,cssWidth:W,cssHeight:H,sink:true,bytes:new Uint8Array([1])}});const d=decoders.at(-1);f.timestamp=d.at;d.c.output(f);}};
+ return {s,messages,canvas,send:data=>scope.onmessage({data}),show(f,extra={}){id++;scope.onmessage({data:{id,channel:8,codec:'avc1.420033',key:id===1,sequence:id,width:W,height:H,cssWidth:W,cssHeight:H,sink:true,bytes:new Uint8Array([1]),...extra}});const d=decoders.at(-1);f.timestamp=d.at;d.c.output(f);}};
 }
 const settled=()=>new Promise(resolve=>setTimeout(resolve,20));
 test('row 1448 the worker keeps picture order while a copy is waiting',async()=>{
@@ -89,4 +89,13 @@ test('row 1448 the worker draws a picture whole when its copy fails, and with a 
  const broken=frame(b);broken.copyTo=async()=>{throw Error('lost')};w.show(broken);await settled();shows(w.s,b);
  assert.equal(w.messages.filter(m=>m.error).length,0);
  const g=worker({card:true});g.show(frame(a));g.show(frame(b));await settled();assert.deepEqual(g.s.calls,['whole','whole']);shows(g.s,b);
+});
+test('row 1448 the front canvas stays empty until the marked picture, then follows, and is empty again at the end',async()=>{
+ const w=worker(),log=[],front={width:1,height:1};front.getContext=()=>({canvas:front,drawImage(from){assert.equal(from,w.canvas);log.push(`${front.width}x${front.height}`)},clearRect(){log.push('empty')}});
+ w.send({op:'front',canvas:front,on:false});const a=picture(),b=picture(a).set(20,4,200);
+ w.show(frame(a),{reveal:true});await settled();assert.deepEqual(log,[],'nobody pressed anything: the page shows the picture itself');
+ w.send({op:'front',on:true});w.show(frame(b));await settled();assert.deepEqual(log,['empty'],'a picture for the hidden copy is not shown');
+ w.show(frame(a),{reveal:true});await settled();w.show(frame(b));await settled();assert.deepEqual(log,['empty','200x40','200x40']);
+ w.send({op:'front',on:false});w.show(frame(a));await settled();assert.deepEqual(log.slice(3),['empty']);
+ assert.equal(w.messages.filter(m=>m.error).length,0);assert.equal(w.messages.length,5,'every picture is answered as before');
 });

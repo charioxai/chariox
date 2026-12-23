@@ -967,6 +967,8 @@ export function startBrowserPage(options: {
         options.canvas.focus({ preventScroll: true })
       }
     },
+    /** Row 1448: a press or key in the page copy may turn this page into one that needs video: let the first picture through at once. */
+    pressed() {if(active)transition?.arm()},
     /** Row 487: the surface asked for another page size; a crop the kernel retires for it reconnects at once. */
     resized() {resizedAt=performance.now();resizeRetries=0},
     /** Row 487: the kernel answered this view's resize (the page and its window are at the new size): a video view replaces
