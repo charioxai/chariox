@@ -38,6 +38,7 @@ export const PhoneInCall = memo(function PhoneInCall({
   canHandToAgent = false,
   onHandToAgent,
   onOpenVoiceSettings,
+  locked = false,
 }: {
   readonly call: CallSnapshot
   readonly photo: string | null | undefined
@@ -55,6 +56,7 @@ export const PhoneInCall = memo(function PhoneInCall({
   readonly canHandToAgent?: boolean | undefined
   readonly onHandToAgent?: (() => void) | undefined
   readonly onOpenVoiceSettings?: (() => void) | undefined
+  readonly locked?: boolean | undefined
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
   useFastTouchTap(containerRef, true, "button:not(:disabled):not(.phone-key)")
@@ -64,9 +66,10 @@ export const PhoneInCall = memo(function PhoneInCall({
   const displayName = displayParty(name, call.number)
   const isRingingIn = call.state === "ringing_in"
   const isAgentHandled = call.handler.kind === "agent" || call.handler.kind === "message_taker"
+  const showKeypad = !locked && !isRingingIn && keypadOpen
 
   return (
-    <div ref={containerRef} className="phone-incall" data-phone-incall={call.call_id} data-call-state={call.state} data-has-keypad={keypadOpen && !isRingingIn ? "true" : undefined}>
+    <div ref={containerRef} className="phone-incall" data-phone-incall={call.call_id} data-call-state={call.state} data-has-keypad={showKeypad ? "true" : undefined}>
       <CallerAvatar name={name} photo={photo} />
       <div className="phone-incall-head">
         <CallerHeading name={displayName} number={call.number} />
@@ -75,7 +78,7 @@ export const PhoneInCall = memo(function PhoneInCall({
 
       <CallVoiceFallbackBanner voiceFallback={call.voice_fallback} onOpenVoiceSettings={onOpenVoiceSettings} />
 
-      {!keypadOpen && <CallTranscript lines={lines} />}
+      {!showKeypad && <CallTranscript lines={lines} />}
 
       {!isRingingIn ? (
         <div className="phone-incall-controls" role="group" aria-label="In-call controls">
@@ -90,16 +93,18 @@ export const PhoneInCall = memo(function PhoneInCall({
             <Icon name={call.muted ? "mic-off" : "mic"} />
             <span>{call.muted ? "Muted" : "Mute"}</span>
           </button>
-          <button
-            type="button"
-            className="phone-control-btn"
-            data-action="phone-keypad"
-            aria-pressed={keypadOpen}
-            onClick={() => setKeypadOpen(open => !open)}
-          >
-            <Icon name="grid" />
-            <span>Keypad</span>
-          </button>
+          {!locked ? (
+            <button
+              type="button"
+              className="phone-control-btn"
+              data-action="phone-keypad"
+              aria-pressed={keypadOpen}
+              onClick={() => setKeypadOpen(open => !open)}
+            >
+              <Icon name="grid" />
+              <span>Keypad</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className="phone-control-btn"
@@ -114,7 +119,7 @@ export const PhoneInCall = memo(function PhoneInCall({
         </div>
       ) : null}
 
-      {keypadOpen && !isRingingIn ? (
+      {showKeypad ? (
         <div data-incall-keypad>
           <div className="phone-dtmf-log" data-dtmf-sent>{sentTones}</div>
           <PhoneKeypad mode="dtmf" press={digit => {

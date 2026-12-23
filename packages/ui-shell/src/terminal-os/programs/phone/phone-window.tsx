@@ -66,6 +66,7 @@ export interface PhoneWindowProps {
   readonly onClaimRemoteCall?: (claim: RemoteCallClaim) => void
   readonly onReleaseRemoteCall?: (kernelId: KernelId, callId: string) => void
   readonly onOpenVoiceSettings?: ((kernelId: KernelId) => void) | undefined
+  readonly locked?: boolean | undefined
   readonly now?: () => number
 }
 
@@ -95,6 +96,7 @@ export const PhoneWindow = memo(function PhoneWindow({
   onClaimRemoteCall,
   onReleaseRemoteCall,
   onOpenVoiceSettings,
+  locked = false,
   now = Date.now,
 }: PhoneWindowProps) {
   useHeadStyle("phone-program", phoneProgramStyles)
@@ -448,6 +450,7 @@ export const PhoneWindow = memo(function PhoneWindow({
             lines={transcript}
             nowMs={clockMs}
             busy={busy}
+            locked={locked}
             onToggleMute={() => void runAction(() => client.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker))}
             onToggleSpeaker={() => void runAction(() => client.setAudioRoute(activeCall.call_id, activeCall.muted, !activeCall.speaker))}
             onSendDtmf={tone => void runAction(() => client.sendDtmf(activeCall.call_id, tone))}
@@ -493,7 +496,7 @@ export const PhoneWindow = memo(function PhoneWindow({
             }}
             onOpenVoiceSettings={onOpenVoiceSettings ? () => onOpenVoiceSettings(client.kernelId) : undefined}
           />
-        ) : tab === "keypad" ? (
+        ) : locked ? null : tab === "keypad" ? (
           <PhoneDialpad
             value={dial.digits}
             contacts={lookupContacts}
@@ -538,7 +541,7 @@ export const PhoneWindow = memo(function PhoneWindow({
         )}
       </div>
 
-      {!activeCall ? (
+      {!activeCall && !locked ? (
         <nav ref={bottomDockRef} className="phone-bottom-dock" aria-label="Phone views" data-phone-bottom-dock>
           <div className="phone-bottom-pill" role="tablist" aria-label="Phone views">
             <button
