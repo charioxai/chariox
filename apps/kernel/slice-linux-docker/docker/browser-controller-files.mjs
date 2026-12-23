@@ -230,6 +230,7 @@ export async function uploadBrowserFiles({
   };
   const staged = await stageUploads({ files, metadata: metadataByFile,
     browserIdentity: connection.browserInstanceId, signal, connection }).catch(stagingFailed);
+  let failure;
   let objectId;
   let chooserIntercepted = false;
   let chooserWait;
@@ -336,13 +337,14 @@ export async function uploadBrowserFiles({
       sessionId,
     ));
   } catch (error) {
-    if (error?.code !== "browser_cdp_command_failed") throw error;
-    throw staleFileInput();
+    failure = error?.code === "browser_cdp_command_failed" ? staleFileInput() : error;
+    throw failure;
   } finally {
     chooserWait?.cancel();
     if (chooserIntercepted) await connection.send("Page.setInterceptFileChooserDialog", { enabled: false }, sessionId).catch(() => {});
     if (objectId) await connection.send("Runtime.releaseObject", { objectId }, sessionId).catch(() => {});
-    await staged.discard();
+    // The first failure says why; a cleanup that meets the same held lock must not replace it.
+    await staged.discard().catch(error => { if (!failure) throw error; });
   }
   return {
     target_id: targetId,
