@@ -690,17 +690,21 @@ export class Mirror2 {
   // all of it. Answers older than the last read are never used.
   askBehindRead(stream, world) {
     this.forgetAsked(world);
-    if (stream.header?.snapshot_viewport_complete !== 'false') return;
-    const answers = new Map(['activeFontKeys', 'loaded', 'textCodePoints'].map(name => `${world.ref}.${name}()`).map(expression => [expression, this.evaluate(world, expression)]));
-    const asked = { answers, closed: askClosedCandidates(world), tree: this.resourceTree(world) };
-    for (const answer of [...answers.values(), asked.closed.reply, asked.tree]) answer.catch(() => {}); // reported where it is used
+    const bodies = this.host.browser?.responseBodies;
+    if (stream.header?.snapshot_viewport_complete !== 'false') { if (stream.askedFonts) { stream.askedFonts = false; bodies?.forgetFonts(world); } return; }
+    const late = world.patience ? world.patience() + 1000 : undefined; // the read itself may be answered just before its limit
+    const ask = name => this.evaluate(world, `${world.ref}.${name}()`, false, late);
+    const answers = new Map(['activeFontKeys', 'loaded', 'textCodePoints'].map(name => [`${world.ref}.${name}()`, ask(name)]));
+    const asked = { answers, closed: askClosedCandidates(world, late), tree: this.resourceTree(world, late), full: Array.from({ length: stream.fullPending ?? 0 }, () => ask('fullSheet')) };
+    if (bodies) { stream.askedFonts = true; bodies.askFonts(world); }
+    for (const answer of [...answers.values(), asked.closed.reply, asked.tree, ...asked.full]) answer.catch(() => {}); // reported where it is used
     world.asked = asked;
   }
   forgetAsked(world) {
     if (world.asked?.closed) releaseClosedCandidates(world, world.asked.closed);
     world.asked = null;
   }
-  resourceTree(world) { return world.asked?.tree ?? world.connection.send('Page.getResourceTree', {}, world.sessionId, { timeoutMs: world.patience?.() }); }
+  resourceTree(world, timeoutMs = world.patience?.()) { return world.asked?.tree ?? world.connection.send('Page.getResourceTree', {}, world.sessionId, { timeoutMs }); }
   // A closed subscription's observers stop (best effort: a gone world has none).
   // MP-11: nothing built under the old protection (early packet, cached replies, resend history) reaches the viewer.
   // Protocol 560/168: the page size a packet describes (and the layout changes seen, so A->B->A differs); a stream whose last packet described another one resets.
@@ -1102,6 +1106,11 @@ export class Mirror2 {
       // T1: Chrome reports no target change when a page retitles itself; the drain sees it, so a parked state read wakes.
       if (typeof delta.title === 'string') { if (stream.title !== undefined && delta.title !== stream.title) this.host.stateSignal?.notify(); stream.title = delta.title; }
       if (Number.isInteger(delta.full_pending)) stream.fullPending = delta.full_pending;
+      // The page hands each full sheet out once: the ones asked for behind the read wait here for the packet that takes them.
+      for (const full of await Promise.all(world.asked?.full ?? [])) {
+        stream.fullPending = full ? Math.max(0, stream.fullPending - 1) : 0;
+        if (full) (stream.deferredSheets ??= []).push({ op: 'css', id: full.id, css: full.css, prunedFull: true });
+      }
       // New/upgraded custom hosts trigger trusted discovery before their final projection. Steady-state credits add no round trip.
       if (delta.closed_candidates && await this.markClosedHosts(world, delta)) delta = this.merge(delta, await drain());
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }

@@ -8,9 +8,9 @@ const MAX_CLOSED_HOST_BATCHES = 64;
 // The page's answer names each host's backend node and its shadow root's mode, so one question finds the closed roots.
 const NAMES_AND_ROOTS = { serialization: 'deep', maxDepth: 1, additionalParameters: { maxNodeDepth: 0, includeShadowTree: 'none' } };
 
-export function askClosedCandidates(world) {
+export function askClosedCandidates(world, timeoutMs = world.patience?.()) {
   const objectGroup = `chariox-mirror2-closed:${randomUUID()}`;
-  return { objectGroup, reply: world.connection.send('Runtime.evaluate', { expression: `${world.ref}.customCandidates()`, ...worldContext(world), objectGroup, serializationOptions: NAMES_AND_ROOTS }, world.sessionId, { timeoutMs: world.patience?.() }) };
+  return { objectGroup, reply: world.connection.send('Runtime.evaluate', { expression: `${world.ref}.customCandidates()`, ...worldContext(world), objectGroup, serializationOptions: NAMES_AND_ROOTS }, world.sessionId, { timeoutMs }) };
 }
 export function releaseClosedCandidates(world, { objectGroup }) { world.connection.send('Runtime.releaseObjectGroup', { objectGroup }, world.sessionId).catch(() => {}); }
 

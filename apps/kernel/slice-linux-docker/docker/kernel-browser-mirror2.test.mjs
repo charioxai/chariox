@@ -7844,11 +7844,12 @@ test('Row 1449: observer sheetChanged (CSS.enable initial flush / imports) does 
 // A loading page answers only between long pieces of work. What a message needs besides the read is asked right behind it, so
 // the page's next gap answers all of it; once the visible part is out, a read is a single question again.
 test('until the visible part is out, a message asks the page everything right behind the read', async () => {
-  const run = async visible => {
+  const run = async (visible, fullPending = 0) => {
     const sent = [], waiting = [], tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
     const font = 'https://site.invalid/a.woff2';
-    const answers = { drain: JSON.stringify({ ops: [{ op: 'text', id: 'n5', text: 'x' }], changed: [], resources: [{ key: 'r1', kind: 'font', url: font }], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 4, closed_candidates: true, snapshot_complete: false, snapshot_viewport_complete: true }),
-      activeFontKeys: { active: ['r1'] }, loaded: [], textCodePoints: [120] };
+    const ops = fullPending ? [{ op: 'attr', id: 'n5', name: 'class', value: 'late' }] : [{ op: 'text', id: 'n5', text: 'x' }];
+    const answers = { drain: JSON.stringify({ ops, changed: [], resources: [{ key: 'r1', kind: 'font', url: font }], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 4, closed_candidates: true, snapshot_complete: false, snapshot_viewport_complete: true }),
+      fullSheet: { id: 'n2', css: '.late{color:red}' }, activeFontKeys: { active: ['r1'] }, loaded: [], textCodePoints: [120] };
     const connection = { isOpen: () => true, send: (method, params) => {
       const name = method === 'Runtime.evaluate' ? /m\.(\w+)\(/.exec(params.expression)?.[1] ?? 'other' : method;
       sent.push(name);
@@ -7859,7 +7860,7 @@ test('until the visible part is out, a message asks the page everything right be
     } };
     const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
     const header = { snapshot_complete: 'false', snapshot_viewport_complete: String(visible), font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
-    const stream = { tab_id: 't', world, issued: 1, acked: 1, document_id: 'D1', policy: 'p', fallback: null, viewportFirst: true, fontRequirements: true, header, sentScroll: [0, 0], resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tilesAt: Date.now(), tileKeys: '', chain: Promise.resolve(), movedAt: 0, wheelDirty: false };
+    const stream = { tab_id: 't', world, fullPending, issued: 1, acked: 1, document_id: 'D1', policy: 'p', fallback: null, viewportFirst: true, fontRequirements: true, header, sentScroll: [0, 0], resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tilesAt: Date.now(), tileKeys: '', chain: Promise.resolve(), movedAt: 0, wheelDirty: false };
     const host = { protection: 'p', generation: 1, pageSize, scales: new Map(), tabs: new Map([['t', tab]]), displayTarget: async () => tab,
       browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) } };
     const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
@@ -7874,12 +7875,16 @@ test('until the visible part is out, a message asks the page everything right be
       if (waiting.length) { gaps++; for (const answer of waiting.splice(0)) answer(); }
     }
     const packet = await done;
-    assert.deepEqual(packet.ops, [{ op: 'text', id: 'n5', text: 'x' }]);
-    return { asked, gaps, once: ['activeFontKeys', 'loaded', 'customCandidates', 'Page.getResourceTree'].every(name => sent.filter(other => other === name).length === 1) };
+    return { ops: packet.ops, asked, gaps, once: ['activeFontKeys', 'loaded', 'customCandidates', 'Page.getResourceTree'].every(name => sent.filter(other => other === name).length === 1) };
   };
   const loading = await run(false), after = await run(true);
+  assert.deepEqual(loading.ops, [{ op: 'text', id: 'n5', text: 'x' }]);
   assert.deepEqual(loading.asked, ['drain', 'activeFontKeys', 'loaded', 'textCodePoints', 'customCandidates', 'Page.getResourceTree']);
   assert.equal(loading.once, true, 'an answer already asked for is not asked for again');
   assert.deepEqual(after.asked, ['drain']);
   assert.deepEqual([loading.gaps, after.gaps], [2, 6], 'one gap for the read and its questions, one for who takes the wheel');
+  // A new class may need rules the first copy left out: the whole sheet travels with it, asked for in the same gap.
+  const styled = await run(false, 1), styledAfter = await run(true, 1);
+  assert.deepEqual(styled.ops.filter(op => op.op === 'css'), [{ op: 'css', id: 'n2', css: '.late{color:red}' }]);
+  assert.deepEqual([styled.gaps, styledAfter.gaps], [2, 7]);
 });
