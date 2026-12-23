@@ -82,6 +82,7 @@ type Surface = {
   revision: number
   registering: boolean
   pendingResume: boolean
+  dirtyState: boolean
   refused: boolean
   failures: number
   stopRetry: (() => void) | null
@@ -166,7 +167,11 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       surface.surfaceId = surfaceId
       // Released while the kernel was registering it: `end` kept the lease for this answer, so the new surface is unregistered.
       if (surfaces.get(surface.kernelId) !== surface) { giveBack(surface); return }
-      if (!resumed) {
+      if (resumed) {
+        // Match the kernel's unconditional revision bump on resume so subsequent UpdateUiState
+        // messages stay strictly ahead even when state changed while the link was switching.
+        surface.revision += 1
+      } else {
         if (previousSurfaceId !== null && previousSurfaceId !== surfaceId) giveUpRunning(surface)
         surface.revision = 0
       }
@@ -174,6 +179,9 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       if (surface.pendingResume) {
         surface.pendingResume = false
         register(surface, surface.surfaceId)
+      } else if (surface.dirtyState) {
+        surface.dirtyState = false
+        pushState(surface)
       }
     }, error => {
       surface.registering = false
@@ -251,17 +259,22 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
     if (!surface.registering) giveBack(surface)
   }
 
+  const pushState = (surface: Surface) => {
+    if (surface.surfaceId === null) return
+    const surfaceId = surface.surfaceId
+    surface.revision += 1
+    void surface.link.send({ UpdateUiState: { surface_id: surfaceId, revision: surface.revision, state } }).catch(error => {
+      if (refusalCode(error) !== "unknown_ui_surface" || surface.surfaceId !== surfaceId) return
+      surface.surfaceId = null
+      register(surface)
+    })
+  }
+
   const sendState = () => {
     stopStateSend = null
     for (const surface of surfaces.values()) {
-      if (surface.surfaceId === null) continue
-      const surfaceId = surface.surfaceId
-      surface.revision += 1
-      void surface.link.send({ UpdateUiState: { surface_id: surfaceId, revision: surface.revision, state } }).catch(error => {
-        if (refusalCode(error) !== "unknown_ui_surface" || surface.surfaceId !== surfaceId) return
-        surface.surfaceId = null
-        register(surface)
-      })
+      if (surface.registering) { surface.dirtyState = true; continue }
+      pushState(surface)
     }
   }
 
@@ -277,7 +290,7 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       if (!surface) {
         const link = deps.openLink(kernelId)
         if (!link.openUiSurface) { void link.close().catch(() => {}); return () => {} }
-        const created: Surface = { kernelId, protocol: normalizedProtocol, link, users: 0, surfaceId: null, revision: 0, registering: false, pendingResume: false, refused: false, failures: 0, stopRetry: null, running: new Map(), stopEvents: () => {} }
+        const created: Surface = { kernelId, protocol: normalizedProtocol, link, users: 0, surfaceId: null, revision: 0, registering: false, pendingResume: false, dirtyState: false, refused: false, failures: 0, stopRetry: null, running: new Map(), stopEvents: () => {} }
         const stopEvents = link.onEvent(onEvent(created))
         surface = Object.assign(created, { stopEvents })
         surfaces.set(kernelId, surface)

@@ -120,6 +120,8 @@ struct DetachedSurface {
     surface: Surface,
     reattached: watch::Sender<ReattachState>,
     timer: Option<tokio::task::JoinHandle<()>>,
+    /// Cancellations (`call_id`, `code`) that fired while the link was away, delivered when the surface resumes.
+    pending_cancels: Vec<(String, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -202,6 +204,7 @@ impl Drop for UiSurfaceStream {
                                 surface,
                                 reattached,
                                 timer: Some(timer),
+                                pending_cancels: Vec::new(),
                             },
                         ) {
                             if let Some(old_timer) = previous.timer {
@@ -436,7 +439,11 @@ impl UiSurfaces {
             return Err(not_yours());
         }
         if let Some(resume_id) = request.resume_surface_id.as_deref() {
-            let mut resumed: Option<(Surface, Option<watch::Sender<ReattachState>>)> = None;
+            let mut resumed: Option<(
+                Surface,
+                Option<watch::Sender<ReattachState>>,
+                Vec<(String, String)>,
+            )> = None;
             if let Some(entry) = registry.detached.get(resume_id) {
                 if entry.surface.client != *client {
                     return Err(not_yours());
@@ -445,7 +452,7 @@ impl UiSurfaces {
                     if let Some(timer) = entry.timer {
                         timer.abort();
                     }
-                    resumed = Some((entry.surface, Some(entry.reattached)));
+                    resumed = Some((entry.surface, Some(entry.reattached), entry.pending_cancels));
                 }
             } else if let Some(other_sub_id) = registry.streams.iter().find_map(|(sub_id, s)| {
                 s.surface
@@ -466,32 +473,38 @@ impl UiSurfaces {
                     .get_mut(&other_sub_id)
                     .and_then(|s| s.surface.take())
                 {
-                    resumed = Some((surface, None));
+                    resumed = Some((surface, None, Vec::new()));
                 }
             }
-            if let Some((mut surface, reattached)) = resumed {
+            if let Some((mut surface, reattached, pending_cancels)) = resumed {
                 surface.name = name.to_owned();
                 surface.kind = request.kind;
                 surface.registrations = request.registrations;
                 surface.focused_at_ms = focused_at_ms;
+                let next_rev = surface.revision + 1;
                 if surface.state != request.state {
-                    let next_rev = surface.revision + 1;
                     if surface
                         .changes
                         .record(next_rev, &surface.state, &request.state)
                     {
                         surface.changed.send_replace(());
                     }
-                    surface.revision = next_rev;
                     surface.state = request.state;
                 }
+                surface.revision = next_rev;
                 let resumed_id = surface.id.clone();
-                let previous = registry
+                let stream = registry
                     .streams
                     .get_mut(&request.subscription_request_id)
-                    .expect("validated stream")
-                    .surface
-                    .replace(surface);
+                    .expect("validated stream");
+                let previous = stream.surface.replace(surface);
+                for (call_id, code) in pending_cancels {
+                    let _ = stream.push.send(KernelEvent::UiActionCancelled {
+                        surface_id: resumed_id.clone(),
+                        call_id,
+                        code,
+                    });
+                }
                 if previous.as_ref().is_some_and(|old| old.id != resumed_id) {
                     registry.end_surface(previous);
                 }
@@ -845,6 +858,10 @@ impl Drop for Withdrawal<'_> {
                 call_id: self.call_id.clone(),
                 code: self.code.to_owned(),
             });
+        } else if let Some(detached) = registry.detached.get_mut(&call.surface_id) {
+            detached
+                .pending_cancels
+                .push((self.call_id.clone(), self.code.to_owned()));
         }
     }
 }

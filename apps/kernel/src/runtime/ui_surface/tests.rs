@@ -1351,3 +1351,103 @@ async fn detached_surface_expires_when_page_does_not_return_and_foreign_client_c
     assert_eq!(ended.unwrap_err().code, "UI_CLIENT_GONE");
     assert_eq!(clients(&surfaces, None), json!([]));
 }
+
+#[tokio::test]
+async fn resume_advances_revision_and_delivers_cancellations_from_while_detached() {
+    let surfaces = UiSurfaces::with_detach_grace(Duration::from_secs(5));
+    let mut old_stream = open(&surfaces, "sub-1", "client-a");
+    let surface = surfaces
+        .register(
+            &ui_client("client-a"),
+            registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1),
+        )
+        .unwrap();
+
+    // Advance state to revision 1 before the link drops.
+    let rev = surfaces
+        .update_state(
+            &ui_client("client-a"),
+            UpdateUiStateRequest {
+                surface_id: surface.clone(),
+                revision: 1,
+                state: json!({"view": "before"}),
+            },
+        )
+        .unwrap();
+    assert_eq!(rev, 1);
+
+    // Start an in-flight call with a cancellable stop signal.
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let call = tokio::spawn({
+        let surfaces = surfaces.clone();
+        let surface = surface.clone();
+        async move {
+            surfaces
+                .call(
+                    &surface,
+                    agent(),
+                    "room.open",
+                    json!({"room": "alpha"}),
+                    CALL_DEADLINE,
+                    async move {
+                        let _ = stop_rx.changed().await;
+                    },
+                )
+                .await
+        }
+    });
+    let (call_id, _) = next_call(&mut old_stream).await;
+
+    // Link drops; while the surface is detached, the agent cancels the call.
+    drop(old_stream);
+    let _ = stop_tx.send(true);
+    let cancelled = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.unwrap_err().code, "CANCELLED");
+
+    // Page reconnects with a changed state snapshot and resumes the same surface.
+    let mut new_stream = open(&surfaces, "sub-2", "client-a");
+    let mut resume_req = registration("sub-2", "Mac · Chrome", UiSurfaceKind::Desktop, 3);
+    resume_req.resume_surface_id = Some(surface.clone());
+    resume_req.state = json!({"view": "resumed"});
+    let resumed = surfaces
+        .register(&ui_client("client-a"), resume_req)
+        .unwrap();
+    assert_eq!(resumed, surface);
+
+    // The cancellation that happened while detached is delivered immediately on the new stream.
+    let cancel_event = tokio::time::timeout(Duration::from_secs(2), new_stream.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match cancel_event {
+        KernelEvent::UiActionCancelled {
+            surface_id,
+            call_id: cancelled_id,
+            code,
+        } => {
+            assert_eq!(surface_id, surface);
+            assert_eq!(cancelled_id, call_id);
+            assert_eq!(code, "CANCELLED");
+        }
+        other => panic!("expected UiActionCancelled, got {other:?}"),
+    }
+
+    // Kernel bumped revision to 2 on resume; the hub's next revision (3) is accepted (not dropped).
+    let next_rev = surfaces
+        .update_state(
+            &ui_client("client-a"),
+            UpdateUiStateRequest {
+                surface_id: surface.clone(),
+                revision: 3,
+                state: json!({"view": "after-resume"}),
+            },
+        )
+        .unwrap();
+    assert_eq!(next_rev, 3);
+    let snap = surfaces.state(&surface).unwrap();
+    assert_eq!(snap["revision"], json!(3));
+    assert_eq!(snap["state"], json!({"view": "after-resume"}));
+}

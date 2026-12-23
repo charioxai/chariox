@@ -327,3 +327,64 @@ test("row 1523 (#405): resuming the same surface across transport_resumed keeps 
   assert.deepEqual(ofKind(sent, "AnswerUiAction"), [{ call_id: "uic-1", ok: true, value: { room: "opened" } }])
   hub.close()
 })
+
+test("row 1523 (#405): resuming advances revision and flushes state changes queued during resume", async () => {
+  const sent: Record<string, unknown>[] = []
+  let subs = 0
+  let listener: ((event: KernelEventRecord) => void) | null = null
+  let releaseResume = () => {}
+  const link = {
+    openUiSurface: async () => `sub-${++subs}`,
+    send: async <T,>(request: Record<string, unknown>): Promise<T> => {
+      sent.push(request)
+      if ("RegisterUiSurface" in request) {
+        const body = request.RegisterUiSurface as { readonly resume_surface_id?: string }
+        if (body.resume_surface_id) {
+          await new Promise<void>(resolve => { releaseResume = resolve })
+        }
+        return { UiSurfaceRegistered: { surface_id: body.resume_surface_id ?? "uis-1" } } as T
+      }
+      return {} as T
+    },
+    onEvent: (next: (event: KernelEventRecord) => void) => { listener = next; return () => { listener = null } },
+    status: () => ({ state: "ready" }),
+    onStatus: () => () => {},
+    close: async () => {},
+  } as unknown as KernelLink
+
+  const stateTimers: (() => void)[] = []
+  const hub = createUiSurfaceHub({
+    openLink: () => link,
+    identity,
+    host: { declarations: async () => [], run: async () => null },
+    schedule: run => {
+      stateTimers.push(run)
+      return () => {
+        const idx = stateTimers.indexOf(run)
+        if (idx >= 0) stateTimers.splice(idx, 1)
+      }
+    },
+  })
+  hub.retain(kernelId, 1052)
+  await settle()
+  hub.setState({ view: "one" })
+  stateTimers.shift()?.()
+  await settle()
+  assert.equal(ofKind(sent, "UpdateUiState")[0]?.revision, 1)
+
+  // Resume begins, state changes while RegisterUiSurface(resume) is still in flight.
+  listener!({ event: "transport_resumed", session_id: uiSurfaceSentinel, resumed_from_event_id: null } as unknown as KernelEventRecord)
+  await settle()
+  hub.setState({ view: "during-resume" })
+  stateTimers.shift()?.()
+  await settle()
+  assert.equal(ofKind(sent, "UpdateUiState").length, 1, "UpdateUiState waits until resume completes")
+
+  releaseResume()
+  await settle(); await settle()
+  const updates = ofKind(sent, "UpdateUiState")
+  assert.equal(updates.length, 2, "deferred state change flushes once resume completes")
+  assert.equal(updates[1]?.revision, 3, "revision advances past rev 1 and resumed rev 2")
+  assert.deepEqual(updates[1]?.state, { view: "during-resume" })
+  hub.close()
+})
