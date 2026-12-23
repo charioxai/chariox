@@ -306,7 +306,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   /** Kernels that refused the machine list: they are not asked again. */
   const machinesRefused = new Set<KernelId>()
   /** Every change of the kernels also records what the machine list says of each machine. */
-  const updateKernels = (change: (state: KernelsState) => KernelsState) => kernels.update(state => applyRemoteProtocols(applyMachinePresence(applyMachineNames(change(state), machines.get()), machines.get(), now()), machineKernelProtocols(machines.get())))
+  const updateKernels = (change: (state: KernelsState) => KernelsState, acceptInventoryTransitions = false) => kernels.update(state => applyRemoteProtocols(applyMachinePresence(applyMachineNames(change(state), machines.get(), acceptInventoryTransitions), machines.get(), now()), machineKernelProtocols(machines.get())))
   const retryDelay = (kernelId: KernelId) => automaticKernelRetryDelay(kernels.get().byId[kernelId])
   const dormant = (kernelId: KernelId) => { const item = kernels.get().byId[kernelId]; return !item || kernelIsDormant(item) }
   /** Remembered Room lists not yet consumed by a kernel's first link open; cleared on first open, removal, owner retirement or close. */
@@ -864,15 +864,15 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
 
   let carriedTimer: (() => void) | null = null
   /** Changes the machine list and keeps the clock of its carried machines running. */
-  const updateMachines = (change: (state: MachinesState) => MachinesState) => {
+  const updateMachines = (change: (state: MachinesState) => MachinesState, acceptInventoryTransitions = false) => {
     machines.update(state => expireCarried(change(state), now()))
-    updateKernels(state => state)
+    updateKernels(state => state, acceptInventoryTransitions)
     carriedTimer?.(); carriedTimer = null
     const due = nextCarriedExpiry(machines.get())
     if (!closed && due !== null) carriedTimer = schedule(() => { carriedTimer = null; updateMachines(state => state) }, Math.max(0, due - now()))
   }
 
-  const showMachines = (kernelId: KernelId, payload: MachinesPayload) => updateMachines(state => applyMachines(kernelId, payload, state, now(), kernels.get().byId[kernelId]?.machineId ?? null))
+  const showMachines = (kernelId: KernelId, payload: MachinesPayload) => updateMachines(state => applyMachines(kernelId, payload, state, now(), kernels.get().byId[kernelId]?.machineId ?? null), true)
 
   const openConnection = (kernelId: KernelId) => {
     if (closed || connections.has(kernelId)) return

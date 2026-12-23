@@ -198,12 +198,79 @@ test("row 1625: consecutive remote_machines_changed events accept A -> B -> A wi
 
     // Afterward, a stale directory reporting Beta must not revert Alpha, while Alpha agrees cleanly.
     directory.entries = [
-      entry("host", { displayName: "Host", machineId: "m-host", machineName: "Host" }),
+      entry("host", { displayName: "A-Host", machineId: "m-host", machineName: "A-Host" }),
       entry("peer", { displayName: "Beta", machineId: "m-peer", machineName: "Beta" }),
     ]
     directory.changed()
     await settle()
     assert.equal(navigator.kernels.get().byId["peer"]?.name, "Alpha")
+  } finally {
+    await navigator.close()
+  }
+})
+
+test("row 1625: cached inventory transition Alpha -> Beta does not overwrite a newer direct relay_status_changed rename back to Alpha", async () => {
+  const directory = new FakeDirectory()
+  directory.entries = [
+    entry("host", { displayName: "A-Host", machineId: "m-host", machineName: "A-Host" }),
+    entry("peer", { displayName: "Alpha", machineId: "m-peer", machineName: "Alpha" }),
+  ]
+  const links = new Map<string, FakeLink>()
+  const timers = manualTimers()
+  const data = createDataStore({ principal: "owner", persistence: null })
+  const navigator = startNavigator({
+    directory,
+    data,
+    schedule: timers.schedule,
+    openKernelLink(id) {
+      const link = new FakeLink(id)
+      link.answer = request => "GetRoomListSnapshot" in request ? reply(snapshot([])) : {}
+      links.set(id, link)
+      return link
+    },
+  })
+  try {
+    await settle()
+    const host = links.get("host")!
+    const peer = links.get("peer")!
+    host.setStatus({ state: "ready", protocol: 1051 })
+    peer.setStatus({ state: "ready", protocol: 1051 })
+    await settle()
+
+    // Inventories establish Alpha then transition Alpha -> Beta (caching transitionedFrom = Alpha).
+    host.emit({
+      event: "remote_machines_changed",
+      machines: [{ machine_id: "m-peer", machine_alias: "Alpha", display_name: "Alpha", presence: "online", kernels: [{ kernel_id: "peer", local_protocol: 1051 }] }],
+      offline_machines: [],
+    } as never)
+    host.emit({
+      event: "remote_machines_changed",
+      machines: [{ machine_id: "m-peer", machine_alias: "Beta", display_name: "Beta", presence: "online", kernels: [{ kernel_id: "peer", local_protocol: 1051 }] }],
+      offline_machines: [],
+    } as never)
+    assert.equal(navigator.kernels.get().byId["peer"]?.name, "Beta")
+
+    // Peer directly reports a newer rename back to Alpha with no intervening inventory update.
+    peer.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "peer", machine_id: "m-peer", machine_alias: "Alpha", os_machine_name: "peer-os", machine_name_chosen: true },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["peer"]?.name, "Alpha", "cached inventory transition must not overwrite direct peer rename")
+    assert.equal(navigator.kernels.get().byId["peer"]?.machineName, "Alpha")
+
+    // A repeated direct Alpha report and a stale Beta directory read must both keep Alpha.
+    peer.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "peer", machine_id: "m-peer", machine_alias: "Alpha", os_machine_name: "peer-os", machine_name_chosen: true },
+    } as never)
+    directory.entries = [
+      entry("host", { displayName: "A-Host", machineId: "m-host", machineName: "A-Host" }),
+      entry("peer", { displayName: "Beta", machineId: "m-peer", machineName: "Beta" }),
+    ]
+    directory.changed()
+    await settle()
+    assert.equal(navigator.kernels.get().byId["peer"]?.name, "Alpha")
+    assert.equal(navigator.kernels.get().byId["peer"]?.machineName, "Alpha")
   } finally {
     await navigator.close()
   }

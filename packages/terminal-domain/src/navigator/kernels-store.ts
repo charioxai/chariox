@@ -214,7 +214,7 @@ export function applyObservedMachineName(
 }
 
 /** Applies machine names reported by another connected kernel's `remote_machines_changed` / `ListRemoteMachines` without letting a stale list revert a newer rename. */
-export function applyMachineNames(state: KernelsState, machines: MachinesState): KernelsState {
+export function applyMachineNames(state: KernelsState, machines: MachinesState, acceptTransitions = false): KernelsState {
   if (machines.phase !== "known") return state
   let next = state
   for (const id of state.order) {
@@ -222,7 +222,7 @@ export function applyMachineNames(state: KernelsState, machines: MachinesState):
     if (!item) continue
     const reported = machineDisplayName(machines, id, item.machineId)
     if (!reported) continue
-    const transitionedFrom = machineTransitionedFrom(machines, id, item.machineId)
+    const transitionedFrom = acceptTransitions ? machineTransitionedFrom(machines, id, item.machineId) : null
     const freshTransition = transitionedFrom !== null
       && transitionedFrom !== reported
       && (transitionedFrom === item.name || transitionedFrom === item.machineName)
