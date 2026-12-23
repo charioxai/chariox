@@ -19,7 +19,7 @@ const chromePath = [process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/
 test("on a phone the menu button of a subscription stands beside its name, also a long one", { skip: chromePath ? false : "No local browser installed" }, async t => {
   const kernel = { id: "k", name: "Office workstation", projects: [] }
   const entry = (id: string, subscriberName: string) => ({ key: id, kernel, connected: true, roomId: "r", roomTitle: "Release preparation", line: { kind: "subscription", row: {
-    subscriptionId: id, roomId: "r", target: { kind: "agent", agentId: "a" }, subscriberName, source: { kind: "app_event", name: "New message", kernelId: "k" }, filter: [], prompt: null, once: false, paused: false, mode: "queue", fired: 1, lastFiredAtMs: null, responsibleFor: null, health: "ok" } } })
+    subscriptionId: id, roomId: "r", target: { kind: "agent", agentId: "a" }, subscriberName, source: { kind: "app_event", name: "New message", kernelId: "k" }, filter: id === "long" ? ["repository charioxai/chariox", "branch main"] : [], prompt: null, once: false, paused: false, mode: "queue", fired: 1, lastFiredAtMs: null, responsibleFor: null, health: "ok" } } })
   const props = { navigator: {}, entries: [entry("short", "Deploy"), entry("long", "Assistant for the mail of the whole office and its branches")], kernels: [kernel], actions: {}, selected: null, select: () => {}, openTurn: () => {} } as unknown as ComponentProps<typeof SubscriptionsView>
   const markup = renderToStaticMarkup(<SubscriptionsView {...props} />)
 
@@ -32,10 +32,18 @@ test("on a phone the menu button of a subscription stands beside its name, also 
       <div class="terminal-os" data-compact="true"><div class="shell" style="display:block;height:auto"><div class="machines-view workflow-settings center-view" style="container-type:inline-size;width:${width}px">${markup}</div></div></div>`)
     const rows = await page.evaluate(() => [...document.querySelectorAll("tbody tr")].map(row => {
       const box = (element: Element) => { const { left, right, top, bottom } = element.getBoundingClientRect(); return { left, right, top, bottom } }
-      return { row: box(row), name: box(row.querySelector("th")!), menu: box(row.querySelector("td:last-child button")!), source: box(row.querySelector("td")!) }
+      const values = [...row.querySelectorAll("td:nth-child(n+3):not(:last-child)")].map(box), style = getComputedStyle(row)
+      const dots = [...row.querySelectorAll("td:nth-child(n+4):not(:last-child)")].map(cell => { const dot = getComputedStyle(cell, "::before"); return cell.getBoundingClientRect().left - parseFloat(dot.right === "auto" ? "0" : dot.width) / 2 })
+      return { values, dots, cut: style.overflowX === "clip" ? row.getBoundingClientRect().left + row.clientLeft : -Infinity, row: box(row), name: box(row.querySelector("th")!), menu: box(row.querySelector("td:last-child button")!), source: box(row.querySelector("td")!) }
     }))
     assert.equal(rows.length, 2)
-    for (const { row, name, menu, source } of rows) {
+    assert.ok(rows.some(({ values }) => values.some((value, index) => index > 0 && value.top >= values[index - 1]!.bottom - 1)), `a value starts a second line at ${width} px`)
+    for (const { row, name, menu, source, values, dots, cut } of rows) {
+      values.slice(1).forEach((value, index) => {
+        const before = values[index]!, dot = dots[index]!
+        if (value.top >= before.bottom - 1) assert.ok(dot < cut - 2, `no dot begins a line at ${width} px`)
+        else assert.ok(dot > before.right + 2 && dot < value.left - 2, `the dot stands between two values at ${width} px`)
+      })
       assert.ok(menu.right - menu.left >= 40, `the button has a finger's size at ${width} px`)
       assert.ok(menu.left >= name.right && menu.right <= row.right, `the button stands right of the name at ${width} px`)
       assert.ok(menu.top < name.bottom && menu.bottom > name.top, `the button stands on the name's line at ${width} px`)
