@@ -169,6 +169,12 @@ function summarizeOutcomes(outcomes) {
   };
 }
 
+// What counts is the server that sends, not what the account is called: an account set up by hand may be called after
+// another provider and have a server that files nothing.
+const SERVERS_THAT_FILE_SENT_MAIL = new Set([
+  'smtp.gmail.com', 'smtp.googlemail.com', 'smtp.fastmail.com', 'smtp.mail.me.com', 'smtp.office365.com', 'smtp-mail.outlook.com',
+]);
+
 export class MailOutboxService {
   #scheduledTimer = null;
 
@@ -804,17 +810,16 @@ export class MailOutboxService {
   }
 
   async #bestEffortAppendSent(account, submittedBindingId, mailOptions) {
-    // Re-read current account state right before `\Sent` append: skip if the provider
-    // auto-files Sent copies (e.g. Gmail/Fastmail/auto-Sent server), if user disabled
+    // Re-read current account state right before `\Sent` append: skip if the server
+    // files Sent copies by itself, if user disabled
     // Sent uploads (`uploadSentCopy === false`), or if the account was rebound after SMTP accept.
     const latestAccount = this.db.getAccount(account.id);
     if (!latestAccount) return;
-    const autoSentProviders = new Set(['google', 'gmail', 'fastmail', 'icloud', 'office365', 'outlook']);
     if (
       latestAccount.smtp?.autoSentCopy === true ||
       latestAccount.syncSettings?.uploadSentCopy === false ||
       (latestAccount.syncSettings?.uploadSentCopy !== true &&
-        autoSentProviders.has(String(latestAccount.providerId || '').toLowerCase()))
+        SERVERS_THAT_FILE_SENT_MAIL.has(String(latestAccount.smtp?.host || '').toLowerCase()))
     ) {
       return;
     }

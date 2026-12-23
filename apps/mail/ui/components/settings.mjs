@@ -393,7 +393,8 @@ export function createSettingsController({
         authKind: authSel.value,
         vaultAccountLabel,
         vaultBindingId: vaultBindingIdOverride || '',
-        providerId: activeCfg.providerId || 'generic',
+        // Another server typed in by hand is another provider.
+        providerId: activeCfg.imap?.host === imapHost.inp.value.trim() ? activeCfg.providerId || 'generic' : 'generic',
         imap: {
           host: imapHost.inp.value.trim(),
           port: checkImap.port,
