@@ -307,7 +307,8 @@ async fn handle_client_frame(
                 };
                 let mut outcome = super::super::serve_holding(turn, async {
                     match prepared {
-                        Ok(prepared) => handle_prepared_daemon_request(
+                        // Boxed: each layer around this large future moves it over the worker stack.
+                        Ok(prepared) => Box::pin(handle_prepared_daemon_request(
                             &direct.router,
                             &direct.command_sequence,
                             prepared,
@@ -315,7 +316,7 @@ async fn handle_client_frame(
                             &subscription_tasks,
                             None,
                             same_computer,
-                        ).await,
+                        )).await,
                         Err(outcome) => *outcome,
                     }
                 }).await;
