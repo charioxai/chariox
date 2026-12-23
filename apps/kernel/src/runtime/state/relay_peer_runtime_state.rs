@@ -15,6 +15,10 @@ use super::*;
 #[path = "relay_peer_runtime_state/provider_account_tests.rs"]
 mod remote_provider_account_tests;
 
+#[cfg(test)]
+#[path = "relay_peer_runtime_state/stopping_worker_tests.rs"]
+mod stopping_worker_tests;
+
 /// Lets a test replace the worker's program inside the admission of a leased prompt. The cut
 /// admission fails without another durable write, as in a process that is gone.
 #[cfg(test)]
@@ -53,6 +57,16 @@ pub(crate) mod admission_cut {
             operation: "submit remote leased prompt",
             message: "the worker's program was replaced".to_string(),
         })
+    }
+}
+
+/// Why an admission failed before the worker had a prompt of its own. A stopping kernel starts no
+/// provider: the prompt never reached one, and the provider's setup is not the reason.
+fn failed_admission(error: &DaemonError) -> LeasedPromptRejection {
+    if crate::process_spawn::closed() {
+        LeasedPromptRejection::NotReceived
+    } else {
+        LeasedPromptRejection::from_error(error)
     }
 }
 
@@ -1001,9 +1015,7 @@ impl KernelRuntimeState {
                     self.update_relay_leased_prompt_admission_receipt(
                         &leased_agent_id,
                         home_prompt_id,
-                        WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(
-                            &error,
-                        )),
+                        WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
                         None,
                     )
                     .await?;
@@ -1039,7 +1051,7 @@ impl KernelRuntimeState {
                 self.update_relay_leased_prompt_admission_receipt(
                     &leased_agent_id,
                     home_prompt_id,
-                    WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(&error)),
+                    WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
                     None,
                 )
                 .await?;
@@ -1081,9 +1093,7 @@ impl KernelRuntimeState {
                             self.update_relay_leased_prompt_admission_receipt(
                                 &leased_agent_id,
                                 home_prompt_id,
-                                WorkerPromptReceiptPhase::Rejected(
-                                    LeasedPromptRejection::from_error(&error),
-                                ),
+                                WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
                                 None,
                             )
                             .await?;
@@ -1150,9 +1160,7 @@ impl KernelRuntimeState {
                     self.update_relay_leased_prompt_admission_receipt(
                         &finish_leased_agent_id,
                         home_prompt_id,
-                        WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(
-                            &error,
-                        )),
+                        WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
                         None,
                     )
                     .await?;
