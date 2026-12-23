@@ -101,6 +101,36 @@ test("the client's own copy of a typed message goes when the kernel's message ar
   assert.deepEqual(await read(), [["session.inbox.cancelled", "msg_again"], ["session.inbox.enqueued", "msg_kernel_2"]])
 })
 
+test("the copy of a waiting message goes when the message is removed or changed in Chariox", async (t) => {
+  const h = await harness(t)
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 })
+  const cancelled = async () => {
+    t.mock.timers.tick(3_000)
+    return [...(await (await h.call("GET", "/api/event")).text()).matchAll(/"session.inbox.cancelled","data":\{"sessionID":"ses_1","inboxID":"(\w+)"/g)].map(([, id]) => id)
+  }
+  assert.deepEqual(await cancelled(), [])
+  assert.equal(h.roomReads(), 0, "the room is not read while nothing waits")
+  h.busy(true)
+  for (const id of ["starts", "removed", "changed", "waits"]) await h.call("POST", `${own}/prompt`, { id: `msg_${id}`, text: `the one that ${id} ` })
+  assert.deepEqual(await cancelled(), [])
+  const [starts, , changed] = h.prompts.queued_prompts
+  h.prompts.active_prompt = starts!
+  h.prompts.queued_prompts.splice(0, 2)
+  changed!.prompt = "other words"
+  assert.deepEqual(await cancelled(), ["msg_removed", "msg_changed"])
+  assert.deepEqual(await cancelled(), [], "each copy goes once")
+  // The one that started is announced by OpenCode's server; the last is still in the queue.
+  h.events.push({ id: "evt_1", created: 5, type: "session.inbox.enqueued",
+    data: { inboxID: "msg_kernel", sessionID: "ses_1", item: { type: "user", payload: { text: "the one that starts" } } } })
+  assert.deepEqual(await cancelled(), ["msg_starts"])
+  h.prompts.queued_prompts.length = 0
+  h.events.length = 0
+  assert.deepEqual(await cancelled(), ["msg_waits"])
+  const reads = h.roomReads()
+  assert.deepEqual(await cancelled(), [])
+  assert.equal(h.roomReads(), reads, "nor after the last one")
+})
+
 test("a refused message is not mistaken for a later one with the same words", async (t) => {
   const h = await harness(t)
   h.refuse(true)
@@ -353,6 +383,9 @@ async function harness(t: TestContext) {
   const requests: any[] = []
   let silent = false
   let launchFails = false
+  let busy = false
+  let roomReads = 0
+  const prompts: { active_prompt: { id: string; prompt: string } | null; queued_prompts: { id: string; prompt: string }[] } = { active_prompt: null, queued_prompts: [] }
   let restarted = false
   let wake: (() => void) | null = null
   /** The kernel with OpenCode's server behind it. */
@@ -396,6 +429,10 @@ async function harness(t: TestContext) {
       return { NativeProviderServer: { result: await server(request.NativeProviderServer) } }
     }
     if (request.ListAgents) return { AgentsListed: { agents: [{ id: "somebody-else", provider: "claude" }, { ...agent }] } }
+    if (request.GetSessionState) {
+      roomReads += 1
+      return { SessionState: { session: { prompt_states: { agent: structuredClone(prompts) } } } }
+    }
     requests.push(request)
     if (request.UpdateAgentProfile) {
       const { model, effort } = request.UpdateAgentProfile
@@ -411,6 +448,11 @@ async function harness(t: TestContext) {
     }
     if (refused) throw new Error("refused")
     if (request.SubmitPrompt) kernelRun ??= "run-2"
+    if (request.SubmitPrompt && busy) {
+      const prompt = { id: `prompt-${requests.length}`, prompt: request.SubmitPrompt.prompt }
+      prompts.queued_prompts.push(prompt)
+      return { PromptSubmitted: { outcome: { Queued: { prompt: { id: prompt.id } } } } }
+    }
     return { PromptSubmitted: {} }
   } } as unknown as LocalIpcClient
   const proxy = await startOpenCodeProxy({
@@ -421,7 +463,9 @@ async function harness(t: TestContext) {
   t.after(() => new Promise<void>((resolve) => { proxy.server.close(() => resolve()); proxy.server.closeAllConnections() }))
   const url = (path: string) => `http://127.0.0.1:${port(proxy.server)}${path}`
   return {
-    requests, upstream, url, events, agent,
+    requests, upstream, url, events, agent, prompts,
+    busy: (value: boolean) => { busy = value },
+    roomReads: () => roomReads,
     refuse: (value: boolean) => { refused = value },
     silence: (value = true) => { silent = value },
     restart: () => { restarted = true; kernelRun = null; wake?.() },

@@ -1,3 +1,5 @@
+import type { AgentPromptState } from "../cli-types.js"
+
 const REMEMBERED_MESSAGES = 50
 
 type InboxEvent = {
@@ -10,19 +12,40 @@ type InboxEvent = {
  * OpenCode's client shows a typed message at once under an id of its own and
  * keeps it until that id is delivered or cancelled. The kernel sends the message
  * on under another id, so the client would show it twice. When the kernel's
- * message arrives, the client's own copy is cancelled.
+ * message arrives, the client's own copy is cancelled. A message that waits for
+ * the agent's turn can be removed or changed in Chariox; its copy goes then.
  */
 export class TypedMessages {
-  private readonly messages: { id: string; text: string; arrivedAs: string | null }[] = []
+  private readonly messages: { id: string; text: string; arrivedAs: string | null; queuedAs: string | null }[] = []
 
   add(id: string, text: string): void {
-    this.messages.push({ id, text: text.trim(), arrivedAs: null })
+    this.messages.push({ id, text: text.trim(), arrivedAs: null, queuedAs: null })
     if (this.messages.length > REMEMBERED_MESSAGES) this.messages.shift()
   }
 
   remove(id: string): void {
     const index = this.messages.findIndex((message) => message.id === id)
     if (index >= 0) this.messages.splice(index, 1)
+  }
+
+  /** The kernel keeps the message until the agent is free. */
+  queued(id: string, promptId: string): void {
+    const typed = this.messages.find((message) => message.id === id)
+    if (typed) typed.queuedAs = promptId
+  }
+
+  get anyQueued(): boolean {
+    return this.messages.some(isQueued)
+  }
+
+  /** The events that remove the copies of messages that were removed or changed in the queue. */
+  cancelCopiesNotIn(prompts: AgentPromptState, sessionId: string | null): string[] {
+    const gone = this.messages.filter(isQueued).filter(({ queuedAs, text }) => {
+      if (prompts.active_prompt?.id === queuedAs) return false
+      return prompts.queued_prompts.find(({ id }) => id === queuedAs)?.prompt.trim() !== text
+    })
+    for (const { id } of gone) this.remove(id)
+    return gone.map(({ id }) => cancelled(id, sessionId, Date.now()))
   }
 
   /** The event that removes the client's copy, if this frame announces the kernel's message for it. */
@@ -38,13 +61,21 @@ export class TypedMessages {
       ?? this.messages.find((message) => message.arrivedAs === null && message.text === text.trim())
     if (!typed || typed.id === inboxID) return null
     typed.arrivedAs = inboxID
-    return `data: ${JSON.stringify({
-      id: `evt_${typed.id.replace(/^msg_/, "")}`,
-      created: event.created,
-      type: "session.inbox.cancelled",
-      data: { sessionID, inboxID: typed.id },
-    })}`
+    return cancelled(typed.id, sessionId, event.created)
   }
+}
+
+function isQueued({ arrivedAs, queuedAs }: { arrivedAs: string | null; queuedAs: string | null }): boolean {
+  return arrivedAs === null && queuedAs !== null
+}
+
+function cancelled(inboxID: string, sessionID: string | null, created: unknown): string {
+  return `data: ${JSON.stringify({
+    id: `evt_${inboxID.replace(/^msg_/, "")}`,
+    created,
+    type: "session.inbox.cancelled",
+    data: { sessionID, inboxID },
+  })}`
 }
 
 function parseFrame(frame: string): InboxEvent | null {

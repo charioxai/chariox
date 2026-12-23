@@ -4,12 +4,15 @@ import { once } from "node:events"
 import http, { type IncomingMessage, type ServerResponse } from "node:http"
 
 import {
+  normalizeAgentPromptState,
   type RuntimeProviderRun,
+  type RuntimeSession,
 } from "../cli-types.js"
 import { LocalIpcClient, LocalIpcError } from "../ipc.js"
 import { describeCliError } from "../runtime.js"
 import {
   cancelActivePromptRequest,
+  getSessionStateRequest,
   nativeProviderServerRequest,
   type NativeProviderServerResponse,
   type NativeServerOperation,
@@ -43,6 +46,7 @@ type OpenCodeProxyState = {
   /** When the kernel first said that the agent has no run; later, when the last start was asked for. */
   noRunSince: number | null
   typedMessages: TypedMessages
+  queueReadAt: number
 }
 
 type OpenCodeProxyOptions = {
@@ -69,6 +73,7 @@ export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise
     agent: new WindowAgent(options.client, options.sessionId, options.agentId),
     noRunSince: null,
     typedMessages: new TypedMessages(),
+    queueReadAt: 0,
   }
   const authorization = Buffer.from(`Basic ${Buffer.from(`opencode:${options.password}`).toString("base64")}`)
   const server = http.createServer((request, response) => {
@@ -220,9 +225,11 @@ async function submitNativePrompt(
   // Before the kernel answers: its message can arrive earlier than the answer.
   if (typeof body.id === "string") state.typedMessages.add(body.id, text)
   try {
-    await sendWithRecoveredAttachment(() => options.client.send<Record<string, unknown>>(
+    const { PromptSubmitted } = await sendWithRecoveredAttachment(() => options.client.send<PromptSubmittedAnswer>(
       submitPromptRequest(options.sessionId, options.attachmentId, options.agentId, text, attachments),
     ), options.recovery)
+    const queued = PromptSubmitted?.outcome?.Queued?.prompt
+    if (queued && typeof body.id === "string") state.typedMessages.queued(body.id, queued.id)
   } catch (error) {
     // The client removes a refused message itself.
     if (typeof body.id === "string") state.typedMessages.remove(body.id)
@@ -288,6 +295,10 @@ const EVENT_WAIT_MS = 4_000
 const RUN_START_DELAY_MS = 5_000
 const RUN_START_REPEAT_MS = 30_000
 
+const QUEUE_READ_EVERY_MS = 3_000
+
+type PromptSubmittedAnswer = { PromptSubmitted?: { outcome?: { Queued?: { prompt: { id: string } } } } }
+
 /** A restart ends the run of an idle agent. The window, which asks each second, has it started again as the agent is now. */
 function startRunAgain(options: OpenCodeProxyOptions, state: OpenCodeProxyState, error: unknown): void {
   if (!(error instanceof LocalIpcError) || error.code !== "native_provider_not_running") return
@@ -314,6 +325,15 @@ async function launchRun({ client, sessionId, agentId }: OpenCodeProxyOptions, {
     effort: agent.model.variant ?? "",
     native: { providerSessionId },
   })
+}
+
+/** Reads the room only while a message typed in the window waits for the agent. */
+async function copiesNoLongerQueued(options: OpenCodeProxyOptions, state: OpenCodeProxyState): Promise<string[]> {
+  if (!state.typedMessages.anyQueued || Date.now() - state.queueReadAt < QUEUE_READ_EVERY_MS) return []
+  state.queueReadAt = Date.now()
+  const { SessionState } = await options.client.send<{ SessionState?: { session: RuntimeSession } }>(getSessionStateRequest(options.sessionId))
+  const prompts = SessionState?.session.prompt_states?.[options.agentId]
+  return SessionState ? state.typedMessages.cancelCopiesNotIn(normalizeAgentPromptState(prompts), state.providerSessionId) : []
 }
 
 async function streamOpenCodeEvents(response: ServerResponse, options: OpenCodeProxyOptions, state: OpenCodeProxyState): Promise<void> {
@@ -347,6 +367,8 @@ async function streamOpenCodeEvents(response: ServerResponse, options: OpenCodeP
       const model = await state.agent.follow(state.providerSessionId)
       if (closed) return
       if (model) response.write(`${model}\n\n`)
+      for (const event of await copiesNoLongerQueued(options, state)) response.write(`${event}\n\n`)
+      if (closed) return
       if (response.writableNeedDrain) {
         const waiting = new AbortController()
         const { signal } = waiting
