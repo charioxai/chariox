@@ -46,7 +46,8 @@ pub(crate) trait WakeDriver: Send + Sync {
     fn kind(&self) -> &'static str;
     /// Called after the ledger committed the wake. The driver confirms it with
     /// `WakeSink::verified` (the kernel timer is verified by the scheduler) or
-    /// fails the arm, which cancels the wake.
+    /// fails the arm, which cancels the wake. `liveness` can be asked as soon as the wake is
+    /// confirmed, so a driver counts it among the ones it watches before it confirms it.
     fn arm(&self, wake: &AgentWake) -> Result<(), DaemonError>;
     fn cancel(&self, wake: &AgentWake) -> Result<Cancel, DaemonError>;
     fn recover(&self, wake: &AgentWake) -> Recovery;
@@ -217,7 +218,7 @@ impl WakeSink {
     pub(crate) fn verified(&self, wake_id: &str) -> Result<(), DaemonError> {
         let wake = self.own_wake(wake_id)?;
         #[cfg(test)]
-        before_verify::run(&wake.room_id);
+        verify_hook::run(verify_hook::At::Before, &wake.room_id);
         self.state
             .owned
             .durable_state_store
@@ -225,6 +226,8 @@ impl WakeSink {
                 id: wake.id,
                 now: crate::session::unix_epoch_ms(),
             })?;
+        #[cfg(test)]
+        verify_hook::run(verify_hook::At::After, &wake.room_id);
         self.state.refresh_wake_projection(&wake.room_id);
         Ok(())
     }
@@ -374,24 +377,31 @@ impl KernelRuntimeState {
 
 /// Lets a test act between a wake's arming and its driver's confirmation, keyed by Room.
 #[cfg(test)]
-pub(crate) mod before_verify {
-    type Hook = Box<dyn FnOnce() + Send>;
-    static HOOKS: std::sync::Mutex<Vec<(String, Hook)>> = std::sync::Mutex::new(Vec::new());
+pub(crate) mod verify_hook {
+    /// Around the durable write that makes a starting wake run.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum At {
+        Before,
+        After,
+    }
 
-    pub(crate) fn set(room: &str, hook: impl FnOnce() + Send + 'static) {
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: std::sync::Mutex<Vec<(At, String, Hook)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(crate) fn set(at: At, room: &str, hook: impl FnOnce() + Send + 'static) {
         HOOKS
             .lock()
             .unwrap()
-            .push((room.to_owned(), Box::new(hook)));
+            .push((at, room.to_owned(), Box::new(hook)));
     }
 
-    pub(super) fn run(room: &str) {
+    pub(super) fn run(at: At, room: &str) {
         let hook = {
             let mut hooks = HOOKS.lock().unwrap();
             hooks
                 .iter()
-                .position(|(owner, _)| owner == room)
-                .map(|index| hooks.remove(index).1)
+                .position(|(when, owner, _)| *when == at && owner == room)
+                .map(|index| hooks.remove(index).2)
         };
         if let Some(hook) = hook {
             hook();

@@ -13,6 +13,7 @@ use std::sync::Mutex as StdMutex;
 
 mod accepted_yield;
 mod ack_through;
+mod armed_under_check;
 mod assessment_inbox;
 mod earlier_task_wait;
 #[cfg(unix)]

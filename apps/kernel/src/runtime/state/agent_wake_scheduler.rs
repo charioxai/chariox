@@ -891,7 +891,7 @@ impl KernelRuntimeState {
     }
 
     /// Dead-man check for driver-held sources, run by the lifecycle sweep.
-    fn sweep_driver_liveness(&self, now: u64) -> Result<(), DaemonError> {
+    pub(super) fn sweep_driver_liveness(&self, now: u64) -> Result<(), DaemonError> {
         let monitor = &self.owned.agent_wakes;
         let recovered = monitor.drivers_recovered.load(Ordering::Acquire);
         for wake in self.owned.durable_state_store.agent_wakes(None, None)? {
