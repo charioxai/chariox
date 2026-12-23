@@ -114,6 +114,18 @@ impl KernelRuntimeOwnedState {
         agent.provider_account_profile().to_string()
     }
 
+    /// The live run of an agent opened in OpenCode's own window. Its prompts carry the model, so
+    /// it takes another one in place, from this window or from Chariox, and the window stays.
+    pub(super) fn opencode_run_of_own_window(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<crate::provider::RuntimeProviderRun> {
+        self.provider_store
+            .get_run_for_agent(session_id, agent_id)
+            .filter(|run| run.adapter_key() == "opencode" && !run.client_interface().is_chariox())
+    }
+
     pub(super) fn validate_agent_profile_update(
         &self,
         session_id: &str,
@@ -137,11 +149,18 @@ impl KernelRuntimeOwnedState {
             });
         }
         self.ensure_agent_owner(agent_id, caller_user_id, "update agent profile")?;
-        self.ensure_agent_config_not_provider_native_tui(
-            session_id,
-            agent_id,
-            "update agent profile",
-        )?;
+        let model_only = provider.is_none() && account_profile.is_none() && service_tier.is_none();
+        if !model_only
+            || self
+                .opencode_run_of_own_window(session_id, agent_id)
+                .is_none()
+        {
+            self.ensure_agent_config_not_provider_native_tui(
+                session_id,
+                agent_id,
+                "update agent profile",
+            )?;
+        }
         let target_provider = provider.as_deref().unwrap_or(agent.provider()).to_string();
         // A kept max context must hold for the provider the agent moves to.
         if let Some(tokens) = agent.max_context_tokens() {
@@ -282,7 +301,13 @@ impl KernelRuntimeOwnedState {
             || target_effort != agent.effort()
             || target_service_tier != agent.service_tier()
             || live_run_stale;
-        if remote_update.is_none() && !active_turn && !background_command_runs && changed {
+        let window_run = self.opencode_run_of_own_window(session_id, agent_id);
+        if remote_update.is_none()
+            && !active_turn
+            && !background_command_runs
+            && changed
+            && window_run.is_none()
+        {
             if let Some(run) = self.provider_store.get_run_for_agent(session_id, agent_id) {
                 match run.state() {
                     crate::provider::ProviderRunState::Starting
@@ -353,6 +378,22 @@ impl KernelRuntimeOwnedState {
             let restored = agents.restore_agent(updated);
             if let Some(providers) = providers.as_mut() {
                 providers.mark_agent_runs_settings_stale(session_id, agent_id);
+                // A run that ended meanwhile needs nothing: the next one starts from the agent.
+                let taken = window_run.and_then(|run| {
+                    let effort = restored.effort().map(str::to_string);
+                    let clear = effort.is_none();
+                    providers
+                        .update_run_selection(
+                            run.id(),
+                            restored.model().map(str::to_string),
+                            effort,
+                            clear,
+                        )
+                        .ok()
+                });
+                if let Some(run) = taken {
+                    self.provider_run_projection.update(run);
+                }
             }
             restored
         };

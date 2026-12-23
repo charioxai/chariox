@@ -6,7 +6,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http"
 import {
   type RuntimeProviderRun,
 } from "../cli-types.js"
-import { LocalIpcClient } from "../ipc.js"
+import { LocalIpcClient, LocalIpcError } from "../ipc.js"
 import { describeCliError } from "../runtime.js"
 import {
   cancelActivePromptRequest,
@@ -35,6 +35,7 @@ import {
   sameSelection,
 } from "./opencode-prompt.js"
 import { TypedMessages } from "./opencode-typed-messages.js"
+import { requestNativeProviderRunLaunch } from "./provider-run-control.js"
 
 type OpenCodeProxyDebug = (label: string, payload: unknown) => void
 
@@ -44,6 +45,9 @@ type OpenCodeProxyState = {
   chosenSelection: NativeProviderSelection | null
   /** The model the agent has, as far as the client knows. */
   agentSelection: NativeProviderSelection
+  accountProfile: string
+  /** When the kernel first said that the agent has no run; later, when the last start was asked for. */
+  noRunSince: number | null
   initialModel: { providerID: string; id: string; variant?: string } | null
   typedMessages: TypedMessages
 }
@@ -70,6 +74,8 @@ export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise
     providerSessionId: null,
     chosenSelection: null,
     agentSelection: {},
+    accountProfile: "default",
+    noRunSince: null,
     initialModel: null,
     typedMessages: new TypedMessages(),
   }
@@ -102,6 +108,7 @@ export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise
   return {
     server,
     bindProviderRun(run) {
+      state.accountProfile = run.account_profile
       state.initialModel = openCodeModel(run)
       state.providerSessionId = run.provider_session_id ?? null
       state.agentSelection = { model: run.model, ...(run.variant ? { variant: run.variant } : {}) }
@@ -290,8 +297,37 @@ async function proxyToOpenCode(
 /** The kernel client asks again after 5 s without an answer, so one read waits less. */
 const EVENT_WAIT_MS = 4_000
 
+/** A kernel that restarts takes up a working agent itself, so the window leaves it this long. */
+const RUN_START_DELAY_MS = 5_000
+const RUN_START_REPEAT_MS = 30_000
+
+/** A restart ends the run of an idle agent. The window, which asks each second, has it started again as it was at first. */
+function startRunAgain(options: OpenCodeProxyOptions, state: OpenCodeProxyState, error: unknown): void {
+  if (!(error instanceof LocalIpcError) || error.code !== "native_provider_not_running") return
+  const now = Date.now()
+  state.noRunSince ??= now
+  if (now - state.noRunSince < RUN_START_DELAY_MS) return
+  state.noRunSince = now + RUN_START_REPEAT_MS - RUN_START_DELAY_MS
+  requestNativeProviderRunLaunch(options.client, {
+    sessionId: options.sessionId,
+    agentId: options.agentId,
+    provider: "opencode",
+    accountProfile: state.accountProfile,
+    model: state.agentSelection.model ?? "default",
+    effort: state.agentSelection.variant ?? "",
+    native: { providerSessionId: state.providerSessionId },
+  }).then(
+    (run) => options.debug("run_started_again", { run: run.id }),
+    (failure: unknown) => options.debug("run_start_failed", { error: formatError(failure) }),
+  )
+}
+
 async function streamOpenCodeEvents(response: ServerResponse, options: OpenCodeProxyOptions, state: OpenCodeProxyState): Promise<void> {
-  const { stream_id } = await askServer(options, { operation: "open_events" }, "events_opened")
+  const { stream_id } = await askServer(options, { operation: "open_events" }, "events_opened").catch((error: unknown) => {
+    startRunAgain(options, state, error)
+    throw error
+  })
+  state.noRunSince = null
   let closed = false
   const close = () => {
     closed = true

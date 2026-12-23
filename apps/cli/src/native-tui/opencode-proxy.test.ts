@@ -3,7 +3,7 @@ import type http from "node:http"
 import test, { type TestContext } from "node:test"
 
 import type { RuntimeProviderRun } from "../cli-types.js"
-import type { LocalIpcClient } from "../ipc.js"
+import { LocalIpcError, type LocalIpcClient } from "../ipc.js"
 import { hiddenInstructionsEnd, hiddenInstructionsStart } from "./hidden-instructions.js"
 import { startOpenCodeProxy } from "./opencode-proxy.js"
 
@@ -189,6 +189,35 @@ test("a slow client leaves no listeners behind while the events wait for it", as
   assert.deepEqual(warnings.map(({ name }) => name), [])
 })
 
+test("a window whose agent has no run after a restart has it started again, in the same conversation", async (t) => {
+  const h = await harness(t)
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 })
+  await h.call("POST", `${own}/model`, { model: { providerID: "openai", id: "another-model", variant: "high" } })
+  await h.call("POST", `${own}/prompt`, { id: "msg_1", text: "hello" })
+  h.restart()
+  const launches = () => h.requests.filter((request) => request.LaunchProviderRun).map((request) => request.LaunchProviderRun)
+  const reconnect = async (after: number) => {
+    t.mock.timers.tick(after)
+    return (await h.call("GET", "/api/event")).status
+  }
+  h.failLaunch(true)
+  assert.deepEqual([await reconnect(0), await reconnect(4_000)], [502, 502])
+  assert.equal(launches().length, 0, "the kernel first takes up a working agent itself")
+  assert.equal(await reconnect(1_000), 502)
+  assert.equal(launches().length, 1)
+  assert.deepEqual([await reconnect(1_000), await reconnect(28_000)], [502, 502])
+  assert.equal(launches().length, 1, "a start that failed is not repeated each second")
+  h.failLaunch(false)
+  assert.equal(await reconnect(1_000), 502)
+  const [, launch] = launches()
+  assert.deepEqual(
+    [launch.agent_id, launch.model, launch.variant, launch.provider_session_id, launch.native_tui, launch.account_profile],
+    ["agent", "openai/another-model", "high", "ses_1", true, "own-account"],
+  )
+  h.events.push({ type: "again" })
+  assert.equal(await reconnect(1_000), 200)
+})
+
 async function harness(t: TestContext) {
   const events: unknown[] = []
   let refused = false
@@ -198,17 +227,20 @@ async function harness(t: TestContext) {
   let kernelRun: string | null = "run-1"
   const run = {
     id: "run-1", session_id: "session", agent_instance_id: "agent", provider: "opencode",
-    state: "Running", model: "openai/gpt-6.1-sol", provider_session_id: "ses_1",
+    account_profile: "own-account", state: "Running", model: "openai/gpt-6.1-sol", provider_session_id: "ses_1",
   } as RuntimeProviderRun
   const requests: any[] = []
   let silent = false
+  let launchFails = false
   let restarted = false
   let wake: (() => void) | null = null
   /** The kernel with OpenCode's server behind it. */
   const server = async (request: any) => {
     const { operation, ...of } = request
     assert.deepEqual(of, { session_id: "session", agent_id: "agent" }, "no request names a run, which a restart replaces")
-    if (!kernelRun) throw new Error("OpenCode is not running for this agent; it starts with the next message")
+    if (!kernelRun) {
+      throw new LocalIpcError("handle kernel response", "OpenCode is not running for this agent; it starts with the next message", "native_provider_not_running")
+    }
     if (operation.operation === "request") {
       upstream.push(`${operation.method} ${operation.path}${operation.body === undefined ? "" : ` ${JSON.stringify(operation.body)}`}`)
       if (operation.path.endsWith("/view")) return { result: "response", status: 204, body: "" }
@@ -243,6 +275,11 @@ async function harness(t: TestContext) {
       }
       requests.push(request)
       if (request.UpdateAgentProfile) return { AgentProfileUpdated: {} }
+      if (request.LaunchProviderRun) {
+        if (launchFails) throw new Error("no OpenCode here")
+        kernelRun = "run-2"
+        return { ProviderRunLaunchAccepted: { provider_run: { ...run, id: kernelRun } } }
+      }
       if (refused) throw new Error("refused")
       if (request.SubmitPrompt) kernelRun ??= "run-2"
       return { PromptSubmitted: {} }
@@ -257,6 +294,7 @@ async function harness(t: TestContext) {
     silence: (value = true) => { silent = value },
     restart: () => { restarted = true; kernelRun = null; wake?.() },
     run: () => kernelRun,
+    failLaunch: (value: boolean) => { launchFails = value },
     reading: () => wake !== null,
     call: (method: string, path: string, body?: unknown, signal?: AbortSignal) => fetch(url(path), {
       method,

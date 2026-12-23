@@ -167,3 +167,93 @@ async fn provider_switch_validates_explicit_account_and_preserves_explicit_selec
     assert_eq!(switched.model(), Some("openai/gpt-6.1-sol"));
     assert_eq!(switched.effort(), Some("low"));
 }
+
+// MP-08 / MP-11: OpenCode's own window sends each prompt through the kernel, so its run takes
+// another model in place, idle and during a turn. Everything else stays with the window, and so
+// does everything of another provider's own window.
+#[tokio::test]
+async fn an_agent_in_opencodes_own_window_takes_another_model_in_place() {
+    for (provider, busy, first, second) in [
+        ("opencode", false, "made/one", "other/two"),
+        ("opencode", true, "made/one", "other/two"),
+        ("codex", false, "one", "two"),
+    ] {
+        let (app, runtime, session, agent) = agent_config_runtime().await;
+        let registry = app.lock().await.provider_account_profile_registry();
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+        let account = registry.create_managed(owner, provider, "Own").unwrap();
+        model_resolution::seed_account_models(
+            &app,
+            owner,
+            provider,
+            &account.profile_id,
+            &[first, second],
+        )
+        .await;
+        let choose = |provider: Option<&str>, account: Option<&str>, model: &str| {
+            runtime.update_agent_profile(
+                &session,
+                &agent,
+                owner,
+                provider.map(str::to_string),
+                account.map(str::to_string),
+                Some(model.into()),
+                Some(None),
+            )
+        };
+        choose(Some(provider), Some(&account.profile_id), first)
+            .await
+            .unwrap();
+        let launch =
+            LaunchProviderRequest::new(&session, provider, provider, &account.profile_id, first)
+                .with_agent_id(&agent)
+                .with_client_interface(crate::provider::ProviderClientInterface::NativeTui);
+        let mut run = RuntimeProviderRun::new(
+            "own-window",
+            &launch,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "own-window".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: Default::default(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        run.mark_running();
+        runtime
+            .owned
+            .provider_store
+            .write()
+            .insert_run_for_test(run);
+        if busy {
+            sync_active_prompt(&app, &session, &agent).await;
+        }
+
+        let chosen = choose(None, None, second).await;
+        let run = runtime.owned.provider_store.get_run("own-window").unwrap();
+        assert_eq!(run.state(), crate::provider::ProviderRunState::Running);
+        if provider == "codex" {
+            let refused = chosen.unwrap_err().to_string();
+            assert!(refused.contains("provider-native TUI"), "{refused}");
+            assert_eq!(run.model(), first);
+            continue;
+        }
+        let chosen = chosen.unwrap();
+        assert_eq!(chosen.model(), Some(second), "busy: {busy}");
+        assert_eq!(run.model(), second, "busy: {busy}");
+        // The next message, a queued one as well, goes to this run and its model.
+        assert!(
+            !crate::runtime::state::agent_settings_change::run_profile_is_stale_for_agent(
+                &run, &chosen
+            )
+        );
+
+        let other_account = choose(None, Some("default"), first).await;
+        let refused = other_account.unwrap_err().to_string();
+        assert!(refused.contains("provider-native TUI"), "{refused}");
+    }
+}

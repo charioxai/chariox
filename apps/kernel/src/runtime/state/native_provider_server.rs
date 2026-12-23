@@ -9,7 +9,7 @@ use crate::agent::RemoteAgentBinding;
 use crate::local::{
     LocalDaemonResponse, NativeProviderServerRequest, NativeServerOperation, NativeServerResult,
 };
-use crate::provider::{ask_opencode_server, RuntimeProviderRun};
+use crate::provider::{ask_opencode_server, ProviderRunState, RuntimeProviderRun};
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
 
 impl KernelRuntimeState {
@@ -64,10 +64,13 @@ impl KernelRuntimeState {
             leased_agent_id: binding.leased_agent_id.clone(),
             operation,
         };
-        match self
+        let answer = self
             .send_leased_worker_operation(binding, request, wait_ms)
-            .await?
-        {
+            .await;
+        if matches!(&answer, Err(DaemonError::RelayTransport { code, .. }) if code == NOT_RUNNING) {
+            return Err(not_running());
+        }
+        match answer? {
             RelayPeerResponse::LeasedNativeProviderServer { result } => Ok(result),
             _ => Err(unavailable(
                 "the machine that runs this agent gave an unexpected answer for OpenCode's window",
@@ -95,9 +98,22 @@ impl KernelRuntimeState {
 
 /// A restart ends the run of an idle agent, and its next message starts another one.
 fn running(run: Option<RuntimeProviderRun>) -> Result<RuntimeProviderRun, DaemonError> {
-    run.ok_or_else(|| {
-        unavailable("OpenCode is not running for this agent; it starts with the next message")
-    })
+    let run = run.ok_or_else(not_running)?;
+    // Until its start is finished the server lists no models, and the window would take no message.
+    if run.state() == ProviderRunState::Starting {
+        return Err(unavailable("OpenCode is starting for this agent"));
+    }
+    Ok(run)
+}
+
+/// The window starts the agent's run again when it reads this code.
+const NOT_RUNNING: &str = "native_provider_not_running";
+
+fn not_running() -> DaemonError {
+    DaemonError::MachineRequest {
+        code: NOT_RUNNING.into(),
+        message: "OpenCode is not running for this agent; it starts with the next message".into(),
+    }
 }
 
 fn unavailable(message: &str) -> DaemonError {

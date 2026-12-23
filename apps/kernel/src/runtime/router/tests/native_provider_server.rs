@@ -8,7 +8,7 @@ use crate::provider::{
 fn run(run_id: &str, session_id: &str, agent_id: &str, address: &str) -> RuntimeProviderRun {
     let launch = LaunchProviderRequest::new(session_id, "opencode", "opencode", "default", "a/b")
         .with_agent_id(agent_id);
-    let mut run = RuntimeProviderRun::new(
+    RuntimeProviderRun::new(
         run_id,
         &launch,
         ProviderLaunchResult {
@@ -22,9 +22,7 @@ fn run(run_id: &str, session_id: &str, agent_id: &str, address: &str) -> Runtime
             working_directory: None,
             structured_endpoint: Some(address.into()),
         },
-    );
-    run.mark_running();
-    run
+    )
 }
 
 // MP-08 / MP-11: the server shows and changes everything of the agent's conversation, so only who
@@ -50,12 +48,14 @@ async fn opencodes_window_reaches_the_server_of_the_owners_own_agent_only() {
         crate::session::CollaborationLevel::Private,
     );
     app.sessions_mut().restore_session(room);
-    app.providers_mut().insert_run_for_test(run(
+    let mut other = run(
         "run-other",
         other_session.id(),
         other_agent.id(),
         &other_server.endpoint,
-    ));
+    );
+    other.mark_running();
+    app.providers_mut().insert_run_for_test(other);
     let app = Arc::new(Mutex::new(app));
     let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
     let ask = |user: &str| {
@@ -78,6 +78,13 @@ async fn opencodes_window_reaches_the_server_of_the_owners_own_agent_only() {
 
     for (run_id, server) in [("run-1", &server), ("run-2", &next_server)] {
         let mut started = run(run_id, session.id(), agent.id(), &server.endpoint);
+        app.lock()
+            .await
+            .providers_mut()
+            .insert_run_for_test(started.clone());
+        let starting = ask(agent.owner_user_id()).await.unwrap_err().to_string();
+        assert!(starting.contains("is starting"), "{starting}");
+        started.mark_running();
         app.lock()
             .await
             .providers_mut()
