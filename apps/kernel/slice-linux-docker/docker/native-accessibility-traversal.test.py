@@ -1,5 +1,6 @@
 """MP-08 / MP-10 / MP-11: fair, bounded native protection coverage."""
 import importlib.util
+import os
 import pathlib
 import sys
 import tempfile
@@ -113,8 +114,9 @@ class TraversalTest(unittest.TestCase):
             stat.write(b'42 (a) \xff) S ' + b'1 ' * 18 + b'987654 0')
             stat.flush()
             with patch.object(self.driver, 'open', lambda path, **options: open(stat.name, **options), create=True):
-                self.assertTrue(self.process_is_alive({'pid': 42, 'started': '987654'}))
-                self.assertFalse(self.process_is_alive({'pid': 42, 'started': '987655'}))
+                # Its owner is still read from the machine, so the process is this test itself.
+                self.assertTrue(self.process_is_alive({'pid': os.getpid(), 'started': '987654'}))
+                self.assertFalse(self.process_is_alive({'pid': os.getpid(), 'started': '987655'}))
 
     def test_room_browser_measured_document_rect_keeps_actual_origin_at_both_densities(self):
         for dpr in (1,2):
