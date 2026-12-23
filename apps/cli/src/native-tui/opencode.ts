@@ -33,6 +33,7 @@ import {
   startOpenCodeProxy,
   type OpenCodeNativeProxy,
 } from "./opencode-proxy.js"
+import { accountOfAgent } from "./opencode-agent.js"
 import { startNativeKernelPumpLoop } from "./native-kernel-pump.js"
 import {
   formatNativeTuiRuntimeBanner,
@@ -153,7 +154,7 @@ export async function runOpenCodeNativeTui(args: string[]): Promise<void> {
       throw new Error("OpenCode proxy did not expose a TCP port")
     }
     const proxyUrl = `http://127.0.0.1:${proxyAddress.port}`
-    proxy.bindProviderRun(run)
+    proxy.bindProviderRun(run, await accountOfAgent(client, session.id, agent.id, run))
     const sliceInventory = agent.remote_execution
       ? await loadNativeTuiSliceInventory(client)
       : { slices: [], error: null }

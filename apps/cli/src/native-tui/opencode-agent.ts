@@ -1,6 +1,6 @@
-import type { AgentInstance, RuntimeProviderRun } from "../cli-types.js"
+import type { AgentInstance, ProviderAccountProfile, RuntimeProviderRun } from "../cli-types.js"
 import type { LocalIpcClient } from "../ipc.js"
-import { listAgentsRequest, updateAgentProfileRequest } from "../ipc-requests.js"
+import { listAgentsRequest, listProviderAccountProfilesRequest, updateAgentProfileRequest } from "../ipc-requests.js"
 import { type NativeProviderSelection, sameSelection } from "./opencode-prompt.js"
 
 /** While events arrive, the window learns of another model at most this late. */
@@ -18,6 +18,7 @@ type OpenCodeModel = { providerID: string; id: string; variant?: string }
 export class WindowAgent {
   /** The agent's model in the kernel. */
   model: NativeProviderSelection = {}
+  /** The agent's account; "default" as long as the kernel has no name for it. */
   accountProfile = "default"
   /** The agent left OpenCode or its account, and with it the conversation of this window. */
   moved = false
@@ -28,7 +29,8 @@ export class WindowAgent {
   private viewed: NativeProviderSelection | null = null
   private choice: NativeProviderSelection | null = null
   private untold = false
-  private accountOfConversation: string | null = null
+  /** The account of the window's conversation, by its own id. */
+  private accountOfConversation = "default"
   private readAt = 0
   private choices = 0
 
@@ -38,8 +40,8 @@ export class WindowAgent {
     private readonly agentId: string,
   ) {}
 
-  bind(run: RuntimeProviderRun): void {
-    this.accountProfile = run.account_profile
+  bind(run: RuntimeProviderRun, account: string): void {
+    this.accountOfConversation = account
     this.model = selectionOf(run.model, run.variant)
     this.shown = this.model
   }
@@ -47,12 +49,11 @@ export class WindowAgent {
   async read(): Promise<void> {
     const choices = this.choices
     this.readAt = Date.now()
-    const response = await this.client.send<{ AgentsListed?: { agents: AgentInstance[] } }>(listAgentsRequest(this.sessionId))
-    const agent = response.AgentsListed?.agents.find(({ id }) => id === this.agentId)
-    if (!agent) throw new Error("This agent is no longer in the room.")
+    const agent = await readAgent(this.client, this.sessionId, this.agentId)
+    // The kernel names the default account only once the agent's profile changes; it is no move.
     this.accountProfile = agent.account_profile ?? "default"
-    this.accountOfConversation ??= this.accountProfile
-    this.moved = agent.provider !== "opencode" || this.accountProfile !== this.accountOfConversation
+    this.moved = agent.provider !== "opencode"
+      || (this.accountProfile !== "default" && this.accountProfile !== this.accountOfConversation)
     // An answer from before a choice in the window is older than that choice.
     if (this.moved || !agent.model || choices !== this.choices) return
     this.model = selectionOf(agent.model, agent.effort)
@@ -124,6 +125,28 @@ export class WindowAgent {
     this.untold = false
     return told
   }
+}
+
+/**
+ * The id of the account an agent starts its conversation on, as this kernel names it. The run is
+ * no answer for an agent on another machine, where a copy of the account has an id of its own.
+ */
+export async function accountOfAgent(client: LocalIpcClient, sessionId: string, agentId: string, run: RuntimeProviderRun): Promise<string> {
+  const agent = await readAgent(client, sessionId, agentId)
+  if (agent.account_profile && agent.account_profile !== "default") return agent.account_profile
+  const response = await client.send<{ ProviderAccountProfilesListed?: { profiles: ProviderAccountProfile[] } }>(
+    listProviderAccountProfilesRequest("opencode"),
+  )
+  const account = response.ProviderAccountProfilesListed?.profiles
+    .find((profile) => profile.provider === "opencode" && profile.is_default)
+  return account?.profile_id ?? run.account_profile
+}
+
+async function readAgent(client: LocalIpcClient, sessionId: string, agentId: string): Promise<AgentInstance> {
+  const response = await client.send<{ AgentsListed?: { agents: AgentInstance[] } }>(listAgentsRequest(sessionId))
+  const agent = response.AgentsListed?.agents.find(({ id }) => id === agentId)
+  if (!agent) throw new Error("This agent is no longer in the room.")
+  return agent
 }
 
 function selectionOf(model: string, variant: string | null | undefined): NativeProviderSelection {

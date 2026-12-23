@@ -5,6 +5,7 @@ import test, { type TestContext } from "node:test"
 import type { RuntimeProviderRun } from "../cli-types.js"
 import { LocalIpcError, type LocalIpcClient } from "../ipc.js"
 import { hiddenInstructionsEnd, hiddenInstructionsStart } from "./hidden-instructions.js"
+import { accountOfAgent } from "./opencode-agent.js"
 import { startOpenCodeProxy } from "./opencode-proxy.js"
 
 const own = "/api/session/ses_1"
@@ -283,8 +284,33 @@ test("the start after a restart keeps a model chosen in Chariox meanwhile", asyn
   t.mock.timers.tick(5_000)
   assert.equal((await h.call("GET", "/api/event")).status, 502)
   while (!h.run()) await new Promise((resolve) => setImmediate(resolve))
-  assert.deepEqual([h.agent.model, h.agent.effort, h.agent.account_profile], ["openai/chosen-in-chariox", "high", "own-account"])
+  assert.deepEqual([h.agent.model, h.agent.effort, h.agent.account_profile], ["openai/chosen-in-chariox", "high", "default"])
   assert.deepEqual((await (await h.call("GET", own)).json()).data.model, { providerID: "openai", id: "chosen-in-chariox", variant: "high" })
+})
+
+test("an agent on the default account keeps its window when a model change writes the account's own id", async (t) => {
+  const h = await harness(t)
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 })
+  await h.call("GET", own)
+  assert.equal(h.agent.account_profile, undefined)
+  const send = async (id: string, text: string) => {
+    await h.call("POST", `${own}/model`, { model: { providerID: "openai", id } })
+    return (await h.call("POST", `${own}/prompt`, { id: `msg_${text}`, text })).status
+  }
+  assert.equal(await send("another-model", "first"), 200)
+  assert.equal(h.agent.account_profile, "own-account")
+  assert.equal(await send("another-model", "second"), 200)
+  h.agent.model = "openai/chosen-in-chariox"
+  t.mock.timers.tick(2_000)
+  assert.match(await (await h.call("GET", "/api/event")).text(), /chosen-in-chariox/)
+  h.restart()
+  for (const after of [0, 5_000]) {
+    t.mock.timers.tick(after)
+    assert.equal((await h.call("GET", "/api/event")).status, 502)
+  }
+  while (!h.run()) await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(h.agent.model, "openai/chosen-in-chariox")
+  assert.equal(await send("chosen-in-chariox", "third"), 200)
 })
 
 for (const [what, change] of [["provider", { provider: "claude", model: "opus" }], ["account", { account_profile: "other-account" }]] as const) {
@@ -317,10 +343,13 @@ async function harness(t: TestContext) {
   let kernelRun: string | null = "run-1"
   const run = {
     id: "run-1", session_id: "session", agent_instance_id: "agent", provider: "opencode",
-    account_profile: "own-account", state: "Running", model: "openai/gpt-6.1-sol", provider_session_id: "ses_1",
+    account_profile: "copy-on-the-other-machine", state: "Running", model: "openai/gpt-6.1-sol", provider_session_id: "ses_1",
   } as RuntimeProviderRun
-  /** What Chariox and the window both change; a start writes its own values back, as in the kernel. */
-  const agent: Record<string, unknown> = { id: "agent", provider: "opencode", account_profile: "own-account", model: run.model, effort: null }
+  /**
+   * What Chariox and the window both change; a start writes its own values back, as in the kernel.
+   * It is on the default account, so the kernel names none until the profile changes.
+   */
+  const agent: Record<string, unknown> = { id: "agent", provider: "opencode", model: run.model, effort: null }
   const requests: any[] = []
   let silent = false
   let launchFails = false
@@ -357,34 +386,38 @@ async function harness(t: TestContext) {
     const event = shown[operation.after]
     return { result: "events", events: event ? [`data: ${JSON.stringify(event)}`] : [], next: operation.after + (event ? 1 : 0), ended: !event }
   }
+  const client = { send: async (request: any) => {
+    if (request.ListProviderAccountProfiles) {
+      const profile = (provider: string, profile_id: string, is_default: boolean) => ({ provider, profile_id, is_default })
+      return { ProviderAccountProfilesListed: { profiles: [profile("claude", "claude-account", true), profile("opencode", "other-account", false), profile("opencode", "own-account", true)] } }
+    }
+    if (request.NativeProviderServer) {
+      if (refused) throw new Error("the machine that runs this agent could not be reached")
+      return { NativeProviderServer: { result: await server(request.NativeProviderServer) } }
+    }
+    if (request.ListAgents) return { AgentsListed: { agents: [{ id: "somebody-else", provider: "claude" }, { ...agent }] } }
+    requests.push(request)
+    if (request.UpdateAgentProfile) {
+      const { model, effort } = request.UpdateAgentProfile
+      Object.assign(agent, { model, effort, account_profile: "own-account" })
+      return { AgentProfileUpdated: {} }
+    }
+    if (request.LaunchProviderRun) {
+      if (launchFails) throw new Error("no OpenCode here")
+      kernelRun = "run-2"
+      const { provider, account_profile, model, variant } = request.LaunchProviderRun
+      Object.assign(agent, { provider, account_profile, model, effort: variant || null })
+      return { ProviderRunLaunchAccepted: { provider_run: { ...run, id: kernelRun } } }
+    }
+    if (refused) throw new Error("refused")
+    if (request.SubmitPrompt) kernelRun ??= "run-2"
+    return { PromptSubmitted: {} }
+  } } as unknown as LocalIpcClient
   const proxy = await startOpenCodeProxy({
-    password: "made-up",
+    password: "made-up", client,
     sessionId: "session", attachmentId: "attachment", agentId: "agent", inlineLocalAttachments: false, debug: () => {},
-    client: { send: async (request: any) => {
-      if (request.NativeProviderServer) {
-        if (refused) throw new Error("the machine that runs this agent could not be reached")
-        return { NativeProviderServer: { result: await server(request.NativeProviderServer) } }
-      }
-      if (request.ListAgents) return { AgentsListed: { agents: [{ id: "somebody-else", provider: "claude" }, { ...agent }] } }
-      requests.push(request)
-      if (request.UpdateAgentProfile) {
-        const { model, effort } = request.UpdateAgentProfile
-        Object.assign(agent, { model, effort })
-        return { AgentProfileUpdated: {} }
-      }
-      if (request.LaunchProviderRun) {
-        if (launchFails) throw new Error("no OpenCode here")
-        kernelRun = "run-2"
-        const { provider, account_profile, model, variant } = request.LaunchProviderRun
-        Object.assign(agent, { provider, account_profile, model, effort: variant || null })
-        return { ProviderRunLaunchAccepted: { provider_run: { ...run, id: kernelRun } } }
-      }
-      if (refused) throw new Error("refused")
-      if (request.SubmitPrompt) kernelRun ??= "run-2"
-      return { PromptSubmitted: {} }
-    } } as unknown as LocalIpcClient,
   })
-  proxy.bindProviderRun(run)
+  proxy.bindProviderRun(run, await accountOfAgent(client, "session", "agent", run))
   t.after(() => new Promise<void>((resolve) => { proxy.server.close(() => resolve()); proxy.server.closeAllConnections() }))
   const url = (path: string) => `http://127.0.0.1:${port(proxy.server)}${path}`
   return {

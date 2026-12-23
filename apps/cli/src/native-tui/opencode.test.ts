@@ -128,6 +128,8 @@ function nativeLaunchHarness(t: TestContext, outcome: "ready" | "ended" | "timeo
         provider_session_id: outcome === "ready" && reads >= 2 ? "official-session" : null,
       } } }
     }
+    if ("ListAgents" in request) return { AgentsListed: { agents: [agent] } }
+    if ("ListProviderAccountProfiles" in request) return { ProviderAccountProfilesListed: { profiles: [] } }
     if ("PollRuntimeNotices" in request) return { RuntimeNotices: { notices: [] } }
     throw new Error(`unexpected kernel request: ${Object.keys(request).join(",")}`)
   })

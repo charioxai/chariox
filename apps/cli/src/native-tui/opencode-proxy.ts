@@ -59,7 +59,8 @@ type OpenCodeProxyOptions = {
 
 export type OpenCodeNativeProxy = {
   server: http.Server
-  bindProviderRun: (run: RuntimeProviderRun) => void
+  /** `account`: the id this kernel gives the account of the conversation. */
+  bindProviderRun: (run: RuntimeProviderRun, account?: string) => void
 }
 
 export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise<OpenCodeNativeProxy> {
@@ -97,9 +98,9 @@ export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise
   })
   return {
     server,
-    bindProviderRun(run) {
+    bindProviderRun(run, account = run.account_profile) {
       state.providerSessionId = run.provider_session_id ?? null
-      state.agent.bind(run)
+      state.agent.bind(run, account)
     },
   }
 }
