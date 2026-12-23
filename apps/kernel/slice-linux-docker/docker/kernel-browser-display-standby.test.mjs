@@ -11,7 +11,7 @@ function rig({ sizes = [], masks = '[]' } = {}) {
   let clock = 1000, serial = 0, sample = null, encodes = 0; const listeners = new Set(), log = [], keys = [];
   const source = {
     closed: false, valid: () => true, rejected() {}, sample: () => sample, subscribe(f) { listeners.add(f); return () => listeners.delete(f); },
-    park(parked) { log.push(parked ? 'pause' : 'run'); this.running = !parked; if (parked) sample = null; else this.capture(); },
+    park(parked) { log.push(parked ? 'pause' : 'run'); const was = this.running; this.running = !parked; if (parked) sample = null; else if (!was) this.capture(); },
     capture() { if (!this.running) return; sample = { serial: ++serial, document_id: 'd', raw: { width: 8, height: 8, nativeEncode: true, damage: [0, 0, 8, 8] } }; for (const f of listeners) f(sample); },
   };
   const encoder = { liveRateControl: true, discard() {}, async encode(raw, bitrate, key) { keys.push(Boolean(key)); return { data_base64: 'x'.repeat(sizes[encodes++] ?? 100), key }; } };
@@ -86,4 +86,22 @@ test('row 1448 the push credit runs the upkeep and leaves the display parked', a
 test('row 1448 only a packet that carries something counts as a change of the page', () => {
   assert.equal(packetChangesPage({ wire: 2, sequence: 7, ops: [] }), false);
   for (const change of [{ ops: [{ op: 'attr' }] }, { tiles: [{}] }, { resources: [{}] }, { scroll: [0, 40] }, { reset: true, nodes: [] }]) assert.equal(packetChangesPage({ wire: 2, sequence: 7, ops: [], ...change }), true, JSON.stringify(change));
+});
+
+test('row 1448 after a click the changed page is encoded and waits; the switch sends it at once', async () => {
+  const r = rig({ sizes: [1700, 2800, 2600] }), turn = () => new Promise(resolve => setImmediate(resolve)); r.stream.park(true); r.after(100);
+  r.stream.armForInput(); await turn(); r.source.capture(); await turn(); await turn();
+  assert.deepEqual(r.log, ['pause', 'run']); assert.equal(await r.credit(), null, 'the page copy has the line until the switch');
+  assert.equal(r.stream.producer.frames.length, 2); r.stream.park(false);
+  assert.equal(r.stream.producer.take().encoded.data_base64.length, 1700); assert.equal(r.stream.producer.take().serial, r.source.sample().serial);
+  await turn(); assert.equal(r.stream.producer.take(), null, 'nothing is encoded twice'); assert.deepEqual(r.invalidated, []); assert(r.keys.every(key => !key));
+});
+
+test('row 1448 a click that needs no video costs a few late pictures and no key', async () => {
+  const r = rig({ sizes: Array(20).fill(5000) }), turn = () => new Promise(resolve => setImmediate(resolve)); r.stream.park(true); r.after(100); r.stream.armForInput();
+  for (let i = 0; i < 6; i++) { r.source.capture(); await turn(); await turn(); }
+  r.after(399); assert.equal(await r.credit(), null); r.after(1);
+  let sent = 0; for (let i = 0; i < 10; i++) if (await r.credit() > 0) sent++;
+  assert(sent >= 2 && sent <= 3, `${sent} pictures`); assert.equal(r.log.at(-1), 'pause'); assert.deepEqual(r.invalidated, []); assert(r.keys.every(key => !key));
+  r.stream.armForInput(); assert.equal(r.log.at(-1), 'run', 'the next click arms again');
 });

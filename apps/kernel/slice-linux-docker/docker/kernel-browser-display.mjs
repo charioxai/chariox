@@ -256,7 +256,7 @@ export const exactPatchLimit=bitrate=>Math.floor(Math.min(192_000,Math.max(24_00
 
 const LEASE_GAP_MS = 110, LEASE_STREAK = 12;
 // Row 1448: upkeep of a parked Tab display's copy at the viewer (requestStandby).
-const STANDBY_DELAY_MS = 150, STANDBY_INTERVAL_MS = 1000, STANDBY_LIMIT_MS = 1000, STANDBY_CATCH_UP = 5, STANDBY_CHANGED = 2;
+const STANDBY_DELAY_MS = 150, STANDBY_INTERVAL_MS = 1000, STANDBY_LIMIT_MS = 1000, STANDBY_ARMED_MS = 400, STANDBY_CATCH_UP = 5, STANDBY_CHANGED = 2;
 // A picture this small only confirms what the viewer has.
 const STANDBY_CURRENT_BYTES = 3000;
 export class DisplayStream {
@@ -573,7 +573,7 @@ export class DisplayStream {
   // painting the DOM mirror (a Tab's next commit clears it) and the kernel pump while nobody watches (`watch`).
   get parked() { return Boolean(this.viewParked || this.watchParked); }
   park(parked, watch = false) {
-    const was = this.parked, standby = this.standbyOpen === true;
+    const was = this.parked, standby = this.standbyOpen === true, armed = standby && this.standbyArmed();
     this[watch ? 'watchParked' : 'viewParked'] = Boolean(parked);
     if (watch && parked) this.endStandby(); // nobody watches: nothing is kept current
     if (this.parked === was) return;
@@ -581,8 +581,10 @@ export class DisplayStream {
     // Keep the continuous H.264 reference chain across viewer park/unpark on an unprotected Tab display
     // when no encoded frame is discarded (same DPB as the live viewer VideoDecoder).
     if (this.keepsChain && !watch && (!this.producer.holdsVideo || standby)) {
-      // A running standby source may already hold what the page changed to: offer it instead of dropping it.
-      if (standby) { this.producer.lastSerial = -1; this.producer.offer(this.producer.source.sample()); }
+      // A running standby source may already hold what the page changed to: offer it instead of dropping it. An armed one
+      // has offered every sample.
+      if (armed) this.timing?.('standby_ready', timestamp());
+      else if (standby) { this.producer.lastSerial = -1; this.producer.offer(this.producer.source.sample()); }
       else this.producer.dropPending();
       this.refiner?.invalidate();
       this.exact = false; this.compositorSerial = null; this.compositorCommittedSerial = null;
@@ -607,7 +609,19 @@ export class DisplayStream {
     this.standbyLeft = Math.max(this.standbyDueAt === undefined ? 0 : this.standbyLeft, pictures);
     this.standbyDueAt ??= Math.max(now + delay, (this.standbyEndedAt ?? -Infinity) + STANDBY_INTERVAL_MS);
   }
+  // Row 1448: a click may turn this page into one that needs video. The kernel learns that only after the page has
+  // changed and was read; waking, capturing and encoding came on top of it. So capture and encode from the click on, but
+  // send nothing: the page copy has the line until the switch, or until this short time is over.
+  armForInput() {
+    if (!this.viewParked || this.watchParked || !this.keepsChain) return;
+    this.openStandby();
+    this.standbyArmedUntil = this.now() + STANDBY_ARMED_MS;
+    this.standbyUntil = this.standbyArmedUntil + STANDBY_LIMIT_MS;
+    this.standbyLeft = STANDBY_CHANGED;
+  }
+  standbyArmed() { return this.standbyOpen === true && this.now() < this.standbyArmedUntil; }
   standbyDue(command) {
+    if (this.keepsChain && this.standbyArmed()) return false;
     if (!this.standbyOpen && (this.standbyDueAt === undefined || this.now() < this.standbyDueAt)) return false;
     if (this.keepsChain && this.viewParked && !this.watchParked && (this.standbyOpen ? this.now() < this.standbyUntil : !command.push?.congested)) return true;
     this.endStandby();
@@ -615,16 +629,18 @@ export class DisplayStream {
   }
   openStandby() {
     if (this.standbyOpen) return;
-    this.standbyOpen = true; this.standbyDueAt = undefined; this.standbyUntil = this.now() + STANDBY_LIMIT_MS;
+    this.standbyOpen = true; this.standbyDueAt = undefined; this.standbyArmedUntil = -Infinity; this.standbyUntil = this.now() + STANDBY_LIMIT_MS;
     this.regionSource?.park?.(false);
   }
   // One picture at a time, so the end of the upkeep never holds an encoded picture (retiring one costs a key).
-  standbyHolds(producer) { return this.standbyOpen === true && (this.standbyLeft <= 0 || Boolean(producer?.holdsVideo)); }
+  standbyHolds(producer) { return this.standbyOpen === true && !this.standbyArmed() && (this.standbyLeft <= 0 || Boolean(producer?.holdsVideo)); }
   standbySent(bytes) {
     if (!this.standbyOpen) return;
     this.standbyLeft = bytes <= STANDBY_CURRENT_BYTES ? 0 : this.standbyLeft - 1;
-    if (this.standbyLeft <= 0) this.endStandby();
-    else if (!this.producer.pending && !this.producer.holdsVideo) { this.producer.lastSerial = -1; this.producer.offer(this.producer.source.sample()); }
+    if (this.standbyLeft <= 0) {
+      this.producer.dropPending();
+      if (!this.producer.holdsVideo) this.endStandby();
+    } else if (!this.producer.pending && !this.producer.holdsVideo) { this.producer.lastSerial = -1; this.producer.offer(this.producer.source.sample()); }
   }
   endStandby() {
     this.standbyDueAt = undefined;
