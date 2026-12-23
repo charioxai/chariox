@@ -26,7 +26,7 @@ function takesNoInput(node: Element): boolean {
   return false
 }
 
-export const Overlay = memo(function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, deferFocus = false, prewarm = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; readonly deferFocus?: boolean | "after-transition"; readonly prewarm?: boolean; readonly Sheet?: ComponentType<ComponentProps<typeof PhoneSheet>>; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
+export const Overlay = memo(function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, beside = false, deferFocus = false, prewarm = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; /** Waits beside what the person does: it takes no focus and a press outside it does not close it. */ readonly beside?: boolean; readonly deferFocus?: boolean | "after-transition"; readonly prewarm?: boolean; readonly Sheet?: ComponentType<ComponentProps<typeof PhoneSheet>>; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
   const active = open && !prewarm
   const panel = useRef<HTMLDivElement | null>(null)
   const opener = useRef(document.activeElement as HTMLElement | null)
@@ -74,24 +74,26 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
     }
     const view = dialog?.ownerDocument.defaultView
     const overlayLayer = dialog?.parentElement
-    if (deferFocus === "after-transition" && typeof view?.requestAnimationFrame === "function" && overlayLayer && view.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches) {
-      let settled = false
-      const settle = () => {
-        if (settled) return
-        settled = true
-        focusTransitionCleanup?.()
-        focusTransitionCleanup = null
-        focusFrame = view.requestAnimationFrame(applyFocus)
-      }
-      const onEnd = (event: TransitionEvent) => { if (event.target === overlayLayer && event.propertyName === "opacity") settle() }
-      overlayLayer.addEventListener("transitionend", onEnd)
-      focusTimer = setTimeout(settle, 180)
-      focusTransitionCleanup = () => {
-        overlayLayer.removeEventListener("transitionend", onEnd)
-        if (focusTimer !== null) { clearTimeout(focusTimer); focusTimer = null }
-      }
-    } else if (deferFocus && typeof view?.requestAnimationFrame === "function") focusFrame = view.requestAnimationFrame(applyFocus)
-    else applyFocus()
+    if (!beside) {
+      if (deferFocus === "after-transition" && typeof view?.requestAnimationFrame === "function" && overlayLayer && view.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches) {
+        let settled = false
+        const settle = () => {
+          if (settled) return
+          settled = true
+          focusTransitionCleanup?.()
+          focusTransitionCleanup = null
+          focusFrame = view.requestAnimationFrame(applyFocus)
+        }
+        const onEnd = (event: TransitionEvent) => { if (event.target === overlayLayer && event.propertyName === "opacity") settle() }
+        overlayLayer.addEventListener("transitionend", onEnd)
+        focusTimer = setTimeout(settle, 180)
+        focusTransitionCleanup = () => {
+          overlayLayer.removeEventListener("transitionend", onEnd)
+          if (focusTimer !== null) { clearTimeout(focusTimer); focusTimer = null }
+        }
+      } else if (deferFocus && typeof view?.requestAnimationFrame === "function") focusFrame = view.requestAnimationFrame(applyFocus)
+      else applyFocus()
+    }
     if (!scoped) document.addEventListener("keydown", key)
     return () => {
       focusTransitionCleanup?.()
@@ -115,9 +117,9 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
         target.focus({ preventScroll: true })
       }
     }
-  }, [active, scoped, deferFocus])
+  }, [active, scoped, beside, deferFocus])
   return createPortal(
-    <div hidden={!open} inert={prewarm || undefined} data-phone-prewarm={prewarm ? "true" : undefined} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (active && event.target === event.currentTarget) onClose() }}>
+    <div hidden={!open} inert={prewarm || undefined} data-phone-prewarm={prewarm ? "true" : undefined} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (active && !beside && event.target === event.currentTarget) onClose() }}>
       <div ref={panel} tabIndex={-1} className={className} role={prewarm ? undefined : "dialog"} aria-modal={scoped || prewarm ? undefined : (open || undefined)} aria-hidden={prewarm || undefined} aria-label={label} onKeyDown={key}>
         {active && !scoped && className !== "phone-switcher" && <Sheet back={dismissible ? onClose : undefined} deferFocus={Boolean(deferFocus)} />}
         {children}

@@ -145,6 +145,10 @@ export const screenshotStyles = `
 .kernel-browser-page > .kernel-browser-dialog-layer,
 .kernel-browser-page > [data-browser-dialog-theme] > .kernel-browser-dialog-layer { position: absolute; inset: 0; z-index: calc(var(--z-raised) + 4); padding: var(--density-pad-inline); }
 .kernel-browser-page > [data-browser-dialog-theme] { position: absolute; inset: 0; z-index: calc(var(--z-raised) + 4); }
+/* An offer waits in the bottom-right corner: the page above and beside it stays clear and takes the clicks. */
+.terminal-os .shell-overlay.kernel-browser-offer-layer { place-items: end end; background: none; backdrop-filter: none; pointer-events: none; }
+[data-browser-dialog-theme]:has(> .kernel-browser-offer-layer) { pointer-events: none; }
+.terminal-os .kernel-browser-offer-layer > .kernel-browser-dialog { width: min(calc(var(--px) * 320), calc(100% - var(--density-gap) * 4)); pointer-events: auto; }
 /* A page dialog is headerless and compact, with no separator above its buttons. */
 .terminal-os .kernel-browser-dialog { width: min(calc(var(--density-gap) * 50), calc(100% - var(--density-gap) * 4)); max-height: calc(100% - var(--density-gap) * 4); }
 .terminal-os .kernel-browser-dialog .app-popup-body { padding: calc(var(--density-gap) * 2); gap: calc(var(--density-gap) * 1.5); }
