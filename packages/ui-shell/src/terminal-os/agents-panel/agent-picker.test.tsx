@@ -4,6 +4,7 @@ import "../test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act, cleanup, fireEvent, render } from "@testing-library/react"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { createDataStore, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
 import { createAppChromeBridge, type AppKnownAgent, type AppPickedAgent } from "../programs/app-view-chrome-bridge.js"
@@ -126,11 +127,13 @@ test("the first time an agent is chosen the person is asked, and Allow gives the
   assert.deepEqual(chosen.map(agent => agent?.id), ["a1"])
 })
 
-test("Don’t allow is kept and gives the App nobody; closing the question decides nothing", async () => {
+test("Deny is kept and gives the App nobody; closing the question decides nothing", async () => {
   const { chosen } = open()
   await settle()
   click("[data-assistant]")
   assert.match(document.querySelector("[data-agent-pick-question]")!.textContent!, /^Let Todo message Ada\?/)
+  const words = runtimeCardCopy.app_agent_prompt
+  assert.deepEqual([...document.querySelectorAll("[data-agent-pick-question] button")].map(button => button.textContent), [words.deny, words.pick_allow], "the words of the registered card")
   fireEvent.keyDown(document.body, { key: "Escape" })
   assert.deepEqual([chosen, sent], [[null], []])
   click('[data-action="agent-pick-deny"]')

@@ -10,6 +10,7 @@ import {
   type AgentsPanelChoices, type KernelId, type Navigator, type PersonAgents, type PersonAgentStatus,
 } from "@chariox/terminal-domain"
 import { listAppAgentPermissionsRequest, setAppAgentPermissionRequest } from "@chariox/kernel-client/notifications"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { appAgentPermissionsFromReply } from "@chariox/terminal-domain/dist/data/app-agent-permissions-resource.js"
 import { usePersonAgents } from "../data/use-person-agents.js"
 import { useHeadStyle } from "../head-style.js"
@@ -17,6 +18,10 @@ import { LoadingMark } from "../loading-mark.js"
 import type { AppKnownAgent, AppPickedAgent } from "../programs/app-view-chrome-bridge.js"
 import { useStore } from "../use-store.js"
 import { AgentsPanel, type AgentsPanelPlace } from "./agents-panel.js"
+
+// The question and the card of an App's first message ask the same thing; both take their words from the card's registry entry.
+const copy = runtimeCardCopy.app_agent_prompt
+const withNames = (text: string, names: Readonly<Record<string, string>>) => text.replace(/\{(\w+)\}/g, (whole, key: string) => names[key] ?? whole)
 
 const agentPickerStyles = `
 .terminal-os .agent-picker-scrim { position: absolute; inset: 0; z-index: calc(var(--z-dropdown) + var(--z-overlay) + var(--z-raised)); background: color-mix(in srgb, var(--ink) 18%, transparent); }
@@ -164,21 +169,24 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   }, [])
   // The row that had the keyboard is gone with the list; the question takes it, without a button Enter would press.
   useEffect(() => { if (asked) dialog.current?.focus({ preventScroll: true }) }, [asked])
-  if (asked) return (
-    <>
-      <div className="agent-picker-scrim" data-agent-picker-scrim onClick={() => done(null)} />
-      <div ref={dialog} className="agent-pick-question" role="dialog" aria-modal="true" tabIndex={-1} aria-label={`Let ${appName} message ${placeOf(asked)}?`} data-agent-pick-question={asked.id}>
-        <p className="agent-pick-title">Let {appName} message {placeOf(asked)}?</p>
-        <p className="agent-pick-note">{appName} can then send {asked.name} messages without asking again. You can change this in Settings &gt; Apps.</p>
-        {answer === "failed" ? <p role="alert">Your answer couldn’t be saved. Try again.</p> : null}
-        {answer === "apart" ? <p role="alert">{appName}’s machine isn’t connected to your account, so it can’t reach {asked.machineName}. Connect it first, or choose an agent on its own machine.</p> : null}
-        <div className="dialog-actions">
-          <button type="button" className="button-secondary" data-action="agent-pick-deny" disabled={answer === "saving"} onClick={() => void decide(asked, "deny")}>Don’t allow</button>
-          <button type="button" className="button-inverted" data-action="agent-pick-allow" disabled={answer === "saving"} onClick={() => void decide(asked, "always")}>Allow</button>
+  if (asked) {
+    const title = withNames(copy.title, { app: appName, agent: placeOf(asked) })
+    return (
+      <>
+        <div className="agent-picker-scrim" data-agent-picker-scrim onClick={() => done(null)} />
+        <div ref={dialog} className="agent-pick-question" role="dialog" aria-modal="true" tabIndex={-1} aria-label={title} data-agent-pick-question={asked.id}>
+          <p className="agent-pick-title">{title}</p>
+          <p className="agent-pick-note">{withNames(copy.pick_message, { app: appName, agent: asked.name })}</p>
+          {answer === "failed" ? <p role="alert">{copy.pick_failed}</p> : null}
+          {answer === "apart" ? <p role="alert">{withNames(copy.pick_not_connected, { app: appName, machine: asked.machineName ?? "" })}</p> : null}
+          <div className="dialog-actions">
+            <button type="button" className="button-secondary" data-action="agent-pick-deny" disabled={answer === "saving"} onClick={() => void decide(asked, "deny")}>{copy.deny}</button>
+            <button type="button" className="button-inverted" data-action="agent-pick-allow" disabled={answer === "saving"} onClick={() => void decide(asked, "always")}>{copy.pick_allow}</button>
+          </div>
         </div>
-      </div>
-    </>
-  )
+      </>
+    )
+  }
   return (
     <>
       <div className="agent-picker-scrim" data-agent-picker-scrim onClick={() => done(null)} />
