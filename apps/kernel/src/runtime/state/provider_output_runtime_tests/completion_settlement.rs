@@ -4264,3 +4264,163 @@ async fn row1477_steer_active_metaagent_prompt_stays_inline_in_open_turn() {
         "inline steer entry must carry merge_key steering-prompt:steer-1477: {entries:?}"
     );
 }
+
+/// Archiving a Room while a turn is running and then restoring it must leave the
+/// interrupted turn closed (`Cancelled` with `completed_at_ms`) and the agent idle, never
+/// reopening a ticking "Working" clock alongside the stopped task.
+#[tokio::test]
+async fn archiving_and_restoring_a_room_mid_turn_ends_the_turn_and_leaves_its_agent_idle() {
+    let worktree = crate::test_support::TestWorktree::new("archive-turn-clock");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let owner_user_id = session.owner_user_id().to_string();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "archive-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "claude-code",
+                "default",
+                "sonnet",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    app.update_provider_run_projection(run.clone());
+    app.submit_prompt(
+        session.id(),
+        attachment.id(),
+        Some(agent.id()),
+        "Turn running when Room is archived\n",
+        Vec::new(),
+    )
+    .unwrap();
+    app.submit_prompt(
+        session.id(),
+        attachment.id(),
+        Some(agent.id()),
+        "Queued behind running turn\n",
+        Vec::new(),
+    )
+    .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+
+    let outline_before = crate::runtime::history_requests::execute_session_history_outline_request(
+        runtime.owned.operational_history_store.clone(),
+        crate::local::GetSessionHistoryOutlineRequest {
+            session_id: session.id().to_string(),
+            agent_ids: Some(vec![agent.id().to_string()]),
+            latest_prompt_count: Some(5),
+            cursor: None,
+            after_sequence: None,
+            include_prefetched_content: false,
+        },
+    )
+    .await
+    .expect("outline before archive should load");
+    let crate::local::LocalDaemonResponse::SessionHistoryOutline {
+        agents: before_agents,
+        ..
+    } = outline_before
+    else {
+        panic!("expected SessionHistoryOutline before archive");
+    };
+    assert_eq!(before_agents.len(), 1);
+    assert_eq!(before_agents[0].turns.len(), 1);
+    assert_eq!(
+        before_agents[0].turns[0].lifecycle,
+        crate::local::SessionHistoryOutlineTurnLifecycle::Open,
+        "precondition: turn must be open before archiving the Room"
+    );
+    assert!(before_agents[0].turns[0].completed_at_ms.is_none());
+
+    runtime
+        .end_session(session.id())
+        .await
+        .expect("end_session should archive the Room mid-turn");
+    let stored_end = runtime
+        .owned
+        .durable_state_store
+        .load_events_by_kind("session.ended")
+        .unwrap()
+        .pop()
+        .expect("the Room's end is stored");
+    let stored_room: crate::session::RuntimeSession =
+        serde_json::from_value(stored_end.payload["session"].clone()).unwrap();
+    assert!(
+        stored_room
+            .agents()
+            .iter()
+            .all(|agent| agent.state() != crate::agent::AgentState::Working),
+        "a restart must not bring the archived Room's agent back as Working"
+    );
+    let restored = runtime
+        .restore_session(session.id(), &owner_user_id)
+        .await
+        .expect("restore_session should restore the archived Room");
+
+    let outline_after = crate::runtime::history_requests::execute_session_history_outline_request(
+        runtime.owned.operational_history_store.clone(),
+        crate::local::GetSessionHistoryOutlineRequest {
+            session_id: session.id().to_string(),
+            agent_ids: Some(vec![agent.id().to_string()]),
+            latest_prompt_count: Some(5),
+            cursor: None,
+            after_sequence: None,
+            include_prefetched_content: false,
+        },
+    )
+    .await
+    .expect("outline after restore should load");
+    let crate::local::LocalDaemonResponse::SessionHistoryOutline {
+        agents: after_agents,
+        ..
+    } = outline_after
+    else {
+        panic!("expected SessionHistoryOutline after restore");
+    };
+    assert_eq!(after_agents.len(), 1);
+    assert_eq!(after_agents[0].turns.len(), 1);
+    assert_eq!(
+        after_agents[0].turns[0].lifecycle,
+        crate::local::SessionHistoryOutlineTurnLifecycle::Cancelled,
+        "archived-then-restored mid-turn Room must close the interrupted turn as Cancelled instead of leaving it Open"
+    );
+    assert!(
+        after_agents[0].turns[0].completed_at_ms.is_some(),
+        "closed turn must carry completed_at_ms so the Working clock stops"
+    );
+
+    let restored_agent = runtime
+        .owned
+        .agent_store
+        .get_agent(agent.id())
+        .expect("restored agent should exist");
+    assert_ne!(
+        restored_agent.state(),
+        crate::agent::AgentState::Working,
+        "restored agent must not remain in Working state"
+    );
+    assert!(
+        restored.active_prompt_for_agent(agent.id()).is_none(),
+        "restored session must not keep a stale active prompt"
+    );
+    assert!(
+        restored
+            .queued_prompts_for_agent(agent.id())
+            .is_none_or(|queued| queued.is_empty()),
+        "restored session must not keep stale queued prompts"
+    );
+}
