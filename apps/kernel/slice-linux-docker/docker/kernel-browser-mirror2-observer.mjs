@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: DOM mirror v2 observer (local protocol 489). Installed only
 // in the controller's isolated world. One full snapshot per document, then
 // MutationObserver deltas (rrweb's model): the page's own stylesheets and

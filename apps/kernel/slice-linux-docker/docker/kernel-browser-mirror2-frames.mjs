@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: cross-origin child frames (plan 2.4). The same v2 observer
 // runs in each child frame's own isolated world, reached through the page's
 // CDP session (in-process frames) or the frame's flat OOPIF session. Child ids

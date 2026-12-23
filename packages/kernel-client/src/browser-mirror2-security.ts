@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // MP-11: independent client validation of a mirror v2 packet before any DOM,
 // Blob or stylesheet is created. The kernel sanitizer is not trusted alone.
 import type { Mirror2Op, Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'

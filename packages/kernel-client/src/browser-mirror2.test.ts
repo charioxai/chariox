@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // MP-08/MP-10/MP-11: protocol 489 mirror v2 — fail closed before DOM construction.
 import test from 'node:test'
 import assert from 'node:assert/strict'
