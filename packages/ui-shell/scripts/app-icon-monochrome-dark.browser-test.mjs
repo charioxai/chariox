@@ -20,6 +20,9 @@ const mailSvg = toSvgDataUrl(fs.readFileSync(src('../../../apps/mail/ui/icon.svg
 const darkMonoSvg = toSvgDataUrl(
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="2"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg>',
 )
+const filledMonoSvg = toSvgDataUrl(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>',
+)
 const todoColorSvg = toSvgDataUrl(
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="#2563eb"/><path d="M7 12.5l3 3 7-7" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 )
@@ -33,13 +36,16 @@ const bundle = await build({
       import { builtInThemes } from ${JSON.stringify(src('../../terminal-os-model/src/themes/built-in.ts'))}
       import { terminalOsStyles } from ${JSON.stringify(src('../src/terminal-os/styles.ts'))}
       import { InstalledAppIcon } from ${JSON.stringify(src('../src/terminal-os/dock.tsx'))}
+      import { AppIconArtwork } from ${JSON.stringify(src('../src/terminal-os/app-icon.tsx'))}
+      import { appViewStyles } from ${JSON.stringify(src('../src/terminal-os/programs/app-view-styles.ts'))}
       import { WindowAppIcons, WindowIcon } from ${JSON.stringify(src('../src/terminal-os/window-icon.tsx'))}
       import { OriginBadge } from ${JSON.stringify(src('../src/terminal-os/notification-center/origin-badge.tsx'))}
       import { vectorPaintElement, vectorPaintAttributes } from ${JSON.stringify(src('../src/screenshot/dom-vector-paint.ts'))}
 
       window.Row1778 = {
-        React, createRoot, themeDeclarations, builtInThemes, terminalOsStyles,
-        InstalledAppIcon, WindowAppIcons, WindowIcon, OriginBadge,
+        React, createRoot, themeDeclarations, builtInThemes,
+        terminalOsStyles: terminalOsStyles + '\\n' + appViewStyles,
+        InstalledAppIcon, AppIconArtwork, WindowAppIcons, WindowIcon, OriginBadge,
         vectorPaintElement, vectorPaintAttributes,
       }
     `,
@@ -108,7 +114,7 @@ test('one-colour App icons adopt light and dark theme colours across shell place
   const tag = process.env.ROW1778_TAG ?? 'after'
   if (evidenceDir) fs.mkdirSync(evidenceDir, { recursive: true })
 
-  const icons = { calendarSvg, mailSvg, darkMonoSvg, todoColorSvg }
+  const icons = { calendarSvg, mailSvg, darkMonoSvg, filledMonoSvg, todoColorSvg }
   const viewports = [
     ['1440', { width: 1440, height: 900 }],
     ['390', { width: 390, height: 844 }],
@@ -129,7 +135,7 @@ test('one-colour App icons adopt light and dark theme colours across shell place
       await page.evaluate(({ id, icons }) => {
         const {
           React, createRoot, builtInThemes, themeDeclarations, terminalOsStyles,
-          InstalledAppIcon, WindowAppIcons, WindowIcon, OriginBadge,
+          InstalledAppIcon, AppIconArtwork, WindowAppIcons, WindowIcon, OriginBadge,
         } = window.Row1778
         const theme = builtInThemes.find(entry => entry.id === id)
         const st = document.createElement('style')
@@ -140,14 +146,24 @@ test('one-colour App icons adopt light and dark theme colours across shell place
         host.style.colorScheme = theme.base
         for (const [name, value] of themeDeclarations(theme)) host.style.setProperty(`--${name}`, value)
 
+        // Generate a dark transparent monochrome PNG (black square on transparent background).
+        const pngCanvas = document.createElement('canvas')
+        pngCanvas.width = 32; pngCanvas.height = 32
+        const pctx = pngCanvas.getContext('2d')
+        pctx.fillStyle = '#111111'
+        pctx.fillRect(6, 6, 20, 20)
+        const monoPng = pngCanvas.toDataURL('image/png')
+
         const iconMap = new Map([
           ['k1:cal', icons.calendarSvg],
           ['k1:mail', icons.mailSvg],
+          ['k1:filled', icons.filledMonoSvg],
           ['k1:todo', icons.todoColorSvg],
         ])
         const h = React.createElement
         const calTab = { id: 't-cal', kind: 'app-view', title: 'Calendar', kernel: 'k1', installationId: 'cal' }
         const mailTab = { id: 't-mail', kind: 'app-view', title: 'Mail', kernel: 'k1', installationId: 'mail' }
+        const filledTab = { id: 't-filled', kind: 'app-view', title: 'Filled', kernel: 'k1', installationId: 'filled' }
         const todoTab = { id: 't-todo', kind: 'app-view', title: 'Todo', kernel: 'k1', installationId: 'todo' }
 
         const root = createRoot(document.getElementById('mount'))
@@ -163,6 +179,7 @@ test('one-colour App icons adopt light and dark theme colours across shell place
               h('div', { style: { display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center', padding: '12px', borderRadius: '10px', background: 'var(--panel)', border: 'var(--rule)' } },
                 h('span', { className: 'window-kind', 'data-probe': 'title-calendar' }, h(WindowIcon, { tab: calTab })),
                 h('span', { className: 'window-tab-icon', 'data-probe': 'tab-mail' }, h(WindowIcon, { tab: mailTab })),
+                h('span', { className: 'window-kind', 'data-probe': 'title-filled-mono' }, h(WindowIcon, { tab: filledTab })),
                 h('span', { className: 'window-kind', 'data-probe': 'title-todo-color' }, h(WindowIcon, { tab: todoTab })),
                 h('span', { 'data-probe': 'notice-calendar' }, h(OriginBadge, {
                   origin: { kind: 'app', label: 'Calendar', appId: 'com.chariox.calendar', appName: 'Calendar', agentId: null, agentName: null, roomTitle: null, itemTarget: null },
@@ -170,12 +187,15 @@ test('one-colour App icons adopt light and dark theme colours across shell place
                   showMachine: false,
                 })),
               ),
+              h('div', { className: 'workspace-app-view', style: { display: 'flex', height: '56px', gap: '14px', alignItems: 'center' } },
+                h('span', { className: 'app-view-placeholder-icon', style: { width: '48px', height: '48px' }, 'data-probe': 'placeholder-mono-png' }, h(AppIconArtwork, { src: monoPng })),
+              ),
             ),
           ),
         )
       }, { id: themeId, icons })
 
-      await page.waitForTimeout(150)
+      await page.waitForTimeout(250)
 
       if (evidenceDir) {
         await page.screenshot({ path: path.join(evidenceDir, `${tag}-${mode}-${wLabel}-app-icons.png`) })
@@ -187,7 +207,18 @@ test('one-colour App icons adopt light and dark theme colours across shell place
       const todoDock = await sampleBoxPixels(page, '[data-probe="dock-todo-color"] .desktop-app-icon')
       const calTitle = await sampleBoxPixels(page, '[data-probe="title-calendar"]')
       const mailTab = await sampleBoxPixels(page, '[data-probe="tab-mail"]')
+      const filledTitle = await sampleBoxPixels(page, '[data-probe="title-filled-mono"]')
       const todoTitle = await sampleBoxPixels(page, '[data-probe="title-todo-color"]')
+      const pngPlaceholder = await sampleBoxPixels(page, '[data-probe="placeholder-mono-png"]')
+
+      const styleCheck = await page.evaluate(() => {
+        const filledSvg = document.querySelector('[data-probe="title-filled-mono"] svg')
+        const filledFill = filledSvg ? getComputedStyle(filledSvg).fill : null
+        const pngBox = document.querySelector('[data-probe="placeholder-mono-png"]')
+        const pngImg = pngBox?.querySelector('img')
+        const pngBg = pngBox ? getComputedStyle(pngBox).backgroundColor : null
+        return { filledFill, pngRasterClass: pngImg?.classList.contains('app-icon-monochrome-raster') ?? false, pngBg }
+      })
 
       // Verify every inline SVG passes dom-vector-paint capture policy.
       const vectorCheck = await page.evaluate(() => {
@@ -218,6 +249,12 @@ test('one-colour App icons adopt light and dark theme colours across shell place
         if (hexDock.brightCount < 30) failures.push(`dark ${wLabel}px: dock #111 monochrome icon too dark (bright=${hexDock.brightCount})`)
         if (calTitle.brightCount < 15) failures.push(`dark ${wLabel}px: window-title Calendar icon too dark (bright=${calTitle.brightCount})`)
         if (mailTab.brightCount < 10) failures.push(`dark ${wLabel}px: window-tab Mail icon too dark (bright=${mailTab.brightCount})`)
+        if (filledTitle.brightCount < 100 || styleCheck.filledFill === 'none') {
+          failures.push(`dark ${wLabel}px: filled monochrome WindowIcon lost solid fill (bright=${filledTitle.brightCount}, fill=${styleCheck.filledFill})`)
+        }
+        if (!styleCheck.pngRasterClass || pngPlaceholder.darkCount < 100 || pngPlaceholder.brightCount < 100) {
+          failures.push(`dark ${wLabel}px: monochrome PNG placeholder lost contrast (class=${styleCheck.pngRasterClass}, bg=${styleCheck.pngBg}, dark=${pngPlaceholder.darkCount}, bright=${pngPlaceholder.brightCount})`)
+        }
       } else {
         if (calDock.darkCount < 30) failures.push(`light ${wLabel}px: dock Calendar icon lacks dark contrast (dark=${calDock.darkCount})`)
         if (mailDock.darkCount < 20) failures.push(`light ${wLabel}px: dock Mail icon lacks dark contrast (dark=${mailDock.darkCount})`)

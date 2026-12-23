@@ -43,7 +43,8 @@ export const prototypeStyles = `
 .terminal-os :focus-visible:where(input:not([type="checkbox"], [type="radio"], [type="range"]), select, textarea) { outline-offset: -1px; border-color: var(--accent); }
 .terminal-os button, .terminal-os input, .terminal-os textarea { font: inherit; }
 .terminal-os button { color: inherit; }
-.terminal-os .icon { width: 19px; height: 19px; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
+.terminal-os .icon { width: 19px; height: 19px; flex: 0 0 auto; }
+.terminal-os .icon:not(.app-icon-monochrome) { fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
 .terminal-os .kernel-status-dot { display: inline-block; width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: var(--status-idle); }
 .terminal-os .kernel-status-dot.unreachable { background: var(--muted); }
 .terminal-os .kernel-status-dot.checking { background: color-mix(in srgb, var(--muted) 45%, transparent); }
