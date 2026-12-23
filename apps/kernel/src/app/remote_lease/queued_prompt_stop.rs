@@ -1,6 +1,6 @@
 //! A leased message can wait in the backing agent's queue with no turn running: the worker's
 //! program was replaced while its provider started. It starts with the next message, so a stop
-//! has to take it out of the queue.
+//! has to take it out of the queue. One that waits for memory is not here at all, only its receipt.
 use crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase;
 use crate::error::DaemonError;
 use crate::execution_lease::LeasedAgent;
@@ -10,6 +10,32 @@ use crate::transport::relay_peer::LeasedPromptRejection;
 use super::RemoteLeaseRuntime;
 
 impl RemoteLeaseRuntime<'_> {
+    /// Closes the exact home prompt that this worker answered with a wait for memory. The home
+    /// holds it, but one more copy may be on its way: that one is refused from here on.
+    pub(super) fn refuse_prompt_waiting_for_memory(
+        &mut self,
+        leased_agent: &LeasedAgent,
+        home_prompt_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let waits = self
+            .app
+            .worker_prompt_receipts
+            .get(&leased_agent.id, home_prompt_id)
+            .is_some_and(|record| {
+                record.receipt.execution_lease_id == leased_agent.lease_id
+                    && record.receipt.phase == WorkerPromptReceiptPhase::WaitingForMemory
+            });
+        if waits {
+            self.update_leased_prompt_receipt(
+                &leased_agent.id,
+                home_prompt_id,
+                WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::NotReceived),
+                None,
+            )?;
+        }
+        Ok(waits)
+    }
+
     /// Ends the exact home prompt while it waits in the queue; `None` when it does not wait there.
     /// Its provider never got it, so no completion follows: its receipt says that it is over.
     pub(super) fn stop_queued_leased_prompt(

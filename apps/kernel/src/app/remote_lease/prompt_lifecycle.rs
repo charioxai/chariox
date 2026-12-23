@@ -1682,6 +1682,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
         )? {
             return Ok(cancellation);
         }
+        if self.refuse_prompt_waiting_for_memory(&leased_agent, expected_home_prompt_id)? {
+            return Err(DaemonError::NoActivePrompt {
+                session_id: leased_agent.backing_session_id.clone(),
+            });
+        }
         if let Some(cancellation) =
             self.stop_queued_leased_prompt(&leased_agent, expected_home_prompt_id)?
         {

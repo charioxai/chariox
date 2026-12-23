@@ -27,6 +27,8 @@ enum Answer {
     /// Its program is being replaced: the submission's answer is lost, and the receipt says that
     /// the worker refused to start the turn.
     Refused,
+    /// It is short of memory and holds only the prompt's receipt, until a stop closes that.
+    WaitsForMemory,
 }
 
 /// What the worker does and what it has been asked, shared with the test.
@@ -292,6 +294,23 @@ impl Worker {
                         }),
                     }));
                 }
+                if first && self.first_receipt == Answer::WaitsForMemory {
+                    return Some(Ok(RelayPeerResponse::LeasedPromptReceiptQueried {
+                        receipt: Some(LeasedPromptReceipt {
+                            worker_provider_run_id: String::new(),
+                            home_prompt_id,
+                            phase: if self.first_run_over {
+                                LeasedPromptReceiptPhase::AdmissionRejected(
+                                    crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
+                                )
+                            } else {
+                                LeasedPromptReceiptPhase::WaitingForMemory
+                            },
+                            target_home_prompt_id: None,
+                            execution_lease_id: Some(LEASE.to_string()),
+                        }),
+                    }));
+                }
                 if first && self.first_receipt == Answer::Undecided {
                     return Some(Ok(RelayPeerResponse::LeasedPromptReceiptQueried {
                         receipt: None,
@@ -342,6 +361,7 @@ impl Worker {
                 if self.cancel == Answer::Never {
                     return None;
                 }
+                self.first_run_over |= self.first_receipt == Answer::WaitsForMemory;
                 if self.ends_before_stop && !self.first_run_over {
                     self.end_first_turn_of_one_run();
                 }
@@ -788,6 +808,69 @@ impl StopWorld {
             .expect("the sweep should run");
     }
 
+    /// The home's program ends and starts again on what it stored.
+    async fn restart_home(self) -> Self {
+        let Self {
+            worker,
+            app,
+            router,
+            session_id,
+            agent_id,
+            commands,
+            sweeps,
+            stop_worker_tx,
+            worker_task,
+            server_shutdown_tx,
+            server_task,
+            ..
+        } = self;
+        let (config, store) = {
+            let app = app.lock().await;
+            (app.config().clone(), app.durable_state_store())
+        };
+        store.fence_writer().unwrap();
+        drop((app, router, store));
+        // Background work of the ended home still holds its state for a moment.
+        let start = Instant::now();
+        let mut app = loop {
+            match DaemonApp::bootstrap(config.clone()) {
+                Ok(app) => break app,
+                Err(error) if error.to_string().contains("already owned") => {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(10),
+                        "the ended home still holds its state"
+                    );
+                    sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("the home should start from its stored state: {error}"),
+            }
+        };
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                &session_id,
+                "stop-client",
+                ClientCapabilityLevel::InteractiveStructured,
+            ))
+            .expect("the person attaches again");
+        let app = Arc::new(Mutex::new(app));
+        let router =
+            crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        Self {
+            worker,
+            app,
+            router,
+            session_id,
+            agent_id,
+            attachment_id: attachment.id().to_string(),
+            commands,
+            sweeps,
+            stop_worker_tx,
+            worker_task,
+            server_shutdown_tx,
+            server_task,
+        }
+    }
+
     async fn end(self) {
         let _ = self.stop_worker_tx.send(());
         self.worker_task.await.expect("worker task should join");
@@ -1232,6 +1315,68 @@ fn a_message_sent_after_the_sweep_told_the_worker_still_waits_for_the_stopped_ru
         world.worker.lock().unwrap().first_run_over = true;
         world.waiting_message_runs(&waiting).await;
         assert!(!world.worker.lock().unwrap().overlapped);
+        world.end().await;
+    });
+}
+
+/// Row 1889: the home restarts after the worker took the stop and before the run is over. The
+/// next message still waits for that end.
+#[test]
+fn a_message_sent_after_a_home_restart_still_waits_for_the_stopped_run() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-home-restart", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        world.stop_turn(&first).await;
+        world.sweep().await;
+        assert_eq!(world.owed_stops(), 0, "the worker was told");
+        let world = world.restart_home().await;
+
+        let waiting = world.message(WAITING).await;
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            world.worker.lock().unwrap().submitted,
+            std::slice::from_ref(&first)
+        );
+        world.worker.lock().unwrap().first_run_over = true;
+        world.waiting_message_runs(&waiting).await;
+        assert!(!world.worker.lock().unwrap().overlapped);
+        world.end().await;
+    });
+}
+
+/// Row 1890: the worker answered with a wait for memory and one more copy of the prompt is on its
+/// way when the person presses Stop. The worker is told, so that the copy does not start a turn.
+#[test]
+fn a_stop_tells_a_worker_that_waits_for_memory() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-worker-memory", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Never, Answer::WaitsForMemory, Answer::Yes).await;
+        let first = world.message(STOPPED).await;
+        let waiting = world.message(WAITING).await;
+        world
+            .until("the prompt is on its way", AT_ONCE * 5, |worker| {
+                !worker.submitted.is_empty()
+            })
+            .await;
+
+        world.stop_turn(&first).await;
+        world.waiting_message_runs(&waiting).await;
+        {
+            let worker = world.worker.lock().unwrap();
+            assert!(
+                worker.cancelled.iter().any(|(prompt, _)| *prompt == first),
+                "the worker must be told before the next message goes out"
+            );
+            assert!(!worker.overlapped);
+        }
+        assert_eq!(world.owed_stops(), 0);
         world.end().await;
     });
 }
