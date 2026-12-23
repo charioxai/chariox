@@ -7826,3 +7826,46 @@ test('Row 1449: observer sheetChanged (CSS.enable initial flush / imports) does 
   assert.equal(d4.sheets[0].url, 'https://cdn.example.test/app-v2.css');
   obs.dispose();
 });
+
+// A loading page answers only between long pieces of work. What a message needs besides the read is asked right behind it, so
+// the page's next gap answers all of it; once the visible part is out, a read is a single question again.
+test('until the visible part is out, a message asks the page everything right behind the read', async () => {
+  const run = async visible => {
+    const sent = [], waiting = [], tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
+    const font = 'https://site.invalid/a.woff2';
+    const answers = { drain: JSON.stringify({ ops: [{ op: 'text', id: 'n5', text: 'x' }], changed: [], resources: [{ key: 'r1', kind: 'font', url: font }], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 4, closed_candidates: true, snapshot_complete: false, snapshot_viewport_complete: true }),
+      activeFontKeys: { active: ['r1'] }, loaded: [], textCodePoints: [120] };
+    const connection = { isOpen: () => true, send: (method, params) => {
+      const name = method === 'Runtime.evaluate' ? /m\.(\w+)\(/.exec(params.expression)?.[1] ?? 'other' : method;
+      sent.push(name);
+      const reply = method === 'Page.getResourceTree' ? { frameTree: { frame: { id: 'F' }, resources: [] } }
+        : name === 'customCandidates' ? { result: { objectId: 'none', deepSerializedValue: { type: 'array', value: [] } } }
+          : { result: { value: answers[name] ?? null } };
+      return method === 'Runtime.releaseObjectGroup' ? Promise.resolve({}) : new Promise(resolve => waiting.push(() => resolve(reply)));
+    } };
+    const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
+    const header = { snapshot_complete: 'false', snapshot_viewport_complete: String(visible), font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+    const stream = { tab_id: 't', world, issued: 1, acked: 1, document_id: 'D1', policy: 'p', fallback: null, viewportFirst: true, fontRequirements: true, header, sentScroll: [0, 0], resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tilesAt: Date.now(), tileKeys: '', chain: Promise.resolve(), movedAt: 0, wheelDirty: false };
+    const host = { protection: 'p', generation: 1, pageSize, scales: new Map(), tabs: new Map([['t', tab]]), displayTarget: async () => tab,
+      browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) } };
+    const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+    mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+    mirror.syncScriptFonts = async () => {}; mirror.resourceBody = async () => null;
+    const done = mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 1000 }, 'scope', undefined, Date.now() + 1000);
+    let over = false, gaps = 0, asked;
+    done.finally(() => { over = true; }).catch(() => {});
+    while (!over && gaps < 20) { // one gap in the page's work answers what is waiting then
+      await new Promise(resolve => setTimeout(resolve, 5));
+      asked ??= [...sent];
+      if (waiting.length) { gaps++; for (const answer of waiting.splice(0)) answer(); }
+    }
+    const packet = await done;
+    assert.deepEqual(packet.ops, [{ op: 'text', id: 'n5', text: 'x' }]);
+    return { asked, gaps, once: ['activeFontKeys', 'loaded', 'customCandidates', 'Page.getResourceTree'].every(name => sent.filter(other => other === name).length === 1) };
+  };
+  const loading = await run(false), after = await run(true);
+  assert.deepEqual(loading.asked, ['drain', 'activeFontKeys', 'loaded', 'textCodePoints', 'customCandidates', 'Page.getResourceTree']);
+  assert.equal(loading.once, true, 'an answer already asked for is not asked for again');
+  assert.deepEqual(after.asked, ['drain']);
+  assert.deepEqual([loading.gaps, after.gaps], [2, 6], "one gap for the read and its questions, one for the text of the font");
+});

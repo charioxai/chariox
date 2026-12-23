@@ -20,7 +20,7 @@ import { decodePng, encodePng, halvePixels, maskPixels, regionPixels } from './k
 const CLEAR_STILL = encodePng(1, 1, Buffer.alloc(4));
 import { MirrorFrames, slotOf, localId, rebaseId } from './kernel-browser-mirror2-frames.mjs';
 import { MirrorCssEvents } from './kernel-browser-mirror2-css.mjs';
-import { discoverClosedHosts } from './kernel-browser-mirror2-closed.mjs';
+import { askClosedCandidates, discoverClosedHosts, releaseClosedCandidates } from './kernel-browser-mirror2-closed.mjs';
 // Protocol 530: mirrored undo/redo as named mirror keys (the renderer never sends raw modifiers here).
 const LAYOUT_MOVED = /mirror layout changed during observation/;
 const MIRROR_CHORDS = new Map([
@@ -675,6 +675,8 @@ export class Mirror2 {
   // `json`: the page returns the value as one JSON string. A large snapshot or drain crosses CDP several times faster
   // that way than as a by-value object (the inspector's object serialization runs on the renderer's main thread).
   async evaluate(world, expression, awaitPromise = false, timeoutMs, json = false) {
+    const asked = world.asked?.answers.get(expression);
+    if (asked) return asked;
     const reply = await world.connection.send('Runtime.evaluate', { expression: json ? `JSON.stringify(${expression})` : expression, ...worldContext(world), returnByValue: true, awaitPromise }, world.sessionId, { timeoutMs: timeoutMs ?? world.patience?.() });
     if (reply.exceptionDetails) {
       const label = /mirror2:([a-z_]+)/.exec(reply.exceptionDetails.exception?.description ?? '')?.[1];
@@ -683,6 +685,22 @@ export class Mirror2 {
     if (!Object.hasOwn(reply.result ?? {}, 'value')) throw new Error('MP-11: mirror observation unavailable');
     return unpackObserverSheets(json ? JSON.parse(reply.result.value) : reply.result.value);
   }
+  // A page that is loading works for a second or more at a stretch, and every question waits for the next gap. Until its
+  // visible part has gone out, what a message asks after reading the page is asked right behind that read: one gap answers
+  // all of it. Answers older than the last read are never used.
+  askBehindRead(stream, world) {
+    this.forgetAsked(world);
+    if (stream.header?.snapshot_viewport_complete !== 'false') return;
+    const answers = new Map(['activeFontKeys', 'loaded', 'textCodePoints'].map(name => `${world.ref}.${name}()`).map(expression => [expression, this.evaluate(world, expression)]));
+    const asked = { answers, closed: askClosedCandidates(world), tree: this.resourceTree(world) };
+    for (const answer of [...answers.values(), asked.closed.reply, asked.tree]) answer.catch(() => {}); // reported where it is used
+    world.asked = asked;
+  }
+  forgetAsked(world) {
+    if (world.asked?.closed) releaseClosedCandidates(world, world.asked.closed);
+    world.asked = null;
+  }
+  resourceTree(world) { return world.asked?.tree ?? world.connection.send('Page.getResourceTree', {}, world.sessionId); }
   // A closed subscription's observers stop (best effort: a gone world has none).
   // MP-11: nothing built under the old protection (early packet, cached replies, resend history) reaches the viewer.
   // Protocol 560/168: the page size a packet describes (and the layout changes seen, so A->B->A differs); a stream whose last packet described another one resets.
@@ -1025,10 +1043,17 @@ export class Mirror2 {
           browser.sessionsByTarget && browser.sessionsByTarget.get(tab.target_id) !== world.sessionId || moved())
         throw new BrowserActionError('stale_document_reference', 'browser mirror document retired');
     };
+    const drain = () => {
+      const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+      const delta = this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true);
+      this.askBehindRead(stream, world);
+      return delta;
+    };
     const read = async () => {
       assertDocument();
       await this.syncScriptFonts(world, tab);
       if (reset) {
+        this.forgetAsked(world);
         // A snapshot may reuse local ids. Refuse old inputs/region leases
         // before touching the observer, including resyncs found during drain.
         // If cancelled, resetAt > issued forces the next credit to rebuild.
@@ -1070,8 +1095,7 @@ export class Mirror2 {
         this.opaque(snap.nodes, frames.opaque);
         return this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...(frames.sheetOps ?? []), ...sheetOps]), resources: [...snap.resources, ...(frames.resources ?? [])] });
       }
-      const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-      return processDelta(await this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true));
+      return processDelta(await drain());
     };
     const processDelta = async delta => {
       assertDocument();
@@ -1079,10 +1103,7 @@ export class Mirror2 {
       if (typeof delta.title === 'string') { if (stream.title !== undefined && delta.title !== stream.title) this.host.stateSignal?.notify(); stream.title = delta.title; }
       if (Number.isInteger(delta.full_pending)) stream.fullPending = delta.full_pending;
       // New/upgraded custom hosts trigger trusted discovery before their final projection. Steady-state credits add no round trip.
-      if (delta.closed_candidates && await this.markClosedHosts(world, delta)) {
-        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-        delta = this.merge(delta, await this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true));
-      }
+      if (delta.closed_candidates && await this.markClosedHosts(world, delta)) delta = this.merge(delta, await drain());
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
       const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
       const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
@@ -1134,6 +1155,7 @@ export class Mirror2 {
           const polled = this.evaluate(world, holdContinuation ? `${world.ref}.waitDrain(${remaining},true)` : `${world.ref}.waitDrain(${remaining})`, true);
           const drained = moveWatch ? await Promise.race([polled, moveWatch.promise.then(() => MOVED)]) : await polled;
           if (drained === MOVED) { polled.catch(() => {}); assertDocument(); }
+          this.askBehindRead(stream, world);
           const more = await processDelta(drained);
           assertNotCancelled(signal);
           if (more.resync) { reset = true; source = await read(); this.register(stream, source); break; }
@@ -1169,6 +1191,7 @@ export class Mirror2 {
         const drained = moveWatch ? await Promise.race([polled, moveWatch.promise.then(() => MOVED)]) : await polled;
         // The old document's poll may answer late (its page outlives the commit): the commit ends this credit now.
         if (drained === MOVED) { polled.catch(() => {}); assertDocument(); }
+        this.askBehindRead(stream, world);
         const more = await processDelta(drained);
         assertNotCancelled(signal);
         if (more.resync) { reset = true; source = await read(); this.register(stream, source); break; }
@@ -1780,7 +1803,7 @@ export class Mirror2 {
     let tree = null;
     const frames = async () => {
       if (tree) return tree;
-      const { frameTree } = await world.connection.send('Page.getResourceTree', {}, world.sessionId);
+      const { frameTree } = await this.resourceTree(world);
       tree = new Map(); const collect = node => { for (const r of node.resources ?? []) tree.set(r.url, node.frame.id); for (const child of node.childFrames ?? []) collect(child); }; collect(frameTree);
       return tree;
     };
@@ -1951,7 +1974,7 @@ export class Mirror2 {
     let frameOf;
     const frames = async () => {
       if (!frameOf) {
-        const { frameTree } = await world.connection.send('Page.getResourceTree', {}, world.sessionId);
+        const { frameTree } = await this.resourceTree(world);
         frameOf = new Map(); const collect = node => { for (const r of node.resources ?? []) frameOf.set(r.url, node.frame.id); for (const child of node.childFrames ?? []) collect(child); }; collect(frameTree);
       }
       return frameOf;

@@ -8,6 +8,12 @@ const MAX_CLOSED_HOST_BATCHES = 64;
 // The page's answer names each host's backend node and its shadow root's mode, so one question finds the closed roots.
 const NAMES_AND_ROOTS = { serialization: 'deep', maxDepth: 1, additionalParameters: { maxNodeDepth: 0, includeShadowTree: 'none' } };
 
+export function askClosedCandidates(world) {
+  const objectGroup = `chariox-mirror2-closed:${randomUUID()}`;
+  return { objectGroup, reply: world.connection.send('Runtime.evaluate', { expression: `${world.ref}.customCandidates()`, ...worldContext(world), objectGroup, serializationOptions: NAMES_AND_ROOTS }, world.sessionId) };
+}
+export function releaseClosedCandidates(world, { objectGroup }) { world.connection.send('Runtime.releaseObjectGroup', { objectGroup }, world.sessionId).catch(() => {}); }
+
 export async function discoverClosedHosts(mirror, world, source) {
   if (!source.closed_candidates) return 0;
   const send = (method, params, options) => world.connection.send(method, params, world.sessionId, options);
@@ -16,10 +22,11 @@ export async function discoverClosedHosts(mirror, world, source) {
   const replacements = new Map(), removed = new Set(); let published = 0;
   for (let batch = 0; ; batch++) {
     if (batch >= MAX_CLOSED_HOST_BATCHES) throw new Error('MP-11: closed-root candidate bounds');
-    const objectGroup = `chariox-mirror2-closed:${randomUUID()}`;
+    const candidates = world.asked?.closed ?? askClosedCandidates(world), { objectGroup } = candidates;
+    if (world.asked) world.asked.closed = null;
     let more = false;
     try {
-      const array = await send('Runtime.evaluate', { expression: `${world.ref}.customCandidates()`, ...worldContext(world), objectGroup, serializationOptions: NAMES_AND_ROOTS });
+      const array = await candidates.reply;
       const objectId = array.result?.objectId, hosts = array.result?.deepSerializedValue?.value;
       if (!objectId || array.exceptionDetails || !Array.isArray(hosts) || hosts.some(host => !Number.isSafeInteger(host.value?.backendNodeId))) throw new Error('MP-11: closed-root candidates unavailable');
       if (hosts.length > 256) throw new Error('MP-11: closed-root candidate bounds');
@@ -47,7 +54,7 @@ export async function discoverClosedHosts(mirror, world, source) {
       // it did not note are asked about again then.
       if (!more) checked.catch(() => {});
       else if ((reply => reply.exceptionDetails || reply.result?.value !== true)(await checked)) throw new Error('MP-11: closed-root inspection unavailable');
-    } finally { send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {}); }
+    } finally { releaseClosedCandidates(world, candidates); }
     if (!more) break;
   }
   if (replacements.size || removed.size) {
