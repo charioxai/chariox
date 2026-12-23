@@ -135,11 +135,19 @@ struct Contact<'a> {
 
 /// The pairs the person said are two people.
 fn told_apart(contacts: &[Contact]) -> BTreeSet<(usize, usize)> {
-    let by_id: BTreeMap<&str, usize> = contacts
+    let mut by_id: BTreeMap<&str, usize> = contacts
         .iter()
         .enumerate()
         .map(|(index, contact)| (contact.record.id(), index))
         .collect();
+    // Who is not the same as a contact is not the same as the one it became part of.
+    for (index, contact) in contacts.iter().enumerate() {
+        for item in &contact.details.items {
+            if let Item::JoinedId(id) = item {
+                by_id.entry(id).or_insert(index);
+            }
+        }
+    }
     let mut pairs = BTreeSet::new();
     for (index, contact) in contacts.iter().enumerate() {
         for item in &contact.details.items {
@@ -183,7 +191,11 @@ pub(super) fn ending(item: &Item) -> Option<String> {
             Some(digits[start..].to_owned())
         }
         Item::Email(_) => Some(item.key()),
-        Item::Alias(_) | Item::Handle(_) | Item::CardLine(_) | Item::NotSameAs(_) => None,
+        Item::Alias(_)
+        | Item::Handle(_)
+        | Item::CardLine(_)
+        | Item::NotSameAs(_)
+        | Item::JoinedId(_) => None,
     }
 }
 

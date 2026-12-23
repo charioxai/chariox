@@ -155,12 +155,14 @@ fn changes_of(person: &Person, was: Details, now: Details) -> Vec<ContactChange>
     changes
 }
 
-/// Puts everything a person has on the first contact and deletes the others.
+/// Puts everything a person has on the first contact, which their ids find from now on, and deletes the others.
 fn as_one_contact(id: &str, others: &[String], details: &Details) -> Vec<ContactChange> {
+    let mut now = details.clone();
+    now.items.extend(others.iter().cloned().map(Item::JoinedId));
     std::iter::once(ContactChange::Write {
         id: id.to_owned(),
         was: Details::default(),
-        now: details.clone(),
+        now,
     })
     .chain(
         others
