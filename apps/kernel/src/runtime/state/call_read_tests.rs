@@ -137,6 +137,7 @@ fn row_1802_only_an_answer_with_words_leaves_a_row_also_from_a_newer_phone() {
         call_id: "call-1".into(),
         with: "+12025550123".into(),
         started_at_ms: 5,
+        kernel_id: None,
     };
     let none = serde_json::Value::Null;
     assert_eq!(
