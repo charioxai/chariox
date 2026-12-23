@@ -23,7 +23,7 @@ const terminalPaneSuppressedNoticePatterns = [
 const terminalTaskStatusNoticePatterns = [
   /^Blocked: /i,
   /^Stopped from Health\.$/i,
-  /^.+: Worker connection (?:uncertain\. The kernel is checking for reconnection\.|restored\.)$/i,
+  /^.+: Worker connection (?:uncertain\. (?:Chariox|The kernel) is checking for reconnection\.|restored\.)$/i,
   // A change of the agent's own settings: "Model changed to X, continuing." or "Model changes to X when this turn ends."
   /^(?:provider|account|model|effort|mode|permission|directory) changed to .+(?:, continuing)?\.$/i,
   /^(?:provider|account|model|effort|mode|permission|directory) changes to .+ when this turn ends\.$/i,
