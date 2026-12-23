@@ -19,7 +19,7 @@ import { Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, use
 import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 
-import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, assistantStatusDot, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
 import {
   deskName, activeDesk, activeTabForFrame, bringTabForward, forgetRoomPlaces, savePanePlace, tabsForFrame, addDesk, favoriteRoomKey, arrangeRoomViewTiles, arrangeWindowTabs, closeRoomViewTile, closeRoomWindows, moveRoomView, removeRoomView, resizeRoomViews, selectRoomView, selectRoomSubAgent, setRoomSubAgents, toggleRoomViewsFullScreen, closeWindowTab, detachWindowTab, focusWindow, minimizeWindow, moveWindowTab, mostRecentlyFocused, openOrRevealRoomWindow, openRoomView, openWindow, removeDesk, retitleWindowTab, resizeSplit, setFloatRect, revealWindow, selectRoomWorkflow, setWorkflowSurface, takeRoomBrowserPage, takeRoomRevealHit, showWorkflowRun, selectWindowPromptTarget, selectWindowTab, shellPromptContext, switchDesk, switchShellMachine, isFrameVisibleOnDesk, isTabPutAway,
   loadHeadersHidden, saveHeadersHidden, loadTopBarAutoHide, saveTopBarAutoHide, type Desk, type ShellState, type WindowFrame, type WindowTab,
@@ -1740,10 +1740,21 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
   )
   const outlineRef = useRef(outline)
   outlineRef.current = outline
-  // Keep Desktop/WindowView tab callbacks stable when no open room tab's label or status changed.
+  const assistantsRef = useRef(assistants)
+  assistantsRef.current = assistants
+  const assistantsTabStatus = (rows: readonly PersonAssistantRow[]): "waiting" | "unread" | null =>
+    rows.some(row => assistantStatusDot(row) === "waiting") ? "waiting"
+      : rows.some(row => assistantStatusDot(row) === "unread") ? "unread"
+        : null
+  // Keep Desktop/WindowView tab callbacks stable when no open room or assistants tab's label or status changed.
   const roomTabMetaKey = useMemo(() => {
     const parts: string[] = []
     const visit = (tab: WindowTab) => {
+      if (featureId(tab) === "assistants") {
+        const status = assistantsTabStatus(assistants) ?? ""
+        parts.push(`${tab.id}\u0000assistants\u0000${status}`)
+        return
+      }
       if (tab.kind !== "room" || typeof tab.roomId !== "string") return
       const kernel = outline.find(candidate => candidate.id === tab.kernel)
       const label = roomContextLabel(kernel, tab.roomId, String(tab.title ?? tab.id))
@@ -1758,7 +1769,7 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     }
     if (carry?.carried) visit(carry.carried.tab)
     return parts.join("\u0001")
-  }, [outline, prepared.desks, carry?.carried])
+  }, [outline, assistants, prepared.desks, carry?.carried])
   const desktopTabLabel = useCallback(
     (tab: WindowTab) => tab.kind === "room" && typeof tab.roomId === "string"
       ? roomContextLabel(outlineRef.current.find(kernel => kernel.id === tab.kernel), tab.roomId, String(tab.title ?? tab.id))
@@ -1767,6 +1778,7 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
   )
   const desktopTabStatus = useCallback(
     (tab: WindowTab) => {
+      if (featureId(tab) === "assistants") return assistantsTabStatus(assistantsRef.current)
       const status = tab.kind === "room"
         ? outlineRef.current.find(kernel => kernel.id === tab.kernel)?.projects.flatMap(project => project.rooms).find(entry => entry.room.id === tab.roomId)?.room.status
         : null

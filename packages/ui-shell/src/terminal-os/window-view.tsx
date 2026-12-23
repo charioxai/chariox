@@ -260,10 +260,12 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
           </div>
         ) : (() => {
           const audio = tabAudio?.(active) ?? null
+          const status = tabStatus(active)
           return (
             <div className="window-single-title" data-window-audio={audio?.playing ? "playing" : undefined}>
               <span className="window-kind"><Icon name={windowIcon(active)} /></span>
               <div className="window-title" data-tooltip={windowTitle(frame)} data-tooltip-overflow="strong"><strong>{windowTitle(frame)}</strong></div>
+              {status === "waiting" ? <AgentDot status="waiting" role="img" aria-hidden={false} aria-label="Waiting" data-tab-waiting="" /> : null}
               {audio?.playing ? <button type="button" className="window-tab-action window-tab-audio" data-action="mute-window-audio" aria-label={`Mute audio in ${windowTitle(frame)}`} data-tooltip="Mute audio" onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); audio.mute() }}><Icon name="speaker" /></button> : null}
             </div>
           )
