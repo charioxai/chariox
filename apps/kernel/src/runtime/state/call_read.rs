@@ -15,6 +15,10 @@ const MAX_FITTING: usize = 10;
 const MAX_TEXT_CHARS: usize = 40_000;
 const WITHHELD: &str = "a withheld number";
 const NOT_KEPT: &str = "What was said on the call is not kept in this Room.";
+/// The same for the call agent's own tools, whose arguments are words of the call too.
+const IN_RECENTS: &str = "The text of this call is in Recents.";
+/// What the call agent does on a call: all of it speaks, hears or writes down words of the call.
+const TOOLS_ON_A_CALL: [&str; 6] = ["answer", "hand_over", "hang_up", "note", "place", "speak"];
 const NO_TEXT: &str = "No text was kept of this call.";
 const VAULT_CLOSED: &str =
     "This call has a text. It can be read once the person unlocks the Vault: tell them so.";
@@ -432,11 +436,30 @@ pub(super) fn row_without_call_words(
     if *kind != crate::terminal::TerminalOutputKind::ProviderTool {
         return None;
     }
-    // Every record of a call has its id; a refusal has none and stays readable.
-    let text = std::str::from_utf8(bytes)
-        .ok()
-        .filter(|text| text.contains("call_id"))?;
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text.contains("call") {
+        return None;
+    }
     let mut row: serde_json::Value = serde_json::from_str(text).ok()?;
+    if works_on_a_call(&row) {
+        // The row comes first without an answer, already with what the agent says.
+        for (field, words) in [
+            ("input", serde_json::json!({})),
+            ("output", IN_RECENTS.into()),
+        ] {
+            if let Some(value) = row.get_mut(field).filter(|value| !value.is_null()) {
+                *value = words;
+            }
+        }
+        for copy in ["raw", "text"] {
+            row.as_object_mut()?.remove(copy);
+        }
+        return serde_json::to_vec(&row).ok();
+    }
+    // Every record of a call has its id; a refusal has none and stays readable.
+    if !text.contains("call_id") {
+        return None;
+    }
     let holds_a_call = |value: &serde_json::Value| value.to_string().contains("call_id");
     if !holds_a_call(row.get("output")?) || !reads_calls(&row) {
         return None;
@@ -448,22 +471,45 @@ pub(super) fn row_without_call_words(
     serde_json::to_vec(&row).ok()
 }
 
+fn compact(text: &str) -> String {
+    text.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// The name of the row's tool, in small letters without signs, when it is one of Chariox's.
+fn chariox_tool(row: &serde_json::Value) -> Option<String> {
+    let tool = compact(row["tool"].as_str().unwrap_or_default());
+    (tool.contains("chariox")
+        || tool == "callmcptool"
+        || row["title"].as_str().map(compact).as_deref() == Some("chariox"))
+    .then_some(tool)
+}
+
+/// Whether the row is the call agent's work on a call, by its own tool or the tool that runs a found one.
+fn works_on_a_call(row: &serde_json::Value) -> bool {
+    let Some(tool) = chariox_tool(row) else {
+        return false;
+    };
+    TOOLS_ON_A_CALL
+        .iter()
+        .any(|name| tool.ends_with(&format!("call{}", compact(name))))
+        || ((tool == "callmcptool" || tool.ends_with("toolsfind")) && {
+            let input = row["input"].to_string();
+            TOOLS_ON_A_CALL.iter().any(|name| {
+                input.contains(&format!("chariox.call.{name}"))
+                    || input.contains(&format!("chariox_call_{name}"))
+            })
+        })
+}
+
 /// Whether the row is a Chariox tool's that reads calls: the tool itself, the tool that runs a found one, the `calls`
 /// command or a kernel request. A shell command that only names them is not.
 fn reads_calls(row: &serde_json::Value) -> bool {
-    let compact = |text: &str| {
-        text.chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect::<String>()
-            .to_lowercase()
-    };
-    let tool = compact(row["tool"].as_str().unwrap_or_default());
-    let of_chariox = tool.contains("chariox")
-        || tool == "callmcptool"
-        || row["title"].as_str().map(compact).as_deref() == Some("chariox");
-    if !of_chariox {
+    let Some(tool) = chariox_tool(row) else {
         return false;
-    }
+    };
     if tool.ends_with("callread") {
         return true;
     }

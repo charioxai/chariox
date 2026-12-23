@@ -242,3 +242,51 @@ fn row_1802_the_rooms_history_keeps_the_row_of_a_read_call_without_its_words() {
         assert_eq!(kept(&row(tool, input, output)), None, "{tool}");
     }
 }
+
+/// Row 1967: the call agent hears the caller and speaks, so its own tools carry the words both ways. Its Room keeps
+/// only what it did.
+#[test]
+fn row_1967_the_call_agents_room_keeps_what_it_did_without_a_word_of_the_call() {
+    use crate::terminal::TerminalOutputKind;
+    let kept = |row: serde_json::Value| {
+        let bytes = serde_json::to_vec(&row).unwrap();
+        row_without_call_words(&TerminalOutputKind::ProviderTool, &bytes)
+            .map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+    };
+    let words =
+        |name: &str| serde_json::json!({ "text": "WORDS", "summary": "WORDS", "name": name });
+    for (tool, input) in [
+        ("mcp__chariox__chariox_call_speak", words("")),
+        ("chariox.call.note", words("")),
+        ("chariox.call.hang_up", words("")),
+        ("chariox_call_hand_over", words("")),
+        ("chariox.call.answer", words("")),
+        ("mcp__chariox__chariox_call_place", words("")),
+        ("call_mcp_tool", words("chariox_call_speak")),
+        ("chariox.tools.find", words("chariox.call.hang_up")),
+    ] {
+        let row = |output: serde_json::Value| {
+            serde_json::json!({
+                "id": "t1", "tool": tool, "status": "completed", "input": input, "output": output, "raw": "WORDS",
+            })
+        };
+        let done =
+            kept(row(serde_json::json!({ "heard": "WORDS" }))).unwrap_or_else(|| panic!("{tool}"));
+        assert!(!done.to_string().contains("WORDS"), "{tool}: {done}");
+        assert_eq!(done["output"], IN_RECENTS, "{tool}");
+        assert_eq!((&done["id"], &done["tool"]), (&"t1".into(), &tool.into()));
+        // While it still runs there is no answer, and what it says is not shown either.
+        let running = kept(row(serde_json::Value::Null)).unwrap();
+        assert!(!running.to_string().contains("WORDS"), "{tool}: {running}");
+        assert!(running["output"].is_null(), "{tool}");
+    }
+    for (tool, input) in [
+        // Another agent's wish to have somebody called is its own, and so is work on this code.
+        ("chariox.call.request", words("")),
+        ("Bash", words("chariox.call.speak")),
+        ("chariox.notify_person", words("")),
+    ] {
+        let row = serde_json::json!({ "id": "t1", "tool": tool, "input": input, "output": "done" });
+        assert_eq!(kept(row), None, "{tool}");
+    }
+}
