@@ -416,7 +416,7 @@ pub use api::{
 };
 pub use api::{
     DevicePin, LockCommand, LockNotificationKind, LockNotificationSummary, LockScreenCard,
-    LockScreenCardKind, LockState,
+    LockScreenCardKind, LockState, LockTalk, LockTalkState,
 };
 pub use api::{
     DictationCommand, DictationContext, DictationKeyState, DictationModelState, DictationProvider,
