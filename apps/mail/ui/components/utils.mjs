@@ -10,6 +10,8 @@ import { readLink } from './link-address.mjs';
 export const SUPPORTED_MAIL_PORTS = Object.freeze([143, 465, 587, 993, 2525]);
 export const MAX_ATTACHMENT_CHUNK_BYTES = 256 * 1024;
 export const MAX_DRAFT_SNAPSHOT_BYTES = 192 * 1024;
+/** Written as text and as HTML, a quote of this size still fits a draft with room to write. */
+export const MAX_QUOTED_BYTES = 72 * 1024;
 
 export const ACTOR_COLORS = Object.freeze([
   { id: 'blue', label: 'Blue', hex: '#3b6fb6', token: 'var(--actor-blue)' },
@@ -981,6 +983,16 @@ export function parseAuthResultsSummary(rawHeaders = '') {
 /**
  * Formats a quoted reply / forward block and inserts per-identity signature above or below quote.
  */
+/** The text as a message can carry it. What does not fit is named in the text, so that nobody misses it unknowingly. */
+export function quotable(text) {
+  const size = (part) => new TextEncoder().encode(JSON.stringify(part)).length;
+  if (size(text) <= MAX_QUOTED_BYTES) return text;
+  let end = MAX_QUOTED_BYTES;
+  while (size(text.slice(0, end)) > MAX_QUOTED_BYTES) end = Math.floor(end * 0.9);
+  const lineEnd = text.lastIndexOf('\n', end);
+  return `${text.slice(0, lineEnd > end / 2 ? lineEnd : end)}\n[The email is longer. The rest is missing here.]`;
+}
+
 export function composeBodyWithSignatureAndQuote({
   replyMode = 'new',
   originalMessage = null,
@@ -997,7 +1009,7 @@ export function composeBodyWithSignatureAndQuote({
 
   const fromLabel = formatAddress(originalMessage.from);
   const dateLabel = originalMessage.dateMs ? new Date(originalMessage.dateMs).toLocaleString() : '';
-  const origText = String(originalMessage.textBody || '');
+  const origText = quotable(String(originalMessage.textBody || ''));
 
   let quoteBlock = '';
   if (replyMode === 'forward') {

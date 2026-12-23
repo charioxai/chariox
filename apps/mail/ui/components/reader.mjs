@@ -401,18 +401,6 @@ export function createReaderView({
         }
         bodyWrap.append(linksBar);
       }
-
-      if (msg.nextHtmlOffset != null && msg.sanitizedHtmlTotalBytes > 0) {
-        const htmlMoreWrap = document.createElement('div');
-        htmlMoreWrap.style.marginTop = '10px';
-        const htmlMoreBtn = document.createElement('button');
-        htmlMoreBtn.type = 'button';
-        htmlMoreBtn.className = 'btn-secondary';
-        htmlMoreBtn.textContent = `Load remaining HTML (${formatBytes(Math.max(0, msg.sanitizedHtmlTotalBytes - msg.nextHtmlOffset))} remaining)`;
-        htmlMoreBtn.addEventListener('click', () => callbacks.onLoadMoreHtml?.(msg.id, msg.nextHtmlOffset));
-        htmlMoreWrap.append(htmlMoreBtn);
-        bodyWrap.append(htmlMoreWrap);
-      }
     } else {
       const pre = document.createElement('pre');
       pre.className = `reader-plain-body${fixedWidth ? ' fixed-width' : ''}`;
@@ -438,17 +426,22 @@ export function createReaderView({
       bodyWrap.append(pre);
     }
 
-    // Truncated plain-text body continuation button (RD-15)
-    if (msg.nextBodyOffset != null && msg.textBodyTotalBytes > 0) {
-      const moreWrap = document.createElement('div');
-      moreWrap.style.marginTop = '12px';
+    // The rest of a long email (RD-15). An HTML email shows only its HTML, so only that counts.
+    const missing = hasHtml && formatMode === 'html'
+      ? (msg.nextHtmlOffset != null ? msg.sanitizedHtmlTotalBytes - msg.nextHtmlOffset : 0)
+      : (msg.nextBodyOffset != null ? msg.textBodyTotalBytes - msg.nextBodyOffset : 0);
+    if (missing > 0) {
       const moreBtn = document.createElement('button');
       moreBtn.type = 'button';
-      moreBtn.className = 'btn-secondary';
-      moreBtn.textContent = `Download full message (${formatBytes(msg.textBodyTotalBytes - msg.nextBodyOffset)} remaining)`;
-      moreBtn.addEventListener('click', () => callbacks.onLoadMoreBody(msg.id, msg.nextBodyOffset));
-      moreWrap.append(moreBtn);
-      bodyWrap.append(moreWrap);
+      moreBtn.className = 'btn-secondary reader-more';
+      moreBtn.textContent = `Show the whole email (${formatBytes(missing)} more)`;
+      moreBtn.addEventListener('click', async () => {
+        moreBtn.disabled = true;
+        await callbacks.onLoadRest(msg.id);
+        // Still here when nothing came: then it can be pressed again.
+        moreBtn.disabled = false;
+      });
+      bodyWrap.append(moreBtn);
     }
 
     card.append(bodyWrap);

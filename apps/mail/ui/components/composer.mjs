@@ -20,6 +20,7 @@ import {
   getOutboxActionsForRow,
   isEmailAddress,
   normalizeSenderEmail,
+  quotable,
   readAddresses,
   stageAttachmentChunks,
 } from './utils.mjs';
@@ -892,7 +893,7 @@ export function createComposerController({
 
       if (mode === 'forward' || mode === 'edit_as_new') takeFilesOf(message);
       const body = mode === 'edit_as_new'
-        ? (message.textBody || '')
+        ? quotable(message.textBody || '')
         : composeBodyWithSignatureAndQuote({
             replyMode: mode === 'forward' ? 'forward' : 'reply',
             originalMessage: message,

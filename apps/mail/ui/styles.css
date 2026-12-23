@@ -1427,6 +1427,7 @@ input[type="checkbox"]:checked {
   font-size: calc(var(--text-sm) * var(--mail-font-scale));
 }
 
+.reader-more { margin-top: var(--space-3); }
 .reader-attachments {
   display: flex;
   flex-wrap: wrap;

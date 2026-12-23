@@ -22,7 +22,9 @@ import { saveReceivedFile } from './components/received-files.mjs';
 import { createReaderView } from './components/reader.mjs';
 import { createSettingsController } from './components/settings.mjs';
 import { createTriageDrawerView } from './components/triage-drawer.mjs';
+import { fetchRest, hasRest } from './components/whole-message.mjs';
 import {
+  MAX_QUOTED_BYTES,
   applyFlagPatchToSelection,
   createRemoteImagePolicy,
   describeAccountError,
@@ -539,6 +541,24 @@ async function openLink(link) {
   }
 }
 
+/** Reply, forward and edit as new: with everyone the email went to and all of its text that fits a message. */
+async function answer(mode, message) {
+  if (!message) return;
+  if (hasRest(message, ['to', 'cc']) || hasRest(message, ['text'], MAX_QUOTED_BYTES)) {
+    setStatus('Loading the whole email…');
+    try {
+      await fetchRest(callBackend, message, ['to', 'cc']);
+      await fetchRest(callBackend, message, ['text'], MAX_QUOTED_BYTES);
+    } catch (err) {
+      showToast(`The whole email could not be loaded, so nothing was opened. ${err?.message || ''}`.trim());
+      return;
+    } finally {
+      setStatus('');
+    }
+  }
+  composer.open(state, { mode, message });
+}
+
 const reader = createReaderView({
   emptyEl: el('reader-empty'),
   shellEl: el('reader-shell'),
@@ -598,39 +618,18 @@ const reader = createReaderView({
     async onShowLinkAddress(link) {
       if (await ask({ title: 'Link address', text: link.shown, confirmLabel: 'Open link' })) await openLink(link);
     },
-    async onLoadMoreHtml(messageId, nextHtmlOffset) {
-      setStatus('Loading full HTML…');
+    async onLoadRest(messageId) {
+      const message = state.selectedThreadMessages.find((m) => m.id === messageId);
+      if (!message) return;
+      setStatus('Loading the whole email…');
       try {
-        const res = await callBackend('mail_read', { messageId, htmlOffset: nextHtmlOffset });
-        const chunk = res.messages?.[0];
-        if (chunk) {
-          const target = state.selectedThreadMessages.find((m) => m.id === messageId);
-          if (target) {
-            target.sanitizedHtmlExcerpt = (target.sanitizedHtmlExcerpt || '') + (chunk.sanitizedHtmlExcerpt || '');
-            target.nextHtmlOffset = chunk.nextHtmlOffset ?? null;
-            target.sanitizedHtmlTruncated = Boolean(chunk.nextHtmlOffset != null);
-          }
-          reader.render(state);
-        }
+        await fetchRest(callBackend, message, ['text', 'html']);
       } catch (err) {
-        showToast(err?.message || 'Failed loading remaining HTML');
+        showToast(`The rest of this email was not loaded. ${err?.message || ''}`.trim());
       } finally {
         setStatus('');
-      }
-    },
-    async onLoadMoreBody(messageId, nextBodyOffset) {
-      setStatus('Loading full message…');
-      const res = await callBackend('mail_read', { messageId, bodyOffset: nextBodyOffset });
-      const chunk = res.messages?.[0];
-      if (chunk) {
-        const target = state.selectedThreadMessages.find((m) => m.id === messageId);
-        if (target) {
-          target.textBody = (target.textBody || '') + (chunk.textBody || '');
-          target.nextBodyOffset = chunk.nextBodyOffset;
-        }
         reader.render(state);
       }
-      setStatus('');
     },
     async onSaveFile(messageId, file) {
       setStatus(`Saving ${file.filename}…`);
@@ -669,10 +668,10 @@ const reader = createReaderView({
     async onReaderAction(action) {
       const msg = state.selectedMessage;
       if (!msg) return;
-      if (action === 'reply') composer.open(state, { mode: 'reply', message: msg });
-      else if (action === 'reply_all') composer.open(state, { mode: 'reply_all', message: msg });
-      else if (action === 'forward') composer.open(state, { mode: 'forward', message: msg });
-      else if (action === 'edit_as_new') composer.open(state, { mode: 'edit_as_new', message: msg });
+      if (action === 'reply') await answer('reply', msg);
+      else if (action === 'reply_all') await answer('reply_all', msg);
+      else if (action === 'forward') await answer('forward', msg);
+      else if (action === 'edit_as_new') await answer('edit_as_new', msg);
       else if (action === 'archive') await runArchive([msg.id]);
       else if (action === 'delete') await runDelete([msg.id]);
       else if (action === 'delete_permanent') promptPermanentDelete([msg.id]);
@@ -1090,24 +1089,9 @@ async function openConversation(msg) {
     const clicked = msgs.find((m) => m.id === msg.id);
     const selected = isThread ? newest : (clicked || newest);
 
-    // Fetch remaining HTML chunks for the active message up to 512 KiB so newsletters never cut off.
-    let htmlChunksFetched = 0;
-    while (
-      selected.nextHtmlOffset != null &&
-      htmlChunksFetched < 16 &&
-      (selected.sanitizedHtmlExcerpt || '').length < 512 * 1024
-    ) {
-      const more = await callBackend('mail_read', {
-        messageId: selected.id,
-        htmlOffset: selected.nextHtmlOffset,
-      });
-      const chunk = more.messages?.[0];
-      if (!chunk || !chunk.sanitizedHtmlExcerpt) break;
-      selected.sanitizedHtmlExcerpt = (selected.sanitizedHtmlExcerpt || '') + chunk.sanitizedHtmlExcerpt;
-      selected.nextHtmlOffset = chunk.nextHtmlOffset ?? null;
-      selected.sanitizedHtmlTruncated = Boolean(chunk.nextHtmlOffset != null);
-      htmlChunksFetched += 1;
-    }
+    // Everyone it went to, all its files, and enough of the text that a newsletter is never cut off.
+    await fetchRest(callBackend, selected, ['to', 'cc', 'files']);
+    await fetchRest(callBackend, selected, [selected.sanitizedHtmlExcerpt ? 'html' : 'text'], 512 * 1024);
 
     // The person has pressed another mail since.
     if (turn !== openingTurn) return;
@@ -1379,13 +1363,13 @@ document.addEventListener('keydown', (event) => {
       break;
     }
     case 'reply':
-      if (state.selectedMessage) composer.open(state, { mode: 'reply', message: state.selectedMessage });
+      void answer('reply', state.selectedMessage);
       break;
     case 'reply_all':
-      if (state.selectedMessage) composer.open(state, { mode: 'reply_all', message: state.selectedMessage });
+      void answer('reply_all', state.selectedMessage);
       break;
     case 'forward':
-      if (state.selectedMessage) composer.open(state, { mode: 'forward', message: state.selectedMessage });
+      void answer('forward', state.selectedMessage);
       break;
     case 'compose':
       composer.open(state, { mode: 'new' });
