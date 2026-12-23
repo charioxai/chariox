@@ -898,6 +898,8 @@ impl KernelRuntimeState {
                 &prepared,
                 awaiting_vault || prepared.prompt.launch_wait().is_some(),
             )?;
+            // Until this submission ends, a Resume of the goal it starts must wait for it.
+            let _first_message = self.owned.goal_first_messages.send(prepared.prompt.id());
             self.owned.admit_goal_prompt(&mut prepared, goal_waits)?;
             let delegated_parent = self.delegated_prompt_parent()?;
             // Boxed: keeps the outer submission future small on deep call stacks.

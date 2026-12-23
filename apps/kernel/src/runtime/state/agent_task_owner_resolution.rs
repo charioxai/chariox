@@ -53,6 +53,10 @@ impl KernelRuntimeState {
             return Err(error);
         }
         if resume && task.goal.is_some() {
+            if let Err(error) = self.owned.ensure_goal_first_message_arrived(task) {
+                self.record_agent_task_owner_failure(task, &error);
+                return Err(error);
+            }
             if let Ok(session) = self.owned.session_store.get_session(&task.room_id) {
                 if self
                     .owned

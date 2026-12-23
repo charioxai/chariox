@@ -485,6 +485,8 @@ struct KernelRuntimeOwnedState {
         crate::runtime::computer_input_execution::ComputerInputExecutionStore,
     /// Row 1477: transient per-task retry counter for retryable provider errors on `/goal` continuation turns.
     goal_continuation_retries: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    /// Row 1649: goals whose first message is still on its way to an agent that is starting.
+    goal_first_messages: agent_goal_runtime::GoalFirstMessages,
     /// Row 1477: base backoff in milliseconds for `/goal` continuation retries (2s -> 4s -> 8s; overridable in tests).
     goal_continuation_retry_base_ms: Arc<AtomicU64>,
     /// Row 1477: upper bound in milliseconds a turn may remain in `Settling` with no in-flight runtime tools before forced settlement.
@@ -1590,6 +1592,7 @@ impl KernelRuntimeState {
                 goal_continuation_retries: Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::new(),
                 )),
+                goal_first_messages: Default::default(),
                 goal_continuation_retry_base_ms: Arc::new(AtomicU64::new(
                     agent_goal_runtime::DEFAULT_GOAL_CONTINUATION_RETRY_BASE_MS,
                 )),

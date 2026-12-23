@@ -110,6 +110,39 @@ pub(super) fn goal_resume_has_unsettled_turn(
     })
 }
 
+/// Row 1649: the first messages of goals that are admitted but not yet active or queued, by prompt
+/// id. The agent of such a goal is still starting, so its turn shows nowhere else.
+#[derive(Clone, Default)]
+pub(super) struct GoalFirstMessages(Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+
+impl GoalFirstMessages {
+    fn ids(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks the message as on its way until the returned value is dropped.
+    pub(super) fn send(&self, prompt_id: &str) -> GoalFirstMessage {
+        self.ids().insert(prompt_id.to_string());
+        GoalFirstMessage {
+            messages: self.clone(),
+            prompt_id: prompt_id.to_string(),
+        }
+    }
+}
+
+pub(super) struct GoalFirstMessage {
+    messages: GoalFirstMessages,
+    prompt_id: String,
+}
+
+impl Drop for GoalFirstMessage {
+    fn drop(&mut self) {
+        self.messages.ids().remove(&self.prompt_id);
+    }
+}
+
 /// What the end of a completion check's service bound did to its task.
 pub(super) enum CheckExpiry {
     Retried,
@@ -327,6 +360,24 @@ impl KernelRuntimeOwnedState {
                 minutes,
                 now: crate::session::unix_epoch_ms(),
             })?;
+        Ok(())
+    }
+
+    /// Row 1649: a Resume before the goal's first message arrived would send the work twice. Ask
+    /// this before looking for an active turn: the message turns active before it leaves this set.
+    pub(super) fn ensure_goal_first_message_arrived(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<(), DaemonError> {
+        if task.goal.as_ref().is_some_and(|goal| {
+            self.goal_first_messages
+                .ids()
+                .contains(&goal.original_prompt_id)
+        }) {
+            return Err(ledger::error(
+                "the agent is still starting. Wait until it has started, then press Resume again",
+            ));
+        }
         Ok(())
     }
 
@@ -1119,6 +1170,7 @@ impl KernelRuntimeState {
                 "answer the pending native approval before resuming this goal",
             ));
         }
+        self.owned.ensure_goal_first_message_arrived(task)?;
         if goal_resume_has_unsettled_turn(
             task,
             self.owned
