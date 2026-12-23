@@ -87,6 +87,7 @@ async fn cold_restart_preserves_effort_after_variantless_provider_launch_without
                 structured_endpoint: None,
                 provider_session_id: None,
                 native_tui: false,
+                native_server_password: None,
                 native_checkpoint_binding: None,
             },
         );
@@ -492,6 +493,7 @@ fn detached_launch_and_local_provider_request_preserve_agent_effort() {
             structured_endpoint: None,
             provider_session_id: None,
             native_tui: false,
+            native_server_password: None,
             native_checkpoint_binding: None,
         },
     );

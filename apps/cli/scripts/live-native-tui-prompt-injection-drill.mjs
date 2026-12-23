@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { setTimeout as sleep } from "node:timers/promises"
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from "./lib/drill-artifacts.mjs"
+import { runOpenCodeMessage } from "./lib/native-tui-opencode-client.mjs"
 
 import { LocalIpcClient } from "../dist/ipc.js"
 import {
@@ -203,43 +204,6 @@ async function assertNativeTuiDidNotShowHiddenInstructions(logFile) {
   }
 }
 
-async function runNativeOpenCodePrompt(proxyUrl, providerSessionId, worktree, prompt) {
-  const executable = process.env.CHARIOX_OPENCODE_BIN?.trim() || "opencode"
-  await new Promise((resolve, reject) => {
-    const child = spawn(executable, [
-      "run",
-      "--attach",
-      proxyUrl,
-      "--session",
-      providerSessionId,
-      "--dir",
-      worktree,
-      prompt,
-    ], {
-      cwd: worktree,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    let stdout = ""
-    let stderr = ""
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM")
-      reject(new Error(`opencode native prompt timed out\n${stdout}\n${stderr}`))
-    }, 240_000)
-    child.stdout?.on("data", (chunk) => { stdout += chunk.toString("utf8") })
-    child.stderr?.on("data", (chunk) => { stderr += chunk.toString("utf8") })
-    child.once("error", (error) => {
-      clearTimeout(timer)
-      reject(error)
-    })
-    child.once("exit", (code, signal) => {
-      clearTimeout(timer)
-      if (code === 0) resolve()
-      else reject(new Error(`opencode run --attach exited with ${signal ?? code}\n${stdout}\n${stderr}`))
-    })
-  })
-}
-
 async function runProvider(provider, options) {
   const root = path.join("/tmp", `arb-native-injection-${provider}-${process.pid}-${Date.now()}`)
   const kernelPort = await makePort()
@@ -342,7 +306,7 @@ async function runProvider(provider, options) {
     const agent = await waitForNamedAgent(client, sessionId, alias)
 
     if (provider === "opencode") {
-      await runNativeOpenCodePrompt(proxyUrl, providerSessionId, worktree, `Reply with exactly ${outputMarker} and nothing else.`)
+      await runOpenCodeMessage({ proxyUrl, providerSessionId, worktree, prompt: `Reply with exactly ${outputMarker} and nothing else.` })
     } else if (provider === "claude") {
       await client.send(submitPromptRequest(
         sessionId,

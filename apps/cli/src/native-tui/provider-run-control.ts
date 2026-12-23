@@ -10,6 +10,7 @@ export type NativeProviderRunBinding = {
   structuredEndpoint?: string | null
   providerSessionId?: string | null
   nativeTui?: boolean | null
+  serverPassword?: string
 }
 
 export async function requestNativeProviderRunLaunch(
@@ -27,6 +28,7 @@ export async function requestNativeProviderRunLaunch(
   const nativeBinding = {
     ...(options.native?.structuredEndpoint !== undefined ? { structuredEndpoint: options.native.structuredEndpoint } : {}),
     ...(options.native?.providerSessionId !== undefined ? { providerSessionId: options.native.providerSessionId } : {}),
+    ...(options.native?.serverPassword !== undefined ? { serverPassword: options.native.serverPassword } : {}),
     nativeTui: true,
   }
   const response = await client.send<Record<string, unknown>>(

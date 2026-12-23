@@ -150,6 +150,7 @@ async fn launch_stub_provider(socket: &mut Socket, room: &Room) {
             provider_session_id: None,
             native_checkpoint_binding: None,
             native_tui: false,
+            native_server_password: None,
         }),
     )
     .await;

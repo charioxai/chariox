@@ -43,6 +43,7 @@ fn urgent_queue_heads_start_before_older_default_heads_inner() {
                 structured_endpoint: None,
                 provider_session_id: None,
                 native_tui: false,
+                native_server_password: None,
                 native_checkpoint_binding: None,
             },
         ))
@@ -213,6 +214,7 @@ fn a_queue_that_opens_starts_its_waiting_head_inner() {
                 structured_endpoint: None,
                 provider_session_id: None,
                 native_tui: false,
+                native_server_password: None,
                 native_checkpoint_binding: None,
             },
         ))

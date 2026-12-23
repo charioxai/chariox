@@ -9,29 +9,24 @@ import { startOpenCodeProxy } from "./opencode-proxy.js"
 
 // MP-08/MP-10/MP-11: current official permission replies must resolve the
 // exact kernel interaction rather than approving only the upstream provider.
-for (const [reply, choice] of [["once", "allow_once"], ["always", "allow_session"], ["reject", "deny"]]) {
-  test(`MP-11 current OpenCode reply ${reply} preserves ${choice}`, () => {
-    assert.equal(openCodeNativePermissionChoice({ reply }), choice)
+for (const [decision, choice] of [["once", "allow_once"], ["always", "allow_session"], ["reject", "deny"]]) {
+  test(`MP-11 current OpenCode decision ${decision} preserves ${choice}`, () => {
+    assert.equal(openCodeNativePermissionChoice({ decision }), choice)
   })
 }
 
 test("MP-11 unknown OpenCode permission choices fail closed", () => {
-  assert.equal(openCodeNativePermissionChoice({ reply: "not-a-decision" }), null)
+  assert.equal(openCodeNativePermissionChoice({ decision: "not-a-decision" }), null)
   assert.equal(openCodeNativePermissionChoice({}), null)
 })
 
 for (const [route, body, expectedStatus, choice] of [
-  ["/permission/per-current/reply", { reply: "once" }, 204, "allow_once"],
-  ["/permission/per-current/reply", { reply: "always" }, 204, "allow_session"],
-  ["/permission/per-current/reply", { reply: "reject" }, 204, "deny"],
-  ["/permission/per-old/reply", { reply: "once" }, 409, null],
-  ["/permission/per-current/reply", { reply: "unknown" }, 400, null],
-  ["/session/provider-session/permissions/per-current", { response: "reject" }, 204, "deny"],
-  ["/session/provider-session/permissions/per-old", { response: "once" }, 409, null],
-  ["/session/another-session/permissions/per-current", { response: "once" }, 409, null],
-  ["/api/session/provider-session/permission/per-current/reply", { reply: "reject" }, 204, "deny"],
-  ["/api/session/provider-session/permission/per-old/reply", { reply: "once" }, 409, null],
-  ["/api/session/another-session/permission/per-current/reply", { reply: "once" }, 409, null],
+  ["/api/session/provider-session/permission/per-current/reply", { decision: "once" }, 204, "allow_once"],
+  ["/api/session/provider-session/permission/per-current/reply", { decision: "always" }, 204, "allow_session"],
+  ["/api/session/provider-session/permission/per-current/reply", { decision: "reject" }, 204, "deny"],
+  ["/api/session/provider-session/permission/per-current/reply", { decision: "unknown" }, 400, null],
+  ["/api/session/provider-session/permission/per-old/reply", { decision: "once" }, 409, null],
+  ["/api/session/another-session/permission/per-current/reply", { decision: "once" }, 409, null],
 ] as const) {
   test(`MP-08/MP-10/MP-11 ${route} ${JSON.stringify(body)} resolves only its matching interaction`, async (t) => {
     let upstreamReplies = 0
@@ -65,7 +60,7 @@ for (const [route, body, expectedStatus, choice] of [
       },
     } as unknown as LocalIpcClient
     const proxy = await startOpenCodeProxy({
-      upstreamBaseUrl: `http://127.0.0.1:${address.port}`, client,
+      upstreamBaseUrl: `http://127.0.0.1:${address.port}`, password: "made-up", client,
       sessionId: "home-session", attachmentId: "attachment-1", agentId: "agent-1",
       inlineLocalAttachments: true, debug: () => {},
     })
@@ -79,7 +74,7 @@ for (const [route, body, expectedStatus, choice] of [
     const proxyAddress = proxy.server.address()
     assert(proxyAddress && typeof proxyAddress !== "string")
     const response = await fetch(`http://127.0.0.1:${proxyAddress.port}${route}`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      method: "POST", headers: { "content-type": "application/json", authorization: `Basic ${Buffer.from("opencode:made-up").toString("base64")}` }, body: JSON.stringify(body),
     })
     await response.arrayBuffer()
     assert.equal(response.status, expectedStatus)

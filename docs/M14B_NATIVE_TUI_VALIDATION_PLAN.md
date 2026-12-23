@@ -55,8 +55,8 @@ path is in progress. Native launchers accept `--machine`/`--kernel-ref` and
 move the native TUI agent onto a worker lease before launching the provider run.
 MP-08 / MP-10 update: Codex now always launches through the kernel-managed
 provider adapter, in local and remote placement; `--server-in-kernel` is a
-compatibility flag. OpenCode still requires `--server-in-kernel` for remote
-placement, and Claude requires `--remote-rendered`, so provider execution is
+compatibility flag. OpenCode's server is always started by the kernel that runs
+the agent, and Claude requires `--remote-rendered`, so provider execution is
 worker-owned rather than handed a local provider endpoint. Native Codex MCP
 discovery/invocation through the entry point and proxy has a credential-free
 fixture regression in `apps/cli/src/native-tui/codex-launch.test.ts`; it does

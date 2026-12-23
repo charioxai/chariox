@@ -464,6 +464,7 @@ impl KernelRuntimeState {
                 structured_endpoint: None,
                 provider_session_id: terminal.provider_session_id.clone(),
                 native_tui: true,
+                native_server_password: None,
                 native_checkpoint_binding: None,
             };
             let response = self

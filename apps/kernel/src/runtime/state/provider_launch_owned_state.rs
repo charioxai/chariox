@@ -20,7 +20,8 @@ impl KernelRuntimeOwnedState {
         }
         if request.native_tui {
             launch_request = launch_request
-                .with_client_interface(crate::provider::ProviderClientInterface::NativeTui);
+                .with_client_interface(crate::provider::ProviderClientInterface::NativeTui)
+                .with_native_server_password(request.native_server_password);
         }
         if let Some(provider_session_id) = request.provider_session_id {
             let resume_state = crate::provider::ProviderResumeState::from_external_provider_session(

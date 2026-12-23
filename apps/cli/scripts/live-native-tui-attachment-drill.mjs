@@ -8,6 +8,7 @@ import { promisify } from "node:util"
 import { setTimeout as sleep } from "node:timers/promises"
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from "./lib/drill-artifacts.mjs"
 import { historyOutlineText } from "./lib/drill-history-outline.mjs"
+import { runOpenCodeMessage } from "./lib/native-tui-opencode-client.mjs"
 
 import WebSocket from "ws"
 
@@ -207,44 +208,6 @@ async function codexRpc(proxyUrl, messages, timeoutMs = 30_000) {
   })
 }
 
-async function runNativeOpenCodePromptWithFile(proxyUrl, providerSessionId, worktree, filePath, prompt) {
-  const executable = process.env.CHARIOX_OPENCODE_BIN?.trim() || "opencode"
-  await new Promise((resolve, reject) => {
-    const child = spawn(executable, [
-      "run",
-      "--attach",
-      proxyUrl,
-      "--session",
-      providerSessionId,
-      "--dir",
-      worktree,
-      prompt,
-      `--file=${filePath}`,
-    ], {
-      cwd: worktree,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    let stdout = ""
-    let stderr = ""
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM")
-      reject(new Error(`opencode attachment prompt timed out\n${stdout}\n${stderr}`))
-    }, 240_000)
-    child.stdout?.on("data", (chunk) => { stdout += chunk.toString("utf8") })
-    child.stderr?.on("data", (chunk) => { stderr += chunk.toString("utf8") })
-    child.once("error", (error) => {
-      clearTimeout(timer)
-      reject(error)
-    })
-    child.once("exit", (code, signal) => {
-      clearTimeout(timer)
-      if (code === 0) resolve()
-      else reject(new Error(`opencode run --file exited with ${signal ?? code}\n${stdout}\n${stderr}`))
-    })
-  })
-}
-
 async function runProvider(provider, options) {
   const root = path.join("/tmp", `arb-native-attachment-${provider}-${process.pid}-${Date.now()}`)
   const kernelPort = makePort()
@@ -354,13 +317,13 @@ async function runProvider(provider, options) {
       const turnResponse = responses.find((response) => response.id === 2)
       if (!turnResponse || turnResponse.error) throw new Error(`codex native attachment turn failed: ${JSON.stringify(turnResponse)}`)
     } else if (provider === "opencode") {
-      await runNativeOpenCodePromptWithFile(
+      await runOpenCodeMessage({
         proxyUrl,
         providerSessionId,
         worktree,
-        textPath,
-        `Reply with exactly ${nativeMarker} and nothing else.`,
-      )
+        file: textPath,
+        prompt: `Reply with exactly ${nativeMarker} and nothing else.`,
+      })
     } else if (provider === "claude") {
       await screenStuff(claudeScreen, `@${imagePath} Reply with exactly ${nativeMarker} and nothing else.`)
       await sleep(250)

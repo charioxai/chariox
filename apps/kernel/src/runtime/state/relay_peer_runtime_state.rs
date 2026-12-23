@@ -561,6 +561,7 @@ impl KernelRuntimeState {
         model: &str,
         variant: Option<String>,
         structured_endpoint: Option<String>,
+        native_server_password: Option<crate::provider::NativeServerPassword>,
         provider_session_id: Option<String>,
         required_mcps: Vec<RequiredRemoteMcp>,
         remote_extension_manifest: crate::extension::RemoteExtensionManifest,
@@ -588,7 +589,8 @@ impl KernelRuntimeState {
                     remote_extension_manifest,
                 )
             })
-            .await?;
+            .await?
+            .with_native_server_password(native_server_password);
         self.launch_provider_for_remote_lease_detached(launch_request)
             .await
     }

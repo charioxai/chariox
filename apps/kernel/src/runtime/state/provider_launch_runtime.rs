@@ -369,6 +369,7 @@ impl KernelRuntimeState {
                     model: request.model.clone(),
                     variant,
                     structured_endpoint: request.structured_endpoint.clone(),
+                    native_server_password: request.native_server_password.clone(),
                     provider_session_id: request.provider_session_id.clone(),
                     required_mcps,
                     remote_extension_manifest: manifest,

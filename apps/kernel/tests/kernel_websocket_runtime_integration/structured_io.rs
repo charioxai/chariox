@@ -84,6 +84,7 @@ fn kernel_websocket_state_and_cancel_ack_while_structured_provider_io_is_slow() 
                 provider_session_id: None,
                 native_checkpoint_binding: None,
                 native_tui: false,
+                native_server_password: None,
             }),
         )
         .await;
@@ -134,6 +135,7 @@ fn kernel_websocket_state_and_cancel_ack_while_structured_provider_io_is_slow() 
                 provider_session_id: None,
                 native_checkpoint_binding: None,
                 native_tui: false,
+                native_server_password: None,
             }),
         )
         .await;

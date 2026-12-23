@@ -140,6 +140,7 @@ test("opencode-proxy rejects protocol-relative cross-origin request URLs before 
 
   const proxy = await startOpenCodeProxy({
     upstreamBaseUrl: "http://127.0.0.1:43991",
+    password: "made-up",
     client: {} as LocalIpcClient,
     sessionId: "sess-1",
     attachmentId: "att-1",
@@ -152,7 +153,7 @@ test("opencode-proxy rejects protocol-relative cross-origin request URLs before 
     assert.ok(addr && typeof addr !== "string")
     const rawResponse = await new Promise<string>((resolve, reject) => {
       const sock = createConnection({ host: "127.0.0.1", port: addr.port }, () => {
-        sock.write("GET //attacker.example/steal HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        sock.write(`GET //attacker.example/steal HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic ${btoa("opencode:made-up")}\r\nConnection: close\r\n\r\n`)
       })
       let data = ""
       sock.setEncoding("utf8")

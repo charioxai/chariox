@@ -583,10 +583,7 @@ export function nativeProviderLaunchArgs(provider, options = {}) {
     ]
   }
   if (provider === "opencode") {
-    return [
-      ...(options.providerModels?.opencode ? ["--model", options.providerModels.opencode] : []),
-      "--server-in-kernel",
-    ]
+    return options.providerModels?.opencode ? ["--model", options.providerModels.opencode] : []
   }
   if (provider === "claude" && options.providerModels?.claude) {
     return ["--model", options.providerModels.claude]

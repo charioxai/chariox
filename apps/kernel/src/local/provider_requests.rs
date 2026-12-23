@@ -63,7 +63,9 @@ pub(crate) fn launch_provider_request_from_local(
         launch_request = launch_request.with_structured_endpoint(endpoint);
     }
     if request.native_tui {
-        launch_request = launch_request.with_client_interface(ProviderClientInterface::NativeTui);
+        launch_request = launch_request
+            .with_client_interface(ProviderClientInterface::NativeTui)
+            .with_native_server_password(request.native_server_password);
     }
     if let Some(provider_session_id) = request.provider_session_id {
         let resume_state = crate::provider::ProviderResumeState::from_external_provider_session(
@@ -166,6 +168,7 @@ mod tests {
                 structured_endpoint: None,
                 provider_session_id: None,
                 native_tui: false,
+                native_server_password: None,
                 native_checkpoint_binding: None,
             },
         );

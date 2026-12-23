@@ -1,6 +1,6 @@
 {
-  "protocol_version": 1051,
-  "relay_peer_protocol_version": 469,
+  "protocol_version": 1052,
+  "relay_peer_protocol_version": 470,
   "inline": {
     "KernelTerminal": {
       "operation": {

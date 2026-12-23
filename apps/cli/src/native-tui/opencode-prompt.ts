@@ -4,80 +4,57 @@ import {
 } from "../cli-types.js"
 
 export type OpenCodePromptBody = {
-  parts?: unknown
+  id?: unknown
   text?: unknown
-  prompt?: unknown
+  files?: unknown
+}
+
+/** What the client sends when the person chooses a model: `{model: {providerID, id, variant?}}`. */
+export type OpenCodeModelBody = {
   model?: unknown
-  variant?: unknown
-  agent?: unknown
 }
 
 export type NativeProviderSelection = {
   model?: string
   variant?: string
-  agent?: string
 }
 
-function objectBody(body: unknown): OpenCodePromptBody | null {
+function objectBody(body: unknown): Record<string, unknown> | null {
   return body && typeof body === "object" && !Array.isArray(body)
-    ? body as OpenCodePromptBody
+    ? body as Record<string, unknown>
     : null
 }
 
 export function extractPromptText(body: OpenCodePromptBody): string {
-  const record = objectBody(body)
-  if (!record) return ""
-  const parts = Array.isArray(record.parts) ? record.parts : []
-  const textParts = parts.flatMap((part) => {
-    if (!part || typeof part !== "object") return []
-    const entry = part as Record<string, unknown>
-    return entry.type === "text" && typeof entry.text === "string" ? [entry.text] : []
-  })
-  if (textParts.length > 0) {
-    return textParts.join("\n")
-  }
-  if (typeof record.text === "string") return record.text
-  if (typeof record.prompt === "string") return record.prompt
-  return ""
+  const text = objectBody(body)?.text
+  return typeof text === "string" ? text : ""
 }
 
 export function extractPromptAttachments(body: OpenCodePromptBody): PromptAttachmentPart[] {
-  const record = objectBody(body)
-  if (!record) return []
-  const parts = Array.isArray(record.parts) ? record.parts : []
-  return parts.flatMap((part) => {
-    if (!part || typeof part !== "object") return []
-    const entry = part as Record<string, unknown>
-    if (entry.type !== "file" || typeof entry.url !== "string") return []
+  const files = objectBody(body)?.files
+  return (Array.isArray(files) ? files : []).flatMap((file) => {
+    const entry = objectBody(file)
+    if (!entry || typeof entry.uri !== "string") return []
     return [{
-      url: entry.url,
-      mime: typeof entry.mime === "string" ? entry.mime : "application/octet-stream",
-      filename: typeof entry.filename === "string" ? entry.filename : null,
+      url: entry.uri,
+      mime: attachmentMime(entry),
+      filename: typeof entry.name === "string" ? entry.name : null,
     }]
   })
 }
 
-export function extractOpenCodeSelection(body: OpenCodePromptBody): NativeProviderSelection | null {
-  const record = objectBody(body)
-  if (!record) return null
-  const selection: NativeProviderSelection = {}
-  if (record.model && typeof record.model === "object" && !Array.isArray(record.model)) {
-    const model = record.model as Record<string, unknown>
-    const providerId = typeof model.providerID === "string" ? model.providerID : null
-    const modelId = typeof model.modelID === "string" ? model.modelID : null
-    if (providerId && modelId) {
-      selection.model = `${providerId}/${modelId}`
-    }
-  } else if (typeof record.model === "string") {
-    selection.model = record.model
+function attachmentMime(file: Record<string, unknown>): string {
+  if (typeof file.mime === "string") return file.mime
+  return /^data:([^;,]+)/.exec(file.uri as string)?.[1] ?? "application/octet-stream"
+}
+
+export function extractOpenCodeSelection(body: OpenCodeModelBody): NativeProviderSelection | null {
+  const model = objectBody(objectBody(body)?.model)
+  if (!model || typeof model.providerID !== "string" || typeof model.id !== "string") return null
+  return {
+    model: `${model.providerID}/${model.id}`,
+    ...(typeof model.variant === "string" && model.variant.trim() ? { variant: model.variant } : {}),
   }
-  if (typeof record.variant === "string" && record.variant.trim()) {
-    selection.variant = record.variant
-  }
-  if (typeof record.agent === "string" && record.agent.trim()) {
-    selection.agent = record.agent
-  }
-  return selection.model || selection.variant || selection.agent ? selection : null
 }
 
 export function shouldApplyNativeSelection(
@@ -103,12 +80,4 @@ export function shouldApplyNativeSelection(
     return false
   }
   return true
-}
-
-export function compactSelection(selection: NativeProviderSelection): NativeProviderSelection {
-  return {
-    ...(selection.model ? { model: selection.model } : {}),
-    ...(selection.variant ? { variant: selection.variant } : {}),
-    ...(selection.agent ? { agent: selection.agent } : {}),
-  }
 }

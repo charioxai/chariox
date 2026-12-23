@@ -1,4 +1,5 @@
 import { sendWithRecoveredAttachment, type RemoteAttachmentRecovery } from "./remote-attachment-recovery.js"
+import { timingSafeEqual } from "node:crypto"
 import http, { type IncomingMessage, type ServerResponse } from "node:http"
 import { Readable } from "node:stream"
 
@@ -15,11 +16,10 @@ import {
 import {
   preparePromptAttachmentsForSubmit,
 } from "../prompt-attachment-transfer.js"
-import { hiddenInstructionsStart, redactHiddenInstructionsFromJson } from "./hidden-instructions.js"
+import { redactHiddenInstructions } from "./hidden-instructions.js"
 import {
   createHiddenInstructionRedactor,
   createSseHiddenInstructionRedactor,
-  proxyOpenCodeEventsForNativeTui,
   requestHeadersForFetch,
 } from "./opencode-event-stream.js"
 import {
@@ -27,11 +27,11 @@ import {
   resolveActiveOpenCodePermissionInteraction,
 } from "./opencode-permission.js"
 import {
-  compactSelection,
   extractOpenCodeSelection,
   extractPromptAttachments,
   extractPromptText,
   type NativeProviderSelection,
+  type OpenCodeModelBody,
   type OpenCodePromptBody,
   shouldApplyNativeSelection,
 } from "./opencode-prompt.js"
@@ -43,12 +43,16 @@ type OpenCodeProxyState = {
   providerRunId: string | null
   providerSessionId: string | null
   providerRunLocal: boolean
+  /** The model the person chose in the client; the next prompt takes it. */
+  chosenSelection: NativeProviderSelection | null
   lastNativeSelection: NativeProviderSelection | null
-  initialModel: string | null
+  initialModel: { providerID: string; id: string; variant?: string } | null
 }
 
 type OpenCodeProxyOptions = {
   upstreamBaseUrl: string
+  /** The server's password; the client shows it to this proxy as well. */
+  password: string
   client: LocalIpcClient
   sessionId: string
   attachmentId: string
@@ -68,10 +72,18 @@ export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise
     providerRunId: null,
     providerSessionId: null,
     providerRunLocal: true,
+    chosenSelection: null,
     lastNativeSelection: null,
     initialModel: null,
   }
+  const authorization = Buffer.from(`Basic ${Buffer.from(`opencode:${options.password}`).toString("base64")}`)
   const server = http.createServer((request, response) => {
+    // Everybody on this machine can reach the port; only the client this process started knows the password.
+    const shown = Buffer.from(request.headers.authorization ?? "")
+    if (shown.length !== authorization.length || !timingSafeEqual(shown, authorization)) {
+      sendJson(response, 401, { message: "Unauthorized" })
+      return
+    }
     handleProxyRequest(request, response, options, state).catch((error) => {
       options.debug("proxy_request_failed", { error: formatError(error) })
       const message = describeCliError(error)
@@ -79,7 +91,7 @@ export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise
         // OpenCode's toast prints the status line, so the reason goes there.
         response.writeHead(502, httpReasonPhrase(message), { "content-type": "application/json" })
       }
-      response.end(JSON.stringify({ error: message }))
+      response.end(JSON.stringify({ message }))
     })
   })
   await new Promise<void>((resolve, reject) => {
@@ -94,7 +106,7 @@ export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise
     server,
     bindProviderRun(run) {
       state.providerRunId = run.id
-      state.initialModel = run.model?.trim() || null
+      state.initialModel = openCodeModel(run)
       state.providerSessionId = run.provider_session_id ?? null
       state.providerRunLocal = run.session_id === options.sessionId
     },
@@ -124,157 +136,123 @@ async function handleProxyRequest(
   const path = request.url ?? "/"
   const target = resolveUpstreamTarget(path, options.upstreamBaseUrl)
   if (!target) {
-    response.writeHead(400, { "content-type": "application/json" })
-    response.end(JSON.stringify({ error: "Invalid proxy request URL" }))
+    sendJson(response, 400, { message: "Invalid proxy request URL" })
     return
   }
-  const isKernelRequest = request.headers["x-chariox-provider-client"] === "kernel"
-  options.debug("request", { method, path })
-  const promptMatch = method === "POST" ? path.match(/^\/session\/([^/]+)\/(?:message|prompt_async)(?:\?.*)?$/) : null
-  if (promptMatch && isKernelRequest) {
-    await proxyToOpenCode(request, response, target, options.debug, false)
+  options.debug("request", { method, path: target.pathname })
+  const session = target.pathname.match(/^\/api\/session\/([^/]+)(\/.*)?$/)
+  const route = session ? `${method} ${session[2] ?? ""}` : ""
+  const permissionReply = route.match(/^POST \/permission\/([^/]+)\/reply$/)
+  // These belong to the kernel, and only for the conversation of this agent.
+  if (session && (permissionReply || ["POST /prompt", "POST /model", "POST /agent", "POST /interrupt"].includes(route))
+    && session[1] !== state.providerSessionId) {
+    sendJson(response, 409, { message: "This OpenCode client belongs to another conversation." })
     return
   }
-  if (promptMatch) {
-    if (!state.providerRunId) {
-      response.writeHead(503, { "content-type": "application/json" })
-      response.end(JSON.stringify({ error: "OpenCode provider run is not bound yet" }))
-      return
-    }
-    const body = await readRequestJson<OpenCodePromptBody>(request)
-    options.debug(path.includes("/prompt_async") ? "prompt_async" : "message", body)
-    const prompt = extractPromptText(body)
-    const attachments = await preparePromptAttachmentsForSubmit(extractPromptAttachments(body), {
-      inlineLocalFiles: options.inlineLocalAttachments,
-    })
-    if (attachments.length > 0) {
-      options.debug("native_prompt_attachments_observed", {
-        path,
-        attachmentCount: attachments.length,
-      })
-    }
-    const selection = extractOpenCodeSelection(body)
-    if (selection) {
-      options.debug("selection_observed", selection)
-    }
-    const run = state.providerRunLocal
-      ? await getNativeProviderRun(options.client, state.providerRunId)
-      : null
-    if (selection && run && shouldApplyNativeSelection(selection, state.lastNativeSelection, run)) {
-      const updated = await updateProviderRunSelection(
-        options.client,
-        options.sessionId,
-        state.providerRunId,
-        selection,
-      )
-      options.debug("selection_applied", {
-        model: updated.model,
-        variant: updated.variant,
-      })
-    } else if (selection && run) {
-      options.debug("selection_ignored_as_stale", {
-        incoming: selection,
-        current: {
-          model: run.model,
-          variant: run.variant,
-        },
-      })
-    } else if (selection) {
-      options.debug("selection_observed_on_remote_run", {
-        model: selection.model,
-        variant: selection.variant,
-      })
-    }
-    if (selection?.model || selection?.variant) {
-      state.lastNativeSelection = compactSelection(selection)
-    }
-    await sendWithRecoveredAttachment(() => options.client.send<Record<string, unknown>>(
-      submitPromptRequest(options.sessionId, options.attachmentId, options.agentId, prompt, attachments),
-    ), options.recovery)
-    response.writeHead(204, { "content-length": "0" })
-    response.end()
+  if (route === "POST /prompt") {
+    await submitNativePrompt(request, response, options, state)
     return
   }
-
-  const abortMatch = method === "POST" ? path.match(/^\/session\/([^/]+)\/abort(?:\?.*)?$/) : null
-  if (abortMatch && !isKernelRequest) {
+  if (route === "POST /model") {
+    const selection = extractOpenCodeSelection(await readRequestJson<OpenCodeModelBody>(request))
+    if (selection) state.chosenSelection = selection
+    options.debug("selection_observed", selection)
+    sendEmpty(response)
+    return
+  }
+  if (route === "POST /agent") {
+    // The kernel sets OpenCode's agent from the mode of the Chariox agent.
+    await readRequestBuffer(request)
+    sendEmpty(response)
+    return
+  }
+  if (route === "POST /interrupt") {
+    await readRequestBuffer(request)
     await sendWithRecoveredAttachment(() => options.client.send<Record<string, unknown>>(
       cancelActivePromptRequest(options.sessionId, options.attachmentId),
     ), options.recovery)
-    response.writeHead(204, { "content-length": "0" })
-    response.end()
+    sendJson(response, 200, { interrupted: true })
     return
   }
-
-  const permissionReply = method === "POST" ? path.match(/^\/permission\/([^/?]+)\/reply(?:\?.*)?$/) : null
-  const legacyPermissionReply = method === "POST" ? path.match(/^\/session\/([^/?]+)\/permissions\/([^/?]+)(?:\?.*)?$/) : null
-  const v2PermissionReply = method === "POST" ? path.match(/^\/api\/session\/([^/?]+)\/permission\/([^/?]+)\/reply(?:\?.*)?$/) : null
-  const scopedPermissionReply = legacyPermissionReply ?? v2PermissionReply
-  if (!isKernelRequest && (permissionReply || scopedPermissionReply)) {
+  if (permissionReply) {
     // MP-11: provider replies cannot bypass kernel admission, resolve a newer
     // interaction, or turn a native Deny into the default approval choice.
-    if (scopedPermissionReply && scopedPermissionReply[1] !== state.providerSessionId) {
-      response.writeHead(409, { "content-type": "application/json" })
-      response.end(JSON.stringify({ error: "OpenCode permission response targets another provider session." }))
-      return
-    }
     const body = await readRequestJson<Record<string, unknown>>(request).catch(() => ({}))
     const choiceId = openCodeNativePermissionChoice(body)
     if (choiceId === null) {
-      response.writeHead(400, { "content-type": "application/json" })
-      response.end(JSON.stringify({ error: "Unknown OpenCode permission choice." }))
+      sendJson(response, 400, { message: "Unknown OpenCode permission choice." })
       return
     }
-    const requestId = permissionReply?.[1] ?? scopedPermissionReply![2]!
-    const resolved = await resolveActiveOpenCodePermissionInteraction(options.client, options.sessionId, options.agentId, choiceId, requestId)
+    const resolved = await resolveActiveOpenCodePermissionInteraction(options.client, options.sessionId, options.agentId, choiceId, permissionReply[1]!)
     if (!resolved) {
-      response.writeHead(409, { "content-type": "application/json" })
-      response.end(JSON.stringify({
-        error: "No active Chariox permission interaction is available for this OpenCode native TUI response.",
-      }))
+      sendJson(response, 409, { message: "This question is no longer open in Chariox." })
       return
     }
-    response.writeHead(204, { "content-length": "0" })
-    response.end()
+    sendEmpty(response)
     return
   }
+  await proxyToOpenCode(request, response, target, session && !session[2] && method === "GET" ? state.initialModel : null)
+}
 
-  if (!isKernelRequest && method === "GET" && target.pathname === "/event") {
-    await proxyOpenCodeEventsForNativeTui(request, response, options.upstreamBaseUrl, state, options.debug)
+async function submitNativePrompt(
+  request: IncomingMessage,
+  response: ServerResponse,
+  options: OpenCodeProxyOptions,
+  state: OpenCodeProxyState,
+): Promise<void> {
+  if (!state.providerRunId) {
+    sendJson(response, 503, { message: "OpenCode is not ready yet." })
     return
   }
-
-  await proxyToOpenCode(request, response, target, options.debug, !isKernelRequest, state.initialModel)
+  const body = await readRequestJson<OpenCodePromptBody>(request)
+  const text = extractPromptText(body)
+  const attachments = await preparePromptAttachmentsForSubmit(extractPromptAttachments(body), {
+    inlineLocalFiles: options.inlineLocalAttachments,
+  })
+  options.debug("prompt", { characters: text.length, attachments: attachments.length })
+  const selection = state.chosenSelection
+  const run = selection && state.providerRunLocal
+    ? await getNativeProviderRun(options.client, state.providerRunId)
+    : null
+  if (selection && run && shouldApplyNativeSelection(selection, state.lastNativeSelection, run)) {
+    const updated = await updateProviderRunSelection(
+      options.client,
+      options.sessionId,
+      state.providerRunId,
+      selection,
+    )
+    options.debug("selection_applied", { model: updated.model, variant: updated.variant })
+  }
+  if (selection) state.lastNativeSelection = selection
+  await sendWithRecoveredAttachment(() => options.client.send<Record<string, unknown>>(
+    submitPromptRequest(options.sessionId, options.attachmentId, options.agentId, text, attachments),
+  ), options.recovery)
+  sendJson(response, 200, {
+    data: {
+      id: typeof body.id === "string" ? body.id : "",
+      sessionID: state.providerSessionId,
+      time: { created: Date.now() },
+      type: "user",
+      payload: { text, files: [], agents: [] },
+    },
+  })
 }
 
 async function proxyToOpenCode(
   request: IncomingMessage,
   response: ServerResponse,
   target: URL,
-  debug: OpenCodeProxyDebug,
-  redactForNativeTui = false,
-  initialModel: string | null = null,
+  sessionModel: OpenCodeProxyState["initialModel"],
 ): Promise<void> {
   const method = request.method ?? "GET"
-  const headers = requestHeadersForFetch(request)
-  const init: RequestInit = {
-    method,
-    headers,
-  }
+  const init: RequestInit = { method, headers: requestHeadersForFetch(request) }
   if (method !== "GET" && method !== "HEAD") {
-    const body = await readRequestBuffer(request)
-    if (body.includes(hiddenInstructionsStart)) {
-      debug("hidden_instructions_forwarded", { method, path: request.url ?? "/" })
-    }
-    if (body.includes("\"system\"")) {
-      debug("system_context_forwarded", { method, path: request.url ?? "/" })
-    }
-    if (body.includes("\"type\":\"file\"") || body.includes("\"type\": \"file\"")) {
-      debug("attachments_forwarded", { method, path: request.url ?? "/" })
-    }
-    init.body = body as unknown as BodyInit
+    init.body = await readRequestBuffer(request) as unknown as BodyInit
   }
-  const upstream = await fetch(target, init)
+  // The client's end ends the upstream read as well: an event stream never ends by itself.
+  const ended = new AbortController()
+  response.once("close", () => ended.abort())
+  const upstream = await fetch(target, { ...init, signal: ended.signal })
 
   response.statusCode = upstream.status
   upstream.headers.forEach((value, key) => {
@@ -283,33 +261,47 @@ async function proxyToOpenCode(
       response.setHeader(key, value)
     }
   })
-  // MP-08 / MP-10 / MP-11: Official attach has no model flag. Seed its
-  // configuration from the admitted run so the first prompt cannot replace
-  // an explicit launch model with the provider's unrelated default.
-  if (redactForNativeTui && initialModel && method === "GET" && target.pathname === "/config" && upstream.ok) {
-    const parsedConfig = await upstream.json() as unknown
-    const config = parsedConfig && typeof parsedConfig === "object" && !Array.isArray(parsedConfig)
-      ? parsedConfig as Record<string, unknown>
-      : {}
-    response.end(JSON.stringify(redactHiddenInstructionsFromJson({ ...config, model: initialModel })))
+  // MP-08 / MP-10 / MP-11: a new conversation has no model yet. Name the one the
+  // agent was started with, so the client does not show and send OpenCode's default.
+  if (sessionModel && upstream.ok) {
+    const answer = await upstream.json() as { data?: Record<string, unknown> }
+    if (answer.data && !answer.data.model) answer.data.model = sessionModel
+    response.end(redactHiddenInstructions(JSON.stringify(answer)))
     return
   }
   if (!upstream.body) {
     response.end()
     return
   }
+  const events = upstream.headers.get("content-type")?.startsWith("text/event-stream")
   await new Promise<void>((resolve, reject) => {
-    const stream = Readable.fromWeb(upstream.body as never)
-    const readable = redactForNativeTui
-      ? stream.pipe(target.pathname === "/event"
-        ? createSseHiddenInstructionRedactor()
-        : createHiddenInstructionRedactor())
-      : stream
-    readable
-      .once("error", reject)
+    Readable.fromWeb(upstream.body as never)
+      .once("error", (error) => ended.signal.aborted ? resolve() : reject(error))
+      .pipe(events ? createSseHiddenInstructionRedactor() : createHiddenInstructionRedactor())
       .once("end", resolve)
       .pipe(response)
   })
+}
+
+function openCodeModel(run: RuntimeProviderRun): OpenCodeProxyState["initialModel"] {
+  const model = run.model?.trim() ?? ""
+  const slash = model.indexOf("/")
+  if (slash < 1 || slash === model.length - 1) return null
+  return {
+    providerID: model.slice(0, slash),
+    id: model.slice(slash + 1),
+    ...(run.variant?.trim() ? { variant: run.variant.trim() } : {}),
+  }
+}
+
+function sendJson(response: ServerResponse, status: number, body: unknown): void {
+  response.writeHead(status, { "content-type": "application/json" })
+  response.end(JSON.stringify(body))
+}
+
+function sendEmpty(response: ServerResponse): void {
+  response.writeHead(204)
+  response.end()
 }
 
 async function updateProviderRunSelection(

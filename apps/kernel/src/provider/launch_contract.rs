@@ -635,6 +635,9 @@ pub struct LaunchProviderRequest {
     /// resolving and running this Room's provider CLI without kernel-wide env mutation.
     #[serde(skip)]
     pub(crate) provider_cli_env: super::executable_resolution::ProviderCliEnvironment,
+    /// The password a terminal client chose for the server of this launch; never serialized here.
+    #[serde(skip)]
+    pub(crate) native_server_password: Option<super::NativeServerPassword>,
     #[serde(skip)]
     pub(crate) project_environment_revision: Option<String>,
     /// Host-side preparation HOME/PATH supplied by the kernel for an
@@ -871,6 +874,7 @@ impl LaunchProviderRequest {
             resolved_provider_account: None,
             provider_credential_env: super::ProviderCredentialEnvironment::default(),
             provider_cli_env: super::executable_resolution::ProviderCliEnvironment::default(),
+            native_server_password: None,
             project_environment_revision: None,
             preparation_environment: None,
             local_access_socket: None,
@@ -1103,6 +1107,14 @@ impl LaunchProviderRequest {
 
     pub fn with_structured_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.structured_endpoint = Some(endpoint.into());
+        self
+    }
+
+    pub(crate) fn with_native_server_password(
+        mut self,
+        password: Option<super::NativeServerPassword>,
+    ) -> Self {
+        self.native_server_password = password;
         self
     }
 

@@ -1,7 +1,7 @@
 import { formatNativeReopenHint } from "./exit-hint.js"
 import { createRemoteAttachmentRecovery } from "./remote-attachment-recovery.js"
 import { detachFromSessionRequest } from "../ipc-requests.js"
-import { signalNativeChild } from "./native-child-signals.js"
+import { randomBytes } from "node:crypto"
 import { appendFileSync } from "node:fs"
 import path from "node:path"
 import process from "node:process"
@@ -23,17 +23,12 @@ import {
   relayTokenFromEnvironment,
   parseNativeMode as parseMode,
   parseNativePermissions as parsePermissions,
-  reserveLocalPort as reservePort,
 } from "./launch-environment.js"
 import {
   getNativeProviderRun,
   requestNativeProviderRunLaunch,
 } from "./provider-run-control.js"
-import {
-  type OpenCodeServerProcess,
-  runOpenCodeAttach,
-  startOpenCodeServer,
-} from "./opencode-launcher.js"
+import { runOpenCodeClient } from "./opencode-launcher.js"
 import {
   startOpenCodeProxy,
   type OpenCodeNativeProxy,
@@ -73,7 +68,6 @@ type NativeOpenCodeOptions = {
   model: string
   mode: "build" | "plan"
   permissions: "required" | "yolo"
-  serverInKernel: boolean
   grantMcps: string[]
 }
 
@@ -94,7 +88,6 @@ export async function runOpenCodeNativeTui(args: string[]): Promise<void> {
     : undefined)
 
   let proxy: OpenCodeNativeProxy | null = null
-  let openCodeServer: OpenCodeServerProcess | null = null
   let endpointBridge: { close: () => Promise<void> } | null = null
   let pump: { stop: () => void } | null = null
   let active = true
@@ -133,30 +126,26 @@ export async function runOpenCodeNativeTui(args: string[]): Promise<void> {
     // The kernel chose the model on the provider that runs the agent, or refused the spawn.
     const model = agent.model?.trim() || options.model
     await grantNativeCapabilities(client, workspace, agent.id, options.grantMcps)
-    let upstreamBaseUrl: string
-    let run: RuntimeProviderRun | null = null
-    if (options.serverInKernel) {
-      const launched = await requestNativeProviderRunLaunch(client, {
-        sessionId: session.id,
-        provider: "opencode",
-        model,
-        effort: "",
-        agentId: agent.id,
-      })
-      run = await waitForOpenCodeRunReady(client, launched.id)
-      if (!run.structured_endpoint) {
-        throw new Error("OpenCode managed native server did not expose an endpoint")
-      }
-      upstreamBaseUrl = run.structured_endpoint
-    } else {
-      upstreamBaseUrl = `http://127.0.0.1:${await reservePort()}`
-      openCodeServer = await startOpenCodeServer(upstreamBaseUrl, worktree)
+    // Only this client, its proxy and the kernel know the password of the server the kernel starts.
+    const password = randomBytes(32).toString("base64url")
+    const launched = await requestNativeProviderRunLaunch(client, {
+      sessionId: session.id,
+      provider: "opencode",
+      model,
+      effort: "",
+      agentId: agent.id,
+      native: { serverPassword: password },
+    })
+    const run = await waitForOpenCodeRunReady(client, launched.id)
+    const providerSessionId = run.provider_session_id
+    if (!run.structured_endpoint || !providerSessionId) {
+      throw new Error("OpenCode started without an address or a conversation")
     }
-    const bridgedEndpoint = await bridgeRemoteNativeProviderEndpoint(upstreamBaseUrl, "OpenCode")
-    upstreamBaseUrl = bridgedEndpoint.endpoint
-    endpointBridge = bridgedEndpoint
+    const bridge = await bridgeRemoteNativeProviderEndpoint(run.structured_endpoint, "OpenCode")
+    endpointBridge = bridge
     proxy = await startOpenCodeProxy({
-      upstreamBaseUrl,
+      upstreamBaseUrl: bridge.endpoint,
+      password,
       client,
       sessionId: session.id,
       get attachmentId() { return attachment.id },
@@ -170,24 +159,6 @@ export async function runOpenCodeNativeTui(args: string[]): Promise<void> {
       throw new Error("OpenCode proxy did not expose a TCP port")
     }
     const proxyUrl = `http://127.0.0.1:${proxyAddress.port}`
-    if (!options.serverInKernel) {
-      const launched = await requestNativeProviderRunLaunch(client, {
-        sessionId: session.id,
-        provider: "opencode",
-        model,
-        effort: "",
-        agentId: agent.id,
-        native: { structuredEndpoint: proxyUrl },
-      })
-      run = await waitForOpenCodeRunReady(client, launched.id)
-    }
-    if (!run) {
-      throw new Error("OpenCode provider run was not launched")
-    }
-    const providerSessionId = run.provider_session_id
-    if (!providerSessionId) {
-      throw new Error("OpenCode provider run did not expose provider_session_id")
-    }
     proxy.bindProviderRun(run)
     const sliceInventory = agent.remote_execution
       ? await loadNativeTuiSliceInventory(client)
@@ -203,7 +174,7 @@ export async function runOpenCodeNativeTui(args: string[]): Promise<void> {
       grantedMcps: options.grantMcps,
       providerLines: [
         `  opencode sess:  ${providerSessionId}`,
-        `  opencode server:${upstreamBaseUrl}`,
+        `  opencode server:${bridge.endpoint}`,
         `  proxy:          ${proxyUrl}`,
       ],
       promptPolicy: NATIVE_PROMPT_POLICY.throughKernel,
@@ -214,8 +185,9 @@ export async function runOpenCodeNativeTui(args: string[]): Promise<void> {
       formatError,
     })
 
-    await runOpenCodeAttach({
+    await runOpenCodeClient({
       proxyUrl,
+      password,
       providerSessionId,
       workingDirectory: run.working_directory?.trim() || worktree,
     })
@@ -226,14 +198,6 @@ export async function runOpenCodeNativeTui(args: string[]): Promise<void> {
     await detach?.().catch(() => {})
     if (proxy) {
       await new Promise<void>((resolve) => proxy!.server.close(() => resolve()))
-    }
-    if (openCodeServer && openCodeServer.exitCode == null) {
-      signalNativeChild(openCodeServer, "SIGTERM")
-      await Promise.race([
-        new Promise((resolve) => openCodeServer?.once("exit", resolve)),
-        sleep(2_000),
-      ])
-      if (openCodeServer.exitCode == null) signalNativeChild(openCodeServer, "SIGKILL")
     }
     await endpointBridge?.close()
     await client.close()
@@ -246,7 +210,6 @@ export function parseNativeOpenCodeArgs(args: string[]): NativeOpenCodeOptions {
     model: "default",
     mode: "build",
     permissions: "yolo",
-    serverInKernel: true,
     grantMcps: [],
   }
   let relayTokenSource = false
@@ -328,9 +291,6 @@ export function parseNativeOpenCodeArgs(args: string[]): NativeOpenCodeOptions {
       case "--permissions":
         options.permissions = parsePermissions(next())
         break
-      case "--server-in-kernel":
-        options.serverInKernel = true
-        break
       case "--grant-mcp":
         options.grantMcps.push(next())
         break
@@ -372,12 +332,6 @@ export function parseNativeOpenCodeArgs(args: string[]): NativeOpenCodeOptions {
   if (options.machineRef && options.sliceRef) {
     throw new Error("--machine and --slice cannot be used together")
   }
-  if (options.machineRef && !options.serverInKernel) {
-    throw new Error("--machine requires --server-in-kernel so the OpenCode server is launched by the worker kernel")
-  }
-  if (options.sliceRef && !options.serverInKernel) {
-    throw new Error("--slice requires --server-in-kernel so the OpenCode server is launched by the slice worker kernel")
-  }
   if (positional[0] !== undefined) {
     options.sessionRef = positional[0]
   }
@@ -396,7 +350,7 @@ function printNativeOpenCodeUsage() {
     "behavior:",
     "  --model <model>                OpenCode model argument (default default)",
     "  --grant-mcp NAME                Grant an installed Chariox MCP to the native agent before provider launch",
-    "  creates a new Chariox agent in the selected session and launches native `opencode attach` for it.",
+    "  creates a new Chariox agent in the selected session and opens it in OpenCode's own terminal client.",
   ].join("\n") + "\n")
 }
 
@@ -416,7 +370,7 @@ async function waitForOpenCodeRunReady(
       return latest
     }
     if (latest.state === "Ended") {
-      throw new Error(`OpenCode provider run ended before attach was ready: ${providerRunId}`)
+      throw new Error(`OpenCode provider run ended before it was ready: ${providerRunId}`)
     }
     await sleep(250)
   }

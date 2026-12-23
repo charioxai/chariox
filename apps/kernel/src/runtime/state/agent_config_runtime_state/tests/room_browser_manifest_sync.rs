@@ -1371,6 +1371,7 @@ async fn paused_prompt_dispatch_and_provider_launch_serialize_with_room_bind_and
         structured_endpoint: None,
         provider_session_id: None,
         native_tui: true,
+        native_server_password: None,
         native_checkpoint_binding: None,
     };
     let remote_execution = stale_agent
@@ -1521,6 +1522,7 @@ async fn remote_native_provider_launch_attempt_inherits_agent_effort_when_varian
         structured_endpoint: None,
         provider_session_id: None,
         native_tui: true,
+        native_server_password: None,
         native_checkpoint_binding: None,
     };
     let launch_state = fixture.runtime.clone();

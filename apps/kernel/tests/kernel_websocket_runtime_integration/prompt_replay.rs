@@ -81,6 +81,7 @@ fn kernel_websocket_replayed_prompt_submit_reuses_original_prompt() {
                 provider_session_id: None,
                 native_checkpoint_binding: None,
                 native_tui: false,
+                native_server_password: None,
             }),
         )
         .await;

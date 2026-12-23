@@ -73,7 +73,7 @@ test("deployed-workflow-setup-options reports trailing unknown flags cleanly and
 test("openCodeNativePermissionChoice handles null bodies and skips blank string fields", () => {
   assert.equal(openCodeNativePermissionChoice(null as never), null)
   assert.equal(openCodeNativePermissionChoice([] as never), null)
-  assert.equal(openCodeNativePermissionChoice({ reply: "   ", decision: " deny " }), "deny")
+  assert.equal(openCodeNativePermissionChoice({ decision: " reject " }), "deny")
 })
 
 test("provider-run-control rejects null launch responses cleanly and clamps 0/NaN pollIntervalMs", async () => {

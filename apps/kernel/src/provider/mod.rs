@@ -221,6 +221,7 @@ pub(crate) use mcp_proxy::{
     dispatch_provider_mcp_proxy_request, dispatch_provider_mcp_proxy_request_with_environment,
     shutdown_provider_mcp_proxy_session,
 };
+pub use opencode::server_access::NativeServerPassword;
 pub(crate) use opencode::OPENCODE_CATALOG_START;
 pub(crate) use opencode::{
     add_opencode_key, apply_opencode_discovery_environment, ensure_opencode_account_endpoint,
