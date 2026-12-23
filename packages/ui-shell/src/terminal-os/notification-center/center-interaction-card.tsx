@@ -37,11 +37,11 @@ export interface CenterInteractionCardProps {
   readonly footer?: ReactNode
 }
 
-const kindLabel = (interaction: RoomInteraction) =>
-  isStoppedWork(interaction) ? "Stopped"
+const kindHeading = (interaction: RoomInteraction) =>
+  isStoppedWork(interaction) ? "Work stopped"
     : interaction.cardType === "incoming_call" ? "Incoming call"
-      : interaction.cardType === "kernel_access_grant" ? "Access"
-        : interaction.kind === "permission" ? "Permission"
+      : interaction.cardType === "kernel_access_grant" ? "Machine access request"
+        : interaction.kind === "permission" ? "Approval needed"
           : "Question"
 
 const joined = (title: string, message: string) => `${title}${/[?.!]$/.test(title) ? " " : ": "}${message}`
@@ -63,9 +63,29 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
     : null
   const asker = "An agent"
   const confirmTitle = interaction.title
-  const label = confirming ? confirmTitle : appInstallNotice ? appInstallNotice.heading : interaction.payment ? `${asker} wants to pay` : sudo ? sudo.title : (interaction.title || kindLabel(interaction))
-  const words = confirming ? confirmTitle : appInstallNotice ? appInstallNotice.oneLine : interaction.payment ? `${asker} wants to pay at ${interaction.payment.origin.replace(/^https:\/\//, "")}` : interaction.title && requestedCommand(interaction.message) ? null : cardText(interaction)
-  const sudoLabels = sudo ? [roomName ?? (machineName !== undefined ? sudo.room : null), machineName].filter((value): value is string => Boolean(value)) : []
+  const trimmedTitle = (interaction.title ?? "").trim()
+  const trimmedMessage = (interaction.message ?? "").trim()
+  const label = confirming ? confirmTitle : appInstallNotice ? appInstallNotice.heading : interaction.payment ? `${asker} wants to pay` : sudo ? sudo.title : (trimmedTitle || kindHeading(interaction))
+  const command = !confirming && !appInstallNotice && !interaction.payment && trimmedTitle ? requestedCommand(trimmedMessage) : undefined
+  const cardHeading = confirming
+    ? confirmTitle
+    : appInstallNotice
+      ? appInstallNotice.heading
+      : interaction.payment
+        ? `${asker} wants to pay`
+        : trimmedTitle || kindHeading(interaction)
+  const cardMessage = confirming
+    ? null
+    : appInstallNotice
+      ? (appInstallNotice.oneLine && appInstallNotice.oneLine !== appInstallNotice.heading ? appInstallNotice.oneLine : null)
+      : interaction.payment
+        ? `At ${interaction.payment.origin.replace(/^https:\/\//, "")}`
+        : command
+          ? null
+          : trimmedTitle
+            ? (trimmedMessage && trimmedMessage !== trimmedTitle ? trimmedMessage : null)
+            : (cardText(interaction).trim() || null)
+  const sudoLabels = sudo && !origin ? [roomName ?? (machineName !== undefined ? sudo.room : null), machineName].filter((value): value is string => Boolean(value)) : []
   const time = formatRecentTimestamp(interaction.requestedAtMs, now)
   const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles))
   const leading = leadingChoice(interaction)
@@ -158,10 +178,11 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
         </div>
         {sudo ? <>
           <ActionControl action="interaction.answer"><button type="button" className="center-card-body center-card-title center-card-sudo-body" data-action="read-interaction" aria-label={`${sudo.title}${sudo.request ? `. ${sudo.request}` : ""}. Read it`} onClick={ctx.onRead}>
-            {failed ? <span role="alert">{failed}</span> : <strong className="center-card-sudo-title" data-sudo-title>{sudo.title}</strong>}
+            <strong className="center-card-sudo-title" data-sudo-title>{sudo.title}</strong>
           </button></ActionControl>
-          <ScrollableMessage contentKey={`${sudo.request ?? ""}|${sudo.policy ?? ""}|${sudo.fullTask ?? ""}`}>
-            {!failed && sudo.request ? <span className="center-card-sudo-request" data-sudo-request>{sudo.request}</span> : null}
+          <ScrollableMessage contentKey={`${failed ?? ""}|${sudo.request ?? ""}|${sudo.policy ?? ""}|${sudo.fullTask ?? ""}`}>
+            {failed ? <span role="alert" className="center-card-note">{failed}</span>
+              : sudo.request ? <span className="center-card-sudo-request" data-sudo-request>{sudo.request}</span> : null}
             {sudo.policy || sudo.fullTask ? (
               <details className="center-card-details" data-sudo-details>
                 <summary>Details</summary>
@@ -171,11 +192,15 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
             ) : null}
           </ScrollableMessage>
         </> : <>
-          <ActionControl action="interaction.answer"><button type="button" className={`center-card-body center-card-title${!failed && !words ? " has-inline-code" : ""}`} data-action="read-interaction" aria-label={`${words ?? joined(interaction.title, interaction.message)}. Read it`} onClick={ctx.onRead}>
-            {failed ? <span role="alert">{failed}</span> : <span>{words ?? <>{interaction.title} <code className="inline">{requestedCommand(interaction.message)}</code></>}</span>}
+          <ActionControl action="interaction.answer"><button type="button" className="center-card-body center-card-title" data-action="read-interaction" aria-label={`${cardMessage ? joined(cardHeading, cardMessage) : command ? joined(cardHeading, command) : cardHeading}. Read it`} onClick={ctx.onRead}>
+            <span>{cardHeading}</span>
           </button></ActionControl>
-          <ScrollableMessage contentKey={confirming ? interaction.id : null}>
-            {confirming ? <AppConfirmationSummary confirmation={confirming} className="center-card-preview" /> : null}
+          <ScrollableMessage contentKey={failed ?? (confirming ? interaction.id : (command ?? cardMessage))}>
+            {failed ? <span role="alert" className="center-card-note">{failed}</span>
+              : confirming ? <AppConfirmationSummary confirmation={confirming} className="center-card-preview" />
+                : command ? <span className="center-card-note has-inline-code"><code className="inline">{command}</code></span>
+                  : cardMessage ? <span className="center-card-note">{cardMessage}</span>
+                    : null}
           </ScrollableMessage>
         </>}
       </>}

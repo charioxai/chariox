@@ -23,7 +23,7 @@ export function originIconName(origin: PersonInboxCardOriginInfo): string {
   }
 }
 
-export function originSourceLabel(origin: PersonInboxCardOriginInfo, roomTitle?: string | null): string {
+export function originPrimaryLabel(origin: PersonInboxCardOriginInfo): string {
   if (origin.kind === "assistant") {
     return origin.agentName?.trim() || origin.label
   }
@@ -31,14 +31,23 @@ export function originSourceLabel(origin: PersonInboxCardOriginInfo, roomTitle?:
     return origin.appName?.trim() || origin.label
   }
   if (origin.kind === "room_agent") {
-    const agent = origin.agentName?.trim() || ""
-    const room = (origin.roomTitle ?? roomTitle)?.trim() || ""
-    if (agent && room && agent.toLowerCase() !== room.toLowerCase()) {
-      return `${agent} · ${room}`
-    }
-    return origin.label || agent || room || "Agent"
+    return origin.agentName?.trim() || origin.label || "Agent"
   }
   return origin.label
+}
+
+export function originRoomLabel(origin: PersonInboxCardOriginInfo, roomTitle?: string | null): string | null {
+  if (origin.kind !== "room_agent") return null
+  const room = (origin.roomTitle ?? roomTitle)?.trim() || ""
+  if (!room) return null
+  const primary = originPrimaryLabel(origin)
+  return room.toLowerCase() === primary.toLowerCase() ? null : room
+}
+
+export function originSourceLabel(origin: PersonInboxCardOriginInfo, roomTitle?: string | null): string {
+  const primary = originPrimaryLabel(origin)
+  const room = originRoomLabel(origin, roomTitle)
+  return room ? `${primary} · ${room}` : primary
 }
 
 export const OriginBadge = memo(function OriginBadge({ origin, machineName, kernelId, kernelsById, roomTitle, appIcon, showMachine = true }: {
@@ -51,21 +60,28 @@ export const OriginBadge = memo(function OriginBadge({ origin, machineName, kern
   readonly showMachine?: boolean
 }) {
   const icon = originIconName(origin)
-  const label = originSourceLabel(origin, roomTitle)
+  const primary = originPrimaryLabel(origin)
+  const room = originRoomLabel(origin, roomTitle)
+  const machine = showMachine && machineName?.trim() ? machineName.trim() : null
   return (
     <span className="center-origin-badge" data-origin-kind={origin.kind} data-origin-app-id={origin.appId ?? undefined}>
-      {origin.kind === "app" && appIcon
-        ? <AppIconArtwork src={appIcon} className="center-origin-icon center-origin-app-icon" />
-        : <Icon name={icon} className="center-origin-icon" />}
-      <span className="center-origin-label">{label}</span>
-      {showMachine && machineName ? (
-        <>
-          {" "}
-          <span className="center-origin-machine-wrap">
-            {kernelId && kernelsById ? <KernelStatusOf kernels={{ byId: kernelsById }} id={kernelId} name={machineName} /> : null}
-            <span className="center-origin-machine">{machineName}</span>
-          </span>
-        </>
+      <span className="center-origin-primary">
+        {origin.kind === "app" && appIcon
+          ? <AppIconArtwork src={appIcon} className="center-origin-icon center-origin-app-icon" />
+          : <Icon name={icon} className="center-origin-icon" />}
+        <span className="center-origin-label">{primary}</span>
+      </span>
+      {room || machine ? (
+        <span className="center-origin-context" data-origin-context>
+          {room ? <span className="center-origin-room" data-origin-room title={room}>{room}</span> : null}
+          {room && machine ? <span className="center-origin-sep" aria-hidden="true">·</span> : null}
+          {machine ? (
+            <span className="center-origin-machine-wrap" data-origin-machine title={machine}>
+              {kernelId && kernelsById ? <KernelStatusOf kernels={{ byId: kernelsById }} id={kernelId} name={machine} /> : null}
+              <span className="center-origin-machine">{machine}</span>
+            </span>
+          ) : null}
+        </span>
       ) : null}
     </span>
   )
