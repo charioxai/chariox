@@ -1743,6 +1743,10 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 message: "active worker prompt did not match the cancellation identity".to_string(),
             });
         }
+        // A relaunch keeps the home turn on a successor run. A home that has not heard of it, or
+        // ended the turn before it could, still names the ended run.
+        let stopped_run =
+            self.successor_provider_run_id(&leased_agent, expected_worker_provider_run_id);
         let provider_run_id = self
             .app
             .providers
@@ -1758,10 +1762,8 @@ impl<'a> RemoteLeaseRuntime<'a> {
             && self
                 .cancelled_leased_prompt_provider_run_id(&leased_agent, &active_prompt)
                 .as_deref()
-                == Some(expected_worker_provider_run_id);
-        if provider_run_id.as_deref() != Some(expected_worker_provider_run_id)
-            && !cancelled_run_matches
-        {
+                == Some(stopped_run.as_str());
+        if provider_run_id.as_deref() != Some(stopped_run.as_str()) && !cancelled_run_matches {
             return Err(DaemonError::LocalTransport {
                 operation: "cancel leased prompt",
                 message: "active worker provider run did not match the cancellation identity"
@@ -1787,7 +1789,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         self.app.leased_workflow_turns.retain(|_, binding| {
             binding.leased_agent_id != leased_agent_id
                 || binding.home_prompt_id != expected_home_prompt_id
-                || binding.provider_run_id != expected_worker_provider_run_id
+                || binding.provider_run_id != stopped_run
         });
         Ok(cancellation)
     }
@@ -2222,6 +2224,50 @@ mod receipt_tests {
                 "mismatched cancellation must not change the active provider run"
             );
         }
+    }
+
+    // A relaunch after a provider sign-in keeps the turn on a new run. The home can end the turn
+    // before it hears of that: its stop still names the ended run and must reach the turn.
+    #[test]
+    fn a_stop_that_names_the_run_before_a_relaunch_stops_the_turn_on_its_successor() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, session, agent, home_prompt, first_run) =
+            submit_cancellable_prompt(&mut app, "relaunched");
+        app.providers
+            .terminate_run_provider_only(&session, &first_run)
+            .unwrap();
+        let request = crate::provider::LaunchProviderRequest::new(
+            &session,
+            "managed-dev-stub",
+            "managed-dev-stub",
+            "default",
+            "sonnet",
+        )
+        .with_agent_id(&agent);
+        let successor = app
+            .providers
+            .start_run_provider_only(request)
+            .unwrap()
+            .run()
+            .id()
+            .to_string();
+        app.providers.mark_run_running(&successor).unwrap();
+        assert_ne!(first_run, successor);
+
+        for _ in 0..2 {
+            let stopped = RemoteLeaseRuntime::new(&mut app)
+                .cancel_leased_prompt(&leased, &home_prompt, &first_run)
+                .expect("the stop follows the turn to its new run, and may be repeated");
+            assert_eq!(
+                stopped.prompt.status(),
+                crate::session::PromptStatus::Cancelling
+            );
+        }
+        assert!(RemoteLeaseRuntime::new(&mut app)
+            .cancel_leased_prompt(&leased, "another-home-prompt", &first_run)
+            .is_err());
     }
 
     #[test]
