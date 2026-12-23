@@ -24,6 +24,17 @@ ${shell} :is(.provider-menu,.session-flyout-panel)[data-phone-sheet] {
   box-shadow: var(--lift) !important;
   backdrop-filter: var(--frost);
 }
+/* A menu that holds a second list beside it must not blur by itself: a filter makes it the frame its fixed list is placed in and cut off by. A layer behind its rows blurs instead. */
+${shell} :is(.provider-menu,.session-flyout-panel)[data-has-list]:not([data-phone-sheet]) { backdrop-filter: none; }
+${shell} :is(.provider-menu,.session-flyout-panel)[data-has-list]:not([data-phone-sheet])::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  border-radius: inherit;
+  corner-shape: inherit;
+  backdrop-filter: var(--frost);
+}
 ${shell} dialog.call-layer.incoming-call-screen[open] { border-radius: 0; border: 0; box-shadow: none !important; }
 ${shell} dialog.call-layer.incoming-call-screen::backdrop { background: transparent; }
 ${shell} :is(.ui-input,.ui-select,.ui-textarea,.agents-search,.command-search,.store-search,.store-machine-trigger,.store-filter-chip,.center-filter-pill,.center-card-label,.center-card-preview,.center-card-details-task,.center-card-reply input,.center-card-body code,.notification-banner-icon,.incoming-call-screen-badge,.incoming-call-audio-btn,.call-banner-guidance,.person-call-control,.person-call-banner-collapse,.env-script,.phone-switch-desk,.phone-switcher-start,.button-secondary,.kernel-browser-omnibox):not(:hover,:focus,[aria-pressed=true]) {
