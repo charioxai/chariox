@@ -36,6 +36,8 @@ const LOCAL_UI_SESSION_PATH = "/v1/local-ui/session"
 const LOCAL_UI_WS_NONCE_PATH = "/v1/local-ui/ws-nonce"
 const LOCAL_UI_CALL_SCREEN_PATH = "/v1/local-ui/call-screen"
 const HANDSHAKE_TIMEOUT_MS = 5_000
+/** How long the page waits before it asks again when the kernel's answer to its sign-in did not arrive; together well within a ticket's 30 s. */
+const SIGN_IN_RETRY_MS: readonly number[] = [250, 1_000, 3_000]
 
 export interface LocalUiBootstrap {
   readonly kernelId: KernelId
@@ -123,29 +125,50 @@ function parseLocalUiBootstrap(raw: unknown): LocalUiBootstrap {
 /**
  * Redeems a single-use launch ticket (`POST /v1/local-ui/session`) to establish the
  * `HttpOnly; SameSite=Strict` cookie, or restores an existing cookie session on reload
- * (`GET /v1/local-ui/session`).
+ * (`GET /v1/local-ui/session`). An answer the network lost is asked for again: the kernel keeps
+ * the ticket until its session is used. When every try is lost, the ticket goes back into the
+ * hash, so that Reload can still sign in while the ticket lasts.
  */
 export async function bootstrapLocalUiSession(
   location: LocalUiLocationLike,
   history?: LocalUiHistoryLike | null,
   fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+  retryMs: readonly number[] = SIGN_IN_RETRY_MS,
 ): Promise<LocalUiBootstrap> {
   const ticket = extractAndStripLocalUiTicket(location, history)
+  for (let tries = 0; ; tries += 1) {
+    const answer = await askForSession(location.origin, ticket, fetchImpl).catch((error: unknown) => ({ lost: error }))
+    if (!("lost" in answer)) {
+      if (answer.body === null) throw new Error(`local UI session bootstrap failed (${answer.status})`)
+      return parseLocalUiBootstrap(answer.body)
+    }
+    const wait = retryMs[tries]
+    if (wait === undefined) {
+      if (ticket) {
+        const hash = new URLSearchParams(location.hash.replace(/^#/, ""))
+        hash.set("local_ui_ticket", ticket)
+        history?.replaceState(null, "", `${location.pathname}${location.search}#${hash}`)
+      }
+      throw answer.lost
+    }
+    await new Promise(resolve => setTimeout(resolve, wait))
+  }
+}
+
+/** One sign-in request, its answer read to the end; it rejects when the network loses either. */
+async function askForSession(origin: string, ticket: string | null, fetchImpl: typeof fetch): Promise<{ readonly status: number; readonly body: unknown }> {
   const response = ticket
-    ? await fetchImpl(`${location.origin}${LOCAL_UI_SESSION_PATH}`, {
+    ? await fetchImpl(`${origin}${LOCAL_UI_SESSION_PATH}`, {
         method: "POST",
         credentials: "same-origin",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ ticket }),
       })
-    : await fetchImpl(`${location.origin}${LOCAL_UI_SESSION_PATH}`, {
+    : await fetchImpl(`${origin}${LOCAL_UI_SESSION_PATH}`, {
         method: "GET",
         credentials: "same-origin",
       })
-  if (!response.ok) {
-    throw new Error(`local UI session bootstrap failed (${response.status})`)
-  }
-  return parseLocalUiBootstrap(await response.json())
+  return { status: response.status, body: response.ok ? await response.json() as unknown : null }
 }
 
 export async function mintLocalUiWsNonce(

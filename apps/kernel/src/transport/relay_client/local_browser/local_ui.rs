@@ -11,8 +11,9 @@
 //! A launcher that starts a browser never puts a secret on its command line
 //! (`/proc/<pid>/cmdline` is world-readable): it arms one single-use 30 s launch with the owner
 //! secret instead, and the page's first cookie-less `GET /v1/local-ui/session` from a loopback
-//! socket owned by the kernel's own OS user claims it (Linux). The launch is used up once that
-//! session comes back with a request; until then a page whose answer was lost may ask again.
+//! socket owned by the kernel's own OS user claims it (Linux). A launch, like a boot ticket, is
+//! used up once its session comes back with a request; until then a page whose answer was lost may
+//! ask again.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -77,11 +78,24 @@ struct RedeemTicketRequest {
     ticket: String,
 }
 
-/// One armed browser launch.
+/// One sign-in the kernel offers: the armed browser launch, or a boot ticket.
 struct ArmedLaunch {
     expires_at_ms: u64,
     /// The session this launch opened while no request has carried it yet: its answer may be lost.
     unconfirmed_session: Option<String>,
+}
+
+impl ArmedLaunch {
+    fn until(expires_at_ms: u64) -> Self {
+        Self {
+            expires_at_ms,
+            unconfirmed_session: None,
+        }
+    }
+
+    fn opened(&self, cookie: &str) -> bool {
+        self.unconfirmed_session.as_deref() == Some(cookie)
+    }
 }
 
 pub(super) struct LocalUiState {
@@ -90,7 +104,8 @@ pub(super) struct LocalUiState {
     port: u16,
     endpoint_epoch: String,
     owner_secret: String,
-    tickets: Mutex<BTreeMap<String, u64>>,
+    /// Boot tickets, each with one live session. Locked after `launch` and before `sessions`.
+    tickets: Mutex<BTreeMap<String, ArmedLaunch>>,
     /// The one armed browser launch (one live session, replaced by a newer launch).
     /// Locked before `sessions` wherever both are needed.
     launch: Mutex<Option<ArmedLaunch>>,
@@ -161,23 +176,37 @@ impl LocalUiState {
         self.accept_session(&cookie).then_some(cookie)
     }
 
-    /// Whether the session is live. Its first request proves that the page has it: the launch that
-    /// opened it is used up.
+    /// Whether the session is live. Its first request proves that the page has it: the launch or
+    /// ticket that opened it is used up.
     fn accept_session(&self, cookie: &str) -> bool {
         let mut launch = self.launch.lock().expect("local ui launch poisoned");
+        let mut tickets = self.tickets.lock().expect("local ui tickets poisoned");
         let live = self
             .sessions
             .lock()
             .expect("local ui sessions poisoned")
             .contains_key(cookie);
-        if live
-            && launch
-                .as_ref()
-                .is_some_and(|armed| armed.unconfirmed_session.as_deref() == Some(cookie))
-        {
-            *launch = None;
+        if live {
+            if launch.as_ref().is_some_and(|armed| armed.opened(cookie)) {
+                *launch = None;
+            }
+            tickets.retain(|_, ticket| !ticket.opened(cookie));
         }
         live
+    }
+
+    /// A sign-in before the offer's session was used takes that session's place, so that one offer
+    /// never has two live sessions. The offer's time runs on unchanged.
+    fn open_offered_session(&self, offer: &mut ArmedLaunch, now_ms: u64) -> String {
+        if let Some(unanswered) = offer.unconfirmed_session.take() {
+            self.sessions
+                .lock()
+                .expect("local ui sessions poisoned")
+                .remove(&unanswered);
+        }
+        let session_cookie = self.open_session(now_ms);
+        offer.unconfirmed_session = Some(session_cookie.clone());
+        session_cookie
     }
 
     fn open_session(&self, now_ms: u64) -> String {
@@ -462,11 +491,11 @@ fn handle_mint_ticket(
     let ticket = random_token();
     {
         let mut tickets = state.tickets.lock().expect("local ui tickets poisoned");
-        tickets.retain(|_, exp| *exp > now_ms);
+        tickets.retain(|_, ticket| ticket.expires_at_ms > now_ms);
         while tickets.len() >= MAX_TICKETS {
             if let Some(oldest) = tickets
                 .iter()
-                .min_by_key(|(_, exp)| *exp)
+                .min_by_key(|(_, ticket)| ticket.expires_at_ms)
                 .map(|(k, _)| k.clone())
             {
                 tickets.remove(&oldest);
@@ -474,7 +503,10 @@ fn handle_mint_ticket(
                 break;
             }
         }
-        tickets.insert(ticket.clone(), now_ms.saturating_add(TICKET_TTL_MS));
+        tickets.insert(
+            ticket.clone(),
+            ArmedLaunch::until(now_ms.saturating_add(TICKET_TTL_MS)),
+        );
     }
     let config = direct.router.relay_config_snapshot();
     json_response(
@@ -507,10 +539,8 @@ fn handle_arm_launch(
         );
     }
     let now_ms = crate::session::unix_epoch_ms();
-    *state.launch.lock().expect("local ui launch poisoned") = Some(ArmedLaunch {
-        expires_at_ms: now_ms.saturating_add(TICKET_TTL_MS),
-        unconfirmed_session: None,
-    });
+    *state.launch.lock().expect("local ui launch poisoned") =
+        Some(ArmedLaunch::until(now_ms.saturating_add(TICKET_TTL_MS)));
     let config = direct.router.relay_config_snapshot();
     json_response(
         StatusCode::OK,
@@ -533,8 +563,6 @@ fn claim_launch(state: &LocalUiState, peer: std::net::SocketAddr, now_ms: u64) -
     })
 }
 
-/// A claim before the launch's session was used takes that session's place, so that one launch
-/// never has two live sessions. The launch's time runs on unchanged.
 fn claim_launch_as(
     state: &LocalUiState,
     now_ms: u64,
@@ -552,16 +580,16 @@ fn claim_launch_as(
         return None;
     }
     let armed = launch.as_mut()?;
-    if let Some(unanswered) = armed.unconfirmed_session.take() {
-        state
-            .sessions
-            .lock()
-            .expect("local ui sessions poisoned")
-            .remove(&unanswered);
-    }
-    let session_cookie = state.open_session(now_ms);
-    armed.unconfirmed_session = Some(session_cookie.clone());
-    Some(session_cookie)
+    Some(state.open_offered_session(armed, now_ms))
+}
+
+/// Opens a boot ticket's session. The ticket is used up once that session comes back with a
+/// request; until then a page whose answer was lost may send it again.
+fn redeem_ticket(state: &LocalUiState, ticket: &str, now_ms: u64) -> Option<String> {
+    let mut tickets = state.tickets.lock().expect("local ui tickets poisoned");
+    tickets.retain(|_, ticket| ticket.expires_at_ms > now_ms);
+    let offer = tickets.get_mut(ticket)?;
+    Some(state.open_offered_session(offer, now_ms))
 }
 
 #[cfg(unix)]
@@ -659,18 +687,12 @@ async fn handle_redeem_session(
         Err(_) => return plain_response(StatusCode::BAD_REQUEST, "invalid ticket payload"),
     };
     let now_ms = crate::session::unix_epoch_ms();
-    let redeemed_exp = {
-        let mut tickets = state.tickets.lock().expect("local ui tickets poisoned");
-        tickets.retain(|_, exp| *exp > now_ms);
-        tickets.remove(&parsed.ticket)
-    };
-    if redeemed_exp.is_none_or(|exp| exp <= now_ms) {
+    let Some(session_cookie) = redeem_ticket(state, &parsed.ticket, now_ms) else {
         return plain_response(
             StatusCode::FORBIDDEN,
             "local ui boot ticket is invalid or expired",
         );
-    }
-    let session_cookie = state.open_session(now_ms);
+    };
     answer_new_session(direct, state, &session_cookie, now_ms)
 }
 

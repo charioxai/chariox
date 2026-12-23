@@ -121,6 +121,49 @@ test("bootstrapLocalUiSession redeems ticket via POST /v1/local-ui/session and r
   assert.equal(calls[1]!.url, "http://127.0.0.1:44123/v1/local-ui/session")
 })
 
+const lostOrAnswered = (outcomes: readonly ("lost" | "cut" | number)[]) => {
+  const sent: string[] = []
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    sent.push(`${init?.method} ${typeof init?.body === "string" ? init.body : ""}`.trim())
+    const outcome = outcomes[sent.length - 1] ?? "lost"
+    if (outcome === "lost") throw new TypeError("Failed to fetch")
+    if (outcome === "cut") return new Response("{\"kernel_id\":", { status: 200 })
+    return new Response(JSON.stringify({ kernel_id: "k", daemon_public_key: "p", endpoint_epoch: "e", ws_url: "ws://127.0.0.1:44123/v1/browser", ws_nonce: `nonce-${sent.length}`, cloud_origin: null }), { status: outcome })
+  }
+  return { sent, fetchImpl }
+}
+
+test("row 1708: a sign-in answer the network lost is asked for again with the same ticket", async () => {
+  const { sent, fetchImpl } = lostOrAnswered(["lost", "cut", 200])
+  const replaced: string[] = []
+  const boot = await bootstrapLocalUiSession(makeLocation("http://127.0.0.1:44123/terminal?local_ui=1#local_ui_ticket=boot-1"), { replaceState: (_d, _u, url) => { replaced.push(String(url)) } }, fetchImpl, [0, 0, 0])
+  assert.equal(boot.wsNonce, "nonce-3")
+  assert.deepEqual(sent, Array(3).fill('POST {"ticket":"boot-1"}'))
+  assert.ok(replaced.every(url => !url.includes("boot-1")), "the ticket stays out of the address")
+})
+
+test("row 1708: when every answer is lost, Reload finds the ticket in the hash again", async () => {
+  const { sent, fetchImpl } = lostOrAnswered([])
+  // As in a page: the location follows the history.
+  let location = makeLocation("http://127.0.0.1:44123/terminal?local_ui=1#local_ui_ticket=boot-2")
+  const live = new Proxy({} as LocalUiLocationLike, { get: (_t, key) => location[key as keyof LocalUiLocationLike] })
+  const history: LocalUiHistoryLike = { replaceState: (_d, _u, url) => { location = makeLocation(new URL(String(url), location.origin).href) } }
+  await assert.rejects(bootstrapLocalUiSession(live, history, fetchImpl, [0]), /Failed to fetch/)
+  assert.equal(sent.length, 2)
+  assert.equal(location.hash, "#local_ui_ticket=boot-2")
+  assert.equal(location.search, "?local_ui=1", "never in the part the server sees")
+  assert.equal((await bootstrapLocalUiSession(live, history, lostOrAnswered([200]).fetchImpl, [])).kernelId, "k")
+  assert.equal(location.hash, "")
+})
+
+test("row 1708: a refusal is an answer: it is not asked for again and the used ticket does not come back", async () => {
+  const { sent, fetchImpl } = lostOrAnswered([403])
+  const replaced: string[] = []
+  await assert.rejects(bootstrapLocalUiSession(makeLocation("http://127.0.0.1:44123/terminal?local_ui=1#local_ui_ticket=boot-3"), { replaceState: (_d, _u, url) => { replaced.push(String(url)) } }, fetchImpl, [0, 0]), /403/)
+  assert.equal(sent.length, 1)
+  assert.ok(replaced.every(url => !url.includes("boot-3")))
+})
+
 test("reportCallScreenDrawn posts the card and its age to the page's own kernel and never fails a call", async t => {
   const calls: { url: string; init: RequestInit | undefined }[] = []
   const warnings: string[] = []

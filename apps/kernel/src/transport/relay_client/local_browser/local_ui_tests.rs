@@ -106,6 +106,19 @@ async fn mint_ticket(port: u16, secret: &str) -> String {
     body["ticket"].as_str().expect("ticket").to_owned()
 }
 
+/// Sends a boot ticket as the page does.
+async fn post_ticket(port: u16, ticket: &str) -> String {
+    let body = serde_json::json!({ "ticket": ticket }).to_string();
+    raw_http(
+        port,
+        &format!(
+            "POST {LOCAL_UI_SESSION_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await
+}
+
 async fn redeem_ticket(port: u16, ticket: &str) -> (String, serde_json::Value) {
     let body = serde_json::json!({ "ticket": ticket }).to_string();
     let req = format!(
@@ -245,18 +258,6 @@ fn unified_mode_a_works_with_zero_cloud_enrollment_and_supports_reload() {
         let daemon_pub = bootstrap["daemon_public_key"].as_str().unwrap().to_owned();
         let kernel_id = bootstrap["kernel_id"].as_str().unwrap().to_owned();
 
-        // Ticket cannot be reused.
-        let reuse_body = serde_json::json!({ "ticket": ticket }).to_string();
-        let reuse_resp = raw_http(
-            port,
-            &format!(
-                "POST {LOCAL_UI_SESSION_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reuse_body}",
-                reuse_body.len()
-            ),
-        )
-        .await;
-        assert_eq!(parse_http_status(&reuse_resp), 403, "{reuse_resp}");
-
         // Page reload check: GET /v1/local-ui/session with cookie succeeds.
         let reload_resp = raw_http(
             port,
@@ -269,6 +270,18 @@ fn unified_mode_a_works_with_zero_cloud_enrollment_and_supports_reload() {
         let reload_json: serde_json::Value =
             serde_json::from_str(parse_http_body(&reload_resp)).unwrap();
         assert_eq!(reload_json["kernel_id"], kernel_id);
+
+        // Ticket cannot be reused: the page has its session.
+        let reuse_body = serde_json::json!({ "ticket": ticket }).to_string();
+        let reuse_resp = raw_http(
+            port,
+            &format!(
+                "POST {LOCAL_UI_SESSION_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reuse_body}",
+                reuse_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(parse_http_status(&reuse_resp), 403, "{reuse_resp}");
 
         // Upgrade ws://127.0.0.1:<port>/v1/browser and dispatch an encrypted ListSessions RPC.
         let browser = Browser::new();
@@ -950,6 +963,83 @@ fn a_page_whose_first_sign_in_answer_was_lost_signs_in_when_it_asks_again() {
     });
 }
 
+// Row 1708: the desktop app opens the page with a boot ticket. The network can cut off the answer to
+// it; before, the ticket was gone and the app stayed on an error until it was opened again.
+#[test]
+fn a_page_whose_ticket_answer_was_lost_signs_in_when_it_sends_the_ticket_again() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        kernel.clear_cloud_pairing();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+        let ticket = mint_ticket(port, handle.owner_secret()).await;
+
+        // The kernel answers, the page never sees it.
+        let lost = post_ticket(port, &ticket).await;
+        assert_eq!(parse_http_status(&lost), 200, "{lost}");
+        let lost_cookie = parse_cookie(&lost);
+        let lost_nonce = bootstrap_field(&lost, "ws_nonce");
+
+        let second = post_ticket(port, &ticket).await;
+        assert_eq!(parse_http_status(&second), 200, "{second}");
+        let cookie = parse_cookie(&second);
+        assert_ne!(cookie, lost_cookie);
+
+        // One ticket, one live session: the lost one opens nothing any more.
+        let revoked = get_session_with_cookie(port, &lost_cookie).await;
+        assert_eq!(parse_http_status(&revoked), 401, "{revoked}");
+        let browser = Browser::new();
+        let daemon_pub = bootstrap_field(&second, "daemon_public_key");
+        let (_socket, stolen) =
+            connect_mode_a_ws(port, &cookie, &lost_nonce, &browser, &daemon_pub).await;
+        assert_ne!(stolen["kind"], "local_connected", "{stolen}");
+
+        // The page's first request with its session used the ticket up; the session itself stays.
+        let after_use = post_ticket(port, &ticket).await;
+        assert_eq!(parse_http_status(&after_use), 403, "{after_use}");
+        let nonce = bootstrap_field(&second, "ws_nonce");
+        let (_socket, verdict) =
+            connect_mode_a_ws(port, &cookie, &nonce, &browser, &daemon_pub).await;
+        assert_eq!(verdict["kind"], "local_connected", "{verdict}");
+    });
+}
+
+#[test]
+fn a_ticket_stays_open_until_its_session_is_used_and_never_longer_than_its_time() {
+    let state = LocalUiState::new(PathBuf::from("/nonexistent"), 9, "epoch".to_owned());
+    let now_ms = 1_000_000;
+    let end_ms = now_ms + TICKET_TTL_MS;
+    let offer = |ticket: &str| {
+        let mut tickets = state.tickets.lock().unwrap();
+        tickets.insert(ticket.to_owned(), armed_until(end_ms));
+    };
+    offer("one");
+    offer("two");
+    assert!(super::redeem_ticket(&state, "unknown", now_ms).is_none());
+
+    // Sending it again takes the place of the unused session before it, and does not buy more time.
+    let first = super::redeem_ticket(&state, "one", now_ms).expect("first");
+    let second = super::redeem_ticket(&state, "one", end_ms - 1).expect("second");
+    assert!(!state.accept_session(&first));
+    // The session's first request uses up its own ticket and no other.
+    assert!(state.accept_session(&second));
+    assert!(super::redeem_ticket(&state, "one", end_ms - 1).is_none());
+    assert!(state.accept_session(&second));
+    let other = super::redeem_ticket(&state, "two", end_ms - 1).expect("other ticket");
+    assert!(super::redeem_ticket(&state, "two", end_ms).is_none());
+    // The time ended the ticket, not the session it had already opened.
+    assert!(state.accept_session(&other));
+}
+
 // Launches need loopback peer owners (/proc/net/tcp): elsewhere arming is refused and nothing is claimable.
 #[cfg(not(target_os = "linux"))]
 #[test]
@@ -991,10 +1081,7 @@ fn launch_claim_expires_and_ignores_sockets_of_other_users() {
 }
 
 fn armed_until(expires_at_ms: u64) -> ArmedLaunch {
-    ArmedLaunch {
-        expires_at_ms,
-        unconfirmed_session: None,
-    }
+    ArmedLaunch::until(expires_at_ms)
 }
 
 #[test]

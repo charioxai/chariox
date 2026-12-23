@@ -42,6 +42,8 @@ export function showTerminalStartupFailure(document: Document, message: string):
   const retry = document.createElement("a")
   retry.href = document.location.href
   retry.textContent = "Reload"
+  // The address can hold the ticket after "#", and a link to the address it is on would then only move within the page.
+  retry.addEventListener("click", event => { event.preventDefault(); document.defaultView?.location.reload() })
   status.append(message, retry)
   document.body.append(status)
 }
