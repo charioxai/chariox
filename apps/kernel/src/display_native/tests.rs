@@ -1953,7 +1953,8 @@ fn mp08_unprotected_low_bitrate_idr_avoids_vbv_grey_blanking_and_reuses_encoder(
     let (w, h) = (1920, 1080);
     // High-contrast document + 12 px alternating black/white marker stripe (WP33 shape).
     let mut source = vec![255u8; w * h * 4];
-    for y in (40..900).step_by(20) {
+    // Sparse enough for a key picture below 45 KB: a larger one is encoded again at 1280x720.
+    for y in (40..900).step_by(60) {
         for x in (80..1820).step_by(14) {
             for dy in 0..10 {
                 for dx in 0..7 {
@@ -1990,6 +1991,11 @@ fn mp08_unprotected_low_bitrate_idr_avoids_vbv_grey_blanking_and_reuses_encoder(
         };
         assert_eq!(count, 1);
         assert_eq!(rows[0].key != 0, reset != 0);
+        assert_eq!(
+            unsafe { ffi::cx_codec_reduced(codec.0) },
+            0,
+            "the page must fit at full size"
+        );
         if reset != 0 {
             assert_eq!(rows[0].sequence, 1);
             assert!(rows[0].length <= 45000, "IDR length {}", rows[0].length);
