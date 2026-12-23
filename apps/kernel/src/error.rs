@@ -4,7 +4,7 @@ pub(crate) mod provider_profile_refusal;
 pub(crate) mod runtime_tool;
 mod user_domain_refusal;
 pub(crate) use actionable_refusals::{
-    message as actionable_refusal_message, PROVIDER_DEV_STUB_DISABLED_CODE,
+    message as actionable_refusal_message, LOST_TURN_ENDING_CODE, PROVIDER_DEV_STUB_DISABLED_CODE,
 };
 pub use provider_profile_refusal::{ProviderProfileRefusal, UsageExhaustion};
 pub(crate) use user_domain_refusal::HostFailure;
@@ -496,6 +496,9 @@ pub enum DaemonError {
     PtyProcessNotFound { provider_run_id: String },
     #[error("idle provider process for run `{provider_run_id}` exited before prompt submission")]
     IdleProviderProcessExited { provider_run_id: String },
+
+    #[error("{}", actionable_refusals::LOST_TURN_ENDING_MESSAGE)]
+    LostTurnEnding,
 
     #[error("OpenCode rejected the steering prompt with HTTP 409 Conflict")]
     OpenCodeSteerConflict,

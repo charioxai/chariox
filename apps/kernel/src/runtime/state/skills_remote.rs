@@ -158,7 +158,7 @@ impl KernelRuntimeState {
             Err(error)
                 if super::remote_prompt_worker_submission_runtime::remote_prompt_error_should_refresh_binding(&error) =>
             {
-                let agent = self.refresh_remote_agent_binding_authorized(agent.id()).await?;
+                let agent = self.refresh_idle_remote_agent_binding_authorized(agent.id()).await?;
                 self.remote_skill_native_inventory(&agent, catalog_revision, refresh, details_for)
                     .await
             }

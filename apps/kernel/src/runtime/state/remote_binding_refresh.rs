@@ -22,6 +22,40 @@ impl KernelRuntimeState {
         .await
     }
 
+    /// [`Self::refresh_remote_agent_binding_authorized`] for everything but the agent's own
+    /// prompt: reading its Skills, changing its settings, starting its provider. A turn the
+    /// worker accepted is bound to its lease, and after a worker restart that turn's ending
+    /// looks for exactly this lease. Renewed first, the lease no longer names the lost run and
+    /// nobody ends the turn.
+    pub(super) async fn refresh_idle_remote_agent_binding_authorized(
+        &self,
+        agent_id: &str,
+    ) -> Result<AgentInstance, DaemonError> {
+        self.authorize_current_external_command()?;
+        let _renewal = self.remote_binding_renewals.lock(agent_id).await;
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
+        let binding = self.remote_binding_of(agent_id)?;
+        if binding.active_worker_provider_run_id.is_some() {
+            let session = self.owned.session_store.get_session(agent.session_id())?;
+            if self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, agent_id)
+                .is_some()
+            {
+                return Err(DaemonError::LostTurnEnding);
+            }
+        }
+        let authorizer = self.clone();
+        self.renew_remote_binding(
+            agent_id,
+            &binding,
+            None,
+            Arc::new(move || authorizer.authorize_current_external_command()),
+        )
+        .await
+    }
+
     /// Renews only the lease the caller found; an agent that has another by now is refused.
     pub(super) async fn refresh_remote_agent_binding_for_steer(
         &self,

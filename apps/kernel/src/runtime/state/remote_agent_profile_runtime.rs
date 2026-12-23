@@ -137,7 +137,7 @@ impl KernelRuntimeState {
                     "remote lease lost before a profile change; refreshing binding",
                     serde_json::json!({ "agent_id": agent_id, "worker_kernel_id": remote.worker_kernel_id }),
                 );
-                self.refresh_remote_agent_binding_authorized(agent_id)
+                self.refresh_idle_remote_agent_binding_authorized(agent_id)
                     .await?;
                 // The runs of the lost lease can never end on their own: retire
                 // their home projection and session pointer so the agent does

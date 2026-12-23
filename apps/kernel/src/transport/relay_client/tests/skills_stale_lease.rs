@@ -162,8 +162,38 @@ impl StaleLeaseFixture {
         }
     }
 
+    /// The turn the restarted worker lost: still running at home, bound to its run there.
+    async fn bind_lost_turn(&self) {
+        let mut home = self.home.lock().await;
+        let prompt = crate::session::PromptQueueItem::new(
+            "lost-turn",
+            &self.attachment_id,
+            &self.agent_id,
+            "work the worker lost",
+            crate::session::PromptStatus::Running,
+        );
+        home.prompt_owner_sync_external_active_prompt(
+            &self.session_id,
+            &self.agent_id,
+            Some(prompt),
+        )
+        .unwrap();
+        home.agents()
+            .set_remote_execution_active_worker_provider_run_id(
+                &self.agent_id,
+                Some("lost-run".into()),
+            )
+            .unwrap();
+    }
+
     async fn skills(&self, request: SkillsV2Request) -> Result<LocalDaemonResponse, DaemonError> {
-        let request = LocalDaemonRequest::SkillsV2(request);
+        self.request(LocalDaemonRequest::SkillsV2(request)).await
+    }
+
+    async fn request(
+        &self,
+        request: LocalDaemonRequest,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
         let source = crate::runtime::command::KernelCommandSource::LocalCli;
         let caller = crate::runtime::command::KernelCaller::for_source(&source)
             .with_connection_class(crate::local::KernelConnectionClass::Terminal);
@@ -276,5 +306,102 @@ fn skill_submit_recovers_a_lease_the_restarted_worker_forgot() {
         );
         assert!(accepted, "the skill turn must reach the recreated lease");
         assert_ne!(rebound, stale, "the stale lease must be replaced");
+    });
+}
+
+/// Row 1829: a turn's ending looks for the lease the turn ran on. Opening Skills or changing the
+/// model right after a worker restart renewed it first, and the turn showed running for good.
+#[test]
+fn nothing_but_its_own_ending_replaces_the_lease_of_a_lost_turn() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("skills-stale-lease-lost-turn", || async {
+        let fixture = StaleLeaseFixture::new().await;
+        fixture.bind_lost_turn().await;
+        let skills = fixture
+            .skills(SkillsV2Request::Catalog {
+                project_id: Some(fixture.project_id.clone()),
+                agent_id: Some(fixture.agent_id.clone()),
+            })
+            .await;
+        let after_skills = fixture.leased_agent_id().await;
+        let settings = fixture
+            .request(LocalDaemonRequest::UpdateAgentProfile(
+                crate::local::UpdateAgentProfileRequest {
+                    session_id: fixture.session_id.clone(),
+                    agent_id: fixture.agent_id.clone(),
+                    provider: None,
+                    account_profile: None,
+                    model: Some("streaming".into()),
+                    effort: None,
+                    clear_effort: false,
+                    service_tier: None,
+                    clear_service_tier: false,
+                    reason: None,
+                },
+            ))
+            .await;
+        let after_settings = fixture.leased_agent_id().await;
+        let stale = fixture.stale_leased_agent_id.clone();
+        fixture.finish().await;
+        assert!(
+            matches!(skills, Err(DaemonError::LostTurnEnding)),
+            "Skills must wait for the lost turn's ending: {skills:?}"
+        );
+        assert_eq!(after_skills, stale, "Skills replaced the lost turn's lease");
+        assert!(
+            matches!(settings, Err(DaemonError::LostTurnEnding)),
+            "settings must wait for the lost turn's ending: {settings:?}"
+        );
+        assert_eq!(
+            after_settings, stale,
+            "settings replaced the lost turn's lease"
+        );
+    });
+}
+
+/// Row 1829: while the lost turn still shows running, the person can stop it or remove the agent.
+#[test]
+fn an_agent_with_a_lost_turn_can_be_stopped_and_removed() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stale-lease-lost-turn-ways-out", || async {
+        for stop_first in [true, false] {
+            let fixture = StaleLeaseFixture::new().await;
+            fixture.bind_lost_turn().await;
+            if stop_first {
+                let stopped = fixture
+                    .request(LocalDaemonRequest::CancelActivePrompt(
+                        crate::local::CancelActivePromptRequest {
+                            session_id: fixture.session_id.clone(),
+                            attachment_id: fixture.attachment_id.clone(),
+                            target_agent_id: Some(fixture.agent_id.clone()),
+                            expected_prompt_id: Some("lost-turn".into()),
+                            expected_stop_ends: None,
+                        },
+                    ))
+                    .await;
+                assert!(stopped.is_ok(), "Stop must end the lost turn: {stopped:?}");
+                let active = fixture.home.lock().await;
+                let session = active
+                    .session_state_store()
+                    .get_session(&fixture.session_id);
+                assert!(
+                    active
+                        .prompt_state_owner()
+                        .active_prompt_for_agent(&session.unwrap(), &fixture.agent_id)
+                        .is_none(),
+                    "the stopped turn is over at home"
+                );
+            }
+            let removed = fixture
+                .request(LocalDaemonRequest::DestroyAgent(
+                    crate::local::DestroyAgentRequest {
+                        session_id: fixture.session_id.clone(),
+                        agent_id: fixture.agent_id.clone(),
+                    },
+                ))
+                .await;
+            assert!(removed.is_ok(), "after Stop {stop_first}: {removed:?}");
+            fixture.finish().await;
+        }
     });
 }

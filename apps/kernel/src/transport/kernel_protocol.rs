@@ -1354,6 +1354,9 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
             operation: "steer active prompt",
             ..
         } => kernel_error("prompt_steer_rejected", error, false),
+        DaemonError::LostTurnEnding => {
+            kernel_error(crate::error::LOST_TURN_ENDING_CODE, error, true)
+        }
         DaemonError::SteerDeliveredEventUnrecorded { .. } => {
             kernel_error("prompt_steer_event_unrecorded", error, false)
         }

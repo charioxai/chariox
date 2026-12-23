@@ -3,6 +3,9 @@ pub(crate) const PROVIDER_DEV_STUB_DISABLED_CODE: &str = "provider_dev_stub_disa
 pub(super) const PROVIDER_DEV_STUB_DISABLED_MESSAGE: &str =
     "dev-stub is disabled. Use a supported provider (codex, claude, opencode, or antigravity), or for a private development kernel start it with CHARIOX_PROVIDER_DEV_STUB=1.";
 
+pub(crate) const LOST_TURN_ENDING_CODE: &str = "lost_turn_ending";
+pub(super) const LOST_TURN_ENDING_MESSAGE: &str = "The other machine restarted, and Chariox is ending the turn this agent had there. Try again in a few seconds.";
+
 pub(crate) fn message(code: &str) -> Option<&'static str> {
     if crate::provider_account_copy::is_public_code(code) {
         return Some(crate::provider_account_copy::failure_message(code));
@@ -28,6 +31,7 @@ pub(crate) fn message(code: &str) -> Option<&'static str> {
         "attachment_not_in_session" => "attachment belongs to another Room; run AttachToSession {session_id, client_id, capability_level} with --command-id ID in the intended Room and use its returned attachment id",
         "no_active_prompt" => "agent has no matching active prompt; run GetSessionState {session_id} and use its current prompt id. Do not turn a rejected steer into a new prompt",
         "prompt_steer_rejected" => "active prompt changed or did not accept steering; run GetSessionState {session_id} and steer only with the expected current prompt id. Do not submit a replacement prompt automatically",
+        LOST_TURN_ENDING_CODE => LOST_TURN_ENDING_MESSAGE,
         "prompt_steer_event_unrecorded" => "the steer was delivered but its event was not recorded; do not send it again",
         "heartbeat_interval_not_routable" => "a subscription routed to another kernel uses that kernel's heartbeat interval; leave heartbeat_interval_ms out of the subscribe frame",
         "secret_link_unavailable" => "this kernel has no page for secret links; ask the user to answer in a connected Chariox client, or to set secret_link.page_url",

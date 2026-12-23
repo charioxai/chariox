@@ -48,6 +48,7 @@ pub(super) fn map_relay_error(error: &DaemonError) -> RelayError {
         | DaemonError::NoActivePrompt { .. }
         | DaemonError::ProviderPromptSteerRejected { .. }
         | DaemonError::OpenCodeSteerConflict
+        | DaemonError::LostTurnEnding
         | DaemonError::LocalTransport {
             operation: "steer active prompt" | "resolve account profile",
             ..

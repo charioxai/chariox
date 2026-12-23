@@ -233,7 +233,7 @@ impl KernelRuntimeState {
                     let session_id = refresh_session_id.clone();
                     let caller_user_id = refresh_caller_user_id.clone();
                     Box::pin(async move {
-                        let agent = state.refresh_remote_agent_binding_authorized(&agent_id).await?;
+                        let agent = state.refresh_idle_remote_agent_binding_authorized(&agent_id).await?;
                         if agent.session_id() != session_id {
                             return Err(DaemonError::AgentNotInSession {
                                 session_id,
