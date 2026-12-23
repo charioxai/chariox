@@ -964,6 +964,8 @@ mod leased_computer_runtime;
 #[cfg(test)]
 mod leased_computer_runtime_tests;
 #[cfg(test)]
+mod leased_failed_start_queue_tests;
+#[cfg(test)]
 mod leased_mid_turn_settings_tests;
 #[cfg(test)]
 mod leased_queue_ready_run_tests;

@@ -102,4 +102,43 @@ impl RemoteLeaseRuntime<'_> {
             started_next: None,
         }))
     }
+
+    /// The start this message waited for failed, and the home ends it with the run's failure. It
+    /// leaves the queue here, or it would run in front of the person's next message.
+    pub(crate) fn drop_prompt_queued_for_failed_start(
+        &mut self,
+        run: &crate::provider::RuntimeProviderRun,
+    ) -> Result<(), DaemonError> {
+        let Some(agent_id) = run.agent_instance_id() else {
+            return Ok(());
+        };
+        let Some(leased_agent_id) = self
+            .app
+            .leased_agents
+            .values()
+            .find(|leased| {
+                leased.backing_session_id == run.session_id() && leased.backing_agent_id == agent_id
+            })
+            .map(|leased| leased.id.clone())
+        else {
+            return Ok(());
+        };
+        let session = self.app.sessions.get_session(run.session_id())?;
+        let (_, queued) = self.app.prompt_state_owner.state_parts(&session, agent_id);
+        for prompt in &queued {
+            let waited_for_run = self.app.worker_prompt_receipts.accepted_for_run(
+                &leased_agent_id,
+                prompt.id(),
+                run.id(),
+            );
+            if waited_for_run {
+                self.app
+                    .prompt_state_owner
+                    .remove_queued_prompt(&session, agent_id, prompt.id());
+            }
+        }
+        self.app
+            .mirror_prompt_owner_agent_state(run.session_id(), agent_id)?;
+        Ok(())
+    }
 }

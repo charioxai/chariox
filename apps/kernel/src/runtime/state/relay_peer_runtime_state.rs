@@ -1179,25 +1179,50 @@ impl KernelRuntimeState {
         #[cfg(test)]
         admission_cut::at(admission_cut::Point::TurnStarted).await?;
         if let crate::session::PromptSubmissionOutcome::Queued { prompt } = &outcome {
-            self.start_leased_queue_of_ready_run(&run, prompt.target_agent_id());
+            self.settle_leased_queue_of_started_run(&run, prompt.target_agent_id())
+                .await;
         }
         Ok((run, outcome))
     }
 
-    /// The admission queues a prompt for a run it saw starting. A run that became ready before the
-    /// prompt was in the queue has looked there already and does not look again.
-    fn start_leased_queue_of_ready_run(&self, provider_run_id: &str, agent_id: &str) {
-        let started = match self.owned.provider_store.get_run(provider_run_id) {
-            Ok(run) if run.state() == crate::provider::ProviderRunState::Running => {
-                self.spawn_idle_local_prompt_queue_promotion(run.session_id(), agent_id)
-            }
-            // A starting run looks into the queue once it is ready.
-            Ok(_) => Ok(()),
+    /// The admission queues a prompt for a run it saw starting. A run that became ready or failed
+    /// before the prompt was in the queue has looked there already and does not look again.
+    async fn settle_leased_queue_of_started_run(&self, provider_run_id: &str, agent_id: &str) {
+        let settled = match self.owned.provider_store.get_run(provider_run_id) {
+            Ok(run) => match run.state() {
+                crate::provider::ProviderRunState::Running => {
+                    self.spawn_idle_local_prompt_queue_promotion(run.session_id(), agent_id)
+                }
+                crate::provider::ProviderRunState::Ended if run.terminal_diagnostic().is_some() => {
+                    self.drop_leased_prompt_of_failed_start(&run).await;
+                    Ok(())
+                }
+                // A starting run looks into the queue once it is ready.
+                _ => Ok(()),
+            },
             Err(error) => Err(error),
         };
         // The prompt is accepted: this cannot turn it into a refused one.
-        if let Err(error) = started {
+        if let Err(error) = settled {
             tracing::warn!(%error, provider_run_id, "could not look into a leased agent's queue again");
+        }
+    }
+
+    pub(super) async fn drop_leased_prompt_of_failed_start(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+    ) {
+        // A stopping worker fails every start; its next program still has the prompt.
+        if crate::process_spawn::closed() {
+            return;
+        }
+        let dropped = self
+            .with_app_side_effect(|app| {
+                RemoteLeaseRuntime::new(app).drop_prompt_queued_for_failed_start(run)
+            })
+            .await;
+        if let Err(error) = dropped {
+            tracing::warn!(%error, provider_run_id = run.id(), "could not drop the queued prompt of a failed start");
         }
     }
 
