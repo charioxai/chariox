@@ -15,7 +15,7 @@ import { installTabArrangementStyles } from "./shell-sheets.js"
 import { tabArrangementStyles } from "./tab-arrangement-styles.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { trackPointerDrag } from "./tab-drag.js"
-import { windowIcon } from "./window-title.js"
+import { WindowIcon } from "./window-icon.js"
 
 installTabArrangementStyles(tabArrangementStyles)
 
@@ -99,8 +99,8 @@ export const TabArrangementPopover = memo(function TabArrangementPopover({ ancho
 
   const item = (tab: WindowTab, slot: number | null) => (
     <article key={tab.id} className={`arrangement-window tab-arrangement-item${dragging === tab.id ? " dragging" : ""}`} data-tab-arrangement-item={tab.id} data-tab-arrangement-source-slot={slot ?? undefined} onPointerDown={event => beginDrag(tab.id, event)}>
-      <div className="arrangement-window-screen tab-arrangement-preview"><Icon name={windowIcon(tab)} /></div>
-      <span className="arrangement-window-title"><Icon name={windowIcon(tab)} /><strong>{String(tab.title ?? tab.id)}</strong></span>
+      <div className="arrangement-window-screen tab-arrangement-preview"><WindowIcon tab={tab} /></div>
+      <span className="arrangement-window-title"><WindowIcon tab={tab} /><strong>{String(tab.title ?? tab.id)}</strong></span>
     </article>
   )
   const column = (side: "left" | "right", rows: number, start: number) => (
