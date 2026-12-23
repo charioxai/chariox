@@ -2271,24 +2271,17 @@ mod receipt_tests {
         app.providers
             .terminate_run_provider_only(session, run)
             .unwrap();
-        let request = crate::provider::LaunchProviderRequest::new(
-            session,
-            "managed-dev-stub",
-            "managed-dev-stub",
-            "default",
-            "sonnet",
-        )
-        .with_agent_id(agent);
-        let successor = app
-            .providers
-            .start_run_provider_only(request)
+        let request = RemoteLeaseRuntime::new(app)
+            .prepare_leased_turn_relaunch(session, agent)
             .unwrap()
-            .run()
-            .id()
-            .to_string();
-        app.providers.mark_run_running(&successor).unwrap();
-        assert_ne!(run, successor);
-        successor
+            .expect("a leased turn is relaunched");
+        let successor = app.launch_leased_provider(request).unwrap();
+        assert_eq!(
+            successor.state(),
+            crate::provider::ProviderRunState::Running
+        );
+        assert_ne!(run, successor.id());
+        successor.id().to_string()
     }
 
     // A relaunch after a provider sign-in keeps the turn on a new run. The home can end the turn
