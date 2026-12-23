@@ -2529,14 +2529,14 @@ impl PromptStateOwner {
                 .any(|queued| queued.id() == waiting && queued.is_the_persons_own()),
         };
         let active = state.active_prompt.as_mut().filter(|_| theirs)?;
+        active.mark_person_joined(at_ms);
         Some(PersonJoined {
-            before: active.mark_person_joined(Some(at_ms)),
             turn: active.id().to_owned(),
             at_ms,
         })
     }
 
-    /// The person's message did not reach that turn. A later message of theirs that did keeps its mark.
+    /// The person's message did not reach that turn. Their other messages keep their marks.
     pub(crate) fn take_back_person_joined(
         &self,
         session: &RuntimeSession,
@@ -2547,10 +2547,12 @@ impl PromptStateOwner {
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = owner.ensure_agent_state(session, agent_id);
-        if let Some(active) = state.active_prompt.as_mut().filter(|active| {
-            active.id() == joined.turn && active.person_joined_at_ms() == Some(joined.at_ms)
-        }) {
-            active.mark_person_joined(joined.before);
+        if let Some(active) = state
+            .active_prompt
+            .as_mut()
+            .filter(|active| active.id() == joined.turn)
+        {
+            active.take_back_person_joined(joined.at_ms);
         }
     }
 
@@ -4410,12 +4412,11 @@ mod tests {
     }
 }
 
-/// A turn that the person wrote into, and what to put back if their message does not arrive there.
+/// A turn that the person wrote into, and the mark to take back if their message does not arrive there.
 #[derive(Debug)]
 pub(crate) struct PersonJoined {
     turn: String,
     at_ms: u64,
-    before: Option<u64>,
 }
 
 #[cfg(test)]

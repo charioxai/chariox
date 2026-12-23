@@ -270,9 +270,9 @@ pub(crate) struct DurablePromptPrivateState {
     /// An agent sent this through a kernel request, not the person from a client of theirs.
     #[serde(default, skip_serializing_if = "is_false_bool")]
     sent_by_an_agent: bool,
-    /// When the person last wrote into this turn while it ran.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    person_joined_at_ms: Option<u64>,
+    /// When the person wrote into this turn while it ran, once per message that is on its way or arrived.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    person_joined_at_ms: Vec<u64>,
     /// The goal this queued `/goal` prompt starts when its turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_goal: Option<PendingGoal>,
@@ -310,7 +310,7 @@ struct PromptPrivateMetadata {
     inbox_wakes: Vec<u64>,
     queued_text_edited: bool,
     sent_by_an_agent: bool,
-    person_joined_at_ms: Option<u64>,
+    person_joined_at_ms: Vec<u64>,
     pending_goal: Option<PendingGoal>,
 }
 
@@ -628,7 +628,7 @@ impl PromptQueueItem {
                     && metadata.source_client_id.is_none()
                     && metadata.source_user_id.is_none()
                     && !metadata.sent_by_an_agent
-                    && metadata.person_joined_at_ms.is_none()
+                    && metadata.person_joined_at_ms.is_empty()
                 {
                     self.private_metadata = None;
                 }
@@ -1334,7 +1334,7 @@ impl PromptQueueItem {
             && !private.local_steer_submitted
             && !private.question_wait_stopped
             && !private.sent_by_an_agent
-            && private.person_joined_at_ms.is_none()
+            && private.person_joined_at_ms.is_empty()
             && private.pending_goal.is_none()
         {
             self.private_metadata = None;
@@ -1372,7 +1372,7 @@ impl PromptQueueItem {
             inbox_wakes: private.inbox_wakes.clone(),
             queued_text_edited: private.queued_text_edited,
             sent_by_an_agent: private.sent_by_an_agent,
-            person_joined_at_ms: private.person_joined_at_ms,
+            person_joined_at_ms: private.person_joined_at_ms.clone(),
             pending_goal: private.pending_goal.clone(),
         }));
         self.restore_remote_steer_outcome_uncertainty(private.remote_steer_uncertainty.clone());
@@ -1425,21 +1425,27 @@ impl PromptQueueItem {
             .sent_by_an_agent = true;
     }
 
-    /// Returns what stood there before.
-    pub(crate) fn mark_person_joined(&mut self, at_ms: Option<u64>) -> Option<u64> {
-        std::mem::replace(
-            &mut self
-                .private_metadata
-                .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
-                .person_joined_at_ms,
-            at_ms,
-        )
+    pub(crate) fn mark_person_joined(&mut self, at_ms: u64) {
+        self.private_metadata
+            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
+            .person_joined_at_ms
+            .push(at_ms);
+    }
+
+    /// That one message of the person did not arrive; the marks of their other messages stay.
+    pub(crate) fn take_back_person_joined(&mut self, at_ms: u64) {
+        if let Some(metadata) = self.private_metadata.as_deref_mut() {
+            let joined = &mut metadata.person_joined_at_ms;
+            if let Some(index) = joined.iter().position(|joined_at| *joined_at == at_ms) {
+                joined.remove(index);
+            }
+        }
     }
 
     pub(crate) fn person_joined_at_ms(&self) -> Option<u64> {
         self.private_metadata
             .as_deref()
-            .and_then(|metadata| metadata.person_joined_at_ms)
+            .and_then(|metadata| metadata.person_joined_at_ms.iter().copied().max())
     }
 
     pub fn is_external(&self) -> bool {
@@ -1624,7 +1630,7 @@ mod tests {
             assert_eq!(other.person_asked_at_ms(), None, "{what}");
             // The person writes into that turn while it runs: from then on they asked. A restart keeps both facts.
             let mut joined = other.clone();
-            joined.mark_person_joined(Some(77));
+            joined.mark_person_joined(77);
             assert_eq!(joined.person_asked_at_ms(), Some(77), "{what}");
             for kept in [&other, &joined] {
                 let Some(private) = DurablePromptPrivateState::from_prompt("room", kept) else {

@@ -201,7 +201,10 @@ impl AgentPromptCommandService {
                 self.request_authority(),
             )
             .await;
-        if steered.is_err() {
+        if steered
+            .as_ref()
+            .is_err_and(|error| !error.steer_may_have_arrived())
+        {
             self.state
                 .note_the_person_did_not_join(session_id, target_agent_id, joined);
         }
@@ -229,8 +232,7 @@ impl AgentPromptCommandService {
             .with_external_command_authority(self.request_authority())
             .steer_active_prompt(request)
             .await;
-        // Refused, or it waits as the next prompt instead.
-        if !matches!(steered, Ok(Some(_))) {
+        if !may_have_reached_the_turn(&steered) {
             self.state.note_the_person_did_not_join(
                 &request.session_id,
                 &request.target_agent_id,
@@ -400,5 +402,43 @@ impl AgentPromptCommandService {
 
     fn dispatch_context(&self) -> AgentPromptDispatchContext {
         AgentPromptDispatchContext::new(self.state.clone(), self.provider_runtime_lanes.clone())
+    }
+}
+
+/// Whether the person's message is in the running turn, or may be. Not so when it was refused, or waits as the next
+/// prompt instead.
+fn may_have_reached_the_turn<T>(steered: &Result<Option<T>, DaemonError>) -> bool {
+    match steered {
+        Ok(delivered) => delivered.is_some(),
+        Err(error) => error.steer_may_have_arrived(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Row 1936: the agent may be working on the person's question already, so it may read the call.
+    #[test]
+    fn row_1936_a_message_without_its_confirmation_still_counts_as_the_person_asking() {
+        let unconfirmed = || DaemonError::ProviderPromptSteerUnconfirmed {
+            provider_run_id: "run".into(),
+        };
+        let unrecorded = || DaemonError::SteerDeliveredEventUnrecorded {
+            steer_id: "steer".into(),
+        };
+        for reached in [Ok(Some(())), Err(unconfirmed()), Err(unrecorded())] {
+            assert!(may_have_reached_the_turn(&reached), "{reached:?}");
+        }
+        let refused = DaemonError::LocalTransport {
+            operation: "steer active prompt",
+            message: "refused".into(),
+        };
+        for not_reached in [Ok(None), Err(refused.steer_not_submitted(true))] {
+            assert!(
+                !may_have_reached_the_turn::<()>(&not_reached),
+                "{not_reached:?}"
+            );
+        }
     }
 }

@@ -165,6 +165,15 @@ async fn row_1936_a_message_that_did_not_reach_the_turn_is_not_the_person_asking
         assert_eq!(asked(), None, "exact turn: {require_exact_turn}");
     }
 
+    // Two on their way at the same time, both refused, the first one first: nothing is left of either.
+    let on_their_way =
+        [(); 2].map(|()| state.note_the_person_joins(session.id(), agent.id(), Ok(None)));
+    assert!(on_their_way.iter().all(Option::is_some) && asked().is_some());
+    for refused in on_their_way {
+        state.note_the_person_did_not_join(session.id(), agent.id(), refused);
+    }
+    assert_eq!(asked(), None);
+
     // One that did arrive keeps its mark when a later one is refused.
     let arrived = state.note_the_person_joins(session.id(), agent.id(), Ok(Some(active.id())));
     assert!(arrived.is_some() && asked().is_some());
