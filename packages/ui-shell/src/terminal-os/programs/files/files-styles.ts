@@ -139,7 +139,7 @@ export const filesStyles = `
   .terminal-os .files-switch .window-tab { padding: 0 var(--density-pad-block); }
   .terminal-os .files-column { flex: 0 0 min(calc(var(--room-panel-w) + var(--density-gap) * 6), 85%); }
   .terminal-os .files-columns > .files-column:last-child:not(.files-preview) { flex: 1 0 100%; max-width: 100%; }
-  .terminal-os .files-column.files-preview { flex: 1 0 100%; }
+  .terminal-os .files-column.files-preview { flex: 1 0 100%; max-width: 100%; }
 }
 @media (max-width: 768px) {
   .terminal-os .files-split { flex-direction: column; }

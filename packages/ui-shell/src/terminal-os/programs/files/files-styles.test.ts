@@ -30,5 +30,9 @@ test("Row 1661: narrow Files drawer wraps toolbar buttons without sideways scrol
 
   const lastColRule = /\.files-columns\s*>\s*\.files-column:last-child:not\(\.files-preview\)\s*\{([^}]*)\}/.exec(narrow)
   assert.ok(lastColRule, "narrow files-window container must override .files-columns > .files-column:last-child:not(.files-preview) so 232px min basis does not clip filenames on the left")
-  assert.match(lastColRule[1]!, /flex:\s*1\s+0\s+100%|max-width:\s*100%/, "narrow last column must stay within 100% container width instead of overflowing 232px")
+  // FilesColumns sets an inline flex-basis on the last column, so only max-width holds it inside the drawer.
+  assert.match(lastColRule[1]!, /max-width:\s*100%/, "narrow last column must stay inside the drawer")
+  const previewRule = /\.files-column\.files-preview\s*\{([^}]*)\}/.exec(narrow)
+  assert.ok(previewRule, "narrow files-window container must size the preview column")
+  assert.match(previewRule[1]!, /max-width:\s*100%/, "narrow preview column must stay inside the drawer")
 })
