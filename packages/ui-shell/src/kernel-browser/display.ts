@@ -114,7 +114,7 @@ interface PipelinedDisplay {
  readonly binding?:Mirror2RegionBinding; readonly error:unknown; readonly running:boolean
  /** Pushed displays only (protocol 720 Tab display). */
  park?(parked:boolean):Promise<unknown>
- readonly presenter?:{videoSink:{snapshot(context:CanvasRenderingContext2D):boolean|void;last?:VideoFrame|null;writeExternalFrame?(frame:VideoFrame):void;armFront?():void}}
+ readonly presenter?:{videoSink:{snapshot(context:CanvasRenderingContext2D):boolean|void;last?:VideoFrame|null;writeExternalFrame?(frame:VideoFrame):void;armFront?():void;front?:{hidden:boolean}|null}}
 }
 type PresenterModule={attachBrowserDisplay(canvas:HTMLCanvasElement,transport:object,tab:object,options:object):Promise<PipelinedDisplay>}
 let nextTimingStream=0
@@ -139,7 +139,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
  const document=canvas.ownerDocument,abort=new AbortController()
  let documentId: string | undefined
  // The kernel marks the first picture after its own switch to video. A later one may be painted in its place.
- let switchReceived=false,switchShown=false
+ let switchReceived=false,switchShown=false,switchPainted:(()=>void)|undefined
  let closed=false,skipRemoteClose=false,remoteRetired=false,paint=0,acknowledged=0,viewport: BrowserViewport | null = null,closing: Promise<void> | undefined
  // A paint wakes a waiting next() at once; the short poll only notices errors and the deadline.
  let painted:(()=>void)|undefined
@@ -185,7 +185,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   onPresented:(frame:{document_id:string;css_width:number;css_height:number;sequence:number;kind:string;codec?:string;stripes?:Array<{codec:string}>},timing?:{decodedAt:number;committedAt?:number;writtenAt?:number;mediaTimestamp?:number})=>{
    // A canvas projected later than its paint shows a new-size frame stretched for a frame (live resize).
    callbacks?.presentedSize?.({width:frame.css_width,height:frame.css_height})
-   documentId=frame.document_id;switchShown=switchReceived
+   documentId=frame.document_id;switchShown=switchReceived;if(switchShown)switchPainted?.()
    const presentedSubId=(Reflect.get(frame,displaySubscriptionIdSymbol) as string|undefined)??negotiatedId
    if(presentedSubId&&canvas.dataset.displaySubId!==presentedSubId)canvas.dataset.displaySubId=presentedSubId
    const received=Reflect.get(frame,displayReceivedAtSymbol)
@@ -278,6 +278,19 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   switched:()=>switchShown,
   park:(parked:boolean)=>{if(parked)switchReceived=switchShown=false;return display.park?display.park(parked):Promise.reject(Error('Browser display cannot park'))},
   armReveal:()=>{if(!closed)display.presenter?.videoSink.armFront?.()},
+  // Every change of this page is a drawing of the whole screen, and a picture that arrives meanwhile waits for the next
+  // one. While the front canvas is up, the page has nothing to do until the kernel's first picture is on the screen there.
+  revealed:async(ms=120)=>{
+   const view=canvas.ownerDocument.defaultView
+   if(closed||!view?.requestAnimationFrame||canvas.ownerDocument.hidden||display.presenter?.videoSink.front?.hidden!==false)return
+   await new Promise<void>(resolve=>{
+    const done=()=>{clearTimeout(timer);if(switchPainted===painted)switchPainted=undefined;resolve()}
+    const timer=setTimeout(done,ms)
+    const painted=()=>view.requestAnimationFrame(()=>view.requestAnimationFrame(done))
+    if(switchShown)painted();else switchPainted=painted
+    abort.signal.addEventListener('abort',done,{once:true})
+   })
+  },
   blank:()=>{const sink=display.presenter?.videoSink;return !!sink&&canvasIsBlank(canvas,context=>sink.snapshot(context))},
   close(options?:{preserveFrame?:boolean;suspend?:boolean;skipRemote?:boolean}){
    return closing ??= (async()=>{

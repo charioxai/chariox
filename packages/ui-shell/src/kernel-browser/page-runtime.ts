@@ -536,6 +536,7 @@ export function startBrowserPage(options: {
         present(pendingBgPacket)
       }
       failure=await ended
+      if(active&&!bgMode&&kernelFallback&&!first&&(failure==='byte_budget'||failure==='node_budget'))await transition?.revealed()
       if(active)diagnostic("mirror_ended",failure,{wire:2})
     } catch(error) {failure=error;if(active)diagnostic("mirror_attach_error",error,{wire:2})} finally {
       current=false

@@ -19,6 +19,8 @@ export type NavigationDisplay = {
  readonly tabDisplay?: boolean; park?(parked: boolean): Promise<unknown>
  /** Row 1448: for a short time, the first picture of the kernel's own switch to video may go on the screen ahead of this page. */
  armReveal?(): void
+ /** Row 1448: settles once that picture is on the screen (at once if none is expected, and after a moment in any case). */
+ revealed?(): Promise<void>
  /** Row 1448: a picture made after the kernel's own switch to video is on the screen. A parked display also gets single pictures
   * that only keep it current; those are older than what the person just did. */
  switched?(): boolean
@@ -198,6 +200,11 @@ export class BrowserNavigationTransition {
  arm(): void {
   if(this.closed||this.active||this.running||this.showingHistory||!this.display?.tabDisplay)return
   this.display.armReveal?.()
+ }
+ /** Row 1448: a size refusal after a click: the first video picture goes on the screen ahead of this page, undisturbed. */
+ async revealed():Promise<void>{
+  if(this.closed||this.active||this.running||this.warming||this.showingHistory||!this.display?.tabDisplay)return
+  await this.display.revealed?.()
  }
  /** A size refusal leaves the same page on screen. Resume its parked Tab
   * display while the mirror releases its resources, including the read already
