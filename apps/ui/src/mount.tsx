@@ -13,6 +13,7 @@ import { createKernelSetup } from "@chariox/ui-shell/terminal-os/kernel-setup"
 import { openProgram } from "@chariox/ui-shell/terminal-os/programs/open-program"
 import { ownerViewTabIdentity } from "@chariox/ui-shell/terminal-os/owner-view-tab"
 import { CloudAccount } from "@chariox/ui-shell/terminal-os/settings-cloud-account"
+import { ShellLink } from "@chariox/ui-shell/terminal-os/shell-link"
 import { browserClientStorage } from "@chariox/ui-web-platform/browser-client-storage"
 import { browserDictationRecorder } from "@chariox/ui-web-platform/browser-dictation"
 import { browserKernelLinks } from "@chariox/ui-web-platform/browser-kernel-links"
@@ -107,7 +108,14 @@ export async function mount(document: Document, local: Awaited<ReturnType<typeof
     extensions: {
       settings: { subsections: [{
         id: "connect-account", targetSection: "machines", placement: "after-list",
-        render: () => account ? <CloudAccount account={account} /> : <a className="nav-row nav-row-primary" href={accountUrl.href} target="_blank" rel="noopener noreferrer">Connect an account</a>,
+        render: () => account
+          ? <CloudAccount account={account} />
+          : local
+            ? <section className="settings-account-group" aria-label="Account" data-cloud-account="unconfigured">
+                <h3 className="settings-window-section">Account</h3>
+                <p className="settings-accounts-note">Signing in is not set up on this machine. It keeps working on its own.</p>
+              </section>
+            : <ShellLink className="nav-row nav-row-primary" href={accountUrl.href} target="_blank" rel="noopener noreferrer" data-action="open-cloud-account">Connect an account</ShellLink>,
       }] },
     },
   })

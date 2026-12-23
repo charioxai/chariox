@@ -37,8 +37,8 @@ const noCarriers: readonly [] = []
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
 
-async function openPage(t: TestContext, kernel: KernelLink, { paired = false, desktopHost, local = false, indexedDB }: { readonly paired?: boolean; readonly desktopHost?: object; readonly local?: boolean; readonly indexedDB?: IDBFactory } = {}) {
-  const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { pretendToBeVisual: true, url: "http://127.0.0.1:44123/terminal" })
+async function openPage(t: TestContext, kernel: KernelLink, { paired = false, desktopHost, local = false, indexedDB, url = "http://127.0.0.1:44123/terminal" }: { readonly paired?: boolean; readonly desktopHost?: object; readonly local?: boolean; readonly indexedDB?: IDBFactory; readonly url?: string } = {}) {
+  const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { pretendToBeVisual: true, url })
   const page = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, MutationObserver: dom.window.MutationObserver, HTMLDialogElement: dom.window.HTMLDialogElement, IS_REACT_ACT_ENVIRONMENT: true, __charioxDesktopHost: desktopHost, indexedDB }
   const before = Object.fromEntries(Object.keys(page).map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]))
   Object.assign(globalThis, page)
@@ -222,4 +222,29 @@ for (const local of [true, false]) test(`row 1570: ${local ? "the device's own p
   assert.deepEqual(owners(), [own], "only the records of this page's owner are left")
   assert.equal(owners(people.store).includes("local-ui:kernel-0"), false, "the earlier owner's settings are gone too")
   assert.ok([...browser.rows().values()].some(row => row.resource === "row-1570"), "this page's own record is kept")
+})
+
+test("row 1807: local page without a Cloud address explains plainly that sign-in is not set up on this machine", async t => {
+  const kernel = new FakeKernel("kernel-1" as KernelId)
+  const page = await openPage(t, kernel, { local: true })
+  await act(async () => { kernel.setStatus({ state: "ready", protocol: 572 }) })
+  await settle()
+  await page.click("[data-dock-item='settings']")
+  await settle()
+  await page.click("[data-settings-section='machines']")
+  await settle()
+  const section = page.doc.querySelector<HTMLElement>("[data-cloud-account='unconfigured']")
+  assert.ok(section, "Settings > Machines shows the unconfigured Account section when no Cloud address is set")
+  assert.match(section.textContent ?? "", /Signing in is not set up on this machine/i)
+  assert.doesNotMatch(section.textContent ?? "", /CHARIOX_CLOUD_API_URL|kernel\.env|staging/i)
+  assert.equal(section.querySelector("[data-action='open-cloud-account']"), null, "no unhelpful Cloud link when sign-in is not set up on this machine")
+})
+
+test("row 1807: non-local Connect an account link routes through ShellLink in kiosk mode", async t => {
+  const page = await openPage(t, answeringKernel(async () => sessions), { url: "http://127.0.0.1:44123/terminal?kiosk=1" })
+  await settle()
+  const link = page.doc.querySelector<HTMLElement>("[data-action='open-cloud-account']")
+  assert.ok(link, "Connect an account entry is rendered in Settings > Machines")
+  assert.equal(link.getAttribute("href"), null, "kiosk ShellLink omits DOM href instead of rendering a bare <a>")
+  assert.equal(link.getAttribute("role"), "link", "kiosk ShellLink keeps accessible role=link")
 })
