@@ -1930,16 +1930,17 @@ const { decodePng } = await import("./kernel-browser-pixels.mjs");
 // Row 1449 (anthropic.com): the still of a video from another site is cut out of the screen, which already shows the dark layer the
 // page lays over it; the viewer's copy draws that layer again, so the still must hold the video as it is below it.
 test("Row 1449: a video's still from the screen does not hold the see-through layer above it", () => mirrored(
-  `<style>body{margin:0}main{position:relative;width:320px}video{display:block;width:320px;height:180px;background:#d08040}i{position:absolute;inset:0;pointer-events:none}</style>${['', '<i style="background:rgba(20,20,60,.6);opacity:.5"></i>', '<i style="background:rgba(20,20,60,.6);left:50%"></i>'].map((layer, n) => `<main><video id="v${n}" src="http://localhost:PORT/alpha.webm" preload="auto"></video>${layer}</main>`).join('')}`,
+  `<style>body{margin:0}main{position:relative;width:320px}video{display:block;width:320px;height:180px;background:#d08040}i{position:absolute;inset:0;pointer-events:none}</style>${['', '<i style="background:rgba(20,20,60,.6);opacity:.5"></i>', '<i style="background:rgba(20,20,60,.6);left:50%"></i>', '<i style="background:rgba(20,20,60,.6);opacity:.5"></i>'].map((layer, n) => `<main${n === 3 ? ' style="height:120px;overflow:hidden"' : ''}><video id="v${n}" src="http://localhost:PORT/alpha.webm" preload="auto"></video>${layer}</main>`).join('')}`,
   async ({ next, evaluate, host, subscription_id }) => {
     await evaluate(`Promise.all([...document.querySelectorAll('video')].map(v => v.readyState >= 2 || new Promise(done => v.addEventListener('loadeddata', done, { once: true })))).then(() => true)`);
     const stills = new Map(), take = packet => { for (const tile of packet.tiles ?? []) stills.set(tile.node_id, decodePng(tile.data_base64)); };
     take(await next());
-    const world = host.mirror.streams.get(subscription_id).world, ids = await host.mirror.v2.evaluate(world, `['v0','v1','v2'].map(id => ${world.ref}.idOfNode.call(document.getElementById(id)))`);
+    const world = host.mirror.streams.get(subscription_id).world, ids = await host.mirror.v2.evaluate(world, `['v0','v1','v2','v3'].map(id => ${world.ref}.idOfNode.call(document.getElementById(id)))`);
     for (let i = 0; i < 12 && !ids.every(id => stills.has(id)); i++) take(await next(300));
     const at = (id, x, y) => { const { width, pixels } = stills.get(id), i = (y * width + x) * 4; return [...pixels.subarray(i, i + 3)]; }, near = (a, b) => a.every((v, i) => Math.abs(v - b[i]) <= 3);
     for (const [x, y] of [[20, 20], [160, 90], [300, 160]]) assert(near(at(ids[1], x, y), at(ids[0], x, y)), `the video below the layer (${at(ids[1], x, y)}), as without one (${at(ids[0], x, y)})`);
     assert(near(at(ids[2], 20, 20), at(ids[0], 20, 20)) && !near(at(ids[2], 300, 160), at(ids[0], 300, 160)), "a layer over only a part of the video stays in the still as it is");
+    for (const [x, y] of [[20, 20], [160, 100]]) assert(near(at(ids[3], x, y), at(ids[0], x, y)), `the same under a frame that cuts the video off (${at(ids[3], x, y)})`);
     // The layer behind a cookie window (cnn.com): anywhere in the page, over all of it, half faded by its own wrapper.
     await evaluate(`document.body.insertAdjacentHTML('beforeend', '<section style="opacity:.8"><div><p style="position:fixed;inset:0;margin:0;background:rgba(0,0,0,.5);z-index:9"></p></div></section>')`);
     stills.delete(ids[0]);

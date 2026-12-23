@@ -20,16 +20,18 @@ const CASES = {
   light: { over: layer('background:rgba(255,255,255,.3)'), mix: [255, 0.3] },
   untouchable: { over: layer('background:rgba(0,0,0,.4);pointer-events:none'), mix: [0, 0.4] },
   window: { after: '<div style="position:fixed;inset:0;background:rgba(0,0,0,.6)"></div>', mix: [0, 0.6] },
+  // The frame shows only the upper part of the video, and its layer is no higher than the frame.
+  cropped: { over: layer('background:rgba(0,0,0,.5)'), mix: [0, 0.5], frame: 'height:120px;overflow:hidden' },
   faded: { over: layer('background:#000;opacity:.5'), mix: [0, 0.5] },
 }
 
 test('Row 1449: a live region cut from the screen shows a layer of the page once', async t => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE ?? '/opt/brux-r3-chrome/chrome-linux64/chrome', headless: true, args: ['--disable-dev-shm-usage'] })
   t.after(() => browser.close())
-  const run = async (over, after, frame, layered, { frames = 12, lateLayer = '' } = {}) => {
+  const run = async (over, after, frame, layered, { frames = 12, lateLayer = '', box = 'height:180px' } = {}) => {
     const page = await browser.newPage({ viewport: { width: 500, height: 400 }, deviceScaleFactor: 1 })
     // A secure address: the live track exists only there.
-    await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><body style="margin:0"><div style="position:relative;width:320px;height:180px"><video style="position:absolute;inset:0;width:320px;height:180px"></video>${over}</div>${after}` }))
+    await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><body style="margin:0"><div style="position:relative;width:320px;${box}"><video style="position:absolute;inset:0;width:320px;height:180px"></video>${over}</div>${after}` }))
     await page.goto('https://viewer.invalid/')
     await page.addScriptTag({ content: bundle.outputFiles[0].text })
     const styles = await page.evaluate(async ({ frame, layered, frames, lateLayer }) => {
@@ -52,10 +54,10 @@ test('Row 1449: a live region cut from the screen shows a layer of the page once
     return { at, left, ...styles }
   }
   const near = (got, want, name) => assert.ok(got.every((v, i) => Math.abs(v - want[i]) <= 5), `${name}: ${got} for ${want}`)
-  for (const [name, { over = '', after = '', mix: [value, alpha] }] of Object.entries(CASES)) {
+  for (const [name, { over = '', after = '', mix: [value, alpha], frame }] of Object.entries(CASES)) {
     // What the screen shows, and so what the kernel sends, is the video's colour already mixed with the layer.
     const seen = [136, 153, 170].map(v => Math.round(v * (1 - alpha) + value * alpha))
-    const got = await run(over, after, seen, true)
+    const got = await run(over, after, seen, true, { box: frame })
     assert.equal(got.live, 4, `${name}: live`)
     near(got.at, seen, name)
     assert.equal(got.left, '', `${name}: the filter goes with the live video`)

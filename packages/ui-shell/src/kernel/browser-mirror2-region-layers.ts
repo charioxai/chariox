@@ -4,6 +4,8 @@
 // under a title, the one behind a cookie window), and the mirrored page draws that layer again above the video. The layer's
 // share is taken out of the live picture by a filter on the video element, so that the picture is right once.
 // The same layers count as for the kernel's stills (layersOver in kernel-browser-mirror2-observer.mjs).
+import { ancestorClipRect } from './browser-mirror2-region-composite.js'
+
 type Layer = { value: number; alpha: number }
 
 const styleOf = (at: Element): CSSStyleDeclaration => (at.ownerDocument.defaultView ?? window).getComputedStyle(at)
@@ -15,7 +17,10 @@ const WIDE = /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)$/
 function layersOver(video: Element): Layer[] {
   const view = video.ownerDocument.defaultView, own = video.getBoundingClientRect(), root = video.getRootNode() as Document | ShadowRoot
   if (!view || typeof root.elementsFromPoint !== 'function') return []
-  const left = Math.max(0, own.left), top = Math.max(0, own.top), right = Math.min(view.innerWidth, own.right), bottom = Math.min(view.innerHeight, own.bottom)
+  // What its frame in the page cuts off does not show, and a layer in that frame does not reach there.
+  const clip = ancestorClipRect(video, view.frameElement?.ownerDocument ?? video.ownerDocument)
+  const left = Math.max(0, own.left, clip?.left ?? 0), top = Math.max(0, own.top, clip?.top ?? 0)
+  const right = Math.min(view.innerWidth, own.right, clip?.right ?? Infinity), bottom = Math.min(view.innerHeight, own.bottom, clip?.bottom ?? Infinity)
   if (!(right - left > 2 && bottom - top > 2)) return []
   const layer = (at: Element): Layer | null => {
     const style = styleOf(at), box = at.getBoundingClientRect()
