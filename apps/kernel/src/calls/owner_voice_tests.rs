@@ -11,6 +11,7 @@ use super::bridge::{BridgeHandle, CallAudioBridge, CallAudioUse, CallStreams, Lo
 use super::caller_voice::VoiceMatch;
 use super::owner_voice::{OwnerVoice, VoiceModel};
 use crate::error::DaemonError;
+use crate::test_temp_dir::TestTempDir;
 use crate::voice::catalog::FileSpec;
 
 const OWNER: &str = "owner-1";

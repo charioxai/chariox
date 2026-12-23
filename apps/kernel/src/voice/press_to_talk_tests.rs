@@ -271,7 +271,7 @@ async fn a_loud_place_ends_at_the_longest_recording() {
 
 #[tokio::test(start_paused = true)]
 async fn a_recorder_that_ends_and_words_that_fail_are_said_plainly() {
-    let ended = listen(tokio::io::empty(), Arc::new(Words), |_| {}).await;
+    let ended = listen(tokio::io::empty(), Arc::new(Words), None, |_| {}).await;
     assert_eq!(ended.state, LockTalkState::NoMicrophone);
     let (last, _, _) = hear(
         &[(ROOM, 500), (VOICE, 2000), (ROOM, 5000)],
