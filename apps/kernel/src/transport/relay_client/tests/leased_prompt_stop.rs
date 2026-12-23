@@ -24,6 +24,9 @@ enum Answer {
     Never,
     /// It cannot tell yet.
     Undecided,
+    /// Its program is being replaced: the submission's answer is lost, and the receipt says that
+    /// the worker refused to start the turn.
+    Refused,
 }
 
 /// What the worker does and what it has been asked, shared with the test.
@@ -55,6 +58,10 @@ struct Worker {
     holds_completion: bool,
     /// Its receipt of the first prompt never says that the turn is over.
     receipt_stays_active: bool,
+    /// The answer to the first prompt's receipt question is on its way and does not arrive yet.
+    holds_receipt: bool,
+    /// The home has asked for that receipt.
+    receipt_asked: bool,
     /// The home's Room and agent.
     home: (String, String),
     /// A later prompt arrived while the first one's run still worked or its rest was still there.
@@ -138,6 +145,19 @@ impl Worker {
                 if self.away {
                     return None;
                 }
+                if self.first_submit == Answer::Refused
+                    && self
+                        .submitted
+                        .first()
+                        .is_none_or(|first| *first == home_prompt_id)
+                {
+                    self.submitted.push(home_prompt_id);
+                    return Some(Err(chariox_relay::protocol::RelayError {
+                        code: "target_disconnected".to_string(),
+                        message: "target daemon disconnected from relay".to_string(),
+                        retryable: true,
+                    }));
+                }
                 let first = self.submitted.is_empty();
                 self.overlapped |= !first && (!self.first_run_over || self.rest);
                 self.submitted.push(home_prompt_id.clone());
@@ -161,6 +181,20 @@ impl Worker {
                         code: "request_failed".to_string(),
                         message: "the worker retained no execution lease".to_string(),
                         retryable: false,
+                    }));
+                }
+                self.receipt_asked |= first;
+                if first && self.first_receipt == Answer::Refused {
+                    return Some(Ok(RelayPeerResponse::LeasedPromptReceiptQueried {
+                        receipt: Some(LeasedPromptReceipt {
+                            worker_provider_run_id: String::new(),
+                            home_prompt_id,
+                            phase: LeasedPromptReceiptPhase::AdmissionRejected(
+                                crate::transport::relay_peer::LeasedPromptRejection::Other,
+                            ),
+                            target_home_prompt_id: None,
+                            execution_lease_id: Some(LEASE.to_string()),
+                        }),
                     }));
                 }
                 if first && self.first_receipt == Answer::Undecided {
@@ -360,6 +394,8 @@ impl StopWorld {
             ends_at_stop: false,
             holds_completion: false,
             receipt_stays_active: false,
+            holds_receipt: false,
+            receipt_asked: false,
             home: Default::default(),
             overlapped: false,
         }));
@@ -408,6 +444,14 @@ impl StopWorld {
                         }) if !completions.is_empty()
                     ) {
                         while worker.lock().unwrap().holds_completion {
+                            sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    if matches!(
+                        &answer,
+                        Ok(RelayPeerResponse::LeasedPromptReceiptQueried { .. })
+                    ) {
+                        while worker.lock().unwrap().holds_receipt {
                             sleep(Duration::from_millis(5)).await;
                         }
                     }
@@ -578,6 +622,15 @@ impl StopWorld {
             .prompt_owner_active_prompt_for_agent_snapshot(&self.session_id, &self.agent_id)
             .expect("home active prompt should be readable")
             .map(|prompt| prompt.id().to_string())
+    }
+
+    async fn active_status(&self) -> Option<crate::session::PromptStatus> {
+        self.app
+            .lock()
+            .await
+            .prompt_owner_active_prompt_for_agent_snapshot(&self.session_id, &self.agent_id)
+            .expect("home active prompt should be readable")
+            .map(|prompt| prompt.status())
     }
 
     async fn until(&self, what: &str, limit: Duration, done: impl Fn(&Worker) -> bool) {
@@ -824,6 +877,59 @@ fn stop_ends_a_turn_whose_submission_the_worker_never_answers() {
         assert!(!world.worker.lock().unwrap().overlapped);
         assert_eq!(world.owed_stops(), 0);
         assert_eq!(world.active().await, Some(waiting));
+        world.end().await;
+    });
+}
+
+/// The worker refused the start because its program was being replaced, and the home learns that
+/// while the person's Stop is ending the turn: the turn is stopped, not failed, and the waiting
+/// message goes out once.
+#[test]
+fn a_refused_start_that_arrives_during_stop_does_not_hold_the_waiting_message() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-refused-start", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Refused, Answer::Refused, Answer::Yes).await;
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.holds_receipt = true;
+            // No run of it ever existed.
+            worker.first_run_over = true;
+        }
+        let first = world.message(STOPPED).await;
+        world
+            .until(
+                "the home asks what became of the first message",
+                Duration::from_secs(10),
+                |worker| worker.receipt_asked,
+            )
+            .await;
+        let waiting = world.message(WAITING).await;
+
+        tokio::join!(world.stop_turn(&first), async {
+            while world.active_status().await != Some(crate::session::PromptStatus::Cancelling) {
+                sleep(Duration::from_millis(1)).await;
+            }
+            world.worker.lock().unwrap().holds_receipt = false;
+        });
+        world.waiting_message_runs(&waiting).await;
+        // Any moment later: it is sent once.
+        sleep(Duration::from_secs(1)).await;
+        let sent = world.worker.lock().unwrap().submitted.clone();
+        assert_eq!(sent.iter().filter(|id| **id == waiting).count(), 1);
+        assert_ne!(
+            world
+                .app
+                .lock()
+                .await
+                .agents()
+                .get_agent(&world.agent_id)
+                .expect("home agent should exist")
+                .state(),
+            crate::agent::AgentState::Error
+        );
+        assert_eq!(world.owed_stops(), 0);
         world.end().await;
     });
 }

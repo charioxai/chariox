@@ -58,6 +58,7 @@ impl KernelRuntimeState {
                     let _ = self.owned.session_snapshot(&dispatch.session_id)?;
                 }
                 RemotePromptDispatchSettlement::Superseded
+                | RemotePromptDispatchSettlement::Stopping
                 | RemotePromptDispatchSettlement::Rejected(_) => {}
                 RemotePromptDispatchSettlement::BindingChanged(_) => {
                     return Err(DaemonError::LocalTransport {
@@ -116,6 +117,14 @@ impl KernelRuntimeState {
                 self.end_rejected_remote_dispatch(&dispatch, &settlement)
                     .await;
                 // The refusal stays this dispatch's result.
+                return result.map(|_| ());
+            }
+            (RemotePromptDispatchSettlement::Stopping, result) => {
+                self.end_stopped_remote_prompt(
+                    &dispatch.session_id,
+                    &dispatch.agent_id,
+                    &dispatch.prompt_id,
+                )?;
                 return result.map(|_| ());
             }
             (RemotePromptDispatchSettlement::Settled(_), Err(error)) => return Err(error),
