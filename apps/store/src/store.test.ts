@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   buildStoreCatalog,
   STORE_CATALOG_SCHEMA,
+  summarizeManifestAccess,
   validateSvgIcon,
   verifyStoreCatalog,
 } from "./catalog.js";
@@ -197,4 +198,58 @@ test("supports unsigned mac-sign staging and rejects active SVG icons", () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("summarizeManifestAccess names capabilities.tcp server reachability and ports", () => {
+  assert.deepEqual(
+    summarizeManifestAccess({
+      appId: "com.chariox.mail",
+      version: "0.1.4",
+      capabilities: {
+        tcp: {
+          allowedPorts: [143, 443, 465, 587, 993, 2525],
+          allowDynamicHosts: true,
+          requireTls: true,
+          allowStartTls: true,
+        },
+      },
+    }),
+    [
+      "Isolated App data stored on the chosen machine",
+      "Connects to any server you choose (ports 143, 443, 465, 587, 993, 2525)",
+    ],
+  );
+  assert.deepEqual(
+    summarizeManifestAccess({
+      appId: "com.chariox.calendar",
+      version: "0.1.0",
+      capabilities: {
+        tcp: {
+          allowedPorts: [443],
+          allowDynamicHosts: true,
+          requireTls: true,
+        },
+      },
+    }),
+    [
+      "Isolated App data stored on the chosen machine",
+      "Connects to any server you choose (port 443)",
+    ],
+  );
+  assert.deepEqual(
+    summarizeManifestAccess({
+      appId: "com.example.tcp",
+      version: "1.0.0",
+      capabilities: {
+        tcp: {
+          allowedPorts: [8443, 443, 443],
+          allowDynamicHosts: false,
+        },
+      },
+    }),
+    [
+      "Isolated App data stored on the chosen machine",
+      "Connects to network servers (ports 443, 8443)",
+    ],
+  );
 });
