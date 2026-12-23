@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::local::LOCAL_DAEMON_PROTOCOL_VERSION;
 use crate::runtime::process_health::KernelProcessHealthSnapshot;
 use serde_json::Value;
@@ -8,7 +10,7 @@ fn daemon_health_cpu_protocol_shape() {
     let bytes = include_bytes!("daemon-health-cpu-1048.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "bef21294f457b50e185f2bedc91e17ca9df0acc5aa9bc5333d861bfbddaf0dde"
+        "92903afca299e3f333d00d0176f297906801a89eda63a8c0126a3e3f85f41f6b"
     );
     let fixture: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);
