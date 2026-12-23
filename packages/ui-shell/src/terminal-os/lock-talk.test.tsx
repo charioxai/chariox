@@ -33,7 +33,8 @@ async function lockedPhone(t: TestContext) {
     })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
   }
-  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1060 }))
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1062 }))
+  await shell.openRoom()
   await shell.kernel.pushResources()
   await says(locked)
   for (let i = 0; i < 40 && !shell.doc.querySelector("[data-device-lock-screen]"); i++) await says(locked)

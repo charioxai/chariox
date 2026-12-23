@@ -228,4 +228,5 @@ export type {
   LockNotificationSummary,
   LockScreenCard,
   LockScreenCardKind,
+  LockTalk,
 }
