@@ -64,9 +64,9 @@ const mapRow = (
 const agentNameInRoom = (entry: SubscriptionEntry, agentId: string): string =>
   entry.kernel.projects.flatMap(project => project.rooms).find(room => room.room.id === entry.roomId)?.agents.find(agent => agent.id === agentId)?.name ?? agentId
 
-/** The list can only be called empty when every machine that can be reached has answered since the tab was opened: a remembered empty list may be out of date, and a machine still connecting may have some. */
+/** The list can only be called empty when every machine that can be reached has answered since the tab was opened: a remembered empty list may be out of date, and a machine still connecting, or not heard of yet in this page, may have some. */
 export const subscriptionsKnown = (kernels: readonly Pick<OutlineKernel, "id" | "connectivity">[], answered: ReadonlySet<KernelId>): boolean =>
-  answered.size > 0 && kernels.every(({ id, connectivity: { state } }) => state === "connected" ? answered.has(id) : state !== "connecting" && state !== "reconnecting")
+  answered.size > 0 && kernels.every(({ id, connectivity: { state } }) => state === "connected" ? answered.has(id) : state !== "unknown" && state !== "connecting" && state !== "reconnecting")
 
 /** How long after each refused read of a kernel its list is asked for again; after the last, it waits for the Inbox to move. */
 export const subscriptionReadRetryMs: readonly number[] = [1_000, 3_000, 9_000]

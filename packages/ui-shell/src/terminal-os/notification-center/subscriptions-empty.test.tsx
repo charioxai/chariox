@@ -50,5 +50,6 @@ test("every machine that can be reached has to answer, one that is away does not
   assert.equal(known([machine("a", "connected")]), false)
   assert.equal(known([machine("a", "connected"), machine("b", "connected")], "a"), false)
   assert.equal(known([machine("a", "connected"), machine("b", "reconnecting")], "a"), false)
+  assert.equal(known([machine("a", "connected"), machine("b", "unknown")], "a"), false)
   assert.equal(known([machine("a", "connected"), machine("b", "offline")], "a"), true)
 })
