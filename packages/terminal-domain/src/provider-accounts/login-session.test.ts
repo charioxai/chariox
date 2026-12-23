@@ -155,6 +155,34 @@ test("a Claude challenge sends once and waits for the next authorization link", 
   assert.equal(sent, 2, "a new challenge can accept a new code")
 })
 
+test("row 1596 after the Claude code the Vault passphrase can be entered, also twice for a new Vault, until the token is stored", async () => {
+  const url = "https://auth.example.test/setup"
+  // The link can still stand in the terminal text while the kernel asks for the passphrase.
+  for (const output of ["", text(`Open ${url} and paste the code`)]) {
+    const asks = (id: string, label: string, message: string | null) => () => status("running", { terminal_output_base64: id === "provider-response" ? text(`Open ${url} and paste the code`) : output, message, interaction: { custom_choice: { id, label, placeholder: null } } })
+    const code = asks("provider-response", "Sign-in code", null)
+    const h = harness(start({ provider: "claude", login_kind: "terminal_setup_token", verification_url: null, user_code: null }), [code])
+    const next = async (answer: () => Record<string, unknown>) => { h.answers.push(answer); h.timers.shift()!(); await h.settle() }
+    const typed = () => h.requests.flatMap(r => "SendProviderLoginInput" in r ? [Buffer.from((r.SendProviderLoginInput as { data_base64: string }).data_base64, "base64").toString()] : [])
+    await h.settle()
+    await h.session.sendInput("code-1")
+    await next(code)
+    assert.equal(h.session.state.get().input, null, "the code is not asked for twice")
+
+    await next(asks("passphrase", "Vault passphrase", "Choose a Chariox Vault passphrase."))
+    const first = h.session.state.get()
+    assert.deepEqual([first.input?.label, first.url, first.checking, first.message], ["Vault passphrase", null, false, "Choose a Chariox Vault passphrase."])
+    await h.session.sendInput("made-up passphrase")
+    await next(asks("passphrase", "Confirm vault passphrase", "Enter it again to confirm it."))
+    assert.equal(h.session.state.get().input?.label, "Confirm vault passphrase")
+    await h.session.sendInput("made-up passphrase")
+    assert.deepEqual(typed(), ["code-1\r", "made-up passphrase\r", "made-up passphrase\r"])
+
+    await next(() => status("succeeded"))
+    assert.deepEqual([h.session.state.get().phase, h.session.state.get().input], ["succeeded", null])
+  }
+})
+
 test("MP-08 / MP-09 / MP-10 / MP-11 a failed terminal sign-in clears stale links and reports a plain error even without a kernel message", async () => {
   const oauthUrl = "https://accounts.google.com/o/oauth2/auth?client_id=test&state=abc"
   const h = harness(
