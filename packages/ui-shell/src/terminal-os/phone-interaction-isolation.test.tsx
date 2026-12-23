@@ -10260,7 +10260,6 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   assert.match(incomingCallStyles, /\[data-agent-call-fullscreen\]\[data-has-transcript="true"\]/)
   assert.equal(phoneBrowserStyles.includes(":has("), false, "phoneBrowserStyles must not contain :has()")
   assert.match(phoneBrowserStyles, /\.phone-controls\[data-phone-browser-url="true"\]/)
-  assert.match(phoneBrowserStyles, /\.phone-controls\[data-phone-browser-editing="true"\]/)
   assert.equal(screenshotStyles.includes(":has(> .phone-browser-inline-header)"), false)
   assert.match(screenshotStyles, /\.kernel-browser-window\[data-phone\]\[data-inline-header="true"\]/)
 
@@ -10312,7 +10311,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   assert.equal(secondaries[1]!.dataset.empty, undefined, "known provider icon must not mark data-empty")
   assert.equal(secondaries[2]!.dataset.empty, undefined, "worktree present must not mark data-empty")
 
-  // 3) PhoneBrowserPages toggles data-phone-browser-url / data-phone-browser-editing on .phone-controls and data-inline-header when standalone.
+  // 3) PhoneBrowserPages toggles data-phone-browser-url on .phone-controls and data-inline-header when standalone.
   const fakeController = {
     current: null,
     tabs: [],
@@ -10331,7 +10330,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   const standaloneWin = mountNode.querySelector<HTMLElement>(".kernel-browser-window")!
   assert.equal(standaloneWin.dataset.inlineHeader, "true")
 
-  // Portaled into .phone-controls: clears data-inline-header, sets data-phone-browser-url and tracks data-phone-browser-editing.
+  // Portaled into .phone-controls: clears data-inline-header, sets data-phone-browser-url; the address field that is written in lies over the row and hides nothing.
   await act(async () => root.render(
     <div className="shell">
       <div className="phone-bar-host"><div className="phone-controls" /></div>
@@ -10344,7 +10343,11 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   const portaledWin = mountNode.querySelector<HTMLElement>(".kernel-browser-window")!
   assert.equal(portaledWin.dataset.inlineHeader, undefined)
   assert.equal(controls.dataset.phoneBrowserUrl, "true")
-  assert.equal(controls.dataset.phoneBrowserEditing, undefined)
+  const parts = () => Array.from(controls.children, node => node.className)
+  const atRest = parts(), field = controls.querySelector<HTMLInputElement>(".phone-browser-url-edit input")!
+  assert.equal(controls.querySelector<HTMLElement>(".phone-browser-url-edit")!.dataset.editing, undefined)
+  controls.querySelector<HTMLButtonElement>(".phone-browser-url-blob")!.click()
+  assert.equal(field.ownerDocument.activeElement, field, "a press on the address puts the keyboard into the field")
 
   await act(async () => root.render(
     <div className="shell">
@@ -10355,7 +10358,10 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
     </div>,
   ))
   assert.equal(controls.dataset.phoneBrowserUrl, "true")
-  assert.equal(controls.dataset.phoneBrowserEditing, "true")
+  assert.deepEqual(parts(), atRest, "the row under the field stays as it is")
+  assert.equal(controls.querySelector(".phone-browser-url-edit input"), field, "the field is not made anew")
+  assert.equal(controls.querySelector<HTMLElement>(".phone-browser-url-edit")!.dataset.editing, "true")
+  assert.doesNotMatch(phoneBrowserStyles, /phone-browser-editing/)
 
   await act(async () => root.render(
     <div className="shell">
@@ -10363,7 +10369,6 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
     </div>,
   ))
   assert.equal(controls.dataset.phoneBrowserUrl, undefined)
-  assert.equal(controls.dataset.phoneBrowserEditing, undefined)
 })
 
 test("1394 Wave 101: Desktop memoizes with stable beginSwap, tabDrag, and placement references so unchanged WindowView skips re-renders", async t => {
