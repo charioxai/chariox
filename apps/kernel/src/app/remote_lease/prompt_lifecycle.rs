@@ -381,7 +381,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             return Ok(receipt);
         }
         if self.leased_prompt_receipt_recorded(leased_agent_id, home_prompt_id) {
-            // A recorded receipt that reads as none (a completion of a later run) stays as it is.
+            // A recorded receipt that reads as none (a completion of an unknown run) stays as it is.
             return Err(DaemonError::LocalTransport {
                 operation: "reconcile leased prompt receipt",
                 message: "the worker receipt of this prompt is not settled yet".to_string(),
@@ -484,8 +484,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
                             })
                     {
                         // Admission proves acceptance, not permanent liveness. A
-                        // settled exact-run completion supersedes its Active projection.
-                        if completed.provider_run_id != projection.worker_provider_run_id
+                        // settled completion supersedes its Active projection: of the exact run, or
+                        // of the run a relaunch went on with. The receipt keeps the admitted run,
+                        // and a drain that names it is answered for the later one.
+                        if completed.provider_run_id
+                            != self.successor_provider_run_id(
+                                leased_agent,
+                                &projection.worker_provider_run_id,
+                            )
                             || !self
                                 .app
                                 .providers
@@ -1677,8 +1683,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
             })?;
         // A relaunch keeps the home turn on a successor run. A home that has not heard of it, or
         // ended the turn before it could, still names the ended run.
-        let stopped_run =
-            self.successor_provider_run_id(&leased_agent, expected_worker_provider_run_id);
+        let stopped_run = self.run_a_stop_means(
+            &leased_agent,
+            expected_home_prompt_id,
+            expected_worker_provider_run_id,
+        );
         if let Some(cancellation) = self.stop_run_working_without_a_prompt(
             &leased_agent,
             expected_home_prompt_id,
@@ -1721,6 +1730,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
             });
         }
         if leased_agent.active_home_prompt_id.as_deref() != Some(expected_home_prompt_id) {
+            if self.leased_turn_is_certainly_over(&leased_agent, expected_home_prompt_id)? {
+                return Err(DaemonError::NoActivePrompt {
+                    session_id: leased_agent.backing_session_id.clone(),
+                });
+            }
             return Err(DaemonError::LocalTransport {
                 operation: "cancel leased prompt",
                 message: "active home prompt did not match the cancellation identity".to_string(),
