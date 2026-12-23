@@ -332,39 +332,6 @@ impl KernelRuntimeState {
         Ok(settlement)
     }
 
-    async fn refresh_remote_agent_binding_for_steer(
-        &self,
-        agent_id: &str,
-        expected_binding: &crate::agent::RemoteAgentBinding,
-    ) -> Result<crate::agent::AgentInstance, DaemonError> {
-        let expected_binding = expected_binding.clone();
-        let agent_id = agent_id.to_string();
-        self.authorize_current_external_command()?;
-        let mut plan = self
-            .with_authorized_app_side_effect(move |app| {
-                app.prepare_remote_agent_binding_refresh(&agent_id, &expected_binding)
-            })
-            .await?;
-        let authorizer = self.clone();
-        plan.authorizer = Arc::new(move || authorizer.authorize_current_external_command());
-        let refresh = crate::app::DaemonApp::execute_remote_agent_binding_refresh(plan).await?;
-        let (committed, binding_committed) = self
-            .with_app_side_effect(|app| match self.authorize_current_external_command() {
-                Ok(()) => app.commit_remote_agent_binding_refresh(&refresh),
-                Err(error) => (Err(error), false),
-            })
-            .await;
-        match committed {
-            Ok(agent) => Ok(agent),
-            Err(error) => {
-                if !binding_committed {
-                    crate::app::DaemonApp::cleanup_remote_agent_binding_refresh(&refresh).await;
-                }
-                Err(error)
-            }
-        }
-    }
-
     pub(in crate::runtime::state) async fn steer_remote_agent_message(
         &self,
         session_id: &str,

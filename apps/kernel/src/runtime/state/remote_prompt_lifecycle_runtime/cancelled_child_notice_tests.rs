@@ -117,8 +117,9 @@ async fn a_leased_child_cancelled_at_home_tells_its_parent_once_when_its_turn_cl
         .begin_remote_prompt_cancellation(session.id(), child.id(), attachment.id())
         .unwrap();
     assert!(runtime
-        .end_remote_cancellation_the_worker_never_answered(session.id(), child.id())
-        .unwrap());
+        .end_stopped_remote_prompt(session.id(), child.id(), prompt.id())
+        .unwrap()
+        .is_some());
 
     let child_finished = || {
         store

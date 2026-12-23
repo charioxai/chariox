@@ -16,7 +16,8 @@ def identity(pid):
     if not valid_pid(pid):
         return None
     try:
-        fields = Path('/proc/'+str(pid)+'/stat').read_text().rsplit(') ', 1)[1].split()
+        # A process name may hold bytes that are not UTF-8; it is not used here.
+        fields = Path('/proc/'+str(pid)+'/stat').read_text(encoding='utf-8', errors='replace').rsplit(') ', 1)[1].split()
         return {'pid': pid, 'parent': int(fields[1]), 'started': fields[19]}
     except (OSError, ValueError, IndexError):
         return None

@@ -46,7 +46,8 @@ def alive(process):
     if not _strict_int(pid) or pid <= 0 or not isinstance(started, str):
         return False
     try:
-        with open(f'/proc/{pid}/stat') as handle:
+        # A process name may hold bytes that are not UTF-8; it is not used here.
+        with open(f'/proc/{pid}/stat', encoding='utf-8', errors='replace') as handle:
             stat = handle.read()
         rparen = stat.rfind(')')
         if rparen == -1:

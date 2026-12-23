@@ -271,6 +271,8 @@ with open({str(root / "launch.lock")!r}, "w") as f:
         bad_stat = self.root / "bad-stat"
         bad_stat.write_text("42 (truncated")
         self.assertIsNone(self.lifecycle.parse_proc_stat_fields(bad_stat))
+        bad_stat.write_bytes(b"42 (a) \xff) S 7 8 9")
+        self.assertEqual(self.lifecycle.parse_proc_stat_fields(bad_stat), ["S", "7", "8", "9"])
         with patch.object(self.lifecycle, "parse_proc_stat_fields", return_value=["S"]):
             with self.assertRaises(ProcessLookupError):
                 self.lifecycle.identity(os.getpid())

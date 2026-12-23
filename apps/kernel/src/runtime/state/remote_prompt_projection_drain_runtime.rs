@@ -12,10 +12,13 @@ use crate::transport::relay_peer::RelayPeerEvent;
 
 pub(super) const REMOTE_PROMPT_PROJECTION_RESPONSE_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5);
+/// How long a drain waits before it asks the worker for more of a running turn.
+const PROJECTION_DRAIN_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+const STOPPED_PROJECTION_DRAIN_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 /// How long a drain waits after a failure before it asks for the run a held task waits on again.
 const HELD_RUN_DRAIN_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 /// Bounds how much retained output a completed receipt may put ahead of its completion.
-const COMPLETED_RECEIPT_PROJECTION_DRAIN_LIMIT: usize = 64;
+pub(super) const COMPLETED_RECEIPT_PROJECTION_DRAIN_LIMIT: usize = 64;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum RemotePromptRunBindingRecovery {
@@ -184,7 +187,6 @@ impl KernelRuntimeState {
         let state = self.clone();
         tokio::spawn(async move {
             let mut transport_retry_attempt = 0_u32;
-            let mut unanswered_since = None;
             loop {
                 match state
                     .drain_remote_prompt_projection_once(&session_id, &agent_id)
@@ -192,7 +194,6 @@ impl KernelRuntimeState {
                 {
                     Ok(true) => {
                         transport_retry_attempt = 0;
-                        unanswered_since = None;
                     }
                     Ok(false) => {
                         if claim.release_or_restart() {
@@ -213,29 +214,6 @@ impl KernelRuntimeState {
                                     "error": error.to_string(),
                                 }),
                             );
-                        }
-                        let unanswered_for = unanswered_since
-                            .get_or_insert_with(std::time::Instant::now)
-                            .elapsed();
-                        if unanswered_for
-                            >= super::remote_prompt_lifecycle_runtime::REMOTE_CANCEL_WORKER_ANSWER_DEADLINE
-                        {
-                            match state.end_remote_cancellation_the_worker_never_answered(
-                                &session_id,
-                                &agent_id,
-                            ) {
-                                Ok(true) => unanswered_since = None,
-                                Ok(false) => {}
-                                Err(error) => crate::logging::warn_with_fields(
-                                    "daemon.remote_prompt_dispatch",
-                                    "could not end a cancellation its worker never answered",
-                                    serde_json::json!({
-                                        "session_id": session_id,
-                                        "agent_id": agent_id,
-                                        "error": error.to_string(),
-                                    }),
-                                ),
-                            }
                         }
                         if !state
                             .remote_projection_work_remains(&session_id, &agent_id)
@@ -294,9 +272,39 @@ impl KernelRuntimeState {
                     }
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                state
+                    .pause_before_next_projection(&session_id, &agent_id)
+                    .await;
             }
         });
+    }
+
+    /// A stopped turn's ending is fetched as soon as its worker has it, so an ordinary Stop keeps
+    /// what the worker says last.
+    async fn pause_before_next_projection(&self, session_id: &str, agent_id: &str) {
+        let stopped = self.owned.remote_prompt_stopped.notified();
+        tokio::pin!(stopped);
+        stopped.as_mut().enable();
+        let stopping = self
+            .owned
+            .session_store
+            .get_session(session_id)
+            .ok()
+            .and_then(|session| {
+                self.owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, agent_id)
+            })
+            .is_some_and(|prompt| prompt.status() == crate::session::PromptStatus::Cancelling);
+        let pause = if stopping {
+            STOPPED_PROJECTION_DRAIN_PAUSE
+        } else {
+            PROJECTION_DRAIN_PAUSE
+        };
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            () = stopped => {}
+        }
     }
 
     async fn pending_remote_accounting_targets(
@@ -828,12 +836,19 @@ impl KernelRuntimeState {
                             RemotePromptRunBindingRecovery::Rejected => return Ok(false),
                         }
                     }
+                    let RelayPeerEvent::LeasedRuntimeProjection { completions, .. } = &event;
+                    let completed: Vec<_> = completions
+                        .iter()
+                        .filter_map(|completion| completion.home_prompt_id.clone())
+                        .collect();
                     if !self
                         .project_drained_remote_runtime_projection(authority, event)
                         .await?
                     {
                         return Ok(false);
                     }
+                    // Stop ended this turn at home while the answer was on its way.
+                    self.note_completions_of_stopped_runs(session_id, agent_id, &completed)?;
                     if let Some(sequence) = projection_sequence {
                         self.acknowledge_remote_projection(&remote_execution, sequence)?;
                     }
@@ -849,7 +864,7 @@ impl KernelRuntimeState {
 
     /// The worker retains a drained projection until a drain names its sequence here,
     /// so a reply lost on the way is answered again instead of losing its output.
-    fn remote_projection_acknowledgement(
+    pub(super) fn remote_projection_acknowledgement(
         &self,
         binding: &crate::agent::RemoteAgentBinding,
     ) -> Result<u64, DaemonError> {
@@ -858,7 +873,7 @@ impl KernelRuntimeState {
             .load_remote_projection_acknowledgement(&remote_projection_delivery_key(binding))
     }
 
-    fn acknowledge_remote_projection(
+    pub(super) fn acknowledge_remote_projection(
         &self,
         binding: &crate::agent::RemoteAgentBinding,
         sequence: u64,

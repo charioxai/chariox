@@ -585,9 +585,111 @@ mod tests {
                 turn.settlement_status,
                 crate::git_observer::CompletedTurnSettlementStatus::Cancelled
             );
+            assert_eq!(turn.provider_run_id, run.id());
         } else {
             assert_eq!(state, crate::agent::AgentState::Error);
         }
+    }
+
+    /// The stop can end the provider's process before the turn is stored as stopped. The home
+    /// waits for the turn's completion before it hands over the next message.
+    #[test]
+    fn a_stopped_leased_turn_whose_run_ended_first_still_reaches_its_home() {
+        use crate::app::RemoteLeaseRuntime;
+        use crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase;
+
+        let mut config = crate::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = DaemonApp::bootstrap(config).expect("worker should boot");
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease("home", "session", "agent", false, "user")
+            .expect("lease should be created");
+        let leased = RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("leased agent should be created");
+        let home_prompt_id = "home-prompt-stopped-young";
+        RemoteLeaseRuntime::new(&mut app)
+            .begin_leased_prompt_receipt(&leased.id, home_prompt_id)
+            .unwrap();
+        let (run_id, _) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt_with_workflow_context(
+                &leased.id,
+                "work\n",
+                Vec::new(),
+                None,
+                Some(crate::transport::relay_peer::RemoteGitTurnContext {
+                    home_session_id: lease.home_session_id.clone(),
+                    home_agent_id: lease.home_agent_id.clone(),
+                    home_prompt_id: home_prompt_id.to_string(),
+                    home_turn_id: home_prompt_id.to_string(),
+                    source_attachment_id: None,
+                    workspace_live_sync_mode: None,
+                    prompt_origin: None,
+                    external_provider: None,
+                    external_provider_session_id: None,
+                    external_provider_turn_id: None,
+                    prompt_summary: "work".to_string(),
+                }),
+                Vec::new(),
+                crate::extension::RemoteExtensionManifest::default(),
+            )
+            .expect("worker should start the prompt");
+        RemoteLeaseRuntime::new(&mut app)
+            .update_leased_prompt_receipt(
+                &leased.id,
+                home_prompt_id,
+                WorkerPromptReceiptPhase::Accepted,
+                Some(&run_id),
+            )
+            .unwrap();
+
+        app.prompt_owner_begin_cancelling_active_prompt(
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+        )
+        .expect("the stop should reach the turn");
+        let ended_run = app
+            .providers_mut()
+            .mark_run_ended_provider_only(&leased.backing_session_id, &run_id)
+            .expect("the run should end")
+            .into_run();
+        ProviderRunLivenessSessionEffects::apply_provider_exit(
+            &mut app,
+            &ProviderRunLivenessOutcome {
+                ended_run,
+                session_id: leased.backing_session_id.clone(),
+                provider_run_id: run_id.clone(),
+                agent_id: leased.backing_agent_id.clone(),
+                provider_termination: None,
+                transition: ProviderRunLivenessTransition::UnexpectedExit,
+            },
+        )
+        .expect("the exit should end the stopped turn");
+
+        let (_, event) = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection(&leased.id, &run_id, false)
+            .expect("the home should drain")
+            .expect("the stopped turn's end should be there");
+        let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+            completions,
+            ..
+        } = event;
+        assert_eq!(completions.len(), 1);
+        assert_eq!(
+            completions[0].home_prompt_id.as_deref(),
+            Some(home_prompt_id)
+        );
     }
 }
 

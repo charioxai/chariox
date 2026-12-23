@@ -64,6 +64,7 @@ mod metadata_client;
 mod peer_client;
 mod peer_direct;
 mod peer_events;
+pub(crate) mod peer_replay;
 mod peer_requests;
 mod peer_trace;
 mod remote_inventory;

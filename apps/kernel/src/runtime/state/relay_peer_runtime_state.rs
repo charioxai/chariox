@@ -15,6 +15,61 @@ use super::*;
 #[path = "relay_peer_runtime_state/provider_account_tests.rs"]
 mod remote_provider_account_tests;
 
+#[cfg(test)]
+#[path = "relay_peer_runtime_state/stopping_worker_tests.rs"]
+mod stopping_worker_tests;
+
+/// Lets a test replace the worker's program inside the admission of a leased prompt. The cut
+/// admission fails without another durable write, as in a process that is gone.
+#[cfg(test)]
+pub(crate) mod admission_cut {
+    use crate::error::DaemonError;
+    use tokio::sync::oneshot;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        /// The receipt names the provider run; the worker has no prompt of its own yet.
+        RunBound,
+        /// The turn is started; the home has no answer yet.
+        TurnStarted,
+    }
+
+    type Cut = (Point, oneshot::Sender<()>, oneshot::Receiver<()>);
+    static NEXT: std::sync::Mutex<Option<Cut>> = std::sync::Mutex::new(None);
+
+    /// Cuts the next admission at `point`: the receiver tells when it is there, the sender ends
+    /// it.
+    pub(crate) fn next_admission(point: Point) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, is_reached) = oneshot::channel();
+        let (program_gone, is_gone) = oneshot::channel();
+        *NEXT.lock().unwrap() = Some((point, reached, is_gone));
+        (is_reached, program_gone)
+    }
+
+    pub(super) async fn at(point: Point) -> Result<(), DaemonError> {
+        let cut = NEXT.lock().unwrap().take_if(|(next, ..)| *next == point);
+        let Some((_, reached, is_gone)) = cut else {
+            return Ok(());
+        };
+        let _ = reached.send(());
+        let _ = is_gone.await;
+        Err(DaemonError::LocalTransport {
+            operation: "submit remote leased prompt",
+            message: "the worker's program was replaced".to_string(),
+        })
+    }
+}
+
+/// Why an admission failed before the worker had a prompt of its own. A stopping kernel starts no
+/// provider: the prompt never reached one, and the provider's setup is not the reason.
+fn failed_admission(error: &DaemonError) -> LeasedPromptRejection {
+    if crate::process_spawn::closed() {
+        LeasedPromptRejection::NotReceived
+    } else {
+        LeasedPromptRejection::from_error(error)
+    }
+}
+
 impl KernelRuntimeState {
     async fn update_relay_leased_prompt_admission_receipt(
         &self,
@@ -960,9 +1015,7 @@ impl KernelRuntimeState {
                     self.update_relay_leased_prompt_admission_receipt(
                         &leased_agent_id,
                         home_prompt_id,
-                        WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(
-                            &error,
-                        )),
+                        WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
                         None,
                     )
                     .await?;
@@ -998,7 +1051,7 @@ impl KernelRuntimeState {
                 self.update_relay_leased_prompt_admission_receipt(
                     &leased_agent_id,
                     home_prompt_id,
-                    WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(&error)),
+                    WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
                     None,
                 )
                 .await?;
@@ -1040,9 +1093,7 @@ impl KernelRuntimeState {
                             self.update_relay_leased_prompt_admission_receipt(
                                 &leased_agent_id,
                                 home_prompt_id,
-                                WorkerPromptReceiptPhase::Rejected(
-                                    LeasedPromptRejection::from_error(&error),
-                                ),
+                                WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
                                 None,
                             )
                             .await?;
@@ -1068,9 +1119,10 @@ impl KernelRuntimeState {
             )
             .await?;
         }
+        #[cfg(test)]
+        admission_cut::at(admission_cut::Point::RunBound).await?;
         let finish_leased_agent_id = leased_agent_id.clone();
         let finish_home_prompt_id = home_prompt_id.clone();
-        let finish_provider_run_id = provider_run_id.clone();
         let outcome = self
             .with_app_side_effect(move |app| {
                 let backing_session_id = prepared.leased_agent.backing_session_id.clone();
@@ -1108,9 +1160,7 @@ impl KernelRuntimeState {
                     self.update_relay_leased_prompt_admission_receipt(
                         &finish_leased_agent_id,
                         home_prompt_id,
-                        WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(
-                            &error,
-                        )),
+                        WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
                         None,
                     )
                     .await?;
@@ -1126,16 +1176,29 @@ impl KernelRuntimeState {
                     .map(|_| (run, outcome));
             }
         }
-        if let Some(home_prompt_id) = finish_home_prompt_id.as_deref().filter(|_| new_receipt) {
-            self.update_relay_leased_prompt_admission_receipt(
-                &finish_leased_agent_id,
-                home_prompt_id,
-                WorkerPromptReceiptPhase::Accepted,
-                Some(finish_provider_run_id.clone()),
-            )
-            .await?;
+        #[cfg(test)]
+        admission_cut::at(admission_cut::Point::TurnStarted).await?;
+        if let crate::session::PromptSubmissionOutcome::Queued { prompt } = &outcome {
+            self.start_leased_queue_of_ready_run(&run, prompt.target_agent_id());
         }
         Ok((run, outcome))
+    }
+
+    /// The admission queues a prompt for a run it saw starting. A run that became ready before the
+    /// prompt was in the queue has looked there already and does not look again.
+    fn start_leased_queue_of_ready_run(&self, provider_run_id: &str, agent_id: &str) {
+        let started = match self.owned.provider_store.get_run(provider_run_id) {
+            Ok(run) if run.state() == crate::provider::ProviderRunState::Running => {
+                self.spawn_idle_local_prompt_queue_promotion(run.session_id(), agent_id)
+            }
+            // A starting run looks into the queue once it is ready.
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        // The prompt is accepted: this cannot turn it into a refused one.
+        if let Err(error) = started {
+            tracing::warn!(%error, provider_run_id, "could not look into a leased agent's queue again");
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1525,17 +1588,20 @@ impl KernelRuntimeState {
                 }
             }
         }
-        self.with_app_side_effect(move |app| {
-            let mut runtime = RemoteLeaseRuntime::new(app);
-            runtime.drain_acknowledged_leased_runtime_projection(
-                &leased_agent_id,
-                &provider_run_id,
-                pump_output,
-                replay_settled_completion,
-                acknowledged_projection_sequence,
-            )
-        })
-        .await
+        let drained = self
+            .with_app_side_effect(|app| {
+                let mut runtime = RemoteLeaseRuntime::new(app);
+                runtime.drain_acknowledged_leased_runtime_projection(
+                    &leased_agent_id,
+                    &provider_run_id,
+                    pump_output,
+                    replay_settled_completion,
+                    acknowledged_projection_sequence,
+                )
+            })
+            .await;
+        self.owned.skill_receipts.settled(&leased_agent_id).await;
+        drained
     }
 
     pub(crate) async fn project_relay_remote_runtime_projection(

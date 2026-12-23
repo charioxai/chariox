@@ -59,7 +59,7 @@ mod provider_tracking;
 mod relay_runtime;
 pub(crate) use relay_runtime::RelayRegistrationSource;
 mod remote_agent_binding;
-pub(crate) use remote_agent_binding::strip_worker_lease_credentials;
+pub(crate) use remote_agent_binding::{strip_worker_lease_credentials, RemoteAgentSpawnPlan};
 mod remote_kernel_selection;
 mod remote_lease;
 mod remote_workspace_live_sync_fanout;
@@ -156,6 +156,8 @@ use crate::session::{RuntimeSession, SessionService, SessionStateStore};
 use crate::terminal::{TerminalStreamHealthStore, TerminalStreamStore};
 use crate::transport::relay_client::RelayClientState;
 pub(crate) use kernel_agent::KernelAgentService;
+#[cfg(test)]
+pub(crate) use kernel_agent::BEFORE_QUEUE_COMMIT;
 #[cfg(test)]
 pub(crate) use kernel_session::settle_remote_spawn_failure;
 pub(crate) use kernel_session::{KernelSessionReadService, KernelSessionService};

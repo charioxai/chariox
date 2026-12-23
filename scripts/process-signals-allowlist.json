@@ -8,7 +8,7 @@
     },
     {
       "path": "apps/kernel/slice-linux-docker/owned_process_signals.py",
-      "sha256": "c72d48da6289108739f1e6758170f8995d45890064260cc620b11ef81252ab62",
+      "sha256": "1d35f73de114c05ba3f9a9bfdf07ad887cc1541ad3742c1efbbe803a239af05e",
       "reason": "MP-11 canonical Python guard; generation handles required, explicit subgroup IDs bound to the launch generation, PID/start/all member identities verified before os.killpg/os.kill. MP-11: Darwin ownership uses observed PID/PPID descent only; BSD sess is never authority."
     },
     {

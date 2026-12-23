@@ -92,7 +92,8 @@ def identity(node):
     pid = node.get_process_id()
     if type(pid) is not int or pid <= 1:
         raise ValueError('Vault fill field unavailable')
-    text = Path('/proc/' + str(pid) + '/stat').read_text()
+    # A process name may hold bytes that are not UTF-8; it is not used here.
+    text = Path('/proc/' + str(pid) + '/stat').read_text(encoding='utf-8', errors='replace')
     return {'pid': pid, 'started': parse_proc_started(text), 'path': node.path}
 
 

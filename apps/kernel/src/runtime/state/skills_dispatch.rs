@@ -22,6 +22,7 @@ pub(super) use leased_receipts::{acknowledge_leased_delivery, LEASED_SKILL_DELIV
 
 /// Store handles only: this bridge deliberately holds no ProviderProcessServiceStore
 /// and cannot form a callback cycle through the provider mailbox.
+#[derive(Clone)]
 struct SkillDispatchService {
     changes: Arc<RuntimeChangeSignal>,
     relay_state: Arc<tokio::sync::RwLock<crate::transport::relay_client::RelayClientState>>,
@@ -33,6 +34,7 @@ struct SkillDispatchService {
     runs: crate::runtime::projection::ProviderRunProjectionStore,
     inventories: Arc<super::skills_native_inventory::SkillInventories>,
     settled_worker_runs: Arc<super::skills_settled_worker_runs::SettledWorkerRuns>,
+    receipts: Arc<super::skills_receipt_outbox::SkillReceiptOutbox>,
     history: crate::history::OperationalHistoryStore,
 }
 fn failure(message: &str) -> DaemonError {
@@ -62,6 +64,7 @@ fn service(state: &KernelRuntimeState) -> SkillDispatchService {
         runs: owned.provider_run_projection.clone(),
         inventories: owned.skill_inventories.clone(),
         settled_worker_runs: owned.settled_worker_runs.clone(),
+        receipts: owned.skill_receipts.clone(),
         history: owned.operational_history_store.clone(),
     }
 }

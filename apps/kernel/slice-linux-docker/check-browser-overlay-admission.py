@@ -18,8 +18,11 @@ profile,uid=sys.argv[1],int(sys.argv[2])
 deadline=time.monotonic()+8
 boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 namespace=os.readlink('/proc/self/ns/pid')
+def read_stat(pid):
+    # A process name may hold bytes that are not UTF-8; it is not used here.
+    return Path(f'/proc/{pid}/stat').read_text(encoding='utf-8',errors='replace').rpartition(')')[2].split()
 def identity(pid):
-    fields=Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
+    fields=read_stat(pid)
     if fields[0]=='Z': return None
     return {'pid':pid,'start':fields[19],'group':int(fields[2]),'session':int(fields[3]),
             'uid':Path(f'/proc/{pid}').stat().st_uid,'boot':boot,'namespace':namespace}
@@ -45,7 +48,7 @@ for path in paths:
     if time.monotonic()>deadline: raise RuntimeError('process census timed out')
     try:
         pid=int(path.parent.name)
-        fields=Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
+        fields=read_stat(pid)
         parents[pid]=int(fields[1])
         if fields[0]=='Z' or pid==os.getpid(): continue
         with path.open('rb') as stream: command=stream.read(16385)

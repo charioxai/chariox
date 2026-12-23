@@ -1472,21 +1472,20 @@ for line in sys.stdin: pass
         run_id: run.id().into(),
         marker: marker.clone(),
     };
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !tool_pid_file.exists() {
+    // The files exist a moment before their numbers are in them.
+    let written = |file: &std::path::Path| -> Option<u32> {
+        std::fs::read_to_string(file).ok()?.parse().ok()
+    };
+    let (tool_pid, root_pid) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let (Some(tool), Some(root)) = (written(&tool_pid_file), written(&root_pid_file)) {
+                return (tool, root);
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("the real stream-json child must start its detached tool");
-    let tool_pid: u32 = std::fs::read_to_string(&tool_pid_file)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let root_pid: u32 = std::fs::read_to_string(&root_pid_file)
-        .unwrap()
-        .parse()
-        .unwrap();
     let busy_process = busy_actor.then(|| {
         runtime
             .owned

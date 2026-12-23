@@ -649,6 +649,7 @@ impl<'a> KernelSessionService<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn destroy_agent_worker_execution_authorized(
         &mut self,
         agent: &AgentInstance,

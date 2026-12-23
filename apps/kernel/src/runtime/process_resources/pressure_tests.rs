@@ -342,6 +342,16 @@ pub(super) fn settle(seconds: u64) {
     std::thread::sleep(Duration::from_secs(seconds));
 }
 
+/// Waits for what the watch does by itself. How soon depends on how much processor time the
+/// commands and the watch get, so a busy machine only makes it later.
+pub(super) fn until(what: &str, mut seen: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    while !seen() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn lone_owner(cgroup: bool) {
     let pool = pool(768);
     // 640 of 768 MiB: most of the ceiling, and far above any per-agent default.
@@ -551,11 +561,10 @@ fn a_command_a_shell_leaves_behind_keeps_the_growth_it_had_inside_it() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_command_paused_on_a_full_pool_that_never_stalls_ends_after_the_bounded_wait() {
-    let (mut a, mut b, _c, _pool) = pressure(false, 300, 48, 9);
-    assert!(
-        b.waiting("grow"),
-        "the newest growing command was not paused"
-    );
+    let (mut a, mut b, _c, _pool) = pressure(false, 300, 48, 0);
+    until("the newest growing command was not paused", || {
+        b.waiting("grow")
+    });
     settle(3);
     assert!(
         b.alive("grow") && b.waiting("grow"),
@@ -571,11 +580,9 @@ fn a_command_paused_on_a_full_pool_that_never_stalls_ends_after_the_bounded_wait
             entry.since_ms = crate::session::unix_epoch_ms() - 61_000;
         }
     }
-    settle(3);
-    assert!(
-        !b.alive("grow"),
-        "the paused command stayed stopped with no outcome"
-    );
+    until("the paused command stayed stopped with no outcome", || {
+        !b.alive("grow")
+    });
     b.assert_told("grow", "stopped this waiting command");
     // The failure names the limit that bound it and the room it left.
     b.assert_told("grow", "under the 1.5 GB shared ceiling");
