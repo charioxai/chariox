@@ -259,12 +259,10 @@ async fn stopping_ends_the_recorder_and_leaves_no_sound_behind() {
         "the recorder still runs"
     );
     // The recorder writes to its output only, and nothing here keeps what it said.
-    assert!(
-        std::fs::read_to_string(&arguments)
-            .unwrap()
-            .trim()
-            .ends_with(" -")
-    );
+    assert!(std::fs::read_to_string(&arguments)
+        .unwrap()
+        .trim()
+        .ends_with(" -"));
     let mut after = BTreeSet::new();
     files(temp.path(), &mut after);
     assert_eq!(before, after);
