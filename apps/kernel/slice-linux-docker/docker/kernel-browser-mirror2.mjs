@@ -1783,8 +1783,9 @@ export class Mirror2 {
     const frames = async () => {
       if (tree) return tree;
       const { frameTree } = await world.connection.send('Page.getResourceTree', {}, world.sessionId);
-      // While a file arrives Chrome lists it with size 0, and gives out the part it has as if it were the whole.
-      tree = new Map(); const collect = node => { for (const r of node.resources ?? []) if (r.contentSize !== 0 || r.failed) tree.set(r.url, node.frame.id); for (const child of node.childFrames ?? []) collect(child); }; collect(frameTree);
+      // While a file arrives Chrome lists it with size 0, and gives out the part it has as if it were the whole. A picture
+      // that never ends (a camera's) keeps size 0 although the page shows it: `whole` is only asked for what is not loaded.
+      tree = { listed: new Map(), whole: new Map() }; const collect = node => { for (const r of node.resources ?? []) { tree.listed.set(r.url, node.frame.id); if (r.contentSize !== 0 || r.failed) tree.whole.set(r.url, node.frame.id); } for (const child of node.childFrames ?? []) collect(child); }; collect(frameTree);
       return tree;
     };
     const out = [], deferredJumbo = []; let bytes = 0, stale = false;
@@ -1824,11 +1825,10 @@ export class Mirror2 {
           // The response index itself proves this exact frame/document fetched
           // the URL. A cache miss retains the existing Resource Timing/tree gate.
           if (!body) {
-            const loadedKeys = await loadedByPage(), frameMap = loadedKeys.has(entry.key) ? null : await frames();
-            if (!loadedKeys.has(entry.key) && !frameMap.has(entry.url) && !frameMap.has(unhashedUrl)) { entry.state = 'waiting'; continue; }
-            const resolvedFrames = frameMap ?? await frames();
-            const frameUrl = resolvedFrames.has(entry.url) ? entry.url : unhashedUrl;
-            const frameId = resolvedFrames.get(frameUrl);
+            const isLoaded = (await loadedByPage()).has(entry.key), { listed, whole } = await frames(), known = isLoaded ? listed : whole;
+            if (!isLoaded && !known.has(entry.url) && !known.has(unhashedUrl)) { entry.state = 'waiting'; continue; }
+            const frameUrl = known.has(entry.url) ? entry.url : unhashedUrl;
+            const frameId = known.get(frameUrl);
             if (frameId) try { const reply = await world.connection.send('Page.getResourceContent', { frameId, url: frameUrl }, world.sessionId); body = reply.base64Encoded ? Buffer.from(reply.content, 'base64') : Buffer.from(reply.content, 'utf8'); } catch { body = null; }
             body ??= await this.cached(world, entry.url).catch(() => null);
           }
