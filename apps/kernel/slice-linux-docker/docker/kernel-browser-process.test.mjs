@@ -233,13 +233,15 @@ test('MP-08/10/11 every launch flag states what a page can observe of it',async(
  assert.deepEqual(stale,[],'a removed launch flag must leave the table');
 });
 
+// Chromium's namespace has a /tmp of its own: a stand-in browser there is not found, one here is.
+const browserParent='/var/tmp';
 // MP-08/MP-10 (transport3, 2026-11-13): on a busy host a cold Chromium answered its first CDP
 // command after more than five seconds, the request bound of a running browser, so the first
 // Browser open failed with browser_startup_timeout although the next attempt started fine.
 test('MP-08/MP-10 a cold browser that answers its first command slowly still starts',async()=>{
  const {writeFile,chmod}=await import('node:fs/promises');
  // The browser lives beside, not inside, the root: Chromium's namespace sees no file of the App storage's parents.
- const root=await mkdtemp(tmpdir()+'/chariox-slow-cold-start-'),bin=await mkdtemp(tmpdir()+'/chariox-slow-browser-'),getuid=process.getuid,browser=path.join(bin,'slow-browser');
+ const root=await mkdtemp(tmpdir()+'/chariox-slow-cold-start-'),bin=await mkdtemp(browserParent+'/chariox-slow-browser-'),getuid=process.getuid,browser=path.join(bin,'slow-browser');
  await writeFile(browser,`#!${process.execPath}
 const fs=require('node:fs');
 if(process.argv.includes('--version')){console.log('Google Chrome 155.0.8059.79');process.exit(0)}
@@ -260,7 +262,7 @@ setInterval(()=>{},1000);
 
 test('Row 954: HostChromium logs sanitized exit signal and fatal location on unexpected crash but not on intentional stop',async()=>{
  const {writeFile,chmod}=await import('node:fs/promises');
- const root=await mkdtemp(tmpdir()+'/chariox-exit-reason-'),bin=await mkdtemp(tmpdir()+'/chariox-exit-browser-');
+ const root=await mkdtemp(tmpdir()+'/chariox-exit-reason-'),bin=await mkdtemp(browserParent+'/chariox-exit-browser-');
  const getuid=process.getuid,origWrite=process.stderr.write.bind(process.stderr);
  const logged=[];
  process.stderr.write=(chunk,...rest)=>{const text=String(chunk);if(text.includes('CHARIOX-LOG '))logged.push(text.trim());return origWrite(chunk,...rest);};
@@ -306,7 +308,7 @@ setInterval(()=>{},1000);
 
 test('Row 954: HostChromium logs browser_exited at most once even if Chrome exits long after CDP pipe closes',async()=>{
  const {writeFile,chmod}=await import('node:fs/promises');
- const root=await mkdtemp(tmpdir()+'/chariox-exit-once-'),bin=await mkdtemp(tmpdir()+'/chariox-exit-once-bin-');
+ const root=await mkdtemp(tmpdir()+'/chariox-exit-once-'),bin=await mkdtemp(browserParent+'/chariox-exit-once-bin-');
  const getuid=process.getuid,origWrite=process.stderr.write.bind(process.stderr);
  const logged=[];
  process.stderr.write=(chunk,...rest)=>{const text=String(chunk);if(text.includes('CHARIOX-LOG browser_exited '))logged.push(text.trim());return origWrite(chunk,...rest);};
@@ -346,7 +348,7 @@ test('row 665: headless and headed launches disable background timer and rendere
 
 test('row 532: HostChromium installs screenshot presentationFence on non-desktop OwnedDisplay',async()=>{
  const {writeFile,chmod}=await import('node:fs/promises');
- const root=await mkdtemp(tmpdir()+'/chariox-owned-fence-'),bin=await mkdtemp(tmpdir()+'/chariox-owned-fence-bin-');
+ const root=await mkdtemp(tmpdir()+'/chariox-owned-fence-'),bin=await mkdtemp(browserParent+'/chariox-owned-fence-bin-');
  const getuid=process.getuid;
  const browser=path.join(bin,'owned-display-browser');
  await writeFile(browser,`#!${process.execPath}

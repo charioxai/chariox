@@ -77,7 +77,7 @@ test('MP-08/MP-10/MP-11 visible-page input is admitted without a live renderer r
  const stream={subscription_id:'crop',binding_id:'crop',tab_id:'t',generation:1,observed_by:'terminal:a',expires:Date.now()+60000,
   regionTarget:{kind:'visible_page'},regionLease:{document_id:'d',sequence:2,isAlive:()=>true},regionWindow:{isCurrent:()=>true},
   regionSource:{attested:true,valid:()=>true},css_width:1280,css_height:712,regionCurrent:async()=>{live++;throw busy},regionFrameCurrent:async()=>true};
- const host={generation:1,displays:new Map([['crop',stream]]),tabs:new Map([['t',{tab_id:'t',document_id:'d'}]]),request:async(command,options)=>{request={command,options};}};
+ const host={generation:1,displays:new Map([['crop',stream]]),tabs:new Map([['t',{tab_id:'t',document_id:'d'}]]),downloads:{bind(){}},request:async(command,options)=>{request={command,options};}};
  const command={op:'input',tab_id:'t',generation:1,document_id:'d',binding_id:'crop',sequence:2,input:{kind:'text',text:'a'}};
  await regionInput(host,command,'terminal:a');
  assert.equal(live,0,'a parsing page answers renderer reads late: nothing before the parkable fences may wait for it');
@@ -204,7 +204,7 @@ for(const stage of ['resolve','resolve-tab-retired','layout','layout-error','cur
     displayTarget:async()=>tab,nativeComputer:{held:new Set()},recovery:{enabled:false},stateSignal:{notify(){}},
     chromium:{display:{},desktop:{binding:()=>({})},scale:1,browserPid:42},
     chromeWindows:{current:()=>({tabbed:window}),inWindowOverNow:async()=>false},
-    browser,timing:Object.assign(label=>marks.push(label),{event:()=>{}}),armDisplayExpiry:()=>{},
+    browser,h264:true,wakeTarget:async()=>{},target:async()=>tab,timing:Object.assign(label=>marks.push(label),{event:()=>{}}),armDisplayExpiry:()=>{},
    });
    const reply=await realHost.handleNow({id:'req-1',method:'host.browser',params:command});
    assert.equal(reply.ok,false);

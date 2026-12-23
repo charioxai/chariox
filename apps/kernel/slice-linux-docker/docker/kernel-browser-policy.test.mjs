@@ -50,7 +50,7 @@ test("MP-11 the policy keeps the kernel's own CDP and the native browser UI usab
 });
 
 test("MP-11 Chromium runs in a private namespace with the caller's own uid", () => {
-  const launch = policyLaunch("/k/policy-etc", "/k/private", "/opt/chromium/chrome", ["--remote-debugging-pipe", "about:blank"], 1000, 1000, undefined, "/fixture/app-wasm-state-test");
+  const launch = policyLaunch("/k/policy-etc", "/k/private", "/opt/chromium/chrome", ["--remote-debugging-pipe", "about:blank"], 1000, 1000, "/usr/bin/unshare", "/fixture/app-wasm-state-test");
   assert.equal(launch.command, "/usr/bin/unshare");
   assert.deepEqual(launch.args.slice(0, 4), ["--user", "--map-root-user", "--mount", "--"]);
   assert.deepEqual(launch.args.slice(-10), ["/usr/bin/unshare", "/k/policy-etc", "/k/private", "1000", "1000", "/fixture/app-wasm-state-test", "/opt/chromium/chrome", "--disable-setuid-sandbox", "--remote-debugging-pipe", "about:blank"]);
