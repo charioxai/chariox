@@ -135,6 +135,7 @@
       "camera_access_action_capture_video": "record a short video",
       "camera_access_action_read_media": "read a captured camera file",
       "camera_access_action_delete_media": "delete a captured camera file",
+      "camera_access_action_undo_delete": "bring back a deleted camera file",
       "camera_access_action_set_policy": "change camera rules",
       "camera_access_action_status": "read camera status",
       "connectivity_agent_title": "Allow {actor} to {action}?",

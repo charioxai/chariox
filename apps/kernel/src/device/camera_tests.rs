@@ -401,6 +401,7 @@ fn camera_approval_card_copy_is_registered_on_card_action() {
         "camera_access_action_capture_video",
         "camera_access_action_read_media",
         "camera_access_action_delete_media",
+        "camera_access_action_undo_delete",
         "camera_access_action_set_policy",
         "camera_access_action_status",
     ] {

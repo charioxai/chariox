@@ -262,6 +262,7 @@ test("deviceCameraResource unpacks live camera feed envelopes and startKernelDev
     policy: { allow_agents: "ask" },
     save_dir: "/home/mobian/Pictures/Camera",
     gallery: [],
+    deleted: [],
   }
   const unpacked = deviceCameraResource.sanitize({ result: { op: "camera", camera: { kind: "state", state } } })
   assert.ok(unpacked)

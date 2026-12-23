@@ -120,6 +120,7 @@ fn describe_camera_action(command: &CameraCommand) -> &'static str {
         CameraCommand::CaptureVideo { .. } => "camera_access_action_capture_video",
         CameraCommand::ReadMedia { .. } => "camera_access_action_read_media",
         CameraCommand::DeleteMedia { .. } => "camera_access_action_delete_media",
+        CameraCommand::UndoDelete { .. } => "camera_access_action_undo_delete",
         CameraCommand::SetPolicy { .. } => "camera_access_action_set_policy",
         CameraCommand::Status {} | CameraCommand::List {} | CameraCommand::Gallery { .. } => {
             "camera_access_action_status"

@@ -4,7 +4,7 @@
 // indicator). The other areas' readers load with the windows that show them (device-area-readers.ts, data/window-resources.ts).
 import { deviceAreas } from "@chariox/kernel-client/device"
 import type {
-  CameraActivity, CameraAgentPolicy, CameraCaptureMode, CameraDevice, CameraFacing, CameraFlashMode,
+  CameraActivity, CameraAgentPolicy, CameraCaptureMode, CameraDeletedItem, CameraDevice, CameraFacing, CameraFlashMode,
   CameraMediaItem, CameraMediaKind, CameraResolution, CameraSettings, CameraState, LocationState, DeviceArea, DeviceAreaStatus,
 } from "@chariox/kernel-client/device"
 import { mergeValue } from "../data/merge.js"
@@ -95,6 +95,10 @@ const cameraMediaItemOf: Read<CameraMediaItem> = value => {
     ...given("facing", value.facing),
   }
 }
+const cameraDeletedItemOf: Read<CameraDeletedItem> = value => {
+  if (!isRecord(value) || !words(value.path) || !words(value.name) || !cameraMediaKind(value.kind) || !whole(value.deleted_at_ms)) return undefined
+  return { path: value.path, name: value.name, kind: value.kind, deleted_at_ms: value.deleted_at_ms }
+}
 export const cameraStateOf: Read<CameraState> = value => {
   const raw = isRecord(value) && value.kind === "state" && isRecord(value.state) ? value.state : value
   if (!isRecord(raw) || !whole(raw.revision) || !words(raw.save_dir)) return undefined
@@ -102,9 +106,10 @@ export const cameraStateOf: Read<CameraState> = value => {
   const settings = cameraSettingsOf(raw.settings)
   const active = cameraActivityOf(raw.active)
   const gallery = listOf(raw.gallery, cameraMediaItemOf)
+  const deleted = listOf(raw.deleted, cameraDeletedItemOf)
   const policy = isRecord(raw.policy) && cameraAgentPolicy(raw.policy.allow_agents) ? { allow_agents: raw.policy.allow_agents } : undefined
-  if (!cameras || !settings || !active || !gallery || !policy) return undefined
-  return { revision: raw.revision, cameras, settings, active, policy, save_dir: raw.save_dir, gallery }
+  if (!cameras || !settings || !active || !gallery || !deleted || !policy) return undefined
+  return { revision: raw.revision, cameras, settings, active, policy, save_dir: raw.save_dir, gallery, deleted }
 }
 
 export const deviceAreasResource = defineResource<readonly DeviceAreaStatus[], undefined>({

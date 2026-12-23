@@ -26,6 +26,9 @@ mod bluetooth;
 pub(crate) mod bluetooth_tests;
 pub(crate) mod camera;
 mod camera_colour;
+mod camera_deleted;
+#[cfg(test)]
+mod camera_deleted_tests;
 mod camera_linux;
 mod camera_media;
 mod camera_mock;

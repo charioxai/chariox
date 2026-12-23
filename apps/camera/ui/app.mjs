@@ -6,6 +6,7 @@
 import { startCameraBoot } from './boot.mjs';
 import { createPreviewLoop, gallerySignature, zoomBarSignature } from './preview-loop.mjs';
 import { createThumbLoader } from './thumb-loader.mjs';
+import { createUndoBar } from './undo-bar.mjs';
 import { createViewRequestFollower } from './view-request.mjs';
 
 const el = (id) => document.getElementById(id);
@@ -241,6 +242,31 @@ function applyCameraState(camState) {
   el('gallery-subtitle').textContent = dir;
 
   renderGallery(camState.gallery || []);
+
+  const deleted = camState.deleted || [];
+  if (deleted.some((item) => item.path === state.selectedMedia?.path)) closeLightbox();
+  undoBar.follow(deleted);
+}
+
+const undoBar = createUndoBar({
+  bar: el('undo-bar'),
+  text: el('undo-text'),
+  undo: el('btn-undo'),
+  dismiss: el('btn-undo-dismiss'),
+  isInView: isGalleryGridVisible,
+  onUndo: undoDelete,
+});
+
+async function undoDelete(item) {
+  hideBanner();
+  try {
+    const res = await call('camera_undo_delete', { path: item.path });
+    applyCameraState(res.state);
+    const index = state.galleryItems.findIndex(({ name }) => name === item.name);
+    el('gallery-grid').children[index]?.focus();
+  } catch (err) {
+    showBanner(err?.message || 'Could not bring this item back. Try again.');
+  }
 }
 
 function makeCardPlaceholder(label) {
@@ -448,6 +474,7 @@ function showView(view) {
   if (view === 'album') {
     el('camera-app').dataset.view = 'gallery';
     flushGalleryMedia();
+    undoBar.run();
     ensureChangeFeedStarted();
     previewLoop.kick();
   } else {
@@ -665,23 +692,14 @@ function wireEvents() {
 
   el('btn-lightbox-back').addEventListener('click', closeLightbox);
 
-  el('btn-lightbox-delete').addEventListener('click', () => {
-    if (!state.selectedMedia) return;
-    el('delete-question').textContent = state.selectedMedia.kind === 'video' ? 'Delete this video?' : 'Delete this photo?';
-    el('delete-sheet').showModal();
-  });
-  el('cancel-delete').addEventListener('click', () => el('delete-sheet').close());
-  el('confirm-delete').addEventListener('click', async () => {
+  el('btn-lightbox-delete').addEventListener('click', async () => {
     const item = state.selectedMedia;
     if (!item) return;
-    el('delete-sheet').close();
     el('btn-lightbox-delete').disabled = true;
     try {
-      const path = item.path;
-      const res = await call('camera_delete_media', { path });
-      thumbLoader.evict(path);
-      if (state.selectedMedia === item) closeLightbox();
-      if (res?.state) applyCameraState(res.state);
+      const res = await call('camera_delete_media', { path: item.path });
+      thumbLoader.evict(item.path);
+      applyCameraState(res.state);
     } catch {
       showBanner('Could not delete this item. Try again.');
     } finally {

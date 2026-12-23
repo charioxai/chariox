@@ -110,6 +110,7 @@ const fixtures: Readonly<Record<string, unknown>> = {
     policy: { allow_agents: "allow", token: secret },
     save_dir: "/home/me/Pictures/Camera",
     gallery: [{ path: "/home/me/Pictures/Camera/IMG_1.jpg", name: "IMG_1.jpg", kind: "photo", mime_type: "image/jpeg", size_bytes: 1024, created_at_ms: 1000, width: 1280, height: 720, camera_id: "back-main", facing: "back", password: secret }],
+    deleted: [{ path: "/home/me/Pictures/Camera/IMG_0.jpg", name: "IMG_0.jpg", kind: "photo", deleted_at_ms: 2000, password: secret }],
     secret,
   },
   "phone.status": { voice_capable: true, modem_name: "OnePlus 6", open_calls: [{ call_id: "c1", direction: "inbound", number: "+491705550101", state: "ringing_in", handler: { kind: "none" }, muted: false, speaker: false, started_at_ms: 1_000, token: secret }], missed_count: 1, api_key: secret },

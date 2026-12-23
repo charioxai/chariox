@@ -40,6 +40,7 @@ test('apps/camera manifest and schemas are well-formed and declare deviceCamera 
     'camera_gallery',
     'camera_read_media',
     'camera_delete_media',
+    'camera_undo_delete',
     'camera_set_policy',
   ]) {
     assert.ok(toolNames.has(required), `missing tool ${required}`);
@@ -80,11 +81,10 @@ test('scripts/pack-builtin-camera.mjs bundles a self-contained App view stage', 
     assert.equal(decoded.rootId, 'camera-root');
     assert.ok(decoded.style.includes('--chariox-paper'));
     assert.ok(decoded.script.includes('camera_capture_photo'));
-    assert.ok(decoded.script.includes('Delete this photo?'));
-    assert.ok(decoded.script.includes('Delete this video?'));
-    assert.ok(decoded.style.includes('var(--chariox-call-decline-fill)'));
-    assert.ok(decoded.style.includes('var(--chariox-call-action-label)'));
-    for (const id of ['settings-sheet', 'picker-sheet', 'delete-sheet', 'cancel-delete', 'confirm-delete']) {
+    assert.ok(decoded.script.includes('Photo deleted'));
+    assert.ok(decoded.script.includes('Video deleted'));
+    assert.ok(!decoded.script.includes('delete-sheet'), 'deleting asks no question: Undo brings it back');
+    for (const id of ['settings-sheet', 'picker-sheet', 'undo-bar', 'btn-undo', 'btn-undo-dismiss']) {
       assert.ok(decoded.script.includes(id), `packaged Camera includes ${id}`);
     }
     assert.ok(!decoded.script.includes('<select '));

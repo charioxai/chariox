@@ -1365,6 +1365,17 @@ pub struct CameraMediaItem {
     pub facing: Option<CameraFacing>,
 }
 
+/// A deleted photo or video that can still be brought back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraDeletedItem {
+    /// Where it was, and where it comes back.
+    pub path: String,
+    pub name: String,
+    pub kind: CameraMediaKind,
+    pub deleted_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraPolicy {
@@ -1381,6 +1392,8 @@ pub struct CameraState {
     pub policy: CameraPolicy,
     pub save_dir: String,
     pub gallery: Vec<CameraMediaItem>,
+    /// Deleted photos and videos that can still be brought back, newest deletion first.
+    pub deleted: Vec<CameraDeletedItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1467,8 +1480,10 @@ pub enum CameraCommand {
     },
     /// Read one captured file from the camera folder as base64 for previewing in the gallery.
     ReadMedia { path: String },
-    /// Remove one captured file from the camera folder.
+    /// Delete one captured file. It can be brought back for a day.
     DeleteMedia { path: String },
+    /// Bring a deleted file back to where it was.
+    UndoDelete { path: String },
     /// Owner-only: update the person's rule for agent camera access.
     SetPolicy { allow_agents: CameraAgentPolicy },
 }
@@ -1492,6 +1507,7 @@ pub enum CameraResult {
     },
     Gallery {
         items: Vec<CameraMediaItem>,
+        deleted: Vec<CameraDeletedItem>,
         save_dir: String,
         revision: u64,
     },
@@ -1500,6 +1516,10 @@ pub enum CameraResult {
         data_base64: String,
     },
     Deleted {
+        path: String,
+        state: CameraState,
+    },
+    Restored {
         path: String,
         state: CameraState,
     },

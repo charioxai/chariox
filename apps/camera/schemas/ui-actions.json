@@ -152,7 +152,18 @@
     },
     {
       "name": "camera_delete_media",
-      "description": "Delete a captured file",
+      "description": "Delete a captured file. camera_undo_delete brings it back for 24 hours",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": false,
+        "properties": { "path": { "type": "string", "minLength": 1 } }
+      }
+    },
+    {
+      "name": "camera_undo_delete",
+      "description": "Bring back a file deleted in the last 24 hours",
       "effect": "write",
       "inputSchema": {
         "type": "object",

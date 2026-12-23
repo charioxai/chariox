@@ -225,6 +225,13 @@ export interface CameraMediaItem {
   readonly camera_id?: string
   readonly facing?: CameraFacing
 }
+/** A deleted photo or video that can still be brought back to `path`. */
+export interface CameraDeletedItem {
+  readonly path: string
+  readonly name: string
+  readonly kind: CameraMediaKind
+  readonly deleted_at_ms: number
+}
 export interface CameraPolicy { readonly allow_agents: CameraAgentPolicy }
 export interface CameraState {
   readonly revision: number
@@ -234,6 +241,7 @@ export interface CameraState {
   readonly policy: CameraPolicy
   readonly save_dir: string
   readonly gallery: readonly CameraMediaItem[]
+  readonly deleted: readonly CameraDeletedItem[]
 }
 export type CameraCommand =
   | { readonly action: "status" | "list" | "stop_viewfinder" | "preview_frame" }
@@ -267,7 +275,7 @@ export type CameraCommand =
       readonly zoom_tenths?: number
     }
   | { readonly action: "gallery"; readonly limit?: number }
-  | { readonly action: "read_media" | "delete_media"; readonly path: string }
+  | { readonly action: "read_media" | "delete_media" | "undo_delete"; readonly path: string }
   | { readonly action: "set_policy"; readonly allow_agents: CameraAgentPolicy }
 
 export interface LocationState {

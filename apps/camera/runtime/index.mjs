@@ -160,6 +160,8 @@ export default {
     },
     camera_delete_media: async (input) =>
       deviceCamera.call({ action: 'delete_media', path: String(input?.path ?? '') }),
+    camera_undo_delete: async (input) =>
+      deviceCamera.call({ action: 'undo_delete', path: String(input?.path ?? '') }),
     camera_open_view: async (input) => {
       const view = typeof input?.view === 'string' ? input.view : '';
       if (!VIEWS.has(view)) {

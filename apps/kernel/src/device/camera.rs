@@ -3,6 +3,7 @@
 //! Kernel Camera service: single authority for the built-in Camera App and agents.
 //! Owns camera discovery, settings persistence, active in-use tracking, photo/video capture
 //! into the machine's Files (`~/Pictures/Camera`), gallery browsing, and agent access rules.
+use super::camera_deleted;
 use super::camera_linux::LinuxCameraBackend;
 use super::camera_media;
 use super::camera_mock::VirtualCameraBackend;
@@ -244,6 +245,7 @@ impl CameraController {
         save_dir: PathBuf,
     ) -> Self {
         let config = load_persisted_config(&settings_path);
+        camera_deleted::drop_over(&save_dir, unix_epoch_ms());
         let (change_tx, _) = watch::channel(1u64);
         Self {
             backend,
@@ -671,12 +673,7 @@ impl CameraController {
                 }
 
                 let _capture_guard = self.capture_lock.lock().await;
-                std::fs::create_dir_all(&self.save_dir).map_err(|error| {
-                    DaemonError::MachineRequest {
-                        code: "camera_storage_unavailable".into(),
-                        message: format!("Could not prepare camera folder: {error}"),
-                    }
-                })?;
+                self.prepare_save_dir()?;
                 let seq = self.capture_seq.fetch_add(1, Ordering::Relaxed);
                 let created_at_ms = unix_epoch_ms();
                 let ext = if self.backend.service_name().contains("virtual") {
@@ -806,12 +803,7 @@ impl CameraController {
 
                 let _in_use = self.acquire_capture(&selected.id, actor, true, panels)?;
                 let _capture_guard = self.capture_lock.lock().await;
-                std::fs::create_dir_all(&self.save_dir).map_err(|error| {
-                    DaemonError::MachineRequest {
-                        code: "camera_storage_unavailable".into(),
-                        message: format!("Could not prepare camera folder: {error}"),
-                    }
-                })?;
+                self.prepare_save_dir()?;
                 let seq = self.capture_seq.fetch_add(1, Ordering::Relaxed);
                 let created_at_ms = unix_epoch_ms();
                 let filename = format!("VID_{created_at_ms}_{seq:04}.mp4");
@@ -871,6 +863,7 @@ impl CameraController {
                 let items = self.scan_gallery(lim);
                 Ok(CameraResult::Gallery {
                     items,
+                    deleted: camera_deleted::list(&self.save_dir, unix_epoch_ms(), lim),
                     save_dir: self.save_dir.display().to_string(),
                     revision: self.current_revision(),
                 })
@@ -907,11 +900,14 @@ impl CameraController {
             }
             CameraCommand::DeleteMedia { path } => {
                 let canonical = self.resolve_media_path(&path)?;
-                std::fs::remove_file(&canonical).map_err(|error| DaemonError::MachineRequest {
-                    code: "camera_media_delete_failed".into(),
-                    message: format!("Could not delete media file: {error}"),
+                let now_ms = unix_epoch_ms();
+                camera_deleted::drop_over(&self.save_dir, now_ms);
+                camera_deleted::put_aside(&self.save_dir, &canonical, now_ms).map_err(|error| {
+                    DaemonError::MachineRequest {
+                        code: "camera_media_delete_failed".into(),
+                        message: format!("Could not delete media file: {error}"),
+                    }
                 })?;
-                let _ = std::fs::remove_file(sidecar_path(&canonical));
                 camera_media::evict_disk_thumbs(&canonical);
                 self.invalidate_gallery_cache();
                 self.evict_preview_cache(&canonical);
@@ -919,6 +915,17 @@ impl CameraController {
                 let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
                 Ok(CameraResult::Deleted {
                     path: canonical.display().to_string(),
+                    state,
+                })
+            }
+            CameraCommand::UndoDelete { path } => {
+                let original = self.camera_folder_path(&path)?;
+                camera_deleted::bring_back(&self.save_dir, &original, unix_epoch_ms())?;
+                self.invalidate_gallery_cache();
+                self.bump_revision(panels);
+                let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
+                Ok(CameraResult::Restored {
+                    path: original.display().to_string(),
                     state,
                 })
             }
@@ -1338,6 +1345,7 @@ impl CameraController {
             policy,
             save_dir: self.save_dir.display().to_string(),
             gallery,
+            deleted: camera_deleted::list(&self.save_dir, unix_epoch_ms(), gallery_limit),
         })
     }
 
@@ -1457,7 +1465,18 @@ impl CameraController {
         scan_gallery_dir(&self.save_dir, limit)
     }
 
-    fn resolve_media_path(&self, raw: &str) -> Result<PathBuf, DaemonError> {
+    fn prepare_save_dir(&self) -> Result<(), DaemonError> {
+        std::fs::create_dir_all(&self.save_dir).map_err(|error| DaemonError::MachineRequest {
+            code: "camera_storage_unavailable".into(),
+            message: format!("Could not prepare camera folder: {error}"),
+        })?;
+        camera_deleted::drop_over(&self.save_dir, unix_epoch_ms());
+        camera_deleted::make_room(&self.save_dir, camera_deleted::ROOM_FOR_CAPTURE_BYTES);
+        Ok(())
+    }
+
+    /// The file in the camera folder that `raw` names. The file itself may be missing.
+    fn camera_folder_path(&self, raw: &str) -> Result<PathBuf, DaemonError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(DaemonError::MachineRequest {
@@ -1470,18 +1489,28 @@ impl CameraController {
                 code: "camera_media_not_found".into(),
                 message: "No camera media folder exists yet.".into(),
             })?;
-        let candidate = Path::new(trimmed);
-        let resolved = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            save_root.join(candidate)
+        let outside = || DaemonError::MachineRequest {
+            code: "camera_media_invalid_path".into(),
+            message: "Camera media path must stay inside the Camera folder.".into(),
         };
-        let canonical =
-            std::fs::canonicalize(&resolved).map_err(|_| DaemonError::MachineRequest {
-                code: "camera_media_not_found".into(),
-                message: "That photo or video could not be found.".into(),
-            })?;
-        if canonical.parent() != Some(save_root.as_path()) {
+        let resolved = save_root.join(trimmed);
+        let (Some(folder), Some(name)) = (resolved.parent(), resolved.file_name()) else {
+            return Err(outside());
+        };
+        if std::fs::canonicalize(folder).ok().as_ref() != Some(&save_root) {
+            return Err(outside());
+        }
+        Ok(save_root.join(name))
+    }
+
+    fn resolve_media_path(&self, raw: &str) -> Result<PathBuf, DaemonError> {
+        let path = self.camera_folder_path(raw)?;
+        let canonical = std::fs::canonicalize(&path).map_err(|_| DaemonError::MachineRequest {
+            code: "camera_media_not_found".into(),
+            message: "That photo or video could not be found.".into(),
+        })?;
+        // A link in the folder may lead out of it.
+        if canonical.parent() != path.parent() {
             return Err(DaemonError::MachineRequest {
                 code: "camera_media_invalid_path".into(),
                 message: "Camera media path must stay inside the Camera folder.".into(),
@@ -1629,7 +1658,7 @@ fn validate_resolution(
     Ok(())
 }
 
-fn sidecar_path(media_path: &Path) -> PathBuf {
+pub(super) fn sidecar_path(media_path: &Path) -> PathBuf {
     let mut name = media_path.as_os_str().to_os_string();
     name.push(".meta.json");
     PathBuf::from(name)
@@ -1673,19 +1702,24 @@ fn scan_gallery_dir(save_dir: &Path, limit: usize) -> Vec<CameraMediaItem> {
     items
 }
 
+/// Whether a file is a photo or a video, and its media type, by its name.
+pub(super) fn media_kind(path: &Path) -> Option<(CameraMediaKind, &'static str)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => Some((CameraMediaKind::Photo, "image/jpeg")),
+        "png" => Some((CameraMediaKind::Photo, "image/png")),
+        "mp4" => Some((CameraMediaKind::Video, "video/mp4")),
+        "webm" => Some((CameraMediaKind::Video, "video/webm")),
+        _ => None,
+    }
+}
+
 fn media_item_from_path(path: &Path, meta: &std::fs::Metadata) -> Option<CameraMediaItem> {
     let name = path.file_name()?.to_str()?.to_owned();
     if name.ends_with(".meta.json") || name.starts_with('.') {
         return None;
     }
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let (kind, mime_type) = match ext.as_str() {
-        "jpg" | "jpeg" => (CameraMediaKind::Photo, "image/jpeg"),
-        "png" => (CameraMediaKind::Photo, "image/png"),
-        "mp4" => (CameraMediaKind::Video, "video/mp4"),
-        "webm" => (CameraMediaKind::Video, "video/webm"),
-        _ => return None,
-    };
+    let (kind, mime_type) = media_kind(path)?;
     let created_at_ms = meta
         .modified()
         .ok()

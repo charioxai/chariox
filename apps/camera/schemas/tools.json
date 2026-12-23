@@ -163,7 +163,19 @@
     },
     {
       "name": "camera_delete_media",
-      "description": "Delete a captured photo or video from the camera folder",
+      "description": "Delete a captured photo or video from the camera folder. camera_undo_delete brings it back for 24 hours",
+      "inputSchema": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    {
+      "name": "camera_undo_delete",
+      "description": "Bring back a photo or video that the person or an agent deleted in the last 24 hours. camera_gallery lists them under deleted",
       "inputSchema": {
         "type": "object",
         "required": ["path"],
