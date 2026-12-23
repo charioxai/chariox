@@ -296,3 +296,77 @@ async fn ask_me_with_a_spare_account_still_shows_no_card_at_the_stop_and_one_at_
     assert!(cards[0].ends_with("-back"), "{cards:?}");
     assert_eq!(card_titles(&team, 0), ["Usage is back"]);
 }
+
+// Row 777: a worker that reaches the limit with something still open has a blocked task, not a
+// finished one. Its parent hears of it when the turn ends, once, and not only when a later turn
+// of the worker replaces the task (seen live: after 12 minutes, or never).
+#[tokio::test]
+async fn row777_a_parent_hears_at_once_that_a_worker_with_open_work_reached_the_limit() {
+    for (resume, says) in [
+        (UsageLimitResume::Automatic, "it goes on by itself at "),
+        (UsageLimitResume::Ask, "Resume it when usage is back"),
+    ] {
+        let mut config = config(resume);
+        config.room_agent_tools = true;
+        let team = team(config, 2).await;
+        let (parent, worker) = (
+            team.lanes[0].agent_id.clone(),
+            team.lanes[1].agent_id.clone(),
+        );
+        team.rt()
+            .set_agent_parent(
+                OWNER,
+                None,
+                crate::local::SetAgentParentRequest {
+                    session_id: team.session_id.clone(),
+                    agent_id: worker.clone(),
+                    parent_agent_id: Some(parent.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        let task_id = owe_work(&team, 1);
+        let told = || {
+            team.rt()
+                .owned
+                .durable_state_store
+                .agent_inbox(&team.session_id, &parent, 0)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.source_id == worker)
+                .collect::<Vec<_>>()
+        };
+        assert!(told().is_empty());
+
+        team.hit_the_limit(1).await;
+        let events = told();
+        assert_eq!(events.len(), 1, "told when the turn ends: {events:?}");
+        assert_eq!(events[0].kind, "child_blocked");
+        assert_eq!(events[0].payload["task_id"], task_id.as_str());
+        let unblock = events[0].payload["unblock"].as_str().unwrap();
+        assert!(unblock.contains(says), "{unblock}");
+        assert!(
+            events[0].payload["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("limit")),
+            "{events:?}"
+        );
+
+        // The sweep finds the blocked task again and again; the stop keeps its own status.
+        let task = task_of(&team, &task_id);
+        for _ in 0..2 {
+            team.rt()
+                .ensure_task_owner_interaction(task.clone())
+                .await
+                .unwrap();
+        }
+        assert_eq!(told().len(), 1, "once: {:?}", told());
+        assert!(row_stop(&team, 1).is_some());
+
+        // The provider refusing the resume again is the same stop: nothing new to tell.
+        let mut stop = team.stop(1).unwrap();
+        stop.refused = 1;
+        team.put_stop(1, stop);
+        assert!(team.rt().owned.fresh_usage_stop(&task).is_none());
+    }
+}

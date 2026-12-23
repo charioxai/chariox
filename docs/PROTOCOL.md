@@ -1470,7 +1470,8 @@ while the task is `blocked`, for a task the owner settles by command): what unbl
 `agent resume cancel <agent>`. The agent's row shows blocked, the reason and these words. A helper's parent is told
 once, with an urgent `child_blocked` inbox event
 `{child_agent_id, child_alias, task_id, reason, unblock, resume_command, cancel_command, needs_answer: false}`;
-a root agent has no one to tell. The person (`chariox agent resume [cancel] <agent>`, `UpdateAgentConfig.usage_limit`)
+a root agent has no one to tell. A task that the usage limit leaves blocked is told the same way when its turn ends, and
+`unblock` says when it goes on by itself; a resume the provider refuses again is not told again. The person (`chariox agent resume [cancel] <agent>`, `UpdateAgentConfig.usage_limit`)
 and the agents above the blocked agent resume (`agent resume <agent>`) or cancel (`agent resume cancel <agent>`)
 it: the same authority that answered the retired **Agent needs your action** decision (`work-blocked-…`), which is
 no longer raised, and an older one is withdrawn. A card is raised only for what no command can give: the

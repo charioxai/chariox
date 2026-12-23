@@ -76,6 +76,22 @@ impl KernelRuntimeOwnedState {
         }
     }
 
+    /// The usage stop that just ended the turn of `task` and left the task blocked. A resume the
+    /// provider refuses again is the same stop going on, not a new one.
+    pub(super) fn fresh_usage_stop(
+        &self,
+        task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
+    ) -> Option<UsageLimitStop> {
+        if task.state != ExecutionState::Blocked || task.owner_action.is_some() {
+            return None;
+        }
+        let agent = self.agent_store.get_agent(&task.agent_id).ok()?;
+        agent
+            .usage_limit_stop()
+            .filter(|stop| stop.prompt_id == task.prompt_id && stop.refused == 0)
+            .cloned()
+    }
+
     pub(super) fn usage_limit_profile(
         &self,
         agent: &crate::agent::AgentInstance,

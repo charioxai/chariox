@@ -31,6 +31,15 @@ impl KernelRuntimeOwnedState {
         let reference = agent.alias().unwrap_or(agent.agent_ref());
         let steps = if crate::provider::switch_turn::needs_fresh_agent(&task.reason) {
             "Start a fresh agent to continue with the brief.".to_owned()
+        } else if let Some(stop) = self.fresh_usage_stop(task) {
+            match stop.state {
+                crate::agent::UsageLimitStopState::Armed { at_ms } => format!(
+                    "Nothing to do: it goes on by itself at {}.",
+                    super::usage_limit_runtime::clock(at_ms)
+                ),
+                _ => "It stopped at the usage limit. Resume it when usage is back, or cancel it."
+                    .to_owned(),
+            }
         } else {
             match self.task_settle_steps(task) {
                 Ok(steps) if !steps.is_empty() => format!("Open: {}.", steps.join("; ")),

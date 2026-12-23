@@ -2011,6 +2011,11 @@ impl KernelRuntimeState {
         }
         // A followed agent's end is owed to its followers on other kernels now.
         self.spawn_peer_agent_outcome_delivery();
+        // A task the usage limit leaves blocked is not finished, and the stop has its own status:
+        // without this the agent above would hear nothing until something else ends the task.
+        if changed && self.owned.fresh_usage_stop(&task).is_some() {
+            Box::pin(self.announce_blocked_task(&task)).await?;
+        }
         if let Some((failure, reason)) = &failed {
             Box::pin(self.tell_failed_turn(&task, source, failure, reason, changed)).await?;
         }

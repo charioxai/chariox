@@ -364,7 +364,8 @@ impl KernelRuntimeState {
                 .await;
             if task.owner_action
                 != Some(crate::durable_state::agent_lifecycle::TaskOwnerAction::Question)
-                && self.owned.blocked_task_is_open(&task)?
+                && (self.owned.blocked_task_is_open(&task)?
+                    || self.owned.fresh_usage_stop(&task).is_some())
             {
                 Box::pin(self.announce_blocked_task(&task)).await?;
             }
