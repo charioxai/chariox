@@ -7867,5 +7867,5 @@ test('until the visible part is out, a message asks the page everything right be
   assert.deepEqual(loading.asked, ['drain', 'activeFontKeys', 'loaded', 'textCodePoints', 'customCandidates', 'Page.getResourceTree']);
   assert.equal(loading.once, true, 'an answer already asked for is not asked for again');
   assert.deepEqual(after.asked, ['drain']);
-  assert.deepEqual([loading.gaps, after.gaps], [2, 6], "one gap for the read and its questions, one for the text of the font");
+  assert.deepEqual([loading.gaps, after.gaps], [2, 6], 'one gap for the read and its questions, one for who takes the wheel');
 });
