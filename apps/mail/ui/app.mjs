@@ -247,11 +247,10 @@ async function callBackend(method, input = {}) {
 }
 
 function updateHealthBanner() {
-  phoneDom?.updateOfflineBanner({ offline: state.offline, outboxPending: state.outboxPending });
   if (state.offline) {
-    showGlobalBanner('Offline mode — showing cached mail. Actions and outgoing messages are queued locally.', {
+    showGlobalBanner('You are offline. Emails open again when there is a connection, and what you send goes out then.', {
       tone: 'warn',
-      actionLabel: 'Retry sync',
+      actionLabel: 'Try again',
       onAction: () => void triggerSync(),
     });
     return;
@@ -365,11 +364,11 @@ function promptPermanentDelete(rawIds) {
   if (messageIds.length === 0) return;
   const p = document.createElement('p');
   p.style.margin = '0';
-  p.textContent = `Permanently expunge ${formatCount(messageIds.length, 'message')}? This cannot be undone.`;
+  p.textContent = `Delete ${formatCount(messageIds.length, 'message')} for good? This cannot be undone.`;
   openActionModal({
-    title: 'Permanent Delete',
+    title: 'Delete for good',
     bodyEl: p,
-    confirmLabel: 'Delete permanently',
+    confirmLabel: 'Delete for good',
     danger: true,
     onConfirm: async () => {
       await callBackend('mail_delete_permanent', { messageIds });
@@ -377,7 +376,7 @@ function promptPermanentDelete(rawIds) {
       if (state.selectedMessage && messageIds.includes(state.selectedMessage.id)) {
         clearReaderSelection();
       }
-      showToast(`Permanently deleted ${formatCount(messageIds.length, 'message')}`);
+      showToast(`Deleted for good: ${formatCount(messageIds.length, 'message')}`);
       await refreshAll();
     },
   });
@@ -505,14 +504,14 @@ const messageList = createMessageListView({
         if (unreadIds.length > 0) await runFlag(unreadIds, { read: true });
       } else if (action === 'send_queued') {
         await callBackend('mail_outbox_reconcile', {});
-        showToast('Flushed queued Outbox messages');
+        showToast(state.outboxPending.length ? 'Sending the waiting messages' : 'Nothing is waiting to be sent');
         await refreshAll();
       } else if (action === 'empty_trash' || action === 'empty_spam') {
         const folder = action === 'empty_trash' ? 'trash' : 'spam';
         const res = await callBackend('mail_search', { folder, limit: 200 });
         const ids = (res.messages ?? []).map((m) => m.id);
         if (ids.length === 0) {
-          showToast(`${folder} is already empty`);
+          showToast(`${action === 'empty_trash' ? 'Trash' : 'Spam'} is already empty`);
           return;
         }
         promptPermanentDelete(ids);
@@ -597,10 +596,10 @@ const reader = createReaderView({
         } else {
           state.remoteImagePolicy.allowSender(senderEmail, acct);
         }
-        showToast(`Always allowing remote images from ${senderEmail}`);
+        showToast(`Pictures from ${senderEmail} are always shown`);
         reader.render(state);
       } catch (err) {
-        showToast(err?.message || 'Failed saving remote image allowlist');
+        showToast(err?.message || 'This was not saved.');
       }
     },
     async onOpenExternalLink(link) {
@@ -810,14 +809,14 @@ const settings = createSettingsController({
             state.identitiesByAccount[accountId] = [patch.identity];
           }
         } catch (err) {
-          showToast(err?.message || 'Failed saving account identity');
+          showToast(err?.message || 'The account was not saved.');
           return;
         }
       }
       state.accounts = mergeAccountAppearance(state.accounts);
       persistLocalPrefs();
       renderAll();
-      showToast('Account appearance & identity saved');
+      showToast('Account saved');
     },
     onUpdatePreferences: (patch) => void updatePreferences(patch),
     onUpdateUiPrefs(patch) {
@@ -841,7 +840,7 @@ const settings = createSettingsController({
             state.remoteImagePolicy.revokeSender(senderAddress, accountId);
           }
         } catch (err) {
-          showToast(err?.message || 'Failed updating remote image allowlist');
+          showToast(err?.message || 'This was not saved.');
           return;
         }
       } else {
@@ -861,14 +860,13 @@ const settings = createSettingsController({
       applyDocumentTokens();
       renderAll();
       settings.render(state);
-      showToast('Settings imported (re-authenticate accounts in Vault as needed)');
+      showToast('Settings imported. Sign in to an account again if it asks for it.');
     },
   },
 });
 
 // ---- Core Actions & State Refresh ----
 let phoneController = null;
-let phoneDom = null;
 
 function setMobilePane(pane) {
   if (phoneController) {
@@ -915,8 +913,13 @@ async function updatePreferences(patch) {
     applyDocumentTokens();
     renderAll();
     if (settings.isOpen()) settings.render(state);
-    showToast(`Failed saving preferences: ${err?.message || 'unknown error'}`);
+    showToast(`The setting was not saved. ${err?.message || ''}`.trim());
   }
+}
+
+function flagged({ read, starred }) {
+  if (read !== undefined) return read ? 'Marked as read' : 'Marked as unread';
+  return starred ? 'Star added' : 'Star removed';
 }
 
 async function runFlag(rawIds, flagPatch) {
@@ -925,7 +928,7 @@ async function runFlag(rawIds, flagPatch) {
   const res = await callBackend('mail_flag', { messageIds, ...flagPatch });
   applyFlagPatchToSelection(state, messageIds, flagPatch);
   reader.render(state);
-  showToast('Updated message flags', { undoToken: res?.undoToken });
+  showToast(flagged(flagPatch), { undoToken: res?.undoToken });
   await refreshAll();
 }
 
@@ -984,7 +987,7 @@ async function runDelete(rawIds) {
 async function restoreDrafts(drafts, undoToken = null) {
   for (const draft of drafts) if (draft) await callBackend('mail_draft', draftInput(draft));
   if (undoToken) await callBackend('mail_undo', { undoToken });
-  showToast('Action undone');
+  showToast('Undone');
   await refreshAll();
 }
 
@@ -1184,7 +1187,6 @@ async function refreshAll({ skipAgentCompose = false } = {}) {
     updateHealthBanner();
     state.syncing = manualSyncInFlight;
     state.syncingAccountId = manualSyncInFlight ? manualSyncAccountId : null;
-    phoneDom?.updateOfflineBanner({ offline: state.offline, outboxPending: state.outboxPending });
     renderAll();
     await refreshMessages();
     if (!skipAgentCompose && view.activeComposeDraft?.draftId) {
@@ -1219,7 +1221,7 @@ async function triggerSync() {
     state.syncing = false;
     state.syncingAccountId = null;
     messageList.render(state);
-    setStatus(err?.message || 'Sync error');
+    setStatus(err?.message || 'The mail could not be fetched.');
   }
 }
 
@@ -1265,7 +1267,7 @@ el('btn-toast-undo')?.addEventListener('click', async () => {
 
 async function undoOnMachine(undoToken) {
   await callBackend('mail_undo', { undoToken });
-  showToast('Action undone');
+  showToast('Undone');
   await refreshAll();
 }
 
@@ -1441,7 +1443,7 @@ if (window.chariox?.onNavigate) {
       settings.open(state, nav.params?.tab || 'setup');
     } else if (nav.route === 'notification_action' && nav.params && phoneController) {
       void phoneController.handleNotificationAction(nav.params).then(() => refreshAll()).catch((err) => {
-        showToast(err?.message || 'Notification action failed');
+        showToast(err?.message || 'That did not work.');
       });
     }
   });
@@ -1534,12 +1536,11 @@ phoneController = createPhoneController({
   onSwipeExecuted: () => void refreshAll(),
   onToast: (msg, opts) => showToast(msg, opts),
 });
-phoneDom = phoneController.bindDom({
+phoneController.bindDom({
   shellEl: el('mail-shell'),
   fabEl: el('btn-mobile-fab'),
   listScrollEl: el('message-list'),
   pullIndicatorEl: el('ptr-indicator'),
-  offlineBannerEl: el('phone-offline-bar'),
 });
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {

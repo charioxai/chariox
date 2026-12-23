@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { describe, it } from 'node:test';
 import {
-  computeOfflineIndicator,
   createPhoneController,
   createPhoneNavStack,
   createPullToRefreshController,
@@ -160,8 +159,7 @@ describe('M4 Phone single-pane nav stack, modal composer, swipe, pull-to-refresh
     assert.ok(toasts.some((m) => /network offline/i.test(m)));
   });
 
-  it('updates dedicated phone offline banner and handles notification quick actions', async () => {
-    const offlineBannerEl = makeMockEl();
+  it('handles notification quick actions', async () => {
     const calls = [];
     let openedCompose = null;
     const ctrl = createPhoneController({
@@ -174,14 +172,6 @@ describe('M4 Phone single-pane nav stack, modal composer, swipe, pull-to-refresh
         openedCompose = opts;
       },
     });
-    const dom = ctrl.bindDom({ offlineBannerEl });
-    dom.updateOfflineBanner({ offline: true, outboxPending: [{ status: 'queued' }] });
-    assert.equal(offlineBannerEl.classList.contains('hidden'), false);
-    assert.match(offlineBannerEl.textContent, /1 queued to send/);
-
-    dom.updateOfflineBanner({ offline: false, outboxPending: [] });
-    assert.equal(offlineBannerEl.classList.contains('hidden'), true);
-
     await ctrl.handleNotificationAction({ action: 'archive', messageId: 'msg-9' });
     await ctrl.handleNotificationAction({ action: 'mark_read', messageId: 'msg-9' });
     await ctrl.handleNotificationAction({ action: 'reply', messageId: 'msg-9', accountId: 'acc-1' });
@@ -190,7 +180,7 @@ describe('M4 Phone single-pane nav stack, modal composer, swipe, pull-to-refresh
     assert.equal(openedCompose.replyToMessageId, 'msg-9');
   });
 
-  it('verifies pure nav stack, pull-to-refresh, swipe, and offline indicator edge cases', () => {
+  it('verifies pure nav stack, pull-to-refresh, and swipe edge cases', () => {
     const nav = createPhoneNavStack({ viewportWidth: 390 });
     nav.openReader({ id: 'm1' });
     assert.equal(nav.getState().pane, 'reader');
@@ -200,10 +190,6 @@ describe('M4 Phone single-pane nav stack, modal composer, swipe, pull-to-refresh
     const ptr = createPullToRefreshController({ onRefresh: async () => {} });
     const ignored = ptr.onStart({ y: 50, scrollTop: 40 });
     assert.equal(ignored.state, 'idle');
-
-    const ind = computeOfflineIndicator({ offline: false, outboxPending: [{ status: 'uncertain' }] });
-    assert.equal(ind.tone, 'danger');
-    assert.equal(ind.reviewCount, 1);
 
     const sw = createSwipeGestureController({});
     sw.onStart({ x: 100, y: 100, message: { id: 'm1' } });

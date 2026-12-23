@@ -698,7 +698,7 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
       const futureMs = Date.now() + 3_600_000;
       const preview = actions.mailSendPreview({ ...draft.sendSnapshot, sendAfterMs: futureMs });
       assert.ok(
-        preview.rows.some((r) => r.label === 'Scheduled for' && r.value.includes('T')),
+        preview.rows.some((r) => r.label === 'Scheduled for' && r.value === `${new Date(futureMs).toISOString().slice(0, 16).replace('T', ' ')} UTC`),
         'mailSendPreview must display Scheduled for timestamp',
       );
       const schedRes = await actions.mailSend({ ...draft.sendSnapshot, sendAfterMs: futureMs });

@@ -2,12 +2,30 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { discoverMailConfig } from './autoconfig.mjs';
 import { ISPDB_PROVIDERS } from './ispdb-snapshot.mjs';
+import { agentActionName } from '../ui/components/agent-action-names.mjs';
 import { syncWhole } from './sync-engine.mjs';
 import { classifyMailAuthError, mailSetupPlan } from './oauth-setup.mjs';
 import { canonicalPinnedMessage, computeMessageDigest, sha256Hex } from './canonical.mjs';
 import { sanitizeHtml } from './html-sanitize.mjs';
 import { generateRfc822MessageId, initRecipientOutcomes } from './outbox.mjs';
 import { parseSanitizedFromAddress, sanitizeSenderDisplayName } from './sender-name.mjs';
+
+const SETTING_NAMES = {
+  hideUserAgent: 'Name of the mail app in messages',
+  hideTimezone: 'Your time zone in messages',
+  blockRemoteImages: 'Pictures from the web',
+  allowRemoteImageSender: 'Always load the pictures of a sender',
+  removeRemoteImageSender: 'No longer load the pictures of a sender',
+  defaultView: 'First folder',
+  messageListDensity: 'Space between emails',
+  swipeLeft: 'Swipe left',
+  swipeRight: 'Swipe right',
+  confirmDelete: 'Question before deleting',
+  undoSendDelaySeconds: 'Time to take back a message',
+  theme: 'Colors',
+  disabledAgentActions: 'What agents may do',
+  identitiesByAccount: 'Names and signatures',
+};
 
 /**
  * Signed UI actions registration list (must match `schemas/ui-actions.json` verbatim).
@@ -166,7 +184,7 @@ export class MailActions {
     }
     const sendAfterMs = Number(input?.sendAfterMs ?? 0);
     if (Number.isFinite(sendAfterMs) && sendAfterMs > 0) {
-      rows.push({ label: 'Scheduled for', value: clip(new Date(sendAfterMs).toISOString(), 380) });
+      rows.push({ label: 'Scheduled for', value: `${new Date(sendAfterMs).toISOString().slice(0, 16).replace('T', ' ')} UTC` });
     }
     return { rows: rows.slice(0, 12) };
   }
@@ -179,15 +197,15 @@ export class MailActions {
       .join('; ');
     return {
       rows: [
-        { label: 'Action', value: 'Permanently delete messages (irreversible)' },
+        { label: 'Action', value: 'Delete emails for good. This cannot be undone.' },
         { label: 'Count', value: String(ids.length) },
-        { label: 'Messages', value: clip(subjects || '(none)', 380) },
+        { label: 'Emails', value: clip(subjects || '(none)', 380) },
       ],
     };
   }
 
   mailConnectCalDavPreview({ account, host }) {
-    return { rows: [{ label: 'Account', value: account }, { label: 'CalDAV server', value: host }] };
+    return { rows: [{ label: 'Account', value: account }, { label: 'Calendar server', value: host }] };
   }
 
   async mailConnectCalDav({ account, host }) {
@@ -210,11 +228,10 @@ export class MailActions {
   mailAccountRegisterPreview(input) {
     return {
       rows: [
-        { label: 'Action', value: 'Register or update mail account' },
-        { label: 'Account ID', value: clip(String(input?.id || ''), 380) },
+        { label: 'Action', value: this.db.getAccount(input?.id) ? 'Change a mail account' : 'Add a mail account' },
         { label: 'Email', value: clip(String(input?.email || ''), 380) },
-        { label: 'IMAP', value: clip(`${input?.imap?.host || ''}:${input?.imap?.port || ''}`, 380) },
-        { label: 'SMTP', value: clip(`${input?.smtp?.host || ''}:${input?.smtp?.port || ''}`, 380) },
+        { label: 'Incoming server', value: clip(`${input?.imap?.host || ''}:${input?.imap?.port || ''}`, 380) },
+        { label: 'Outgoing server', value: clip(`${input?.smtp?.host || ''}:${input?.smtp?.port || ''}`, 380) },
       ],
     };
   }
@@ -222,18 +239,25 @@ export class MailActions {
   mailAccountRemovePreview(input) {
     return {
       rows: [
-        { label: 'Action', value: 'Remove mail account and local cache' },
-        { label: 'Account ID', value: clip(String(input?.accountId || ''), 380) },
+        { label: 'Action', value: 'Remove a mail account and its mail from this machine' },
+        { label: 'Account', value: clip(this.db.getAccount(input?.accountId)?.email || String(input?.accountId || ''), 380) },
       ],
     };
   }
 
   mailOutboxReconcilePreview(input) {
+    const { resolveOutboxId, resolution } = input ?? {};
+    const snapshot = resolveOutboxId ? this.db.getOutboxRow(resolveOutboxId)?.snapshot : null;
+    const action = {
+      mark_sent: 'Note a message as sent',
+      to_draft: 'Do not send a message: move it back to Drafts',
+      send_again: 'Send a message from the Outbox',
+      retry_rejected: 'Send a message again to those who did not get it',
+    }[resolution];
     return {
       rows: [
-        { label: 'Action', value: 'Reconcile mail outbox' },
-        { label: 'Outbox ID', value: clip(String(input?.resolveOutboxId || '(all queued)'), 380) },
-        { label: 'Resolution', value: clip(String(input?.resolution || 'retry_queued'), 380) },
+        { label: 'Action', value: action ?? 'Send the messages that wait in the Outbox' },
+        ...(snapshot ? [{ label: 'To', value: clip(snapshot.to.join(', ') || '(none)', 380) }, { label: 'Subject', value: clip(snapshot.subject || '(no subject)', 380) }] : []),
       ],
     };
   }
@@ -243,10 +267,10 @@ export class MailActions {
     const keys = update ? Object.keys(update) : [];
     return {
       rows: [
-        { label: 'Action', value: update ? 'Update Mail settings' : 'Read Mail settings' },
-        { label: 'Changed fields', value: clip(keys.length ? keys.join(', ') : '(read-only)', 380) },
+        { label: 'Action', value: update ? 'Change the settings of Mail' : 'Read the settings of Mail' },
+        { label: 'Settings', value: clip(keys.map((key) => SETTING_NAMES[key] ?? key).join(', ') || 'None', 380) },
         ...(Array.isArray(update?.disabledAgentActions)
-          ? [{ label: 'Disabled agent actions', value: clip(update.disabledAgentActions.join(', ') || '(none)', 380) }]
+          ? [{ label: 'Agents may not', value: clip(update.disabledAgentActions.map(agentActionName).join(', ') || 'Everything is allowed', 380) }]
           : []),
       ],
     };
@@ -452,7 +476,7 @@ export class MailActions {
         accountId: m.accountId,
         folder: clip(m.folder, 256),
         threadId: m.threadId,
-        subject: clip(m.subject, 512),
+        subject: m.subject ? clip(m.subject, 512) : '',
         from: clipAddress(m.from),
         to: [],
         toTotal: allTo.length,

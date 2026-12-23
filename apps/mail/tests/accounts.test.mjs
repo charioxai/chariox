@@ -29,12 +29,12 @@ test('a Vault label in use is refused in the form, before any sign-in starts', i
   const field = (label) => form.locator('label.field', { hasText: label }).locator('input, select').first();
   await form.locator('input[type=email]').fill('alice@other.example');
   await form.locator('summary.setup-manual-summary').click();
-  await field('Vault account label').fill('Alice');
+  await field('Name in Vault').fill('Alice');
   await form.getByRole('button', { name: /Sign in with Google/ }).click();
   await form.getByText('"alice" is already the Vault label of alice@example.com.').waitFor({ timeout: 2000 });
   await form.getByRole('button', { name: 'Save account' }).click();
   assert.deepEqual([await calls('chariox.oauth.start'), await calls('mail_account_register')], [[], []]);
-  await field('Vault account label').fill('alice-other');
+  await field('Name in Vault').fill('alice-other');
   await form.getByRole('button', { name: 'Save account' }).click();
   await page.waitForFunction(() => window.calls.some(([method]) => method === 'mail_account_register'), null, { timeout: 2000 });
 });

@@ -347,7 +347,7 @@ describe('M5 Standing Rules schema parity, sync-engine idempotency, real Undo & 
     assert.equal(describeRuleMatch({ hasAttachments: false }), 'No attachments');
     assert.equal(describeRuleMatch({ matchAll: true }), 'All incoming messages');
 
-    // When backend supplies no live kernel grant data, drawer shows Managed by kernel (not Drafts only)
+    // When backend supplies no live kernel grant data, the drawer says where it is set (not 'Asks you')
     const dir = makeTempDir('chariox-mail-m5-perm-');
     try {
       const db = new MailDatabase(dir);
@@ -375,9 +375,9 @@ describe('M5 Standing Rules schema parity, sync-engine idempotency, real Undo & 
       });
       await drawerNoGrants.refresh();
       const html = renderTriageDrawerHtml(drawerNoGrants.getModel());
-      assert.match(html, /Managed by kernel/);
+      assert.match(html, /Set in Chariox/);
       assert.match(html, /\/app standing list com\.chariox\.mail/);
-      assert.ok(!html.includes('Drafts only'), 'must not claim Drafts only when live grant data is unavailable');
+      assert.ok(!html.includes('Asks you'), 'must not claim to ask when live grant data is unavailable');
 
       // Updating an agent-created rule without createdBy preserves createdBy='agent'
       const created = eng.mail_rule_save({

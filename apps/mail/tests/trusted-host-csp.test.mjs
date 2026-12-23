@@ -562,7 +562,7 @@ window.__viewReady = view.ready.then(() => 'mounted');
       const deadline = Date.now() + 4000;
       while (Date.now() < deadline) {
         const status = document.getElementById('compose-autosave')?.textContent || '';
-        if (status.includes('Could not save draft')) {
+        if (status.includes('The draft was not saved')) {
           return {
             open: !document.getElementById('compose-modal').classList.contains('hidden'),
             subject: document.getElementById('cmp-subject')?.value || '',

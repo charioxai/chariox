@@ -165,7 +165,7 @@ export function createReaderView({
 
   function showRawHeadersModal(msg) {
     if (!rawModalEl || !rawHeadersCodeEl) return;
-    const raw = msg.rawHeaders || '(Raw headers not loaded for this message)';
+    const raw = msg.rawHeaders || 'The technical details of this email are not here.';
     rawHeadersCodeEl.textContent = raw;
     if (rawAuthBadgesEl) {
       const auth = parseAuthResultsSummary(raw);
@@ -180,7 +180,7 @@ export function createReaderView({
       if (badges.length === 0) {
         const span = document.createElement('span');
         span.className = 'auth-badge';
-        span.textContent = 'No Authentication-Results header found';
+        span.textContent = 'The mail server did not check the sender';
         badges.push(span);
       }
       rawAuthBadgesEl.replaceChildren(...badges);
@@ -307,7 +307,7 @@ export function createReaderView({
       imgBanner.style.margin = '12px 16px 0';
       const count = msg.blockedRemoteImages || 1;
       const text = document.createElement('span');
-      text.textContent = `${formatCount(count, 'remote image')} blocked to protect your privacy.`;
+      text.textContent = `${formatCount(count, 'picture')} not loaded: the sender would see that you read this.`;
       const actions = document.createElement('div');
       actions.className = 'reader-banner-actions';
 
@@ -497,7 +497,7 @@ export function createReaderView({
     // Update overflow menu labels and checked states
     if (toolbarEl) {
       const fmtBtn = toolbarEl.querySelector('[data-reader-action="toggle-format"]');
-      if (fmtBtn) setMenuLabel(fmtBtn, formatMode === 'html' ? 'View as plain text' : 'View as HTML');
+      if (fmtBtn) setMenuLabel(fmtBtn, formatMode === 'html' ? 'View as plain text' : 'View with layout');
       const fwBtn = toolbarEl.querySelector('[data-reader-action="toggle-fixed-width"]');
       if (fwBtn) {
         fwBtn.setAttribute('aria-checked', String(fixedWidth));

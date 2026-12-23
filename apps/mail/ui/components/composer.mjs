@@ -574,7 +574,7 @@ export function createComposerController({
 
   async function stageFiles(fileList) {
     for (const file of Array.from(fileList || [])) {
-      if (autosaveStatusEl) autosaveStatusEl.textContent = `Staging ${file.name}…`;
+      if (autosaveStatusEl) autosaveStatusEl.textContent = `Adding ${file.name}…`;
       try {
         const buf = new Uint8Array(await file.arrayBuffer());
         const res = await stageAttachmentChunks(callBackend, buf, {
@@ -593,9 +593,9 @@ export function createComposerController({
           renderAttachments();
           markDirty();
         }
-        if (autosaveStatusEl) autosaveStatusEl.textContent = `Staged ${file.name}`;
+        if (autosaveStatusEl) autosaveStatusEl.textContent = `Added ${file.name}`;
       } catch (err) {
-        if (autosaveStatusEl) autosaveStatusEl.textContent = err?.message || `Failed to stage ${file.name}`;
+        if (autosaveStatusEl) autosaveStatusEl.textContent = err?.message || `${file.name} was not added.`;
       }
     }
   }
@@ -736,7 +736,7 @@ export function createComposerController({
 
     const encodedBytes = new TextEncoder().encode(JSON.stringify(payload)).length;
     if (encodedBytes > MAX_DRAFT_SNAPSHOT_BYTES) {
-      throw new Error('Draft exceeds 192 KiB message budget. Attach large content as a file instead.');
+      throw new Error('The text is too long for one message. Attach it as a file instead.');
     }
     return payload;
   }
@@ -768,7 +768,7 @@ export function createComposerController({
       if (autosaveStatusEl) autosaveStatusEl.textContent = 'Draft saved';
       return res;
     } catch (err) {
-      if (autosaveStatusEl) autosaveStatusEl.textContent = silent ? `Not saved yet. ${err?.message || ''}`.trim() : err?.message || 'Draft save failed';
+      if (autosaveStatusEl) autosaveStatusEl.textContent = silent ? `Not saved yet. ${err?.message || ''}`.trim() : err?.message || 'The draft was not saved.';
       throw err;
     }
   }
@@ -789,13 +789,13 @@ export function createComposerController({
       if (rawSchedule) {
         const parsed = Date.parse(rawSchedule);
         if (!Number.isFinite(parsed) || parsed <= Date.now()) {
-          if (autosaveStatusEl) autosaveStatusEl.textContent = 'Schedule send time must be in the future.';
+          if (autosaveStatusEl) autosaveStatusEl.textContent = 'Choose a time in the future.';
           return;
         }
         sendAfterMs = Math.floor(parsed);
       }
       await filesArrived();
-      if (autosaveStatusEl) autosaveStatusEl.textContent = sendAfterMs ? 'Scheduling message…' : 'Preparing & sending…';
+      if (autosaveStatusEl) autosaveStatusEl.textContent = sendAfterMs ? 'Scheduling…' : 'Sending…';
       const draft = await saveDraft({ silent: true });
       const sendPayload = sendAfterMs
         ? { ...draft.sendSnapshot, sendAfterMs }
@@ -804,7 +804,7 @@ export function createComposerController({
       close();
       callbacks.onSent?.(res);
     } catch (err) {
-      if (autosaveStatusEl) autosaveStatusEl.textContent = err?.message || 'Send failed';
+      if (autosaveStatusEl) autosaveStatusEl.textContent = err?.message || 'The message was not sent.';
     }
   }
 
@@ -966,7 +966,7 @@ export function createComposerController({
         await saveDraft({ silent: false, asCopy: saveAsCopy });
       } catch (err) {
         if (autosaveStatusEl) {
-          autosaveStatusEl.textContent = `Could not save draft (${err?.message || 'error'}). Keep editing or Discard.`;
+          autosaveStatusEl.textContent = ['The draft was not saved.', err?.message?.replace(/[^.!?]$/, '$&.'), 'Keep writing, or discard it.'].filter(Boolean).join(' ');
         }
         return false;
       }

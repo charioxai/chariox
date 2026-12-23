@@ -186,7 +186,7 @@ describe('what the person typed', inChrome, () => {
     await write('The next one');
     await page.evaluate(() => { window.refuse = 'mail_draft'; });
     await mail.click('#btn-toast-undo');
-    await mail.locator('#compose-autosave', { hasText: /was not saved|Could not save/ }).waitFor({ timeout: 2000 });
+    await mail.locator('#compose-autosave', { hasText: 'The draft was not saved. The call did not complete. Keep writing, or discard it.' }).waitFor({ timeout: 2000 });
     assert.match(await text(mail), /^The next one/, 'what cannot be saved stays open');
     await page.evaluate(() => { window.refuse = null; });
     await mail.click('#btn-toast-undo');

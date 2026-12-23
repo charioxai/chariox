@@ -6,15 +6,10 @@
  *   - >= 44px touch targets on all interactive controls
  *   - Row swipe translation feedback on touch
  *   - Pull-to-refresh indicator (`.ptr-indicator`)
- *   - Dedicated offline / outbox status bar (`.phone-offline-bar`)
  *   - Compose FAB (`.mobile-fab`) with safe-area inset handling
  */
 
 .ptr-indicator {
-  display: none;
-}
-
-.phone-offline-bar {
   display: none;
 }
 
@@ -29,28 +24,6 @@
 
 /* ========== PHONE BREAKPOINT (< 768px) ========== */
 @media (max-width: 767px) {
-  .phone-offline-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2);
-    padding: var(--space-2) var(--space-3);
-    border-bottom: 1px solid var(--color-warning-border);
-    background: var(--color-warning-bg);
-    color: var(--text);
-    font-size: var(--text-xs);
-  }
-  .phone-offline-bar[data-tone="danger"] {
-    border-bottom-color: var(--color-danger-border);
-    background: var(--color-danger-bg);
-  }
-  .phone-offline-bar[data-tone="info"] {
-    border-bottom-color: var(--color-done-border);
-    background: var(--color-done-bg);
-  }
-  .phone-offline-bar.hidden {
-    display: none;
-  }
   :root {
     --text-2xs: 14px;
     --text-xs: 14px;

@@ -4,6 +4,7 @@
  *         PRV-01, PRV-02, RD-02 allowlist manager, APP-01..APP-03.
  */
 import { ask, tell } from './action-modal.mjs';
+import { agentActionEffect, agentActionName } from './agent-action-names.mjs';
 import {
   describeAccountError,
   ACCOUNT_AVATAR_ICONS,
@@ -98,19 +99,19 @@ export function describeOAuthErrorCode(errorCode, providerId) {
     case 'cancelled':
       return 'Sign-in was cancelled.';
     case 'imap_disabled_by_tenant':
-      return `${label} organization policy has IMAP disabled or requires admin consent. Ask your tenant administrator to enable IMAP/SMTP OAuth or switch to another mailbox.`;
+      return `Your ${label} organization does not let mail apps read this mailbox. Ask its administrator to allow IMAP, or use another mailbox.`;
     case 'redirect_rejected':
-      return `${label} rejected the kernel-local OAuth redirect. Switch Authentication method to App Password / Vault Secret below to connect instead.`;
+      return `${label} did not accept the sign-in from this machine. Choose "App password" below instead.`;
     case 'client_not_configured':
-      return `OAuth client configuration for ${label} is not set in Chariox Vault yet. Add the OAuth client entry in Vault or switch to App Password / Vault Secret.`;
+      return `Sign-in with ${label} is not set up on this machine. Choose "App password" below instead.`;
     case 'vault_locked':
-      return 'Chariox Vault is locked. Unlock the Vault in Chariox and try signing in again.';
+      return 'Vault is locked. Unlock it, then sign in again.';
     case 'callback_timeout':
-      return `Sign-in with ${label} timed out before completion. Try again when ready.`;
+      return `The sign-in with ${label} took too long. Try again.`;
     case 'reauth_required':
-      return `${label} did not grant offline access. Try signing in again and approve offline mail access.`;
+      return `${label} did not allow Mail to stay signed in. Sign in again and allow it.`;
     default:
-      return `Sign-in with ${label} could not be completed (${errorCode || 'unknown_error'}). Try again or switch to App Password / Vault Secret.`;
+      return `The sign-in with ${label} could not be completed. Try again, or choose "App password" below.`;
   }
 }
 
@@ -248,16 +249,16 @@ export function createSettingsController({
     authNote.className = 'setup-manual-note';
 
     const displayName = mkField('Your name', 'text', '', 'Your name (optional)');
-    const vaultLabel = mkField('Vault account label', 'text', '', 'my-mail');
+    const vaultLabel = mkField('Name in Vault', 'text', '', 'my-mail');
 
-    const dav = mkField('CalDAV server (optional)', 'text', '', 'caldav.icloud.com');
+    const dav = mkField('Calendar server (optional)', 'text', '', 'caldav.icloud.com');
     const authField = document.createElement('label');
     authField.className = 'field';
     const authSpan = document.createElement('span');
     authSpan.textContent = 'Sign-in method';
     const authSel = document.createElement('select');
     authSel.innerHTML =
-      '<option value="oauth2">Browser sign-in (OAuth 2.0)</option><option value="app_password">App password</option>';
+      '<option value="oauth2">Sign in on the provider\'s website</option><option value="app_password">App password</option>';
     authField.append(authSpan, authSel);
 
     const imapRow = document.createElement('div');
@@ -385,9 +386,9 @@ export function createSettingsController({
     const registerAccount = async (accountLabelOverride, vaultBindingIdOverride = '') => {
       const email = emailInput.value.trim();
       const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');
-      if (!checkImap.ok) throw new Error(`${checkImap.code}: ${checkImap.message}`);
+      if (!checkImap.ok) throw new Error(checkImap.message);
       const checkSmtp = validateMailPort(Number(smtpPort.inp.value), 'SMTP');
-      if (!checkSmtp.ok) throw new Error(`${checkSmtp.code}: ${checkSmtp.message}`);
+      if (!checkSmtp.ok) throw new Error(checkSmtp.message);
       // Key the Mail account on the same kernel-valid vaultAccountLabel used by GrantAppAccount
       // and GrantAppStanding so standing send_message grants match mail_send({ accountId }).
       // Treat an untouched placeholder ('mail-acct') or whitespace-only label as unset so direct
@@ -454,12 +455,12 @@ export function createSettingsController({
       if (!labelIsFree(email)) return;
       const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');
       if (!checkImap.ok) {
-        errBox.textContent = `${checkImap.code}: ${checkImap.message}`;
+        errBox.textContent = checkImap.message;
         return;
       }
       const checkSmtp = validateMailPort(Number(smtpPort.inp.value), 'SMTP');
       if (!checkSmtp.ok) {
-        errBox.textContent = `${checkSmtp.code}: ${checkSmtp.message}`;
+        errBox.textContent = checkSmtp.message;
         return;
       }
       const providerId = activeProviderId;
@@ -960,10 +961,10 @@ export function createSettingsController({
       mkToggle('Mark read on delete', 'Automatically mark deleted messages as read.', uiPrefs.markReadOnDelete, (v) =>
         callbacks.onUpdateUiPrefs({ markReadOnDelete: v }),
       ),
-      mkToggle('Subscribed folders only (LSUB)', 'Show only IMAP subscribed folders.', uiPrefs.subscribedOnly, (v) =>
+      mkToggle('Subscribed folders only', 'Hide folders you did not subscribe to with your provider.', uiPrefs.subscribedOnly, (v) =>
         callbacks.onUpdateUiPrefs({ subscribedOnly: v }),
       ),
-      mkToggle('Reduce animations', 'Disable UI transitions and motion effects.', uiPrefs.reducedMotion, (v) =>
+      mkToggle('Reduce animations', 'Show changes at once, without movement.', uiPrefs.reducedMotion, (v) =>
         callbacks.onUpdateUiPrefs({ reducedMotion: v }),
       ),
     );
@@ -993,20 +994,20 @@ export function createSettingsController({
     const toggles = document.createElement('div');
     toggles.append(
       mkToggle(
-        'Hide User-Agent header',
-        'Omit User-Agent and X-Mailer headers on outbound SMTP messages.',
+        'Do not name the mail app',
+        'Your messages do not say that they were written in Chariox.',
         prefs.hideUserAgent,
         (v) => callbacks.onUpdatePreferences({ hideUserAgent: v }),
       ),
       mkToggle(
-        'Hide local timezone in Date header',
-        'Emit UTC (+0000) Date headers on outbound messages.',
+        'Do not tell your time zone',
+        'Your messages carry the time in UTC.',
         prefs.hideTimezone,
         (v) => callbacks.onUpdatePreferences({ hideTimezone: v }),
       ),
       mkToggle(
-        'Block remote images by default',
-        'Enforce strict CSP img-src data: cid: to stop tracking pixels unless allowed per sender.',
+        'Do not load pictures from the web',
+        'Senders cannot see when you read an email. You can allow it for single senders.',
         prefs.blockRemoteImages !== false,
         (v) => callbacks.onUpdatePreferences({ blockRemoteImages: v }),
       ),
@@ -1015,7 +1016,7 @@ export function createSettingsController({
     // Remote-image allowlist manager (RD-02)
     const allowTitle = document.createElement('div');
     allowTitle.className = 'rail-section-title settings-section-title';
-    allowTitle.textContent = 'Remote-Image Sender Allowlist';
+    allowTitle.textContent = 'Senders whose pictures are always loaded';
 
     const allowListWrap = document.createElement('div');
     allowListWrap.className = 'settings-list-stack';
@@ -1024,7 +1025,7 @@ export function createSettingsController({
     if (allowed.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'settings-hint';
-      empty.textContent = 'No senders allowed. Remote images remain blocked for all senders.';
+      empty.textContent = 'None yet.';
       allowListWrap.append(empty);
     } else {
       for (const sender of allowed) {
@@ -1056,7 +1057,7 @@ export function createSettingsController({
     const importLabel = document.createElement('label');
     importLabel.className = 'btn-secondary';
     importLabel.style.cursor = 'pointer';
-    importLabel.textContent = 'Import settings JSON';
+    importLabel.textContent = 'Choose a file';
     const importInput = document.createElement('input');
     importInput.type = 'file';
     importInput.accept = 'application/json,.json';
@@ -1078,11 +1079,11 @@ export function createSettingsController({
     // Agent Endpoint Access (per-endpoint opt-out; all enabled by default)
     const agentTitle = document.createElement('div');
     agentTitle.className = 'rail-section-title settings-section-title';
-    agentTitle.textContent = 'Agent Endpoint Access';
+    agentTitle.textContent = 'What agents may do';
 
     const agentDesc = document.createElement('small');
     agentDesc.className = 'settings-hint';
-    agentDesc.textContent = 'All Mail actions are available to Chariox agents by default (send, permanent delete, account changes, and preferences still require confirmation). Uncheck any endpoint you do not want agents to access.';
+    agentDesc.textContent = 'Agents may do everything that is checked. Before they send, delete for good or change accounts and settings, you are asked.';
 
     const agentListWrap = document.createElement('div');
     agentListWrap.id = 'agent-permissions-list';
@@ -1096,7 +1097,7 @@ export function createSettingsController({
     if (availableActions.length === 0) {
       const emptyAgents = document.createElement('div');
       emptyAgents.className = 'settings-hint';
-      emptyAgents.textContent = 'Connect to the Mail engine to configure per-endpoint agent access.';
+      emptyAgents.textContent = 'The list is not here yet.';
       agentListWrap.append(emptyAgents);
     } else {
       const quickRow = document.createElement('div');
@@ -1105,14 +1106,14 @@ export function createSettingsController({
       const enableAllBtn = document.createElement('button');
       enableAllBtn.type = 'button';
       enableAllBtn.className = 'btn-secondary';
-      enableAllBtn.textContent = 'Enable all';
+      enableAllBtn.textContent = 'Allow all';
       enableAllBtn.addEventListener('click', () => {
         callbacks.onUpdatePreferences({ disabledAgentActions: [] });
       });
       const readOnlyBtn = document.createElement('button');
       readOnlyBtn.type = 'button';
       readOnlyBtn.className = 'btn-secondary';
-      readOnlyBtn.textContent = 'Read-only for agents';
+      readOnlyBtn.textContent = 'Only looking';
       readOnlyBtn.addEventListener('click', () => {
         const nonRead = availableActions.filter((a) => a.effect !== 'read').map((a) => a.name).sort();
         callbacks.onUpdatePreferences({ disabledAgentActions: nonRead });
@@ -1123,8 +1124,8 @@ export function createSettingsController({
       for (const action of availableActions) {
         const enabled = !disabledSet.has(action.name);
         const row = mkToggle(
-          `${action.name} (${action.effect})`,
-          action.description || '',
+          agentActionName(action.name),
+          agentActionEffect(action.effect),
           enabled,
           (checked) => {
             const next = new Set(disabledSet);

@@ -56,7 +56,7 @@ describe('Mail Settings Host OAuth UI payload and typed error guidance', () => {
     assert.match(describeOAuthErrorCode('cancelled', 'google'), /cancelled/i);
     assert.match(
       describeOAuthErrorCode('imap_disabled_by_tenant', 'microsoft'),
-      /Microsoft organization policy/i,
+      /Microsoft organization does not let mail apps/i,
     );
     assert.match(
       describeOAuthErrorCode('redirect_rejected', 'yahoo'),
@@ -266,7 +266,7 @@ describe('Mail Settings Host OAuth UI payload and typed error guidance', () => {
   });
 
   it('describes the kernel callback timeout code', () => {
-    assert.match(describeOAuthErrorCode('callback_timeout', 'google'), /Google timed out/);
+    assert.match(describeOAuthErrorCode('callback_timeout', 'google'), /Google took too long/);
   });
 });
 

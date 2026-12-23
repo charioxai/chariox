@@ -66,36 +66,36 @@ export function describeRuleActions(actions = []) {
 export function describeSendPermissionBadge(status) {
   if (status?.mode === 'kernel_managed_unknown' || status?.grantDataAvailable === false) {
     return {
-      label: 'Managed by kernel',
+      label: 'Set in Chariox',
       tone: 'neutral',
-      detail: 'Advisory view — check /app standing list for live send grants',
+      detail: 'Whether agents may send from this account without asking you:',
     };
   }
   switch (status?.mode) {
     case 'standing_granted':
       return {
-        label: 'Autonomous send',
+        label: 'May send',
         tone: 'success',
-        detail: 'StandingClass::SendMessage active',
+        detail: 'Agents send from this account without asking you.',
       };
     case 'sudo_active':
       return {
-        label: 'Active /sudo',
+        label: 'May send for now',
         tone: 'warning',
-        detail: 'Temporary owner /sudo authorization (APP-CONFIRM-01)',
+        detail: 'You allowed it for a short time with /sudo.',
       };
     case 'rebind_invalidated':
       return {
-        label: 'Grant invalidated',
+        label: 'Asks again',
         tone: 'danger',
-        detail: 'Account rebound — re-grant required',
+        detail: 'The account was signed in again since you allowed sending. Allow it again if you want.',
       };
     case 'confirmation_required':
     default:
       return {
-        label: 'Drafts only',
+        label: 'Asks you',
         tone: 'neutral',
-        detail: 'Requires owner confirmation card to send',
+        detail: 'Agents write drafts. You are asked before one is sent.',
       };
   }
 }
@@ -217,7 +217,7 @@ export function renderTriageDrawerHtml(model) {
 
   const rulesHtml =
     model.ruleItems.length === 0
-      ? '<p class="triage-empty">No standing rules configured.</p>'
+      ? '<p class="triage-empty">No rules yet.</p>'
       : `<ul class="triage-list" data-section="rules">${model.ruleItems
           .map((rule) => {
             const toggleLabel = rule.enabled ? 'Disable' : 'Enable';
@@ -260,25 +260,25 @@ export function renderTriageDrawerHtml(model) {
           )
           .join('')}</ul>`;
 
-  return `<aside class="triage-drawer${model.open ? ' open' : ' collapsed'}" data-open="${model.open}" aria-label="Agent Triage and Standing Rules">
+  return `<aside class="triage-drawer${model.open ? ' open' : ' collapsed'}" data-open="${model.open}" aria-label="Agents and rules">
     <header class="triage-header">
       <div class="triage-title">
-        <strong>Triage &amp; Agents</strong>
+        <strong>Agents and rules</strong>
         <span class="triage-pill">${model.counts.activeRules} rules · ${model.counts.activity} actions</span>
       </div>
       <button type="button" class="triage-btn" data-triage-action="toggle_drawer" aria-expanded="${model.open}">${model.open ? 'Close' : 'Open'}</button>
     </header>
     <div class="triage-body">
       <section class="triage-section" aria-label="Recent agent actions">
-        <h3>Agent Activity</h3>
+        <h3>What agents did</h3>
         ${activityHtml}
       </section>
       <section class="triage-section" aria-label="Standing rules">
-        <h3>Standing Rules</h3>
+        <h3>Rules for incoming mail</h3>
         ${rulesHtml}
       </section>
       <section class="triage-section" aria-label="Send permissions">
-        <h3>Autonomous Send Permissions</h3>
+        <h3>Sending without asking</h3>
         ${permsHtml}
       </section>
     </div>
@@ -357,7 +357,7 @@ export function createTriageDrawerView({
     state.activity = state.activity.map((entry) =>
       entry.undoToken === undoToken ? { ...entry, undoneAtMs: ts } : entry,
     );
-    onToast?.('Agent action undone');
+    onToast?.('Undone');
     render();
     return { undone: true, undoToken, result: res };
   }

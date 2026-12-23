@@ -83,7 +83,7 @@
               </span>
               <span id="outbox-summary-pill" class="rail-pill">0</span>
             </button>
-            <button id="btn-triage-drawer" type="button" class="rail-item" title="Standing rules and agent activity">
+            <button id="btn-triage-drawer" type="button" class="rail-item" title="What agents and rules did">
               <span class="rail-item-label">Agents &amp; Rules</span>
             </button>
           </section>
@@ -178,7 +178,7 @@
                   <span class="chariox-menu-label">Mark all read</span>
                 </button>
                 <button type="button" class="chariox-menu-item" role="menuitem" data-folder-action="send_queued">
-                  <span class="chariox-menu-label">Send queued (Outbox)</span>
+                  <span class="chariox-menu-label">Send waiting messages</span>
                 </button>
                 <button type="button" class="chariox-menu-item danger" role="menuitem" data-folder-action="empty_spam">
                   <span class="chariox-menu-label">Empty Spam</span>
@@ -210,7 +210,6 @@
           <span id="status-pill" class="list-status-activity hidden" role="status" aria-live="polite"></span>
         </div>
 
-        <div id="phone-offline-bar" class="phone-offline-bar hidden" role="status" aria-live="polite"></div>
         <div id="ptr-indicator" class="ptr-indicator" data-state="idle">Pull to refresh</div>
 
         <ul id="message-list" class="message-list" role="listbox" aria-label="Messages"></ul>
@@ -320,7 +319,7 @@
     </button>
 
     <!-- Collapsible M5 Agent Triage & Standing Rules Drawer (fixed overlay, outside .mail-shell grid) -->
-    <div id="triage-drawer-host" class="triage-drawer-host" aria-label="Agent triage and standing rules"></div>
+    <div id="triage-drawer-host" class="triage-drawer-host" aria-label="Agents and rules"></div>
   </div>
 
   <!-- ========== COMPOSER MODAL (No <form> submit per sandbox without allow-forms) ========== -->
@@ -391,7 +390,7 @@
         </div>
 
         <div id="cmp-dropzone" class="compose-dropzone">
-          <span>Drop files here to stage attachments (&le; 256 KiB chunks)</span>
+          <span>Drop files here to attach them</span>
           <label class="btn-ghost compose-attach-btn">
             Attach files
             <input id="cmp-file-input" type="file" multiple class="sr-only" />
@@ -426,12 +425,12 @@
   </div>
 
   <!-- ========== OUTBOX RECOVERY DRAWER ========== -->
-  <div id="outbox-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Outbox and delivery recovery">
+  <div id="outbox-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Outbox">
     <div class="modal-card">
       <div class="modal-header">
-        <h2>Outbox & Delivery Recovery</h2>
+        <h2>Outbox</h2>
         <div class="reader-toolbar-group">
-          <button id="btn-outbox-flush" type="button" class="btn-secondary">Send queued</button>
+          <button id="btn-outbox-flush" type="button" class="btn-secondary">Send all now</button>
           <button id="btn-outbox-close" type="button" class="btn-icon" aria-label="Close outbox">×</button>
         </div>
       </div>
@@ -465,7 +464,7 @@
   <div id="raw-headers-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Raw message headers">
     <div class="modal-card wide">
       <div class="modal-header">
-        <h2>Message Headers &amp; Authentication</h2>
+        <h2>Technical details of this email</h2>
         <button id="btn-raw-close" type="button" class="btn-icon" aria-label="Close headers">×</button>
       </div>
       <div class="modal-body">
@@ -493,7 +492,7 @@
   <!-- ========== UNDO TOAST BAR ========== -->
   <div id="toast-bar" class="toast-bar hidden" role="status" aria-live="polite">
     <span id="toast-text"></span>
-    <button id="btn-toast-undo" type="button" class="btn-secondary hidden">Undo (u)</button>
+    <button id="btn-toast-undo" type="button" class="btn-secondary hidden" title="Undo (u)">Undo</button>
     <button id="btn-toast-close" type="button" class="btn-icon" aria-label="Dismiss notification">×</button>
   </div>
 

@@ -54,7 +54,7 @@ test('agent CalDAV setup uses the same signed Mail action and confirmed account 
   assert.deepEqual(actions.mailConnectCalDavPreview(input), {
     rows: [
       { label: 'Account', value: 'work' },
-      { label: 'CalDAV server', value: input.host },
+      { label: 'Calendar server', value: input.host },
     ],
   });
   await actions.mailConnectCalDav(input);
