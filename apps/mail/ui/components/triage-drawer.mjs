@@ -6,8 +6,6 @@
  *      each recoverable entry carrying a one-click Undo button wired to `mail_undo`.
  *   2. Active standing rules with human-readable match/action summaries, enable/disable toggle,
  *      and delete button.
- *   3. Per-account autonomous send permission badges (`StandingClass::SendMessage`,
- *      `/app standing grant|revoke`, `/sudo`).
  *
  * Structured with pure view-model & HTML builders + an interactive controller so it integrates
  * cleanly into M3's `app.mjs` AND is exhaustively unit-testable in Node without a browser.
@@ -63,43 +61,6 @@ export function describeRuleActions(actions = []) {
     .join(' → ');
 }
 
-export function describeSendPermissionBadge(status) {
-  if (status?.mode === 'kernel_managed_unknown' || status?.grantDataAvailable === false) {
-    return {
-      label: 'Managed by kernel',
-      tone: 'neutral',
-      detail: 'Advisory view — check /app standing list for live send grants',
-    };
-  }
-  switch (status?.mode) {
-    case 'standing_granted':
-      return {
-        label: 'Autonomous send',
-        tone: 'success',
-        detail: 'StandingClass::SendMessage active',
-      };
-    case 'sudo_active':
-      return {
-        label: 'Active /sudo',
-        tone: 'warning',
-        detail: 'Temporary owner /sudo authorization (APP-CONFIRM-01)',
-      };
-    case 'rebind_invalidated':
-      return {
-        label: 'Grant invalidated',
-        tone: 'danger',
-        detail: 'Account rebound — re-grant required',
-      };
-    case 'confirmation_required':
-    default:
-      return {
-        label: 'Drafts only',
-        tone: 'neutral',
-        detail: 'Requires owner confirmation card to send',
-      };
-  }
-}
-
 function actionLabelForActivity(actionType) {
   switch (actionType) {
     case 'label':
@@ -129,7 +90,6 @@ export function buildTriageDrawerModel({
   activeTab = 'activity',
   activity = [],
   rules = [],
-  sendPermissions = [],
 } = {}) {
   const activityItems = (Array.isArray(activity) ? activity : []).map((entry) => ({
     id: entry.id,
@@ -159,17 +119,6 @@ export function buildTriageDrawerModel({
     lastRunAtMs: rule.lastRunAtMs ?? null,
   }));
 
-  const permissionItems = (Array.isArray(sendPermissions) ? sendPermissions : []).map((perm) => ({
-    accountId: perm.accountId,
-    email: perm.email,
-    displayName: perm.displayName || perm.email || perm.accountId,
-    mode: perm.mode,
-    grantDataAvailable: perm.grantDataAvailable !== false,
-    canSendAutonomously: Boolean(perm.canSendAutonomously),
-    badge: describeSendPermissionBadge(perm),
-    commands: perm.commands || {},
-  }));
-
   return {
     open: Boolean(open),
     activeTab,
@@ -178,11 +127,9 @@ export function buildTriageDrawerModel({
       undoable: activityItems.filter((a) => a.canUndo).length,
       rules: ruleItems.length,
       activeRules: ruleItems.filter((r) => r.enabled).length,
-      autonomousAccounts: permissionItems.filter((p) => p.canSendAutonomously).length,
     },
     activityItems,
     ruleItems,
-    permissionItems,
   };
 }
 
@@ -236,30 +183,6 @@ export function renderTriageDrawerHtml(model) {
           })
           .join('')}</ul>`;
 
-  const permsHtml =
-    model.permissionItems.length === 0
-      ? '<p class="triage-empty">No mail accounts connected.</p>'
-      : `<ul class="triage-list" data-section="permissions">${model.permissionItems
-          .map(
-            (perm) => `<li class="triage-item" data-account-id="${escapeHtml(perm.accountId)}" data-send-mode="${escapeHtml(perm.mode)}">
-              <div class="triage-item-head">
-                <strong>${escapeHtml(perm.displayName)}</strong>
-                <span class="triage-badge tone-${escapeHtml(perm.badge.tone)}">${escapeHtml(perm.badge.label)}</span>
-              </div>
-              <div class="triage-rule-meta">${escapeHtml(perm.badge.detail)}</div>
-              ${(() => {
-                const cmd =
-                  perm.mode === 'kernel_managed_unknown' || perm.grantDataAvailable === false
-                    ? perm.commands.list
-                    : perm.canSendAutonomously
-                      ? perm.commands.revoke
-                      : perm.commands.grant;
-                return cmd ? `<code class="triage-cmd">${escapeHtml(cmd)}</code>` : '';
-              })()}
-            </li>`,
-          )
-          .join('')}</ul>`;
-
   return `<aside class="triage-drawer${model.open ? ' open' : ' collapsed'}" data-open="${model.open}" aria-label="Agent Triage and Standing Rules">
     <header class="triage-header">
       <div class="triage-title">
@@ -276,10 +199,6 @@ export function renderTriageDrawerHtml(model) {
       <section class="triage-section" aria-label="Standing rules">
         <h3>Standing Rules</h3>
         ${rulesHtml}
-      </section>
-      <section class="triage-section" aria-label="Send permissions">
-        <h3>Autonomous Send Permissions</h3>
-        ${permsHtml}
       </section>
     </div>
   </aside>`;
@@ -301,7 +220,6 @@ export function createTriageDrawerView({
     activeTab: 'activity',
     activity: [],
     rules: [],
-    sendPermissions: [],
   };
 
   function getModel() {
@@ -317,10 +235,9 @@ export function createTriageDrawerView({
     return { model, html };
   }
 
-  function setData({ activity, rules, sendPermissions } = {}) {
+  function setData({ activity, rules } = {}) {
     if (Array.isArray(activity)) state.activity = activity;
     if (Array.isArray(rules)) state.rules = rules;
-    if (Array.isArray(sendPermissions)) state.sendPermissions = sendPermissions;
     return render();
   }
 
@@ -335,14 +252,12 @@ export function createTriageDrawerView({
 
   async function refresh() {
     if (typeof callBackend !== 'function') return render();
-    const [actRes, rulesRes, permRes] = await Promise.all([
+    const [actRes, rulesRes] = await Promise.all([
       callBackend('mail_activity_log', { limit: 50 }).catch(() => ({ entries: [] })),
       callBackend('mail_rules_list', {}).catch(() => ({ rules: [] })),
-      callBackend('mail_send_permission_status', {}).catch(() => ({ accounts: [] })),
     ]);
     state.activity = actRes?.entries ?? [];
     state.rules = rulesRes?.rules ?? [];
-    state.sendPermissions = permRes?.accounts ?? [];
     return render();
   }
 

@@ -16,7 +16,7 @@
           }
         }
       },
-      "sha256": "3da17233c6058beb5b36e804125b42c3114fb3075b51f736c0ba9537798d93e2"
+      "sha256": "37d3165ad078e9338b424096166e931bd5b942e7c94d9fce8f65f9a93b69d73a"
     },
     "client-catalog-snapshot-codex-linked-account.json": {
       "kernel": "a kernel with two Codex accounts that offer different models (tests/hot_reload/fake_codex.py; a login file and models.json in each account's CODEX_HOME, the second linked)",
@@ -34,7 +34,7 @@
           }
         }
       },
-      "sha256": "41d2a622b4b860e5128a38680c37b61c194ebf7dee5716ebd03e1761d0b57c6f"
+      "sha256": "e32bfb63224eb5101d8476b72474f25d91f05006b44aceef359332c3e1b9db74"
     },
     "client-catalog-snapshot-codex-signed-in.json": {
       "kernel": "a kernel with Codex signed in (tests/hot_reload/fake_codex.py and a login file in CODEX_HOME)",
@@ -50,7 +50,7 @@
           }
         }
       },
-      "sha256": "893a654f896a2fe7ff0c09452ccc05bef90e6ae5c57871fa4e8f2122533e8d11"
+      "sha256": "6dde21dd69d3706f5c046467266180b27fc8baf7e2c8d1f3dbf889771a7bae8f"
     },
     "client-catalog-snapshot-two-codex-accounts.json": {
       "kernel": "a kernel with two Codex accounts that offer different models (tests/hot_reload/fake_codex.py; a login file and models.json in each account's CODEX_HOME, the second linked)",
@@ -66,7 +66,7 @@
           }
         }
       },
-      "sha256": "bbac913331ab5c6bcdcb46861b2f22763c1582dffeb57fa1b9d5ca78c69fd4f6"
+      "sha256": "f76966a2d5b4e1a63387d3ef12aa08c36ff9d152b3917c92438e2d23f23c4995"
     },
     "client-catalog-snapshot.json": {
       "kernel": "a kernel with no provider CLI",
@@ -82,7 +82,7 @@
           }
         }
       },
-      "sha256": "ea180f6fb01f4c6664db9b26d4bc112e4ca90da779f3d76566f843452c2b09dd"
+      "sha256": "08322bf943176e1c295690f772e519c44774b7b37ef123ea18e76d2d77e6da7a"
     },
     "provider-catalog.json": {
       "kernel": "a kernel with no provider CLI",
@@ -108,7 +108,7 @@
       "sha256": "44cdb1d07fd2bfbcf6b5131b1c4f724323404dc6843d71672a8a32d5c112e4ef"
     }
   },
-  "local_protocol": 1051,
+  "local_protocol": 1063,
   "placeholders": {
     "1767225600000": [
       "every catalog snapshot /ClientCatalogSnapshot/snapshot/provider_accounts/*/last_validated_at_ms and */usage/observed_at_ms",

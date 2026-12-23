@@ -1278,15 +1278,6 @@ pub enum CameraCaptureMode {
     Video,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CameraAgentPolicy {
-    #[default]
-    Allow,
-    Ask,
-    Deny,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraResolution {
@@ -1365,12 +1356,6 @@ pub struct CameraMediaItem {
     pub facing: Option<CameraFacing>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CameraPolicy {
-    pub allow_agents: CameraAgentPolicy,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraState {
@@ -1378,7 +1363,6 @@ pub struct CameraState {
     pub cameras: Vec<CameraDevice>,
     pub settings: CameraSettings,
     pub active: CameraActivity,
-    pub policy: CameraPolicy,
     pub save_dir: String,
     pub gallery: Vec<CameraMediaItem>,
 }
@@ -1398,7 +1382,7 @@ pub struct CameraPreviewFrame {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CameraCommand {
-    /// Full camera state: available lenses, current settings, live in-use indicator, policy and gallery.
+    /// Full camera state: available lenses, current settings, live in-use indicator and gallery.
     Status {},
     /// List available cameras on this machine.
     List {},
@@ -1469,8 +1453,6 @@ pub enum CameraCommand {
     ReadMedia { path: String },
     /// Remove one captured file from the camera folder.
     DeleteMedia { path: String },
-    /// Owner-only: update the person's rule for agent camera access.
-    SetPolicy { allow_agents: CameraAgentPolicy },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

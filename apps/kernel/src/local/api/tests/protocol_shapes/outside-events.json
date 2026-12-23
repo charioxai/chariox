@@ -1,6 +1,6 @@
 {
-  "local_protocol": 1051,
-  "peer_protocol": 469,
+  "local_protocol": 1063,
+  "peer_protocol": 477,
   "requests": [
     {
       "SubscribeEvents": {

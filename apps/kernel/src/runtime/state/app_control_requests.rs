@@ -50,9 +50,8 @@ impl KernelRuntimeState {
             | LocalDaemonRequest::StartAppOAuth(_)
             | LocalDaemonRequest::GetAppOAuthStatus(_)
             | LocalDaemonRequest::CancelAppOAuth(_)
-            | LocalDaemonRequest::GrantAppStanding(_)
-            | LocalDaemonRequest::RevokeAppStanding(_)
-            | LocalDaemonRequest::ListAppStanding(_)
+            | LocalDaemonRequest::ListAppAgentRules(_)
+            | LocalDaemonRequest::SetAppAgentRule(_)
             | LocalDaemonRequest::ListAppAgentPermissions(_)
             | LocalDaemonRequest::RevokeAppAgentPermission(_)
             | LocalDaemonRequest::InspectAppConfirmationInput(_)
@@ -266,9 +265,8 @@ impl KernelRuntimeState {
             LocalDaemonRequest::GrantAppAccount(request) => &request.installation_id,
             LocalDaemonRequest::RevokeAppAccount(request) => &request.installation_id,
             LocalDaemonRequest::ListAppAccounts(request) => &request.installation_id,
-            LocalDaemonRequest::GrantAppStanding(request) => &request.installation_id,
-            LocalDaemonRequest::RevokeAppStanding(request) => &request.installation_id,
-            LocalDaemonRequest::ListAppStanding(request) => &request.installation_id,
+            LocalDaemonRequest::ListAppAgentRules(request) => &request.installation_id,
+            LocalDaemonRequest::SetAppAgentRule(request) => &request.installation_id,
             LocalDaemonRequest::ListAppAgentPermissions(request) => &request.installation_id,
             LocalDaemonRequest::RevokeAppAgentPermission(request) => &request.installation_id,
             LocalDaemonRequest::RevokeAppFileGrants(request) => &request.installation_id,
@@ -369,6 +367,17 @@ impl KernelRuntimeState {
                         .unwrap_or_else(failed)
                     })
                     .await,
+            );
+        }
+        if matches!(
+            request,
+            LocalDaemonRequest::ListAppAgentRules(_) | LocalDaemonRequest::SetAppAgentRule(_)
+        ) {
+            let by_agent = super::device_runtime::is_agent_caller(command);
+            return Some(
+                self.app_agent_rule_request(owner, installation, by_agent, request.clone())
+                    .await
+                    .unwrap_or_else(failed),
             );
         }
         Some(
@@ -595,13 +604,6 @@ impl KernelRuntimeState {
             | LocalDaemonRequest::RevokeAppAccount(_)
             | LocalDaemonRequest::ListAppAccounts(_)) => {
                 return self.app_account_request(owner, installation, request).await;
-            }
-            request @ (LocalDaemonRequest::GrantAppStanding(_)
-            | LocalDaemonRequest::RevokeAppStanding(_)
-            | LocalDaemonRequest::ListAppStanding(_)) => {
-                return self
-                    .app_standing_request(owner, installation, request)
-                    .await;
             }
             request @ (LocalDaemonRequest::ListAppAgentPermissions(_)
             | LocalDaemonRequest::RevokeAppAgentPermission(_)) => {

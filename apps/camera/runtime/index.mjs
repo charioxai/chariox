@@ -170,8 +170,6 @@ export default {
       viewRequest = { run_id: RUN_ID, seq: (viewRequest?.seq ?? 0) + 1, view, at: Date.now() };
       return { ok: true, view };
     },
-    camera_set_policy: async (input) =>
-      deviceCamera.call({ action: 'set_policy', allow_agents: input?.allow_agents }),
   },
   events: {},
   lifecycle: {

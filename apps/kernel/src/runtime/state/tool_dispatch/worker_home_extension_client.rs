@@ -3,6 +3,21 @@ use std::time::Duration;
 use super::local_mcp_call_audit;
 use super::*;
 
+/// How long the worker waits for the home's answer. An App call may first wait there for the
+/// person's answer to a card, and only then runs.
+fn home_answer_wait(request: Duration, tool: &crate::extension::RemoteExtensionTool) -> Duration {
+    let person = if tool.kind == crate::extension::ExtensionKind::App {
+        request.saturating_add(Duration::from_secs(
+            crate::runtime::client_app_view_confirm::CONFIRMATION_TIMEOUT_SEC,
+        ))
+    } else {
+        request
+    };
+    person.max(Duration::from_secs(
+        tool.timeout_sec.unwrap_or(0).saturating_add(5),
+    ))
+}
+
 impl KernelRuntimeState {
     pub(super) async fn try_dispatch_remote_home_extension_runtime_tool_call(
         &self,
@@ -54,8 +69,9 @@ impl KernelRuntimeState {
                     tool: tool.clone(),
                     arguments: arguments.clone(),
                 },
-                Duration::from_millis(relay_config.relay_request_timeout_ms).max(
-                    Duration::from_secs(tool.timeout_sec.unwrap_or(0).saturating_add(5)),
+                home_answer_wait(
+                    Duration::from_millis(relay_config.relay_request_timeout_ms),
+                    &tool,
                 ),
             )
             .await;
@@ -261,5 +277,24 @@ impl KernelRuntimeState {
                 )
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_app_call_outlasts_the_persons_time_to_answer() {
+        let request = Duration::from_secs(60);
+        let mut tool: crate::extension::RemoteExtensionTool = serde_json::from_value(
+            serde_json::json!({"kind": "app", "name": "mail", "tool_name": "mail_send", "description": "", "authority": "home", "definition_origin": "home", "execution_location": "home"}),
+        )
+        .unwrap();
+        assert!(home_answer_wait(request, &tool) >= Duration::from_secs(300 + 30));
+        tool.kind = crate::extension::ExtensionKind::Script;
+        assert_eq!(home_answer_wait(request, &tool), request);
+        tool.timeout_sec = Some(120);
+        assert_eq!(home_answer_wait(request, &tool), Duration::from_secs(125));
     }
 }

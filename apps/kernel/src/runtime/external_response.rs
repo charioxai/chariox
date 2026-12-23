@@ -317,7 +317,7 @@ response_policies! {
         AppInboxRoutes,
         AppConnections,
         AppAccounts,
-        AppStanding,
+        AppAgentRules,
         AppAgentPermissions,
         AppSet,
         DeploymentAppsPreview,

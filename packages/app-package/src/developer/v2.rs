@@ -93,7 +93,7 @@ pub(super) fn generate_manifest(
         events: options.events,
         actions: options.actions,
         ui_actions: None,
-        agent_actions: Vec::new(),
+        agent_actions: options.agent_actions,
         capabilities: options.capabilities,
         migrations: None,
     };

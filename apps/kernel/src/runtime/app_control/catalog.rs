@@ -5,17 +5,26 @@
 use super::AppControlService;
 use crate::{
     agent::AgentInstance,
+    durable_state::app_agent_rules::AgentSwitch,
     durable_state::app_tools::AppToolsError,
     extension::{
         ExtensionAuthority, ExtensionDefinitionOrigin, ExtensionExecutionLocation, ExtensionKind,
         RemoteExtensionTool,
     },
+    runtime::app_agent_decision::{AppFacts, Decision},
 };
 use chariox_app_runtime::app_catalog::CatalogError;
 use std::{collections::BTreeSet, io};
 
 const MAX_TOOLS: usize = 1024;
 const MAX_ENCODED_BYTES: usize = 8 * 1024 * 1024;
+
+/// What the person turned off in one App: the groups by name, and the listed names of their
+/// functions.
+struct TurnedOff {
+    groups: Vec<String>,
+    tools: BTreeSet<String>,
+}
 
 impl AppControlService {
     /// `agent` and the occupied runtime namespace come from the existing kernel
@@ -58,9 +67,64 @@ impl AppControlService {
         occupied: &BTreeSet<String>,
         _permit: &tokio::sync::OwnedSemaphorePermit,
     ) -> Result<Vec<RemoteExtensionTool>, AppToolsError> {
-        let (tools, listed) = self.project_for_agent(agent, occupied)?;
+        let (mut tools, listed) = self.project_for_agent(agent, occupied)?;
         self.note_listing(agent, &listed);
+        let off = self.turned_off(agent, &listed);
+        tools.retain(|tool| !off.iter().any(|app| app.tools.contains(&tool.tool_name)));
         Ok(tools)
+    }
+
+    /// What the person turned off in these Apps. A listing without it stays a listing: the
+    /// call itself is decided again, with an answer that says so (`view_agent::gate`).
+    fn turned_off(&self, agent: &AgentInstance, apps: &BTreeSet<String>) -> Vec<TurnedOff> {
+        apps.iter()
+            .filter_map(|installation| {
+                let catalog = self
+                    .store
+                    .active_app_event_catalog(agent.owner_user_id(), installation)
+                    .ok()?;
+                let facts = AppFacts::of(catalog.app_catalog());
+                let rules = self
+                    .store
+                    .app_agent_rules(agent.owner_user_id(), installation, &facts.groups)
+                    .ok()?;
+                let is_off = |name: &str| {
+                    matches!(
+                        facts.decide(&rules, agent.id(), name, &serde_json::Value::Null),
+                        Decision::Off(_)
+                    )
+                };
+                let groups = facts
+                    .groups
+                    .iter()
+                    .filter(|group| rules.switch(group) == AgentSwitch::Off)
+                    .map(|group| format!("{}: {}", facts.app_name, group.name))
+                    .collect::<Vec<_>>();
+                (!groups.is_empty()).then(|| TurnedOff {
+                    tools: catalog
+                        .app_catalog()
+                        .tools()
+                        .filter(|tool| is_off(&tool.local_name))
+                        .map(|tool| tool.name.clone())
+                        .collect(),
+                    groups,
+                })
+            })
+            .collect()
+    }
+
+    /// The groups the person turned off in the agent's Apps, as `App: group`.
+    pub(crate) fn turned_off_for(&self, agent: &AgentInstance) -> Vec<String> {
+        let apps = agent
+            .extension_grants()
+            .iter()
+            .filter(|grant| grant.kind == ExtensionKind::App)
+            .map(|grant| grant.name.clone())
+            .collect();
+        self.turned_off(agent, &apps)
+            .into_iter()
+            .flat_map(|app| app.groups)
+            .collect()
     }
 
     /// Caller obtained this AppControl service's shared permit before entering
@@ -277,7 +341,8 @@ impl AppControlService {
                     definition_origin: ExtensionDefinitionOrigin::Home,
                     execution_location: ExtensionExecutionLocation::Home,
                     safety: None,
-                    timeout_sec: Some(30),
+                    // The run has its own deadline; the person's answer before it takes minutes.
+                    timeout_sec: None,
                     version_hash: Some(format!(
                         "{}:{}",
                         catalog.generation(),

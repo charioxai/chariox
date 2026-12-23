@@ -23,13 +23,11 @@
           }
         }
       },
-      "effect": "person_confirmed",
       "confirmationView": "mail_connect_caldav_preview"
     },
     {
       "name": "mail_accounts",
       "description": "List configured mail accounts and their sync status",
-      "effect": "read",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -39,7 +37,6 @@
     {
       "name": "mail_folders",
       "description": "List folders for one or all configured accounts",
-      "effect": "read",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -51,7 +48,6 @@
     {
       "name": "mail_sync",
       "description": "Trigger immediate IMAP sync and pending op flush for an account or all accounts",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -64,7 +60,6 @@
     {
       "name": "mail_search",
       "description": "Search cached mail locally (FTS5) and optionally on IMAP server",
-      "effect": "read",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -87,7 +82,6 @@
     {
       "name": "mail_read",
       "description": "Read a message or thread by occurrenceId, messageId, or threadId",
-      "effect": "read",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -115,7 +109,6 @@
     {
       "name": "mail_attachment_stage",
       "description": "Stage a large attachment in bounded <= 256 KiB chunks into Mail data/blobs/ before mail_draft",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -135,7 +128,6 @@
     {
       "name": "mail_draft",
       "description": "Create or update a draft, open it visibly in Mail Compose (To/Subject/Body filled in) unless openCompose is false, and return its canonical sendSnapshot and messageDigest",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -181,7 +173,6 @@
     {
       "name": "mail_open_compose",
       "description": "Open Mail's Compose view visibly (empty, or hydrated with a saved draftId so the person sees To, Subject, and Body before confirming send)",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -193,7 +184,6 @@
     {
       "name": "mail_draft_get",
       "description": "Load a saved local draft by draftId to hydrate Compose",
-      "effect": "read",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -206,12 +196,7 @@
     {
       "name": "mail_send",
       "description": "Send an email using the complete pinned canonical message snapshot and messageDigest",
-      "effect": "person_confirmed",
       "confirmationView": "mail_send_preview",
-      "standing": {
-        "class": "send_message",
-        "account": "accountId"
-      },
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -274,7 +259,6 @@
     {
       "name": "mail_move",
       "description": "Move one or more messages to another folder",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -288,7 +272,6 @@
     {
       "name": "mail_flag",
       "description": "Mark messages as read/unread or starred/unstarred",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -303,7 +286,6 @@
     {
       "name": "mail_label",
       "description": "Add or remove IMAP keywords or labels on messages",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -318,7 +300,6 @@
     {
       "name": "mail_archive",
       "description": "Move messages to the account Archive folder",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -331,7 +312,6 @@
     {
       "name": "mail_delete",
       "description": "Move messages to Trash (recoverable; Undo restores)",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -344,7 +324,6 @@
     {
       "name": "mail_delete_permanent",
       "description": "Permanently expunge messages from Trash or server (irreversible)",
-      "effect": "person_confirmed",
       "confirmationView": "mail_delete_permanent_preview",
       "inputSchema": {
         "type": "object",
@@ -358,8 +337,6 @@
     {
       "name": "mail_unsubscribe",
       "description": "Execute RFC 8058 one-click unsubscribe for a mailing list message",
-      "effect": "approval",
-      "approvalReason": "Sends an unsubscribe request to the mailing list sender",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -372,7 +349,6 @@
     {
       "name": "mail_setup_discover",
       "description": "Auto-discover IMAP/SMTP server settings and auth route for an email address",
-      "effect": "read",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -385,7 +361,6 @@
     {
       "name": "mail_setup_plan",
       "description": "Build a provider-aware OAuth 2.0 or app-password onboarding plan and diagnose auth errors",
-      "effect": "read",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -401,7 +376,6 @@
     {
       "name": "mail_undo",
       "description": "Undo a recent recoverable mail action by undoToken",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -414,7 +388,6 @@
     {
       "name": "mail_account_register",
       "description": "Register or update a mail account profile pointing to an owner-bound Vault account label",
-      "effect": "person_confirmed",
       "confirmationView": "mail_account_register_preview",
       "inputSchema": {
         "type": "object",
@@ -460,7 +433,6 @@
     {
       "name": "mail_open_add_account",
       "description": "Open Mail's Settings > Add Account with this email address filled in and its servers discovered; the person signs in themselves",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -471,7 +443,6 @@
     {
       "name": "mail_account_remove",
       "description": "Remove a mail account and its local cache",
-      "effect": "person_confirmed",
       "confirmationView": "mail_account_remove_preview",
       "inputSchema": {
         "type": "object",
@@ -485,7 +456,6 @@
     {
       "name": "mail_outbox_reconcile",
       "description": "Reconcile interrupted outbox rows or retry queued messages",
-      "effect": "person_confirmed",
       "confirmationView": "mail_outbox_reconcile_preview",
       "inputSchema": {
         "type": "object",
@@ -499,7 +469,6 @@
     {
       "name": "mail_preferences",
       "description": "Read or update Mail privacy, display, and agent action permissions",
-      "effect": "person_confirmed",
       "confirmationView": "mail_preferences_preview",
       "inputSchema": {
         "type": "object",
@@ -519,11 +488,6 @@
               "confirmDelete": { "type": "boolean" },
               "undoSendDelaySeconds": { "type": "integer" },
               "theme": { "type": "string" },
-              "disabledAgentActions": {
-                "type": "array",
-                "maxItems": 64,
-                "items": { "type": "string", "maxLength": 64 }
-              },
               "identitiesByAccount": {
                 "type": "object",
                 "additionalProperties": {
@@ -572,7 +536,6 @@
     {
       "name": "mail_rules_list",
       "description": "List durable standing mail triage rules",
-      "effect": "read",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -585,7 +548,6 @@
     {
       "name": "mail_rule_save",
       "description": "Create or update a durable standing mail triage rule",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -636,7 +598,6 @@
     {
       "name": "mail_rule_delete",
       "description": "Delete a durable standing mail triage rule",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -649,42 +610,12 @@
     {
       "name": "mail_activity_log",
       "description": "List agent and standing-rule mail activity with undo tokens",
-      "effect": "read",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
           "accountId": { "type": "string", "maxLength": 64 },
           "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
-        }
-      }
-    },
-    {
-      "name": "mail_send_permission_status",
-      "description": "Advisory summary of per-account standing send_message permission posture from caller-provided grants and /sudo state (enforced solely by the kernel)",
-      "effect": "read",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
-          "standingGrants": {
-            "type": "array",
-            "maxItems": 64,
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "id": { "type": "string" },
-                "class": { "type": "string" },
-                "account": { "type": "string" },
-                "vaultBindingId": { "type": "string" },
-                "expiresAtMs": { "type": "integer" },
-                "revoked": { "type": "boolean" }
-              }
-            }
-          },
-          "inLiveSudo": { "type": "boolean" }
         }
       }
     }

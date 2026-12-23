@@ -9,10 +9,10 @@ use crate::device::connectivity_guard::{
     ConnectivityChange, CONNECTIVITY_AGENT_APPROVAL_TIMEOUT_SECS, DEVICE_GUARD_OPERATION_PREFIX,
 };
 use crate::device::{PairingAnswer, PairingAsk, PairingAsker, PairingQuestion};
+use crate::durable_state::app_agent_rules::AgentSwitch;
 use crate::local::{
-    AirplaneCommand, BluetoothCommand, CameraAgentPolicy, CameraCommand, DeviceCommand,
-    DeviceResult, KernelConnectionClass, MobileCommand, VaultSecretStatus, WifiCommand,
-    WIFI_PASSWORD_WAIT,
+    AirplaneCommand, BluetoothCommand, CameraCommand, DeviceCommand, DeviceResult,
+    KernelConnectionClass, MobileCommand, VaultSecretStatus, WifiCommand, WIFI_PASSWORD_WAIT,
 };
 use crate::runtime::command::KernelCommand;
 use crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE;
@@ -54,7 +54,7 @@ fn refusal(code: &str, message: impl Into<String>) -> DaemonError {
     }
 }
 
-fn is_agent_caller(caller: &KernelCommand) -> bool {
+pub(super) fn is_agent_caller(caller: &KernelCommand) -> bool {
     matches!(
         caller.caller.connection_class,
         Some(KernelConnectionClass::KernelAgent | KernelConnectionClass::ExternalAgent)
@@ -98,11 +98,22 @@ fn camera_actor_label(caller: &KernelCommand) -> String {
     "ui".into()
 }
 
-fn camera_command_requires_agent_rule(command: &CameraCommand) -> bool {
-    !matches!(
-        command,
-        CameraCommand::Status {} | CameraCommand::List {} | CameraCommand::Gallery { .. }
-    )
+const CAMERA_APP_ID: &str = "com.chariox.camera";
+
+/// The Camera App's name for what the command does, whose group carries the person's switch.
+/// Looking at what cameras there are and which files exist needs none.
+fn camera_app_action(command: &CameraCommand) -> Option<&'static str> {
+    match command {
+        CameraCommand::Status {} | CameraCommand::List {} | CameraCommand::Gallery { .. } => None,
+        CameraCommand::SetSettings { .. } => Some("camera_set_settings"),
+        CameraCommand::StartViewfinder { .. } => Some("camera_viewfinder_start"),
+        CameraCommand::StopViewfinder {} => Some("camera_viewfinder_stop"),
+        CameraCommand::PreviewFrame {} => Some("camera_preview_frame"),
+        CameraCommand::CapturePhoto { .. } => Some("camera_capture_photo"),
+        CameraCommand::CaptureVideo { .. } => Some("camera_capture_video"),
+        CameraCommand::ReadMedia { .. } => Some("camera_read_media"),
+        CameraCommand::DeleteMedia { .. } => Some("camera_delete_media"),
+    }
 }
 
 fn camera_card_copy(key: &str) -> &'static str {
@@ -120,7 +131,6 @@ fn describe_camera_action(command: &CameraCommand) -> &'static str {
         CameraCommand::CaptureVideo { .. } => "camera_access_action_capture_video",
         CameraCommand::ReadMedia { .. } => "camera_access_action_read_media",
         CameraCommand::DeleteMedia { .. } => "camera_access_action_delete_media",
-        CameraCommand::SetPolicy { .. } => "camera_access_action_set_policy",
         CameraCommand::Status {} | CameraCommand::List {} | CameraCommand::Gallery { .. } => {
             "camera_access_action_status"
         }
@@ -931,27 +941,23 @@ impl KernelRuntimeState {
     ) -> Result<DeviceResult, DaemonError> {
         let agent = is_agent_caller(caller);
         let owner = self.owned.config_projection.local_owner_user_id();
-        let user = crate::runtime::command::command_caller_user_id(caller);
-        if matches!(command, CameraCommand::SetPolicy { .. })
-            && (agent || (user != crate::session::DEFAULT_LOCAL_USER_ID && user != owner))
-        {
-            return Err(refusal(
-                "camera_policy_owner_only",
-                "Only the machine owner can change camera rules.",
-            ));
-        }
 
         let actor = camera_actor_label(caller);
-        if agent && camera_command_requires_agent_rule(&command) {
-            match services.camera_policy().allow_agents {
-                CameraAgentPolicy::Allow => {}
-                CameraAgentPolicy::Deny => {
+        if let Some(action) = camera_app_action(&command).filter(|_| agent) {
+            let agent_id = caller.caller.metaagent_id.as_deref().unwrap_or_default();
+            // The Camera App is one way to the camera and this is the other: one switch for both.
+            match self
+                .agent_switch_of_app(&owner, CAMERA_APP_ID, agent_id, action)
+                .await?
+            {
+                (AgentSwitch::Allow, _) => {}
+                (AgentSwitch::Off, group) => {
                     return Err(refusal(
-                        "camera_agent_denied",
-                        "Camera access for agents is turned off. Enable it in Settings > Camera.",
+                        "TURNED_OFF",
+                        super::app_agent_rules_runtime::turned_off_text(&group),
                     ));
                 }
-                CameraAgentPolicy::Ask => {
+                (AgentSwitch::Ask, _) => {
                     self.request_camera_agent_approval(&owner, &actor, &command)
                         .await?;
                 }

@@ -64,6 +64,25 @@ fn an_app_can_only_suggest_to_ask() {
 }
 
 #[test]
+fn an_app_that_says_nothing_is_refused() {
+    let message = refusal(&with(json!([])));
+    assert!(
+        message.ends_with("say what they do: add_todo, clear_list, create_todo, list_todos"),
+        "{message}"
+    );
+}
+
+#[test]
+fn an_app_of_the_contract_before_needs_an_update() {
+    let mut fixture = with(groups());
+    fixture.manifest.app_contract_version = 2;
+    let bytes = packed(&fixture, &[]);
+    let error = verify(&bytes, &policy()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::IncompatibleContract);
+    assert!(error.message.contains("needs an update"), "{error}");
+}
+
+#[test]
 fn a_forgotten_action_is_named() {
     let message = changed(|value| {
         value[0]["actions"] = json!(["clear_list"]);
@@ -118,8 +137,6 @@ fn chariox_own_view_and_preview_functions_need_no_group() {
     let mut actions: Value =
         serde_json::from_slice(&fixture.files["schemas/ui-actions.json"]).unwrap();
     let clear = &mut actions["uiActions"][2];
-    clear["effect"] = json!("person_confirmed");
-    clear.as_object_mut().unwrap().remove("approvalReason");
     clear["confirmationView"] = json!("clear_preview");
     for (path, document) in [("tools", tools), ("ui-actions", actions)] {
         let bytes = serde_json::to_vec(&document).unwrap();
@@ -132,7 +149,7 @@ fn chariox_own_view_and_preview_functions_need_no_group() {
 fn our_own_apps_say_what_all_their_actions_do() {
     let apps = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps");
     let limits = Limits::default();
-    for app in ["calendar", "mail"] {
+    for app in ["calendar", "camera", "mail"] {
         let read = |path: &str| fs::read(apps.join(app).join(path)).unwrap();
         let manifest: ManifestV2 = serde_json::from_slice(&read("app.json")).unwrap();
         manifest.validate(&limits).unwrap();

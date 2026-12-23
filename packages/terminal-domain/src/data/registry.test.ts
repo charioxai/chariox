@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url"
 import { projectEnvironmentResource } from "../environment/remembered-environment.js"
 import { appDevModeResource, appInstallationsResource } from "./app-dev-mode-resource.js"
 import { appAgentPermissionsResource } from "./app-agent-permissions-resource.js"
+import { appAgentExceptionsResource } from "./app-agent-rules-resource.js"
 import { appFolderGrantsResource } from "./app-folder-grants-resource.js"
 import { filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource } from "./files-resources.js"
 import { resources as eagerResources } from "./resources.js"
@@ -18,7 +19,7 @@ import { archivedRoomsResource } from "../room/archived-rooms.js"
 
 await decodeWindowResources()
 
-const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, appAgentPermissionsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, projectEnvironmentResource, archivedRoomsResource]
+const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, appAgentPermissionsResource, appAgentExceptionsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, projectEnvironmentResource, archivedRoomsResource]
 
 const secret = "SECRET-VALUE-that-must-never-be-stored"
 const snapshot = { schema_version: 14, inventory_version: "i", structural_version: "s", activity_revision: "r", sessions: [{ id: "room-1", title: "Room", api_token: secret, agents: [{ id: "a", private_key: secret }] }], projects: [{ id: "p", name: "Main", relay_token: secret }], access_token: secret }
@@ -68,7 +69,8 @@ const fixtures: Readonly<Record<string, unknown>> = {
   "kernel.store.catalog": { storeUrl: "https://store.example", generatedAtMs: 1, expiresAtMs: 2, publisher: { id: "com.chariox", name: "Chariox", keyId: "k1", verified: true, token: secret }, apps: [{ appId: "com.chariox.todo", displayName: "Todo", summary: "Tasks", category: "Productivity", version: "2.0.0", publisher: { id: "com.chariox", name: "Chariox", keyId: "k1", verified: true, api_key: secret }, runtimeEngine: "node", iconDataUrl: null, status: "not_installed", installationId: null, installedVersion: null, generation: null, password: secret }], secret },
   "kernel.store.app": { appId: "com.chariox.todo", displayName: "Todo", summary: "Tasks", description: "Tasks", category: "Productivity", version: "2.0.0", publisher: { id: "com.chariox", name: "Chariox", keyId: "k1", verified: true, api_key: secret }, runtimeEngine: "node", minKernelProtocol: 1040, requiredFeatures: ["node-v8"], packageBytes: 1024, iconDataUrl: null, accessSummary: ["Own data"], status: "not_installed", installationId: null, installedVersion: null, generation: null, token: secret },
   "kernel.app_installations": { installations: [{ installation_id: "i1", app_id: "notes", channel: "dev", dev_room_id: "room-1", generation: "4", active_release: null, data_kept: true, api_key: secret }] },
-  "app.dev_mode": { enabled: true, mode: "local", directory: "/work/my-app", activeInstallationId: "inst-dev", activeGeneration: "2", pushStatus: "ready", lastRequestId: "dev-1", buildErrors: [], inspector: { installationId: "inst-dev", generation: "2", development: true, tools: [{ name: "list_docs", inputSchema: { type: "object", api_key: secret }, idempotent: true }], uiActions: [{ name: "open_doc", effect: "read", inputSchema: { token: secret } }], idempotentTools: ["list_docs"], snapshot: { count: 1, password: secret }, changeCursor: "4", recentEvents: [{ id: "e1", kind: "doc.saved", summary: "Saved", atMs: 1 }] }, token: secret },
+  "app.dev_mode": { enabled: true, mode: "local", directory: "/work/my-app", activeInstallationId: "inst-dev", activeGeneration: "2", pushStatus: "ready", lastRequestId: "dev-1", buildErrors: [], inspector: { installationId: "inst-dev", generation: "2", development: true, tools: [{ name: "list_docs", inputSchema: { type: "object", api_key: secret }, idempotent: true }], uiActions: [{ name: "open_doc", inputSchema: { token: secret } }], idempotentTools: ["list_docs"], snapshot: { count: 1, password: secret }, changeCursor: "4", recentEvents: [{ id: "e1", kind: "doc.saved", summary: "Saved", atMs: 1 }] }, token: secret },
+  "app.agent_exceptions": [{ exception_id: "e1", group: "send", agent_id: "agent-1", agent_name: "Planner", scope: { accountId: "work" }, created_at_ms: 1, uses: 2, token: secret }],
   "app.agent_permissions": [{ agent_id: "agent-1", agent_name: "Planner", decision: "always", decided_at_ms: 1, token: secret }, { agentId: "agent-2", agentName: "", decision: "deny", decidedAtMs: 2, api_key: secret }],
   "app.folder_grants": { grants: [{ grantId: "fg-1", label: "Notes", displayPath: "~/Notes", accessMode: "read_only", status: "active", grantedAtMs: 1, pinnedIdentityValid: true, host_path: secret, api_key: secret }], pendingRequests: [{ operationId: "op-1", reason: "Read notes", requestedMode: "read_only", requestedAtMs: 2, token: secret }], password: secret },
   "skills.catalog": { kind: "catalog", revision: 2, skills: [{ skill: { id: "s1", name: "review", scope: { kind: "chariox" }, api_key: secret }, effective_state: "auto" }], packages: [{ id: "p", name: "Pack", token: secret }], native: [{ name: "n", description: "d", password: secret }], metadata_budget_percent: 3 },
@@ -107,7 +109,6 @@ const fixtures: Readonly<Record<string, unknown>> = {
     cameras: [{ id: "back-main", name: "Back Camera", facing: "back", resolutions: [{ width: 1280, height: 720 }], has_flash: true, min_zoom_tenths: 10, max_zoom_tenths: 40, rotation_degrees: 90, token: secret }],
     settings: { camera_id: "back-main", resolution: { width: 1280, height: 720 }, flash: "off", timer_seconds: 0, zoom_tenths: 10, mode: "photo", password: secret },
     active: { in_use: true, recording: false, viewfinder_open: true, active_camera_id: "back-main", actor: "ui", since_ms: 1000, api_key: secret },
-    policy: { allow_agents: "allow", token: secret },
     save_dir: "/home/me/Pictures/Camera",
     gallery: [{ path: "/home/me/Pictures/Camera/IMG_1.jpg", name: "IMG_1.jpg", kind: "photo", mime_type: "image/jpeg", size_bytes: 1024, created_at_ms: 1000, width: 1280, height: 720, camera_id: "back-main", facing: "back", password: secret }],
     secret,
@@ -145,7 +146,7 @@ test("dp-S2 sanitize drops secret-shaped fields wherever they are, for every res
 
 test("dp-S2 sanitize refuses a value of the wrong shape instead of storing it", () => {
   // A list resource keeps an empty list: the kernel said there is nothing.
-  const lists = new Set(["kernels", "app.agent_permissions", "agents.search", "kernel.terminals", "room.finished_work", "files.transfers", "vault.entries", "accounts", "accounts.copies", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs", "rooms.archived"])
+  const lists = new Set(["kernels", "app.agent_exceptions", "app.agent_permissions", "agents.search", "kernel.terminals", "room.finished_work", "files.transfers", "vault.entries", "accounts", "accounts.copies", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs", "rooms.archived"])
   for (const resource of resources) for (const wrong of [null, "text", 7, []]) assert.ok(resource.sanitize(wrong) === undefined || (Array.isArray(wrong) && lists.has(resource.name)), `${resource.name} kept ${JSON.stringify(wrong)}`)
   assert.deepEqual(resources.find(resource => resource.name === "kernels")!.sanitize([]), [], "an empty directory is a value")
   assert.ok(resources.find(resource => resource.name === "room_list")!.sanitize({ ...snapshot, sessions_next_cursor: "more" }) === undefined, "a page of the Room list is not the Room list")

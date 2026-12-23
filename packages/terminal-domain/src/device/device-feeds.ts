@@ -4,7 +4,7 @@
 // indicator). The other areas' readers load with the windows that show them (device-area-readers.ts, data/window-resources.ts).
 import { deviceAreas } from "@chariox/kernel-client/device"
 import type {
-  CameraActivity, CameraAgentPolicy, CameraCaptureMode, CameraDevice, CameraFacing, CameraFlashMode,
+  CameraActivity, CameraCaptureMode, CameraDevice, CameraFacing, CameraFlashMode,
   CameraMediaItem, CameraMediaKind, CameraResolution, CameraSettings, CameraState, LocationState, DeviceArea, DeviceAreaStatus,
 } from "@chariox/kernel-client/device"
 import { mergeValue } from "../data/merge.js"
@@ -30,7 +30,6 @@ export const deviceAreasOf: Read<readonly DeviceAreaStatus[]> = value => {
 const cameraFacing = oneOf<CameraFacing>("back", "front", "external")
 const cameraFlashMode = oneOf<CameraFlashMode>("off", "auto", "on", "torch")
 const cameraCaptureMode = oneOf<CameraCaptureMode>("photo", "video")
-const cameraAgentPolicy = oneOf<CameraAgentPolicy>("allow", "ask", "deny")
 const cameraMediaKind = oneOf<CameraMediaKind>("photo", "video")
 const cameraResolutionOf: Read<CameraResolution> = value =>
   isRecord(value) && whole(value.width) && whole(value.height)
@@ -102,9 +101,8 @@ export const cameraStateOf: Read<CameraState> = value => {
   const settings = cameraSettingsOf(raw.settings)
   const active = cameraActivityOf(raw.active)
   const gallery = listOf(raw.gallery, cameraMediaItemOf)
-  const policy = isRecord(raw.policy) && cameraAgentPolicy(raw.policy.allow_agents) ? { allow_agents: raw.policy.allow_agents } : undefined
-  if (!cameras || !settings || !active || !gallery || !policy) return undefined
-  return { revision: raw.revision, cameras, settings, active, policy, save_dir: raw.save_dir, gallery }
+  if (!cameras || !settings || !active || !gallery) return undefined
+  return { revision: raw.revision, cameras, settings, active, save_dir: raw.save_dir, gallery }
 }
 
 export const deviceAreasResource = defineResource<readonly DeviceAreaStatus[], undefined>({

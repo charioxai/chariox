@@ -7,8 +7,7 @@
         "type": "object",
         "properties": {},
         "additionalProperties": false
-      },
-      "effect": "read"
+      }
     },
     {
       "name": "create_item",
@@ -24,14 +23,11 @@
           "title"
         ],
         "additionalProperties": false
-      },
-      "effect": "write"
+      }
     },
     {
       "name": "open_pull_request",
       "description": "Open a pull request after owner approval.",
-      "effect": "approval",
-      "approvalReason": "Opens a pull request in the name of the service account",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -55,13 +51,6 @@
     {
       "name": "approve_pull_request",
       "description": "Approve a pull request after owner approval.",
-      "effect": "approval",
-      "approvalReason": "Approves the pull request in the name of the service account",
-      "standing": {
-        "class": "review",
-        "repo": "repo",
-        "account": "account"
-      },
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -89,13 +78,7 @@
     {
       "name": "merge_pull_request",
       "description": "Merge a pull request after person confirmation.",
-      "effect": "person_confirmed",
       "confirmationView": "preview_merge_pull_request",
-      "standing": {
-        "class": "merge",
-        "repo": "repo",
-        "account": "account"
-      },
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -136,13 +119,7 @@
     {
       "name": "close_pull_request",
       "description": "Close a pull request after person confirmation.",
-      "effect": "person_confirmed",
       "confirmationView": "preview_close_pull_request",
-      "standing": {
-        "class": "close",
-        "repo": "repo",
-        "account": "account"
-      },
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -170,13 +147,7 @@
     {
       "name": "delete_branch",
       "description": "Delete a branch after person confirmation.",
-      "effect": "person_confirmed",
       "confirmationView": "preview_delete_branch",
-      "standing": {
-        "class": "delete_branch",
-        "repo": "repo",
-        "account": "account"
-      },
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

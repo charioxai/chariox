@@ -1,6 +1,6 @@
 {
-  "local": 1051,
-  "peer": 469,
+  "local": 1063,
+  "peer": 477,
   "interaction": {
     "id": "app-confirm-1",
     "agent_id": "agent",
@@ -8,11 +8,27 @@
     "card_type": "app_view_confirmation",
     "kind": "choice",
     "level": "warning",
-    "title": "Confirm pay",
-    "message": "Campaign by Chariox asks you to confirm pay.\nInput:\n{\n  \"amount\": 1200\n}",
+    "title": "Campaign: Pay for campaigns?",
+    "message": "It spends money.\nInput:\n{\n  \"amount\": 1200\n}",
     "choices": [
-      { "id": "confirm", "label": "Confirm", "reply": "confirm", "style": "primary" },
-      { "id": "cancel", "label": "Cancel", "reply": "cancel", "style": "danger" }
+      {
+        "id": "confirm",
+        "label": "Once",
+        "reply": "confirm",
+        "style": "primary"
+      },
+      {
+        "id": "always",
+        "label": "Always for this agent",
+        "reply": "always",
+        "style": "secondary"
+      },
+      {
+        "id": "cancel",
+        "label": "No",
+        "reply": "cancel",
+        "style": "secondary"
+      }
     ],
     "timeout_sec": 300,
     "default_on_timeout": "cancel",
@@ -24,14 +40,19 @@
       "publisher_id": "com.chariox",
       "publisher_name": "Chariox",
       "action_name": "pay",
+      "group_name": "Pay for campaigns",
+      "labels": [
+        "spends"
+      ],
       "input": "{\n  \"amount\": 1200\n}"
     }
   },
   "action": {
     "name": "pay",
     "description": "Pay for the campaign",
-    "inputSchema": { "type": "object" },
-    "effect": "person_confirmed",
+    "inputSchema": {
+      "type": "object"
+    },
     "confirmationView": "review_payment"
   }
 }

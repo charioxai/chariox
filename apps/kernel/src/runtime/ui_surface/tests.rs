@@ -120,7 +120,7 @@ fn the_shell_catalogue_parses_with_unique_names() {
 /// nothing asks the person (a destructive act runs as the person's own does, with no card); nothing person-only is in it.
 #[test]
 fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
-    use chariox_app_package::v2::{check_input, UiActionEffect};
+    use chariox_app_package::v2::check_input;
     let names: BTreeSet<&str> = catalogue()
         .iter()
         .map(|action| action.name.as_str())
@@ -197,12 +197,6 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
         "notifications.start_machine",
     ];
     for action in catalogue() {
-        assert_eq!(
-            action.effect,
-            UiActionEffect::Write,
-            "{} runs with no card",
-            action.name
-        );
         if let Err(error) = check_input(action, &json!({})) {
             assert_ne!(
                 error.code, "invalid_declaration",
@@ -231,7 +225,6 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
 #[test]
 fn an_agent_can_open_an_installed_app_by_name_or_id() {
     let open = declared("app.open_installed");
-    assert_eq!(open.effect, chariox_app_package::v2::UiActionEffect::Write);
     assert_eq!(open.input_schema["required"], json!(["app"]));
     assert_eq!(open.input_schema["additionalProperties"], json!(false));
     let properties = open.input_schema["properties"].as_object().unwrap();
@@ -1074,11 +1067,6 @@ async fn row908_browser_chrome_actions_are_declared_registered_and_schema_checke
     ];
     for name in expected {
         let action = declared(name);
-        assert_eq!(
-            action.effect,
-            chariox_app_package::v2::UiActionEffect::Write,
-            "{name} must be write"
-        );
         assert_eq!(
             action.input_schema["additionalProperties"],
             json!(false),

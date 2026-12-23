@@ -183,7 +183,14 @@ impl InstalledNodeApp {
             events: None,
             actions: None,
             ui_actions: None,
-            agent_actions: Vec::new(),
+            agent_actions: vec![serde_json::from_value(json!({
+                "id": "all", "name": "Everything", "does": "change",
+                "actions": tools_json["tools"].as_array().unwrap().iter()
+                    .map(|tool| tool["name"].clone())
+                    .filter(|name| !v2::VIEW_TOOLS.contains(&name.as_str().unwrap()))
+                    .collect::<Vec<_>>()
+            }))
+            .unwrap()],
             capabilities,
             migrations: None,
         };

@@ -1046,71 +1046,16 @@ export function createSettingsController({
     dataNote.className = 'settings-hint';
     dataNote.textContent = 'Passwords and OAuth tokens are never exported; credentials remain in Chariox Vault.';
 
-    // Agent Endpoint Access (per-endpoint opt-out; all enabled by default)
     const agentTitle = document.createElement('div');
     agentTitle.className = 'rail-section-title settings-section-title';
-    agentTitle.textContent = 'Agent Endpoint Access';
+    agentTitle.textContent = 'Agents';
 
-    const agentDesc = document.createElement('small');
-    agentDesc.className = 'settings-hint';
-    agentDesc.textContent = 'All Mail actions are available to Chariox agents by default (send, permanent delete, account changes, and preferences still require confirmation). Uncheck any endpoint you do not want agents to access.';
-
-    const agentListWrap = document.createElement('div');
-    agentListWrap.id = 'agent-permissions-list';
-    agentListWrap.className = 'settings-list-stack';
-
-    const disabledSet = new Set(Array.isArray(prefs.disabledAgentActions) ? prefs.disabledAgentActions : []);
-    const availableActions = Array.isArray(state.availableAgentActions) && state.availableAgentActions.length > 0
-      ? state.availableAgentActions
-      : [];
-
-    if (availableActions.length === 0) {
-      const emptyAgents = document.createElement('div');
-      emptyAgents.className = 'settings-hint';
-      emptyAgents.textContent = 'Connect to the Mail engine to configure per-endpoint agent access.';
-      agentListWrap.append(emptyAgents);
-    } else {
-      const quickRow = document.createElement('div');
-      quickRow.className = 'reader-toolbar-group';
-      quickRow.style.marginBottom = '4px';
-      const enableAllBtn = document.createElement('button');
-      enableAllBtn.type = 'button';
-      enableAllBtn.className = 'btn-secondary';
-      enableAllBtn.textContent = 'Enable all';
-      enableAllBtn.addEventListener('click', () => {
-        callbacks.onUpdatePreferences({ disabledAgentActions: [] });
-      });
-      const readOnlyBtn = document.createElement('button');
-      readOnlyBtn.type = 'button';
-      readOnlyBtn.className = 'btn-secondary';
-      readOnlyBtn.textContent = 'Read-only for agents';
-      readOnlyBtn.addEventListener('click', () => {
-        const nonRead = availableActions.filter((a) => a.effect !== 'read').map((a) => a.name).sort();
-        callbacks.onUpdatePreferences({ disabledAgentActions: nonRead });
-      });
-      quickRow.append(enableAllBtn, readOnlyBtn);
-      agentListWrap.append(quickRow);
-
-      for (const action of availableActions) {
-        const enabled = !disabledSet.has(action.name);
-        const row = mkToggle(
-          `${action.name} (${action.effect})`,
-          action.description || '',
-          enabled,
-          (checked) => {
-            const next = new Set(disabledSet);
-            if (checked) next.delete(action.name);
-            else next.add(action.name);
-            callbacks.onUpdatePreferences({ disabledAgentActions: [...next].sort() });
-          },
-        );
-        row.dataset.agentAction = action.name;
-        agentListWrap.append(row);
-      }
-    }
+    const agentNote = document.createElement('small');
+    agentNote.className = 'settings-hint';
+    agentNote.textContent = 'What agents may do in Mail is set in Chariox: Settings > Apps > Mail > Agents.';
 
     dataRow.append(exportBtn, importLabel);
-    panel.append(toggles, agentTitle, agentDesc, agentListWrap, allowTitle, allowListWrap, dataTitle, dataRow, dataNote);
+    panel.append(toggles, agentTitle, agentNote, allowTitle, allowListWrap, dataTitle, dataRow, dataNote);
   }
 
   function open(state, tab = 'setup', { email = null } = {}) {

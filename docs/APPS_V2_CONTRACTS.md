@@ -48,18 +48,10 @@ deliberate contract change (`CHARIOX_UPDATE_VECTORS=1`) and review the diff.
   the worker may replay once after instance loss. Omission permits no automatic
   replay; effects and action descriptions never imply idempotence.
 - `schemas/ui-actions.json` (`UiActionDeclaration`): name, description, input
-  and optional output schema, `effect` `read | write | approval |
-  person_confirmed`, an `approvalReason` for, and only for, `approval`, and a
-  `confirmationView` for, and only for, `person_confirmed` (APP-CONFIRM-01: the
-  name of the view the App registers with `chariox.view.confirmation(name,
-  render)`; also `data-chariox-confirmation-view` on an annotated form; for an App
-  whose backend serves its view, the name of the backend tool that answers with
-  the preview rows). An optional `standing` `{class, repo, account}` on an `approval` or
-  `person_confirmed` action lets the owner decide once, per repository, that this
-  class (`merge | close | delete_branch | review`, a closed set) needs no card;
-  `repo` names the required text input property that holds `owner/name`, `account` the optional text
-  input property that names the account the call runs as. Backend `actions` keep their
-  protected effect routes unchanged; an effect class grants no capability.
+  and optional output schema, and an optional `confirmationView`: the name of
+  the backend tool that answers with the rows a person sees when they are asked
+  about this action (section 8). What an action does to the world stands in
+  `agentActions` in `app.json`, once for tools and view actions together.
 - Signature slots: `signatures/publisher.sig` plus up to 8
   `signatures/reviews/<reviewer-key-id>.json` (`chariox.package-review.v1`, at
   most 16 KiB, canonical JSON, opaque `attestation`). Reviews are excluded from the
@@ -181,15 +173,18 @@ deliberate contract change (`CHARIOX_UPDATE_VECTORS=1`) and review the diff.
   been; `reaches_people` someone else receives or sees it; `spends` costs money; `permanent`
   the App cannot undo it; `security` changes accounts, access or secrets. An action that only
   prepares something which later goes out by itself carries the labels of what goes out.
+  A label an update adds to a group asks the person again, also when another group had it before.
   Optional: `"start": "ask"` when people should be asked at first (an App can suggest nothing
   looser), and `per`, the text inputs that limit a lasting permission, for example to one
   account. Functions with different facts go into different groups. An App never writes when
   to ask, and nothing about devices. `view_actions`, `view_state`, `view_changes`,
   `view_account` and the functions named as `confirmationView` are Chariox's own and stand in
   no group.
+  A v1 package cannot carry the field. It gets one group, `everything` ("Everything this App
+  does"), with all of its functions, so the person has one switch and Off holds for the whole App.
 - `check_registration(declared, registered)` (A2: at registration and before each
-  invocation) refuses an undeclared action or one whose effect, approval reason,
-  input/output schema or description differs. `check_agreement(declared,
+  invocation) refuses an undeclared action or one whose input/output schema or
+  description differs. `check_agreement(declared,
   registered)` (A4: `/app actions`) also refuses duplicates and declared actions
   the view never registered. Both return a typed `UiActionMismatch` naming the
   action and the differing part. Schemas compare in RFC 8785 form, so key order
@@ -242,67 +237,51 @@ deliberate contract change (`CHARIOX_UPDATE_VECTORS=1`) and review the diff.
 - **Order of gates for `invoke`.** Grant (`AppViewAuthority`, rechecked at every
   step, cancelling the wait when revoked) → generation (a view of an older one
   is `APP_VIEW_STALE`) → declared (`find_declared`) → input against the signed
-  schema (`check_input`) → approval for an `approval` action → the view's one
-  queue → the person's confirmation for a `person_confirmed` action → the page's
-  registration against the declaration (`check_registered`) → the call.
+  schema (`check_input`) → the view's one queue → the person's switch for the
+  action's group, with the card when it stands on Ask → the registration against
+  the declaration (`check_registered`) → the call.
   Nothing that runs the action reaches the page before the last step.
-- **Approval.** An `approval` action asks through the kernel interaction
-  `app-view-action-*` (allow once / allow for session / deny, shown on every
-  client of the Room; `/sudo` answers it like a provider permission). The
-  existing session answer covers only that App, agent, action and active
-  generation. Revocation invalidates it, including after a regrant. The App
-  grant alone does not approve an action. `batch` never decides one: it
-  stops before the first approval step and reports it.
-- **Person confirmation (APP-CONFIRM-01).** A `person_confirmed` action runs only
-  after the person confirms this exact input on one kernel card
-  (`app-confirm-*`, Confirm / Cancel, 300 s, Cancel on timeout). The kernel
-  holds the view's turn, asks the page to render the App's own registered
-  confirmation view of the input (`prepareConfirmation`: an inert, 480 by 320
-  at most, `[data-chariox-confirmation]` root; no action runs), and the browser
-  host, not the App or the agent, finds that one element and projects its pixels
-  as the card's protected region. The card's frame (`app_confirmation`: App,
-  publisher, action, and the exact `input` the kernel will run, as sorted pretty
-  JSON with secrets masked and a "N more bytes" note past 4096 bytes) is written
-  by the kernel from the verified release and the call, never by the App. The card is the person's alone: no agent holder or owner agent and no
-  session approval or earlier answer stands in for it. A live `/sudo` task of the
-  calling agent is the owner's consent to the work, so the kernel raises no card
-  for it, as for a standing permission, and the action still checks the state it
-  acts on. When a card is raised, the
-  turn, grant, release and generation are checked again after Confirm. Cancel,
-  timeout, disconnect or a stale view run nothing and say so. The preview is
-  removed on every path. Input an agent drove through the browser into a
-  `person_confirmed` form or button is refused by the page bridge
-  (`person_confirmation_required`). A page view needs the App open in an App Tab.
-  An App whose backend serves the view has no page or Tab: the kernel calls the
-  backend tool the signed action names as its `confirmationView` with the exact
-  input, and the answer, `{rows: [{label, value}]}` (one to twelve rows of plain
-  text, labels up to 48 and values up to 400 characters, nothing else), travels
-  in the frame as `app_confirmation.preview`; the card has no protected region.
-  The card is otherwise the same, and an answer that does not fit refuses the
-  call before any card.
-- **Tool calls of gated actions.** An action that needs approval or the person's
-  confirmation is asked for only through `chariox.app_view_invoke`: an agent
-  that calls the backend tool of the same name directly is refused with
-  `USE_APP_VIEW_INVOKE` and the App never runs.
-- **Standing permissions.** The owner, never an App or an agent, can give a
-  standing permission with `GrantAppStanding {installation_id, account, repo,
-  class, expires_at_ms?}` (CLI `/app standing grant|list|revoke`; 30 days unless
-  `--days n` or `--never`). When an agent invokes an `approval` or
-  `person_confirmed` action whose signed `standing` names that class and whose
-  input names that repository, no card is raised and the use is counted. It
-  covers only the named repository, account and class. A backend-served App
-  that leaves the account to itself answers the reserved tool `view_account`
-  `{repo}` with `{account}`, the one the call runs as (the repository's, the
-  default, else the first known); the kernel pins that account into the input,
-  so the permission is judged for, and the call runs as, the same account. Without
-  an answer, the account the call names or the only one bound counts; with
-  several bound and none known the card asks. A permission exists only while the account
-  binding it was made under (the same Vault entry) and the installation's active
-  release do. Force pushes, deleting a default branch, grants and bindings are not
-  classes; refusing the default or a protected branch stays the App's own rule.
+- **The person's switch.** Every group stands on Allow, Ask or Off for all of the
+  person's agents (Settings > Apps, `/app agents <id>`, `ListAppAgentRules` and
+  `SetAppAgentRule`). It decides every way an agent can call the App: a direct
+  tool call, a view action, a batch, an assistant and an agent on another
+  machine. Until the person sets one, a group with `spends`, `permanent` or
+  `security`, or with `"start": "ask"`, stands on Ask and every other one on
+  Allow. An agent may make a switch stricter and never looser (`person_only`).
+  - **Allow** runs the action. **Off** refuses it with `TURNED_OFF`; the
+    functions also leave the agent's tool list, one sentence in
+    `chariox.app_view_catalog` says what is off, and the agent's pane says
+    "Mail: Send mail is off for agents." `/sudo` does not lift Off.
+  - **Ask** raises the card below. A live `/sudo` task of the calling agent is
+    the owner's consent to the work, so it raises none.
+  - The switches hold for the App only: they say nothing about a website where
+    the agent is signed in.
+  - An update never loosens a switch: a group keeps the strictest value its
+    actions had before.
+- **The card (`app-confirm-*`, 300 s, No on timeout).** The kernel holds the
+  view's turn and shows one card on every client of the Room. Its frame
+  (`app_confirmation`: App, publisher, action, `group_name`, `labels` and the
+  exact `input` the kernel will run, as sorted pretty JSON with secrets masked
+  and a "N more bytes" note past 4096 bytes) comes from the verified release and
+  the call, never from the App at that moment. An action with a
+  `confirmationView` adds the App's own rows: the kernel calls that backend tool
+  with the exact input, and `{rows: [{label, value}]}` (one to twelve rows of
+  plain text, labels up to 48 and values up to 400 characters, nothing else)
+  travels as `app_confirmation.preview`; an answer that does not fit refuses the
+  call before any card. The card is the person's alone: no agent can answer it.
+  Once runs this call. **Always for this agent** also keeps an exception for this
+  agent and group, limited to the inputs the group names in `per` (for example
+  one account), until the person removes it or the release's group changes. No
+  answers `DECLINED`; nobody answering answers `NOT_ANSWERED`. The turn, grant,
+  release, generation and switch are checked again after the answer.
+- **The account a call runs as.** A backend-served App that leaves the account to
+  itself answers the reserved tool `view_account` `{repo}` with `{account}`; the
+  kernel pins that account into the input before the question, so the card, the
+  exception and the call name the same one.
 - **Batch.** Every step is checked first (`plan_batch`), then run in order. It
-  stops at the first error, approval or person-confirmed action and reports
-  `completed` and `stopped`; there is no rollback.
+  stops at the first error and at the first action that asks the person
+  (`ASKS_THE_PERSON`), and reports `completed` and `stopped`; there is no
+  rollback.
 - **One queue per view.** `AppViews::agent_queue` serializes the agent calls
   that run App code (`invoke`, `state`, `batch`, the catalog's state read). The
   change log runs none, so `changes` waits outside the queue. The controller

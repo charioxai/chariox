@@ -257,6 +257,28 @@ fn schedules_is_authority_the_owner_approves_again_when_it_grows() {
 }
 
 #[test]
+fn a_label_an_update_adds_to_a_group_is_authority_the_owner_approves_again() {
+    let mail = |draft: &[&str]| -> AuthoritySet {
+        let groups: Vec<chariox_app_package::v2::AgentActionGroup> = word(&json!([
+            {"id": "draft", "name": "Write drafts", "does": "change", "labels": draft, "actions": ["draft"]},
+            {"id": "send", "name": "Send mail", "does": "change", "labels": ["reaches_people"], "actions": ["send"]}
+        ]));
+        AuthoritySet::of(&Capabilities::default(), &[]).with_agent_actions(&groups)
+    };
+    assert_eq!(
+        approval_requirement(Some(&mail(&[])), &mail(&["reaches_people"])),
+        ApprovalRequirement::Prompt {
+            added: vec!["agent-actions:draft:reaches_people".into()]
+        },
+        "another group had the label before"
+    );
+    assert_eq!(
+        approval_requirement(Some(&mail(&["reaches_people"])), &mail(&[])),
+        ApprovalRequirement::Reuse
+    );
+}
+
+#[test]
 fn aot_key_vectors() {
     check_vectors("aot-key.json", |_, input| {
         let entry: AotCacheKey = word(&input["entry"]);

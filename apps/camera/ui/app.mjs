@@ -145,7 +145,6 @@ function applyCameraState(camState) {
   const cam = activeCamera(camState);
   const settings = camState.settings || {};
   const active = camState.active || {};
-  const policy = camState.policy || { allow_agents: 'allow' };
 
   const mode = settings.mode || 'photo';
   app.dataset.mode = mode;
@@ -228,13 +227,6 @@ function applyCameraState(camState) {
   el('select-camera').disabled = !cam;
   el('resolution-choice').textContent = resolutionLabel(settings.resolution);
   el('select-resolution').disabled = !cam?.resolutions?.length;
-
-  for (const btn of el('policy-choices').querySelectorAll('[data-policy]')) {
-    const selected = btn.dataset.policy === policy.allow_agents;
-    btn.classList.toggle('active', selected);
-    btn.setAttribute('role', 'radio');
-    btn.setAttribute('aria-checked', String(selected));
-  }
 
   const dir = folderLabel(camState.save_dir);
   el('save-dir-note').textContent = `Saved to ${dir}`;
@@ -641,18 +633,6 @@ function wireEvents() {
       patch: { resolution: { width, height } },
     })));
   });
-
-  for (const btn of el('policy-choices').querySelectorAll('[data-policy]')) {
-    btn.addEventListener('click', async () => {
-      hideBanner();
-      try {
-        const res = await call('camera_set_policy', { allow_agents: btn.dataset.policy });
-        if (res?.state) applyCameraState(res.state);
-      } catch (err) {
-        showBanner(err?.message || 'Could not update camera access rule.');
-      }
-    });
-  }
 
   el('btn-mode-photo').addEventListener('click', () => updateSettings({ mode: 'photo' }));
   el('btn-mode-video').addEventListener('click', () => updateSettings({ mode: 'video' }));

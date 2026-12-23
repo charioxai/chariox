@@ -1,0 +1,102 @@
+{
+  "local_protocol": 1063,
+  "requests": [
+    {
+      "ListAppAgentRules": {
+        "installation_id": "mail"
+      }
+    },
+    {
+      "SetAppAgentRule": {
+        "installation_id": "mail",
+        "change": {
+          "switch": {
+            "group": "send",
+            "value": "off"
+          }
+        }
+      }
+    },
+    {
+      "SetAppAgentRule": {
+        "installation_id": "mail",
+        "change": {
+          "end_exception": {
+            "exception_id": "exception-1"
+          }
+        }
+      }
+    }
+  ],
+  "responses": [
+    {
+      "AppAgentRules": {
+        "installation_id": "mail",
+        "groups": [
+          {
+            "id": "draft",
+            "name": "Write drafts",
+            "does": "change",
+            "start": "allow",
+            "value": "allow"
+          },
+          {
+            "id": "send",
+            "name": "Send mail",
+            "does": "change",
+            "labels": [
+              "reaches_people"
+            ],
+            "start": "ask",
+            "value": "off"
+          }
+        ],
+        "exceptions": [
+          {
+            "exception_id": "exception-1",
+            "group": "send",
+            "agent_id": "agent-1",
+            "agent_name": "Planner",
+            "scope": {
+              "accountId": "work"
+            },
+            "created_at_ms": 5,
+            "uses": 2,
+            "last_used_ms": 7
+          },
+          {
+            "exception_id": "exception-2",
+            "group": "erase",
+            "agent_id": "agent-2",
+            "agent_name": "",
+            "created_at_ms": 5,
+            "uses": 0
+          }
+        ]
+      }
+    }
+  ],
+  "confirmation_frame": {
+    "installation_id": "github",
+    "app_id": "com.chariox.github",
+    "app_name": "GitHub",
+    "publisher_id": "com.chariox",
+    "publisher_name": "Chariox",
+    "action_name": "merge_pull_request",
+    "group_name": "Merge pull requests",
+    "labels": [
+      "permanent"
+    ],
+    "input": "{\n  \"number\": 7\n}",
+    "preview": [
+      {
+        "label": "Repository",
+        "value": "charioxai/drill"
+      },
+      {
+        "label": "Method",
+        "value": "squash"
+      }
+    ]
+  }
+}

@@ -118,6 +118,8 @@ export const prototypeStyles = `
 .terminal-os .settings-app-icon::after { display: none; }
 .terminal-os .settings-app-icon > .icon { width: 18px; height: 18px; }
 .terminal-os .settings-app-identity { display: grid; flex: 1 1 auto; min-width: 0; gap: 1px; text-align: left; }
+.terminal-os [data-settings-installed-app] { flex-wrap: wrap; }
+.terminal-os [data-settings-installed-app] > .settings-app-identity { flex-basis: calc(var(--px) * 120); }
 .terminal-os .settings-app-meta { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .desktop-add-icon { border-style: dashed; background: color-mix(in srgb, var(--panel) 88%, var(--accent-soft)); box-shadow: 0 2px 6px color-mix(in srgb, var(--ink) 6%, transparent); }
 .terminal-os .desktop-add-icon > .icon { width: 35px; height: 35px; }
@@ -387,7 +389,7 @@ export const prototypeStyles = `
 .terminal-os .room-agent-summary-dot.unreachable { border: 1.5px solid var(--muted); background: transparent; }
 .terminal-os .inner-list-row { display: flex; }
 .terminal-os .inner-list-row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .inner-list-row small { margin-left: auto; }
+.terminal-os .inner-list-row small:not(.settings-app-meta) { margin-left: auto; }
 .terminal-os .room-agent-row strong { min-width: 0; }
 .terminal-os .room-agent-row { display: grid; min-height: 43px; grid-template-columns: minmax(0, 1fr); align-items: stretch; gap: 0; padding-block: 3px; padding-inline: var(--density-pad-inline); }
 .terminal-os .room-agent-content { display: grid; min-width: 0; gap: 1px; }
@@ -624,6 +626,8 @@ export const prototypeStyles = `
 .terminal-os .agent-config-details .provider-icon { width: 13px; height: 13px; }
 .terminal-os .agent-options-menu { position: absolute; z-index: 20; top: calc(var(--density-row) + var(--density-pad-block)); right: var(--density-pad-inline); width: min(calc(var(--room-panel-w) + var(--density-gap) * 10), calc(100% - (var(--density-pad-inline) * 2))); overflow: hidden; border: var(--rule); border-color: color-mix(in srgb, var(--line) 82%, var(--ink)); border-radius: calc(var(--density-radius) + var(--density-pad-block) / 2); background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow) !important; }
 .terminal-os .agent-row-options-menu { position: fixed; top: 0; right: auto; z-index: 170; }
+/* A menu opened from a row inside a popup comes after it and stands in front of it. */
+.terminal-os .shell-overlay ~ .agent-row-options-menu { z-index: 190; }
 .terminal-os .agent-row-options-menu[data-carried-options] { z-index: 510; }
 .terminal-os .agent-option-submenu[data-carried-options] { z-index: 520; }
 .terminal-os .agent-option-list { display: grid; gap: calc(var(--density-pad-block) / 2); padding: var(--density-pad-block); }

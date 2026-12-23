@@ -37,6 +37,7 @@ pub struct ManifestOptions {
     pub tools: Option<String>,
     pub events: Option<String>,
     pub actions: Option<String>,
+    pub agent_actions: Vec<crate::v2::AgentActionGroup>,
     pub capabilities: Capabilities,
 }
 
@@ -57,6 +58,7 @@ impl ManifestOptions {
             tools: None,
             events: None,
             actions: None,
+            agent_actions: Vec::new(),
             capabilities: Capabilities::default(),
         }
     }

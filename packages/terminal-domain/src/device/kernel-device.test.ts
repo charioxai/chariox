@@ -253,13 +253,12 @@ test("1090 airplane and notification states decode strictly from status, writes 
   }
 })
 
-test("deviceCameraResource unpacks live camera feed envelopes and startKernelDevice.camera updates policy", async () => {
+test("deviceCameraResource unpacks live camera feed envelopes and startKernelDevice.camera answers with the state", async () => {
   const state = {
     revision: 4,
     cameras: [{ id: "back-main", name: "Back Camera", facing: "back", resolutions: [{ width: 1280, height: 720 }], has_flash: true, min_zoom_tenths: 10, max_zoom_tenths: 40, rotation_degrees: 90 }],
     settings: { camera_id: "back-main", resolution: { width: 1280, height: 720 }, flash: "on", timer_seconds: 3, zoom_tenths: 15, mode: "photo" },
     active: { in_use: true, recording: false, viewfinder_open: true, active_camera_id: "back-main", actor: "agent:assistant", since_ms: 42 },
-    policy: { allow_agents: "ask" },
     save_dir: "/home/mobian/Pictures/Camera",
     gallery: [],
   }
@@ -267,16 +266,15 @@ test("deviceCameraResource unpacks live camera feed envelopes and startKernelDev
   assert.ok(unpacked)
   assert.equal(unpacked.active.in_use, true)
   assert.equal(unpacked.active.actor, "agent:assistant")
-  assert.equal(unpacked.policy.allow_agents, "ask")
 
   const sent: unknown[] = []
   const dev = startKernelDevice(async (_id, req) => {
     sent.push(req)
     return { Device: { result: { op: "camera", camera: { kind: "state", state } } } }
   })
-  const reply = await dev.camera.setPolicy(kernelId, "ask")
-  assert.equal(reply.policy.allow_agents, "ask")
-  assert.deepEqual(sent[0], { Device: { command: { op: "camera", action: "set_policy", allow_agents: "ask" } } })
+  const reply = await dev.camera.status(kernelId)
+  assert.equal(reply.revision, 4)
+  assert.deepEqual(sent[0], { Device: { command: { op: "camera", action: "status" } } })
 })
 
 test("Mobile keeps the reported number only for a ready SIM in memory", () => {

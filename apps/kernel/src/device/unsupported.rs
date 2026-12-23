@@ -178,12 +178,6 @@ impl DeviceServices {
         self.handle(DeviceCommand::Location(command)).await
     }
 
-    pub(crate) fn camera_policy(&self) -> crate::local::CameraPolicy {
-        crate::local::CameraPolicy {
-            allow_agents: crate::local::CameraAgentPolicy::Allow,
-        }
-    }
-
     pub(crate) fn stop_camera_preview(&self) {}
 
     pub(crate) fn warm_camera_discovery(&self) {}

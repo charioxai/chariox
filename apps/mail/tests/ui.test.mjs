@@ -663,10 +663,9 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
       assert.ok(parts.some((part) => part.includes(inlineImage)), 'one part carries the whole inline image');
       assert.equal(parts.join(''), inlineHtml);
 
-      // 3. SQLite identities + remote_image_allowlist + disabledAgentActions round-trip
+      // 3. SQLite identities + remote_image_allowlist round-trip
       const prefRes = actions.mailPreferences({
         update: {
-          disabledAgentActions: ['mail_delete'],
           identitiesByAccount: {
             'acct-1': [
               { id: 'id-work', accountId: 'acct-1', name: 'Alice CEO', email: 'ceo@example.test', replyTo: 'reply@example.test', isDefault: true },
@@ -679,10 +678,6 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
       assert.equal(prefRes.remoteImageAllowlist.length, 1);
       assert.equal(prefRes.remoteImageAllowlist[0].accountId, 'acct-1');
       assert.equal(prefRes.remoteImageAllowlist[0].senderAddress, 'news@example.test');
-
-      const vs = actions.viewState();
-      assert.deepEqual(vs.disabledAgentActions, ['mail_delete']);
-      assert.ok(!actions.viewActions().some((a) => a.name === 'mail_delete'));
 
       // 4. Draft uses selected SQLite identity for From and can be undone (discarded) cleanly
       const draft = actions.mailDraft({

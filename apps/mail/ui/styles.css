@@ -2034,15 +2034,6 @@ input[type="checkbox"]:checked {
   color: var(--color-danger);
   border-color: var(--color-danger-border);
 }
-.triage-cmd {
-  display: block;
-  margin-top: 4px;
-  padding: 4px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--surface-raised);
-  font-size: 11px;
-  overflow-x: auto;
-}
 
 /* ========== RESPONSIVE: MEDIUM (768px - 1023px) — 2-pane + collapsible rail ========== */
 @media (max-width: 1023px) and (min-width: 768px) {

@@ -90,7 +90,7 @@ test('real Chrome opaque srcdoc iframe enforces AV1 isolation and runs full Stag
   const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
   const manifest = {
     schema: 'chariox.app.v2',
-    appContractVersion: 2,
+    appContractVersion: 3,
     publisher: { id: 'com.chariox.test', keyId: 'k1' },
     ui: { entry: 'ui/index.html', windowMode: 'single', agentPane: { placement: 'floating' } },
   };
@@ -463,7 +463,7 @@ test('real Chrome automatic form capture preserves positional repeated slots and
   const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
   const manifest = {
     schema: 'chariox.app.v2',
-    appContractVersion: 2,
+    appContractVersion: 3,
     publisher: { id: 'com.chariox.test', keyId: 'k1' },
     ui: { entry: 'ui/index.html', windowMode: 'single', agentPane: { placement: 'hidden' } },
   };
@@ -794,7 +794,7 @@ test('real Chrome automatic form capture preserves cleared sole single-select (-
   const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
   const manifest = {
     schema: 'chariox.app.v2',
-    appContractVersion: 2,
+    appContractVersion: 3,
     publisher: { id: 'com.chariox.test', keyId: 'k1' },
     ui: { entry: 'ui/index.html', windowMode: 'single', agentPane: { placement: 'hidden' } },
   };
@@ -1147,7 +1147,7 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
   const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
   const manifest = {
     schema: 'chariox.app.v2',
-    appContractVersion: 2,
+    appContractVersion: 3,
     publisher: { id: 'com.chariox.test', keyId: 'k1' },
     ui: { entry: 'ui/index.html', windowMode: 'single', agentPane: { placement: 'hidden' } },
   };

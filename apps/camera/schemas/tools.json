@@ -24,7 +24,7 @@
     },
     {
       "name": "camera_status",
-      "description": "Read available cameras, current settings, active indicator, policy and gallery",
+      "description": "Read available cameras, current settings, active indicator and gallery",
       "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
     },
     {
@@ -170,18 +170,6 @@
         "additionalProperties": false,
         "properties": {
           "path": { "type": "string", "minLength": 1 }
-        }
-      }
-    },
-    {
-      "name": "camera_set_policy",
-      "description": "Update agent camera access rule (allow, ask, deny)",
-      "inputSchema": {
-        "type": "object",
-        "required": ["allow_agents"],
-        "additionalProperties": false,
-        "properties": {
-          "allow_agents": { "type": "string", "enum": ["allow", "ask", "deny"] }
         }
       }
     }

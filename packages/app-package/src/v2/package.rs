@@ -477,9 +477,7 @@ pub(super) fn read_documents(
         Some(path) => read_ui_actions(files[path.as_str()], limits)?,
         None => Vec::new(),
     };
-    if !manifest.agent_actions.is_empty() {
-        agent_actions::check_groups(&manifest.agent_actions, &declarations, &ui_actions)?;
-    }
+    agent_actions::check_groups(&manifest.agent_actions, &declarations, &ui_actions)?;
     Ok((declarations, ui_actions))
 }
 
@@ -487,7 +485,10 @@ fn check_compatibility(manifest: &ManifestV2, policy: &PolicyV2) -> Result<()> {
     if manifest.app_contract_version != APP_CONTRACT_VERSION_V2 {
         return Err(PackageError::new(
             ErrorCode::IncompatibleContract,
-            "unsupported App contract version",
+            format!(
+                "this App needs an update: it has App contract {}, Chariox runs contract {APP_CONTRACT_VERSION_V2}",
+                manifest.app_contract_version
+            ),
         ));
     }
     if !policy.resource_policies.contains(&manifest.resource_policy) {

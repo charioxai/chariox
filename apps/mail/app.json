@@ -1,7 +1,7 @@
 {
   "schema": "chariox.app.v2",
   "appId": "com.chariox.mail",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "displayName": "Mail",
   "icon": "ui/icon.svg",
   "publisher": {
@@ -9,7 +9,7 @@
     "keyId": "dev-387f43602267b693373898be0be5ec8bcecb6ab5c49eb534ee6b936ab520056c",
     "name": "Chariox"
   },
-  "appContractVersion": 2,
+  "appContractVersion": 3,
   "resourcePolicy": "chariox.app.resources.v1",
   "brokerContract": "1.2.0",
   "requiredFeatures": [
@@ -34,10 +34,10 @@
   "events": "schemas/events.json",
   "uiActions": "schemas/ui-actions.json",
   "agentActions": [
-    {"id": "read", "name": "Read mail", "does": "read", "labels": ["private"], "actions": ["mail_read", "mail_search", "mail_folders", "mail_accounts", "mail_draft_get", "mail_activity_log", "mail_rules_list", "mail_send_permission_status", "mail_sync"]},
+    {"id": "read", "name": "Read mail", "does": "read", "labels": ["private"], "actions": ["mail_read", "mail_search", "mail_folders", "mail_accounts", "mail_draft_get", "mail_activity_log", "mail_rules_list"]},
     {"id": "draft", "name": "Write drafts", "does": "change", "actions": ["mail_draft", "mail_attachment_stage", "mail_open_compose"]},
     {"id": "send", "name": "Send mail", "does": "change", "labels": ["reaches_people"], "start": "ask", "per": ["accountId"], "actions": ["mail_send", "mail_unsubscribe", "mail_outbox_reconcile"]},
-    {"id": "sort", "name": "Sort and move mail", "does": "change", "actions": ["mail_move", "mail_flag", "mail_label", "mail_archive", "mail_delete", "mail_undo", "mail_rule_save", "mail_rule_delete"]},
+    {"id": "sort", "name": "Sort and move mail", "does": "change", "actions": ["mail_sync", "mail_move", "mail_flag", "mail_label", "mail_archive", "mail_delete", "mail_undo", "mail_rule_save", "mail_rule_delete"]},
     {"id": "erase", "name": "Delete mail for good", "does": "change", "labels": ["permanent"], "actions": ["mail_delete_permanent"]},
     {"id": "accounts", "name": "Set up accounts", "does": "change", "labels": ["security"], "actions": ["mail_account_register", "mail_account_remove", "mail_connect_caldav", "mail_open_add_account", "mail_setup_discover", "mail_setup_plan", "mail_preferences"]}
   ],
@@ -69,7 +69,6 @@
     "mail_read",
     "mail_rules_list",
     "mail_search",
-    "mail_send_permission_status",
     "mail_send_preview",
     "mail_setup_discover",
     "mail_setup_plan",

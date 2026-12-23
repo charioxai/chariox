@@ -1,15 +1,12 @@
 /**
- * Chariox Mail — M5 Standing Rules Engine, Audit Activity Log & Send Permission Status
+ * Chariox Mail — M5 Standing Rules Engine & Audit Activity Log
  *
- * Covers MAIL.md §3.3 (StandingClass::SendMessage), §5, §8 (`mail/M5-RULES`, `mail/M5-SEND-PERM`)
- * and MAIL_PARITY.md AGT-03 / AGT-04:
+ * Covers MAIL.md §5, §8 (`mail/M5-RULES`) and MAIL_PARITY.md AGT-03:
  *   - Durable SQLite `mail_rules` + `mail_agent_activity` tables (node:sqlite DatabaseSync)
  *     that survive kernel restarts without losing rules, run counters, or undoable audit history.
  *   - Automatic rule evaluation when incoming `mail_received` events arrive, recording every
  *     autonomous action and its `undoToken` in `mail_agent_activity`.
  *   - Tools: `mail_rules_list`, `mail_rule_save`, `mail_rule_delete`, `mail_activity_log`.
- *   - Per-account `mail_send_permission_status` summarizing `StandingClass::SendMessage`,
- *     `/app standing grant|revoke`, vault-binding rebind invalidation, and `/sudo` (`APP-CONFIRM-01`).
  */
 
 import crypto from 'node:crypto';
@@ -17,7 +14,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const STANDING_CLASS_SEND_MESSAGE = 'send_message';
 export const MAIL_APP_ID = 'com.chariox.mail';
 
 export const RULE_ACTION_TYPES = Object.freeze([
@@ -373,153 +369,12 @@ function hydrateActivityRow(row) {
 }
 
 /**
- * Summarizes per-account `StandingClass::SendMessage` status & `/app standing` / `/sudo` policy
- * (`mail/M5-SEND-PERM`, MAIL.md §3.3 & §5).
- */
-export function evaluateAccountSendPermission({
-  account,
-  grants = [],
-  sudoActive = false,
-  nowMs = Date.now(),
-}) {
-  const accountId = account?.id || account?.accountId || '';
-  const vaultAccountLabel = account?.vaultAccountLabel || account?.vault_account_label || '';
-  const standingAccount = vaultAccountLabel || accountId;
-  const vaultBindingId = account?.vaultBindingId || account?.vault_binding_id || '';
-  const accountGrants = (Array.isArray(grants) ? grants : []).filter(
-    (g) =>
-      g &&
-      g.class === STANDING_CLASS_SEND_MESSAGE &&
-      (g.account === '*' ||
-        g.account === accountId ||
-        g.accountId === accountId ||
-        (vaultAccountLabel && (g.account === vaultAccountLabel || g.accountId === vaultAccountLabel))),
-  );
-
-  let activeGrant = null;
-  let rebindInvalidated = false;
-
-  for (const grant of accountGrants) {
-    if (grant.revoked || grant.revokedAtMs) continue;
-    if (grant.expiresAtMs && grant.expiresAtMs <= nowMs) continue;
-    if (typeof grant.maxUses === 'number' && typeof grant.useCount === 'number' && grant.useCount >= grant.maxUses) {
-      continue;
-    }
-    const grantBinding = grant.vaultBindingId || grant.vault_binding_id || '';
-    if (vaultBindingId && grantBinding && grantBinding !== vaultBindingId) {
-      // MAIL.md §3.3: vault_binding_id change automatically invalidates standing send permission
-      rebindInvalidated = true;
-      continue;
-    }
-    activeGrant = grant;
-    break;
-  }
-
-  let mode = 'confirmation_required';
-  let canSendAutonomously = false;
-  let reason = 'Agents create drafts only; mail_send requires owner app_view_confirmation card.';
-
-  if (activeGrant) {
-    mode = 'standing_granted';
-    canSendAutonomously = true;
-    reason = 'Active owner StandingClass::SendMessage grant allows autonomous sending with audit logging.';
-  } else if (sudoActive) {
-    mode = 'sudo_active';
-    canSendAutonomously = true;
-    reason = 'Live owner-approved /sudo task active (APP-CONFIRM-01); agent may send without an extra confirmation card.';
-  } else if (rebindInvalidated) {
-    mode = 'rebind_invalidated';
-    canSendAutonomously = false;
-    reason = 'Previous standing send grant was invalidated when the account Vault binding changed; owner must re-grant.';
-  }
-
-  return {
-    accountId,
-    email: account?.email || '',
-    displayName: account?.displayName || account?.email || accountId,
-    vaultBindingId: vaultBindingId || null,
-    standingClass: STANDING_CLASS_SEND_MESSAGE,
-    mode,
-    canSendAutonomously,
-    requiresConfirmationCard: !canSendAutonomously,
-    sudoActive: Boolean(sudoActive),
-    grant: activeGrant
-      ? {
-          id: activeGrant.id || null,
-          expiresAtMs: activeGrant.expiresAtMs ?? null,
-          useCount: activeGrant.useCount ?? 0,
-          maxUses: activeGrant.maxUses ?? null,
-        }
-      : null,
-    reason,
-    commands: {
-      grant: `/app standing grant ${MAIL_APP_ID} ${STANDING_CLASS_SEND_MESSAGE} --account ${standingAccount}`,
-      revoke: `/app standing revoke ${MAIL_APP_ID} ${STANDING_CLASS_SEND_MESSAGE} --account ${standingAccount}`,
-      list: `/app standing list ${MAIL_APP_ID}`,
-      sudo: '/sudo',
-    },
-  };
-}
-
-/**
- * Tool helper `mail_send_permission_status`: summarizes per-account autonomous send permission.
- */
-export function mail_send_permission_status({
-  accounts = [],
-  grants = null,
-  standingGrants = null,
-  sudoActive = null,
-  inLiveSudo = null,
-  accountId = null,
-  nowMs = Date.now(),
-} = {}) {
-  const grantDataAvailable = Array.isArray(grants) || Array.isArray(standingGrants);
-  const effectiveGrants = Array.isArray(grants) ? grants : (Array.isArray(standingGrants) ? standingGrants : []);
-  const effectiveSudo = Boolean(sudoActive ?? inLiveSudo ?? false);
-  const filtered = accountId
-    ? accounts.filter(
-        (a) =>
-          (a.id || a.accountId) === accountId ||
-          (a.vaultAccountLabel || a.vault_account_label) === accountId,
-      )
-    : accounts;
-  const statuses = filtered.map((account) => {
-    const evaluated = evaluateAccountSendPermission({
-      account,
-      grants: effectiveGrants,
-      sudoActive: effectiveSudo,
-      nowMs,
-    });
-    if (!grantDataAvailable && !effectiveSudo) {
-      return {
-        ...evaluated,
-        grantDataAvailable: false,
-        mode: 'kernel_managed_unknown',
-        canSendAutonomously: null,
-        reason: 'Live kernel standing grants are not exposed to the Mail view; run /app standing list to inspect active grants.',
-      };
-    }
-    return { ...evaluated, grantDataAvailable: true };
-  });
-  return {
-    authority: 'advisory_summary',
-    enforcedBy: 'kernel',
-    grantDataAvailable,
-    standingClass: STANDING_CLASS_SEND_MESSAGE,
-    sudoActive: effectiveSudo,
-    accounts: statuses,
-    ...(statuses.length === 1 ? { mode: statuses[0].mode, canSendAutonomously: statuses[0].canSendAutonomously } : {}),
-  };
-}
-
-/**
  * Durable Standing Rules & Agent Activity Engine backed by SQLite (`node:sqlite`).
  */
 export function createStandingRulesEngine({
   db,
   dbPath = null,
   executors = {},
-  listAccounts = null,
   now = () => Date.now(),
 } = {}) {
   const ownedDb = !db;
@@ -939,11 +794,6 @@ export function createStandingRulesEngine({
     mail_rule_save,
     mail_rule_delete,
     mail_activity_log,
-    mail_send_permission_status: (input = {}) =>
-      mail_send_permission_status({
-        ...input,
-        accounts: input.accounts ?? (typeof listAccounts === 'function' ? listAccounts() : []),
-      }),
     recordActivity,
     markActivityUndone,
     undoActivity,

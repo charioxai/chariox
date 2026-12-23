@@ -28,8 +28,7 @@ export const shellUiDeclarations = [
         "app"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "app.open_installed",
@@ -52,8 +51,7 @@ export const shellUiDeclarations = [
         "app"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.open",
@@ -99,8 +97,7 @@ export const shellUiDeclarations = [
         ]
       },
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.star",
@@ -127,8 +124,7 @@ export const shellUiDeclarations = [
         "starred"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "project.open",
@@ -151,8 +147,7 @@ export const shellUiDeclarations = [
         "project"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "project.pin",
@@ -179,8 +174,7 @@ export const shellUiDeclarations = [
         "pinned"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.focus",
@@ -198,8 +192,7 @@ export const shellUiDeclarations = [
         "window"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.close",
@@ -220,8 +213,7 @@ export const shellUiDeclarations = [
         "window"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.minimize",
@@ -239,8 +231,7 @@ export const shellUiDeclarations = [
         "window"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.maximize",
@@ -258,8 +249,7 @@ export const shellUiDeclarations = [
         "window"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.move",
@@ -285,8 +275,7 @@ export const shellUiDeclarations = [
         "direction"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "desk.switch",
@@ -304,8 +293,7 @@ export const shellUiDeclarations = [
         "desk"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "desk.add",
@@ -315,8 +303,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "dock.keep",
@@ -345,8 +332,7 @@ export const shellUiDeclarations = [
         "app"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "dock.remove",
@@ -375,8 +361,7 @@ export const shellUiDeclarations = [
         "app"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "dock.hide",
@@ -392,8 +377,7 @@ export const shellUiDeclarations = [
         "hidden"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.open",
@@ -409,8 +393,7 @@ export const shellUiDeclarations = [
         "open"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.pin",
@@ -426,8 +409,7 @@ export const shellUiDeclarations = [
         "pinned"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.width",
@@ -447,8 +429,7 @@ export const shellUiDeclarations = [
         "width"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.filter",
@@ -498,8 +479,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.search",
@@ -516,8 +496,7 @@ export const shellUiDeclarations = [
         "query"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.focus_previous",
@@ -527,8 +506,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.focus_next",
@@ -538,8 +516,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.float",
@@ -560,8 +537,7 @@ export const shellUiDeclarations = [
         "floating"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.float_move",
@@ -588,8 +564,7 @@ export const shellUiDeclarations = [
         "direction"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.float_resize",
@@ -616,8 +591,7 @@ export const shellUiDeclarations = [
         "change"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.previous",
@@ -633,8 +607,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.next",
@@ -650,8 +623,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.close",
@@ -672,8 +644,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.to_previous_window",
@@ -689,8 +660,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.to_next_window",
@@ -706,8 +676,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.detach",
@@ -723,8 +692,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "desk.previous",
@@ -734,8 +702,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "desk.next",
@@ -745,8 +712,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "desk.overview",
@@ -756,8 +722,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "desk.remove",
@@ -775,8 +740,7 @@ export const shellUiDeclarations = [
         "desk"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.view_previous",
@@ -792,8 +756,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.view_next",
@@ -809,8 +772,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.view_close",
@@ -826,8 +788,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.views_arrange",
@@ -843,8 +804,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.views_fullscreen",
@@ -860,8 +820,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.pane_previous",
@@ -871,8 +830,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.pane_next",
@@ -882,8 +840,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.pane_above",
@@ -893,8 +850,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.pane_below",
@@ -904,8 +860,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.column_width",
@@ -915,8 +870,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.column_left",
@@ -926,8 +880,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.column_right",
@@ -937,8 +890,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.stack_left",
@@ -948,8 +900,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.stack_right",
@@ -959,8 +910,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.pane_hide",
@@ -970,8 +920,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.agent_new",
@@ -981,8 +930,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.overview",
@@ -992,8 +940,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.panes_fullscreen",
@@ -1003,8 +950,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.rename",
@@ -1033,8 +979,7 @@ export const shellUiDeclarations = [
         "name"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.open",
@@ -1062,8 +1007,7 @@ export const shellUiDeclarations = [
         "workflow"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.new",
@@ -1073,8 +1017,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "environment.open",
@@ -1097,8 +1040,7 @@ export const shellUiDeclarations = [
         "project"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "bar.fixed",
@@ -1114,8 +1056,7 @@ export const shellUiDeclarations = [
         "fixed"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "headers.show",
@@ -1131,8 +1072,7 @@ export const shellUiDeclarations = [
         "shown"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "shortcuts.open",
@@ -1147,8 +1087,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "settings.open",
@@ -1187,8 +1126,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "dock.reorder",
@@ -1223,8 +1161,7 @@ export const shellUiDeclarations = [
         "index"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.group",
@@ -1246,8 +1183,7 @@ export const shellUiDeclarations = [
         "group"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "dock.show",
@@ -1261,8 +1197,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.popout",
@@ -1278,8 +1213,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.arrange_tabs",
@@ -1327,8 +1261,7 @@ export const shellUiDeclarations = [
         "preset"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.select",
@@ -1351,8 +1284,7 @@ export const shellUiDeclarations = [
         "tab"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.new",
@@ -1362,8 +1294,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "shell.fullscreen",
@@ -1377,8 +1308,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "shell.reload",
@@ -1388,8 +1318,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "shortcuts.rebind",
@@ -1413,8 +1342,7 @@ export const shellUiDeclarations = [
         "binding"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notice.dismiss",
@@ -1424,8 +1352,7 @@ export const shellUiDeclarations = [
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notice.download",
@@ -1445,8 +1372,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "owner_view.end",
@@ -1467,8 +1393,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.hidden",
@@ -1484,8 +1409,7 @@ export const shellUiDeclarations = [
         "open"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.panel",
@@ -1504,8 +1428,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.view_select",
@@ -1528,8 +1451,7 @@ export const shellUiDeclarations = [
         "view"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.view_open",
@@ -1560,8 +1482,7 @@ export const shellUiDeclarations = [
         "view"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.view_remove",
@@ -1592,8 +1513,7 @@ export const shellUiDeclarations = [
         "view"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.app_open",
@@ -1622,8 +1542,7 @@ export const shellUiDeclarations = [
         "app"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.agent_select",
@@ -1656,8 +1575,7 @@ export const shellUiDeclarations = [
         "agent"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.agent_hide",
@@ -1690,8 +1608,7 @@ export const shellUiDeclarations = [
         "hidden"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.carry",
@@ -1720,8 +1637,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.setup_step",
@@ -1746,8 +1662,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.terminal",
@@ -1782,8 +1697,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.retry",
@@ -1799,8 +1713,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.scroll",
@@ -1825,8 +1738,7 @@ export const shellUiDeclarations = [
         "to"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.continue",
@@ -1842,8 +1754,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.plan",
@@ -1869,8 +1780,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.queue",
@@ -1919,8 +1829,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.trigger",
@@ -1958,8 +1867,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.job",
@@ -2002,8 +1910,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.run_action",
@@ -2060,8 +1967,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.reparent",
@@ -2095,8 +2001,7 @@ export const shellUiDeclarations = [
         "agent"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.sub_agents",
@@ -2115,8 +2020,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.wait_cancel",
@@ -2153,8 +2057,7 @@ export const shellUiDeclarations = [
         "room"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.offer",
@@ -2184,8 +2087,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "pane.disclosure",
@@ -2216,8 +2118,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "pane.copy",
@@ -2237,8 +2138,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "pane.image_preview",
@@ -2270,8 +2170,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.choose_room",
@@ -2300,8 +2199,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.select",
@@ -2324,8 +2222,7 @@ export const shellUiDeclarations = [
         "workflow"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.surface",
@@ -2352,8 +2249,7 @@ export const shellUiDeclarations = [
         "surface"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.logs",
@@ -2372,8 +2268,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.inspect",
@@ -2415,8 +2310,7 @@ export const shellUiDeclarations = [
         "target"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.run",
@@ -2462,8 +2356,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.configure",
@@ -2486,8 +2379,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.responsible",
@@ -2542,8 +2434,7 @@ export const shellUiDeclarations = [
         "target"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.node",
@@ -2601,8 +2492,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.node_steer",
@@ -2638,8 +2528,7 @@ export const shellUiDeclarations = [
         "node"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.edge",
@@ -2706,8 +2595,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.endpoint",
@@ -2753,8 +2641,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.queue",
@@ -2800,8 +2687,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.schema",
@@ -2860,8 +2746,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.schedule",
@@ -2982,8 +2867,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.publication",
@@ -3077,8 +2961,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.notification",
@@ -3142,8 +3025,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.code",
@@ -3170,8 +3052,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "kernel.select",
@@ -3194,8 +3075,7 @@ export const shellUiDeclarations = [
         "machine"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "kernel.offload_retry",
@@ -3220,8 +3100,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "machine.view",
@@ -3257,8 +3136,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "settings.theme",
@@ -3284,8 +3162,7 @@ export const shellUiDeclarations = [
         "theme"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "settings.add_machine",
@@ -3306,8 +3183,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "dictation.configure",
@@ -3343,8 +3219,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notifications.view",
@@ -3369,8 +3244,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notifications.card",
@@ -3418,8 +3292,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notifications.subscription",
@@ -3473,8 +3346,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notifications.source",
@@ -3528,8 +3400,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notifications.subscribe_source",
@@ -3564,8 +3435,7 @@ export const shellUiDeclarations = [
         "source"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "extensions.open_app",
@@ -3588,8 +3458,7 @@ export const shellUiDeclarations = [
         "app"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "skills.view",
@@ -3625,8 +3494,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "provider.usage",
@@ -3645,8 +3513,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "developer.inspector",
@@ -3673,8 +3540,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "developer.link_carrier",
@@ -3700,8 +3566,7 @@ export const shellUiDeclarations = [
         "mode"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.machine",
@@ -3724,8 +3589,7 @@ export const shellUiDeclarations = [
         "machine"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.view",
@@ -3756,8 +3620,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.navigate",
@@ -3787,8 +3650,7 @@ export const shellUiDeclarations = [
         "path"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.tab",
@@ -3819,8 +3681,7 @@ export const shellUiDeclarations = [
         "path"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.entry",
@@ -3865,8 +3726,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.conflict",
@@ -3896,8 +3756,7 @@ export const shellUiDeclarations = [
         "choice"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.transfers",
@@ -3929,8 +3788,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.viewer",
@@ -3960,8 +3818,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "environment.machine",
@@ -3984,8 +3841,7 @@ export const shellUiDeclarations = [
         "machine"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "environment.operation",
@@ -4013,8 +3869,7 @@ export const shellUiDeclarations = [
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "vault.machine",
@@ -4037,8 +3892,7 @@ export const shellUiDeclarations = [
         "machine"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "pane.find",
@@ -4067,8 +3921,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.tab_open",
@@ -4089,8 +3942,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.tab_show",
@@ -4121,8 +3973,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.tab_focus",
@@ -4148,8 +3999,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.tab_close",
@@ -4175,8 +4025,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.navigate",
@@ -4204,8 +4053,7 @@ export const shellUiDeclarations = [
         "url"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.back",
@@ -4221,8 +4069,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.forward",
@@ -4238,8 +4085,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.reload",
@@ -4255,8 +4101,7 @@ export const shellUiDeclarations = [
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.view",
@@ -4281,8 +4126,7 @@ export const shellUiDeclarations = [
         "mode"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   }
 ] as const
 

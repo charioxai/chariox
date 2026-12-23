@@ -8,8 +8,6 @@ import { MailActions } from '../runtime/actions.mjs';
 import { MailSyncEngine } from '../runtime/sync-engine.mjs';
 import {
   createStandingRulesEngine,
-  evaluateAccountSendPermission,
-  mail_send_permission_status,
   normalizeStandingRuleInput,
 } from '../runtime/standing-rules.mjs';
 import { createTriageDrawerView, describeRuleMatch, renderTriageDrawerHtml } from '../ui/components/triage-drawer.mjs';
@@ -63,7 +61,6 @@ describe('M5 Standing Rules schema parity, sync-engine idempotency, real Undo & 
       const actions = new MailActions({ db });
       const rulesEngine = createStandingRulesEngine({
         db: db.db,
-        listAccounts: () => db.listAccounts(),
         executors: {
           mail_label: (inp) => actions.mailLabel(inp),
           mail_move: (inp) => actions.mailMove(inp),
@@ -238,54 +235,6 @@ describe('M5 Standing Rules schema parity, sync-engine idempotency, real Undo & 
     }
   });
 
-  it('evaluates advisory send permission with wildcard grant, rebind invalidation, and omitted accountId', () => {
-    const accounts = [
-      { id: 'acc-1', email: 'a@test', vaultBindingId: 'vb-1' },
-      { id: 'acc-2', email: 'b@test', vaultBindingId: 'vb-2' },
-    ];
-    const wildcard = mail_send_permission_status({
-      accounts,
-      standingGrants: [{ id: 'st-1', class: 'send_message', account: '*' }],
-    });
-    assert.equal(wildcard.authority, 'advisory_summary');
-    assert.equal(wildcard.enforcedBy, 'kernel');
-    assert.equal(wildcard.accounts.length, 2);
-    assert.ok(wildcard.accounts.every((a) => a.mode === 'standing_granted' && a.canSendAutonomously));
-
-    const rebound = evaluateAccountSendPermission({
-      account: { id: 'acc-1', email: 'a@test', vaultBindingId: 'vb-new' },
-      grants: [{ id: 'st-old', class: 'send_message', account: 'acc-1', vaultBindingId: 'vb-old' }],
-    });
-    assert.equal(rebound.mode, 'rebind_invalidated');
-    assert.equal(rebound.canSendAutonomously, false);
-  });
-
-  it('row 1327: standing send_message grant keyed on vaultAccountLabel matches UI-registered accounts', () => {
-    const account = {
-      id: 'acc-alice-example-com',
-      email: 'alice@example.com',
-      vaultAccountLabel: 'alice',
-      vaultBindingId: 'vb-alice',
-    };
-    const granted = evaluateAccountSendPermission({
-      account,
-      grants: [{ id: 'st-alice', class: 'send_message', account: 'alice', vaultBindingId: 'vb-alice' }],
-    });
-    assert.equal(granted.mode, 'standing_granted');
-    assert.equal(granted.canSendAutonomously, true);
-    assert.equal(granted.requiresConfirmationCard, false);
-    assert.match(granted.commands.grant, /--account alice$/);
-    assert.match(granted.commands.revoke, /--account alice$/);
-
-    const status = mail_send_permission_status({
-      accounts: [account],
-      accountId: 'alice',
-      standingGrants: [{ id: 'st-alice', class: 'send_message', account: 'alice', vaultBindingId: 'vb-alice' }],
-    });
-    assert.equal(status.accounts.length, 1);
-    assert.equal(status.canSendAutonomously, true);
-  });
-
   it('triage drawer sends strict schema-compliant payloads on Toggle, Delete, Refresh, and honors undone=false', async () => {
     const calls = [];
     const toasts = [];
@@ -312,7 +261,6 @@ describe('M5 Standing Rules schema parity, sync-engine idempotency, real Undo & 
           };
         }
         if (method === 'mail_activity_log') return { entries: [{ id: 'a1', undoToken: 'tok-missing' }] };
-        if (method === 'mail_send_permission_status') return { accounts: [{ accountId: 'acc-1', mode: 'confirmation_required' }] };
         if (method === 'mail_rule_save') return { rule: { ...input } };
         if (method === 'mail_rule_delete') return { deleted: true, ruleId: input.ruleId };
         if (method === 'mail_undo') return { undone: false };
@@ -347,7 +295,6 @@ describe('M5 Standing Rules schema parity, sync-engine idempotency, real Undo & 
     assert.equal(describeRuleMatch({ hasAttachments: false }), 'No attachments');
     assert.equal(describeRuleMatch({ matchAll: true }), 'All incoming messages');
 
-    // When backend supplies no live kernel grant data, drawer shows Managed by kernel (not Drafts only)
     const dir = makeTempDir('chariox-mail-m5-perm-');
     try {
       const db = new MailDatabase(dir);
@@ -361,24 +308,7 @@ describe('M5 Standing Rules schema parity, sync-engine idempotency, real Undo & 
         imap: { host: 'imap.t', port: 993, tls: true, starttls: false },
         smtp: { host: 'smtp.t', port: 465, tls: true, starttls: false },
       });
-      const eng = createStandingRulesEngine({ db: db.db, listAccounts: () => db.listAccounts() });
-      const unknownStatus = eng.mail_send_permission_status({});
-      assert.equal(unknownStatus.grantDataAvailable, false);
-      assert.equal(unknownStatus.accounts[0].mode, 'kernel_managed_unknown');
-      const drawerNoGrants = createTriageDrawerView({
-        callBackend: async (m) => {
-          if (m === 'mail_rules_list') return { rules: [] };
-          if (m === 'mail_activity_log') return { entries: [] };
-          if (m === 'mail_send_permission_status') return unknownStatus;
-          return {};
-        },
-      });
-      await drawerNoGrants.refresh();
-      const html = renderTriageDrawerHtml(drawerNoGrants.getModel());
-      assert.match(html, /Managed by kernel/);
-      assert.match(html, /\/app standing list com\.chariox\.mail/);
-      assert.ok(!html.includes('Drafts only'), 'must not claim Drafts only when live grant data is unavailable');
-
+      const eng = createStandingRulesEngine({ db: db.db });
       // Updating an agent-created rule without createdBy preserves createdBy='agent'
       const created = eng.mail_rule_save({
         id: 'r-agent',

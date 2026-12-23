@@ -3927,15 +3927,19 @@ Workflow trigger and deployment direction:
 - protocol 1012 / relay peer 449: `AppConfirmationFrame.input`, the exact input
   the kernel runs when the person confirms (sorted pretty JSON, cut with a "N more bytes" note
   past 4096 bytes), written by the kernel and required in every `app_confirmation`.
-- protocol 1011 / relay peer 448: standing permissions and a backend preview. `GrantAppStanding
-  {installation_id, account, repo, class: merge|close|delete_branch|review, expires_at_ms?}`, `RevokeAppStanding
-  {installation_id, standing_id}` and `ListAppStanding {installation_id}` answer `AppStanding {installation_id,
-  standing: [{standing_id, account, repo, class, created_at_ms, expires_at_ms?, uses, last_used_ms?}]}`; only the
-  owner can, the account must be bound and the installation must declare an action of that class
-  (`standing: {class, repo, account}` in `schemas/ui-actions.json`). `AppInstallationSummary.standing_permissions` counts
-  them (absent when none). `app_confirmation.preview` (`[{label, value}]`, 1 to 12 rows of plain text) carries the
-  rows a backend-served App answered when no App Tab shows the preview; the card then has no `view`. A direct tool
-  call of an action that needs approval or confirmation is refused with `USE_APP_VIEW_INVOKE`.
+- protocol 1063 / relay peer 477: what agents may do in an App, one switch per group of its actions.
+  `ListAppAgentRules {installation_id}` and `SetAppAgentRule {installation_id, change: {switch: {group, value:
+  allow|ask|off}} | {end_exception: {exception_id}}}` answer `AppAgentRules {installation_id, groups: [{id, name, does:
+  read|change, labels?, start, value}], exceptions: [{exception_id, group, agent_id, agent_name, scope?, created_at_ms,
+  uses, last_used_ms?}]}`. Only the owner reads them; an agent's own request may make a switch stricter and nothing else
+  (`person_only`). `AppInstallationSummary.agent_groups` carries the same groups (absent when the App says nothing).
+  `app_confirmation` gains the required `group_name` and the optional `labels`
+  (`private|reaches_people|spends|permanent|security`), and its card has three answers: `confirm`, `always` and
+  `cancel`. An action the person turned off answers `TURNED_OFF`. `GrantAppStanding`, `RevokeAppStanding`,
+  `ListAppStanding`, `standing_permissions`, `AppViewAction.effect` and the camera's `policy` with `set_policy` are gone:
+  the camera's commands follow the switches of the Camera App.
+- protocol 1011 / relay peer 448: `app_confirmation.preview` (`[{label, value}]`, 1 to 12 rows of plain text) carries the
+  rows a backend-served App answered.
 - protocol 1012: sign in to a provider from a Vault entry. `SendProviderLoginVaultEntry {login_id, credential_id}`
   answers `ProviderLoginVaultEntrySent {login_id}`. The login must be a running terminal API-key login
   (`opencode_go_api_key`, `opencode_zen_api_key`); the kernel waits for the provider's "Enter your API key" prompt,
@@ -8846,31 +8850,23 @@ base64 text before it reads the reply, except that a web viewer hands the deflat
 slice that is not canonical base64 on its own stays text in the header. This removes the 33 % base64 expansion of every mirror
 packet (a GitHub first paint's reset: 123 KB to about 93 KB) and of the page picture the viewer's view cache takes.
 
-### APP-CONFIRM-01: person-confirmed App actions — local 1008 / relay peer 447
+### APP-CONFIRM-01: the card for an App action — local 1063 / relay peer 477
 
-A signed `schemas/ui-actions.json` action may have `effect: "person_confirmed"` with a
-`confirmationView` (the name of the compact view the App registers with
-`chariox.view.confirmation`); every other effect refuses the field. The kernel runs such an action only after
-the person confirms the exact input on one card. The card is an agent interaction (`app-confirm-*`, kind
-`choice`, `Confirm` / `Cancel`, 300 s, default `cancel`) with two additions a client reads:
+An agent's call of an App action whose group stands on Ask runs only after the person answers one card. The card is an
+agent interaction (`app-confirm-*`, kind `choice`, 300 s, default `cancel`) with the choices `confirm` (this call),
+`always` (this call, and an exception for this agent and group) and `cancel`. A client reads:
 
-- `app_confirmation`: `{installation_id, app_id, app_name, publisher_id, publisher_name, action_name, input}`,
-  written by the kernel from the verified release and the call (all seven present, none other). A client
-  frames the preview with the six words and never with text the App supplied. `input` is the exact input the
-  kernel runs on Confirm, formatted once by the kernel: sorted-key pretty JSON, secret-shaped values and
-  secret-named fields masked as `[redacted:<kind>]`, and cut at 4096 bytes with a final `… N more bytes` line.
-  A client shows it beside the App's preview and never rebuilds it.
-- `app_confirmation.preview`: for an App whose backend serves its view and so has no Tab, the rows its
-  backend answered (`[{label, value}]`, at most 12, plain text); the card then carries no `view`, and a client
-  that shows the rows offers Confirm.
-- `view.browser_region`: the App's own preview, found by the browser host (not the App or the agent) in the
-  App's Tab, shown through the existing protected card region. A client that cannot show it offers no
-  Confirm; the card's `message` repeats `input` for clients that read text.
+- `app_confirmation`: `{installation_id, app_id, app_name, publisher_id, publisher_name, action_name, group_name, input}`
+  and, when the release states any, `labels`, written by the kernel from the verified release and the call. A client
+  puts the labels into its own fixed words (`docs/runtime-card-types.json`, `fact_*`). `input` is the exact input the
+  kernel runs, formatted once by the kernel: sorted-key pretty JSON, secret-shaped values and secret-named fields masked
+  as `[redacted:<kind>]`, and cut at 4096 bytes with a final `… N more bytes` line. A client never rebuilds it.
+- `app_confirmation.preview`: the rows the App's backend answered for this input (`[{label, value}]`, at most 12, plain
+  text). Without them a client shows `input`.
 
-Only the person answers: no agent holder or owner agent, `/sudo`, session approval or earlier answer stands
-in for it. `AppViewAction.effect` in a catalog may be `person_confirmed`, with `confirmationView`. Relay peer
-447 forwards `app_confirmation` with its interaction. Focused check: `cargo test -p chariox-kernel --lib --
-view_agent protocol_shapes::app_confirmation user_only`. Contracts: `docs/APPS_V2_CONTRACTS.md`.
+Only the person answers: no agent holder or owner agent, session approval or earlier answer to another question stands in
+for it. A live `/sudo` task raises no card. Focused check: `cargo test -p chariox-kernel --lib -- view_agent
+protocol_shapes::app_confirmation protocol_shapes::app_agent_rules`. Contracts: `docs/APPS_V2_CONTRACTS.md`.
 
 ### MP-08 / MP-09 / MP-10 / MP-11: Files on the owner's machines — local 1005 / relay peer 444
 

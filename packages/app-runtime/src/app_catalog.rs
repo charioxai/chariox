@@ -91,6 +91,7 @@ pub struct AppCatalog {
     tools: BTreeMap<String, CompiledTool>,
     clipboard_write: bool,
     ui_actions: Vec<chariox_app_package::v2::UiActionDeclaration>,
+    agent_actions: Vec<chariox_app_package::v2::AgentActionGroup>,
 }
 
 impl AppCatalog {
@@ -176,6 +177,7 @@ impl AppCatalog {
             release: candidate.release_metadata().clone(),
             tools,
             ui_actions: package.ui_actions(),
+            agent_actions: package.agent_actions(),
             clipboard_write: package
                 .manifest()
                 .capabilities
@@ -212,6 +214,19 @@ impl AppCatalog {
     /// Signed declarations; invocation still requires the agent's current grant.
     pub fn ui_actions(&self) -> &[chariox_app_package::v2::UiActionDeclaration] {
         &self.ui_actions
+    }
+
+    /// The name a person knows the App by.
+    pub fn app_name(&self) -> &str {
+        self.release
+            .display_name
+            .as_deref()
+            .unwrap_or(&self.release.app_id)
+    }
+
+    /// What the App says its actions do, in the developer's order.
+    pub fn agent_actions(&self) -> &[chariox_app_package::v2::AgentActionGroup] {
+        &self.agent_actions
     }
 
     pub fn installation_id(&self) -> &str {

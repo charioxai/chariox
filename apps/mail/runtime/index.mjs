@@ -57,7 +57,6 @@ actions = new MailActions({
 
 rules = createStandingRulesEngine({
   db: db.db,
-  listAccounts: () => db.listAccounts(),
   executors: {
     mail_label: (input) => actions.mailLabel(input),
     mail_move: (input) => actions.mailMove(input),
@@ -117,7 +116,6 @@ export default {
     mail_rule_save: (input) => rules.mail_rule_save(input),
     mail_rule_delete: (input) => rules.mail_rule_delete(input),
     mail_activity_log: (input) => rules.mail_activity_log(input),
-    mail_send_permission_status: (input) => rules.mail_send_permission_status(input),
   },
   events: {},
   lifecycle: {

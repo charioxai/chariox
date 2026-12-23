@@ -529,7 +529,7 @@ fn node_v2_upload_is_refused_when_node_runtime_is_unavailable() {
         "appId": "com.example.node.unavailable",
         "version": "1.0.0",
         "publisher": { "id": "com.example", "keyId": "developer-1", "name": "Developer" },
-        "appContractVersion": 2,
+        "appContractVersion": 3,
         "resourcePolicy": "chariox.app.resources.v1",
         "brokerContract": "1.0.0",
         "requiredFeatures": ["node-v8"],

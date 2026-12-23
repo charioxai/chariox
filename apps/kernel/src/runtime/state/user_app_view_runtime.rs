@@ -191,7 +191,7 @@ impl KernelRuntimeState {
                     crate::runtime::client_app_view_handoff::UnkeyedCallGuard,
                 > = None;
                 // Bypass durable receipt persistence ONLY for tools verified as BOTH
-                // `idempotentTools` AND `UiActionEffect::Read` in the signed release (never for
+                // `idempotentTools` AND part of a group that only reads in the signed release (never for
                 // idempotent writes). Validate operation/scope bounds identically, then route
                 // verified pure reads through `admit_unkeyed_call` so `PreparingUpdate` barriers
                 // still drain and fence them cleanly.

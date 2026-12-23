@@ -192,6 +192,21 @@ impl AuthoritySet {
         Self(atoms)
     }
 
+    /// An update that adds a label to a group (its actions now spend, reach people) asks the
+    /// person again, also when another group of the App already had that label.
+    pub fn with_agent_actions(
+        mut self,
+        groups: &[chariox_app_package::v2::AgentActionGroup],
+    ) -> Self {
+        self.0.extend(groups.iter().flat_map(|group| {
+            group
+                .labels
+                .iter()
+                .map(|label| format!("agent-actions:{}:{}", group.id, label.word()))
+        }));
+        self
+    }
+
     pub fn atoms(&self) -> impl Iterator<Item = &str> {
         self.0.iter().map(String::as_str)
     }

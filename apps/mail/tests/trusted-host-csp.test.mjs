@@ -106,7 +106,7 @@ test('row 1051: packed Mail view renders in the trusted App host with 0 console/
   const packed = await packView(
     {
       schema: 'chariox.app.v2',
-      appContractVersion: 2,
+      appContractVersion: 3,
       publisher: { id: 'com.chariox', keyId: 'builtin-1' },
       ui: { entry: 'ui/index.html' },
     },
@@ -218,7 +218,6 @@ const view = mountAppView(document.getElementById('mount'), {
     if (method === 'mail_read') return { threadId: msg.threadId, messages: [msg] };
     if (method === 'mail_activity_log') return { entries: [] };
     if (method === 'mail_rules_list') return { rules: [] };
-    if (method === 'mail_send_permission_status') return { accounts: [] };
     return { ok: true };
   },
 });

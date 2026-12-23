@@ -16,7 +16,7 @@ type Request = Record<string, Record<string, unknown> | undefined>
 async function fakeKernel() {
   const { packView } = await import(packModule) as { packView: (...args: unknown[]) => Promise<{ bundle: { files: { body_base64: string }[]; manifest: string; inventory: string; signature: unknown }; trust: unknown }> }
   const key = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"])
-  const packed = await packView({ schema: "chariox.app.v2", appContractVersion: 2, publisher: { id: "com.example", keyId: "test" }, ui: { entry: "ui/index.html" } },
+  const packed = await packView({ schema: "chariox.app.v2", appContractVersion: 3, publisher: { id: "com.example", keyId: "test" }, ui: { entry: "ui/index.html" } },
     { schema: "chariox.app-view-source.v1", rootId: "root", script: "", style: "" }, key)
   const bytes = unbase64(packed.bundle.files[0]!.body_base64)
   const delivery = { view_id: "client-app-" + "a".repeat(32), installation_id: "installed", generation: "1", package_digest: "sha256:" + "1".repeat(64),

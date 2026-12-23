@@ -2,8 +2,8 @@ use std::{collections::BTreeMap, io::Read};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chariox_app_package::{
-    inspect_untrusted, pack, verify, AgentPanel, ErrorCode, Limits, Manifest, PanelPlacement,
-    TrustedPublisher, VerificationPolicy,
+    inspect_untrusted, pack, verify, verify_app, AgentPanel, ErrorCode, Limits, Manifest,
+    PanelPlacement, TrustedPublisher, VerificationPolicy, VerifiedApp,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
@@ -200,6 +200,21 @@ fn reproducible_signed_package_round_trip_and_independent_fixture() {
         standard_files.insert(path, data);
     }
     assert_eq!(standard_files.len(), files().len() + 3);
+}
+
+#[test]
+fn row_1769_an_older_app_has_one_group_for_everything_it_does() {
+    let bytes = valid_package();
+    let app = verify_app(&bytes, &policy()).unwrap();
+    let groups = app.agent_actions();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "Everything this App does");
+    assert_eq!(groups[0].actions, ["create_todo"]);
+    assert!(
+        !groups[0].asks_at_first(),
+        "it runs as before until the person says otherwise"
+    );
+    assert_eq!(verify(&bytes, &policy()).unwrap().agent_actions(), groups);
 }
 
 #[test]

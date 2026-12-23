@@ -1,24 +1,12 @@
-//! Desktop-path `confirmationView` protected-action routing (no Chromium App Tab required).
+//! The card for an App's action the person is asked about: what it says, its choices, and the
+//! App's preview rows (`confirmationView` answers `{ "rows": [{ "label", "value" }] }`).
 //!
-//! Validates and formats backend `confirmationView` tool output (`{ "rows": [{ "label", "value" }] }`)
-//! into kernel-owned `app-confirm-*` trusted Desktop chrome `RuntimeInteraction` cards
-//! (`AppConfirmationFrame` with `preview: Some(rows)` and `view: None`).
-//!
-//! Preserves:
-//! - `USE_APP_VIEW_INVOKE` refusal when a protected (`approval` / `person_confirmed`) action is
-//!   invoked directly through a raw backend tool call instead of the App view invoke gate.
-//! - Standing grant and active `/sudo` task authorization bypasses.
-//! - Generation fencing (`APP_VIEW_STALE`) before raising and when resolving the confirmation card.
-//! - Strict preview bounds (1..=12 rows, label <= 48 chars, value <= 400 chars, plain non-control
-//!   text, exact `{ "rows": [...] }` shape) and dual redaction (pattern secret redaction + active
-//!   AV6 Vault value scrubbing) on both preview rows and formatted input.
-//! - User-terminal denial, expiration, and cancellation outcomes (`confirmation_declined`,
-//!   `confirmation_expired`, `confirmation_canceled`) so retries never silently re-dispatch.
+//! Preview bounds: 1..=12 rows, label <= 48 chars, value <= 400 chars, plain text without control
+//! characters, exactly `{ "rows": [...] }`. Values filled from the Vault are masked in the rows
+//! and in the input the card shows.
 
 use std::collections::BTreeMap;
 
-use chariox_app_package::v2::{UiActionDeclaration, UiActionEffect};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::local::{AppConfirmationFrame, AppConfirmationPreviewRow};
@@ -28,8 +16,10 @@ use crate::session::{
     RuntimeInteractionKind, RuntimeInteractionLevel,
 };
 
-/// Choice IDs emitted on kernel-owned `app-confirm-*` Desktop chrome cards.
+/// The answers of the card, on every client.
 pub const CONFIRM_CHOICE_ID: &str = "confirm";
+/// Yes, and no card for this agent the next time.
+pub const ALWAYS_CHOICE_ID: &str = "always";
 pub const CANCEL_CHOICE_ID: &str = "cancel";
 
 const APP_VIEW_CONFIRMATION_CARD_TYPE: &str = "app_view_confirmation";
@@ -55,147 +45,14 @@ pub const PREVIEW_MAX_VALUE_CHARS: usize = 400;
 /// Maximum UTF-8 bytes of pretty-printed input included in `AppConfirmationFrame::input`.
 pub const INPUT_MAX_BYTES: usize = 4096;
 
-/// Typed errors returned by the Desktop confirmation gate and card builder.
+/// A preview outside the bounds of a card.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum DesktopConfirmationError {
-    #[error("USE_APP_VIEW_INVOKE: protected action '{action}' must run through the App view invoke gate")]
-    UseAppViewInvoke { action: String },
-    #[error("confirmation_unavailable: {0}")]
-    ConfirmationUnavailable(String),
-    #[error("view_error: {0}")]
-    InvalidPreview(String),
-    #[error("APP_VIEW_STALE: confirmation bound to generation {expected_generation}, but active generation is {active_generation}")]
-    StaleGeneration {
-        expected_generation: u64,
-        active_generation: u64,
-    },
-    #[error("confirmation_declined: the owner declined the confirmation card")]
-    Declined,
-    #[error("confirmation_expired: the confirmation card timed out before the owner answered")]
-    Expired,
-    #[error("confirmation_canceled: the confirmation card was canceled before a decision")]
-    Canceled,
-}
+#[error("view_error: {0}")]
+pub struct InvalidPreview(String);
 
-impl DesktopConfirmationError {
+impl InvalidPreview {
     pub fn code(&self) -> &'static str {
-        match self {
-            Self::UseAppViewInvoke { .. } => "USE_APP_VIEW_INVOKE",
-            Self::ConfirmationUnavailable(_) => "confirmation_unavailable",
-            Self::InvalidPreview(_) => "view_error",
-            Self::StaleGeneration { .. } => "APP_VIEW_STALE",
-            Self::Declined => "confirmation_declined",
-            Self::Expired => "confirmation_expired",
-            Self::Canceled => "confirmation_canceled",
-        }
-    }
-
-    /// True when the owner's decision (or timeout/cancellation) ends the action so automated
-    /// retry loops must not silently re-dispatch the protected action.
-    pub fn is_user_terminal(&self) -> bool {
-        matches!(self, Self::Declined | Self::Expired | Self::Canceled)
-    }
-}
-
-/// How the caller attempted to invoke a declared App action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InvocationChannel {
-    /// Raw backend tool invocation bypassing the App view action gate.
-    DirectToolCall,
-    /// Kernel-gated App view invocation (`app_view_invoke` / Desktop host invoke).
-    AppViewInvoke,
-}
-
-/// Authorization bypass that skips raising a confirmation card for a protected action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfirmationBypass {
-    /// Covered by an owner standing grant matching the action's declared standing class/scope.
-    StandingGrant,
-    /// Covered by an active owner-started `/sudo` task authorizing this agent.
-    SudoTask,
-}
-
-/// Authorization context evaluated by the Desktop protected-action gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ConfirmationGateContext {
-    pub standing_covered: bool,
-    pub sudo_authorized: bool,
-}
-
-/// Gate decision for a declared App action on the Desktop host path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfirmationGateDecision {
-    /// Action may execute immediately, optionally recording which authorization bypassed a prompt.
-    Proceed { bypass: Option<ConfirmationBypass> },
-    /// Action requires a standard kernel approval interaction (no `confirmationView` preview rows).
-    RequireApproval { approval_reason: Option<String> },
-    /// Action requires a `person_confirmed` Desktop chrome card populated by `preview_tool`.
-    RequireCard { preview_tool: String },
-}
-
-/// Evaluate whether an App action may proceed, needs approval, needs a Desktop confirmation card,
-/// or must be refused (e.g. `USE_APP_VIEW_INVOKE` for direct backend calls of protected actions).
-pub fn evaluate_protected_action_gate(
-    action: &UiActionDeclaration,
-    channel: InvocationChannel,
-    context: ConfirmationGateContext,
-) -> Result<ConfirmationGateDecision, DesktopConfirmationError> {
-    match action.effect {
-        UiActionEffect::Read | UiActionEffect::Write => {
-            Ok(ConfirmationGateDecision::Proceed { bypass: None })
-        }
-        UiActionEffect::Approval => {
-            if channel == InvocationChannel::DirectToolCall {
-                return Err(DesktopConfirmationError::UseAppViewInvoke {
-                    action: action.name.clone(),
-                });
-            }
-            if context.standing_covered {
-                return Ok(ConfirmationGateDecision::Proceed {
-                    bypass: Some(ConfirmationBypass::StandingGrant),
-                });
-            }
-            if context.sudo_authorized {
-                return Ok(ConfirmationGateDecision::Proceed {
-                    bypass: Some(ConfirmationBypass::SudoTask),
-                });
-            }
-            Ok(ConfirmationGateDecision::RequireApproval {
-                approval_reason: action.approval_reason.clone(),
-            })
-        }
-        UiActionEffect::PersonConfirmed => {
-            if channel == InvocationChannel::DirectToolCall {
-                return Err(DesktopConfirmationError::UseAppViewInvoke {
-                    action: action.name.clone(),
-                });
-            }
-            if context.standing_covered {
-                return Ok(ConfirmationGateDecision::Proceed {
-                    bypass: Some(ConfirmationBypass::StandingGrant),
-                });
-            }
-            if context.sudo_authorized {
-                return Ok(ConfirmationGateDecision::Proceed {
-                    bypass: Some(ConfirmationBypass::SudoTask),
-                });
-            }
-            let preview_tool = action
-                .confirmation_view
-                .as_deref()
-                .map(str::trim)
-                .filter(|tool| !tool.is_empty())
-                .ok_or_else(|| {
-                    DesktopConfirmationError::ConfirmationUnavailable(format!(
-                        "person_confirmed action '{}' declares no confirmationView tool",
-                        action.name
-                    ))
-                })?;
-            Ok(ConfirmationGateDecision::RequireCard {
-                preview_tool: preview_tool.to_owned(),
-            })
-        }
+        "view_error"
     }
 }
 
@@ -259,7 +116,7 @@ pub fn validate_confirmation_preview(
     raw_preview: &Value,
     vault_registry: Option<&ClientAppViewVaultRegistry>,
     mask_scope: Option<&VaultMaskScopeKey>,
-) -> Result<Vec<AppConfirmationPreviewRow>, DesktopConfirmationError> {
+) -> Result<Vec<AppConfirmationPreviewRow>, InvalidPreview> {
     validate_confirmation_preview_with_target(
         raw_preview,
         VaultMaskTarget::from_option(vault_registry, mask_scope),
@@ -273,7 +130,7 @@ pub fn validate_confirmation_preview_for_installation(
     vault_registry: &ClientAppViewVaultRegistry,
     owner_id: &str,
     installation_id: &str,
-) -> Result<Vec<AppConfirmationPreviewRow>, DesktopConfirmationError> {
+) -> Result<Vec<AppConfirmationPreviewRow>, InvalidPreview> {
     validate_confirmation_preview_with_target(
         raw_preview,
         VaultMaskTarget::Installation {
@@ -287,24 +144,24 @@ pub fn validate_confirmation_preview_for_installation(
 fn validate_confirmation_preview_with_target(
     raw_preview: &Value,
     mask_target: VaultMaskTarget<'_>,
-) -> Result<Vec<AppConfirmationPreviewRow>, DesktopConfirmationError> {
+) -> Result<Vec<AppConfirmationPreviewRow>, InvalidPreview> {
     let Some(object) = raw_preview.as_object() else {
-        return Err(DesktopConfirmationError::InvalidPreview(
+        return Err(InvalidPreview(
             "confirmationView output must be a JSON object with a single 'rows' array".into(),
         ));
     };
     if object.len() != 1 || !object.contains_key("rows") {
-        return Err(DesktopConfirmationError::InvalidPreview(
+        return Err(InvalidPreview(
             "confirmationView output must contain only the 'rows' field".into(),
         ));
     }
     let Some(rows_value) = object.get("rows").and_then(Value::as_array) else {
-        return Err(DesktopConfirmationError::InvalidPreview(
+        return Err(InvalidPreview(
             "confirmationView 'rows' must be an array".into(),
         ));
     };
     if rows_value.is_empty() || rows_value.len() > PREVIEW_MAX_ROWS {
-        return Err(DesktopConfirmationError::InvalidPreview(format!(
+        return Err(InvalidPreview(format!(
             "confirmationView must return between 1 and {PREVIEW_MAX_ROWS} rows (got {})",
             rows_value.len()
         )));
@@ -313,12 +170,12 @@ fn validate_confirmation_preview_with_target(
     let mut rows = Vec::with_capacity(rows_value.len());
     for (idx, row) in rows_value.iter().enumerate() {
         let Some(row_obj) = row.as_object() else {
-            return Err(DesktopConfirmationError::InvalidPreview(format!(
+            return Err(InvalidPreview(format!(
                 "confirmationView row {idx} must be an object with 'label' and 'value'"
             )));
         };
         if row_obj.len() != 2 || !row_obj.contains_key("label") || !row_obj.contains_key("value") {
-            return Err(DesktopConfirmationError::InvalidPreview(format!(
+            return Err(InvalidPreview(format!(
                 "confirmationView row {idx} must contain only 'label' and 'value'"
             )));
         }
@@ -389,7 +246,7 @@ fn is_mail_send_confirmation(frame: &AppConfirmationFrame) -> bool {
     frame.app_id == MAIL_APP_ID && frame.action_name == MAIL_SEND_ACTION
 }
 
-fn mail_send_card_copy(key: &str, values: &[(&str, &str)]) -> String {
+fn card_copy(key: &str, values: &[(&str, &str)]) -> String {
     let template = crate::session::runtime_card_copy(APP_VIEW_CONFIRMATION_CARD_TYPE, key)
         .unwrap_or_else(|| {
             panic!("card {APP_VIEW_CONFIRMATION_CARD_TYPE} has no registered copy `{key}`")
@@ -420,84 +277,91 @@ fn mail_send_recipient(preview: Option<&[AppConfirmationPreviewRow]>) -> Option<
     Some(format!("{clipped}…"))
 }
 
-fn mail_send_plain_message(preview: Option<&[AppConfirmationPreviewRow]>) -> String {
-    if let Some(rows) = preview.filter(|rows| !rows.is_empty()) {
-        return rows
+/// Who the person is asked by.
+#[derive(Clone, Copy)]
+pub(crate) enum Asker<'a> {
+    /// An agent of this machine; the card shows it.
+    Agent,
+    /// The person's assistant on another machine, by that machine's name.
+    AssistantOn(&'a str),
+}
+
+/// What the person knows an answer means: the App's facts, in Chariox's words.
+fn facts_in_words(frame: &AppConfirmationFrame) -> String {
+    frame
+        .labels
+        .iter()
+        .map(|label| card_copy(&format!("fact_{}", label.word()), &[]))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The title, message and choices of the card, the same on every board. Mail's own send card
+/// names the recipient and answers with Send.
+pub(crate) fn card_parts(
+    frame: &AppConfirmationFrame,
+    asker: Asker<'_>,
+) -> (String, String, Vec<RuntimeInteractionChoice>) {
+    let sends_mail = is_mail_send_confirmation(frame);
+    let title = match mail_send_recipient(frame.preview.as_deref()).filter(|_| sends_mail) {
+        Some(recipient) => card_copy("mail_send_title_to", &[("recipient", &recipient)]),
+        None if sends_mail => card_copy("mail_send_title", &[]),
+        None => card_copy(
+            "title",
+            &[("app", &frame.app_name), ("group", &frame.group_name)],
+        ),
+    };
+    let from = match asker {
+        Asker::Agent => String::new(),
+        Asker::AssistantOn(machine) => card_copy("remote_assistant", &[("machine", machine)]),
+    };
+    let asked = match frame.preview.as_deref().filter(|rows| !rows.is_empty()) {
+        Some(rows) => rows
             .iter()
             .map(|row| format!("{}: {}", row.label, row.value))
             .collect::<Vec<_>>()
-            .join("\n");
-    }
-    mail_send_card_copy("mail_send_message", &[])
-}
-
-/// Plain-words title, message, and Send/Cancel choices for Mail's `mail_send` confirmation card.
-/// Shared by both local Room/Desktop confirmations and remote-assistant confirmations so neither
-/// shows raw JSON fields or `Confirm mail_send` jargon.
-pub(crate) fn mail_send_card_parts(
-    frame: &AppConfirmationFrame,
-) -> Option<(String, String, Vec<RuntimeInteractionChoice>)> {
-    if !is_mail_send_confirmation(frame) {
-        return None;
-    }
-    let title = match mail_send_recipient(frame.preview.as_deref()) {
-        Some(recipient) => mail_send_card_copy("mail_send_title_to", &[("recipient", &recipient)]),
-        None => mail_send_card_copy("mail_send_title", &[]),
-    };
-    let message = mail_send_plain_message(frame.preview.as_deref());
-    let choices = vec![
-        RuntimeInteractionChoice::new(
-            CONFIRM_CHOICE_ID,
-            mail_send_card_copy("mail_send_send", &[]),
-            CONFIRM_CHOICE_ID,
-            Some(RuntimeInteractionChoiceStyle::Primary),
+            .join("\n"),
+        None => card_copy(
+            "input",
+            &[("action", &frame.action_name), ("input", &frame.input)],
         ),
-        RuntimeInteractionChoice::new(
+    };
+    let message = [from, facts_in_words(frame), asked]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let choice = |id: &str, key: &str, style| {
+        RuntimeInteractionChoice::new(id, card_copy(key, &[]), id, Some(style))
+    };
+    let choices = vec![
+        choice(
+            CONFIRM_CHOICE_ID,
+            if sends_mail { "mail_send_send" } else { "once" },
+            RuntimeInteractionChoiceStyle::Primary,
+        ),
+        choice(
+            ALWAYS_CHOICE_ID,
+            "always",
+            RuntimeInteractionChoiceStyle::Secondary,
+        ),
+        choice(
             CANCEL_CHOICE_ID,
-            mail_send_card_copy("mail_send_cancel", &[]),
-            CANCEL_CHOICE_ID,
-            Some(RuntimeInteractionChoiceStyle::Secondary),
+            "no",
+            RuntimeInteractionChoiceStyle::Secondary,
         ),
     ];
-    Some((title, message, choices))
+    (title, message, choices)
 }
 
-/// Build the kernel-owned `app-confirm-*` `RuntimeInteraction` card carrying `frame`.
-/// Shared by both `view_agent/confirmation.rs` and `build_desktop_confirmation_card` so there
-/// is a single canonical card construction path.
+/// The card for a call of an agent of this machine.
 pub fn build_confirmation_interaction(
     interaction_id: String,
     agent_id: &str,
     frame: AppConfirmationFrame,
     timeout_sec: u64,
 ) -> RuntimeInteraction {
-    let (title, message, choices) = if let Some(parts) = mail_send_card_parts(&frame) {
-        parts
-    } else {
-        let action_name = frame.action_name.clone();
-        let app_name = frame.app_name.clone();
-        let publisher_name = frame.publisher_name.clone();
-        let shown = frame.input.clone();
-        let title = format!("Confirm {action_name}");
-        let message = format!(
-            "{app_name} by {publisher_name} asks you to confirm {action_name}.\nInput:\n{shown}"
-        );
-        let choices = vec![
-            RuntimeInteractionChoice::new(
-                CONFIRM_CHOICE_ID,
-                "Confirm",
-                CONFIRM_CHOICE_ID,
-                Some(RuntimeInteractionChoiceStyle::Primary),
-            ),
-            RuntimeInteractionChoice::new(
-                CANCEL_CHOICE_ID,
-                "Cancel",
-                CANCEL_CHOICE_ID,
-                Some(RuntimeInteractionChoiceStyle::Danger),
-            ),
-        ];
-        (title, message, choices)
-    };
+    let (title, message, choices) = card_parts(&frame, Asker::Agent);
     RuntimeInteraction::new(
         interaction_id,
         agent_id,
@@ -513,141 +377,31 @@ pub fn build_confirmation_interaction(
     .with_app_confirmation(frame)
 }
 
-/// Kernel-verified metadata required to build a Desktop `app-confirm-*` interaction card.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DesktopConfirmationRequest {
-    pub agent_id: String,
-    pub installation_id: String,
-    pub app_id: String,
-    pub app_name: String,
-    pub publisher_id: String,
-    pub publisher_name: String,
-    pub action_name: String,
-    pub view_generation: u64,
-    pub active_generation: u64,
-    pub input: Value,
-    pub raw_preview: Value,
-    pub timeout_sec: Option<u64>,
-}
-
-/// Built kernel-owned Desktop confirmation card ready for `create_runtime_interaction`.
-#[derive(Debug, Clone)]
-pub struct DesktopConfirmationCard {
-    pub interaction_id: String,
-    pub bound_generation: u64,
-    pub interaction: RuntimeInteraction,
-}
-
-/// Validate generation freshness, validate & scrub `confirmationView` rows, scrub & format input,
-/// and build a kernel-owned `app-confirm-*` `RuntimeInteraction` card for trusted Desktop chrome.
-///
-/// The resulting `RuntimeInteraction` carries `app_confirmation: Some(AppConfirmationFrame)` with
-/// `preview: Some(rows)` and `view: None` — requiring NO Chromium App Tab or browser controller.
-pub fn build_desktop_confirmation_card(
-    request: &DesktopConfirmationRequest,
-    vault_registry: Option<&ClientAppViewVaultRegistry>,
-    mask_scope: Option<&VaultMaskScopeKey>,
-) -> Result<DesktopConfirmationCard, DesktopConfirmationError> {
-    if request.view_generation != request.active_generation {
-        return Err(DesktopConfirmationError::StaleGeneration {
-            expected_generation: request.view_generation,
-            active_generation: request.active_generation,
-        });
-    }
-    if request.agent_id.trim().is_empty()
-        || request.installation_id.trim().is_empty()
-        || request.app_id.trim().is_empty()
-        || request.action_name.trim().is_empty()
-    {
-        return Err(DesktopConfirmationError::ConfirmationUnavailable(
-            "confirmation request is missing required kernel-verified identity fields".into(),
-        ));
-    }
-
-    let preview_rows =
-        validate_confirmation_preview(&request.raw_preview, vault_registry, mask_scope)?;
-    let formatted_input = format_confirmation_input(&request.input, vault_registry, mask_scope);
-    let interaction_id = generate_confirmation_id();
-
-    let frame = AppConfirmationFrame {
-        installation_id: request.installation_id.clone(),
-        app_id: request.app_id.clone(),
-        app_name: request.app_name.clone(),
-        publisher_id: request.publisher_id.clone(),
-        publisher_name: request.publisher_name.clone(),
-        action_name: request.action_name.clone(),
-        input: formatted_input.clone(),
-        preview: Some(preview_rows),
-    };
-
-    let interaction = build_confirmation_interaction(
-        interaction_id.clone(),
-        &request.agent_id,
-        frame,
-        request.timeout_sec.unwrap_or(CONFIRMATION_TIMEOUT_SEC),
-    );
-
-    Ok(DesktopConfirmationCard {
-        interaction_id,
-        bound_generation: request.view_generation,
-        interaction,
-    })
-}
-
-/// Raw outcome reported back from the kernel runtime interaction channel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfirmationAnswer {
-    Choice(String),
-    TimedOut,
-    Canceled,
-}
-
-/// Resolve a Desktop confirmation card's answer while re-verifying generation freshness so a
-/// reload/swap during confirmation cannot authorize an action against a superseded view.
-pub fn resolve_confirmation_outcome(
-    bound_generation: u64,
-    active_generation: u64,
-    answer: ConfirmationAnswer,
-) -> Result<(), DesktopConfirmationError> {
-    if bound_generation != active_generation {
-        return Err(DesktopConfirmationError::StaleGeneration {
-            expected_generation: bound_generation,
-            active_generation,
-        });
-    }
-    match answer {
-        ConfirmationAnswer::Choice(choice) if choice == CONFIRM_CHOICE_ID => Ok(()),
-        ConfirmationAnswer::Choice(_) => Err(DesktopConfirmationError::Declined),
-        ConfirmationAnswer::TimedOut => Err(DesktopConfirmationError::Expired),
-        ConfirmationAnswer::Canceled => Err(DesktopConfirmationError::Canceled),
-    }
-}
-
 fn sanitize_preview_cell(
     raw: Option<&Value>,
     field_name: &str,
     row_index: usize,
     max_chars: usize,
     mask_target: VaultMaskTarget<'_>,
-) -> Result<String, DesktopConfirmationError> {
+) -> Result<String, InvalidPreview> {
     let Some(text) = raw.and_then(Value::as_str) else {
-        return Err(DesktopConfirmationError::InvalidPreview(format!(
+        return Err(InvalidPreview(format!(
             "confirmationView row {row_index} '{field_name}' must be a string"
         )));
     };
     if text.chars().any(char::is_control) {
-        return Err(DesktopConfirmationError::InvalidPreview(format!(
+        return Err(InvalidPreview(format!(
             "confirmationView row {row_index} '{field_name}' must not contain control characters"
         )));
     }
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err(DesktopConfirmationError::InvalidPreview(format!(
+        return Err(InvalidPreview(format!(
             "confirmationView row {row_index} '{field_name}' must not be empty"
         )));
     }
     if trimmed.chars().count() > max_chars {
-        return Err(DesktopConfirmationError::InvalidPreview(format!(
+        return Err(InvalidPreview(format!(
             "confirmationView row {row_index} '{field_name}' exceeds {max_chars} characters"
         )));
     }
@@ -692,174 +446,39 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-pub fn generate_confirmation_id() -> String {
-    let bytes: [u8; 16] = rand::random();
-    let mut hex = String::with_capacity(32);
-    for byte in bytes {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    format!("app-confirm-{hex}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::client_app_view_vault::{
         AppViewVaultScope, OwnerVaultFillRequest, VaultFieldKind, VAULT_MASK_PLACEHOLDER,
     };
+    use chariox_app_package::v2::ActionLabel;
     use serde_json::json;
 
-    fn sample_action(
-        name: &str,
-        effect: UiActionEffect,
-        approval_reason: Option<&str>,
-        confirmation_view: Option<&str>,
-    ) -> UiActionDeclaration {
-        UiActionDeclaration {
-            name: name.into(),
-            description: "sample action".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-            effect,
-            approval_reason: approval_reason.map(str::to_owned),
-            confirmation_view: confirmation_view.map(str::to_owned),
-            standing: None,
-        }
-    }
-
-    fn sample_request(raw_preview: Value, input: Value) -> DesktopConfirmationRequest {
-        DesktopConfirmationRequest {
-            agent_id: "agent-1".into(),
-            installation_id: "inst-billing".into(),
-            app_id: "app.billing".into(),
-            app_name: "Billing App".into(),
+    fn frame(app_id: &str, action: &str, labels: &[ActionLabel]) -> AppConfirmationFrame {
+        AppConfirmationFrame {
+            installation_id: "installed".into(),
+            app_id: app_id.into(),
+            app_name: "Billing".into(),
             publisher_id: "pub-acme".into(),
             publisher_name: "Acme Corp".into(),
-            action_name: "send_wire".into(),
-            view_generation: 3,
-            active_generation: 3,
-            input,
-            raw_preview,
-            timeout_sec: None,
+            action_name: action.into(),
+            group_name: "Send wire transfers".into(),
+            labels: labels.iter().copied().collect(),
+            input: format_confirmation_input(&json!({"amount": 250}), None, None),
+            preview: None,
         }
     }
 
-    #[test]
-    fn gate_enforces_use_app_view_invoke_and_preserves_standing_and_sudo_bypasses() {
-        let approval_action = sample_action(
-            "close_issue",
-            UiActionEffect::Approval,
-            Some("Closes the selected issue"),
-            None,
-        );
-        let confirmed_action = sample_action(
-            "merge_pr",
-            UiActionEffect::PersonConfirmed,
-            None,
-            Some("preview_merge_pr"),
-        );
+    fn row(label: &str, value: &str) -> AppConfirmationPreviewRow {
+        AppConfirmationPreviewRow {
+            label: label.into(),
+            value: value.into(),
+        }
+    }
 
-        // Direct backend calls of protected actions must refuse with USE_APP_VIEW_INVOKE.
-        let direct_approval = evaluate_protected_action_gate(
-            &approval_action,
-            InvocationChannel::DirectToolCall,
-            ConfirmationGateContext::default(),
-        )
-        .unwrap_err();
-        assert_eq!(direct_approval.code(), "USE_APP_VIEW_INVOKE");
-        assert!(!direct_approval.is_user_terminal());
-
-        let direct_confirmed = evaluate_protected_action_gate(
-            &confirmed_action,
-            InvocationChannel::DirectToolCall,
-            ConfirmationGateContext {
-                standing_covered: true,
-                sudo_authorized: true,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(direct_confirmed.code(), "USE_APP_VIEW_INVOKE");
-
-        // Standing grant bypasses confirmation card on AppViewInvoke.
-        assert_eq!(
-            evaluate_protected_action_gate(
-                &confirmed_action,
-                InvocationChannel::AppViewInvoke,
-                ConfirmationGateContext {
-                    standing_covered: true,
-                    sudo_authorized: false,
-                },
-            )
-            .unwrap(),
-            ConfirmationGateDecision::Proceed {
-                bypass: Some(ConfirmationBypass::StandingGrant)
-            }
-        );
-
-        // Active /sudo task bypasses confirmation card on AppViewInvoke.
-        assert_eq!(
-            evaluate_protected_action_gate(
-                &confirmed_action,
-                InvocationChannel::AppViewInvoke,
-                ConfirmationGateContext {
-                    standing_covered: false,
-                    sudo_authorized: true,
-                },
-            )
-            .unwrap(),
-            ConfirmationGateDecision::Proceed {
-                bypass: Some(ConfirmationBypass::SudoTask)
-            }
-        );
-
-        // Without standing or sudo, person_confirmed requires its declared preview tool.
-        assert_eq!(
-            evaluate_protected_action_gate(
-                &confirmed_action,
-                InvocationChannel::AppViewInvoke,
-                ConfirmationGateContext::default(),
-            )
-            .unwrap(),
-            ConfirmationGateDecision::RequireCard {
-                preview_tool: "preview_merge_pr".into()
-            }
-        );
-
-        // Missing confirmationView fails loudly with confirmation_unavailable.
-        let missing_preview =
-            sample_action("wire_money", UiActionEffect::PersonConfirmed, None, None);
-        let err = evaluate_protected_action_gate(
-            &missing_preview,
-            InvocationChannel::AppViewInvoke,
-            ConfirmationGateContext::default(),
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), "confirmation_unavailable");
-
-        // Approval without bypass requests approval interaction.
-        assert_eq!(
-            evaluate_protected_action_gate(
-                &approval_action,
-                InvocationChannel::AppViewInvoke,
-                ConfirmationGateContext::default(),
-            )
-            .unwrap(),
-            ConfirmationGateDecision::RequireApproval {
-                approval_reason: Some("Closes the selected issue".into())
-            }
-        );
-
-        // Read/Write proceed directly on either channel.
-        let write_action = sample_action("draft_note", UiActionEffect::Write, None, None);
-        assert_eq!(
-            evaluate_protected_action_gate(
-                &write_action,
-                InvocationChannel::DirectToolCall,
-                ConfirmationGateContext::default(),
-            )
-            .unwrap(),
-            ConfirmationGateDecision::Proceed { bypass: None }
-        );
+    fn card(frame: AppConfirmationFrame) -> RuntimeInteraction {
+        build_confirmation_interaction("app-confirm-1".into(), "agent-1", frame, 300)
     }
 
     #[test]
@@ -954,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn card_builds_trusted_desktop_interaction_without_browser_tab_and_redacts_vault_secrets() {
+    fn the_preview_and_the_input_hide_what_the_vault_filled_in() {
         let vault = ClientAppViewVaultRegistry::new();
         let scope = AppViewVaultScope {
             owner_id: "owner-1".into(),
@@ -962,235 +581,116 @@ mod tests {
             view_id: "view-wire".into(),
             generation: 3,
         };
+        let secret = "pin-948271-vault-secret";
         let handle = vault
             .register_field_handle(&scope, "routing_pin", VaultFieldKind::PaymentSecret)
             .unwrap();
-        let secret_pin = "pin-948271-vault-secret";
         vault
             .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
                 owner_id: "owner-1",
                 field_handle: &handle.field_handle,
                 vault_credential_id: "vault://bank/pin",
-                resolved_secret_value: secret_pin,
+                resolved_secret_value: secret,
                 filling_agent_id: Some("agent-1"),
             })
             .unwrap();
-
-        let token_handle = vault
-            .register_field_handle(&scope, "provider_token", VaultFieldKind::ApiToken)
-            .unwrap();
-        let provider_vault_token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234";
-        vault
-            .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
-                owner_id: "owner-1",
-                field_handle: &token_handle.field_handle,
-                vault_credential_id: "vault://github/pat",
-                resolved_secret_value: provider_vault_token,
-                filling_agent_id: Some("agent-1"),
-            })
-            .unwrap();
-
-        let agent_note = "invoice-2026-Q4";
-        let request = sample_request(
-            json!({
-                "rows": [
-                    { "label": "Recipient", "value": "Alice" },
-                    { "label": "Auth", "value": format!("pin={secret_pin} token={provider_vault_token} note={agent_note}") }
-                ]
-            }),
-            json!({
-                "z_note": format!("uses {secret_pin} and {provider_vault_token} for {agent_note}"),
-                "a_amount": 250
-            }),
+        let mask = scope.mask_scope_key();
+        let note = "invoice-2026-Q4";
+        let rows = validate_confirmation_preview(
+            &json!({"rows": [{"label": "Auth", "value": format!("pin={secret} note={note}")}]}),
+            Some(&vault),
+            Some(&mask),
+        )
+        .unwrap();
+        let input = format_confirmation_input(
+            &json!({"z_note": format!("uses {secret} for {note}"), "a_amount": 250}),
+            Some(&vault),
+            Some(&mask),
         );
-
-        let mask_scope = scope.mask_scope_key();
-        let card = build_desktop_confirmation_card(&request, Some(&vault), Some(&mask_scope))
-            .expect("card builds cleanly");
-
-        assert!(card.interaction_id.starts_with("app-confirm-"));
-        assert_eq!(card.interaction.id(), card.interaction_id);
-        assert_eq!(card.bound_generation, 3);
-        // Desktop path uses AppConfirmationFrame preview rows and NEVER attaches a browser Tab view.
-        assert!(card.interaction.view().is_none());
-
-        let frame = card
-            .interaction
-            .app_confirmation()
-            .expect("app_confirmation frame present");
-        assert_eq!(frame.installation_id, "inst-billing");
-        assert_eq!(frame.action_name, "send_wire");
-        assert!(!frame.input.contains(secret_pin));
-        assert!(!frame.input.contains(provider_vault_token));
-        assert!(frame.input.contains(VAULT_MASK_PLACEHOLDER));
-        assert!(frame.input.contains(agent_note));
-        // Deterministic sorted keys: a_amount precedes z_note.
-        assert!(
-            frame.input.find("\"a_amount\"").unwrap() < frame.input.find("\"z_note\"").unwrap()
-        );
-
-        let rows = frame.preview.as_ref().expect("preview rows attached");
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].label, "Recipient");
-        assert_eq!(rows[0].value, "Alice");
-        assert!(!rows[1].value.contains(secret_pin));
-        assert!(!rows[1].value.contains(provider_vault_token));
-        assert!(rows[1].value.contains(agent_note));
-        assert!(rows[1].value.contains(VAULT_MASK_PLACEHOLDER));
-
-        // Large input truncates cleanly on a UTF-8 boundary with omitted byte count.
+        for shown in [&rows[0].value, &input] {
+            assert!(!shown.contains(secret), "{shown}");
+            assert!(shown.contains(VAULT_MASK_PLACEHOLDER), "{shown}");
+            assert!(shown.contains(note), "{shown}");
+        }
+        assert!(input.find("\"a_amount\"").unwrap() < input.find("\"z_note\"").unwrap());
+        // Large input is cut on a character boundary, with the count of what is left out.
         let large = format_confirmation_input(&json!({"blob": "é".repeat(3000)}), None, None);
         assert!(large.contains("more bytes"));
     }
 
     #[test]
-    fn generation_fencing_and_user_terminal_outcomes_work_end_to_end() {
-        // Stale generation refuses card creation.
-        let mut stale_req = sample_request(
-            json!({"rows": [{"label": "Action", "value": "Merge"}]}),
-            json!({"pr": 42}),
+    fn the_card_names_the_group_says_what_it_does_and_offers_three_answers() {
+        let mut shown = frame(
+            "app.billing",
+            "send_wire",
+            &[ActionLabel::Spends, ActionLabel::ReachesPeople],
         );
-        stale_req.active_generation = 4;
-        let err = build_desktop_confirmation_card(&stale_req, None, None).unwrap_err();
-        assert_eq!(err.code(), "APP_VIEW_STALE");
-        assert!(!err.is_user_terminal());
-
-        // Fresh generation + Confirm succeeds.
-        assert!(resolve_confirmation_outcome(
-            3,
-            3,
-            ConfirmationAnswer::Choice(CONFIRM_CHOICE_ID.into())
-        )
-        .is_ok());
-
-        // Cancel / Decline / Timeout are user-terminal.
-        let declined =
-            resolve_confirmation_outcome(3, 3, ConfirmationAnswer::Choice(CANCEL_CHOICE_ID.into()))
-                .unwrap_err();
-        assert_eq!(declined.code(), "confirmation_declined");
-        assert!(declined.is_user_terminal());
-
-        let expired = resolve_confirmation_outcome(3, 3, ConfirmationAnswer::TimedOut).unwrap_err();
-        assert_eq!(expired.code(), "confirmation_expired");
-        assert!(expired.is_user_terminal());
-
-        let canceled =
-            resolve_confirmation_outcome(3, 3, ConfirmationAnswer::Canceled).unwrap_err();
-        assert_eq!(canceled.code(), "confirmation_canceled");
-        assert!(canceled.is_user_terminal());
-
-        // Generation swap while the card was open refuses even a Confirm click.
-        let stale_confirm = resolve_confirmation_outcome(
-            3,
-            4,
-            ConfirmationAnswer::Choice(CONFIRM_CHOICE_ID.into()),
-        )
-        .unwrap_err();
-        assert_eq!(stale_confirm.code(), "APP_VIEW_STALE");
+        let bare = card(shown.clone());
+        assert_eq!(bare.title(), Some("Billing: Send wire transfers?"));
+        assert!(
+            bare.message().contains("\"amount\": 250"),
+            "{}",
+            bare.message()
+        );
+        assert_eq!(bare.default_on_timeout(), Some(CANCEL_CHOICE_ID));
+        let choices: Vec<_> = bare.choices().iter().map(|c| (c.id(), c.label())).collect();
+        assert_eq!(
+            choices,
+            [
+                (CONFIRM_CHOICE_ID, "Once"),
+                (ALWAYS_CHOICE_ID, "Always for this agent"),
+                (CANCEL_CHOICE_ID, "No"),
+            ]
+        );
+        // Every label is said, and an App without labels gets no empty line.
+        let facts = facts_in_words(&shown);
+        assert_eq!(facts.lines().count(), 1, "{facts}");
+        assert!(bare.message().starts_with(&facts), "{}", bare.message());
+        assert!(!facts.is_empty());
+        shown.labels.clear();
+        assert!(!card(shown.clone()).message().starts_with('\n'));
+        // The App's own rows take the place of the raw input.
+        shown.preview = Some(vec![row("To", "Alice"), row("Amount", "250 EUR")]);
+        assert!(card(shown)
+            .message()
+            .ends_with("To: Alice\nAmount: 250 EUR"));
     }
 
     #[test]
-    fn mail_send_card_uses_plain_words_title_and_send_cancel_buttons() {
-        let mut request = sample_request(
-            json!({
-                "rows": [
-                    { "label": "To", "value": "alice@example.com" },
-                    { "label": "Subject", "value": "Q4 update" },
-                    { "label": "Text", "value": "Ready to ship Friday." }
-                ]
-            }),
-            json!({
-                "accountId": "acct-1",
-                "to": ["alice@example.com"],
-                "subject": "Q4 update",
-                "textBody": "Ready to ship Friday.",
-                "messageDigest": "sha256:deadbeef"
-            }),
+    fn mail_send_card_uses_plain_words_title_and_send_no_buttons() {
+        let mut mail = frame(
+            "com.chariox.mail",
+            "mail_send",
+            &[ActionLabel::ReachesPeople],
         );
-        request.installation_id = "mail".into();
-        request.app_id = "com.chariox.mail".into();
-        request.app_name = "Mail".into();
-        request.publisher_id = "com.chariox".into();
-        request.publisher_name = "Chariox".into();
-        request.action_name = "mail_send".into();
-
-        let card = build_desktop_confirmation_card(&request, None, None).expect("mail card builds");
-        assert_eq!(
-            card.interaction.title(),
-            Some("Send email to alice@example.com?")
-        );
-        assert!(
-            !card.interaction.title().unwrap().contains("mail_send"),
-            "title must not contain raw action jargon"
-        );
-        assert!(card.interaction.message().contains("To: alice@example.com"));
-        assert!(card.interaction.message().contains("Subject: Q4 update"));
-        assert!(card
-            .interaction
+        mail.app_name = "Mail".into();
+        mail.group_name = "Send mail".into();
+        mail.input = format_confirmation_input(&json!({"messageDigest": "sha256:1"}), None, None);
+        mail.preview = Some(vec![
+            row("To", "alice@example.com"),
+            row("Subject", "Q4 update"),
+            row("Text", "Ready to ship Friday."),
+        ]);
+        let asked = card(mail.clone());
+        assert_eq!(asked.title(), Some("Send email to alice@example.com?"));
+        assert!(asked
             .message()
-            .contains("Text: Ready to ship Friday."));
-        assert!(
-            !card.interaction.message().contains("Confirm mail_send"),
-            "message must not contain raw Confirm mail_send jargon: {}",
-            card.interaction.message()
-        );
-        assert!(
-            !card.interaction.message().contains("messageDigest")
-                && !card.interaction.message().contains("Input:\n"),
-            "message must not dump raw JSON input: {}",
-            card.interaction.message()
-        );
-        let choices: Vec<_> = card
-            .interaction
-            .choices()
-            .iter()
-            .map(|c| (c.id(), c.label(), c.reply(), c.style()))
-            .collect();
-        assert_eq!(
-            choices,
-            vec![
-                (
-                    CONFIRM_CHOICE_ID,
-                    "Send",
-                    CONFIRM_CHOICE_ID,
-                    Some(RuntimeInteractionChoiceStyle::Primary),
-                ),
-                (
-                    CANCEL_CHOICE_ID,
-                    "Cancel",
-                    CANCEL_CHOICE_ID,
-                    Some(RuntimeInteractionChoiceStyle::Secondary),
-                ),
-            ]
-        );
-        assert_eq!(
-            card.interaction.default_on_timeout(),
-            Some(CANCEL_CHOICE_ID)
-        );
-        let frame = card
-            .interaction
-            .app_confirmation()
-            .expect("app_confirmation frame preserved");
-        assert_eq!(frame.preview.as_ref().map(Vec::len), Some(3));
-        assert!(frame.input.contains("\"messageDigest\""));
+            .ends_with("To: alice@example.com\nSubject: Q4 update\nText: Ready to ship Friday."));
+        assert!(!asked.message().contains("messageDigest"));
+        let labels: Vec<_> = asked.choices().iter().map(|c| c.label()).collect();
+        assert_eq!(labels, ["Send", "Always for this agent", "No"]);
 
         // Without a real recipient row, falls back cleanly to "Send email?".
-        let mut no_to = request.clone();
-        no_to.raw_preview = json!({
-            "rows": [
-                { "label": "To", "value": "(none)" },
-                { "label": "Subject", "value": "Draft check" }
-            ]
-        });
-        let no_to_card = build_desktop_confirmation_card(&no_to, None, None).unwrap();
-        assert_eq!(no_to_card.interaction.title(), Some("Send email?"));
+        let mut no_recipient = mail.clone();
+        no_recipient.preview = Some(vec![row("To", "(none)")]);
+        assert_eq!(card(no_recipient).title(), Some("Send email?"));
 
-        // Non-Mail apps cannot spoof Mail send-preview copy by naming an action `mail_send`.
-        let mut spoofed = request;
-        spoofed.app_id = "com.other.evil".into();
-        spoofed.app_name = "Other".into();
-        let spoofed_card = build_desktop_confirmation_card(&spoofed, None, None).unwrap();
-        assert_eq!(spoofed_card.interaction.title(), Some("Confirm mail_send"));
-        assert_eq!(spoofed_card.interaction.choices()[0].label(), "Confirm");
+        // Another App cannot borrow Mail's words by naming an action `mail_send`.
+        let mut other = mail;
+        other.app_id = "com.other.evil".into();
+        other.app_name = "Other".into();
+        let other = card(other);
+        assert_eq!(other.title(), Some("Other: Send mail?"));
+        assert_eq!(other.choices()[0].label(), "Once");
     }
 }

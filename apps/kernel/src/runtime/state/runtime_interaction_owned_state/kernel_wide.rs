@@ -396,13 +396,8 @@ impl KernelRuntimeOwnedState {
         let owner = owner
             .filter(|owner| *owner == self.config_projection.local_owner_user_id())
             .ok_or_else(|| interaction_error("Only the local kernel owner decides App actions"))?;
-        let confirmation = interaction
-            .app_confirmation()
-            .is_some_and(|frame| frame.preview.is_some());
-        let shaped = match interaction.kind() {
-            RuntimeInteractionKind::Choice => confirmation,
-            RuntimeInteractionKind::Permission => interaction.app_confirmation().is_none(),
-        };
+        let shaped = interaction.kind() == RuntimeInteractionKind::Choice
+            && interaction.app_confirmation().is_some();
         if forwarding.is_some()
             || credential_owner.is_some()
             || interaction.agent_id().is_some()

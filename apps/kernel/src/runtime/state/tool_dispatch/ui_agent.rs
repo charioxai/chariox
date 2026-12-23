@@ -307,19 +307,10 @@ fn log_ui_tool(turn: &UiTurn, tool: &str, action: &str, target: &str, outcome: &
 }
 
 /// The gates before the turn and the screen: the action is declared in the compiled catalogue,
-/// its effect needs no person approval card, and its input is one the declared schema takes.
+/// which holds none that is the person's alone, and its input is one the declared schema takes.
 fn declared_input(action: &str, input: &Value) -> Result<(), UiSurfaceError> {
     let declared = declared_actions::find_declared(ui_surface::catalogue(), action)
         .map_err(|error| refusal(error.code, error.message))?;
-    if !matches!(
-        declared.effect,
-        declared_actions::UiActionEffect::Read | declared_actions::UiActionEffect::Write
-    ) {
-        return Err(refusal(
-            "person_only",
-            format!("action {action:?} requires the person's decision and cannot run as a shell UI action"),
-        ));
-    }
     declared_actions::check_input(declared, input)
         .map_err(|error| refusal(error.code, error.message))?;
     Ok(())

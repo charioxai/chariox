@@ -17,14 +17,7 @@
   },
   {
     "type": "provider_native_permission",
-    "class": "person action or answer",
-    "copy": {
-      "remote_assistant_app_title": "Approve {action} in {app}?",
-      "remote_assistant_app_body": "Your assistant on {machine} asks to run {action} in {app} on this machine.\nWhy it needs approval: {reason}\nInput: {input}",
-      "remote_assistant_app_reason": "the App marked it as needing approval",
-      "allow_once": "Allow once",
-      "deny": "Deny"
-    }
+    "class": "person action or answer"
   },
   {
     "type": "opencode_permission",
@@ -135,7 +128,6 @@
       "camera_access_action_capture_video": "record a short video",
       "camera_access_action_read_media": "read a captured camera file",
       "camera_access_action_delete_media": "delete a captured camera file",
-      "camera_access_action_set_policy": "change camera rules",
       "camera_access_action_status": "read camera status",
       "connectivity_agent_title": "Allow {actor} to {action}?",
       "connectivity_agent_message": "{actor} wants to {action} on this machine. If allowed, connectivity will turn back on automatically in {seconds} seconds unless you confirm.",
@@ -312,23 +304,24 @@
     "class": "person action or answer"
   },
   {
-    "type": "app_view_action",
-    "class": "person action or answer"
-  },
-  {
     "type": "app_view_confirmation",
     "class": "person action or answer",
     "copy": {
       "inspect_full_input": "Inspect full input",
-      "remote_assistant_title": "Confirm {action}",
-      "remote_assistant_body": "Your assistant on {machine} asks to run {action} in {app} on this machine.\n{app} by {publisher} asks you to confirm {action}.\nInput:\n{input}",
-      "confirm": "Confirm",
-      "cancel": "Cancel",
+      "title": "{app}: {group}?",
+      "remote_assistant": "Your assistant on {machine} asks for this on this machine.",
+      "input": "{action}\n{input}",
+      "once": "Once",
+      "always": "Always for this agent",
+      "no": "No",
+      "fact_private": "It shows private content.",
+      "fact_reaches_people": "Someone else will receive or see it.",
+      "fact_spends": "It costs money.",
+      "fact_permanent": "It cannot be undone.",
+      "fact_security": "It changes accounts or access.",
       "mail_send_title": "Send email?",
       "mail_send_title_to": "Send email to {recipient}?",
-      "mail_send_message": "Review this email before sending.",
-      "mail_send_send": "Send",
-      "mail_send_cancel": "Cancel"
+      "mail_send_send": "Send"
     }
   },
   {

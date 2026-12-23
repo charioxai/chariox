@@ -1385,17 +1385,6 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
       assert.ok(names.has(required), `Missing UI action ${required}`);
     }
 
-    // Disabling specific actions in Settings hides them from agent view_actions immediately.
-    actions.mailPreferences({ update: { disabledAgentActions: ['mail_delete', 'mail_account_remove'] } });
-    const filteredNames = new Set(actions.viewActions().map((a) => a.name));
-    assert.equal(filteredNames.has('mail_delete'), false);
-    assert.equal(filteredNames.has('mail_account_remove'), false);
-    assert.equal(filteredNames.has('mail_read'), true);
-    assert.deepEqual(actions.viewState().disabledAgentActions, ['mail_account_remove', 'mail_delete']);
-    // Re-enabling restores them cleanly.
-    actions.mailPreferences({ update: { disabledAgentActions: [] } });
-    assert.equal(actions.viewActions().length, exposed.length);
-
     const wrappedUnbound = Object.assign(new Error('Peer localhost:2525 is not bound for account `restricted-ep`'), {
       code: 'ESOCKET',
     });

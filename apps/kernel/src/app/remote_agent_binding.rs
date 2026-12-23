@@ -615,7 +615,10 @@ impl DaemonApp {
                         message: error.to_string(),
                     })?,
             );
-            tools.extend(crate::runtime::state::KernelRuntimeState::remote_app_view_tools(agent));
+            let off = self.app_control_service().turned_off_for(agent);
+            tools.extend(
+                crate::runtime::state::KernelRuntimeState::remote_app_view_tools(agent, &off),
+            );
         }
         Ok(crate::extension::RemoteExtensionManifest {
             tools,

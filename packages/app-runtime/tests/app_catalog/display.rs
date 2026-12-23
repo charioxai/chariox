@@ -17,7 +17,7 @@ fn png() -> Vec<u8> {
 fn wasm_package(fixture: &Package, presentation: Value) -> v2::VerifiedPackageV2<'static> {
     let mut manifest = json!({
         "schema":"chariox.app.v2", "appId":"com.example.catalog", "version":"1.0.0",
-        "publisher": fixture.manifest.publisher, "appContractVersion":2,
+        "publisher": fixture.manifest.publisher, "appContractVersion":3,
         "resourcePolicy":"chariox.app.resources.v1", "world":chariox_app_wit::APP_WORLD,
         "requiredFeatures":["wasm-component"],
         "runtime":{"engine":"wasm","component":"runtime/app.wasm"},

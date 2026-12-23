@@ -1,3 +1,5 @@
+import type { AppAgentSwitch } from "./kernel-types-apps.js"
+
 export function beginAppDevPushRequest(options: { sessionId: string; requestId: string; directory: string }) {
   return { BeginAppDevPush: { session_id: options.sessionId, request_id: options.requestId, directory: options.directory } }
 }
@@ -219,21 +221,19 @@ export function listAppAccountsRequest(installationId: string) {
   return { ListAppAccounts: { installation_id: installationId } }
 }
 
-export type AppStandingClass = "merge" | "close" | "delete_branch" | "review" | "send_message"
-
-/** The owner lets an action class run without its card in one repository (`owner/name`), for a bound account. */
-export function grantAppStandingRequest(
-  installationId: string, account: string, repo: string, standingClass: AppStandingClass, expiresAtMs?: number,
-) {
-  return { GrantAppStanding: { installation_id: installationId, account, repo, class: standingClass, ...(expiresAtMs === undefined ? {} : { expires_at_ms: expiresAtMs }) } }
+/** What agents may do with an App: its groups, each one's switch, and the exceptions. */
+export function listAppAgentRulesRequest(installationId: string) {
+  return { ListAppAgentRules: { installation_id: installationId } }
 }
 
-export function revokeAppStandingRequest(installationId: string, standingId: string) {
-  return { RevokeAppStanding: { installation_id: installationId, standing_id: standingId } }
+/** Sets one group's switch for every agent. An agent's own request may only make it stricter. */
+export function setAppAgentSwitchRequest(installationId: string, group: string, value: AppAgentSwitch) {
+  return { SetAppAgentRule: { installation_id: installationId, change: { switch: { group, value } } } }
 }
 
-export function listAppStandingRequest(installationId: string) {
-  return { ListAppStanding: { installation_id: installationId } }
+/** Ends one `Always for this agent`; that agent's next call asks again. */
+export function endAppAgentExceptionRequest(installationId: string, exceptionId: string) {
+  return { SetAppAgentRule: { installation_id: installationId, change: { end_exception: { exception_id: exceptionId } } } }
 }
 
 /** Row 1473 (local 1042): what the person kept on an App's first-use card for each of their agents. */

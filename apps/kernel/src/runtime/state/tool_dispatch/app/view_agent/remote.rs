@@ -13,6 +13,7 @@ impl KernelRuntimeState {
 
     pub(crate) fn remote_app_view_tools(
         agent: &crate::agent::AgentInstance,
+        off: &[String],
     ) -> Vec<RemoteExtensionTool> {
         if agent.archived()
             || !agent
@@ -22,7 +23,7 @@ impl KernelRuntimeState {
         {
             return Vec::new();
         }
-        specs()
+        specs_naming(off)
             .into_iter()
             .map(|spec| RemoteExtensionTool {
                 kind: ExtensionKind::App,
@@ -54,10 +55,15 @@ impl KernelRuntimeState {
                     self,
                 )
                 .authorize_invocation_context(context)?;
-            Self::remote_app_view_tools(&agent)
+            // The description names what is off now, the hint what was off at its listing.
+            let current = Self::remote_app_view_tools(&agent, &[])
                 .into_iter()
-                .find(|tool| tool == hinted)
-                .ok_or_else(unavailable)
+                .find(|tool| tool.tool_name == hinted.tool_name)
+                .ok_or_else(unavailable)?;
+            super::super::super::home_extension_authorizer::validate_projected_tool_matches_current(
+                &current, hinted,
+            )?;
+            Ok(current)
         })())
     }
 

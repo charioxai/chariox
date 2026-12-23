@@ -14796,7 +14796,7 @@ test("1394 Wave 163: Dock tiles/badges, AgentDot, PaneTurnInfo/TurnClock, PaneAc
 test("1394 Wave 164: DictationWaveform animates GPU scaleY instead of layout height, and PinKeypad/AppConfirmation/Environment parts memoize", async () => {
   const { DictationWaveform, DictationInlineControls, dictationWaveformStyles } = await import("./dictation-waveform.js")
   const { PinKeypad } = await import("./pin-keypad.js")
-  const { AppConfirmationPreviewRows, AppConfirmationDetail } = await import("./app-confirmation-card.js")
+  const { AppConfirmationSummary, AppConfirmationDetail } = await import("./app-confirmation-card.js")
   const env = await import("./environment-parts.js")
 
   assert.match(dictationWaveformStyles, /transition:\s*transform/, "Dictation waveform bars must transition transform on compositor")
@@ -14806,7 +14806,7 @@ test("1394 Wave 164: DictationWaveform animates GPU scaleY instead of layout hei
     ["DictationWaveform", DictationWaveform],
     ["DictationInlineControls", DictationInlineControls],
     ["PinKeypad", PinKeypad],
-    ["AppConfirmationPreviewRows", AppConfirmationPreviewRows],
+    ["AppConfirmationSummary", AppConfirmationSummary],
     ["AppConfirmationDetail", AppConfirmationDetail],
     ["EnvironmentSection", env.EnvironmentSection],
     ["RemoveButton", env.RemoveButton],

@@ -7,7 +7,7 @@
 // Only windows load this module: the areas list and the camera, which a page reads from its first paint, are in device-feeds.ts, and the
 // other areas' readers in device-area-readers.ts.
 import type {
-  AirplaneState, DeviceNotificationsState, BluetoothCommand, BluetoothState, CameraAgentPolicy, CameraState, LocationState, DeviceAreaStatus, DeviceCommand,
+  AirplaneState, DeviceNotificationsState, BluetoothCommand, BluetoothState, CameraState, LocationState, DeviceAreaStatus, DeviceCommand,
   DeviceRequest, DisplayState, MobileCommand, MobileState, PowerState, SoundCommand, SoundState, SoundTarget, WifiCommand, WifiJoinChoice, WifiState,
 } from "@chariox/kernel-client/device"
 import { isRecord, type Read } from "../data/sanitize.js"
@@ -84,7 +84,6 @@ export interface KernelDevice {
   }
   readonly camera: {
     status(kernelId: KernelId): Promise<CameraState>
-    setPolicy(kernelId: KernelId, allowAgents: CameraAgentPolicy): Promise<CameraState>
   }
 }
 
@@ -173,7 +172,6 @@ export function startKernelDevice(request: Request): KernelDevice {
     },
     camera: {
       status: kernelId => ask(kernelId, { op: "camera", action: "status" }, cameraStateOf),
-      setPolicy: (kernelId, allow_agents) => ask(kernelId, { op: "camera", action: "set_policy", allow_agents }, cameraStateOf),
     },
   }
 }

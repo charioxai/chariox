@@ -92,9 +92,7 @@ const state = {
     confirmDelete: false,
     undoSendDelaySeconds: 0,
     theme: 'system',
-    disabledAgentActions: [],
   },
-  availableAgentActions: [],
   uiPrefs: {
     threadedView: true,
     fontScale: 'default',
@@ -1136,12 +1134,6 @@ async function refreshAll({ skipAgentCompose = false } = {}) {
     }
     if (Array.isArray(view.remoteImageAllowlist)) {
       state.remoteImagePolicy.replaceAllowedEntries(view.remoteImageAllowlist);
-    }
-    if (Array.isArray(view.availableAgentActions)) {
-      state.availableAgentActions = view.availableAgentActions;
-    }
-    if (Array.isArray(view.disabledAgentActions)) {
-      state.preferences = { ...state.preferences, disabledAgentActions: view.disabledAgentActions };
     }
     if (prefRes?.preferences) {
       state.preferences = { ...state.preferences, ...prefRes.preferences };

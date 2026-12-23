@@ -34,7 +34,7 @@ fn manifest_with_voice(voice: Vec<VoiceCapability>, features: Vec<RequiredFeatur
             key_id: "key-1".into(),
             name: "Example".into(),
         },
-        app_contract_version: 2,
+        app_contract_version: chariox_app_package::v2::APP_CONTRACT_VERSION_V2,
         resource_policy: "default".into(),
         world: Some(chariox_app_package::v2::APP_WORLD_1_1.into()),
         broker_contract: None,

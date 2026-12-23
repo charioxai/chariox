@@ -183,7 +183,6 @@ export interface DeviceNotificationsState { readonly do_not_disturb: boolean }
 export type CameraFacing = "back" | "front" | "external"
 export type CameraFlashMode = "off" | "auto" | "on" | "torch"
 export type CameraCaptureMode = "photo" | "video"
-export type CameraAgentPolicy = "allow" | "ask" | "deny"
 export interface CameraResolution { readonly width: number; readonly height: number }
 export interface CameraDevice {
   readonly id: string
@@ -225,13 +224,11 @@ export interface CameraMediaItem {
   readonly camera_id?: string
   readonly facing?: CameraFacing
 }
-export interface CameraPolicy { readonly allow_agents: CameraAgentPolicy }
 export interface CameraState {
   readonly revision: number
   readonly cameras: readonly CameraDevice[]
   readonly settings: CameraSettings
   readonly active: CameraActivity
-  readonly policy: CameraPolicy
   readonly save_dir: string
   readonly gallery: readonly CameraMediaItem[]
 }
@@ -268,7 +265,6 @@ export type CameraCommand =
     }
   | { readonly action: "gallery"; readonly limit?: number }
   | { readonly action: "read_media" | "delete_media"; readonly path: string }
-  | { readonly action: "set_policy"; readonly allow_agents: CameraAgentPolicy }
 
 export interface LocationState {
   readonly enabled: boolean

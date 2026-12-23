@@ -4,7 +4,6 @@
 use crate::session::AppPanelPlacement;
 #[cfg(test)]
 use crate::session::{AppPanelLayout, AppPanelPlacement};
-mod action_approvals;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -91,7 +90,6 @@ struct SessionViews {
     /// Background views have no human restore intent after browser loss.
     unprojected: std::collections::HashSet<String>,
     /// Existing permission answers, scoped to this session and exact grant.
-    action_approvals: action_approvals::ActionApprovals,
     registrations: u64,
     /// Physical browser identity from the existing authenticated inventory.
     /// CDP connection generations alone do not prove a document was lost.
@@ -653,8 +651,7 @@ impl AppViews {
     /// controller still shows (their calls are answered, as unbound); the last
     /// pass removes the session atomically so a concurrent open restarts it.
     /// The user's revocations outlive the views: a later focus change still
-    /// does not bind a revoked pair. Lasting action approval answers likewise
-    /// survive closing a view; retained authority still fences revocation.
+    /// does not bind a revoked pair.
     pub(crate) fn keep_pumping(&self, session: &str) -> bool {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         match sessions.get(session) {
@@ -664,16 +661,15 @@ impl AppViews {
                 true
             }
             _ => {
-                let (revoked, action_approvals) = sessions
+                let revoked = sessions
                     .remove(session)
-                    .map(|views| (views.revoked, views.action_approvals))
+                    .map(|views| views.revoked)
                     .unwrap_or_default();
-                if !revoked.is_empty() || !action_approvals.is_empty() {
+                if !revoked.is_empty() {
                     sessions.insert(
                         session.to_owned(),
                         SessionViews {
                             revoked,
-                            action_approvals,
                             ..Default::default()
                         },
                     );

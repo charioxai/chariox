@@ -10,10 +10,9 @@ use super::camera_thermal::CAMERA_THERMAL_STOP_CODE;
 use super::panel::{Followed, Panels};
 use crate::error::DaemonError;
 use crate::local::{
-    CameraActivity, CameraAgentPolicy, CameraCaptureMode, CameraCommand, CameraDevice,
-    CameraFacing, CameraFlashMode, CameraMediaItem, CameraMediaKind, CameraPolicy,
-    CameraPreviewFrame, CameraResolution, CameraResult, CameraSettings, CameraState, DeviceArea,
-    DeviceAvailability,
+    CameraActivity, CameraCaptureMode, CameraCommand, CameraDevice, CameraFacing, CameraFlashMode,
+    CameraMediaItem, CameraMediaKind, CameraPreviewFrame, CameraResolution, CameraResult,
+    CameraSettings, CameraState, DeviceArea, DeviceAvailability,
 };
 use crate::session::unix_epoch_ms;
 use base64::Engine;
@@ -115,7 +114,6 @@ pub(crate) trait CameraBackend: Send + Sync {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedCameraConfig {
     settings: CameraSettings,
-    policy: CameraPolicy,
 }
 
 impl Default for PersistedCameraConfig {
@@ -128,9 +126,6 @@ impl Default for PersistedCameraConfig {
                 timer_seconds: 0,
                 zoom_tenths: 10,
                 mode: CameraCaptureMode::Photo,
-            },
-            policy: CameraPolicy {
-                allow_agents: CameraAgentPolicy::Allow,
             },
         }
     }
@@ -339,13 +334,6 @@ impl CameraController {
             Ok(outcome) => outcome,
             Err(_) => (false, self.current_revision()),
         }
-    }
-
-    pub(crate) fn policy(&self) -> CameraPolicy {
-        self.inner
-            .lock()
-            .map(|guard| guard.config.policy)
-            .unwrap_or_default()
     }
 
     pub(crate) async fn availability(&self) -> DeviceAvailability {
@@ -922,16 +910,6 @@ impl CameraController {
                     state,
                 })
             }
-            CameraCommand::SetPolicy { allow_agents } => {
-                {
-                    let mut guard = self.lock_inner()?;
-                    guard.config.policy.allow_agents = allow_agents;
-                    save_persisted_config(&self.settings_path, &guard.config)?;
-                }
-                self.bump_revision(panels);
-                let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
-                Ok(CameraResult::State { state })
-            }
         }
     }
 
@@ -1262,7 +1240,7 @@ impl CameraController {
                 .ok()
                 .and_then(|m| m.modified().ok())
         };
-        let (settings, active, policy, cached_gallery, cache_gen) = {
+        let (settings, active, cached_gallery, cache_gen) = {
             let mut guard = self.lock_inner()?;
             if guard
                 .config
@@ -1300,7 +1278,6 @@ impl CameraController {
             (
                 guard.config.settings.clone(),
                 guard.active.clone(),
-                guard.config.policy,
                 cached,
                 guard.gallery_cache_gen,
             )
@@ -1335,7 +1312,6 @@ impl CameraController {
             cameras,
             settings,
             active,
-            policy,
             save_dir: self.save_dir.display().to_string(),
             gallery,
         })

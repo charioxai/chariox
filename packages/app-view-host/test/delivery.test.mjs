@@ -9,7 +9,7 @@ import { base64, unbase64 } from '../bundle.mjs';
 
 async function fixture() {
   const key = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
-  const packed = await packView({ schema: 'chariox.app.v2', appContractVersion: 2,
+  const packed = await packView({ schema: 'chariox.app.v2', appContractVersion: 3,
     publisher: { id: 'com.example', keyId: 'test' }, ui: { entry: 'ui/index.html' } },
   { schema: 'chariox.app-view-source.v1', rootId: 'root', script: '/*' + 'x'.repeat(100000) + '*/', style: '' }, key);
   const bytes = unbase64(packed.bundle.files[0].body_base64);
@@ -157,7 +157,7 @@ test('verified cache hit skips redundant entry hashing while still enforcing sig
 test('cold multi-chunk delivery warms chunk 0 first, pipelines remaining reads concurrently, and keeps progress monotonic', async () => {
   const key = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
   const packed = await packView(
-    { schema: 'chariox.app.v2', appContractVersion: 2, publisher: { id: 'com.example', keyId: 'test' }, ui: { entry: 'ui/index.html' } },
+    { schema: 'chariox.app.v2', appContractVersion: 3, publisher: { id: 'com.example', keyId: 'test' }, ui: { entry: 'ui/index.html' } },
     { schema: 'chariox.app-view-source.v1', rootId: 'root', script: '/*' + 'p'.repeat(400_000) + '*/', style: '' },
     key,
   );

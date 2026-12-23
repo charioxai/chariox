@@ -29,6 +29,7 @@ pub(crate) mod app_activation;
 pub(crate) mod app_active_release;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_agent_permissions;
+pub(crate) mod app_agent_rules;
 pub(crate) mod app_automations;
 pub(crate) mod app_bindings;
 pub(crate) mod app_connections;
@@ -51,7 +52,6 @@ pub(crate) mod app_publisher_operations;
 pub(crate) mod app_publishers;
 pub(crate) mod app_snapshot_restore;
 pub(crate) mod app_snapshots;
-pub(crate) mod app_standing;
 pub(crate) mod app_state;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_tools;
@@ -351,7 +351,7 @@ enum DurableWriterRequest {
     AppHostAction(Box<app_host_actions::HostActionRequest>),
     AppConnectionGrant(Box<app_connections::ConnectionGrantRequest>),
     AppAccount(Box<app_accounts::AccountRequest>),
-    AppStanding(Box<app_standing::StandingRequest>),
+    AppAgentRule(Box<app_agent_rules::AgentRuleRequest>),
     AppAgentPermission(Box<app_agent_permissions::AgentPermissionRequest>),
     AppBinding(Box<app_bindings::AppBindingRequest>),
     AppAutomation(Box<app_automations::AppAutomationRequest>),
@@ -746,7 +746,7 @@ impl DurableKernelStateStore {
             .and_then(|()| app_host_actions::initialize(&connection))
             .and_then(|()| app_connections::initialize(&connection))
             .and_then(|()| app_accounts::initialize(&connection))
-            .and_then(|()| app_standing::initialize(&connection))
+            .and_then(|()| app_agent_rules::initialize(&connection))
             .and_then(|()| app_agent_permissions::initialize(&connection))
             .map_err(|_| DaemonError::LocalTransport {
                 operation: "durable_state.app_file_grants",
@@ -2194,8 +2194,8 @@ fn run_durable_writer_with(
                 app_accounts::execute(&mut connection, *request);
                 continue;
             }
-            DurableWriterRequest::AppStanding(request) => {
-                app_standing::execute(&mut connection, *request);
+            DurableWriterRequest::AppAgentRule(request) => {
+                app_agent_rules::execute(&mut connection, *request);
                 continue;
             }
             DurableWriterRequest::AppAgentPermission(request) => {

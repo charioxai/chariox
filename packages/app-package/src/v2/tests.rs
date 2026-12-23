@@ -112,6 +112,20 @@ fn base() -> Fixture {
     fixture(&document["shared"])
 }
 
+/// The fixture's App with only the function in its tools document.
+fn without_view_actions(fixture: &mut Fixture) {
+    if let Some(actions) = fixture.manifest.ui_actions.take() {
+        fixture.files.remove(&actions);
+    }
+    for group in &mut fixture.manifest.agent_actions {
+        group.actions.retain(|name| name == "create_todo");
+    }
+    fixture
+        .manifest
+        .agent_actions
+        .retain(|group| !group.actions.is_empty());
+}
+
 fn packed(fixture: &Fixture, reviews: &[&str]) -> Vec<u8> {
     let reviews: Vec<_> = reviews
         .iter()
@@ -508,20 +522,16 @@ fn tampering_and_serialized_native_code_are_refused() {
 fn ui_action_declarations_are_validated() {
     let mut fixture = base();
     let closed = json!({"type":"object","additionalProperties":false});
-    let action = |name: &str, effect: &str, reason: Option<&str>| {
-        let mut value =
-            json!({"name": name, "description": "d", "inputSchema": closed, "effect": effect});
-        if let Some(reason) = reason {
-            value["approvalReason"] = json!(reason);
-        }
-        value
-    };
+    let action = |name: &str| json!({"name": name, "description": "d", "inputSchema": closed});
+    let mut bad_view = action("pay");
+    bad_view["confirmationView"] = json!("Bad View");
+    let mut retired = action("read_it");
+    retired["effect"] = json!("read");
     let cases = [
-        vec![action("clear", "approval", None)],
-        vec![action("pay", "person_confirmed", None)],
-        vec![action("read_it", "read", Some("why"))],
-        vec![action("same", "read", None), action("same", "write", None)],
-        vec![action("Bad-Name", "read", None)],
+        vec![bad_view],
+        vec![retired],
+        vec![action("same"), action("same")],
+        vec![action("Bad-Name")],
     ];
     for actions in cases {
         fixture.files.insert(
@@ -542,59 +552,19 @@ fn ui_action_declarations_are_validated() {
     let verified_bytes = packed(&base(), &[]);
     let policy = policy();
     let verified = verify(&verified_bytes, &policy).unwrap();
-    let effects: Vec<_> = verified.ui_actions().iter().map(|a| a.effect).collect();
-    assert_eq!(
-        effects,
-        [
-            UiActionEffect::Write,
-            UiActionEffect::Read,
-            UiActionEffect::Approval
-        ]
-    );
-}
-
-#[test]
-fn a_signed_person_confirmed_action_names_its_compact_view() {
-    let mut fixture = base();
-    let mut document: serde_json::Value =
-        serde_json::from_slice(&fixture.files["schemas/ui-actions.json"]).unwrap();
-    let action = document["uiActions"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|action| action["effect"] == "approval")
-        .unwrap();
-    action["effect"] = json!("person_confirmed");
-    action.as_object_mut().unwrap().remove("approvalReason");
-    action["confirmationView"] = json!("review_payment");
-    fixture.files.insert(
-        "schemas/ui-actions.json".into(),
-        serde_json::to_vec(&document).unwrap(),
-    );
-    let bytes = pack(
-        &fixture.manifest,
-        &fixture.files,
-        &key(),
-        &[],
-        &Limits::default(),
-    )
-    .expect("a signed person-confirmed action must declare its confirmation view");
-    let verified = verify(&bytes, &policy()).unwrap();
-    let actions = serde_json::to_value(verified.ui_actions()).unwrap();
-    let action = actions
-        .as_array()
-        .unwrap()
+    let names: Vec<_> = verified
+        .ui_actions()
         .iter()
-        .find(|a| a["effect"] == "person_confirmed")
-        .unwrap();
-    assert_eq!(action["confirmationView"], "review_payment");
+        .map(|action| action.name.as_str())
+        .collect();
+    assert_eq!(names, ["add_todo", "list_todos", "clear_list"]);
 }
 
 #[test]
 fn a_confirmation_view_cannot_be_replaced_in_the_runtime_registration() {
     let signed: UiActionDeclaration = serde_json::from_value(json!({
         "name":"pay", "description":"Pay", "inputSchema":{"type":"object"},
-        "effect":"person_confirmed", "confirmationView":"review_payment"
+        "confirmationView":"review_payment"
     }))
     .unwrap();
     let mut registered = signed.clone();
@@ -656,18 +626,15 @@ fn a_mismatch_names_the_action_and_the_part_that_differs() {
         description: "Add".to_owned(),
         input_schema: schema,
         output_schema: None,
-        effect: UiActionEffect::Write,
-        approval_reason: None,
         confirmation_view: None,
-        standing: None,
     }];
     let mut registered = declared.clone();
-    registered[0].effect = UiActionEffect::Read;
+    registered[0].description = "Other".to_owned();
     let message = check_agreement(&declared, &registered)
         .unwrap_err()
         .to_string();
     assert!(
-        message.contains("add_todo") && message.contains("effect"),
+        message.contains("add_todo") && message.contains("description"),
         "{message}"
     );
 }
@@ -769,9 +736,7 @@ fn package_policy_cannot_admit_unregistered_worlds_or_migrations() {
 #[test]
 fn kernel_verifier_admits_the_registered_signed_migration_world() {
     let mut fixture = base();
-    if let Some(actions) = fixture.manifest.ui_actions.take() {
-        fixture.files.remove(&actions);
-    }
+    without_view_actions(&mut fixture);
     fixture.manifest.required_features = fixture.manifest.derive_features();
     let bytes = packed(&fixture, &[]);
     let policy = crate::VerificationPolicy::new(619, policy().trusted_publishers);
@@ -783,9 +748,7 @@ fn kernel_verifier_admits_the_registered_signed_migration_world() {
 
 fn routing_fixture() -> Fixture {
     let mut fixture = base();
-    if let Some(actions) = fixture.manifest.ui_actions.take() {
-        fixture.files.remove(&actions);
-    }
+    without_view_actions(&mut fixture);
     fixture.manifest.world = Some(APP_WORLD_1_1.into());
     fixture.manifest.capabilities.event_routing = Some(crate::EventRouting {
         generator: "dev.chariox.github".into(),
@@ -1011,117 +974,6 @@ fn generic_verifier_refuses_a_signed_unknown_required_feature() {
         code(crate::verify_app(&bytes, &generic)),
         crate::ErrorCode::InvalidManifest
     );
-}
-
-fn actions_with_standing(
-    effect: &str,
-    standing: Value,
-    properties: Value,
-) -> crate::Result<Vec<UiActionDeclaration>> {
-    let mut action = json!({
-        "name": "merge_pull_request", "description": "Merge", "effect": effect,
-        "inputSchema": {"type": "object", "additionalProperties": false, "properties": properties, "required": ["repo"]},
-        "standing": standing
-    });
-    match effect {
-        "approval" => action["approvalReason"] = json!("Merges the pull request"),
-        "person_confirmed" => action["confirmationView"] = json!("preview_merge"),
-        _ => {}
-    }
-    let document = serde_json::to_vec(&json!({"uiActions": [action]})).unwrap();
-    super::ui_actions::read_ui_actions(&document, &Limits::default())
-}
-
-#[test]
-fn a_standing_declaration_names_a_closed_class_and_the_required_text_property_with_the_repository()
-{
-    let repo = json!({"repo": {"type": "string"}, "account": {"type": "string"}});
-    let declared = actions_with_standing(
-        "person_confirmed",
-        json!({"class": "merge", "repo": "repo", "account": "account"}),
-        repo.clone(),
-    )
-    .unwrap();
-    assert_eq!(
-        declared[0].standing_use(&json!({"repo": "Owner/Name"})),
-        Some(StandingUse {
-            class: StandingClass::Merge,
-            repo: "owner/name".into(),
-            account: None
-        })
-    );
-    assert_eq!(
-        declared[0]
-            .standing_use(&json!({"repo": "o/r", "account": "home"}))
-            .unwrap()
-            .account
-            .as_deref(),
-        Some("home"),
-        "the account the call names"
-    );
-    assert_eq!(declared[0].standing_use(&json!({"other": 1})), None);
-    // Only what asks can carry it, and only a class that exists.
-    assert!(actions_with_standing(
-        "write",
-        json!({"class": "merge", "repo": "repo", "account": "account"}),
-        repo.clone()
-    )
-    .is_err());
-    assert!(actions_with_standing(
-        "person_confirmed",
-        json!({"class": "force_push", "repo": "repo", "account": "account"}),
-        repo.clone()
-    )
-    .is_err());
-    assert!(actions_with_standing(
-        "person_confirmed",
-        json!({"class": "merge", "repo": "missing", "account": "account"}),
-        repo.clone()
-    )
-    .is_err());
-    assert!(actions_with_standing(
-        "person_confirmed",
-        json!({"class": "merge", "repo": "repo", "account": "account"}),
-        json!({"repo": {"type": "integer"}})
-    )
-    .is_err());
-    assert!(
-        actions_with_standing(
-            "person_confirmed",
-            json!({"class": "merge", "repo": "repo", "account": "other"}),
-            repo.clone()
-        )
-        .is_err(),
-        "the account property must be a text property of the input"
-    );
-    assert!(actions_with_standing(
-        "person_confirmed",
-        json!({"class": "merge", "repo": "repo", "account": "account", "branch": "x"}),
-        repo
-    )
-    .is_err());
-}
-
-#[test]
-fn a_standing_declaration_cannot_be_added_in_the_runtime_registration() {
-    let signed: UiActionDeclaration = serde_json::from_value(json!({
-        "name":"merge_pull_request", "description":"Merge", "inputSchema":{"type":"object"},
-        "effect":"person_confirmed", "confirmationView":"preview_merge"
-    }))
-    .unwrap();
-    let mut registered = signed.clone();
-    registered.standing = Some(StandingDeclaration {
-        class: StandingClass::Merge,
-        repo: Some("repo".into()),
-        account: "account".into(),
-    });
-    assert!(matches!(
-        check_registration(&[signed], &registered),
-        Err(UiActionMismatch::Differs {
-            field: UiActionField::Standing,
-            ..
-        })
-    ));
 }
 
 fn node_fixture() -> Fixture {

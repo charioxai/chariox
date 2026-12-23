@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createCalendar } from '../runtime/calendar.mjs';
+import { groupOf } from './groups.mjs';
 
 const startMs = Date.UTC(2030, 3, 5, 12);
 const endMs = startMs + 3600000;
@@ -31,11 +32,11 @@ test('person preview, create, overlap, move, stale conflict and delete', async (
   const { tools } = open(t);
   const actions = tools.view_actions();
   for (const name of ['create', 'edit', 'delete', 'undo']) {
-    assert.equal(actions.find((a) => a.name === 'calendar_' + name).effect, 'write');
+    assert.equal(groupOf('calendar_' + name), 'change');
   }
   for (const name of ['invite', 'update_meeting', 'cancel_meeting', 'respond']) {
     const action = actions.find((a) => a.name === 'calendar_' + name);
-    assert.equal(action.effect, 'person_confirmed');
+    assert.equal(groupOf(action.name), 'invite');
     assert.equal(typeof tools[action.confirmationView], 'function');
   }
 

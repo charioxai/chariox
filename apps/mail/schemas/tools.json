@@ -206,11 +206,6 @@
               "confirmDelete": { "type": "boolean" },
               "undoSendDelaySeconds": { "type": "integer" },
               "theme": { "type": "string" },
-              "disabledAgentActions": {
-                "type": "array",
-                "maxItems": 64,
-                "items": { "type": "string", "maxLength": 64 }
-              },
               "identitiesByAccount": {
                 "type": "object",
                 "additionalProperties": {
@@ -703,11 +698,6 @@
               "confirmDelete": { "type": "boolean" },
               "undoSendDelaySeconds": { "type": "integer" },
               "theme": { "type": "string" },
-              "disabledAgentActions": {
-                "type": "array",
-                "maxItems": 64,
-                "items": { "type": "string", "maxLength": 64 }
-              },
               "identitiesByAccount": {
                 "type": "object",
                 "additionalProperties": {
@@ -836,34 +826,6 @@
         "properties": {
           "accountId": { "type": "string", "maxLength": 64 },
           "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
-        }
-      }
-    },
-    {
-      "name": "mail_send_permission_status",
-      "description": "Advisory summary of per-account standing send_message permission posture from caller-provided grants and /sudo state (enforced solely by the kernel)",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
-          "standingGrants": {
-            "type": "array",
-            "maxItems": 64,
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "id": { "type": "string" },
-                "class": { "type": "string" },
-                "account": { "type": "string" },
-                "vaultBindingId": { "type": "string" },
-                "expiresAtMs": { "type": "integer" },
-                "revoked": { "type": "boolean" }
-              }
-            }
-          },
-          "inLiveSudo": { "type": "boolean" }
         }
       }
     }

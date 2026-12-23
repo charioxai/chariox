@@ -24,8 +24,7 @@
         "app"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "app.open_installed",
@@ -48,8 +47,7 @@
         "app"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.open",
@@ -95,8 +93,7 @@
         ]
       },
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.star",
@@ -123,8 +120,7 @@
         "starred"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "project.open",
@@ -147,8 +143,7 @@
         "project"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "project.pin",
@@ -175,8 +170,7 @@
         "pinned"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.focus",
@@ -194,8 +188,7 @@
         "window"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.close",
@@ -216,8 +209,7 @@
         "window"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.minimize",
@@ -235,8 +227,7 @@
         "window"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.maximize",
@@ -254,8 +245,7 @@
         "window"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.move",
@@ -281,8 +271,7 @@
         "direction"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "desk.switch",
@@ -300,8 +289,7 @@
         "desk"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "desk.add",
@@ -311,8 +299,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "dock.keep",
@@ -341,8 +328,7 @@
         "app"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "dock.remove",
@@ -371,8 +357,7 @@
         "app"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "dock.hide",
@@ -388,8 +373,7 @@
         "hidden"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.open",
@@ -405,8 +389,7 @@
         "open"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.pin",
@@ -422,8 +405,7 @@
         "pinned"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.width",
@@ -443,8 +425,7 @@
         "width"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.filter",
@@ -494,8 +475,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.search",
@@ -512,8 +492,7 @@
         "query"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.focus_previous",
@@ -523,8 +502,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.focus_next",
@@ -534,8 +512,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.float",
@@ -556,8 +533,7 @@
         "floating"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.float_move",
@@ -584,8 +560,7 @@
         "direction"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.float_resize",
@@ -612,8 +587,7 @@
         "change"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.previous",
@@ -629,8 +603,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.next",
@@ -646,8 +619,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.close",
@@ -668,8 +640,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.to_previous_window",
@@ -685,8 +656,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.to_next_window",
@@ -702,8 +672,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.detach",
@@ -719,8 +688,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "desk.previous",
@@ -730,8 +698,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "desk.next",
@@ -741,8 +708,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "desk.overview",
@@ -752,8 +718,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "desk.remove",
@@ -771,8 +736,7 @@
         "desk"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.view_previous",
@@ -788,8 +752,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.view_next",
@@ -805,8 +768,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.view_close",
@@ -822,8 +784,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.views_arrange",
@@ -839,8 +800,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.views_fullscreen",
@@ -856,8 +816,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.pane_previous",
@@ -867,8 +826,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.pane_next",
@@ -878,8 +836,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.pane_above",
@@ -889,8 +846,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.pane_below",
@@ -900,8 +856,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.column_width",
@@ -911,8 +866,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.column_left",
@@ -922,8 +876,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.column_right",
@@ -933,8 +886,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.stack_left",
@@ -944,8 +896,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.stack_right",
@@ -955,8 +906,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.pane_hide",
@@ -966,8 +916,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.agent_new",
@@ -977,8 +926,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.overview",
@@ -988,8 +936,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.panes_fullscreen",
@@ -999,8 +946,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.rename",
@@ -1029,8 +975,7 @@
         "name"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.open",
@@ -1058,8 +1003,7 @@
         "workflow"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.new",
@@ -1069,8 +1013,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "environment.open",
@@ -1093,8 +1036,7 @@
         "project"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "bar.fixed",
@@ -1110,8 +1052,7 @@
         "fixed"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "headers.show",
@@ -1127,8 +1068,7 @@
         "shown"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "shortcuts.open",
@@ -1143,8 +1083,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "settings.open",
@@ -1183,8 +1122,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "dock.reorder",
@@ -1219,8 +1157,7 @@
         "index"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.group",
@@ -1242,8 +1179,7 @@
         "group"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "dock.show",
@@ -1257,8 +1193,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.popout",
@@ -1274,8 +1209,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "window.arrange_tabs",
@@ -1323,8 +1257,7 @@
         "preset"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "tab.select",
@@ -1347,8 +1280,7 @@
         "tab"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.new",
@@ -1358,8 +1290,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "shell.fullscreen",
@@ -1373,8 +1304,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "shell.reload",
@@ -1384,8 +1314,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "shortcuts.rebind",
@@ -1409,8 +1338,7 @@
         "binding"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notice.dismiss",
@@ -1420,8 +1348,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notice.download",
@@ -1441,8 +1368,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "owner_view.end",
@@ -1463,8 +1389,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "panel.hidden",
@@ -1480,8 +1405,7 @@
         "open"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.panel",
@@ -1500,8 +1424,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.view_select",
@@ -1524,8 +1447,7 @@
         "view"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.view_open",
@@ -1556,8 +1478,7 @@
         "view"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.view_remove",
@@ -1588,8 +1509,7 @@
         "view"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.app_open",
@@ -1618,8 +1538,7 @@
         "app"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.agent_select",
@@ -1652,8 +1571,7 @@
         "agent"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.agent_hide",
@@ -1686,8 +1604,7 @@
         "hidden"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.carry",
@@ -1716,8 +1633,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.setup_step",
@@ -1742,8 +1658,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.terminal",
@@ -1778,8 +1693,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.retry",
@@ -1795,8 +1709,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.scroll",
@@ -1821,8 +1734,7 @@
         "to"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.continue",
@@ -1838,8 +1750,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.plan",
@@ -1865,8 +1776,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.queue",
@@ -1915,8 +1825,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.trigger",
@@ -1954,8 +1863,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.job",
@@ -1998,8 +1906,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.run_action",
@@ -2056,8 +1963,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.reparent",
@@ -2091,8 +1997,7 @@
         "agent"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.sub_agents",
@@ -2111,8 +2016,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "agent.wait_cancel",
@@ -2149,8 +2053,7 @@
         "room"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "room.offer",
@@ -2180,8 +2083,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "pane.disclosure",
@@ -2212,8 +2114,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "pane.copy",
@@ -2233,8 +2134,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "pane.image_preview",
@@ -2266,8 +2166,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.choose_room",
@@ -2296,8 +2195,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.select",
@@ -2320,8 +2218,7 @@
         "workflow"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.surface",
@@ -2348,8 +2245,7 @@
         "surface"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.logs",
@@ -2368,8 +2264,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.inspect",
@@ -2411,8 +2306,7 @@
         "target"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.run",
@@ -2458,8 +2352,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.configure",
@@ -2482,8 +2375,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.responsible",
@@ -2538,8 +2430,7 @@
         "target"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.node",
@@ -2597,8 +2488,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.node_steer",
@@ -2634,8 +2524,7 @@
         "node"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.edge",
@@ -2702,8 +2591,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.endpoint",
@@ -2749,8 +2637,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.queue",
@@ -2796,8 +2683,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.schema",
@@ -2856,8 +2742,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.schedule",
@@ -2978,8 +2863,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.publication",
@@ -3073,8 +2957,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.notification",
@@ -3138,8 +3021,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "workflow.code",
@@ -3166,8 +3048,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "kernel.select",
@@ -3190,8 +3071,7 @@
         "machine"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "kernel.offload_retry",
@@ -3216,8 +3096,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "machine.view",
@@ -3253,8 +3132,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "settings.theme",
@@ -3280,8 +3158,7 @@
         "theme"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "settings.add_machine",
@@ -3302,8 +3179,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "dictation.configure",
@@ -3339,8 +3215,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notifications.view",
@@ -3365,8 +3240,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notifications.card",
@@ -3414,8 +3288,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notifications.subscription",
@@ -3469,8 +3342,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notifications.source",
@@ -3524,8 +3396,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "notifications.subscribe_source",
@@ -3560,8 +3431,7 @@
         "source"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "extensions.open_app",
@@ -3584,8 +3454,7 @@
         "app"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "skills.view",
@@ -3621,8 +3490,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "provider.usage",
@@ -3641,8 +3509,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "developer.inspector",
@@ -3669,8 +3536,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "developer.link_carrier",
@@ -3696,8 +3562,7 @@
         "mode"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.machine",
@@ -3720,8 +3585,7 @@
         "machine"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.view",
@@ -3752,8 +3616,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.navigate",
@@ -3783,8 +3646,7 @@
         "path"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.tab",
@@ -3815,8 +3677,7 @@
         "path"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.entry",
@@ -3861,8 +3722,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.conflict",
@@ -3892,8 +3752,7 @@
         "choice"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.transfers",
@@ -3925,8 +3784,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "files.viewer",
@@ -3956,8 +3814,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "environment.machine",
@@ -3980,8 +3837,7 @@
         "machine"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "environment.operation",
@@ -4009,8 +3865,7 @@
         "action"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "vault.machine",
@@ -4033,8 +3888,7 @@
         "machine"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "pane.find",
@@ -4063,8 +3917,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.tab_open",
@@ -4085,8 +3938,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.tab_show",
@@ -4117,8 +3969,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.tab_focus",
@@ -4144,8 +3995,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.tab_close",
@@ -4171,8 +4021,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.navigate",
@@ -4200,8 +4049,7 @@
         "url"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.back",
@@ -4217,8 +4065,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.forward",
@@ -4234,8 +4081,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.reload",
@@ -4251,8 +4097,7 @@
       },
       "required": [],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   },
   {
     "name": "browser.view",
@@ -4277,7 +4122,6 @@
         "mode"
       ],
       "additionalProperties": false
-    },
-    "effect": "write"
+    }
   }
 ]

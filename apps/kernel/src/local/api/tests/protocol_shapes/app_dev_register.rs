@@ -45,7 +45,7 @@ fn app_dev_register_snapshot_and_default_source() {
         installation: AppInstallationSummary {
             installation_id: "dev".into(),
             events: vec![],
-            standing_permissions: 0,
+            agent_groups: Vec::new(),
             app_id: "com.example.dev".into(),
             channel: InstallationChannel::Dev,
             dev_room_id: Some("room".into()),
@@ -80,6 +80,6 @@ fn app_dev_register_snapshot_and_default_source() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "3fe84072d90ff02a1fb1e3b88e3f44abfa275acd9c234486a2c09444572b6aba"
+        "eebd24afa8f570488bfaaa861a4bdbd7f38af82c67d3cc5fb3b8515f73aec62e"
     );
 }

@@ -26,7 +26,7 @@ import { useCompact } from "./use-compact.js"
 import type { InteractionBrowser } from "./interaction-browser-region.js"
 import { VaultUnlockForm } from "./vault-unlock-form.js"
 import { PaymentDetail } from "./payment-approval-card.js"
-import { AppConfirmationDetail, AppConfirmationPreviewRows, appConfirmationTitle, hasInlineAppConfirmationPreview, isAppConfirmationCancelChoice } from "./app-confirmation-card.js"
+import { AppConfirmationDetail, AppConfirmationSummary } from "./app-confirmation-card.js"
 import { readPromptFiles } from "./prompt-attachments.js"
 
 const interactionBrowserRegion = deferredChunk("interaction-browser-region.load", () => import("./interaction-browser-region.js"))
@@ -208,15 +208,14 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
         const unlock = vaultUnlockOptions(interaction)
         const tabId = interaction.browserTabId ?? interaction.browserRegion?.tab_id
         const confirming = interaction.appConfirmation
-        const inlineConfirm = hasInlineAppConfirmationPreview(interaction)
-        const baseConfirmTitle = confirming ? appConfirmationTitle(interaction, asker(interaction)) : ""
+        const baseConfirmTitle = confirming ? interaction.title : ""
         const subAsker = askedBy?.(interaction) ?? null
         const confirmTitle = confirming && subAsker && !baseConfirmTitle.includes(subAsker) ? `${subAsker} · ${baseConfirmTitle}` : baseConfirmTitle
         const label = confirming ? confirmTitle : interaction.payment ? `${asker(interaction)} wants to pay` : `${who(interaction)}${interaction.title || kindLabel(interaction)}`
         const words = confirming ? confirmTitle : interaction.payment ? `${asker(interaction)} wants to pay at ${interaction.payment.origin.replace(/^https:\/\//, "")}` : interaction.title && requestedCommand(interaction.message) ? null : `${who(interaction)}${cardText(interaction)}`
         const kind = confirming ? "Confirm" : interaction.payment ? "Payment" : kindLabel(interaction)
         const time = formatRecentTimestamp(interaction.requestedAtMs, now)
-        const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && (!confirming || inlineConfirm || isAppConfirmationCancelChoice(choice)) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles))
+        const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles))
         const leading = leadingChoice(interaction)
 
         const shortenedMessage = words !== null && !words.includes(interaction.message)
@@ -224,23 +223,21 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
         const hasWorkChoice = Boolean(
           (interaction.kind === "choice" && !unlock && tabId && actions.showPage)
           || (interaction.filePick && actions.grantFiles)
-          || (confirming && !inlineConfirm)
           || visibleChoices.length > 0
           || (!unlock && !confirming && visibleChoices.length === 0)
           || interaction.customChoice,
         )
         return (
-          <article key={interaction.id} className="agent-work-item" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-work-choice={hasWorkChoice ? "true" : undefined} data-has-inline-reply={hasInlineReply ? "true" : undefined} data-has-inline-preview={inlineConfirm ? "true" : undefined} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending === interaction.id}>
+          <article key={interaction.id} className="agent-work-item" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-work-choice={hasWorkChoice ? "true" : undefined} data-has-inline-reply={hasInlineReply ? "true" : undefined} data-has-inline-preview={confirming ? "true" : undefined} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending === interaction.id}>
             <span className="work-kind">{kind}</span>
             <ActionControl action="interaction.answer"><button type="button" className="work-copy" data-action="read-interaction" title={shortenedMessage ? interaction.message : undefined} data-tooltip={!shortenedMessage ? (words ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`) : undefined} data-tooltip-overflow={!shortenedMessage ? "span" : undefined} aria-label={`${words ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`}. Read it`} onClick={() => read(interaction)}>
               <span role={failed ? "alert" : undefined}>{failed ?? words ?? <>{who(interaction)}{interaction.title} <code className="inline">{requestedCommand(interaction.message)}</code></>}</span>
             </button></ActionControl>
-            {inlineConfirm ? <AppConfirmationPreviewRows preview={confirming!.preview!} /> : null}
+            {confirming ? <AppConfirmationSummary confirmation={confirming} /> : null}
             <span className="work-actions">
               {time ? <time className="work-countdown" title={`Asked ${formatLocaleDateTime(interaction.requestedAtMs)}`}>{time}</time> : null}
               {interaction.kind === "choice" && !unlock && tabId && actions.showPage ? <ActionControl action="browser.tab_show"><button type="button" className="work-icon-action work-choice" data-action="show-page" disabled={!!interaction.browserRoom && (actions.browser?.room?.roomId!==interaction.browserRoom.session_id || !actions.browser?.host.openRoom)} onClick={() => actions.showPage!(tabId, interaction.browserRegion?.tab_id === tabId ? { interactionId: interaction.id, generation: interaction.browserRegion.generation } : undefined)}>Show page</button></ActionControl> : null}
               {interaction.filePick && actions.grantFiles ? <ChooseFilesButton disabled={pending === interaction.id} onChosen={files => { void chooseFiles(interaction, files) }} /> : null}
-              {confirming && !inlineConfirm ? <ActionControl action="interaction.answer"><button type="button" className="work-icon-action work-choice" data-action="review-interaction" onClick={() => read(interaction)}>Review</button></ActionControl> : null}
               {visibleChoices.map(choice => (
                 <ActionControl key={choice.id} action="interaction.answer"><button type="button" className={`work-icon-action work-choice${choice.style === "danger" ? " work-delete danger" : choice.id === leading ? " primary" : ""}`} data-choice-id={choice.id} title={choice.description && choice.description !== choice.label ? choice.description : undefined} aria-description={choice.description} disabled={pending === interaction.id} onClick={() => { void send(interaction, choice) }}>{choice.label}</button></ActionControl>
               ))}
@@ -281,7 +278,7 @@ const InteractionDetail = memo(function InteractionDetail({ browser, interaction
         <div className="app-popup-body">
           {showAccessOrigin && machine ? <p className="passkey-popup-meta" data-interaction-target-machine><strong>{runtimeCardCopy.kernel_access_grant.target_machine_label}:</strong> {machine}</p> : null}
           {isMachineRequest(interaction) && interaction.title ? <p className="interaction-message">{interaction.title}</p> : null}
-          {interaction.appConfirmation ? <AppConfirmationDetail confirmation={interaction.appConfirmation} asker={asker} title={(() => { const base = appConfirmationTitle(interaction, asker); return askedByName && !base.includes(askedByName) ? `${askedByName} · ${base}` : base })()} {...(onInspectFullInput ? { onInspectFullInput } : {})} /> : interaction.payment ? <PaymentDetail payment={interaction.payment} asker={asker} room={room} /> : sudo ? <>
+          {interaction.appConfirmation ? <AppConfirmationDetail confirmation={interaction.appConfirmation} asker={asker} title={askedByName && !interaction.title.includes(askedByName) ? `${askedByName} · ${interaction.title}` : interaction.title} {...(onInspectFullInput ? { onInspectFullInput } : {})} /> : interaction.payment ? <PaymentDetail payment={interaction.payment} asker={asker} room={room} /> : sudo ? <>
             <p className="sudo-card-title" data-sudo-title>{sudo.title}</p>
             {sudoLabels.length > 0 ? <div className="sudo-card-labels" data-sudo-labels>{sudoLabels.map(value => <small key={value} className="sudo-card-label">{value}</small>)}</div> : null}
             {sudo.request ? <p className="interaction-message" data-sudo-request>{sudo.request}</p> : null}
@@ -322,7 +319,7 @@ const InteractionDetail = memo(function InteractionDetail({ browser, interaction
           {!unlock && problem ? <p role="alert">{problem}</p> : null}
           {!unlock ? <div className="dialog-actions">
             {interaction.filePick && onFiles ? <ChooseFilesButton disabled={pending} compact={false} onChosen={onFiles} /> : null}
-            {interaction.choices.filter(choice => !(choice.id === "choose_files" && interaction.filePick && onFiles)).map(choice => <ActionControl key={choice.id} action="interaction.answer"><button key={choice.id} type="button" data-choice-id={choice.id} disabled={pending || (interaction.appConfirmation !== undefined && !isAppConfirmationCancelChoice(choice) && !(interaction.appConfirmation.preview || (interaction.browserRegion && browser)))} className={!noDanger && choice.style === "danger" ? "button-danger" : choice.style === "primary" ? "button-inverted" : "button-secondary"} onClick={() => onChoose(choice)}>{choice.label}</button></ActionControl>)}
+            {interaction.choices.filter(choice => !(choice.id === "choose_files" && interaction.filePick && onFiles)).map(choice => <ActionControl key={choice.id} action="interaction.answer"><button key={choice.id} type="button" data-choice-id={choice.id} disabled={pending} className={!noDanger && choice.style === "danger" ? "button-danger" : choice.style === "primary" ? "button-inverted" : "button-secondary"} onClick={() => onChoose(choice)}>{choice.label}</button></ActionControl>)}
             {!interaction.appConfirmation && interaction.choices.filter(choice => !(choice.id === "choose_files" && interaction.filePick && onFiles)).length === 0 ? <ActionControl action="interaction.answer"><button type="button" data-choice-id="cancel" disabled={pending} className="button-secondary" onClick={() => onChoose({ id: "cancel" })}>{runtimeCardCopy.Question.dismiss_label}</button></ActionControl> : null}
             {custom ? <ActionControl action="interaction.answer"><button type="button" className="button-inverted" disabled={pending || tooShort} onClick={() => onChoose({ id: custom.id }, reply)}>{custom.label || "Send"}</button></ActionControl> : null}
           </div> : null}

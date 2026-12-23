@@ -67,9 +67,7 @@ export class MailActions {
   // ---- Reserved AV3 backend-served view tools ----
 
   viewActions() {
-    const prefs = this.db.getPreferences();
-    const disabled = new Set(Array.isArray(prefs.disabledAgentActions) ? prefs.disabledAgentActions : []);
-    return this.uiActions.filter((action) => !disabled.has(action.name));
+    return this.uiActions;
   }
 
   viewState() {
@@ -77,8 +75,6 @@ export class MailActions {
     const folders = this.db.listFolders();
     const outbox = this.db.listOutbox(['queued', 'sending', 'partial_failure', 'paused_rebind', 'uncertain', 'failed']);
     const recent = this.db.searchMessages({ limit: 30 });
-    const prefs = this.db.getPreferences();
-    const disabled = new Set(Array.isArray(prefs.disabledAgentActions) ? prefs.disabledAgentActions : []);
     return {
       revision: this.changeSeq,
       accounts: accounts.map((a) => ({
@@ -106,13 +102,6 @@ export class MailActions {
       })),
       identitiesByAccount: this.db.listAllIdentitiesByAccount(),
       remoteImageAllowlist: this.db.listRemoteImageAllowlist(),
-      disabledAgentActions: [...disabled].sort(),
-      availableAgentActions: this.uiActions.map((a) => ({
-        name: a.name,
-        effect: a.effect,
-        description: a.description,
-        enabled: !disabled.has(a.name),
-      })),
       activeComposeDraft: this.activeComposeDraft ? { ...this.activeComposeDraft } : null,
     };
   }
@@ -241,9 +230,6 @@ export class MailActions {
       rows: [
         { label: 'Action', value: update ? 'Update Mail settings' : 'Read Mail settings' },
         { label: 'Changed fields', value: clip(keys.length ? keys.join(', ') : '(read-only)', 380) },
-        ...(Array.isArray(update?.disabledAgentActions)
-          ? [{ label: 'Disabled agent actions', value: clip(update.disabledAgentActions.join(', ') || '(none)', 380) }]
-          : []),
       ],
     };
   }

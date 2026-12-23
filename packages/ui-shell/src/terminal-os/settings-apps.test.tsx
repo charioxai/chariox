@@ -10,6 +10,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { createDataStore, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import { DataProvider } from "./data/data-context.js"
+import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { AppsSettings } from "./settings-apps.js"
 
 test("row 1163: reopening Settings > Apps renders remembered installations on the first frame before effects run", async t => {
@@ -28,6 +29,17 @@ test("row 1163: reopening Settings > Apps renders remembered installations on th
   const store = createDataStore({ principal: "user-1", persistence: null })
   store.put(appInstallationsResource, kernelId, undefined, [
     {
+      installationId: "inst-ui",
+      appId: "com.chariox.todo-demo",
+      name: "Todo Board",
+      hasView: true,
+      hasActiveRelease: true,
+      dataKept: true,
+      admissionPaused: false,
+      version: "1.2.0+b.f17483bc6392",
+      agentGroups: [],
+    },
+    {
       installationId: "inst-bg",
       appId: "com.chariox.github-events",
       name: "GitHub Events",
@@ -36,16 +48,7 @@ test("row 1163: reopening Settings > Apps renders remembered installations on th
       dataKept: true,
       admissionPaused: false,
       version: "1.0.0",
-    },
-    {
-      installationId: "inst-ui",
-      appId: "com.chariox.todo-demo",
-      name: "Todo Board",
-      hasView: true,
-      hasActiveRelease: true,
-      dataKept: true,
-      admissionPaused: false,
-      version: "1.2.0",
+      agentGroups: [],
     },
   ])
 
@@ -76,6 +79,9 @@ test("row 1163: reopening Settings > Apps renders remembered installations on th
   assert.match(firstFrameHtml, /aria-label="Open Todo Board"/)
   assert.doesNotMatch(firstFrameHtml, /aria-label="Open GitHub Events"/)
 
+  assert.ok(firstFrameHtml.indexOf("GitHub Events") < firstFrameHtml.indexOf("Todo Board"), "Apps stand by name, whatever order the kernel lists them in")
+  assert.match(firstFrameHtml, />v1\.2\.0</, "a person reads the version without the build's name")
+
   // 2) Mounted component still retains the feed subscription and reacts to subsequent store updates.
   const container = document.createElement("div")
   document.body.append(container)
@@ -104,8 +110,43 @@ test("row 1163: reopening Settings > Apps renders remembered installations on th
         dataKept: true,
         admissionPaused: true,
         version: "1.0.0",
+        agentGroups: [],
       },
     ])
   })
   assert.equal(container.querySelector("[data-settings-installed-app='inst-bg']")?.getAttribute("data-app-state"), "Background · Paused")
+})
+
+test("row 1769: the Browser row says Stopped, with the line to start it, only while the machine says so", async t => {
+  const kernel = {
+    id: "k-1769" as KernelId, name: "studio", shared: false, connectivity: { state: "connected", protocol: 1063 },
+    availability: { listed: true, machineUp: true }, roomList: { state: "ready" }, projects: [],
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  let running = false
+  const host = {
+    open: () => ({
+      client: Promise.resolve({ send: async () => ({ KernelBrowser: { result: { state: running ? "ready" : "stopped", sites: [] } } }) }),
+      close: async () => {},
+    }),
+  } as unknown as RoomBrowserHost
+  const show = async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    t.after(async () => { await act(async () => root.unmount()); container.remove() })
+    await act(async () => {
+      root.render(
+        <DataProvider store={store}>
+          <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+            <AppsSettings kernels={[kernel]} host={host} openApp={() => {}} />
+          </SelectedMachineContext.Provider>
+        </DataProvider>,
+      )
+    })
+    return [container.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent, container.querySelector("[data-signed-in-sites-stopped]") !== null]
+  }
+  assert.deepEqual(await show(), ["Stopped", true])
+  running = true
+  assert.deepEqual(await show(), ["Running", false])
 })

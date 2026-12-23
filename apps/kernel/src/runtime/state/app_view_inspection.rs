@@ -1,5 +1,6 @@
 //! Signed App release verification and confirmation framing for App view actions.
 use super::KernelRuntimeState;
+use crate::runtime::app_agent_decision::AppFacts;
 use crate::{
     error::DaemonError,
     local::{InspectAppViewRequest, LocalDaemonResponse},
@@ -50,14 +51,15 @@ impl KernelRuntimeState {
             .get(owner, view_id)
             .ok_or_else(|| error("The App view closed; reopen it"))?;
         let (binding, _) = &retained;
-        let (development, declared) = self.check_inspected_release(None, binding).await?;
+        let (development, facts) = self.check_inspected_release(None, binding).await?;
         if views.get(owner, view_id).as_ref() != Some(&retained) {
             return Err(error(
                 "The App view changed during inspection; retry /app actions",
             ));
         }
         let catalog = ViewCatalog::from_native_release(
-            &declared,
+            &facts.declared,
+            &facts.groups,
             serde_json::json!({
                 "ok": true,
                 "value": { "host": "client_native" },
@@ -78,7 +80,7 @@ impl KernelRuntimeState {
         &self,
         room: Option<&str>,
         binding: &AppViewBinding,
-    ) -> Result<(bool, Vec<chariox_app_package::v2::UiActionDeclaration>), DaemonError> {
+    ) -> Result<(bool, AppFacts), DaemonError> {
         let store = self.owned.durable_state_store.clone();
         let binding = binding.clone();
         let room = room.map(str::to_owned);
@@ -111,7 +113,7 @@ impl KernelRuntimeState {
             Ok((
                 record.channel
                     == chariox_app_runtime::installation::channel::InstallationChannel::Dev,
-                catalog.app_catalog().ui_actions().to_vec(),
+                AppFacts::of(catalog.app_catalog()),
             ))
         })
         .await
@@ -123,11 +125,13 @@ impl KernelRuntimeState {
     pub(super) async fn app_confirmation_frame(
         &self,
         binding: &AppViewBinding,
+        group: &chariox_app_package::v2::AgentActionGroup,
         action_name: &str,
     ) -> Result<crate::local::AppConfirmationFrame, DaemonError> {
         let store = self.owned.durable_state_store.clone();
         let binding = binding.clone();
         let action_name = action_name.to_owned();
+        let (group_name, labels) = (group.name.clone(), group.labels.clone());
         tokio::task::spawn_blocking(move || {
             let release = store
                 .active_app_release(&binding.owner, &binding.installation)
@@ -159,6 +163,8 @@ impl KernelRuntimeState {
                 publisher_id: release.publisher_id(),
                 publisher_name,
                 action_name,
+                group_name,
+                labels,
                 // The card writes the input it is asked about.
                 input: String::new(),
                 preview: None,

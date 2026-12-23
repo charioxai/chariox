@@ -48,10 +48,10 @@ pub(crate) struct AppViewAssets {
     /// Entry path relative to `ui/`.
     pub(crate) entry: String,
     pub(crate) assets: Vec<AppViewAsset>,
-    /// Tools verified as BOTH `idempotentTools` in the signed manifest AND `UiActionEffect::Read`
-    /// in signed `ui_actions`. Only these verified pure reads bypass durable receipt persistence.
+    /// Tools verified as BOTH `idempotentTools` in the signed manifest AND part of a
+    /// signed group that only reads. Only these verified pure reads bypass durable receipt persistence.
     pub(crate) read_only_idempotent_tools: Vec<String>,
-    /// Tools verified as `UiActionEffect::Read` in signed `ui_actions` (whether or not in
+    /// Tools of a signed group that only reads (whether or not in
     /// `idempotentTools`); any receipt written for them is marked disposable read data.
     pub(crate) read_only_tools: Vec<String>,
 }
@@ -125,7 +125,7 @@ impl DurableKernelStateStore {
             });
         }
         let (read_only_idempotent_tools, read_only_tools) = classify_verified_read_tools(
-            verified.ui_actions(),
+            &verified.agent_actions(),
             verified
                 .release_manifest()
                 .wasm()
@@ -143,20 +143,20 @@ impl DurableKernelStateStore {
 }
 
 fn classify_verified_read_tools(
-    ui_actions: Vec<chariox_app_package::v2::UiActionDeclaration>,
+    groups: &[chariox_app_package::v2::AgentActionGroup],
     idempotent_tools: &[String],
 ) -> (Vec<String>, Vec<String>) {
-    let read_ui_actions: std::collections::HashSet<String> = ui_actions
-        .into_iter()
-        .filter(|action| action.effect == chariox_app_package::v2::UiActionEffect::Read)
-        .map(|action| action.name)
+    let reads: std::collections::HashSet<String> = groups
+        .iter()
+        .filter(|group| group.does == chariox_app_package::v2::ActionDoes::Read)
+        .flat_map(|group| group.actions.iter().cloned())
         .collect();
     let read_only_idempotent_tools = idempotent_tools
         .iter()
-        .filter(|tool| read_ui_actions.contains(tool.as_str()))
+        .filter(|tool| reads.contains(tool.as_str()))
         .cloned()
         .collect();
-    let read_only_tools = read_ui_actions.into_iter().collect();
+    let read_only_tools = reads.into_iter().collect();
     (read_only_idempotent_tools, read_only_tools)
 }
 
@@ -285,33 +285,23 @@ mod tests {
 
     #[test]
     fn classify_verified_read_tools_never_marks_idempotent_writes_as_read_only() {
-        use chariox_app_package::v2::{UiActionDeclaration, UiActionEffect};
-
-        let action = |name: &str, effect: UiActionEffect| UiActionDeclaration {
-            name: name.into(),
-            description: format!("test action {name}"),
-            input_schema: serde_json::json!({"type": "object"}),
-            output_schema: None,
-            effect,
-            approval_reason: None,
-            confirmation_view: None,
-            standing: None,
-        };
-        let actions = vec![
-            action("camera_preview_frame", UiActionEffect::Read),
-            action("camera_read_media", UiActionEffect::Read),
-            action("create_todo", UiActionEffect::Write),
-            action("delete_todo", UiActionEffect::Write),
-        ];
-        // Manifest declares `create_todo` as idempotent, PLUS `undeclared_tool` which has no
-        // signed `ui_actions` entry. Neither may bypass receipts.
+        let groups: Vec<chariox_app_package::v2::AgentActionGroup> =
+            serde_json::from_value(serde_json::json!([
+                {"id": "read", "name": "See", "does": "read",
+                 "actions": ["camera_preview_frame", "camera_read_media"]},
+                {"id": "change", "name": "Change", "does": "change",
+                 "actions": ["create_todo", "delete_todo"]},
+            ]))
+            .unwrap();
+        // Manifest declares `create_todo` as idempotent, PLUS `undeclared_tool` which is in
+        // no signed group. Neither may bypass receipts.
         let idempotent = vec![
             "camera_preview_frame".to_string(),
             "create_todo".to_string(),
             "undeclared_tool".to_string(),
         ];
 
-        let (read_only_idempotent, read_only) = classify_verified_read_tools(actions, &idempotent);
+        let (read_only_idempotent, read_only) = classify_verified_read_tools(&groups, &idempotent);
         assert_eq!(read_only_idempotent, vec!["camera_preview_frame"]);
         assert!(read_only.iter().any(|t| t == "camera_preview_frame"));
         assert!(read_only.iter().any(|t| t == "camera_read_media"));

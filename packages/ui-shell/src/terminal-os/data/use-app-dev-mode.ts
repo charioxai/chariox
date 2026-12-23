@@ -414,11 +414,9 @@ export function parseInspectorResponse(response: unknown): AppDevInspectorProjec
   const uiActions: AppDevActionDeclaration[] = rawActions.flatMap((entry): AppDevActionDeclaration[] => {
     if (!isRecord(entry)) return []
     const name = readString(entry.name)
-    const rawEffect = readString(entry.effect) ?? "read"
-    const effect: AppDevActionDeclaration["effect"] = rawEffect === "write" || rawEffect === "approval" || rawEffect === "person_confirmed" ? rawEffect : "read"
     if (!name) return []
     const description = readString(entry.description)
-    return [{ name, effect, ...(description ? { description } : {}), ...(entry.inputSchema !== undefined ? { inputSchema: entry.inputSchema } : entry.input_schema !== undefined ? { inputSchema: entry.input_schema } : {}) }]
+    return [{ name, ...(description ? { description } : {}), ...(entry.inputSchema !== undefined ? { inputSchema: entry.inputSchema } : entry.input_schema !== undefined ? { inputSchema: entry.input_schema } : {}) }]
   })
 
   const registrations: AppDevRegistration[] = Array.isArray(catalog.registrations)

@@ -76,6 +76,11 @@ pub struct AppConfirmationFrame {
     pub publisher_id: String,
     pub publisher_name: String,
     pub action_name: String,
+    /// What the App calls this kind of action; the switch in Settings has the same name.
+    pub group_name: String,
+    /// What the App says such an action does to the world. The card puts it into words.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub labels: std::collections::BTreeSet<chariox_app_package::v2::ActionLabel>,
     /// The exact input the kernel runs when the person confirms, formatted by the kernel:
     /// stable pretty JSON, as the agent supplied it, cut with a "N more bytes" note when large.
     /// Shown next to the App's preview; a client never rebuilds it.

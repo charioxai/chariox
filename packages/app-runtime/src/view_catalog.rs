@@ -1,6 +1,6 @@
 //! A read-only projection shared by the agent catalog and the DEV inspector.
 //! Registrations are observations, never signed authority or callable grants.
-use chariox_app_package::v2::{check_registration, UiActionDeclaration};
+use chariox_app_package::v2::{check_registration, AgentActionGroup, UiActionDeclaration};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -31,6 +31,8 @@ pub struct ViewWarning {
 #[serde(deny_unknown_fields)]
 pub struct ViewCatalog {
     pub actions: Vec<UiActionDeclaration>,
+    /// What the App says its actions do.
+    pub groups: Vec<AgentActionGroup>,
     pub registrations: Vec<Value>,
     pub state: Value,
     pub warnings: Vec<ViewWarning>,
@@ -41,6 +43,7 @@ impl ViewCatalog {
     /// directly from the currently verified signed release declarations.
     pub fn from_native_release(
         declared: &[UiActionDeclaration],
+        groups: &[AgentActionGroup],
         state: Value,
     ) -> Result<Self, &'static str> {
         match state.get("ok").and_then(Value::as_bool) {
@@ -60,6 +63,7 @@ impl ViewCatalog {
         }
         Ok(Self {
             actions: declared.to_vec(),
+            groups: groups.to_vec(),
             registrations: Vec::new(),
             state,
             warnings: Vec::new(),
@@ -175,6 +179,7 @@ impl ViewCatalog {
         }
         Ok(Self {
             actions: declared.to_vec(),
+            groups: Vec::new(),
             registrations: observation.registrations,
             state: observation.state,
             warnings,
@@ -188,7 +193,10 @@ mod tests {
     use serde_json::json;
 
     fn action() -> UiActionDeclaration {
-        serde_json::from_value(json!({"name":"add", "description":"Add", "inputSchema":{"type":"object"}, "effect":"write"})).unwrap()
+        serde_json::from_value(
+            json!({"name":"add", "description":"Add", "inputSchema":{"type":"object"}}),
+        )
+        .unwrap()
     }
     fn observation() -> ViewObservation {
         ViewObservation {
@@ -212,11 +220,11 @@ mod tests {
         assert_eq!(catalog.warnings[0].code, "undeclared_control");
         assert!(catalog.warnings[0].message.contains("button#missing"));
         let mut observed = observation();
-        observed.registrations[0]["effect"] = json!("read");
+        observed.registrations[0]["description"] = json!("Other");
         let catalog = ViewCatalog::from_observation(&[action()], observed).unwrap();
         assert_eq!(catalog.warnings.len(), 1);
         assert_eq!(catalog.warnings[0].code, "declaration_mismatch");
-        assert!(catalog.warnings[0].message.contains("effect"));
+        assert!(catalog.warnings[0].message.contains("description"));
     }
     #[test]
     fn view_catalog_preserves_catalog_bytes_state_failures_and_reports_missing_duplicate_actions() {
@@ -274,7 +282,7 @@ mod coverage_regressions {
     fn v1_coverage_distinguishes_unannotated_controls_from_signed_agreement() {
         let observed = ViewObservation {
             registrations: vec![
-                json!({"name":"add","description":"Add","inputSchema":{"type":"object"},"effect":"write"}),
+                json!({"name":"add","description":"Add","inputSchema":{"type":"object"}}),
             ],
             state: json!({"ok":true,"value":null}),
             controls: vec![

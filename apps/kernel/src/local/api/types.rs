@@ -595,9 +595,7 @@ pub use workspace::*;
 /// owner's App accounts (`GrantAppAccount`, `RevokeAppAccount`, `ListAppAccounts` → `AppAccounts`) for the
 /// credentialed network destinations a signed manifest declares; the App-managed event routes
 /// (`SetAppInboxRoutePaused`, `PauseAppAutomation`, `AppInboxRouteSummary.paused`,
-/// `AppConnectionSummary.event_routing`) and the `eventRouting` manifest capability; the owner's standing
-/// permissions (`GrantAppStanding`, `RevokeAppStanding`, `ListAppStanding` → `AppStanding`,
-/// `AppInstallationSummary.standing_permissions`, the `standing` declaration of a signed action) and the
+/// `AppConnectionSummary.event_routing`) and the `eventRouting` manifest capability; the
 /// backend-supplied `AppConfirmationFrame.preview` rows; the owner's machine capability lists the service's
 /// `offers` (`MachineOption`) and an acquire names the chosen `class_id` and `region`; a waiting agent lists
 /// every event it would wake on (`liveness.waiting_events`), `wait.long_wait_notified` goes with the
@@ -926,4 +924,9 @@ pub use workspace::*;
 /// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 /// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
 /// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1051;
+///
+/// Local 1063 (row 1769, relay peer 477): an App's release says in groups what its actions do and the person
+/// sets Allow, Ask or Off per group: `ListAppAgentRules` and `SetAppAgentRule` -> `AppAgentRules`,
+/// `AppInstallationSummary.agent_groups`, `AppConfirmationFrame.group_name` and `.labels`. They replace the
+/// standing permissions (`GrantAppStanding`, `RevokeAppStanding`, `ListAppStanding`).
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1063;

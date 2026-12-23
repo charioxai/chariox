@@ -1,3 +1,4 @@
+import type { AppActionLabel } from "./kernel-types-apps.js"
 import type { ExtensionGrant } from "./kernel-types-extensions.js"
 import type { ExternalProviderImportMetadata, RuntimeSession } from "./kernel-types-session.js"
 import type { PromptAttachmentPart, RuntimeProviderRun } from "./kernel-types-provider.js"
@@ -276,6 +277,10 @@ export type AppConfirmationFrame = {
   publisher_id: string
   publisher_name: string
   action_name: string
+  /** What the App calls this kind of action; the switch in Settings has the same name. */
+  group_name: string
+  /** What the App says such an action does to the world. */
+  labels?: AppActionLabel[]
   /** The exact input the kernel runs on Confirm, formatted by the kernel (pretty JSON as the agent supplied it, cut with a byte count). */
   input: string
   /** The App's own rows for this exact input, when no App Tab shows the preview. Plain text. */

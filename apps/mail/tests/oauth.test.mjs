@@ -732,7 +732,8 @@ describe('mail_open_add_account (agent asks Mail to show Add Account)', () => {
     const action = JSON.parse(fs.readFileSync(path.join(root, 'schemas/ui-actions.json'), 'utf8')).uiActions.find((a) => a.name === 'mail_open_add_account');
     assert.ok(tool && action, 'declared in tools.json and ui-actions.json');
     assert.deepEqual(action.inputSchema, tool.inputSchema);
-    assert.equal(action.effect, 'write');
+    const group = JSON.parse(fs.readFileSync(path.join(root, 'app.json'), 'utf8')).agentActions.find((entry) => entry.actions.includes('mail_open_add_account'));
+    assert.equal(group.does, 'change');
     assert.match(fs.readFileSync(path.join(root, 'runtime/index.mjs'), 'utf8'), /mail_open_add_account: \(input\) => actions\.mailOpenAddAccount\(input\)/);
   });
 

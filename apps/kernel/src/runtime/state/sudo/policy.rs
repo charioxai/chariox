@@ -252,9 +252,6 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
                         crate::local::LocationCommand::SetEnabled { .. }
                         | crate::local::LocationCommand::SetAgents { .. }
                     )
-                    | crate::local::DeviceCommand::Camera(
-                        crate::local::CameraCommand::SetPolicy { .. }
-                    )
             })
             | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
             | LocalDaemonRequest::GetCredential(_)

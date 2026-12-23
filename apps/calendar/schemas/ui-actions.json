@@ -7,8 +7,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {}
-      },
-      "effect": "read"
+      }
     },
     {
       "name": "calendar_events",
@@ -34,8 +33,7 @@
           "startMs",
           "endMs"
         ]
-      },
-      "effect": "read"
+      }
     },
     {
       "name": "calendar_search",
@@ -73,8 +71,7 @@
         "required": [
           "query"
         ]
-      },
-      "effect": "read"
+      }
     },
     {
       "name": "calendar_availability",
@@ -100,8 +97,7 @@
           "startMs",
           "endMs"
         ]
-      },
-      "effect": "read"
+      }
     },
     {
       "name": "calendar_set_visibility",
@@ -126,8 +122,7 @@
           "calendarIds",
           "visible"
         ]
-      },
-      "effect": "write"
+      }
     },
     {
       "name": "calendar_sync",
@@ -136,8 +131,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {}
-      },
-      "effect": "write"
+      }
     },
     {
       "name": "calendar_create",
@@ -228,8 +222,7 @@
           "startMs",
           "endMs"
         ]
-      },
-      "effect": "write"
+      }
     },
     {
       "name": "calendar_edit",
@@ -326,8 +319,7 @@
           "id",
           "revision"
         ]
-      },
-      "effect": "write"
+      }
     },
     {
       "name": "calendar_delete",
@@ -349,8 +341,7 @@
           "id",
           "revision"
         ]
-      },
-      "effect": "write"
+      }
     },
     {
       "name": "calendar_respond",
@@ -382,7 +373,6 @@
           "response"
         ]
       },
-      "effect": "person_confirmed",
       "confirmationView": "calendar_respond_preview"
     },
     {
@@ -392,8 +382,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {}
-      },
-      "effect": "read"
+      }
     },
     {
       "name": "calendar_invite",
@@ -485,7 +474,6 @@
           "endMs"
         ]
       },
-      "effect": "person_confirmed",
       "confirmationView": "calendar_invite_preview"
     },
     {
@@ -584,7 +572,6 @@
           "revision"
         ]
       },
-      "effect": "person_confirmed",
       "confirmationView": "calendar_update_meeting_preview"
     },
     {
@@ -608,7 +595,6 @@
           "revision"
         ]
       },
-      "effect": "person_confirmed",
       "confirmationView": "calendar_cancel_meeting_preview"
     },
     {
@@ -626,8 +612,7 @@
         "required": [
           "changeId"
         ]
-      },
-      "effect": "write"
+      }
     }
   ]
 }

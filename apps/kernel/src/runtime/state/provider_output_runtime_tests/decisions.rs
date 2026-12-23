@@ -1039,6 +1039,8 @@ fn every_user_only_kind_is_the_users() {
                 publisher_id: "com.chariox".into(),
                 publisher_name: "Chariox".into(),
                 action_name: "pay".into(),
+                group_name: "Pay".into(),
+                labels: Default::default(),
                 input: "{\n  \"amount\": 1200\n}".into(),
                 preview: None,
             }),

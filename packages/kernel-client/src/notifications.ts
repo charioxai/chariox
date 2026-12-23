@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-export { listAppInstallationsRequest, listAppAutomationsRequest, configureAppAutomationRequest, disableAppAutomationRequest, listAppAgentPermissionsRequest, revokeAppAgentPermissionRequest } from "./ipc-app-requests.js"
+export { listAppInstallationsRequest, listAppAutomationsRequest, configureAppAutomationRequest, disableAppAutomationRequest, listAppAgentRulesRequest, setAppAgentSwitchRequest, endAppAgentExceptionRequest, listAppAgentPermissionsRequest, revokeAppAgentPermissionRequest } from "./ipc-app-requests.js"
 export type { AppReleaseSummary, AppInstallationSummary, AppAutomationSummary, AppAgentPermissionSummary } from "./kernel-types-apps.js"
 export type { AgentTriggerNotificationSource } from "./kernel-types-session.js"
 export { createAgentNotificationTriggerRequest } from "./ipc-terminal-runtime-requests.js"

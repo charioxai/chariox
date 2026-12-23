@@ -8,7 +8,6 @@
         "registered": [
           {
             "description": "Add a todo to the current list",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
@@ -38,7 +37,6 @@
           },
           {
             "description": "List the todos",
-            "effect": "read",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -46,9 +44,7 @@
             "name": "list_todos"
           },
           {
-            "approvalReason": "Deletes every finished todo",
             "description": "Remove finished todos",
-            "effect": "approval",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -66,9 +62,7 @@
       "input": {
         "registered": [
           {
-            "approvalReason": "Deletes every finished todo",
             "description": "Remove finished todos",
-            "effect": "approval",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -77,7 +71,6 @@
           },
           {
             "description": "Add a todo to the current list",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
@@ -107,7 +100,6 @@
           },
           {
             "description": "List the todos",
-            "effect": "read",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -126,7 +118,6 @@
         "registered": [
           {
             "description": "Add a todo to the current list",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
@@ -156,7 +147,6 @@
           },
           {
             "description": "List the todos",
-            "effect": "read",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -164,9 +154,7 @@
             "name": "list_todos"
           },
           {
-            "approvalReason": "Deletes every finished todo",
             "description": "Remove finished todos",
-            "effect": "approval",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -186,7 +174,6 @@
         "registered": [
           {
             "description": "Add a todo to the current list",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
@@ -216,7 +203,6 @@
           },
           {
             "description": "List the todos",
-            "effect": "read",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -224,9 +210,7 @@
             "name": "list_todos"
           },
           {
-            "approvalReason": "Deletes every finished todo",
             "description": "Remove finished todos",
-            "effect": "approval",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -235,7 +219,6 @@
           },
           {
             "description": "x",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -255,7 +238,6 @@
         "registered": [
           {
             "description": "Add a todo to the current list",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
@@ -285,7 +267,6 @@
           },
           {
             "description": "List the todos",
-            "effect": "read",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -305,7 +286,6 @@
         "registered": [
           {
             "description": "Add a todo to the current list",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
@@ -335,7 +315,6 @@
           },
           {
             "description": "List the todos",
-            "effect": "read",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -343,9 +322,7 @@
             "name": "list_todos"
           },
           {
-            "approvalReason": "Deletes every finished todo",
             "description": "Remove finished todos",
-            "effect": "approval",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -354,7 +331,6 @@
           },
           {
             "description": "List the todos",
-            "effect": "read",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -375,7 +351,6 @@
         "registered": [
           {
             "description": "Add anything anywhere",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
@@ -405,7 +380,6 @@
           },
           {
             "description": "List the todos",
-            "effect": "read",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -413,9 +387,7 @@
             "name": "list_todos"
           },
           {
-            "approvalReason": "Deletes every finished todo",
             "description": "Remove finished todos",
-            "effect": "approval",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -436,7 +408,6 @@
         "registered": [
           {
             "description": "Add a todo to the current list",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": true,
               "type": "object"
@@ -457,7 +428,6 @@
           },
           {
             "description": "List the todos",
-            "effect": "read",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -465,9 +435,7 @@
             "name": "list_todos"
           },
           {
-            "approvalReason": "Deletes every finished todo",
             "description": "Remove finished todos",
-            "effect": "approval",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -488,7 +456,6 @@
         "registered": [
           {
             "description": "Add a todo to the current list",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
@@ -506,7 +473,6 @@
           },
           {
             "description": "List the todos",
-            "effect": "read",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -514,9 +480,7 @@
             "name": "list_todos"
           },
           {
-            "approvalReason": "Deletes every finished todo",
             "description": "Remove finished todos",
-            "effect": "approval",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -537,7 +501,6 @@
         "registered": [
           {
             "description": "Add a todo to the current list",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
@@ -567,7 +530,6 @@
           },
           {
             "description": "List the todos",
-            "effect": "read",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -578,9 +540,7 @@
             }
           },
           {
-            "approvalReason": "Deletes every finished todo",
             "description": "Remove finished todos",
-            "effect": "approval",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -594,14 +554,13 @@
     {
       "expected": {
         "action": "clear_done",
-        "field": "effect",
+        "field": "confirmation_view",
         "mismatch": "differs"
       },
       "input": {
         "registered": [
           {
             "description": "Add a todo to the current list",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
@@ -631,7 +590,6 @@
           },
           {
             "description": "List the todos",
-            "effect": "read",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -639,8 +597,8 @@
             "name": "list_todos"
           },
           {
+            "confirmationView": "preview_clear",
             "description": "Remove finished todos",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -649,190 +607,7 @@
           }
         ]
       },
-      "name": "effect-escalation-approval-to-write"
-    },
-    {
-      "expected": {
-        "action": "add_todo",
-        "field": "effect",
-        "mismatch": "differs"
-      },
-      "input": {
-        "registered": [
-          {
-            "description": "Add a todo to the current list",
-            "effect": "read",
-            "inputSchema": {
-              "additionalProperties": false,
-              "properties": {
-                "text": {
-                  "minLength": 1,
-                  "type": "string"
-                }
-              },
-              "required": [
-                "text"
-              ],
-              "type": "object"
-            },
-            "name": "add_todo",
-            "outputSchema": {
-              "additionalProperties": false,
-              "properties": {
-                "id": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id"
-              ],
-              "type": "object"
-            }
-          },
-          {
-            "description": "List the todos",
-            "effect": "read",
-            "inputSchema": {
-              "additionalProperties": false,
-              "type": "object"
-            },
-            "name": "list_todos"
-          },
-          {
-            "approvalReason": "Deletes every finished todo",
-            "description": "Remove finished todos",
-            "effect": "approval",
-            "inputSchema": {
-              "additionalProperties": false,
-              "type": "object"
-            },
-            "name": "clear_done"
-          }
-        ]
-      },
-      "name": "effect-weakened-write-to-read"
-    },
-    {
-      "expected": {
-        "action": "clear_done",
-        "field": "approval_reason",
-        "mismatch": "differs"
-      },
-      "input": {
-        "registered": [
-          {
-            "description": "Add a todo to the current list",
-            "effect": "write",
-            "inputSchema": {
-              "additionalProperties": false,
-              "properties": {
-                "text": {
-                  "minLength": 1,
-                  "type": "string"
-                }
-              },
-              "required": [
-                "text"
-              ],
-              "type": "object"
-            },
-            "name": "add_todo",
-            "outputSchema": {
-              "additionalProperties": false,
-              "properties": {
-                "id": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id"
-              ],
-              "type": "object"
-            }
-          },
-          {
-            "description": "List the todos",
-            "effect": "read",
-            "inputSchema": {
-              "additionalProperties": false,
-              "type": "object"
-            },
-            "name": "list_todos"
-          },
-          {
-            "approvalReason": "Something else",
-            "description": "Remove finished todos",
-            "effect": "approval",
-            "inputSchema": {
-              "additionalProperties": false,
-              "type": "object"
-            },
-            "name": "clear_done"
-          }
-        ]
-      },
-      "name": "approval-reason-differs"
-    },
-    {
-      "expected": {
-        "action": "add_todo",
-        "field": "effect",
-        "mismatch": "differs"
-      },
-      "input": {
-        "registered": [
-          {
-            "description": "changed",
-            "effect": "read",
-            "inputSchema": {
-              "additionalProperties": false,
-              "properties": {
-                "text": {
-                  "minLength": 1,
-                  "type": "string"
-                }
-              },
-              "required": [
-                "text"
-              ],
-              "type": "object"
-            },
-            "name": "add_todo",
-            "outputSchema": {
-              "additionalProperties": false,
-              "properties": {
-                "id": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id"
-              ],
-              "type": "object"
-            }
-          },
-          {
-            "description": "List the todos",
-            "effect": "read",
-            "inputSchema": {
-              "additionalProperties": false,
-              "type": "object"
-            },
-            "name": "list_todos"
-          },
-          {
-            "approvalReason": "Deletes every finished todo",
-            "description": "Remove finished todos",
-            "effect": "approval",
-            "inputSchema": {
-              "additionalProperties": false,
-              "type": "object"
-            },
-            "name": "clear_done"
-          }
-        ]
-      },
-      "name": "effect-reported-before-other-differences"
+      "name": "confirmation-view-added"
     },
     {
       "expected": {
@@ -842,7 +617,6 @@
         "registered": [
           {
             "description": "List the todos",
-            "effect": "read",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -863,7 +637,6 @@
         "registered": [
           {
             "description": "x",
-            "effect": "write",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -878,14 +651,13 @@
     {
       "expected": {
         "action": "list_todos",
-        "field": "effect",
+        "field": "description",
         "mismatch": "differs"
       },
       "input": {
         "registered": [
           {
-            "description": "List the todos",
-            "effect": "write",
+            "description": "Another description",
             "inputSchema": {
               "additionalProperties": false,
               "type": "object"
@@ -902,7 +674,6 @@
     "declared": [
       {
         "description": "Add a todo to the current list",
-        "effect": "write",
         "inputSchema": {
           "additionalProperties": false,
           "properties": {
@@ -932,7 +703,6 @@
       },
       {
         "description": "List the todos",
-        "effect": "read",
         "inputSchema": {
           "additionalProperties": false,
           "type": "object"
@@ -940,9 +710,7 @@
         "name": "list_todos"
       },
       {
-        "approvalReason": "Deletes every finished todo",
         "description": "Remove finished todos",
-        "effect": "approval",
         "inputSchema": {
           "additionalProperties": false,
           "type": "object"

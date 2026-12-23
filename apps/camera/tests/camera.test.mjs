@@ -40,7 +40,6 @@ test('apps/camera manifest and schemas are well-formed and declare deviceCamera 
     'camera_gallery',
     'camera_read_media',
     'camera_delete_media',
-    'camera_set_policy',
   ]) {
     assert.ok(toolNames.has(required), `missing tool ${required}`);
   }

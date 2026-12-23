@@ -53,7 +53,7 @@ pub(crate) fn archive_signed(
     let mut manifest: chariox_app_package::v2::ManifestV2 = serde_json::from_value(json!({
         "schema":"chariox.app.v2", "appId":app_id, "version":version,
         "publisher":publisher,
-        "appContractVersion":2, "resourcePolicy":"chariox.app.resources.v1", "world":chariox_app_package::v2::APP_WORLD,
+        "appContractVersion":3, "resourcePolicy":"chariox.app.resources.v1", "world":chariox_app_package::v2::APP_WORLD,
         "requiredFeatures":["wasm-component"], "runtime":{"engine":"wasm","component":"runtime/app.wasm"},
         "build":{"language":"fixture","toolchain":"wit-component 0.262.0","sdkVersion":"1.0.0"},
         "ui":{"entry":"ui/index.html"}, "capabilities":capabilities

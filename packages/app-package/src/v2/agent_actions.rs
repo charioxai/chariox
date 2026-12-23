@@ -78,6 +78,24 @@ pub struct AgentActionGroup {
 }
 
 impl AgentActionGroup {
+    /// The one group of a v1 package, which cannot say what its actions do: the person still
+    /// gets a switch for it, and Off holds for the whole App.
+    pub(crate) fn undeclared<'a>(tools: impl Iterator<Item = &'a str>) -> Vec<Self> {
+        let actions: Vec<String> = tools.map(str::to_owned).collect();
+        if actions.is_empty() {
+            return Vec::new();
+        }
+        vec![Self {
+            id: "everything".into(),
+            name: "Everything this App does".into(),
+            does: ActionDoes::Change,
+            labels: BTreeSet::new(),
+            start: None,
+            per: Vec::new(),
+            actions,
+        }]
+    }
+
     pub fn asks_at_first(&self) -> bool {
         self.start.is_some() || self.labels.iter().any(|label| label.asks_at_first())
     }
@@ -147,6 +165,13 @@ pub(super) fn check_groups(
         .iter()
         .filter_map(|action| action.confirmation_view.as_deref())
         .collect();
+    for preview in &previews {
+        if !declarations.tools.iter().any(|tool| tool.name == *preview) {
+            return Err(invalid(format!(
+                "confirmationView `{preview}` is no function of the App's tools"
+            )));
+        }
+    }
     let schemas: Vec<_> = declarations
         .tools
         .iter()

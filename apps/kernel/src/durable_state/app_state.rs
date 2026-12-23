@@ -498,6 +498,13 @@ pub(crate) fn fixture_tool_package() -> (Vec<u8>, chariox_app_package::TrustedPu
     tests::tool_package()
 }
 
+/// Keeps the tool fixture's signed release, which an App's rules and calls are read from.
+#[cfg(test)]
+pub(crate) fn fixture_stage_tool_release(store: &DurableKernelStateStore) {
+    let (bytes, publisher) = tests::tool_package();
+    stage_fixture_release(store, &bytes, publisher);
+}
+
 /// Stages the tool fixture's release again as an update of `installation`
 /// (at generation 1) and approves it, without starting it.
 #[cfg(test)]

@@ -485,6 +485,25 @@ fn actual_app_tools_follow_current_binding_for_ordinary_and_meta_provider_runs()
     });
     assert!(lists(&tokens[0]) && lists(&tokens[1]));
     assert!(control.take_started_app_refreshes().is_empty());
+
+    // This older App names no groups of actions: one switch covers everything it does.
+    store
+        .app_agent_rule_command(
+            "alice",
+            "installed",
+            crate::durable_state::app_agent_rules::AgentRuleCommand::SetSwitch {
+                group: "everything".into(),
+                value: crate::durable_state::app_agent_rules::AgentSwitch::Off,
+            },
+        )
+        .unwrap();
+    assert!(!lists(&tokens[1]));
+    let off = call(&tokens[1]);
+    assert!(
+        off.contains("TURNED_OFF: Turned off by the person: Everything this App does."),
+        "{off}"
+    );
+    assert_eq!(restarted.tool_invocations(), 0);
     owner.shutdown_blocking();
     assert!(restarted.was_reaped());
 }
@@ -531,6 +550,7 @@ fn check_app_call_turn_lifetime(status: crate::session::PromptStatus, revoke: bo
         let mut app = DaemonApp::bootstrap(config).unwrap();
         let store = app.durable_state_store();
         let catalog = crate::durable_state::app_state::fixture_tool_catalog(&store);
+        crate::durable_state::app_state::fixture_stage_tool_release(&store);
         let session = app
             .sessions_mut()
             .create_session(
@@ -724,21 +744,10 @@ fn check_app_call_turn_lifetime(status: crate::session::PromptStatus, revoke: bo
     );
 }
 
+/// The App's function called by its own name, with the App's real worker: the person's switch
+/// decides there as in the App's window, and one card asks.
 #[test]
-fn row_1333_gated_app_tool_refusal_names_local_action_for_app_view_invoke() {
-    assert_gated_app_tool_refusal_names_local_action(
-        "person_confirmed",
-        Some("preview_echo"),
-        None,
-    );
-    assert_gated_app_tool_refusal_names_local_action("approval", None, Some("Confirm echo"));
-}
-
-fn assert_gated_app_tool_refusal_names_local_action(
-    effect: &str,
-    confirmation_view: Option<&str>,
-    approval_reason: Option<&str>,
-) {
+fn row_1769_a_direct_app_call_follows_the_persons_switch() {
     use crate::durable_state::{
         app_installation_staging::AppVerifiedInstallationMutation as Install,
         app_publishers::AppPublisherMutation,
@@ -794,7 +803,7 @@ fn assert_gated_app_tool_refusal_names_local_action(
         "appId": "com.chariox.mailtest.mail",
         "version": "1.0.0",
         "publisher": {"id": "com.chariox.mailtest", "keyId": "mail-key", "name": "Mail Test"},
-        "appContractVersion": 2,
+        "appContractVersion": 3,
         "resourcePolicy": "chariox.app.resources.v1",
         "world": APP_WORLD,
         "requiredFeatures": ["wasm-component", "ui-actions"],
@@ -803,6 +812,9 @@ fn assert_gated_app_tool_refusal_names_local_action(
         "ui": {"entry": "ui/index.html"},
         "tools": "schemas/tools.json",
         "uiActions": "schemas/ui-actions.json",
+        "agentActions": [
+            {"id": "send", "name": "Send mail", "does": "change", "labels": ["reaches_people"], "start": "ask", "actions": ["echo"]}
+        ],
         "capabilities": {}
     }))
     .unwrap();
@@ -818,18 +830,11 @@ fn assert_gated_app_tool_refusal_names_local_action(
         "required": ["ok"],
         "properties": {"ok": {"type": "boolean"}}
     });
-    let mut ui_action = json!({
+    let ui_action = json!({
         "name": "echo",
         "description": "Echo message",
         "inputSchema": echo_input,
-        "effect": effect,
     });
-    if let Some(view) = confirmation_view {
-        ui_action["confirmationView"] = json!(view);
-    }
-    if let Some(reason) = approval_reason {
-        ui_action["approvalReason"] = json!(reason);
-    }
     let files = BTreeMap::from([
         ("runtime/app.wasm".into(), component),
         (
@@ -1041,148 +1046,99 @@ fn assert_gated_app_tool_refusal_names_local_action(
         ))
         .unwrap();
 
-    // Direct call to gated `echo` tool must refuse with USE_APP_VIEW_INVOKE and name the local
-    // action `"echo"`, not the installation-namespaced MCP tool name.
-    let err = runtime
-        .block_on(router.dispatch_authenticated_runtime_tool_call(
-            &token,
-            &echo_tool,
-            json!({"text": "hello"}),
-        ))
-        .expect_err("direct call to gated action must be refused");
-    let msg = match err {
-        DaemonError::LocalTransport {
+    let listed = || {
+        router
+            .runtime_tool_specs_for_auth_token(&token)
+            .iter()
+            .any(|spec| spec.name == echo_tool)
+    };
+    // One call by the function's own name; a card on the way is answered with `answer`.
+    let call = |answer: &'static str| {
+        runtime.block_on(async {
+            let mut call = tokio::spawn({
+                let (router, token, tool) = (router.clone(), token.clone(), echo_tool.clone());
+                async move {
+                    router
+                        .dispatch_authenticated_runtime_tool_call(
+                            &token,
+                            &tool,
+                            json!({"text": "hello"}),
+                        )
+                        .await
+                }
+            });
+            let state = router.runtime_state.clone();
+            let mut asked = None;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                tokio::select! {
+                    result = &mut call => return (result.unwrap(), asked),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the call never ended"
+                );
+                let snapshot = state.session_snapshot_projection(&session_id, 0).unwrap();
+                if let Some(card) = snapshot.session.active_interactions().first() {
+                    asked = card.title().map(str::to_owned);
+                    let _ = state
+                        .resolve_runtime_interaction(&session_id, card.id(), answer, None)
+                        .await;
+                }
+            }
+        })
+    };
+    let refusal = |result: Result<_, DaemonError>| match result
+        .map(|_: crate::transport::runtime_tools::RuntimeToolResult| ())
+    {
+        Err(DaemonError::LocalTransport {
             operation: "app.tools",
             message,
-        } => message,
-        other => panic!("unexpected error: {other:?}"),
+        }) => message,
+        other => panic!("unexpected answer: {other:?}"),
     };
-    assert!(
-        msg.starts_with("USE_APP_VIEW_INVOKE:"),
-        "expected USE_APP_VIEW_INVOKE for {effect}, got: {msg}"
+
+    assert!(listed());
+    let (no, asked) = call("cancel");
+    assert_eq!(
+        asked.as_deref(),
+        Some("com.chariox.mailtest.mail: Send mail?")
     );
+    let said = refusal(no);
+    assert!(said.starts_with("DECLINED: "), "{said}");
+    let (yes, asked) = call("confirm");
+    assert!(asked.is_some());
     assert!(
-        msg.contains(r#"call chariox.app_view_invoke with view "mail" and action "echo""#),
-        "refusal for {effect} must name local action \"echo\", got: {msg}"
-    );
-    assert!(
-        !msg.contains(&format!(r#"action "{echo_tool}""#)),
-        "refusal for {effect} must not name namespaced MCP tool as action: {msg}"
-    );
-    assert!(
-        chariox_app_package::v2::find_declared(catalog.app_catalog().ui_actions(), "echo").is_ok()
-    );
-    assert!(
-        chariox_app_package::v2::find_declared(catalog.app_catalog().ui_actions(), &echo_tool)
-            .is_err()
+        yes.unwrap().ok,
+        "the App's worker ran the call the person allowed"
     );
 
-    // Open a tabless UserAppView for "mail", then prove through the real `chariox.app_view_invoke`
-    // tool that the namespaced MCP tool name is rejected as `unknown_action`, while the local
-    // action name "echo" returned by the refusal passes declaration lookup and raises the real
-    // approval/confirmation card in the Room.
-    let generation = store
-        .get_app_installation("alice", "mail")
-        .unwrap()
-        .generation;
-    let binding = crate::runtime::app_views::AppViewBinding {
-        owner: "alice".into(),
-        installation: "mail".into(),
-        generation,
-        panel: Default::default(),
-        logical_tab: None,
-    };
-    let opened_view = router
-        .runtime_state
-        .app_control()
-        .user_views()
-        .open("alice", binding.clone(), "mail-view")
-        .unwrap();
-    router.runtime_state.app_control().views().register(
-        &opened_view.view_id,
-        &opened_view.view_id,
-        binding,
-    );
-
-    let bad_view_call = runtime
-        .block_on(router.dispatch_authenticated_runtime_tool_call(
-            &token,
-            "chariox.app_view_invoke",
-            json!({
-                "view": opened_view.view_id,
-                "action": echo_tool,
-                "input": {"text": "hello"},
-            }),
-        ))
-        .expect("app_view_invoke returns structured RuntimeToolResult");
-    assert!(
-        !bad_view_call.ok && bad_view_call.payload["code"] == "unknown_action",
-        "namespaced MCP tool name must fail app_view_invoke with unknown_action, got: {bad_view_call:?}"
-    );
-    let (local_view_call, saw_card) = runtime.block_on(async {
-        let view_id = opened_view.view_id.clone();
-        let call = tokio::spawn({
-            let router = router.clone();
-            let token = token.clone();
-            async move {
-                router
-                    .dispatch_authenticated_runtime_tool_call(
-                        &token,
-                        "chariox.app_view_invoke",
-                        json!({
-                            "view": view_id,
-                            "action": "echo",
-                            "input": {"text": "hello"},
-                        }),
-                    )
-                    .await
-            }
-        });
-        let resolver = tokio::spawn({
-            let state = router.runtime_state.clone();
-            let session_id = session_id.clone();
-            async move {
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-                while tokio::time::Instant::now() < deadline {
-                    if let Ok(snapshot) = state.session_snapshot_projection(&session_id, 0) {
-                        if let Some(card) = snapshot.session.active_interactions().first() {
-                            let choice = card
-                                .choices()
-                                .last()
-                                .map(|c| c.id().to_owned())
-                                .unwrap_or_else(|| "deny".to_owned());
-                            let _ = state
-                                .resolve_runtime_interaction(&session_id, card.id(), &choice, None)
-                                .await;
-                            return true;
-                        }
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-                false
-            }
-        });
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), call)
-            .await
-            .expect("app_view_invoke with local action must settle")
+    let set = |value| {
+        store
+            .app_agent_rule_command(
+                "alice",
+                "mail",
+                crate::durable_state::app_agent_rules::AgentRuleCommand::SetSwitch {
+                    group: "send".into(),
+                    value,
+                },
+            )
             .unwrap()
-            .expect("app_view_invoke returns structured RuntimeToolResult");
-        let resolved = resolver.await.unwrap_or(false);
-        (outcome, resolved)
-    });
+    };
+    set(crate::durable_state::app_agent_rules::AgentSwitch::Allow);
+    let (allowed, asked) = call("cancel");
+    assert_eq!((allowed.unwrap().ok, asked), (true, None));
+
+    set(crate::durable_state::app_agent_rules::AgentSwitch::Off);
+    assert!(!listed(), "what is off leaves the agent's list");
+    let (off, asked) = call("confirm");
+    assert_eq!(asked, None);
+    let said = refusal(off);
     assert!(
-        local_view_call.payload["code"] != "unknown_action",
-        "local action name \"echo\" must pass app_view_invoke declaration lookup, got: {local_view_call:?}"
+        said.starts_with("TURNED_OFF: Turned off by the person: Send mail."),
+        "{said}"
     );
-    if effect == "approval" {
-        let code = local_view_call.payload["code"].as_str();
-        let message = local_view_call.payload["message"].as_str().unwrap_or("");
-        assert!(
-            matches!(code, Some("approval_denied" | "approval_timed_out"))
-                && message.contains("echo"),
-            "approval action \"echo\" via app_view_invoke must reach the approval gate for \"echo\", got: {local_view_call:?} (saw_card={saw_card})"
-        );
-    }
 
     owner.shutdown_blocking();
     assert!(observed.was_reaped());

@@ -30,12 +30,12 @@ const marks: Readonly<Record<string, Readonly<Record<string, string>>>> = {
 }
 
 /** `action` is the catalogue action that sets this row, when one does; a row no action sets stays unlabelled (lint counts it). */
-export const ChoiceRow = memo(function ChoiceRow({ label, marker = label, value, options, disabled, change, buttonRef, note, action, placeholder = "Choose a machine" }: { readonly marker?: string; readonly action?: ShellUiActionName; readonly note?: string; /** What the row reads while its value is none of the choices. */ readonly placeholder?: string; readonly label: string; readonly value: string; readonly options: readonly { readonly value: string; readonly label: string; readonly disabled?: boolean }[]; readonly disabled: boolean; readonly change: (value: string) => void; readonly buttonRef?: RefObject<HTMLButtonElement | null> }) {
+export const ChoiceRow = memo(function ChoiceRow({ label, marker = label, value, options, disabled, change, buttonRef, note, detail, action, placeholder = "Choose a machine" }: { readonly marker?: string; readonly action?: ShellUiActionName; readonly note?: string; /** A quiet second line under the label. */ readonly detail?: string; /** What the row reads while its value is none of the choices. */ readonly placeholder?: string; readonly label: string; readonly value: string; readonly options: readonly { readonly value: string; readonly label: string; readonly disabled?: boolean }[]; readonly disabled: boolean; readonly change: (value: string) => void; readonly buttonRef?: RefObject<HTMLButtonElement | null> }) {
   const own = useRef<HTMLButtonElement | null>(null), trigger = buttonRef ?? own
   const [open, setOpen] = useState(false)
   const labelled = (button: ReactElement<{ readonly "data-ui-action"?: string }>) => action ? <ActionControl action={action}>{button}</ActionControl> : button
   const row = <button ref={trigger} type="button" className="inner-list-row nav-row nav-row-compact" {...marks[marker]} data-value={value} aria-label={label} aria-haspopup="menu" aria-expanded={open} disabled={disabled} onClick={() => setOpen(value => !value)}>
-      <span className="settings-kernel-name">{label}</span><span className="nav-row-count">{options.find(option => option.value === value)?.label ?? placeholder}{note ? ` (${note})` : ""}</span><span data-menu-anchor><Icon name="chevron" className="choice-row-chevron" /></span>
+      {detail ? <span className="settings-app-identity"><span className="settings-kernel-name">{label}</span><small className="settings-app-meta">{detail}</small></span> : <span className="settings-kernel-name">{label}</span>}<span className="nav-row-count">{options.find(option => option.value === value)?.label ?? placeholder}{note ? ` (${note})` : ""}</span><span data-menu-anchor><Icon name="chevron" className="choice-row-chevron" /></span>
     </button>
   return <>
     {labelled(row)}

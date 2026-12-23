@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildHostOAuthStartPayload } from '../../mail/ui/components/settings.mjs';
+import { groupOf } from './groups.mjs';
 
 for (const [providerId, host, scope] of [
   ['google', 'www.googleapis.com', 'https://www.googleapis.com/auth/calendar'],
@@ -27,8 +28,8 @@ import { MailActions, loadUiActionsFromDisk } from '../../mail/runtime/actions.m
 import { fileURLToPath } from 'node:url';
 test('agent CalDAV setup uses the same signed Mail action and confirmed account as the owner', async () => {
   const uiActions = loadUiActionsFromDisk(fileURLToPath(new URL('../../mail/', import.meta.url)));
-  const action = uiActions.find((a) => a.name === 'mail_connect_caldav');
-  assert.equal(action.effect, 'person_confirmed');
+  assert.ok(uiActions.some((a) => a.name === 'mail_connect_caldav'));
+  assert.equal(groupOf('mail_connect_caldav', 'mail'), 'accounts');
   const account = {
     id: 'work',
     vaultAccountLabel: 'work',

@@ -1,4 +1,5 @@
 //! Sign a source App with a self-contained client view as its UI entry, for the native-open drill.
+//! What the actions do is read from `agent-actions.json` beside the ui actions.
 //! usage: view-package <core.wasm> <view html> <ui actions json> <output directory> [variant [name=<display name>] [icon=<.svg or .png file>] [version=<x.y.z>]]
 //! A variant packs the same App under its own id and file name (view-notes-<variant>.cxapp, view-notes-<variant>-<version>.cxapp
 //! when a version is given). `name` and `icon` give it the display name and logo of its signed manifest.
@@ -45,11 +46,15 @@ fn main() {
     let declared: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&ui_actions).unwrap()).unwrap();
     let declared = declared["uiActions"].as_array().expect("uiActions list");
+    let groups: Vec<v2::AgentActionGroup> = serde_json::from_slice(
+        &std::fs::read(ui_actions.with_file_name("agent-actions.json")).unwrap(),
+    )
+    .unwrap();
     // A declared action is the backend tool of the same name; the SDK's view tools come on top.
-    let mut idempotent: Vec<&str> = declared
+    let mut idempotent: Vec<&str> = groups
         .iter()
-        .filter(|action| action["effect"] == "read")
-        .map(|action| action["name"].as_str().unwrap())
+        .filter(|group| group.does == v2::ActionDoes::Read)
+        .flat_map(|group| group.actions.iter().map(String::as_str))
         .chain(["view_actions", "view_state", "view_changes"])
         .collect();
     idempotent.sort_unstable();
@@ -63,11 +68,11 @@ fn main() {
     let mut manifest: serde_json::Value = json!({
         "schema":"chariox.app.v2", "appId":app_id, "version":version,
         "publisher":{"id":"com.example","keyId":key_id,"name":"Native view fixture"},
-        "appContractVersion":2, "resourcePolicy":"chariox.app.resources.v1",
+        "appContractVersion":3, "resourcePolicy":"chariox.app.resources.v1",
         "world":v2::APP_WORLD, "requiredFeatures":["wasm-component","ui-actions"], "idempotentTools":idempotent,
         "runtime":{"engine":"wasm","component":"runtime/app.wasm"},
         "build":{"language":"rust","toolchain":"wit-bindgen 0.63.0","sdkVersion":"1.0.0"},
-        "ui":{"entry":"ui/index.html"}, "tools":"schemas/tools.json", "uiActions":"schemas/ui-actions.json", "capabilities":{}
+        "ui":{"entry":"ui/index.html"}, "tools":"schemas/tools.json", "uiActions":"schemas/ui-actions.json", "agentActions":groups, "capabilities":{}
     });
     if let Some(name) = settings.get("name") {
         manifest["displayName"] = json!(name);

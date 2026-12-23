@@ -674,10 +674,6 @@ impl DeviceServices {
         self.camera.warm_discovery_async();
     }
 
-    pub(crate) fn camera_policy(&self) -> crate::local::CameraPolicy {
-        self.camera.policy()
-    }
-
     pub(crate) fn stop_camera_preview(&self) {
         self.camera.stop_preview();
     }

@@ -389,7 +389,6 @@ export const AppDevModePanel = memo(function AppDevModePanel({
               {inspector.uiActions.map(action => (
                 <div key={action.name} className="app-dev-mode-item" data-dev-ui-action={action.name}>
                   <span>{action.name}</span>
-                  <small>{action.effect}</small>
                 </div>
               ))}
             </div>

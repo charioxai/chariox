@@ -3,9 +3,8 @@
 use super::camera_linux::parse_pipewire_camera_nodes;
 use super::{DeviceEnvironment, DeviceServices, Followed};
 use crate::local::{
-    CameraAgentPolicy, CameraCaptureMode, CameraCommand, CameraFacing, CameraFlashMode,
-    CameraMediaKind, CameraResolution, CameraResult, DeviceArea, DeviceAvailability, DeviceCommand,
-    DeviceResult,
+    CameraCaptureMode, CameraCommand, CameraFacing, CameraFlashMode, CameraMediaKind,
+    CameraResolution, CameraResult, DeviceArea, DeviceAvailability, DeviceCommand, DeviceResult,
 };
 use crate::test_temp_dir::TestTempDir;
 use base64::Engine;
@@ -264,47 +263,6 @@ async fn camera_capture_photo_video_gallery_and_path_confinement() {
     assert_eq!(after_del.gallery.len(), 1);
 }
 
-#[tokio::test]
-async fn camera_policy_persists_and_wait_change_wakes_on_update() {
-    let temp = TestTempDir::new("camera-policy");
-    let (services, save_dir) = test_services(&temp);
-
-    let rev0 = match services
-        .handle_camera_for_actor(CameraCommand::Status {}, "ui")
-        .await
-        .unwrap()
-    {
-        CameraResult::State { state } => state.revision,
-        _ => panic!("expected State"),
-    };
-    let services = std::sync::Arc::new(services);
-    let waiter = {
-        let s = services.clone();
-        tokio::spawn(async move { s.wait_camera_change(rev0, Duration::from_secs(2)).await })
-    };
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    services
-        .handle_camera_for_actor(
-            CameraCommand::SetPolicy {
-                allow_agents: CameraAgentPolicy::Deny,
-            },
-            "ui",
-        )
-        .await
-        .unwrap();
-    let (changed, rev1) = waiter.await.unwrap();
-    assert!(changed);
-    assert!(rev1 > rev0);
-
-    // Reloading controller from the same settings dir preserves policy.
-    let reloaded =
-        DeviceServices::with_mock_camera(DeviceEnvironment::without_buses(temp.path()), save_dir);
-    assert_eq!(
-        reloaded.camera_policy().allow_agents,
-        CameraAgentPolicy::Deny
-    );
-}
-
 #[test]
 fn pipewire_parser_recognizes_oneplus6_sensors() {
     let dump = json!([
@@ -401,7 +359,6 @@ fn camera_approval_card_copy_is_registered_on_card_action() {
         "camera_access_action_capture_video",
         "camera_access_action_read_media",
         "camera_access_action_delete_media",
-        "camera_access_action_set_policy",
         "camera_access_action_status",
     ] {
         let value = crate::session::runtime_card_copy("card_action", key)

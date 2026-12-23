@@ -44,17 +44,21 @@ fn wasm_catalog_retains_verified_ui_actions_for_direct_and_shared_proofs() {
     let fixture = Package::new();
     let manifest: v2::ManifestV2 = serde_json::from_value(json!({
         "schema":"chariox.app.v2", "appId":"com.example.catalog", "version":"1.0.0",
-        "publisher": fixture.manifest.publisher, "appContractVersion":2,
+        "publisher": fixture.manifest.publisher, "appContractVersion":3,
         "resourcePolicy":"chariox.app.resources.v1", "world":chariox_app_wit::APP_WORLD,
         "requiredFeatures":["wasm-component","ui-actions"],
         "runtime":{"engine":"wasm","component":"runtime/app.wasm"},
         "build":{"language":"rust","toolchain":"test","sdkVersion":"1.0.0"},
-        "ui":{"entry":"ui/index.html"},"uiActions":"schemas/ui.json","capabilities":{}
+        "ui":{"entry":"ui/index.html"},"uiActions":"schemas/ui.json","capabilities":{},
+        "agentActions":[
+            {"id":"read","name":"Read the sheet","does":"read","actions":["inspect"]},
+            {"id":"clear","name":"Clear the sheet","does":"change","labels":["permanent"],"actions":["clear"]}
+        ]
     }))
     .unwrap();
     let actions = json!([
-        {"name":"inspect","description":"Read the sheet","inputSchema":{"type":"object","additionalProperties":false},"effect":"read"},
-        {"name":"clear","description":"Clear the sheet","inputSchema":{"type":"object","additionalProperties":false},"outputSchema":{"type":"boolean"},"effect":"approval","approvalReason":"Clear all cells"}
+        {"name":"inspect","description":"Read the sheet","inputSchema":{"type":"object","additionalProperties":false}},
+        {"name":"clear","description":"Clear the sheet","inputSchema":{"type":"object","additionalProperties":false},"outputSchema":{"type":"boolean"}}
     ]);
     let files = BTreeMap::from([
         ("runtime/app.wasm".into(), component()),
