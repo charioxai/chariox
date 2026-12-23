@@ -86,6 +86,7 @@ impl Directory {
                     via,
                     protocol: seen.kernel.local_protocol,
                     update: super::update_needed::update_state(seen.kernel.local_protocol),
+                    approved_by: None,
                 })
                 .collect(),
         ))

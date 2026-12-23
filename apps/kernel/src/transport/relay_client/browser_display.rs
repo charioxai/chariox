@@ -1111,6 +1111,7 @@ mod paired_tests {
             ),
             paired_at_ms: crate::session::unix_epoch_ms(),
             revoked: false,
+            approved_by: None,
         };
         crate::runtime::self_host_terminal_grants::register(
             &config,
@@ -1118,6 +1119,7 @@ mod paired_tests {
             &grant.client_id,
             crate::session::unix_epoch_ms() + 60_000,
             "web",
+            None,
             None,
         )
         .unwrap();

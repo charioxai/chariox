@@ -1323,6 +1323,22 @@ impl KernelRuntimeState {
             .is_assistant_agent(&agent)
             .then_some((reach, agent))
     }
+
+    /// Names the Assistant that originated `command`, or `None` when the person acted directly.
+    pub(crate) fn assistant_approval_origin(&self, command: &KernelCommand) -> Option<String> {
+        if let Some((_, agent)) = self.assistant_caller(command) {
+            if let Ok(session) = self.owned.session_store.get_session(agent.session_id()) {
+                if let Some(assistant) = session.assistant() {
+                    return Some(format!(
+                        "Assistant {} ({})",
+                        assistant.name, assistant.assistant_id
+                    ));
+                }
+            }
+            return Some(format!("Assistant ({})", agent.id()));
+        }
+        None
+    }
 }
 
 #[cfg(test)]

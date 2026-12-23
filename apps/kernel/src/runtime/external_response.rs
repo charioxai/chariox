@@ -261,6 +261,8 @@ response_policies! {
         RoomWorkflowRunsControlled,
         ActivePromptSteered,
         GatewayWriteCompleted,
+        CloudRelayLoginApproved,
+        CloudRelayLoginApprovalsListed,
         CloudRelayLoggedOut,
         // MP-08 / MP-11: protection-filtered like ScreenshotCaptured and RoomBrowserArtifact.
         KernelSudoRequested,

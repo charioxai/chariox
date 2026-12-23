@@ -26,6 +26,7 @@ pub(crate) async fn execute_cloud_relay_request(
     provider_catalog_projection: &ProviderCatalogProjectionStore,
     remote_relay_inventory_projection: &RemoteRelayInventoryProjectionStore,
     relay_state: Arc<RwLock<RelayClientState>>,
+    command: &crate::runtime::command::KernelCommand,
     request: LocalDaemonRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     match request {
@@ -37,6 +38,17 @@ pub(crate) async fn execute_cloud_relay_request(
         }
         LocalDaemonRequest::PollCloudRelayLogin(request) => {
             execute_poll_cloud_relay_login_request(runtime_state, config_projection, request).await
+        }
+        LocalDaemonRequest::ApproveCloudRelayLogin(request) => {
+            let owner = crate::runtime::command::command_caller_user_id(command);
+            let approved_by = runtime_state.assistant_approval_origin(command);
+            runtime_state
+                .approve_cloud_relay_login(&owner, &request.user_code, approved_by)
+                .await
+        }
+        LocalDaemonRequest::ListCloudRelayLoginApprovals(_) => {
+            let owner = crate::runtime::command::command_caller_user_id(command);
+            runtime_state.list_cloud_relay_login_approvals(&owner)
         }
         LocalDaemonRequest::LogoutCloudRelay(request) => {
             execute_logout_cloud_relay_request(runtime_state, config_projection, request).await

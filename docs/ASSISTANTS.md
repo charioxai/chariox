@@ -47,18 +47,26 @@ An assistant acts as the person through the same path the person's own agents us
 (KERNEL_ACCESS.md "The owner's agents act as the owner", row 405: `reach:<run>`, `chariox_kernel_request`, the `chariox`
 CLI in its shell, `--kernel` through the gateway):
 
-- Allowed: everything the person's own client can do, on every machine and Room (row 1162). An assistant works above
-  Rooms, so the Room confinement of Room agents (room admission, `authorize_room_agent_request`, and the workflow
-  control guard) does not apply to its thread's agent; the reach refusal list below runs first and still applies. A rule
-  the person's own client meets (deleting a Room, moving the default) meets the assistant the same way, itself included.
+- Allowed: everything the person's own client can do, on every machine and Room (row 1162, row 1628 / tracker #388). An
+  assistant works above Rooms, so the Room confinement of Room agents (room admission, `authorize_room_agent_request`,
+  and the workflow control guard) does not apply to its thread's agent; the person-only refusals below still apply. A
+  rule the person's own client meets (deleting a Room, moving the default) meets the assistant the same way, itself
+  included. Specifically, an assistant may approve a machine or device sign-in to the person's account as a request
+  (`ApproveCloudRelayLogin` / `chariox.kernels.enroll`, without a browser page), approve or create pairings (except
+  accepting an external agent), and generate and use Vault passwords for one stated purpose through the Vault tools
+  (never exposing the value to the model, logs or history). Every such approval records the assistant as its origin so
+  the person can inspect it (`ListCloudRelayLoginApprovals`, `ListPairedClients`, `ListTerminals`,
+  `ListGatewayKernels`, `ListCredentials`) and revoke or remove it.
 - Other assistants: it lists the person's assistants on each machine (`Assistants { action: list }`), talks to one with
   `chariox.send_agent_message` (its thread's agent and Room, with `kernel` on another machine), and creates, renames,
   re-defaults and deletes assistants as the person would.
-- Refused (unchanged lists, `restricted_request` and `sudo_request_forbidden`): payments, opening or unlocking the Vault and
-  anything else that needs its passphrase, raw credentials and secrets, pairing and relay identity, access grants, sudo.
+- Refused (person-only): ONLY payments (including spend/rental auto-approval toggles and payment cards), accepting an
+  external agent (`RequestKernelAccess`, `CoverKernelAccessProcess`, `CoverKernelAccessJob`, `/sudo` and external-agent
+  access cards), and unlocking or revealing the Vault (passphrase entry, raw credential/secret reads and Vault-unlock
+  cards) stay with the person. Everything else an assistant may do as the person.
 - Cards: it answers the person's cards exactly as an external agent may (`interaction list` / `RespondToInteraction`);
-  person-only cards stay the person's: payments, Vault unlock, secret input, passkey approvals, agent time limits,
-  critical decisions.
+  person-only cards stay the person's: payments, accepting an external agent (access grants and `/sudo`), Vault unlock,
+  secret input, passkey approvals, agent time limits, critical decisions.
 - Events: it registers for any agent's events with the Room agent tools (`chariox.events.subscribe` with `room` and
   `kernel`, `chariox.events.yield`) and wakes when they fire, exactly as an agent does.
 

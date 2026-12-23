@@ -154,6 +154,9 @@ pub struct PairedClientRecord {
     pub public_key_thumbprint: String,
     pub paired_at_ms: u64,
     pub revoked: bool,
+    /// Origin when an Assistant approved or created this pairing (`None` when the person did).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +167,9 @@ pub struct TerminalRecord {
     pub alias: Option<String>,
     pub paired_at_ms: u64,
     pub revoked: bool,
+    /// Origin when an Assistant approved or created this pairing (`None` when the person did).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

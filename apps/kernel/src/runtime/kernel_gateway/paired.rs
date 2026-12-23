@@ -15,6 +15,8 @@ pub(super) struct PairedKernel {
     #[serde(default)]
     pub(super) relay_token: Option<String>,
     pub(super) paired_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) approved_by: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -122,6 +124,7 @@ mod tests {
             },
             relay_token: token.map(str::to_string),
             paired_at_ms: 5,
+            approved_by: None,
         }
     }
 

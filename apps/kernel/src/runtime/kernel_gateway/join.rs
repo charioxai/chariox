@@ -57,6 +57,7 @@ impl KernelGateway {
     pub(crate) async fn join(
         &self,
         request: JoinKernelLinkRequest,
+        approved_by: Option<String>,
     ) -> Result<GatewayKernel, GatewayError> {
         let config = self.config.snapshot();
         if config.cloud_relay.is_some() {
@@ -160,11 +161,13 @@ impl KernelGateway {
             via: GatewayKernelVia::SelfHosted,
             protocol: presence.local_protocol,
             update: super::update_needed::update_state(presence.local_protocol),
+            approved_by: approved_by.clone(),
         };
         self.paired.save(PairedKernel {
             presence,
             relay_token: client_token,
             paired_at_ms: crate::session::unix_epoch_ms(),
+            approved_by,
         })?;
         Ok(target)
     }

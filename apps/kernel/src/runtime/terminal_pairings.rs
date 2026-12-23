@@ -23,15 +23,17 @@ pub(crate) fn execute_list_paired_clients_request() -> Result<LocalDaemonRespons
 
 pub(crate) fn execute_record_paired_client_request(
     request: RecordPairedClientRequest,
+    approved_by: Option<String>,
     default_paired_at_ms: impl FnOnce() -> u64,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let paired_at_ms = request.paired_at_ms.unwrap_or_else(default_paired_at_ms);
-    let client = crate::config::DaemonConfig::record_paired_terminal(
+    let client = crate::config::DaemonConfig::record_paired_terminal_with_origin(
         request.client_id,
         request.public_key_thumbprint,
         request.alias,
         paired_at_ms,
         request.terminal_type.unwrap_or(TerminalType::Cli).as_str(),
+        approved_by,
     )?;
     Ok(LocalDaemonResponse::PairedClientRecorded {
         client: paired_client_record(client),
@@ -56,6 +58,7 @@ pub(crate) fn paired_client_record(client: PersistedClientPairing) -> PairedClie
         public_key_thumbprint: client.public_key_thumbprint,
         paired_at_ms: client.paired_at_ms,
         revoked: client.revoked,
+        approved_by: client.approved_by,
     }
 }
 
@@ -73,6 +76,7 @@ pub(crate) fn terminal_record(client: PersistedClientPairing) -> TerminalRecord 
         alias: client.alias,
         paired_at_ms: client.paired_at_ms,
         revoked: client.revoked,
+        approved_by: client.approved_by,
     }
 }
 
@@ -114,6 +118,7 @@ mod tests {
             public_key_thumbprint: "thumbprint".to_string(),
             paired_at_ms: 100,
             revoked: true,
+            approved_by: None,
         });
 
         assert_eq!(record.client_id, "client-1");
@@ -133,6 +138,7 @@ mod tests {
             public_key_thumbprint: "thumbprint".to_string(),
             paired_at_ms: 200,
             revoked: false,
+            approved_by: None,
         });
 
         assert_eq!(record.terminal_id, "cli-1");

@@ -29,6 +29,7 @@ pub(crate) async fn execute_pairing_request(
     runtime_state: &KernelRuntimeState,
     config_projection: &DaemonConfigProjectionStore,
     provider_catalog_projection: &ProviderCatalogProjectionStore,
+    approved_by: Option<String>,
     request: LocalDaemonRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     match request {
@@ -40,19 +41,26 @@ pub(crate) async fn execute_pairing_request(
                 runtime_state,
                 config_projection,
                 provider_catalog_projection,
+                approved_by,
                 request,
             )
             .await
         }
         LocalDaemonRequest::CreateTerminalPairingLink(request) => {
-            execute_create_terminal_pairing_link_request(runtime_state, config_projection, request)
-                .await
+            execute_create_terminal_pairing_link_request(
+                runtime_state,
+                config_projection,
+                approved_by,
+                request,
+            )
+            .await
         }
         LocalDaemonRequest::JoinTerminalPairingLink(request) => {
             let key_thumbprint = request.public_key_thumbprint.clone();
             let joined = execute_join_terminal_pairing_link_request(
                 runtime_state,
                 config_projection,
+                approved_by,
                 request,
             )
             .await?;
@@ -140,7 +148,7 @@ pub(crate) async fn execute_pairing_request(
             })
         }
         LocalDaemonRequest::RecordPairedClient(request) => {
-            execute_record_paired_client_request(request, unix_epoch_ms)
+            execute_record_paired_client_request(request, approved_by, unix_epoch_ms)
         }
         LocalDaemonRequest::RevokePairedClient(request)
             if super::self_host_terminal_grants::required(&config_projection.snapshot()) =>
@@ -174,6 +182,7 @@ fn gateway_client_record(
         public_key_thumbprint: origin.key_thumbprint,
         paired_at_ms: origin.first_seen_ms,
         revoked: origin.revoked,
+        approved_by: None,
     }
 }
 
@@ -270,6 +279,7 @@ pub(crate) async fn execute_create_pairing_invite_request(
 pub(crate) async fn execute_create_terminal_pairing_link_request(
     _runtime_state: &KernelRuntimeState,
     config_projection: &DaemonConfigProjectionStore,
+    approved_by: Option<String>,
     request: CreateTerminalPairingLinkRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let terminal_type = request.terminal_type.unwrap_or(TerminalType::Cli);
@@ -367,14 +377,16 @@ pub(crate) async fn execute_create_terminal_pairing_link_request(
             expires_at_ms,
             terminal_type.as_str(),
             token.target_daemon_alias.clone(),
+            approved_by,
         )?;
     } else {
-        let _ = crate::config::DaemonConfig::record_paired_terminal(
+        let _ = crate::config::DaemonConfig::record_paired_terminal_with_origin(
             terminal_id.clone(),
             format!("pairing-link:{invite_id}"),
             token.target_daemon_alias.clone(),
             issued_at_ms,
             terminal_type.as_str(),
+            approved_by,
         )?;
     }
     Ok(LocalDaemonResponse::TerminalPairingLinkCreated {
@@ -397,6 +409,7 @@ pub(crate) async fn execute_join_pairing_invite_request(
     runtime_state: &KernelRuntimeState,
     config_projection: &DaemonConfigProjectionStore,
     provider_catalog_projection: &ProviderCatalogProjectionStore,
+    approved_by: Option<String>,
     request: JoinPairingInviteRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let token = decode_pairing_invite_token(&request.invite_token)?;
@@ -420,12 +433,13 @@ pub(crate) async fn execute_join_pairing_invite_request(
         .unwrap_or_else(|| public_key_thumbprint(&config.relay_public_key));
     match token.intent {
         PairingInviteIntent::Client => {
-            crate::config::DaemonConfig::record_paired_terminal(
+            crate::config::DaemonConfig::record_paired_terminal_with_origin(
                 subject_id.clone(),
                 public_key_thumbprint.clone(),
                 request.alias.clone(),
                 now_ms,
                 token.terminal_type.as_deref().unwrap_or("cli"),
+                approved_by,
             )?;
         }
         PairingInviteIntent::Machine => {
@@ -456,6 +470,7 @@ pub(crate) async fn execute_join_pairing_invite_request(
 pub(crate) async fn execute_join_terminal_pairing_link_request(
     _runtime_state: &KernelRuntimeState,
     config_projection: &DaemonConfigProjectionStore,
+    approved_by: Option<String>,
     request: JoinTerminalPairingLinkRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let token = decode_pairing_invite_token(&request.pairing_link)?;
@@ -530,6 +545,7 @@ pub(crate) async fn execute_join_terminal_pairing_link_request(
                 paired_at_ms: now_ms,
                 terminal_type: terminal_type.as_str().into(),
                 revoked: false,
+                approved_by,
             },
         )?;
         let relay_token = match request.public_key_thumbprint {
@@ -601,12 +617,13 @@ pub(crate) async fn execute_join_terminal_pairing_link_request(
     } else {
         None
     };
-    let client = crate::config::DaemonConfig::record_paired_terminal(
+    let client = crate::config::DaemonConfig::record_paired_terminal_with_origin(
         terminal_id.clone(),
         joined_thumbprint.clone(),
         request.alias.clone(),
         now_ms,
         terminal_type.as_str(),
+        approved_by,
     )?;
     let terminal = terminal_record(client);
     Ok(LocalDaemonResponse::TerminalPairingLinkJoined {
@@ -685,6 +702,7 @@ mod self_host_invite_tests {
         let created = execute_create_terminal_pairing_link_request(
             &runtime,
             &projection,
+            None,
             serde_json::from_value(serde_json::json!({})).unwrap(),
         )
         .await
@@ -705,11 +723,12 @@ mod self_host_invite_tests {
         assert!(execute_join_terminal_pairing_link_request(
             &runtime,
             &DaemonConfigProjectionStore::new(other),
+            None,
             join.clone(),
         )
         .await
         .is_err());
-        let joined = execute_join_terminal_pairing_link_request(&runtime, &projection, join)
+        let joined = execute_join_terminal_pairing_link_request(&runtime, &projection, None, join)
             .await
             .unwrap();
         assert!(matches!(
@@ -727,7 +746,7 @@ mod self_host_invite_tests {
             LocalDaemonRequest::ListTerminals(crate::local::ListTerminalsRequest),
             LocalDaemonRequest::ListPairedClients(crate::local::ListPairedClientsRequest),
         ] {
-            let response = execute_pairing_request(&runtime, &projection, &catalog, request)
+            let response = execute_pairing_request(&runtime, &projection, &catalog, None, request)
                 .await
                 .unwrap();
             match response {
@@ -744,6 +763,7 @@ mod self_host_invite_tests {
             &runtime,
             &projection,
             &catalog,
+            None,
             LocalDaemonRequest::RevokePairedClient(
                 serde_json::from_value(serde_json::json!({ "client_id": pairing.terminal_id }))
                     .unwrap(),
@@ -834,6 +854,7 @@ mod self_host_invite_tests {
             execute_create_terminal_pairing_link_request(
                 &runtime,
                 &projection,
+                None,
                 CreateTerminalPairingLinkRequest {
                     terminal_type: None,
                     alias: None,
@@ -898,6 +919,7 @@ mod self_host_invite_tests {
             execute_join_terminal_pairing_link_request(
                 &runtime,
                 &projection,
+                None,
                 JoinTerminalPairingLinkRequest {
                     pairing_link: pairing.pairing_link.clone(),
                     terminal_id: None,

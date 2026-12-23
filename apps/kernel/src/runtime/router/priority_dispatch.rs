@@ -542,6 +542,8 @@ impl CommandRouter {
             request @ (LocalDaemonRequest::CloudRelayStatus(_)
             | LocalDaemonRequest::StartCloudRelayLogin(_)
             | LocalDaemonRequest::PollCloudRelayLogin(_)
+            | LocalDaemonRequest::ApproveCloudRelayLogin(_)
+            | LocalDaemonRequest::ListCloudRelayLoginApprovals(_)
             | LocalDaemonRequest::LogoutCloudRelay(_)
             | LocalDaemonRequest::ConnectCloudRelay(_)
             | LocalDaemonRequest::IssueCloudRelayClientToken(_)
@@ -553,6 +555,7 @@ impl CommandRouter {
                         &self.provider_catalog_projection,
                         &self.remote_relay_inventory_projection,
                         Arc::clone(&self.relay_state),
+                        &command,
                         request,
                     )
                     .await
@@ -887,10 +890,12 @@ impl CommandRouter {
             | LocalDaemonRequest::ListPairedClients(_)
             | LocalDaemonRequest::RecordPairedClient(_)
             | LocalDaemonRequest::RevokePairedClient(_)) => boxed_handler(|| async move {
+                let approved_by = self.runtime_state.assistant_approval_origin(&command);
                 execute_pairing_request(
                     &self.runtime_state,
                     &self.config_projection,
                     &self.provider_catalog_projection,
+                    approved_by,
                     request,
                 )
                 .await

@@ -289,6 +289,8 @@ pub enum LocalDaemonRequest {
     CloudRelayStatus(CloudRelayStatusRequest),
     StartCloudRelayLogin(StartCloudRelayLoginRequest),
     PollCloudRelayLogin(PollCloudRelayLoginRequest),
+    ApproveCloudRelayLogin(ApproveCloudRelayLoginRequest),
+    ListCloudRelayLoginApprovals(ListCloudRelayLoginApprovalsRequest),
     LogoutCloudRelay(LogoutCloudRelayRequest),
     ConnectCloudRelay(ConnectCloudRelayRequest),
     IssueCloudRelayClientToken(IssueCloudRelayClientTokenRequest),

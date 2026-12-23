@@ -146,6 +146,9 @@ pub struct GatewayKernel {
     pub protocol: Option<u32>,
     /// Computed by this kernel from `protocol`; see [`GatewayKernelUpdate`].
     pub update: GatewayKernelUpdate,
+    /// Origin when an Assistant paired this kernel (`None` when the person did).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
 }
 
 /// The word that names every kernel of the owner. A kernel really named `all` is addressed by

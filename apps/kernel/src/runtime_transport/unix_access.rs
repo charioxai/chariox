@@ -2129,6 +2129,7 @@ mod tests {
                 via: crate::local::GatewayKernelVia::SelfHosted,
                 protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
                 update: crate::local::GatewayKernelUpdate::Current,
+                approved_by: None,
             },
             crate::local::GatewayKernel {
                 name: "paired-revoked".into(),
@@ -2142,6 +2143,7 @@ mod tests {
                 via: crate::local::GatewayKernelVia::SelfHosted,
                 protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
                 update: crate::local::GatewayKernelUpdate::Current,
+                approved_by: None,
             },
         ]));
 

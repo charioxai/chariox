@@ -31,6 +31,29 @@ pub struct PollCloudRelayLoginRequest {
     pub supports_access_denied: Option<bool>,
 }
 
+/// Row 1628 (tracker #388): approve a waiting Cloud device sign-in on this account without a
+/// browser page. Open to the owner's terminal and Assistants; refused to ordinary Room agents and
+/// external agents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproveCloudRelayLoginRequest {
+    pub user_code: String,
+}
+
+/// Row 1628 (tracker #388): list Cloud device sign-ins approved through this kernel, including the
+/// Assistant origin when an Assistant approved one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListCloudRelayLoginApprovalsRequest {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudRelayLoginApproval {
+    pub user_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    pub approved_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogoutCloudRelayRequest {
     #[serde(default)]

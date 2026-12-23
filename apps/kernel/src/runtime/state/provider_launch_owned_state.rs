@@ -795,6 +795,7 @@ mod tests {
             crate::runtime::pairing_invite_executor::execute_create_terminal_pairing_link_request(
                 &runtime,
                 &runtime.owned.config_projection,
+                None,
                 crate::local::CreateTerminalPairingLinkRequest {
                     terminal_type: None,
                     alias: None,

@@ -125,11 +125,14 @@ impl KernelRuntimeState {
         let caller = self
             .reach_for_id(id)
             .ok_or_else(|| error("reach ended: the agent's run is no longer live"))?;
-        match super::reach::reach_need(request) {
-            super::reach::ReachNeed::Owner => {}
-            super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded => {
-                self.audit_human_only_denial(id, &caller.owner_user_id);
-                return Err(Refusal::HumanOnly.error());
+        let assistant_allowed = assistant_allowed_request(request) && self.reach_is_assistant(id);
+        if !assistant_allowed {
+            match super::reach::reach_need(request) {
+                super::reach::ReachNeed::Owner => {}
+                super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded => {
+                    self.audit_human_only_denial(id, &caller.owner_user_id);
+                    return Err(Refusal::HumanOnly.error());
+                }
             }
         }
         if self.answers_a_person_only_card(request) {
@@ -287,8 +290,11 @@ impl KernelRuntimeState {
                 super::reach::reach_need(request),
                 super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded
             );
+        let assistant_allowed = on_behalf_of.assistant && assistant_allowed_request(request);
         let subject = format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id);
-        if carries_passkey(request) || restricted_request(request) || kept_from_agents {
+        if carries_passkey(request)
+            || (!assistant_allowed && (restricted_request(request) || kept_from_agents))
+        {
             self.audit_human_only_denial(&subject, &on_behalf_of.harness);
             return Err(Refusal::HumanOnly.error());
         }
@@ -555,6 +561,7 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::GetMcpServer(_)
                 | LocalDaemonRequest::ListMcpServers(_)
                 | LocalDaemonRequest::ImportMcpServers(_)
+                | LocalDaemonRequest::ApproveCloudRelayLogin(_)
                 // These expose remote admission credentials or connect to another kernel.
                 | LocalDaemonRequest::CreatePairingInvite(_)
                 | LocalDaemonRequest::JoinPairingInvite(_)
@@ -577,6 +584,22 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
             if protected_config(&config.path))
         || matches!(request, LocalDaemonRequest::UnsetUserConfigValue(config)
             if protected_config(&config.path))
+}
+
+/// Row 1628 (tracker #388): pairing and Cloud device sign-in approval are open to an Assistant
+/// acting for the person, while remaining refused to ordinary Room agents, `/sudo`, and external
+/// agents. Only payments, accepting an external agent, and unlocking the Vault stay person-only.
+pub(crate) fn assistant_allowed_request(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::ApproveCloudRelayLogin(_)
+            | LocalDaemonRequest::CreatePairingInvite(_)
+            | LocalDaemonRequest::JoinPairingInvite(_)
+            | LocalDaemonRequest::CreateTerminalPairingLink(_)
+            | LocalDaemonRequest::JoinTerminalPairingLink(_)
+            | LocalDaemonRequest::JoinKernelLink(_)
+            | LocalDaemonRequest::RecordPairedClient(_)
+    )
 }
 
 #[cfg(test)]

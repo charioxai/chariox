@@ -368,6 +368,7 @@ impl CommandRouter {
                         public_key_thumbprint: thumbprint,
                         paired_at_ms: 0,
                         revoked: false,
+                        approved_by: None,
                     }))
                 } else {
                     Err(error)

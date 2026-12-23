@@ -953,6 +953,8 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::CloudRelayStatus(_)
         | LocalDaemonRequest::StartCloudRelayLogin(_)
         | LocalDaemonRequest::PollCloudRelayLogin(_)
+        | LocalDaemonRequest::ApproveCloudRelayLogin(_)
+        | LocalDaemonRequest::ListCloudRelayLoginApprovals(_)
         | LocalDaemonRequest::LogoutCloudRelay(_)
         | LocalDaemonRequest::ConnectCloudRelay(_)
         | LocalDaemonRequest::IssueCloudRelayClientToken(_)

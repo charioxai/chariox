@@ -204,6 +204,7 @@ pub(super) fn approve_test_terminal(config: &DaemonConfig, public_key: &str) {
         crate::session::unix_epoch_ms() + 60_000,
         "cli",
         None,
+        None,
     )
     .expect("owner fixture should issue a pairing link");
     crate::runtime::self_host_terminal_grants::redeem(

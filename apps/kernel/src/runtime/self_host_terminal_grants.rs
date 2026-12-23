@@ -22,6 +22,8 @@ struct Pending {
     terminal_type: String,
     alias: Option<String>,
     issued_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved_by: Option<String>,
 }
 fn path(config: &DaemonConfig) -> std::path::PathBuf {
     config
@@ -79,6 +81,7 @@ pub(crate) fn register(
     expires_at_ms: u64,
     terminal_type: &str,
     alias: Option<String>,
+    approved_by: Option<String>,
 ) -> Result<(), DaemonError> {
     let _lock = STORE_LOCK.lock().map_err(|_| denied())?;
     let mut store = read(config)?;
@@ -92,23 +95,27 @@ pub(crate) fn register(
         terminal_type: terminal_type.into(),
         alias,
         issued_at_ms: crate::session::unix_epoch_ms(),
+        approved_by,
     });
     write(config, &store)
 }
 pub(crate) fn redeem(
     config: &DaemonConfig,
     link: &str,
-    grant: PersistedClientPairing,
+    mut grant: PersistedClientPairing,
 ) -> Result<PersistedClientPairing, DaemonError> {
     let _lock = STORE_LOCK.lock().map_err(|_| denied())?;
     let mut store = read(config)?;
     let hash = public_key_thumbprint(link);
-    if !store.pending.iter().any(|p| {
+    let Some(pending) = store.pending.iter().find(|p| {
         p.link_hash == hash
             && p.terminal_id == grant.client_id
             && p.expires_at_ms > crate::session::unix_epoch_ms()
-    }) {
+    }) else {
         return Err(denied());
+    };
+    if grant.approved_by.is_none() {
+        grant.approved_by = pending.approved_by.clone();
     }
     if let Some(existing) = store.grants.iter().find(|g| g.client_id == grant.client_id) {
         if existing.revoked || existing.public_key_thumbprint != grant.public_key_thumbprint {
@@ -147,6 +154,7 @@ pub(crate) fn entries(config: &DaemonConfig) -> Result<Vec<PersistedClientPairin
                 public_key_thumbprint: String::new(),
                 paired_at_ms: pending.issued_at_ms,
                 revoked: false,
+                approved_by: pending.approved_by,
             });
         }
     }
@@ -204,6 +212,7 @@ pub(crate) fn revoke(
             alias: pending.alias.clone(),
             terminal_type: pending.terminal_type.clone(),
             revoked: true,
+            approved_by: pending.approved_by.clone(),
             ..Default::default()
         };
         store.pending.retain(|p| p.terminal_id != terminal_id);
@@ -281,6 +290,7 @@ mod tests {
             crate::session::unix_epoch_ms() + 60_000,
             "cli",
             None,
+            None,
         )
         .unwrap();
         assert!(redeem(&config, "forged-link", grant.clone()).is_err());
@@ -308,7 +318,16 @@ mod tests {
         // A second link for the same key replaces its grant: one entry, and
         // revoking it stops the key.
         let issued_at = crate::session::unix_epoch_ms() + 60_000;
-        register(&config, "second-link", "terminal-2", issued_at, "cli", None).unwrap();
+        register(
+            &config,
+            "second-link",
+            "terminal-2",
+            issued_at,
+            "cli",
+            None,
+            None,
+        )
+        .unwrap();
         let again = PersistedClientPairing {
             client_id: "terminal-2".into(),
             ..grant.clone()

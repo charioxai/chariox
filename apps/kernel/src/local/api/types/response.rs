@@ -332,6 +332,14 @@ pub enum LocalDaemonResponse {
     CloudRelayStatus { profile: Option<CloudRelayProfile>, },
     CloudRelayLoginStarted { login: CloudRelayLoginStart, },
     CloudRelayLoginPolled { result: CloudRelayLoginPoll, },
+    CloudRelayLoginApproved {
+        user_code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved_by: Option<String>,
+    },
+    CloudRelayLoginApprovalsListed { approvals: Vec<CloudRelayLoginApproval>, },
     CloudRelayLoggedOut,
     CloudRelayConnected { status: RelayStatus, profile: CloudRelayProfile, },
     CloudRelayClientTokenIssued { profile: CloudRelayProfile, token: CloudRelayRuntimeToken, },

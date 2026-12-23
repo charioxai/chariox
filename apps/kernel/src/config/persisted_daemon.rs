@@ -136,6 +136,8 @@ pub struct PersistedClientPairing {
     pub paired_at_ms: u64,
     #[serde(default)]
     pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
 }
 
 fn default_terminal_type() -> String {
@@ -284,6 +286,7 @@ pub(super) fn upsert_client_pairing<'a>(
         public_key_thumbprint: String::new(),
         paired_at_ms: 0,
         revoked: false,
+        approved_by: None,
     });
     entries
         .last_mut()

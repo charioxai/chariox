@@ -155,6 +155,7 @@ mod tests {
             via: crate::local::GatewayKernelVia::Hosted,
             protocol: None,
             update: crate::local::GatewayKernelUpdate::Current,
+            approved_by: None,
         };
         let listed = grouped(vec![
             entry("mac", "main"),

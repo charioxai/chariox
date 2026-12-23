@@ -1015,6 +1015,8 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::CloudRelayStatus(_) => "cloud_relay.status",
         LocalDaemonRequest::StartCloudRelayLogin(_) => "cloud_relay.login.start",
         LocalDaemonRequest::PollCloudRelayLogin(_) => "cloud_relay.login.poll",
+        LocalDaemonRequest::ApproveCloudRelayLogin(_) => "cloud_relay.login.approve",
+        LocalDaemonRequest::ListCloudRelayLoginApprovals(_) => "cloud_relay.login.approvals.list",
         LocalDaemonRequest::LogoutCloudRelay(_) => "cloud_relay.logout",
         LocalDaemonRequest::ConnectCloudRelay(_) => "cloud_relay.connect",
         LocalDaemonRequest::IssueCloudRelayClientToken(_) => "cloud_relay.client_token.issue",

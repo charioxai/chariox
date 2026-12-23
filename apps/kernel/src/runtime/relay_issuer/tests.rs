@@ -36,6 +36,7 @@ fn pair(config: &DaemonConfig, client_id: &str, key: &str) -> PersistedClientPai
         crate::session::unix_epoch_ms() + 60_000,
         "cli",
         None,
+        None,
     )
     .unwrap();
     self_host_terminal_grants::redeem(

@@ -64,6 +64,7 @@ fn kernel_gateway_protocol_568_shapes_and_hash() {
             via: GatewayKernelVia::Hosted,
             protocol: Some(1015),
             update: GatewayKernelUpdate::Current,
+            approved_by: None,
         }],
     };
     let frame: KernelIncomingFrame = serde_json::from_value(serde_json::json!({
@@ -268,7 +269,7 @@ fn outside_events_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "638ae61f417d5d92234f04f5f9a3bf1edeff5278509cc8318a1336cfb5e9762d"
+        "abdf22c04f25a09096bffbedd7ec6a1aa071bbcdd77f486392f73bb9db7cc82e"
     );
 }
 
