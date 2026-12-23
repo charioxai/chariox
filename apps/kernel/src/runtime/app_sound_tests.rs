@@ -492,6 +492,37 @@ fn a_client_that_cannot_play_does_not_take_the_sound() {
 }
 
 #[test]
+fn a_screen_closed_for_good_is_not_asked_for_again() {
+    let sounds = AppSounds::default();
+    let laptop = sounds.listens(on("laptop"));
+    let tablet = sounds.listens(on("tablet"));
+    sounds.listens(Place {
+        person: "someone else".into(),
+        ..on("their screen")
+    });
+    sounds.used(on("laptop"));
+    let run = sounds
+        .play(ME, APP, sounds.place(ME), list(vec![song("a")]))
+        .unwrap();
+    playing(&sounds, run);
+    sounds.leaves(laptop);
+    sounds.gone(laptop);
+    assert_eq!(sounds.status(ME, APP)["reason"], "no_screen");
+
+    // Play from a browser that cannot play, or from an agent: it is heard where it can be heard.
+    sounds.used(on("a browser without sound"));
+    assert_eq!(sounds.place(ME), on("tablet"), "the screen still open");
+    sounds.leaves(tablet);
+    sounds.gone(tablet);
+    assert_eq!(sounds.place(ME), here(), "no screen is left: this machine");
+    let run = sounds.resume(ME, APP, sounds.place(ME)).unwrap().unwrap();
+    assert!(!sounds.begin(ME, run).unwrap().listener);
+
+    sounds.listens(on("laptop"));
+    assert_eq!(sounds.place(ME), on("laptop"), "it is open again");
+}
+
+#[test]
 fn a_locked_screen_shows_what_plays_there_and_a_pause_for_a_while() {
     let sounds = AppSounds::default();
     let later = |wait: Duration| {

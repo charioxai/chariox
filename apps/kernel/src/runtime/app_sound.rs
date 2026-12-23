@@ -420,12 +420,24 @@ impl AppSounds {
         }
     }
 
+    /// Where the person was last. Once that screen is closed for good, the newest of theirs that can play now, or this
+    /// machine's own speaker.
     pub(crate) fn place(&self, person: &str) -> Place {
-        let screen = self.lock().used.get(person).cloned().flatten();
-        Place {
+        let inner = self.lock();
+        let at = |screen| Place {
             person: person.into(),
             screen,
+        };
+        let last = at(inner.used.get(person).cloned().flatten());
+        if inner.is_open(&last) {
+            return last;
         }
+        inner
+            .listeners
+            .iter()
+            .rev()
+            .find(|listener| listener.open && listener.place.person == person)
+            .map_or_else(|| at(None), |listener| listener.place.clone())
     }
 
     /// A screen elsewhere can play from now on, until `leaves`.
