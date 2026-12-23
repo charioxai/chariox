@@ -2180,7 +2180,7 @@ fn backup_restore_replaces_the_slice_in_order_and_leaves_it_stopped() {
 printf '%s\n' "$*" >> "$DOCKER_LOG"
 if "$BROWSER_FIXTURE" "$@"; then exit 0; fi
 case "$*" in
-  *"chariox-home-restore -") cat > "$DOCKER_RESTORE_STDIN"; exit 0 ;;
+  *"chariox-home-restore fill /home-dst -") cat > "$DOCKER_RESTORE_STDIN"; exit 0 ;;
 esac
 if [ "$1" = "info" ]; then
   exit 0
@@ -2218,14 +2218,19 @@ if [ "$1" = "ps" ]; then
   if [ -f "$DOCKER_CONTAINER" ]; then
     if [ "${2:-}" = "-a" ] || [ -f "$DOCKER_RUNNING" ]; then printf 'saved-slice\n'; fi
   fi
+  if [ "${2:-}" = "-a" ] && [ -f "$DOCKER_CONTAINER.aside" ]; then printf 'chariox-before-restore-of-saved-slice\n'; fi
   exit 0
 fi
 if [ "$1" = "stop" ] && [ "$2" = "saved-slice" ]; then
   rm -f "$DOCKER_RUNNING"
   exit 0
 fi
-if [ "$1" = "rm" ] && [ "${2:-}" = "saved-slice" ]; then
-  rm -f "$DOCKER_CONTAINER" "$DOCKER_RUNNING"
+if [ "$1 $2 $3" = "rename saved-slice chariox-before-restore-of-saved-slice" ]; then
+  mv "$DOCKER_CONTAINER" "$DOCKER_CONTAINER.aside"
+  exit $?
+fi
+if [ "$1 $2 ${3:-}" = "rm -f chariox-before-restore-of-saved-slice" ]; then
+  rm -f "$DOCKER_CONTAINER.aside"
   exit 0
 fi
 if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then
@@ -2354,12 +2359,16 @@ exit 0
             .position(|call| call.starts_with(needle))
             .unwrap_or_else(|| panic!("missing Docker call `{needle}`: {calls:?}"))
     };
-    let remove_container = position("rm saved-slice");
-    let remove_volume = position("volume rm saved-slice-home");
-    let create_volume = calls
-        .iter()
-        .position(|call| call.starts_with("volume create ") && call.ends_with(" saved-slice-home"))
-        .unwrap_or_else(|| panic!("missing labeled home volume creation: {calls:?}"));
+    // The program each step runs has several lines; its arguments end the last one.
+    let home_step = |step: &str| {
+        calls
+            .iter()
+            .position(|call| call.contains(&format!("chariox-home-restore {step} /home-dst ")))
+            .unwrap_or_else(|| panic!("missing home step `{step}`: {calls:?}"))
+    };
+    let stop_previous = position("stop saved-slice");
+    let set_aside = position("rename saved-slice chariox-before-restore-of-saved-slice");
+    let remove_previous = position("rm -f chariox-before-restore-of-saved-slice");
     let create_container = position("create --init --name saved-slice ");
     for label in [
         "io.chariox.selkies-version",
@@ -2387,22 +2396,34 @@ exit 0
         .rposition(|call| *call == "stop saved-slice")
         .expect("restored container should be stopped");
     assert!(
-        remove_container < remove_volume
-            && remove_volume < create_volume
-            && create_volume < create_container
+        home_step("fill") < stop_previous
+            && stop_previous < set_aside
+            && set_aside < home_step("exchange")
+            && home_step("exchange") < create_container
             && create_container < start_container
-            && start_container < stop_container,
+            && start_container < stop_container
+            && stop_container < home_step("commit")
+            && home_step("commit") < remove_previous
+            && remove_previous < home_step("clean"),
         "restore lifecycle must be ordered: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| {
+            call.starts_with("volume rm")
+                || call.starts_with("volume create")
+                || *call == "rm saved-slice"
+        }),
+        "a restore must keep the previous container and home until the new ones are ready: {calls:?}"
     );
     assert_eq!(
         std::fs::read(&restored_stdin).expect("restore should consume file stdin"),
         std::fs::read(&archive).expect("selected archive should remain readable"),
         "restore must stream the exact selected archive into the replacement volume"
     );
-    assert!(calls.iter().any(|call| {
-        call.starts_with("exec -i -u root saved-slice-home-restore-")
-            && call.ends_with("chariox-home-restore -")
-    }));
+    assert!(calls
+        .iter()
+        .any(|call| call.starts_with("exec -i -u root saved-slice-home-restore-")));
+    assert!(calls[home_step("fill")].ends_with(" chariox-home-restore fill /home-dst -"));
     assert!(
         !calls.iter().any(|call| {
             call.starts_with("cp -L ") && call.contains(archive.to_string_lossy().as_ref())
