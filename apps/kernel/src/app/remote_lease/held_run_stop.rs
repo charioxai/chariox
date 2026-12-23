@@ -110,6 +110,32 @@ impl RemoteLeaseRuntime<'_> {
         Ok(background_command_runs || run.last_output_at_ms() > completed_at_ms)
     }
 
+    /// The leased agent's turn whose provider was asked to stop and which is not over yet.
+    pub(crate) fn leased_turn_being_stopped(
+        &mut self,
+        leased_agent_id: &str,
+    ) -> Result<Option<crate::app::KernelPromptAbortDispatch>, DaemonError> {
+        let Some(leased_agent) = self.app.leased_agents.get(leased_agent_id) else {
+            return Ok(None);
+        };
+        let session_id = leased_agent.backing_session_id.clone();
+        let agent_id = leased_agent.backing_agent_id.clone();
+        let prompt = self
+            .app
+            .prompt_owner_active_prompt_for_agent(&session_id, &agent_id)?
+            .filter(|prompt| prompt.status() == PromptStatus::Cancelling);
+        let run = self.app.providers.get_run_for_agent(&session_id, &agent_id);
+        Ok(prompt
+            .zip(run)
+            .map(|(prompt, run)| crate::app::KernelPromptAbortDispatch {
+                session_id,
+                provider_run_id: run.id().to_string(),
+                prompt_id: prompt.id().to_string(),
+                source_attachment_id: prompt.source_attachment_id().to_string(),
+                pty_input: b"\x03",
+            }))
+    }
+
     /// Whether the turn of a home prompt that is not the agent's active one is over here for
     /// certain. The worker's own prompt of it decides, not the run the home names: a relaunch can
     /// have changed that run, and the home may never have known it. The home sends its next

@@ -19,6 +19,10 @@ mod remote_provider_account_tests;
 #[path = "relay_peer_runtime_state/stopping_worker_tests.rs"]
 mod stopping_worker_tests;
 
+#[cfg(test)]
+#[path = "relay_peer_runtime_state/unheeded_stop_tests.rs"]
+mod unheeded_stop_tests;
+
 /// Lets a test replace the worker's program inside the admission of a leased prompt. The cut
 /// admission fails without another durable write, as in a process that is gone.
 #[cfg(test)]
@@ -1488,17 +1492,29 @@ impl KernelRuntimeState {
         let app_leased_agent_id = leased_agent_id.clone();
         let home_prompt_id = home_prompt_id.to_string();
         let worker_provider_run_id = worker_provider_run_id.to_string();
-        let cancellation = self
+        let (cancellation, interrupted) = self
             .with_app_side_effect(move |app| {
                 let mut runtime = RemoteLeaseRuntime::new(app);
                 runtime.consume_leased_agent_authorization(&app_leased_agent_id)?;
-                runtime.cancel_leased_prompt(
+                let already_stopping = runtime.leased_turn_being_stopped(&app_leased_agent_id)?;
+                let cancellation = runtime.cancel_leased_prompt(
                     &app_leased_agent_id,
                     &home_prompt_id,
                     &worker_provider_run_id,
-                )
+                )?;
+                // The home repeats a stop until the turn is over: the first one starts the
+                // supervisor.
+                let interrupted = runtime
+                    .leased_turn_being_stopped(&app_leased_agent_id)?
+                    .filter(|_| already_stopping.is_none());
+                Ok::<_, DaemonError>((cancellation, interrupted))
             })
             .await?;
+        // As a local stop: a provider that ignores its interrupt, or never got it, does not hold
+        // the turn.
+        if let Some(interrupted) = interrupted {
+            self.spawn_prompt_abort(interrupted, self.provider_runtime_lanes.clone());
+        }
         self.cancel_remote_home_extension_invocations_for_leased_agent(&leased_agent_id)
             .await;
         Ok(cancellation)
