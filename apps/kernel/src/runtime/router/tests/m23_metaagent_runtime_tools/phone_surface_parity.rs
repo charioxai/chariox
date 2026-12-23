@@ -810,7 +810,7 @@ async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
     let room = setup_room("r1936-guest");
     keep_a_call_with_words(&room).await;
     {
-        let mut app = room.app.lock().await;
+        let app = room.app.lock().await;
         let mut session = app.sessions().get_session(&room.session_id).unwrap();
         session.add_member(GUEST, None, crate::session::CollaborationLevel::Full);
         app.sessions_mut().restore_session(session);
