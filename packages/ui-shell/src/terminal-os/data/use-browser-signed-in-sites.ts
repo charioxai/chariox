@@ -10,7 +10,7 @@ import {
   type Navigator,
 } from "@chariox/terminal-domain"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
-import { pollWhileVisible } from "../visible-poll.js"
+import { answerWithin, pollWhileVisible } from "../visible-poll.js"
 import { useKeyedAction } from "./use-action.js"
 
 export type BrowserSitesState =
@@ -18,6 +18,9 @@ export type BrowserSitesState =
   | { readonly status: "ready"; readonly sites: readonly BrowserSignedInSite[] }
   | { readonly status: "stopped"; readonly sites: readonly BrowserSignedInSite[] }
   | { readonly status: "error"; readonly sites: readonly BrowserSignedInSite[] }
+
+/** How long a machine may take to say which sites are signed in. */
+const readLimitMs = 15_000
 
 const hasKnownSites = (state: BrowserSitesState | undefined): boolean =>
   state?.status === "ready" || state?.status === "stopped"
@@ -65,8 +68,8 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
     const link = shared ? undefined : host.open(id)
     try {
       const reply = link
-        ? await (await link.client).send(browserSignedInSitesRequest, { timeoutMs: 15_000, retryOnTimeout: false })
-        : await shared!.requestKernel(id, browserSignedInSitesRequest)
+        ? await (await link.client).send(browserSignedInSitesRequest, { timeoutMs: readLimitMs, retryOnTimeout: false })
+        : await answerWithin(readLimitMs, shared!.requestKernel(id, browserSignedInSitesRequest))
       if (!isCurrent()) return true
       const parsed = parseBrowserSignedInSitesReply(reply)
       updateKernelState(id, () => ({ status: parsed.state, sites: parsed.sites }))
