@@ -486,6 +486,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 &leased_agent.backing_attachment_id,
             )
             .into_iter()
+            // The leased agents of one Room share a backing session, so each one's attachment
+            // gets the notices of all of them.
+            .filter(|record| {
+                record
+                    .agent_id
+                    .as_deref()
+                    .is_none_or(|agent_id| agent_id == leased_agent.backing_agent_id)
+            })
             .filter(|record| {
                 record
                     .provider_run_id
@@ -3002,6 +3010,60 @@ mod explicit_completion_tests {
             "provider-run-successor",
             "a successor that exited before the drain still answers for the home turn"
         );
+    }
+
+    /// Two agents of one Room work here. A notice about one of them, such as its new model, belongs
+    /// into its own transcript only; one that names no agent reaches both, as before.
+    #[test]
+    fn a_notice_about_one_leased_agent_reaches_only_that_agent() {
+        let mut config = DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let [changed, other] = ["agent-home-1", "agent-home-2"].map(|home_agent| {
+            let lease = RemoteLeaseRuntime::new(&mut app)
+                .create_execution_lease("home-kernel", "session-1", home_agent, false, "user-home")
+                .unwrap();
+            RemoteLeaseRuntime::new(&mut app)
+                .create_leased_agent(
+                    &lease.id,
+                    "managed-dev-stub",
+                    "default",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+        });
+        assert_eq!(changed.backing_session_id, other.backing_session_id);
+        let session = changed.backing_session_id.clone();
+        let everyone = app.attachments.list_session_attachment_ids(&session);
+        for leased in [&changed, &other] {
+            assert!(everyone.contains(&leased.backing_attachment_id));
+        }
+        for (agent, text) in [
+            (Some(changed.backing_agent_id.as_str()), "Model changed."),
+            (None, "For the whole Room."),
+        ] {
+            app.record_notice_for_agent(&session, None, agent, everyone.clone(), text);
+        }
+        let notices = |app: &mut crate::app::DaemonApp,
+                       leased: &crate::execution_lease::LeasedAgent| {
+            let (_, event) = RemoteLeaseRuntime::new(app)
+                .drain_leased_runtime_projection(&leased.id, "no-run", false)
+                .unwrap()
+                .expect("the notices should be projected");
+            let RelayPeerEvent::LeasedRuntimeProjection { notices, .. } = event;
+            notices
+        };
+        assert_eq!(
+            notices(&mut app, &changed),
+            ["Model changed.", "For the whole Room."]
+        );
+        assert_eq!(notices(&mut app, &other), ["For the whole Room."]);
     }
 
     #[test]
