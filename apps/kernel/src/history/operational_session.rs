@@ -625,41 +625,6 @@ impl OperationalHistoryStore {
         Ok(events)
     }
 
-    /// Which of these provider items the kernel received from the agent itself, in whichever turn:
-    /// an import of one of them is a copy.
-    pub(crate) fn streamed_output_keys(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        items: &[String],
-    ) -> Result<std::collections::HashSet<String>, DaemonError> {
-        if items.is_empty() {
-            return Ok(std::collections::HashSet::new());
-        }
-        let connection = self.lock_read_connection(Some(session_id))?;
-        let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
-            session_id: Some(session_id.to_string()),
-            operation: "find streamed output",
-            message: error.to_string(),
-        };
-        let mut statement = connection
-            .prepare_cached(
-                "SELECT DISTINCT merge_key FROM history_events
-                 WHERE session_id = ?1 AND agent_id = ?2 AND kind = 'provider_output'
-                   AND merge_key IN (SELECT value FROM json_each(?3))",
-            )
-            .map_err(read_error)?;
-        let found = statement
-            .query_map(
-                params![session_id, agent_id, serde_json::json!(items).to_string()],
-                |row| row.get(0),
-            )
-            .map_err(read_error)?
-            .collect::<Result<_, _>>()
-            .map_err(read_error);
-        found
-    }
-
     pub(crate) fn load_prompt_settlement_event(
         &self,
         session_id: &str,

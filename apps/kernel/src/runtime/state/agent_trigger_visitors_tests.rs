@@ -220,7 +220,7 @@ impl Desk {
                 &self.agent_of(turn),
                 kind,
                 text,
-                "codex",
+                "claude",
                 "thread",
                 Some(item.into()),
                 None,
@@ -520,26 +520,26 @@ async fn an_answer_imported_again_into_a_later_turn_stays_with_its_own_sender() 
     desk.settle(&adas);
     desk.begin(&bens);
     desk.message(format!("prompt:{bens}"), &bens, "ben-one");
+    let own = format!("claude:{}:message:msg_3:text:0:assistant", desk.run);
+    desk.output(TerminalOutputKind::ProviderOutput, &bens, &own, "For ");
+    // Claude's transcript names the same answers by ids of its own.
     for (item, text) in [
-        (format!("answer-{}", desk.owner_prompt), "OWNER-ANSWER"),
-        (format!("answer-{adas}"), "ADA-ANSWER"),
+        ("6f1c0d9e-0001-4c51-9d5e-000000000001", "OWNER-ANSWER"),
+        ("assistant-msg_2-0", "ADA-ANSWER"),
+        ("assistant-msg_3-0", "For Ben."),
     ] {
-        desk.imported(ProviderOutput, &bens, &item, text);
+        desk.imported(ProviderOutput, &bens, item, text);
     }
-    let own = format!("answer-{bens}");
-    desk.output(TerminalOutputKind::ProviderOutput, &bens, &own, "For Ben.");
-    desk.imported(ProviderOutput, &bens, &own, "For Ben.");
-    // Written while the kernel was down: the import is the only record of it.
-    desk.imported(ProviderOutput, &bens, "missed", "And breakfast.");
+    desk.output(TerminalOutputKind::ProviderOutput, &bens, &own, "Ben.");
     desk.settle(&bens);
     assert_eq!(
         texts(&desk.page(Some(&ben), None).await),
-        [answered("ben-one", &["For Ben.", "And breakfast."])]
+        [answered("ben-one", &["For Ben."])]
     );
     assert_eq!(
         desk.reply(&ben, &bens).await.unwrap(),
         AgentTriggerReply::Completed {
-            text: "For Ben.And breakfast.".into()
+            text: "For Ben.".into()
         }
     );
     assert_eq!(

@@ -34,16 +34,6 @@ struct VisitorTask {
     joined: bool,
 }
 
-/// The provider's own id of an item that came from its transcript, not from the running agent.
-fn imported_item(event: &crate::history::HistoryEvent) -> Option<String> {
-    event
-        .is_external_provider_observed()
-        .then(|| event.merge_key())
-        .flatten()
-        .and_then(crate::history::parse_external_provider_observed_id)
-        .map(|id| id.provider_turn_id)
-}
-
 impl KernelRuntimeOwnedState {
     fn http_trigger(
         &self,
@@ -134,18 +124,13 @@ impl KernelRuntimeOwnedState {
             let events = self
                 .operational_history_store
                 .prompt_turn_events(session_id, agent_id, turn)?;
-            // An import can repeat an earlier answer of this agent, which may be somebody else's,
-            // inside this turn. It is a copy wherever the kernel first received it.
-            let imported = events
-                .iter()
-                .filter(|event| event.kind == HistoryEventKind::ProviderOutput)
-                .filter_map(imported_item)
-                .collect::<Vec<_>>();
-            let streamed = self
-                .operational_history_store
-                .streamed_output_keys(session_id, agent_id, &imported)?;
             let mut last_key: Option<Option<String>> = None;
             for event in events {
+                // The agent itself hands over every answer to a Chariox prompt. What an import of
+                // the provider's transcript adds here is a copy, and may be of somebody else's.
+                if event.is_external_provider_observed() {
+                    continue;
+                }
                 if let Some(steered) = event.steering_prompt_id() {
                     last_key = None;
                     if store
@@ -165,10 +150,7 @@ impl KernelRuntimeOwnedState {
                     last_key = None;
                     continue;
                 }
-                let imported_copy =
-                    imported_item(&event).is_some_and(|item| streamed.contains(&item));
-                let Some(entry) = event.to_session_history_entry().filter(|_| !imported_copy)
-                else {
+                let Some(entry) = event.to_session_history_entry() else {
                     continue;
                 };
                 let entry = self
