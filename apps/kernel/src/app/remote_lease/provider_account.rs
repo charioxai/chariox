@@ -925,7 +925,7 @@ exit 2
         materialization.files = vec![crate::account_profile::ProviderAccountMaterializationFile {
             relative_path: "data/opencode/credentials.json".into(),
             contents_base64: base64::engine::general_purpose::STANDARD
-                .encode(br#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"synthetic-home"}}]"#),
+                .encode(br#"[{"active":true,"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"synthetic-home"}}]"#),
         }];
         let profile = worker
             .ensure_remote_provider_account(context, materialization)
@@ -1245,7 +1245,7 @@ exit 2
                 relative_path: "data/opencode/credentials.json".to_string(),
                 contents_base64: base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
-                    br#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":""}}]"#,
+                    br#"[{"active":true,"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":""}}]"#,
                 ),
             }],
             generated_at_ms: 1,
@@ -1596,7 +1596,7 @@ exit 2
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
                 relative_path: "data/opencode/credentials.json".to_string(),
-                contents_base64: "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6IiJ9fV0=".to_string(),
+                contents_base64: "W3siYWN0aXZlIjp0cnVlLCJpZCI6ImNyZWRfb3BlbmNvZGUiLCJpbnRlZ3JhdGlvbklEIjoib3BlbmNvZGUiLCJ2YWx1ZSI6eyJ0eXBlIjoia2V5Iiwia2V5IjoiIn19XQ==".to_string(),
             }],
             generated_at_ms: 1,
         };
@@ -1656,7 +1656,7 @@ exit 2
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
                 relative_path: "data/opencode/credentials.json".into(),
-                contents_base64: "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6Inplbi1zZWNyZXQifX1d"
+                contents_base64: "W3siYWN0aXZlIjp0cnVlLCJpZCI6ImNyZWRfb3BlbmNvZGUiLCJpbnRlZ3JhdGlvbklEIjoib3BlbmNvZGUiLCJ2YWx1ZSI6eyJ0eXBlIjoia2V5Iiwia2V5IjoiemVuLXNlY3JldCJ9fV0="
                     .into(),
             }],
             generated_at_ms: 1,
@@ -1705,7 +1705,7 @@ exit 2
                 context.clone(),
                 materialization(
                     "opencode-valid",
-                    "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6Inplbi1zZWNyZXQifX1d",
+                    "W3siYWN0aXZlIjp0cnVlLCJpZCI6ImNyZWRfb3BlbmNvZGUiLCJpbnRlZ3JhdGlvbklEIjoib3BlbmNvZGUiLCJ2YWx1ZSI6eyJ0eXBlIjoia2V5Iiwia2V5IjoiemVuLXNlY3JldCJ9fV0=",
                 ),
             )
             .expect("OpenCode itself should take transferred credentials");
@@ -1720,7 +1720,7 @@ exit 2
                 context.clone(),
                 materialization(
                     "opencode-invalid",
-                    "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6IiJ9fV0=",
+                    "W3siYWN0aXZlIjp0cnVlLCJpZCI6ImNyZWRfb3BlbmNvZGUiLCJpbnRlZ3JhdGlvbklEIjoib3BlbmNvZGUiLCJ2YWx1ZSI6eyJ0eXBlIjoia2V5Iiwia2V5IjoiIn19XQ==",
                 ),
             )
             .expect_err("malformed transferred credentials must fail closed");
@@ -1736,13 +1736,16 @@ exit 2
         assert!(message.contains("not authenticated"), "{message}");
         assert!(message.contains("Provider Accounts"), "{message}");
         assert!(message.contains("OpenCode Zen"), "{message}");
-        assert!(!message.contains("W3siaWQiOiJjcmVkX29wZW5j"), "{message}");
+        assert!(
+            !message.contains("W3siYWN0aXZlIjp0cnVlLCJpZCI6ImNyZWRfb3BlbmNv"),
+            "{message}"
+        );
         let corrected = RemoteLeaseRuntime::new(&mut app)
             .ensure_remote_provider_account(
                 context.clone(),
                 materialization(
                     "opencode-invalid",
-                    "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6Inplbi1zZWNyZXQifX1d",
+                    "W3siYWN0aXZlIjp0cnVlLCJpZCI6ImNyZWRfb3BlbmNvZGUiLCJpbnRlZ3JhdGlvbklEIjoib3BlbmNvZGUiLCJ2YWx1ZSI6eyJ0eXBlIjoia2V5Iiwia2V5IjoiemVuLXNlY3JldCJ9fV0=",
                 ),
             )
             .expect("corrected materialization should replace the failed fresh replica");
@@ -1758,7 +1761,7 @@ exit 2
         let auth_path = std::path::Path::new(&environment["XDG_DATA_HOME"])
             .join("opencode")
             .join("credentials.json");
-        let worker_owned_auth = br#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"worker-secret"}}]"#;
+        let worker_owned_auth = br#"[{"active":true,"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"worker-secret"}}]"#;
         std::fs::write(&auth_path, worker_owned_auth)
             .expect("test should simulate provider-owned credential rotation");
 
@@ -1767,7 +1770,7 @@ exit 2
                 context,
                 materialization(
                     "opencode-invalid",
-                    "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6ImhvbWUtcmVmcmVzaCJ9fV0=",
+                    "W3siYWN0aXZlIjp0cnVlLCJpZCI6ImNyZWRfb3BlbmNvZGUiLCJpbnRlZ3JhdGlvbklEIjoib3BlbmNvZGUiLCJ2YWx1ZSI6eyJ0eXBlIjoia2V5Iiwia2V5IjoiaG9tZS1yZWZyZXNoIn19XQ==",
                 ),
             )
             .expect("repeated ensure should preserve the authenticated worker profile");
@@ -1851,7 +1854,7 @@ exit 2
         let worker_auth = parent.join("fixed-worker/data/opencode/credentials.json");
         std::fs::create_dir_all(worker_auth.parent().unwrap())
             .expect("worker credential directory should be writable");
-        let worker_owned_auth = br#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"worker-secret"}}]"#;
+        let worker_owned_auth = br#"[{"active":true,"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"worker-secret"}}]"#;
         std::fs::write(&worker_auth, worker_owned_auth)
             .expect("worker should be able to repair credentials locally");
         let mut transient = fixed.clone();
@@ -1909,7 +1912,7 @@ exit 2
         let corrected = ProviderAccountMaterialization {
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
                 relative_path: "data/opencode/credentials.json".to_string(),
-                contents_base64: "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6Inplbi1zZWNyZXQifX1d"
+                contents_base64: "W3siYWN0aXZlIjp0cnVlLCJpZCI6ImNyZWRfb3BlbmNvZGUiLCJpbnRlZ3JhdGlvbklEIjoib3BlbmNvZGUiLCJ2YWx1ZSI6eyJ0eXBlIjoia2V5Iiwia2V5IjoiemVuLXNlY3JldCJ9fV0="
                     .to_string(),
             }],
             ..old
@@ -2032,7 +2035,7 @@ exit 2
         let corrected = ProviderAccountMaterialization {
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
                 relative_path: "data/opencode/credentials.json".to_string(),
-                contents_base64: "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6Inplbi1zZWNyZXQifX1d"
+                contents_base64: "W3siYWN0aXZlIjp0cnVlLCJpZCI6ImNyZWRfb3BlbmNvZGUiLCJpbnRlZ3JhdGlvbklEIjoib3BlbmNvZGUiLCJ2YWx1ZSI6eyJ0eXBlIjoia2V5Iiwia2V5IjoiemVuLXNlY3JldCJ9fV0="
                     .to_string(),
             }],
             ..old
@@ -2074,7 +2077,7 @@ exit 2
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
                 relative_path: "data/opencode/credentials.json".to_string(),
-                contents_base64: "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6InpvbWJpZS10b2tlbiJ9fV0="
+                contents_base64: "W3siYWN0aXZlIjp0cnVlLCJpZCI6ImNyZWRfb3BlbmNvZGUiLCJpbnRlZ3JhdGlvbklEIjoib3BlbmNvZGUiLCJ2YWx1ZSI6eyJ0eXBlIjoia2V5Iiwia2V5Ijoiem9tYmllLXRva2VuIn19XQ=="
                     .to_string(),
             }],
             generated_at_ms: 1,
@@ -2136,7 +2139,7 @@ exit 2
         let corrected = ProviderAccountMaterialization {
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
                 relative_path: "data/opencode/credentials.json".to_string(),
-                contents_base64: "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6Inplbi1zZWNyZXQifX1d"
+                contents_base64: "W3siYWN0aXZlIjp0cnVlLCJpZCI6ImNyZWRfb3BlbmNvZGUiLCJpbnRlZ3JhdGlvbklEIjoib3BlbmNvZGUiLCJ2YWx1ZSI6eyJ0eXBlIjoia2V5Iiwia2V5IjoiemVuLXNlY3JldCJ9fV0="
                     .to_string(),
             }],
             ..old
@@ -2147,7 +2150,7 @@ exit 2
         assert_eq!(profile.auth_state, ProviderAccountAuthState::Authenticated);
         assert_eq!(
             std::fs::read(managed_root.join("data/opencode/credentials.json")).unwrap(),
-            br#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"zen-secret"}}]"#
+            br#"[{"active":true,"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"zen-secret"}}]"#
         );
     }
 }

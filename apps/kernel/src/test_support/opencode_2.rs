@@ -1,11 +1,22 @@
 //! A stand-in for the sign-in commands of OpenCode 2, as version 2.6.7 answers them.
 use std::path::{Path, PathBuf};
 
+/// Like the real one it cannot be started twice at the same moment in a folder it has not set up.
 /// Its database is one JSON file. `store SERVICE KEY` is what a sign-in in the terminal ends with.
 const PROGRAM: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 folder = os.path.join(os.environ.get("XDG_DATA_HOME", "/nowhere"), "opencode")
 path = os.path.join(folder, "stand-in-database.json")
+def set_up():
+    if os.path.exists(os.path.join(folder, "stand-in-ready")):
+        return
+    os.makedirs(folder, exist_ok=True)
+    try:
+        os.mkdir(os.path.join(folder, "stand-in-begun"))
+    except FileExistsError:
+        sys.exit("Standalone server exited before reporting readiness")
+    time.sleep(0.5)
+    open(os.path.join(folder, "stand-in-ready"), "w").close()
 def held():
     first = os.path.join(folder, "auth.json")
     if not os.path.exists(path) and os.path.exists(first):
@@ -18,6 +29,7 @@ def keep(entries):
 def main(arguments):
     if arguments == ["--version"]:
         return print("opencode v2.6.7")
+    set_up()
     if arguments[:1] == ["store"]:
         service, key = arguments[1:]
         entries = held()

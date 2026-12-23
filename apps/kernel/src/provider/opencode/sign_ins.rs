@@ -17,7 +17,8 @@ use crate::error::DaemonError;
 
 /// Under the account's `XDG_DATA_HOME`.
 pub(crate) const SIGN_INS_FILE: &str = "opencode/credentials.json";
-/// The digest of the file as OpenCode last gave or took it.
+/// The digest of the file as OpenCode last gave or took it. Without it OpenCode has not yet run in
+/// this folder for Chariox: the folder is new, or still in the form of version 1.
 const KNOWN_FILE: &str = "opencode/credentials.known";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -176,6 +177,17 @@ impl Account<'_> {
         }
     }
 
+    fn refresh(&self) -> Result<(), DaemonError> {
+        self.hand_over_if_new()?;
+        let now = self.exported()?;
+        let file = std::fs::read(self.file()).ok();
+        if file.and_then(|contents| entries(&contents)).as_ref() == Some(&now) {
+            return Ok(());
+        }
+        let contents = self.store(&now)?;
+        self.note_known(&contents)
+    }
+
     fn store(&self, entries: &[Value]) -> Result<Vec<u8>, DaemonError> {
         let contents = serde_json::to_vec(entries).map_err(|error| failed(error.to_string()))?;
         crate::account_profile::atomic_write_private(&self.file(), &contents)?;
@@ -208,18 +220,41 @@ fn is_known(data_home: &Path, contents: &[u8]) -> bool {
         .is_ok_and(|known| known.trim() == digest(contents))
 }
 
+fn is_up_to_date(data_home: &Path) -> bool {
+    std::fs::read(data_home.join(SIGN_INS_FILE))
+        .is_ok_and(|contents| is_known(data_home, &contents))
+}
+
 /// Before OpenCode starts with this account: a file that came with an account copy is handed to it.
+/// The first start sets up the folder and has to be alone; of two at the same moment one fails.
 pub(crate) fn hand_over_opencode_sign_ins(
     environment: &BTreeMap<String, String>,
 ) -> Result<(), DaemonError> {
     let Ok(data_home) = data_home(environment) else {
         return Ok(());
     };
-    match std::fs::read(data_home.join(SIGN_INS_FILE)) {
-        Ok(contents) if !is_known(data_home, &contents) => {
-            with_account(environment, |account| account.hand_over_if_new())
+    if is_up_to_date(data_home) {
+        return Ok(());
+    }
+    let waiting = data_home.join(SIGN_INS_FILE).exists();
+    let done = with_account(environment, |account| {
+        // Another start may have done it while this one waited.
+        if is_up_to_date(data_home) {
+            return Ok(());
         }
-        _ => Ok(()),
+        account.refresh()
+    });
+    match done {
+        // No sign-in is lost: the start that follows says itself what is wrong with OpenCode.
+        Err(error) if !waiting => {
+            crate::logging::warn_with_fields(
+                "daemon.provider.opencode",
+                "OpenCode could not set up the account's folder before its first start",
+                json!({ "error": error.to_string() }),
+            );
+            Ok(())
+        }
+        done => done,
     }
 }
 
@@ -228,16 +263,7 @@ pub(crate) fn hand_over_opencode_sign_ins(
 pub(crate) fn refresh_opencode_sign_ins(
     environment: &BTreeMap<String, String>,
 ) -> Result<(), DaemonError> {
-    with_account(environment, |account| {
-        account.hand_over_if_new()?;
-        let now = account.exported()?;
-        let file = std::fs::read(account.file()).ok();
-        if file.and_then(|contents| entries(&contents)).as_ref() == Some(&now) {
-            return Ok(());
-        }
-        let contents = account.store(&now)?;
-        account.note_known(&contents)
-    })
+    with_account(environment, |account| account.refresh())
 }
 
 /// The same before the file leaves this machine. A file OpenCode never had cannot be out of date.

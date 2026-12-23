@@ -237,3 +237,32 @@ fn the_sign_ins_of_a_foreign_home_are_read_without_changing_it() {
     );
     assert!(!home.file().exists());
 }
+
+/// A person signs in while Chariox reads the model list of the account they have just added.
+#[test]
+fn a_new_account_is_set_up_before_two_programs_start_in_it() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let home = Home::new("opencode-new-account");
+    std::env::set_var(
+        "CHARIOX_OPENCODE_BIN",
+        opencode_2::write_program(home.root.path()),
+    );
+    hand_over_opencode_sign_ins(&home.environment).unwrap();
+    let start = || {
+        std::process::Command::new(std::env::var("CHARIOX_OPENCODE_BIN").unwrap())
+            .args(["auth", "export", "--standalone"])
+            .envs(&home.environment)
+            .output()
+            .unwrap()
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(start);
+        let second = scope.spawn(start);
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    for started in [first, second] {
+        let said = String::from_utf8_lossy(&started.stderr).into_owned();
+        assert!(started.status.success(), "{said}");
+    }
+}
