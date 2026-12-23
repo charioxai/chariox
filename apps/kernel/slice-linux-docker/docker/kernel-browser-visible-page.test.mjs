@@ -56,7 +56,7 @@ test('MP-11 visible-page input keeps ordinary dispatch and the final live crop g
  const stream={subscription_id:'crop',tab_id:'t',generation:1,observed_by:'terminal:a',expires:Date.now()+60000,
   regionTarget:{kind:'visible_page'},regionLease:{document_id:'d'},regionWindow:{isCurrent:()=>true},
   regionSource:{attested:true,valid:()=>true},css_width:1280,css_height:712,regionCurrent:async()=>current};
- const host={generation:1,displays:new Map([['crop',stream]]),tabs:new Map([['t',{tab_id:'t',document_id:'d'}]]),request:async(command,options)=>{request={command,options};}};
+ const host={generation:1,downloads:{bind(){}},displays:new Map([['crop',stream]]),tabs:new Map([['t',{tab_id:'t',document_id:'d'}]]),request:async(command,options)=>{request={command,options};}};
  const command={op:'input',tab_id:'t',generation:1,document_id:'d',binding_id:'crop',sequence:2,input:{kind:'click',x:12,y:700}};
  await inputVisiblePage(host,stream,command,'terminal:a');
  assert.equal(request.command.binding_id,undefined);assert.equal(request.command.document_id,'d');assert.equal(request.command.observed_by,'terminal:a');
@@ -77,7 +77,7 @@ test('MP-08/MP-10/MP-11 visible-page input is admitted without a live renderer r
  const stream={subscription_id:'crop',binding_id:'crop',tab_id:'t',generation:1,observed_by:'terminal:a',expires:Date.now()+60000,
   regionTarget:{kind:'visible_page'},regionLease:{document_id:'d',sequence:2,isAlive:()=>true},regionWindow:{isCurrent:()=>true},
   regionSource:{attested:true,valid:()=>true},css_width:1280,css_height:712,regionCurrent:async()=>{live++;throw busy},regionFrameCurrent:async()=>true};
- const host={generation:1,displays:new Map([['crop',stream]]),tabs:new Map([['t',{tab_id:'t',document_id:'d'}]]),request:async(command,options)=>{request={command,options};}};
+ const host={generation:1,downloads:{bind(){}},displays:new Map([['crop',stream]]),tabs:new Map([['t',{tab_id:'t',document_id:'d'}]]),request:async(command,options)=>{request={command,options};}};
  const command={op:'input',tab_id:'t',generation:1,document_id:'d',binding_id:'crop',sequence:2,input:{kind:'text',text:'a'}};
  await regionInput(host,command,'terminal:a');
  assert.equal(live,0,'a parsing page answers renderer reads late: nothing before the parkable fences may wait for it');
@@ -200,7 +200,7 @@ for(const stage of ['resolve','resolve-tab-retired','layout','layout-error','cur
   if(stage==='layout'||stage==='current-layout-error'){
    current=true;layoutReads=0;marks.length=0;
    const realHost=Object.assign(Object.create(KernelBrowserHost.prototype),{
-    generation:1,start:async()=>{},protection:{unknown:false,values:[]},tabs:new Map([['t',tab]]),displays:new Map(),
+    generation:1,h264:true,activeTarget:'target',mediaPausedTargets:new Map(),tabUnwatchedAt:new Map(),frozenTargets:new Map(),start:async()=>{},protection:{unknown:false,values:[]},tabs:new Map([['t',tab]]),displays:new Map(),
     displayTarget:async()=>tab,nativeComputer:{held:new Set()},recovery:{enabled:false},stateSignal:{notify(){}},
     chromium:{display:{},desktop:{binding:()=>({})},scale:1,browserPid:42},
     chromeWindows:{current:()=>({tabbed:window}),inWindowOverNow:async()=>false},

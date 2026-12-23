@@ -33,7 +33,7 @@ test('MP-08/MP-11 only the observing viewer parks its own Tab display',async()=>
  try{
   const host=Object.create(KernelBrowserHost.prototype),{stream,parks}=parkedStream();stream.park(false);
   Object.assign(stream,{subscription_id:'d',observed_by:'viewer',tabDisplay:true,expires:Date.now()+1000});
-  Object.assign(host,{generation:1,protection:{values:[]},streams:new Map(),displays:new Map([['d',stream]]),armDisplayExpiry(){},start:async()=>{}});
+  Object.assign(host,{generation:1,h264:true,tabs:new Map(),tabUnwatchedAt:new Map(),protection:{values:[]},streams:new Map(),displays:new Map([['d',stream]]),armDisplayExpiry(){},start:async()=>{}});
   host.displaySessions=new DisplaySessions(host);
   const park=(command)=>host.requestNow({op:'display_park',subscription_id:'d',generation:1,observed_by:'viewer',parked:true,...command});
   assert.deepEqual(await park({}),{generation:1,parked:true});assert.equal(stream.parked,true);
@@ -53,7 +53,7 @@ test('MP-08/MP-11 an unwatched display parks every 20 s for minutes and keeps it
   const host=Object.create(KernelBrowserHost.prototype),{stream,parks}=parkedStream();stream.park(false);
   const closed=[];stream.close=async()=>{closed.push(stream.subscription_id)};
   Object.assign(stream,{subscription_id:'d',observed_by:'viewer',tabDisplay:true,expires:Date.now()+60_000});
-  Object.assign(host,{generation:1,protection:{values:[]},streams:new Map(),displays:new Map([['d',stream]]),compositors:new Map(),displayTeardowns:new Set(),chromium:{},start:async()=>{}});
+  Object.assign(host,{generation:1,h264:true,tabs:new Map(),tabUnwatchedAt:new Map(),protection:{values:[]},streams:new Map(),displays:new Map([['d',stream]]),compositors:new Map(),displayTeardowns:new Set(),chromium:{},start:async()=>{}});
   host.displaySessions=new DisplaySessions(host);host.armDisplayExpiry(stream);
   const park=()=>host.requestNow({op:'display_park',subscription_id:'d',generation:1,observed_by:'viewer',parked:true,watch:true});
   for(let i=0;i<15;i++){t.mock.timers.tick(20_000);await park();await Promise.resolve();}
