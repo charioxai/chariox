@@ -9,8 +9,8 @@ import test from "node:test";
 import { constants, inflateRawSync } from "node:zlib";
 import { KernelBrowserHost } from "./kernel-browser-host.mjs";
 
-const page = `<!doctype html><html style="--text: italic 700 31px/1.5 serif; --edge: 3px solid rgb(1, 2, 3); --back: rgb(255, 0, 0); --tab: rgb(0, 0, 255); --ink: rgb(255, 0, 0); --line: 1px solid; --key: rgb(0, 0, 255); --mix: 1px solid color-mix(in srgb, currentColor 50%, transparent)"><style id="s"></style><style id="print" media="print"></style>
-<p class="title">a</p><p class="title loud">b</p><p class="title">c</p><p class="note">d</p><p class="narrow twice printed">f</p><p class="fade">i</p><div class="around">j<p class="point">k</p></div><p class="tab active">l</p><p class="tab">m</p><p class="tab">n</p><div class="ink"><p class="line">o</p></div><p class="btn">p</p><button class="key">q</button><button class="key">r</button><button class="key">s</button><button class="lone">t</button><button class="act">u</button><button class="act">v</button><p class="mix">w</p><div class="outer">g<p class="inner">h</p></div><script>
+const page = `<!doctype html><html style="--text: italic 700 31px/1.5 serif; --edge: 3px solid rgb(1, 2, 3); --back: rgb(255, 0, 0); --tab: rgb(0, 0, 255); --ink: rgb(255, 0, 0); --line: 1px solid; --key: rgb(0, 0, 255); --wide: oklch(0.6 0.15 250); --field: rgb(255, 255, 255); --mix: 1px solid color-mix(in srgb, currentColor 50%, transparent)"><style id="s"></style><style id="print" media="print"></style>
+<p class="title">a</p><p class="title loud">b</p><p class="title">c</p><p class="note">d</p><p class="narrow twice printed">f</p><p class="fade">i</p><button class="wide">n</button><input class="field"><input class="field"><input class="field"><div class="around">j<p class="point">k</p></div><p class="tab active">l</p><p class="tab">m</p><p class="tab">n</p><div class="ink"><p class="line">o</p></div><p class="btn">p</p><button class="key">q</button><button class="key">r</button><button class="key">s</button><button class="lone">t</button><button class="act">u</button><button class="act">v</button><p class="mix">w</p><div class="outer">g<p class="inner">h</p></div><script>
 const add = (id, rules) => { for (const rule of rules) document.getElementById(id).sheet.insertRule(rule, document.getElementById(id).sheet.cssRules.length); };
 add('s', ['.title{font:var(--text);line-height:2}', '.title.loud{font-size:50px}', '.note::before{content:"x";border-left:var(--edge);border-left-style:dotted}',
   '@media (min-width: 1px){.note{padding:var(--gap, 7px 9px);padding-top:0}}', '@media (max-width: 1px){.narrow{font:var(--text);line-height:9}}', '.late{font:var(--text);line-height:3}',
@@ -19,6 +19,8 @@ add('s', ['.title{font:var(--text);line-height:2}', '.title.loud{font-size:50px}
   '.tab{background:var(--tab);background-size:cover}', '.tab.active{background-color:rgb(1, 1, 1)}', '.tab:hover{background-color:rgb(0, 128, 0)}',
   '.key{background:var(--key);background-size:cover}', '.key.on{background-color:rgb(1, 1, 1)}', '.key:focus{--pressed:1}', '.lone{background:var(--key);background-size:cover}', '.lone:focus{color:rgb(9, 9, 9)}',
   '.act{background:var(--key);background-size:cover}', '.act:disabled{background-color:rgb(1, 1, 1)}', '.act:focus{--ring:1}',
+  '.wide{background:var(--wide);background-size:cover}', '.wide:focus{color:rgb(9, 9, 9)}',
+  '.field{background:var(--field);background-size:cover}', '.field:focus{background-color:rgb(255, 255, 255)}',
   '.mix{color:rgb(0, 0, 255);border:var(--mix);border-left-width:0}', '.mix:hover{color:rgb(0, 128, 0)}',
   '.ink{color:var(--ink);transition:color .3s}', '.line{border:var(--line);border-left-width:0}', '.btn{color:rgb(0, 0, 255);border:var(--line);border-left-width:0}', '.btn:hover{color:rgb(0, 128, 0)}', '@page{margin:var(--gap, 3px);margin-top:0}',
   '@supports (display: block){@media (max-width: 1px){.twice{font:var(--text);line-height:4}} .twice{font:var(--text);line-height:4}}',
@@ -144,6 +146,18 @@ test("rules added by script keep what Chrome does not tell of them", async t => 
   assert(back(".act", [0, 200, 0])(texts.at(-1)), rule(texts.at(-1), ".act"));
   await evaluate(`document.activeElement.blur(); document.documentElement.style.setProperty('--key', 'rgb(200, 0, 0)')`);
   await until("the new theme once the focus is gone", back(".act", [200, 0, 0]));
+  // A theme may state its colours in a form that Chrome also uses for mixed ones.
+  const wide = colour => text => rule(text, ".wide").includes(`background-color: oklch(${colour})`);
+  await until("the wide colour", wide("0.6 0.15 250"));
+  await evaluate(`document.querySelector('.wide').focus(); document.documentElement.style.setProperty('--wide', 'oklch(60% 0.2 30)')`);
+  await until("the new wide colour of a button that has the focus", wide("0.6 0.2 30"));
+  assert.equal(await evaluate(`document.activeElement.className`), "wide");
+  // What a field shows by its own rule for the focus is not the old theme.
+  await until("the fields' own colour", back(".field", [255, 255, 255]));
+  await evaluate(`document.querySelector('.field').focus()`);
+  await evaluate(`document.documentElement.style.setProperty('--field', 'rgb(20, 20, 20)')`);
+  await until("the new theme of the other fields", back(".field", [20, 20, 20]));
+  assert.equal(await evaluate(`document.activeElement.className`), "field");
   // A colour mixed from the text colour does not hold it as it is.
   const mixed = text => /border-top-color:\s*(color\([^)]*\))/.exec(rule(text, ".mix"))?.[1];
   await until("the mixed colour", mixed);
