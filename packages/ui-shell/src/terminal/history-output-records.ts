@@ -6,6 +6,7 @@ import { terminalPromptAttachmentKind } from "./prompt-attachment-controller.js"
 import {
   terminalRuntimeNoticeEntryKey,
   terminalRuntimeNoticeEntryRole,
+  terminalRuntimeNoticeIsSteerDelivery,
   terminalRuntimeNoticeIsTaskStatus,
   terminalRuntimeNoticeShouldRenderInAgentPane,
 } from "../terminal-runtime-notice.js"
@@ -138,6 +139,8 @@ export function projectTerminalHistoryEntry(
   const source = readStringField(record, "source")
   const deadlineRefusal = outputKind === "notice"
     && readStringField(record, "notice_reason") === "agent_deadline_reached"
+  const noticeReason = deadlineRefusal ? "agent_deadline_reached" as const
+    : outputKind === "notice" && terminalRuntimeNoticeIsSteerDelivery(text) ? "steer_unconfirmed" as const : undefined
   const transcriptProjection = outputKind === "notice"
     ? null
     : terminalRecordTranscriptProjection(record, text)
@@ -208,7 +211,7 @@ export function projectTerminalHistoryEntry(
     entry: {
       key,
       role,
-      ...(deadlineRefusal ? { noticeReason: "agent_deadline_reached" as const } : {}),
+      ...(noticeReason ? { noticeReason } : {}),
       agentId,
       // The "history" fallback scopes cache keys, never a kernel run identity.
       ...(header.providerRunId ? { providerRunId: header.providerRunId } : {}),

@@ -560,7 +560,7 @@ impl KernelRuntimeOwnedState {
         };
         let activity_mutation = self.begin_managed_activity_mutation();
         let acquired_next_workflow_claim =
-            match self.ensure_workflow_prompt_workspace_claim(session_id, next_queued_prompt) {
+            match self.ensure_workflow_prompt_workspace_claim(&session, next_queued_prompt) {
                 Ok(acquired) => acquired,
                 Err(DaemonError::WorkspaceClaimConflict { .. }) => {
                     drop(activity_mutation);

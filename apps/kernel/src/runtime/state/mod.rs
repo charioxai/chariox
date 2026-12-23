@@ -771,6 +771,7 @@ mod idle_provider_exit;
 mod local_prompt_dispatch_runtime;
 mod local_prompt_submission_owned_state;
 mod managed_activity_persistence;
+mod steer_delivery_notes;
 mod stored_agent_model_resolution;
 mod structured_prompt_dispatch;
 pub(crate) use managed_activity_persistence::ManagedActivityObservation;
@@ -1791,6 +1792,12 @@ impl KernelRuntimeState {
             .pending_provider_reloads
             .write()
             .contains_key(agent_id)
+    }
+
+    /// The lanes this runtime itself takes before it writes to a provider.
+    #[cfg(test)]
+    pub(crate) fn provider_runtime_lanes_for_test(&self) -> ProviderRunOperationLanes {
+        self.provider_runtime_lanes.clone()
     }
 
     #[cfg(test)]

@@ -496,8 +496,6 @@ impl KernelRuntimeState {
                     &dispatch.prompt_id,
                 )?;
                 let ended_id = ended.id().to_string();
-                self.owned
-                    .clear_active_provider_run_session_pointer(&dispatch.session_id, &ended_id)?;
                 self.owned.provider_run_projection.update(ended);
                 Ok(Some(ended_id))
             },
@@ -505,6 +503,8 @@ impl KernelRuntimeState {
         else {
             return Ok(None);
         };
+        self.owned
+            .clear_active_provider_run_session_pointer(&dispatch.session_id, &ended_run_id)?;
         if let Err(error) = self.retire_provider_run_process(&ended_run_id).await {
             crate::logging::warn_with_fields(
                 "daemon.provider",
@@ -1059,11 +1059,30 @@ impl KernelRuntimeState {
             // acknowledgement timeout. A person's card holds the start for as long as it is open.
             let mut prompt_written = false;
             let mut injection_attempted = false;
+            // A message from the queue may be with Claude from its first typed text on, not
+            // while an attempt only waits: until then it stays queued, whatever happens.
+            let write_started = std::sync::atomic::AtomicBool::new(false);
+            let from_queue = receipt_policy == SteerReceipt::AwaitedFromQueue;
+            let before_prompt_write = || {
+                if from_queue {
+                    owned.hold_local_queued_prompt_steer(dispatch, true)?;
+                }
+                write_started.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            };
+            let may_have_arrived =
+                || !from_queue || write_started.load(std::sync::atomic::Ordering::Relaxed);
+            let unconfirmed = || DaemonError::ProviderPromptSteerUnconfirmed {
+                provider_run_id: dispatch.provider_run_id.clone(),
+            };
             let mut input_recorded = false;
             let mut deadline =
                 tokio::time::Instant::now() + prompt_timer(crate::provider::CLAUDE_START_BUDGET);
             loop {
                 if self.is_shutting_down() {
+                    if from_queue && may_have_arrived() {
+                        return Err(unconfirmed());
+                    }
                     return Ok(PromptDispatchAcceptance::Dropped);
                 }
                 let room_guard = owned
@@ -1071,13 +1090,16 @@ impl KernelRuntimeState {
                     .barrier(&dispatch.session_id)?
                     .read_owned()
                     .await;
+                // Text typed by an earlier attempt stays typed, whatever fails after it. The
+                // attempt that starts the write fails only when nothing went out.
+                let typed_before = from_queue && may_have_arrived();
                 let attempt = self
                     .with_app_side_effect(|app| {
                         match owned.ensure_prompt_dispatch_matches_active_prompt(dispatch) {
                             Ok(true) => {}
                             Ok(false) => return Ok(None),
                             Err(DaemonError::ProviderPromptSteerRejected { .. })
-                                if injection_attempted =>
+                                if injection_attempted && may_have_arrived() =>
                             {
                                 // A previous pass may have written the steer and still be
                                 // waiting for its hook acknowledgement.
@@ -1125,12 +1147,16 @@ impl KernelRuntimeState {
                                     .map(|handoff| handoff.render_switch_hidden(room))
                                     .unwrap_or_default()
                             },
+                            &before_prompt_write,
                         )
                         .map(Some)
                     })
-                    .await?;
+                    .await;
                 drop(room_guard);
-                let Some(attempt) = attempt else {
+                if typed_before && !matches!(&attempt, Ok(Some(_))) {
+                    return Err(unconfirmed());
+                }
+                let Some(attempt) = attempt? else {
                     // Cancellation owns the prompt now, or the send boundary withdrew it.
                     // Release the run lane
                     // so its abort can clear a still-unacknowledged composer.
@@ -1149,13 +1175,17 @@ impl KernelRuntimeState {
                             .get("CHARIOX_CLAUDE_NATIVE_CONTEXT_RECEIPTS")
                             .is_some_and(|v| v == "1")
                         {
-                            Box::pin(self.pump_owned_provider_output(
+                            let pumped = Box::pin(self.pump_owned_provider_output(
                                 &dispatch.session_id,
                                 &dispatch.provider_run_id,
                                 Vec::new(),
                                 true,
                             ))
-                            .await?;
+                            .await;
+                            if pumped.is_err() && from_queue && may_have_arrived() {
+                                return Err(unconfirmed());
+                            }
+                            pumped?;
                         }
 
                         if let Some(message) =
@@ -1185,6 +1215,10 @@ impl KernelRuntimeState {
                                 &dispatch.prompt_id,
                             )
                         {
+                            // Claude may still take what is written: it is not sent again.
+                            if from_queue && may_have_arrived() {
+                                return Err(unconfirmed());
+                            }
                             return Err(prompt_ack_timeout_error(
                                 dispatch,
                                 !prompt_written,
@@ -1243,6 +1277,9 @@ impl KernelRuntimeState {
             if !owned_for_write.bind_agent_event_submission(&dispatch_for_write)? {
                 return Ok(PromptDispatchAcceptance::Dropped);
             }
+            if receipt_policy == SteerReceipt::AwaitedFromQueue {
+                owned_for_write.hold_local_queued_prompt_steer(&dispatch_for_write, true)?;
+            }
             if let Some(input) = &terminal_input_for_write {
                 owned_for_write.terminal_stream.record_input(
                     &dispatch_for_write.session_id,
@@ -1261,6 +1298,10 @@ impl KernelRuntimeState {
                     operation: "write provider PTY input",
                     message: error.to_string(),
                 })??,
+                // The blocked write may still go through: this message is not sent again.
+                Err(_) if receipt_policy == SteerReceipt::AwaitedFromQueue => {
+                    return Err(DaemonError::ProviderPromptSteerUnconfirmed { provider_run_id });
+                }
                 Err(_) => {
                     return Err(DaemonError::PtyWrite {
                         provider_run_id,
@@ -2312,31 +2353,6 @@ impl KernelRuntimeState {
             }
             if let Err(error) = state.enqueue_prompt_dispatch(&dispatch).await {
                 let _ = state.fail_prompt_dispatch(dispatch, error).await;
-            }
-        });
-    }
-
-    pub(crate) fn spawn_queued_prompt_steer_dispatch(
-        &self,
-        dispatch: crate::app::KernelPromptDispatch,
-        provider_runtime_lanes: ProviderRunOperationLanes,
-    ) {
-        let state = self.clone();
-        tokio::spawn(async move {
-            let _permit = provider_runtime_lanes
-                .acquire(&dispatch.provider_run_id)
-                .await;
-            if let Err(error) = state.enqueue_prompt_dispatch(&dispatch).await {
-                let recipients = state
-                    .owned
-                    .attachment_store
-                    .list_session_attachment_ids(&dispatch.session_id);
-                state.owned.record_notice(
-                    &dispatch.session_id,
-                    Some(&dispatch.provider_run_id),
-                    recipients,
-                    format!("Queued prompt steer dispatch failed: {error}"),
-                );
             }
         });
     }

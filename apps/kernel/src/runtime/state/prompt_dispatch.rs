@@ -1343,7 +1343,7 @@ impl KernelRuntimeState {
                 .acquire(&prepared.dispatch.provider_run_id)
                 .await;
             let recorded_sequence = owned.record_local_queued_prompt_steer(&prepared)?;
-            owned.hold_local_queued_prompt_steer(&prepared, true)?;
+            owned.hold_local_queued_prompt_steer(&prepared.dispatch, true)?;
             let delivery = match self
                 .enqueue_prompt_dispatch_with_receipt(&prepared.dispatch, SteerReceipt::Awaited)
                 .await
@@ -1357,14 +1357,14 @@ impl KernelRuntimeState {
                 // The provider never took the message: release the hold so
                 // the retained firing can run on a later turn.
                 Ok(false) => {
-                    owned.hold_local_queued_prompt_steer(&prepared, false)?;
+                    owned.hold_local_queued_prompt_steer(&prepared.dispatch, false)?;
                     return Err(DaemonError::LocalTransport {
                         operation: "steer queued prompt",
                         message: "provider did not accept the queued prompt steer".into(),
                     });
                 }
                 Err(error) => {
-                    owned.hold_local_queued_prompt_steer(&prepared, false)?;
+                    owned.hold_local_queued_prompt_steer(&prepared.dispatch, false)?;
                     return Err(error);
                 }
             };
@@ -1379,6 +1379,71 @@ impl KernelRuntimeState {
         if result.is_err() {
             // Completion may have found the reserved head and left the run
             // idle. Resume the retained queue after releasing its reservation.
+            self.spawn_idle_local_prompt_queue_promotion(session_id, target_agent_id)?;
+        }
+        result
+    }
+
+    /// "Send now" for an agent on this machine. The message leaves the queue and
+    /// enters the transcript only once the provider has it: what the provider
+    /// refuses, or what a stop finds before the write, still waits in its place.
+    async fn steer_local_queued_prompt(
+        &self,
+        session_id: &str,
+        target_agent_id: &str,
+        attachment_id: &str,
+        prompt_id: &str,
+        authority: Option<(&str, &crate::local::LocalDaemonRequest)>,
+    ) -> Result<crate::app::KernelQueuedPromptSteer, DaemonError> {
+        let owned = &self.owned;
+        let prepared = owned.prepare_local_queued_prompt_steer(
+            session_id,
+            target_agent_id,
+            attachment_id,
+            prompt_id,
+        )?;
+        let result = async {
+            let _permit = self
+                .provider_runtime_lanes
+                .acquire(&prepared.dispatch.provider_run_id)
+                .await;
+            self.authorize_prompt_command(authority)?;
+            owned.bind_local_queued_prompt_steer_lineage(&prepared)?;
+            let refused = match self
+                .enqueue_prompt_dispatch_with_receipt(
+                    &prepared.dispatch,
+                    SteerReceipt::AwaitedFromQueue,
+                )
+                .await
+            {
+                Ok(true) => None,
+                Ok(false) => Some(
+                    DaemonError::LocalTransport {
+                        operation: "steer queued prompt",
+                        message: "provider did not accept the queued prompt steer".into(),
+                    }
+                    .steer_not_submitted(true),
+                ),
+                // The provider may already hold the message: sending it again
+                // from the queue could deliver it twice.
+                Err(DaemonError::ProviderPromptSteerUnconfirmed { .. }) => {
+                    let sent = owned.finish_sent_queued_prompt_steer(&prepared)?;
+                    owned.note_unconfirmed_queued_prompt_steer(&prepared);
+                    return Ok(sent);
+                }
+                Err(error) => Some(error),
+            };
+            if let Some(error) = refused {
+                owned.hold_local_queued_prompt_steer(&prepared.dispatch, false)?;
+                return Err(error);
+            }
+            owned.finish_sent_queued_prompt_steer(&prepared)
+        }
+        .await;
+        drop(prepared);
+        if result.is_err() {
+            // The turn may have ended behind the reserved message: send the
+            // message as the next turn now that its reservation is gone.
             self.spawn_idle_local_prompt_queue_promotion(session_id, target_agent_id)?;
         }
         result
@@ -1407,15 +1472,14 @@ impl KernelRuntimeState {
             .remote_execution()
             .is_none()
         {
-            if let Some(steer) =
-                owned.steer_queued_prompt(session_id, target_agent_id, attachment_id, prompt_id)?
-            {
-                return Ok(steer);
-            }
-            return Err(DaemonError::LocalTransport {
-                operation: "steer queued prompt",
-                message: "local queued prompt steer did not produce a dispatch".to_string(),
-            });
+            return Box::pin(self_state.steer_local_queued_prompt(
+                session_id,
+                target_agent_id,
+                attachment_id,
+                prompt_id,
+                authority,
+            ))
+            .await;
         }
         let prepared = owned
             .prepare_remote_queued_prompt_steer(

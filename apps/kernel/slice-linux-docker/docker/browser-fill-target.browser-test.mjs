@@ -81,7 +81,44 @@ async function setup(dpr, run) {
     }
   }
 }
+// Fills the field in the fixture's frame of another site; it is recorded under the page's own target and document.
+async function fillFrame({browser,connection,targetId,documentId,policy,url}) {
+  const child=(await connection.send('Target.getTargets')).targetInfos.find(t=>t.type==='iframe');assert(child);
+  const {sessionId:cs}=await connection.send('Target.attachToTarget',{targetId:child.targetId,flatten:true});
+  let node_ref;
+  try {const {frameTree}=await connection.send('Page.getFrameTree',{},cs),{root}=await connection.send('DOM.getDocument',{},cs),{nodeId}=await connection.send('DOM.querySelector',{nodeId:root.nodeId,selector:'#plain'},cs);const {node}=await connection.send('DOM.describeNode',{nodeId},cs);node_ref=`frame:${frameTree.frame.id}:${frameTree.frame.loaderId}:backend:${node.backendNodeId}`;}
+  finally {await connection.send('Target.detachFromTarget',{sessionId:cs});}
+  await browser.performAction({target_id:targetId,document_id:documentId,node_ref,action:{kind:'fill',text:value,expected_document_url:url.replace('127.0.0.1','localhost')+'frame'}});
+  policy.targets.push({kind:'browser',target_id:targetId,document_id:documentId,node_ref,value_hash:hash(value)});
+}
+// Row 1729: plays a video in the fixture page and returns what an audience's own screencast of it delivers, in pictures a second.
+async function playingVideo({browser,connection,sessionId,targetId,documentId,policy,evaluate}) {
+  await evaluate(`(()=>{const c=document.createElement('canvas');c.width=320;c.height=180;const p=c.getContext('2d');let n=0;setInterval(()=>{p.fillStyle='hsl('+(n+=11)%360+' 90% 50%)';p.fillRect(0,0,320,180)},33);
+   const v=document.createElement('video');v.muted=true;v.style='position:absolute;left:80px;top:500px;width:320px;height:180px';v.srcObject=c.captureStream(30);document.body.append(v);return v.play()})()`);
+  const {RegionScreencast,screencastProtected}=await import('./kernel-browser-screencast-region.mjs'),tab={tab_id:'t',target_id:targetId,document_id:documentId};
+  return async audience=>{
+   const viewed={...policy,...audience},source=new RegionScreencast({connection,sessionId,tab,width:1280,height:800,policy:viewed,allowed:p=>!screencastProtected({browser},tab,p)});let seen=0;
+   source.subscribe(()=>{seen++;});
+   try{await source.start();const from=performance.now();await new Promise(resolve=>setTimeout(resolve,2000));return seen/(performance.now()-from)*1000;}finally{await source.close();}
+  };
+}
 for(const dpr of [1,2]) {
+ test(`row 1729 DPR${dpr}: the owner's video runs beside a filled field that stays masked for the agent`,()=>setup(dpr,async fixture=>{
+  const {fill,capture}=fixture,pictures=await playingVideo(fixture);
+  await fill('#plain');
+  const owner=await pictures({display_masked:false});assert(owner>=15,`${owner.toFixed(1)} pictures a second for the owner`);
+  await assert.rejects(pictures({display_masked:true}),/policy fenced/,'a guest gets none of this page');
+  // What an agent is given of the same page at the same time: the filled field is covered, the rest is there.
+  const frame=await capture('row-1729'),at=(x,y)=>{const i=(y*dpr*frame.width+x*dpr)*4;return [...frame.pixels.subarray(i,i+3)];};
+  assert.notDeepEqual(at(290,100),[255,0,255],'the filled field is covered');assert.deepEqual(at(290,170),[0,255,255],'the field beside it is not');
+ }));
+ test(`row 1729 DPR${dpr}: a filled field in a frame of another site stops a guest's video of the page around it`,()=>setup(dpr,async fixture=>{
+  const pictures=await playingVideo(fixture);
+  const before=await pictures({display_masked:true});assert(before>=15,`${before.toFixed(1)} pictures a second for a guest before the fill`);
+  await fillFrame(fixture);
+  await assert.rejects(pictures({display_masked:true}),/policy fenced/,'a guest gets none of this page');
+  const owner=await pictures({display_masked:false});assert(owner>=15,`${owner.toFixed(1)} pictures a second for the owner`);
+ }));
  test(`MP-08/MP-11 DPR${dpr}: ordinary fields matching a Vault value stay visible`,()=>setup(dpr,async({fill,evaluate,collect,capture})=>{
    await fill('#password');
    await evaluate("document.querySelector('#plain').value='MP11-disposable-fill-value'");
@@ -690,13 +727,7 @@ for(const dpr of [1,2]) {
    assert.deepEqual(await collect(),[],'user-authored matching field is not a Vault fill');
  }));
  test(`MP-08/MP-11 DPR${dpr}: Vault fill in cross-origin renderer masks its own field`,()=>setup(dpr,async({browser,connection,sessionId,targetId,documentId,policy,collect,capture,url,evaluate})=>{
-   const child=(await connection.send('Target.getTargets')).targetInfos.find(t=>t.type==='iframe');assert(child);
-   const {sessionId:cs}=await connection.send('Target.attachToTarget',{targetId:child.targetId,flatten:true});
-   let node_ref;
-   try {const {frameTree}=await connection.send('Page.getFrameTree',{},cs),{root}=await connection.send('DOM.getDocument',{},cs),{nodeId}=await connection.send('DOM.querySelector',{nodeId:root.nodeId,selector:'#plain'},cs);const {node}=await connection.send('DOM.describeNode',{nodeId},cs);node_ref=`frame:${frameTree.frame.id}:${frameTree.frame.loaderId}:backend:${node.backendNodeId}`;}
-   finally {await connection.send('Target.detachFromTarget',{sessionId:cs});}
-   await browser.performAction({target_id:targetId,document_id:documentId,node_ref,action:{kind:'fill',text:value,expected_document_url:url.replace('127.0.0.1','localhost')+'frame'}});
-   policy.targets.push({kind:'browser',target_id:targetId,document_id:documentId,node_ref,value_hash:hash(value)});
+   await fillFrame({browser,connection,targetId,documentId,policy,url});
    const boxes=await collect();assert.equal(boxes.length,1);assert(boxes[0][0]>500*dpr);const frame=await capture('cross-origin');const i=((210*dpr)*frame.width+600*dpr)*4;assert.deepEqual([...frame.pixels.subarray(i,i+3)],[0,0,0]);
    await evaluate("document.querySelector('iframe').style.transform='scaleX(-1)'");
    const reflected=await collect();assert(reflected[0][0]>=590*dpr,'MP-11 exact field follows reflected frame geometry');

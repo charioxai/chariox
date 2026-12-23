@@ -1721,7 +1721,7 @@ async fn row664_a_stop_of_a_queued_workflow_continuation_removes_it_before_the_p
     // On a kernel that stayed up the node holds its workspace claim while its turn waits.
     runtime
         .owned
-        .ensure_workflow_prompt_workspace_claim(&turn.session_id, &queued)
+        .ensure_workflow_prompt_workspace_claim(&session, &queued)
         .unwrap();
     let request = crate::local::CancelActivePromptRequest {
         session_id: turn.session_id.clone(),
@@ -2049,9 +2049,14 @@ async fn row664_a_stop_whose_queued_turn_readiness_dropped_first_succeeds() {
         .expect("the workflow continuation waits for the starting provider")
         .clone();
     assert_the_workflow_run_goes_on(&runtime, &turn, &queued);
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
     runtime
         .owned
-        .ensure_workflow_prompt_workspace_claim(&turn.session_id, &queued)
+        .ensure_workflow_prompt_workspace_claim(&session, &queued)
         .unwrap();
     let left_after_readiness = std::rc::Rc::new(std::cell::Cell::new(None));
     let hook_left = std::rc::Rc::clone(&left_after_readiness);
