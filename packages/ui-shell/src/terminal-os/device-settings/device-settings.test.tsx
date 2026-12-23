@@ -468,6 +468,16 @@ test("C1041-1: zero machines linked shows only Chariox sections ('Machines', no 
   assert.ok(harness.shell.querySelector("[data-settings-group]") === null)
 })
 
+test("the code of Customize comes with the Appearance section, before the first press on it", async t => {
+  captureUiErrors(t)
+  const harness = makeHarness(t, { kernels: [], areasByKernel: {} })
+  // The module puts its styles in the page as it loads. No test of this file presses Customize, so only the section itself can have loaded it.
+  const loaded = () => document.head.querySelector("[data-chariox-sheet='appearance-customize']") !== null
+  await harness.render()
+  for (let i = 0; i < 100 && !loaded(); i++) await flush()
+  assert.equal(loaded(), true)
+})
+
 test("C1041-1 & C1041-2: sidebar shows no machine name/label + names-only rows, Back reads 'Settings', Wi-Fi delegates to row 1040 slot", async t => {
   captureUiErrors(t)
   const phone = makeKernel("k-phone", "Personal phone", 1040, { hardwareModel: "OnePlus 6" })

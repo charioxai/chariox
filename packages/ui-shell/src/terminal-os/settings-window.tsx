@@ -132,6 +132,7 @@ const sections = [...settingsSections.slice(0, dictationIndex + 1), "archived" a
 const LazySettingsSectionPage = lazy(() => import("./settings-pages.js"))
 
 type CustomizeModule = typeof import("./appearance/customize.js")
+const loadCustomize = () => import("./appearance/customize.js")
 const LazyWifiSettings = lazy(() => import("./wifi-settings.js").then(module => ({ default: module.WifiSettingsPage })))
 type DeviceSettingsModule = typeof import("./device-settings/device-settings-page.js")
 
@@ -205,7 +206,7 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   const mode = availableModes.find(entry => entry.id === rawSection)
   const detail = showDetail && (isValidSection(rawSection) || !!mode || !!activeExtensionSection)
   const section = isValidSection(rawSection) && (rawSection !== "lock" || supportsLock) ? rawSection : "appearance"
-  // Customize replaces this window's section list with its tree and the section with its page; its code loads on the first open.
+  // Customize replaces this window's section list with its tree and the section with its page; its code loads while Appearance is shown, so the first press answers at once.
   const [customize, setCustomize] = useState<CustomizeModule | null>(null)
   const [customizing, setCustomizing] = useState(false)
   const [nodeDetail, setNodeDetail] = useState(false)
@@ -213,7 +214,7 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   const openCustomize = () => {
     setNodeDetail(false)
     if (customize) { setCustomizing(true); return }
-    import("./appearance/customize.js").then(module => { setCustomize(() => module); setCustomizing(true) }, error => reportUiError("appearance.customize", error))
+    loadCustomize().then(module => { setCustomize(() => module); setCustomizing(true) }, error => reportUiError("appearance.customize", error))
   }
   const kernels = services.kernels
   // Every section here shows the machine the top-bar chip selected; Settings has no machine picker or machine heading of its own.
@@ -233,6 +234,9 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
       : section
   const [deviceModule, setDeviceModule] = useState<DeviceSettingsModule | null>(null)
   const editor = customizing && effectiveSection === "appearance" ? customize : null
+  const appearanceShown = effectiveSection === "appearance" && (!phone || detail)
+  // A failed load is reported by the press that needs it.
+  useEffect(() => { if (appearanceShown) loadCustomize().catch(() => {}) }, [appearanceShown])
   const exitCustomize = () => { returned.current = "appearance"; setNodeDetail(false); setCustomizing(false) }
   const selectNode = (next: string) => { setNode(next); setNodeDetail(true) }
   const backToTree = () => { returned.current = "tree"; setNodeDetail(false) }
