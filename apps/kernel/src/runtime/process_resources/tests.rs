@@ -443,7 +443,17 @@ fn a_root_unreadable_at_start_is_listed_and_counted_once_readable() {
                 crate::runtime::kernel_access::process::fault::inject(child.id(), errno);
             sampling::ProcessTree::new(child.id())
         };
-        let samples = sample_until_listed(&mut tree, child.id());
+        let mut samples = sample_until_listed(&mut tree, child.id());
+        // Linux can report no memory yet for a program that has only just started.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline
+            && !samples
+                .iter()
+                .any(|sample| sample.pid == child.id() && sample.resident_set_bytes > 0)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+            samples = tree.sample().unwrap();
+        }
         let commands = tree.commands(&samples);
         let _ = child.kill();
         let _ = child.wait();
