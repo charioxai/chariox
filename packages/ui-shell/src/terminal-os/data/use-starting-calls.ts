@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { deviceLockResource, personInboxResource, type KernelId, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 
 import { inboxEntries, type InboxEntry } from "./use-person-inbox.js"
-import { useOptionalHolders } from "./use-resource.js"
+import { useOptionalHolders, useOptionalResource } from "./use-resource.js"
 
 /** How long a call is shown on the first answer alone. After that nobody knows whether it still rings. */
 export const startingCallMs = 10_000
@@ -41,8 +41,9 @@ export function useStartingCalls(named: unknown, kernelId: KernelId | null, kern
     return read && cards.length > 0 ? { ...read, cards } : null
   })
   const [late, setLate] = useState(false)
-  // An Inbox remembered from the last visit has no questions in it: only one this page heard decides.
-  const heard = useOptionalHolders(personInboxResource).some(holder => holder.kernel === kernelId && holder.confirmedAt >= startedAt)
+  // An Inbox remembered from the last visit has no questions in it: only one this page heard decides, also when it says the same.
+  const known = useOptionalResource(personInboxResource, kernelId, undefined)
+  const heard = known.state === "data" && known.fresh
   const over = inbox === null || heard || late
   useEffect(() => {
     if (over) return

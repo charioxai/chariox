@@ -4,13 +4,13 @@
 import "../../test-dom.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
-import { createDataStore, deviceLockResource, personInboxResource, type KernelEntry, type KernelRequest, type OutlineKernel } from "@chariox/terminal-domain"
+import { createDataStore, deviceLockResource, personInboxResource, type DataStore, type KernelEntry, type KernelRequest, type OutlineKernel } from "@chariox/terminal-domain"
 import { act, cleanup, render } from "@testing-library/react"
 
 import { DataProvider } from "../../data/data-context.js"
 import { inboxEntries, type InboxEntry } from "../../data/use-person-inbox.js"
 import { startingCallMs, useStartingCalls, useStartingLock, type StartingCalls } from "../../data/use-starting-calls.js"
-import { FakeKernel, id, mount } from "../../shell-test-support.js"
+import { FakeKernel, id, mount, reloadedData } from "../../shell-test-support.js"
 
 test.afterEach(cleanup)
 
@@ -44,10 +44,10 @@ const lockState = (locked: boolean) => ({
   auto_lock_secs: 300, failed_attempts: 0, enforced_for_client: true, do_not_disturb: false,
 })
 
-async function startingPage(t: TestContext, ringingCalls: unknown, callScreenDrawn?: (card: string, agoMs: number) => void, startsLocked = false) {
+async function startingPage(t: TestContext, ringingCalls: unknown, callScreenDrawn?: (card: string, agoMs: number) => void, startsLocked = false, data?: DataStore) {
   const kernel = new FakeKernel(phone)
   const entries: KernelEntry[] = [{ kernelId: phone, displayName: "Phone", machineId: "phone", machineName: "phone", issuer: "kernel", presence: "online" }]
-  const shell = await mount(t, { kernels: [kernel], entries, compact: true, localKernelId: phone, ringingCalls, startsLocked, ...(callScreenDrawn ? { callScreenDrawn } : {}) })
+  const shell = await mount(t, { kernels: [kernel], entries, compact: true, localKernelId: phone, ringingCalls, startsLocked, ...(callScreenDrawn ? { callScreenDrawn } : {}), ...(data ? { data } : {}) })
   await settle()
   return {
     kernel, shell,
@@ -135,6 +135,26 @@ test("a call that ended before the connection leaves the screen, and an early ta
   assert.deepEqual(page.answers(), [])
   assert.ok(page.screen() === null, "the call is over")
   assert.match(page.shell.doc.body.textContent ?? "", /The call was not answered\./)
+})
+
+for (const early of [true, false]) test(`on a reloaded page a call that ended leaves the screen with the first live Inbox, also when that equals the remembered one (${early ? "tapped" : "not tapped"})`, async t => {
+  const before = await startingPage(t, undefined)
+  await before.connect()
+  const data = await reloadedData(before.shell)
+  const remembered = data.view(personInboxResource, phone, undefined)
+  assert.ok(remembered.state === "data" && !remembered.fresh, "the last page left its Inbox")
+
+  const page = await startingPage(t, [card()], undefined, false, data)
+  await appears(page.screen, "no call screen before the connection")
+  if (early) await page.tap("answer")
+  assert.ok(page.screen(), "the remembered Inbox decides nothing")
+  await page.connect()
+  await settle()
+  const live = data.view(personInboxResource, phone, undefined)
+  assert.ok(live.state === "data" && live.fresh && live.data === remembered.data, "the live Inbox says the same as the remembered one")
+  assert.ok(page.screen() === null, "the call is over")
+  assert.deepEqual(page.answers(), [])
+  if (early) assert.match(page.shell.doc.body.textContent ?? "", /The call was not answered\./)
 })
 
 test("a missing, broken or other card in the first answer shows no call and the page starts", async t => {
