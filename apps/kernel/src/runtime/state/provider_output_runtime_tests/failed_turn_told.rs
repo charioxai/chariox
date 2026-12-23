@@ -353,6 +353,97 @@ async fn row1477_unresponsive_provider_retries_same_request_with_backoff_before_
     );
 }
 
+/// Row 1960: the repeat waits in the stored queue, so the kernel that restarts before it is due
+/// sends it. A message that already waits goes on instead, and the person reads why the first one
+/// stopped.
+#[tokio::test]
+async fn the_repeat_of_an_unanswered_turn_survives_a_restart_and_yields_to_a_waiting_message() {
+    for message_waits in [false, true] {
+        let team = family("unanswered-repeat-stored", 0, None, true).await;
+        let (runtime, room, lead) = (&team.runtime, team.room.as_str(), team.parent.as_str());
+        // Never due while this test runs: only the restart may start it.
+        runtime
+            .owned
+            .goal_continuation_retry_base_ms
+            .store(3_600_000, std::sync::atomic::Ordering::Relaxed);
+        let state = || {
+            let session = runtime.owned.session_store.get_session(room).unwrap();
+            runtime.owned.prompt_state_owner.state_parts(&session, lead)
+        };
+        let first = state().0.expect("the lead's turn runs");
+        if message_waits {
+            let next = crate::session::PromptQueueItem::new(
+                "next-message",
+                first.source_attachment_id(),
+                lead,
+                "the next message",
+                crate::session::PromptStatus::Queued,
+            );
+            runtime
+                .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+                    session_id: room.into(),
+                    prompt: next,
+                    force_queue: false,
+                    refresh_projection: true,
+                })
+                .await
+                .unwrap();
+        }
+
+        let unanswered = crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::StreamEnded,
+            true,
+            STALL_REASON,
+        );
+        fail_turn(runtime, room, lead, first.id(), unanswered).await;
+
+        let repeat_id = format!("repeat:{}", first.id());
+        let (active, queued) = state();
+        let waiting: Vec<_> = queued.iter().map(|prompt| prompt.id()).collect();
+        assert_eq!(
+            owner_notices(runtime, room).len(),
+            usize::from(message_waits),
+            "the person reads that a turn stopped only when nothing repeats it"
+        );
+        if message_waits {
+            assert!(
+                active
+                    .iter()
+                    .chain(&queued)
+                    .all(|prompt| prompt.id() != repeat_id),
+                "active {active:?}, waiting {waiting:?}"
+            );
+            continue;
+        }
+        assert!(active.is_none(), "the repeat is not due yet: {active:?}");
+        assert_eq!(waiting, [repeat_id.as_str()]);
+        let stored = runtime
+            .owned
+            .durable_state_store
+            .load_events_after(0)
+            .unwrap()
+            .iter()
+            .any(|event| event.payload.to_string().contains(&repeat_id));
+        assert!(stored, "a kernel that stops now must find the repeat again");
+
+        let mut recovery = runtime.spawn_durable_restart_recovery();
+        recovery.wait().await;
+        let repeated = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(prompt) = state().0 {
+                    return prompt;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the restarted kernel sends the request again");
+        assert_eq!(repeated.id(), repeat_id);
+        assert_eq!(repeated.prompt(), first.prompt());
+        assert!(state().1.is_empty(), "it is sent once");
+    }
+}
+
 /// Row 1477 (Miguel 19:02Z): failure/stopped notices go to the agent's parent/coordinator FIRST,
 /// and escalate to the person's Inbox ONLY if nobody acts within the grace window.
 #[tokio::test]

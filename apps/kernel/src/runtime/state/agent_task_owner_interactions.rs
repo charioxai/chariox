@@ -217,7 +217,7 @@ impl KernelRuntimeOwnedState {
         if self.session_store.get_session(room).is_ok_and(|session| {
             self.prompt_state_owner
                 .peek_next_queued_prompt(&session, agent_id)
-                .is_some_and(|next| next.id().starts_with(crate::app::LEASED_TURN_REPEAT_PREFIX))
+                .is_some_and(|next| next.id().starts_with(crate::app::TURN_REPEAT_PREFIX))
         }) {
             return Ok(false);
         }

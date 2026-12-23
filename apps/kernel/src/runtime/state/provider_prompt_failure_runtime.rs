@@ -327,6 +327,7 @@ impl KernelRuntimeState {
             crate::session::PromptQueueItem,
             u64,
         )> = None;
+        let mut stored_repeat_delay_ms = None;
         let home_decides =
             owned.home_decides_failed_turn(provider_run_id, &active_prompt, &failure);
         let mut settlement_guard = None;
@@ -409,6 +410,8 @@ impl KernelRuntimeState {
                     && task.goal.is_none()
                     && failure.retryable
                     && failure.kind == crate::provider::TurnOutcomeKind::StreamEnded
+                    // A message behind it goes on instead, and the person reads that this one stopped.
+                    && !owned.has_queued_prompt(session_id, &agent_id)?
                 {
                     if let Some((attempt, delay_ms)) = owned.next_unresponsive_turn_retry(&agent_id)
                     {
@@ -423,17 +426,36 @@ impl KernelRuntimeState {
                                 "delay_ms": delay_ms,
                             }),
                         );
+                        match self.store_repeat_of_unanswered_turn(
+                            session_id,
+                            &agent_id,
+                            &active_prompt,
+                        ) {
+                            Ok(()) => stored_repeat_delay_ms = Some(delay_ms),
+                            Err(error) => {
+                                crate::logging::warn_with_fields(
+                                    "daemon.provider",
+                                    "the repeat of an unanswered request could not wait in the queue; a restart before it starts loses it",
+                                    serde_json::json!({
+                                        "session_id": session_id,
+                                        "agent_id": agent_id,
+                                        "prompt_id": active_prompt.id(),
+                                        "error": crate::secret_redaction::redact_secrets(&error.to_string()).into_owned(),
+                                    }),
+                                );
+                                unresponsive_retry_to_spawn = Some((
+                                    session_id.to_string(),
+                                    agent_id.clone(),
+                                    active_prompt.clone(),
+                                    delay_ms,
+                                ));
+                            }
+                        }
                         crate::durable_state::agent_lifecycle::end_failed_turn(
                             &owned.durable_state_store,
                             &task,
                             safe_message.clone(),
                         )?;
-                        unresponsive_retry_to_spawn = Some((
-                            session_id.to_string(),
-                            agent_id.clone(),
-                            active_prompt.clone(),
-                            delay_ms,
-                        ));
                         return Ok(None);
                     }
                 }
@@ -463,7 +485,8 @@ impl KernelRuntimeState {
             None
         };
         let goal_retrying = goal_retry_to_spawn.is_some();
-        let unresponsive_retrying = unresponsive_retry_to_spawn.is_some();
+        let unresponsive_retrying =
+            unresponsive_retry_to_spawn.is_some() || stored_repeat_delay_ms.is_some();
         let settled_to_waiting = task_settlement.as_ref().is_some_and(|(task, _)| {
             task.state == crate::durable_state::agent_lifecycle::ExecutionState::Waiting
         });
@@ -515,6 +538,10 @@ impl KernelRuntimeState {
             self.publish_task_change(session_id);
             self.spawn_unresponsive_turn_retry(retry_room, retry_agent, retry_prompt, delay_ms);
         }
+        if let Some(delay_ms) = stored_repeat_delay_ms {
+            self.publish_task_change(session_id);
+            self.start_stored_repeat_after(session_id, &agent_id, delay_ms);
+        }
         // Recorded before any queued prompt or substitute is started, so the
         // agent's next turn carries the note (skip when an accepted yield settled cleanly or a retry is armed).
         if home_decides && !suppressed_failure {
@@ -548,7 +575,9 @@ impl KernelRuntimeState {
             .prompt_state_owner
             .held_ended_turn(session_id, &agent_id)
             .is_some();
+        // A stored repeat starts after its delay.
         let queued_prompt_pending = !held_ended
+            && stored_repeat_delay_ms.is_none()
             && owned
                 .prompt_state_owner
                 .peek_next_queued_prompt(&owned.session_store.get_session(session_id)?, &agent_id)
@@ -1207,4 +1236,45 @@ pub(super) enum SubstituteRerun {
     Started,
     /// The failed attempt was recorded, but no substitute could start.
     Exhausted,
+}
+
+impl KernelRuntimeState {
+    /// Row 1960: puts a local turn whose provider stopped answering into the agent's stored queue
+    /// once more. It starts from there after its delay, so a restart in between does not lose it.
+    fn store_repeat_of_unanswered_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        unanswered: &crate::session::PromptQueueItem,
+    ) -> Result<(), DaemonError> {
+        let owned = &self.owned;
+        let agent = owned.agent_store.get_agent(agent_id)?;
+        let repeat_id = format!("{}{}", crate::app::TURN_REPEAT_PREFIX, unanswered.id());
+        let mut repeat =
+            self.interrupted_request_again(&agent, unanswered, repeat_id.clone(), None)?;
+        repeat.force_queue = true;
+        owned.admit_agent_task(&repeat)?;
+        let stored = owned
+            .submit_local_prepared_prompt(&repeat)
+            .and_then(|queued| {
+                queued.ok_or_else(|| DaemonError::LocalTransport {
+                    operation: "repeat an unanswered request",
+                    message: "the agent works on another machine by now".into(),
+                })
+            });
+        if stored.is_err() {
+            owned.withdraw_agent_task(&repeat_id)?;
+        }
+        stored.map(|_| ())
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    fn has_queued_prompt(&self, session_id: &str, agent_id: &str) -> Result<bool, DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        Ok(self
+            .prompt_state_owner
+            .peek_next_queued_prompt(&session, agent_id)
+            .is_some())
+    }
 }

@@ -7,7 +7,7 @@
 use super::remote_prompt_worker_submission_runtime::remote_prompt_error_should_refresh_binding;
 use super::*;
 
-use crate::app::LEASED_TURN_REPEAT_PREFIX;
+use crate::app::TURN_REPEAT_PREFIX;
 
 impl KernelRuntimeState {
     pub(super) async fn cancel_remote_agent_prompt_if_remote(
@@ -847,7 +847,7 @@ impl KernelRuntimeState {
         {
             return Ok(false);
         }
-        let repeat_id = format!("{LEASED_TURN_REPEAT_PREFIX}{}", completed.id());
+        let repeat_id = format!("{TURN_REPEAT_PREFIX}{}", completed.id());
         let session = owned.session_store.get_session(session_id)?;
         let (active, queued) = owned.prompt_state_owner.state_parts(&session, agent_id);
         if active
@@ -888,12 +888,17 @@ impl KernelRuntimeState {
                 "delay_ms": delay_ms,
             }),
         );
-        self.start_leased_turn_repeat_after(session_id, agent_id, delay_ms);
+        self.start_stored_repeat_after(session_id, agent_id, delay_ms);
         Ok(true)
     }
 
     /// Starts the queue the repeat waits in, unless something else did before.
-    fn start_leased_turn_repeat_after(&self, session_id: &str, agent_id: &str, delay_ms: u64) {
+    pub(super) fn start_stored_repeat_after(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        delay_ms: u64,
+    ) {
         let state = self.clone();
         let (session_id, agent_id) = (session_id.to_string(), agent_id.to_string());
         tokio::spawn(async move {
@@ -914,7 +919,7 @@ impl KernelRuntimeState {
             if let Err(error) = started {
                 crate::logging::warn_with_fields(
                     "daemon.remote_prompt_dispatch",
-                    "could not start the repeat of a leased turn; it stays in the queue",
+                    "could not start the repeat of an unanswered turn; it stays in the queue",
                     serde_json::json!({
                         "session_id": session_id,
                         "agent_id": agent_id,

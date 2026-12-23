@@ -1048,7 +1048,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             )?;
         if home_prompt_id
             .as_deref()
-            .is_some_and(|id| id.starts_with(super::LEASED_TURN_REPEAT_PREFIX))
+            .is_some_and(|id| id.starts_with(super::TURN_REPEAT_PREFIX))
         {
             if let Err(error) = self.app.agents.forget_repeated_request_durably(
                 &self.app.durable_state_store(),

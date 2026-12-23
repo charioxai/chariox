@@ -38,9 +38,9 @@ pub(crate) use projection_delivery::{DrainedLeasedProjection, LeasedProjectionDe
 pub(crate) use prompt_lifecycle::PreparedLeasedProviderRun;
 pub(crate) use turn_capacity::{HeldTurnRecovery, LeasedTurnWaitingForCapacity};
 
-/// Begins the id of a leased turn its home sends again because the provider stopped answering; the
-/// id of that turn follows. Its worker recognizes the repeat by it.
-pub(crate) const LEASED_TURN_REPEAT_PREFIX: &str = "repeat:";
+/// Begins the id of a turn that is sent again because the provider stopped answering; the id of that
+/// turn follows. The worker of a leased turn recognizes its home's repeat by it.
+pub(crate) const TURN_REPEAT_PREFIX: &str = "repeat:";
 
 // Keep only small worker-generated IDs, not completed agents or prompt history.
 // Unknown IDs still return not-found; the home may reconcile only an authenticated
