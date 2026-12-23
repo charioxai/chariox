@@ -118,8 +118,7 @@ export const phoneBrowserStyles = `
   }
   .terminal-os .phone-browser-url-action:active { background: var(--surface-selected); color: var(--ink); }
   .terminal-os .phone-browser-url-blob .kernel-browser-tab-loading-bar { top: auto; bottom: 0; height: calc(var(--px) * 2); }
-  .terminal-os .phone-browser-url-blob .kernel-browser-tab-loading-spinner { left: calc(var(--density-gap) + var(--px) * 9); top: 50%; }
-  .terminal-os .phone-browser-url-blob[data-loading] .phone-browser-url-icon { visibility: hidden; }
+  .terminal-os .phone-browser-url-icon .kernel-browser-tab-loading-spinner { position: static; width: calc(var(--px) * 15); height: calc(var(--px) * 15); margin: 0; box-sizing: border-box; }
   .terminal-os .phone-browser-pages { display: flex; flex-direction: column; gap: var(--ap-gap); }
   .terminal-os .phone-browser-sheet-actions {
     display: flex; align-items: center; gap: var(--density-gap); margin-bottom: var(--density-gap);
@@ -509,7 +508,6 @@ export function PhoneBrowserPages({
     <form
       className="phone-browser-url-blob"
       data-editing={editing || undefined}
-      data-loading={loading || undefined}
       onSubmit={event => {
         event.preventDefault()
         submitAndBlur(url)
@@ -517,7 +515,8 @@ export function PhoneBrowserPages({
     >
       {!editing && (
         <span className="phone-browser-url-icon" aria-hidden="true">
-          {headerAvailable && current?.tab.favicon_png_base64
+          {loading ? <span className="kernel-browser-tab-loading-spinner" />
+            : headerAvailable && current?.tab.favicon_png_base64
             ? <img src={`data:image/png;base64,${current.tab.favicon_png_base64}`} width={15} height={15} alt="" />
             : <IconWorld size={15} />}
         </span>
@@ -575,7 +574,7 @@ export function PhoneBrowserPages({
       )) : null}
       {loading ? (
         <span className="kernel-browser-tab-loading" role="progressbar" aria-label={current ? `Loading ${label(current.tab)}` : "Loading"} aria-busy="true">
-          <span className="kernel-browser-tab-loading-bar" />{!editing && <span className="kernel-browser-tab-loading-spinner" />}
+          <span className="kernel-browser-tab-loading-bar" />
         </span>
       ) : null}
     </form>
