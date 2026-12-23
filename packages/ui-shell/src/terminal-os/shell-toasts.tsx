@@ -59,22 +59,24 @@ export const ShellToasts = memo(function ShellToasts({
 
   return (
     <>
-      <Toast
-        key={download?.key ?? shellNotice?.id ?? (announcement ? `announcement-${announcement.sequence}` : notice)}
-        message={download?.name ?? shellNotice?.message ?? notice}
-        download={download}
-        onDismiss={
-          download
-            ? () => onDismissDownload(download.key)
-            : shellNotice
-              ? onDismissShellNotice
-              : announcement
-                ? onDismissAnnouncement
-                : roomNotice
-                  ? () => navigator.roomNotice.update(() => null)
-                  : undefined
-        }
-      />
+      {!hasUndoDeletes ? (
+        <Toast
+          key={download?.key ?? shellNotice?.id ?? (announcement ? `announcement-${announcement.sequence}` : notice)}
+          message={download?.name ?? shellNotice?.message ?? notice}
+          download={download}
+          onDismiss={
+            download
+              ? () => onDismissDownload(download.key)
+              : shellNotice
+                ? onDismissShellNotice
+                : announcement
+                  ? onDismissAnnouncement
+                  : roomNotice
+                    ? () => navigator.roomNotice.update(() => null)
+                    : undefined
+          }
+        />
+      ) : null}
       {latestRoomDelete ? (
         <div key={`${latestRoomDelete.kernelId}\n${latestRoomDelete.roomId}`} className="toast" role="status" data-undo-room-delete={latestRoomDelete.roomId}>
           <span>{`${latestRoomDelete.title} deleted`}</span>

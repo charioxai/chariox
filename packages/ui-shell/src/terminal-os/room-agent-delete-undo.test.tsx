@@ -7,7 +7,9 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { JSDOM } from "jsdom"
 import { act } from "react"
+import { createRoot } from "react-dom/client"
 import { prototypeStyles } from "./prototype-styles.js"
+import { ShellToasts } from "./shell-toasts.js"
 import { id, memoryStorage, mount } from "./shell-test-support.js"
 
 const connected = { state: "ready", protocol: 1041 } as const
@@ -94,4 +96,67 @@ test("Row 1671: deleting a second agent keeps one Undo toast and clearing the la
   assert.equal(allUndoToasts.length, 1, "only one agent-delete Undo toast is shown even after back-to-back deletes")
   assert.equal(allUndoToasts[0]!.getAttribute("data-undo-delete"), "agent-1", "the newest pending delete owns the Undo slot")
   assert.equal(promptInput().placeholder, "This Room has no agent yet. Add one to start.", "deleting the last agent clears the agent placeholder immediately")
+})
+
+test("Row 1671: deleting an agent while a download notice is visible keeps one shell toast and restores the download notice after Undo", async t => {
+  const shell = await mount(t, {
+    storage: memoryStorage({ freshPanel: true }),
+    beforeStart: ({ kernel }) => { kernel.moreAgents = ["agent-2"] },
+  })
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await shell.openRoom()
+
+  const host = shell.doc.createElement("div")
+  const shellEl = shell.doc.createElement("div")
+  shellEl.className = "shell"
+  host.appendChild(shellEl)
+  shell.doc.body.appendChild(host)
+  const root = createRoot(shellEl)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  let revealed = false
+  const download = { key: "dl-1", name: "report.pdf", reveal: () => { revealed = true }, open: () => {} }
+  await act(async () => {
+    root.render(
+      <ShellToasts
+        host={host}
+        navigator={shell.navigator}
+        download={download}
+        onDismissDownload={() => {}}
+        shellNotice={undefined}
+        onDismissShellNotice={() => {}}
+        announcement={null}
+        onDismissAnnouncement={() => {}}
+      />,
+    )
+  })
+
+  // Before agent delete: download toast occupies the single shell notice slot.
+  assert.equal(shellEl.querySelectorAll(":scope > .toast").length, 1, "exactly one shell toast before delete")
+  assert.ok(shellEl.querySelector(":scope > .toast.toast-download"), "download toast is visible")
+  assert.equal(shellEl.dataset.hasToast, "true")
+
+  // Deleting an agent shows only the Undo toast in the notice grid cell (never overlapping the download toast).
+  await act(async () => {
+    shell.navigator.prompts.deleteAgentWithUndo({ kernelId: id("k1"), sessionId: "room-1", agentId: "agent-2" })
+  })
+  assert.equal(shellEl.querySelectorAll(":scope > .toast").length, 1, "agent Undo and download toast must never overlap in grid-area: notice")
+  assert.equal(shellEl.querySelector(":scope > .toast.toast-download"), null, "download toast yields the notice cell while Undo is active")
+  assert.ok(shellEl.querySelector(":scope > .toast[data-undo-delete='agent-2']"), "agent Undo toast occupies the notice cell")
+  assert.equal(shellEl.dataset.hasToast, "true")
+
+  // Undoing the agent delete restores the retained download notice with its controls intact.
+  await act(async () => {
+    shell.navigator.prompts.undoDelete({ kernelId: id("k1"), sessionId: "room-1", agentId: "agent-2" })
+  })
+  assert.equal(shellEl.querySelectorAll(":scope > .toast").length, 1, "retained download toast returns cleanly after Undo")
+  const restored = shellEl.querySelector<HTMLElement>(":scope > .toast.toast-download")
+  assert.ok(restored, "download toast is restored after agent Undo clears")
+  assert.match(restored.textContent ?? "", /report\.pdf/)
+  assert.equal(shellEl.dataset.hasToast, "true")
+  restored.querySelector<HTMLButtonElement>("[aria-label='Show in folder']")!.click()
+  assert.equal(revealed, true, "restored download notice controls keep working")
 })
