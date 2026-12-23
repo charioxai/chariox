@@ -248,3 +248,31 @@ test('MP-08/MP-10 a sole unwatched desktop viewer stops the source and stays dor
  await display.park(host.displays.get(only.subscription_id),true);assert.equal(sources,1,'repeated parks never restart it');
  await display.close();
 });
+
+test('row 1517: 2560x2647 owned desktop subscribes at even 2560x2646, clips masks, and passes SharedRasterPool + NativeRaster bounds',async()=>{
+ const {desktopCaptureSize,clipDesktopMasks}=await import('./kernel-desktop-source.mjs');
+ const {SharedRasterPool}=await import('./kernel-browser-shared-raster.mjs');
+ const {NativeRaster}=await import('./kernel-browser-native-pipe.mjs');
+ assert.deepEqual(desktopCaptureSize({width:2560,height:2647}),{width:2560,height:2646});
+ assert.deepEqual(desktopCaptureSize({width:1280,height:800}),{width:1280,height:800});
+ assert.deepEqual(clipDesktopMasks([[10,2640,100,7],[0,2646,50,1]],2560,2646),[[10,2640,100,6]]);
+ const {host}=fixture();
+ const tallBinding={surface_id:'desktop-tall',generation:'gen-tall',width:2560,height:2647};
+ host.chromium.desktop.binding=()=>tallBinding;
+ const display=new DesktopDisplay(host,{
+  createSource:async()=>({closed:false,sample:()=>null,valid:()=>true,close:async()=>{}}),
+  createProducer:()=>({waitReady:async()=>{},take:()=>null,feedback(){},invalidate(){},close:async()=>{}})
+ });
+ try{
+  const sub=await display.subscribe({...command,surface_id:'desktop-tall',generation:'gen-tall',device_scale_factor:1},'tall');
+  assert.deepEqual(sub.source,{kind:'desktop',surface_id:'desktop-tall',generation:'gen-tall',width:2560,height:2646});
+  const pool=new SharedRasterPool('/tmp/unused',()=>{},{width:2560,height:2646,desktop:true});
+  assert.deepEqual(pool.geometry,{width:2560,height:2646});
+  assert.throws(()=>new SharedRasterPool('/tmp/unused',()=>{},{width:2560,height:2647,desktop:true}),/geometry/);
+  assert.throws(()=>new SharedRasterPool('/tmp/unused',()=>{},{width:2560,height:2646}),/geometry/);
+  const raster=new NativeRaster({maxHeight:2816,maxPixels:2560*2816});
+  const pixels=Buffer.alloc(2560*2646*4);
+  const frame=raster.apply({width:2560,height:2646,serial:1,length:pixels.length},pixels);
+  assert.equal(frame.width,2560);assert.equal(frame.height,2646);
+ }finally{await display.close();}
+});

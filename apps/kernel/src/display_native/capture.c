@@ -29,6 +29,8 @@ static double capture_cpu(void) {struct timespec t;clock_gettime(CLOCK_THREAD_CP
 
 #include "x11-runtime.h"
 
+#define MAX_CAPTURE_HEIGHT 2816
+
 struct Capture {
     Display *display;
     Window window;
@@ -56,7 +58,7 @@ struct Capture {
      * cell is proved with memcmp. Other bases are planned by the worker. */
     struct Shift {int valid,dy,moves,dirty,dirty_pixels,move[64][4],dirt[64][4];} shift;
     uint64_t *hash_cur,*hash_last;int hash_last_valid,last_dy,plans;
-    unsigned char state[1600][40];
+    unsigned char state[MAX_CAPTURE_HEIGHT][40];
 };
 static unsigned long window_pid(Display *d, Window w) {
     Atom actual; int format; unsigned long count, remaining; unsigned char *data = NULL;
@@ -200,8 +202,8 @@ static void find_client_windows(struct ClientSearch *search,Window parent,unsign
 }
 static struct Capture *capture_open(unsigned long owner,Window selected,int width,int height,
     int window_width,int window_height,int left,int top,int automatic) {
-    if(owner==1||width<1||width>2560||height<1||height>1600)return NULL;
-    if(window_height&&(!owner||window_width<1||window_width>2560||window_height<1||window_height>2400||
+    if(owner==1||width<1||width>2560||height<1||height>MAX_CAPTURE_HEIGHT)return NULL;
+    if(window_height&&(!owner||window_width<1||window_width>2560||window_height<1||window_height>MAX_CAPTURE_HEIGHT||
         left<0||top<0||left>window_width-width||top>window_height-height))return NULL;
     struct Capture *c = calloc(1,sizeof(*c));
     if (!c) return NULL;
@@ -214,8 +216,8 @@ static struct Capture *capture_open(unsigned long owner,Window selected,int widt
         /* MP-08/MP-11: the whole owned desktop; its root is never redirected. */
         unsigned w,h;
         c->desktop=1;c->window=DefaultRootWindow(c->display);
-        if (!dimensions(c->display,c->window,&w,&h) || w!=(unsigned)width || h!=(unsigned)height) {open_refused("desktop_geometry");goto fail;}
-        c->window_width=width;c->window_height=height;c->pixmap=c->window;
+        if (!dimensions(c->display,c->window,&w,&h) || w<(unsigned)width || h<(unsigned)height || w-(unsigned)width>1 || h-(unsigned)height>1) {open_refused("desktop_geometry");goto fail;}
+        c->window_width=(int)w;c->window_height=(int)h;c->pixmap=c->window;
         goto image;
     }
     find_client_windows(&search,DefaultRootWindow(c->display),0);
@@ -443,19 +445,19 @@ int cx_capture_damage(struct Capture *c) {
 }
 /* MP-08/MP-10/MP-11: exact changed tiles relative to the delivered base. */
 int cx_capture_difference(const uint8_t *raw,const uint8_t *previous,int width,int height,int *bounds,int *tile_out,int *motion_height) {
-    if(width<1||width>2560||height<1||height>1600)return -2;
+    if(width<1||width>2560||height<1||height>MAX_CAPTURE_HEIGHT)return -2;
     size_t stride=(size_t)width*4;int initialized=previous!=NULL,count=-1,tiles[128][4];
     /* MP-08/MP-10: same bounded CSS input footprint at fourfold Retina pixels. */
-    int tile_limit=width==2560&&height==1600?128:32;
+    int tile_limit=width==2560&&height>=1600?128:32;
     if(motion_height)*motion_height=height;
     int top=height,bottom=0,left=width,right=0,changed_count=0;
-    unsigned char changed_rows[1600]={0};
+    unsigned char changed_rows[MAX_CAPTURE_HEIGHT]={0};
     if (initialized) {
         for (int y=0;y<height;y++) if (memcmp(raw+y*stride,previous+y*stride,stride)) { if (top==height) top=y; bottom=y+1;changed_rows[y]=1;changed_count++; }
         if (top==height) {if(motion_height)*motion_height=0;return 0;}
         if(motion_height)*motion_height=bottom-top;
         if (changed_count<=height*.15) {
-            unsigned char marked[80*50]={0};int columns=(width+31)/32;count=0;
+            unsigned char marked[80*((MAX_CAPTURE_HEIGHT+31)/32)]={0};int columns=(width+31)/32;count=0;
             for(int y=top;y<bottom;y++)if(changed_rows[y])for(int x=0;x<width;x+=32){int n=width-x<32?width-x:32;
                 if(memcmp(raw+y*stride+x*4,previous+y*stride+x*4,n*4)){int index=y/32*columns+x/32;
                     if(!marked[index]){marked[index]=1;if(count==tile_limit){count=-1;goto dense_tiles;}int *rect=tiles[count++];rect[0]=x;rect[1]=y/32*32;rect[2]=x+n;rect[3]=rect[1]+32<height?rect[1]+32:height;}
@@ -562,22 +564,22 @@ static void shift_plan(struct Capture *c,const uint8_t *raw,const uint8_t *base,
     int height=c->height;out->valid=0;
     /* Each fingerprint keeps up to eight base rows (repeated text still votes);
      * blank rows repeat more often and never vote. */
-    enum{SLOTS=4096,CHAIN=8};uint64_t keys[SLOTS];int head[SLOTS],count[SLOTS],next[1600];
+    enum{SLOTS=4096,CHAIN=8};uint64_t keys[SLOTS];int head[SLOTS],count[SLOTS],next[MAX_CAPTURE_HEIGHT];
     for(int i=0;i<SLOTS;i++)head[i]=-1;
     for(int y=0;y<height;y++){uint64_t k=base_hash[y];unsigned i=(unsigned)(k>>52)&(SLOTS-1);
         while(head[i]!=-1&&keys[i]!=k)i=(i+1)&(SLOTS-1);
         if(head[i]==-1){keys[i]=k;count[i]=0;}
         next[y]=head[i];head[i]=y;count[i]++;}
     /* MP-11: independent captures and test threads never share vote state. */
-    int votes[3201]={0};
+    int votes[MAX_CAPTURE_HEIGHT*2+1]={0};
     int same=0;
     for(int y=0;y<height;y++){uint64_t k=c->hash_cur[y];unsigned i=(unsigned)(k>>52)&(SLOTS-1);
         while(head[i]!=-1&&keys[i]!=k)i=(i+1)&(SLOTS-1);
         if(head[i]<0||count[i]>CHAIN)continue;
         /* Distinctive rows only: blank rows match in place and everywhere. */
-        for(int b=head[i];b>=0;b=next[b])if(b!=y)votes[y-b+1600]++;else same++;}
+        for(int b=head[i];b>=0;b=next[b])if(b!=y)votes[y-b+MAX_CAPTURE_HEIGHT]++;else same++;}
     /* Ties (periodic content) prefer the previous plan's offset. */
-    int dy=0,best=0;for(int d=-height+1;d<height;d++){int v=votes[d+1600];
+    int dy=0,best=0;for(int d=-height+1;d<height;d++){int v=votes[d+MAX_CAPTURE_HEIGHT];
         if(d&&(v>best||(v==best&&v&&abs(d-c->last_dy)<abs(dy-c->last_dy)))){best=v;dy=d;}}
     /* Without a scroll (or when rows mostly stay in place) a static plan
      * re-encodes only changed cells; only the committed-canvas planner asks
@@ -682,7 +684,7 @@ int cx_capture_shift(struct Capture *c,int *out){
 /* MP-08/MP-10: the same proved decomposition against a retained exact canvas,
  * including a static plan (worker overlay fallback and tests). */
 int cx_shift_plan(const uint8_t *raw,const uint8_t *base,int width,int height,int *out){
-    if(width<1||width>2560||height<1||height>1600)return -1;
+    if(width<1||width>2560||height<1||height>MAX_CAPTURE_HEIGHT)return -1;
     struct Capture *c=calloc(1,sizeof(*c));if(!c)return -1;
     c->width=width;c->height=height;c->hash_cur=malloc(height*sizeof(uint64_t));uint64_t *hashes=malloc(height*sizeof(uint64_t));
     int result=-1;

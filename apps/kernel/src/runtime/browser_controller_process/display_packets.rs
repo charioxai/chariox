@@ -94,7 +94,7 @@ impl DisplayPackets {
         if info.uid() != unsafe { libc::geteuid() } || info.mode() & 0o077 != 0 {
             return;
         }
-        if !Self::reclaim_private_files(&directory, files, 2560 * 1600 * 4) {
+        if !Self::reclaim_private_files(&directory, files, 2560 * 2816 * 4) {
             return;
         }
         // Unknown contents prevent removal. Never recurse or follow links.
@@ -480,7 +480,7 @@ mod tests {
                                 .open(&raster)
                                 .unwrap();
                             file.set_len(if case == "oversize" {
-                                2560 * 1600 * 4 + 1
+                                2560 * 2816 * 4 + 1
                             } else {
                                 16
                             })

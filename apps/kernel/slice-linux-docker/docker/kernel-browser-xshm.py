@@ -107,7 +107,7 @@ stage='start';config={}
 try:
     config=json.loads(sys.stdin.buffer.readline())
     owner,width,height,desktop=validate_start_config(config)
-    if not raster_damage.capture_geometry_allowed(width,height):raise ValueError('admission')
+    if not raster_damage.capture_geometry_allowed(width,height,desktop=desktop):raise ValueError('admission')
     if config.get('pool'):
         root=Path(config['pool'])
         if not root.is_absolute() or root.is_symlink() or root.stat().st_uid!=os.getuid() or root.stat().st_mode & 0o077:raise ValueError('pool owner')
@@ -126,10 +126,11 @@ try:
     if desktop:windows=[root_window(d)]
     if len(windows)!=1:raise ValueError('owned browser window ambiguous')
     window=windows[0];ww,hh=dims(d,window);insets=[0,0,0,0] if desktop else frame_insets(d,window)
-    xoffset=insets[0];offset=validate_viewport_offset(hh,insets[3],height)
+    xoffset=0 if desktop else insets[0];offset=0 if desktop else validate_viewport_offset(hh,insets[3],height)
     # Bottom-aligned viewport is independently attested against CDP before use.
     if desktop:
-        if dims(d,window)!=(width,height):raise ValueError('owned desktop geometry')
+        rw,rh=dims(d,window)
+        if rw<width or rh<height or rw-width>1 or rh-height>1:raise ValueError('owned desktop geometry')
         pixmap=window
     else:
         redirect_mode=1 if os.environ.get('CHARIOX_OWNED_VIRTUAL_DISPLAY')=='1' else 0

@@ -52,7 +52,7 @@ class BgrConverter:
 
     def convert(self,data,width,height):
         if (type(width) is not int or type(height) is not int
-                or width<16 or width>2560 or height<2 or height>1600 or width%2 or height%2
+                or width<16 or width>2560 or height<2 or height>2816 or width%2 or height%2
                 or not isinstance(data,bytes) or len(data)!=width*height*4):
             raise ValueError('BGR conversion geometry')
         if not self.convert_native:
@@ -87,7 +87,7 @@ class StripeEncoder:
             if tracing:self.timings.append([stage,start,stamp()])
         self.protection_dropped=False
         if (type(width) is not int or type(height) is not int
-                or width<16 or width>2560 or width%2 or height<16 or height>1600 or height%2):
+                or width<16 or width>2560 or width%2 or height<16 or height>2816 or height%2):
             raise ValueError('stripe geometry')
         if type(bitrate) not in (int,float) or not math.isfinite(bitrate) or bitrate<=0:
             raise ValueError('stripe bitrate')

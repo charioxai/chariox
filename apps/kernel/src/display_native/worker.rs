@@ -83,7 +83,16 @@ impl Config {
             return false;
         }
         match &self.window_region {
-            None => [(1280, 800), (2560, 1600), (1920, 1080)].contains(&(self.width, self.height)),
+            None => {
+                if self.desktop {
+                    (2..=2560).contains(&self.width)
+                        && (2..=2816).contains(&self.height)
+                        && self.width % 2 == 0
+                        && self.height % 2 == 0
+                } else {
+                    [(1280, 800), (2560, 1600), (1920, 1080)].contains(&(self.width, self.height))
+                }
+            }
             Some(window) => {
                 let content_ok = match window.content_rect {
                     None => true,
@@ -321,6 +330,45 @@ mod region_tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn row1517_desktop_mode_admits_even_sizes_up_to_2560x2816_and_rejects_odd_or_oversized() {
+        for (width, height) in [
+            (1280, 800),
+            (1920, 1080),
+            (2560, 1600),
+            (2560, 2646),
+            (2560, 2816),
+        ] {
+            let desktop =
+                json!({"pid":42,"width":width,"height":height,"pool":"/owned/pool","desktop":true});
+            assert!(
+                serde_json::from_value::<Config>(desktop).unwrap().valid(),
+                "desktop {width}x{height} should be admitted"
+            );
+        }
+        for (width, height) in [
+            (2560, 2647),
+            (2561, 2646),
+            (2562, 2646),
+            (2560, 2818),
+            (0, 800),
+        ] {
+            let bad =
+                json!({"pid":42,"width":width,"height":height,"pool":"/owned/pool","desktop":true});
+            assert!(
+                !serde_json::from_value::<Config>(bad).unwrap().valid(),
+                "desktop {width}x{height} must be rejected"
+            );
+        }
+        let non_desktop = json!({"pid":42,"width":2560,"height":2646,"pool":"/owned/pool"});
+        assert!(
+            !serde_json::from_value::<Config>(non_desktop)
+                .unwrap()
+                .valid(),
+            "non-desktop whole-window capture keeps its fixed three-size allowlist"
+        );
     }
 }
 #[derive(Deserialize)]
@@ -615,7 +663,7 @@ pub(super) fn emit(header: Value, payload: &[u8]) -> Result<(), String> {
         &mut std::io::stdout().lock(),
         header,
         payload,
-        2560 * 1600 * 4,
+        2560 * 2816 * 4,
     )
 }
 pub(super) fn reply(id: u64, value: Value) -> Result<(), String> {

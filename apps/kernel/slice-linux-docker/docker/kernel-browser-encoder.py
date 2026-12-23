@@ -132,7 +132,7 @@ def main():
                 w,h=raw.get('width'),raw.get('height')
                 if type(w) is not int or type(h) is not int or type(raw.get('length')) is not int:raise ValueError('raw bound')
                 size=w*h*4
-                if not (1<=w<=2560 and 1<=h<=2560 and w*h<=2560*1600) or raw.get('format')!='bgr0' or raw['length']!=size:raise ValueError('raw bound')
+                if not (1<=w<=2560 and 1<=h<=2816 and w*h<=2560*2816) or raw.get('format')!='bgr0' or raw['length']!=size:raise ValueError('raw bound')
                 if raw.get('shared'):
                     shared=raw['shared']
                     if not isinstance(shared, dict) or not isinstance(shared.get('path'), str) or type(shared.get('length')) is not int or shared['length']!=size:raise ValueError('shared size')
@@ -171,7 +171,7 @@ def main():
                         raise ValueError('crop bound')
                     cw-=cw%2;ch-=ch%2
                     frame=av.VideoFrame.from_ndarray(frame.to_ndarray(format='rgb24')[y:y+ch,x:x+cw],format='rgb24')
-            if request.get('operation')!='stripes' and (frame.width > 2560 or frame.height > 2560 or frame.width * frame.height > 2560 * 1600):
+            if request.get('operation')!='stripes' and (frame.width > 2560 or frame.height > 2816 or frame.width * frame.height > 2560 * 2816):
                 raise ValueError('geometry bound')
             if request.get('operation')=='stripes':
                 import importlib.util

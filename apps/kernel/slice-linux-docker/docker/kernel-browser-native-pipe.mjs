@@ -1,7 +1,7 @@
 // MD-DISPLAY-02/04: one allocation/copy per raw frame, never quadratic concat.
 import {nativeExactReplyLimit} from './kernel-browser-native-worker.mjs';
 export class NativePipe {
- constructor(validate,frame){this.validate=validate;this.frame=frame;this.buffer=Buffer.alloc(4);this.offset=0;this.stage='length';}
+ constructor(validate,frame,{maxFrameBytes=2560*1600*4}={}){this.validate=validate;this.frame=frame;this.maxFrameBytes=maxFrameBytes;this.buffer=Buffer.alloc(4);this.offset=0;this.stage='length';}
  push(bytes){
   let at=0;
   while(at<bytes.length){
@@ -13,7 +13,7 @@ export class NativePipe {
     const header=JSON.parse(this.buffer);
     if(!header||typeof header!=='object'||Array.isArray(header))throw Error('MD-DISPLAY: native header bound');
     this.validate(header);
-    const limit=header.reply===undefined?2560*1600*4:nativeExactReplyLimit;
+    const limit=header.reply===undefined?this.maxFrameBytes:nativeExactReplyLimit;
     if(!Number.isSafeInteger(header.length)||header.length<1||header.length>limit)throw Error('MD-DISPLAY: native frame bound');
     this.header=header;this.buffer=Buffer.allocUnsafe(header.length);this.stage='pixels';this.offset=0;
    }else{
@@ -48,9 +48,10 @@ class RasterBands {
  }
 }
 export class NativeRaster {
+ constructor({maxHeight=2560,maxPixels=2560*1600}={}){this.maxHeight=maxHeight;this.maxPixels=maxPixels;}
  apply(header,pixels){
   const {width,height,serial,length,patch}=header;
-  if(!Buffer.isBuffer(pixels)||![width,height,serial,length].every(Number.isSafeInteger)||width<1||width>2560||height<1||height>2560||width*height>2560*1600||serial<1||length!==pixels.length)throw Error('MD-DISPLAY: raster bound');
+  if(!Buffer.isBuffer(pixels)||![width,height,serial,length].every(Number.isSafeInteger)||width<1||width>2560||height<1||height>this.maxHeight||width*height>this.maxPixels||serial<1||length!==pixels.length)throw Error('MD-DISPLAY: raster bound');
   if(patch){
    if(!Array.isArray(patch)||patch.length!==4||!patch.every(Number.isSafeInteger))throw Error('MD-DISPLAY: patch shape');
    const [left,top,right,bottom]=patch;

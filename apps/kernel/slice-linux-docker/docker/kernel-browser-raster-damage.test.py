@@ -26,8 +26,12 @@ class DamageTest(unittest.TestCase):
     def test_mp10_native_geometry_is_bounded_to_supported_pairs(self):
         for pair in [(1280,800),(2560,1600),(1920,1080)]:
             self.assertTrue(module.capture_geometry_allowed(*pair))
-        for pair in [(1920,800),(1280,1080),(3840,2160),(1920.0,1080),(True,1080)]:
+        for pair in [(1920,800),(1280,1080),(3840,2160),(1920.0,1080),(True,1080),(2560,2646)]:
             self.assertFalse(module.capture_geometry_allowed(*pair))
+        for pair in [(1280,800),(2560,1600),(2560,2646),(2560,2816)]:
+            self.assertTrue(module.capture_geometry_allowed(*pair, desktop=True))
+        for pair in [(2560,2647),(2561,2646),(2562,2646),(2560,2818),(0,800),(True,800)]:
+            self.assertFalse(module.capture_geometry_allowed(*pair, desktop=True))
 
     def test_disjoint_paint_after_damage_drain_is_in_the_readback_packet(self):
         width, height = 128, 80
