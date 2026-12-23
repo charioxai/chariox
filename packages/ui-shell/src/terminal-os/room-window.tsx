@@ -47,6 +47,7 @@ import { usePasskeyHub } from "./passkey-context.js"
 import { PaneStrip } from "./pane-strip.js"
 import { PaneMinimap, PaneModeButtons } from "./pane-footer.js"
 import { useRoomStrip } from "./use-room-strip.js"
+import { standInId, useStandIns } from "./use-stand-ins.js"
 import { useRoomPaneCommands } from "./strip-commands.js"
 import { useKeyPlatform } from "./key-platform.js"
 import { orderAgentsByActivity, subAgentIconState, subAgentPanelRows, subAgentRows, type SubAgentRow } from "./sub-agent-list.js"
@@ -301,7 +302,6 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
     (agent: RoomAgent) => navigator.prompts.hiddenNow({ kernelId, sessionId: roomId, agentId: agent.id }, agent.hidden),
     [navigator, kernelId, roomId, pendingSettings],
   )
-  const shownAgents = useMemo(() => roomAgents.filter(agent => !isHidden(agent)), [roomAgents, isHidden])
   const hiddenNow = useMemo(() => new Set(roomAgents.filter(isHidden).map(agent => agent.id)), [roomAgents, isHidden])
   // An agent being added shows at once as both a pending row and a pending pane (UI-OPTIMISTIC-01); a refusal rolls both back with a plain alert.
   const spawns = useFilteredStore(
@@ -310,10 +310,13 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
     row => row.room.kernelId === kernelId && row.room.sessionId === roomId,
   )
   const failedSpawn = spawns.find(row => row.failed)
+  const listedAgents = useMemo(() => roomAgents.map(agent => agent.id), [roomAgents])
+  const standIns = useStandIns(spawns, listedAgents, state.phase === "ready")
+  const shownAgents = useMemo(() => roomAgents.filter(agent => !isHidden(agent) && !standIns.waiting.has(agent.id)), [roomAgents, isHidden, standIns])
   const templateAgent = shownAgents[0] ?? roomAgents[0]
   const pendingAgents: readonly RoomAgent[] = useMemo(() => spawns
     .filter(row => !row.failed && !(row.agentId && shownAgents.some(agent => agent.id === row.agentId)))
-    .map(row => ({ ...(templateAgent ?? { provider: "", model: "" }), id: `pending-spawn:${row.seq}`, name: "", status: "idle" as const, unread: false, banners: [] })),
+    .map(row => ({ ...(templateAgent ?? { provider: "", model: "" }), id: standInId(row.seq), name: "", status: "idle" as const, unread: false, banners: [] })),
   [spawns, shownAgents, templateAgent])
   const [selectedPending, setSelectedPending] = useState<string | null>(null)
   const latestPendingId = pendingAgents.at(-1)?.id ?? null
@@ -338,7 +341,8 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   const preferredAgent = requestedAgent === undefined ? rememberedAgent : requestedAgent
   const realSelected = shownAgents.find(agent => agent.id === preferredAgent)?.id ?? shownAgents[0]?.id ?? null
   // A pending row whose agent the Room lists hands the selection to that agent, never back to the first one.
-  const handedOff = spawns.find(row => `pending-spawn:${row.seq}` === selectedPending && row.agentId && shownAgents.some(agent => agent.id === row.agentId))?.agentId
+  const became = selectedPending === null ? undefined : standIns.became.get(selectedPending)
+  const handedOff = became && shownAgents.some(agent => agent.id === became) ? became : undefined
   const selected = pendingAgents.find(agent => agent.id === selectedPending)?.id ?? handedOff ?? realSelected
   useLayoutEffect(() => {
     if (!deskActive || state.phase !== "ready") return
@@ -367,7 +371,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
     () => [...shownAgents.map(agent => agent.id), ...pendingAgents.map(agent => agent.id)],
     [shownAgents, pendingAgents],
   )
-  const strip = useRoomStrip({ storage, principal, rememberedPrincipal, kernelId, roomId, agents: stripAgents, ready: state.phase === "ready", selected, select: chooseAgent })
+  const strip = useRoomStrip({ storage, principal, rememberedPrincipal, kernelId, roomId, agents: stripAgents, standIns: standIns.became, ready: state.phase === "ready", selected, select: chooseAgent })
   const subAgentCanvas = useRef<HTMLElement | null>(null)
   const roomShell = useRef<HTMLElement>(null)
   const [panelWidth, setPanelWidth] = useState(180)
@@ -455,7 +459,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   }), [roomAgents, kernelOffline, state.transcripts, focused, state.refreshing, state.presentedOutput])
   const agentAwaitingDecision = useCallback((agent: RoomAgent) => (agent.interactions?.length ?? 0) > 0 || (decisions[agent.id]?.length ?? 0) > 0 || state.interactions.some(interaction => interaction.shownInAgentId === agent.id), [decisions, state.interactions])
   const orderedDisplayAgents = useMemo(() => orderAgentsByActivity(displayAgents, agent => listed.get(agent.id)?.createdAtMs, agentAwaitingDecision), [displayAgents, listed, agentAwaitingDecision])
-  const shownDisplay = useMemo(() => displayAgents.filter(agent => !isHidden(agent)), [displayAgents, isHidden])
+  const shownDisplay = useMemo(() => displayAgents.filter(agent => !isHidden(agent) && !standIns.waiting.has(agent.id)), [displayAgents, isHidden, standIns])
   const orderedShownDisplay = useMemo(() => orderedDisplayAgents.filter(agent => !isHidden(agent)), [orderedDisplayAgents, isHidden])
   const displayAgentsById = useMemo(() => new Map(displayAgents.map(agent => [agent.id, agent] as const)), [displayAgents])
   // The Sub-agents view exists while the Room agent has sub-agents, finished ones included, because the stripe and the card list them; a click on a sub-agent in the list card shows the view and moves the focus to that sub-agent's panel.

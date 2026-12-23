@@ -4,7 +4,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import {
   achievablePresets, columnIndexOf, edgeDragSteps, edgeLimit, resizeView, cycleWidth, dragBoundary, dragDivider, dropPane, emptyStrip, minimapCellWidth, minimapColumnAt, minimapWidth, moveColumn,
-  nearPreset, neighbourPane, openColumn, parseStripLayout, planStrip, reconcileStrip, reorderColumn, revealPane, setFullScreen, snapToPreset, stackNeighbour, stackOrUnstack,
+  nearPreset, neighbourPane, openColumn, parseStripLayout, planStrip, reconcileStrip, reorderColumn, replacePane, revealPane, setFullScreen, snapToPreset, stackNeighbour, stackOrUnstack,
   stepStrip, stripGap, stripGeometry, stripMaxStack, stripMinWidth, stripPadding, stripPanes, viewFromColumn, type StripLayout, type StripSize,
 } from "./pane-strip.js"
 
@@ -215,6 +215,19 @@ test("a layout follows the Room's agents: gone ones leave, new ones join right o
   layout = stackOrUnstack(layout, "agent-9", -1, view)
   layout = reconcileStrip(layout, ["agent-1", "agent-3"], "agent-1", view)
   assert.deepEqual(layout.columns.map(column => column.panes), [["agent-1"], ["agent-3"]])
+})
+
+test("a pane that takes another's place keeps its column, its stack place and the view", () => {
+  const view = size(1700)
+  let layout = openColumn(strip(3, view), "new", 1, view)
+  assert.deepEqual(stripPanes(replacePane(layout, "new", "agent-4")), ["agent-1", "agent-4", "agent-2", "agent-3"])
+  layout = stackOrUnstack(layout, "new", -1, view)
+  const replaced = replacePane(layout, "new", "agent-4")
+  assert.deepEqual(replaced.columns.map(column => column.panes), layout.columns.map(column => column.panes.map(pane => pane === "new" ? "agent-4" : pane)))
+  assert.deepEqual(replaced.columns.map(column => column.heights), layout.columns.map(column => column.heights))
+  const both = reconcileStrip(strip(2, view), ["agent-1", "agent-2", "new", "agent-3"], "agent-2", view)
+  assert.deepEqual(stripPanes(replacePane(both, "new", "agent-3")), ["agent-1", "agent-2", "agent-3"])
+  assert.equal(replacePane(layout, "gone", "agent-4"), layout)
 })
 
 test("a new column takes the average share of the columns in view", () => {

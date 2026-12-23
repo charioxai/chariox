@@ -62,7 +62,7 @@ export const PaneStrip = memo(function PaneStrip({ strip, agents, renderPane, la
           const box = geometry.boxes[id]
           const off = measured && !overview && !shown.has(id)
           return (
-            <div key={id} className="strip-pane" data-strip-pane={id} style={box ? { left: box.x, top: box.y, width: box.w, height: box.h } : { display: "none" }} inert={off || undefined} aria-hidden={off || undefined}>
+            <div key={strip.paneKey(id)} className="strip-pane" data-strip-pane={id} style={box ? { left: box.x, top: box.y, width: box.w, height: box.h } : { display: "none" }} inert={off || undefined} aria-hidden={off || undefined}>
               {renderPane(id)}
             </div>
           )
