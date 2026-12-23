@@ -134,7 +134,8 @@ export function openWindow(state: ShellState, tab: WindowTab): ShellState {
   const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
   if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
   const current = state.desks[index]!
-  const frame: WindowFrame = { ...structuredClone(withRoomViews(state, tab)), id: unusedId("window", takenWindowIds(state)) }
+  const taken = takenWindowIds(state)
+  const frame: WindowFrame = { ...structuredClone(withRoomViews(state, tab)), id: tab.id && !taken.has(tab.id) ? tab.id : unusedId("window", taken) }
   const desk: Desk = { ...current }
   const openedId = openTiledWindow(desk, frame, desk.focusedWindowId, excludedFromTiles(desk))
   focusDeskWindowImmutably(desk, openedId)
