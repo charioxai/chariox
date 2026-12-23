@@ -1083,7 +1083,7 @@ export const AppViewWindow = memo(function AppViewWindow({
         </div>
       ) : null}
       <div className={`app-view-workspace placement-${agentPane.placement}`} data-app-view-workspace>
-        <AppRequestCards navigator={navigator} inbox={inbox} kernelId={kernelId} installationId={installationId} roomId={effectiveRoomId} />
+        <AppRequestCards navigator={navigator} inbox={inbox} kernelId={kernelId} installationId={installationId} roomId={effectiveRoomId} visible={viewVisible} />
         {agentPane.placement === "left" ? agentPaneElement : null}
         <div className="app-view-stage" inert={fenced || undefined}>
           <div

@@ -78,7 +78,7 @@ function tabs(t: TestContext) {
 }
 
 const center = (navigator: Navigator, entries: readonly InboxEntry[]) => <NotificationCenterWindow navigator={navigator} kernels={[kernel]} machines={undefined} entries={entries} openRoom={() => {}} openPage={() => {}} openTurn={() => {}} roomBrowser={undefined} notify={() => {}} active />
-const window_ = (navigator: Navigator, entries: readonly InboxEntry[]) => <AppRequestCards navigator={navigator} inbox={entries} kernelId={kernel.id} installationId="docs" roomId={null} />
+const window_ = (navigator: Navigator, entries: readonly InboxEntry[], installationId = "docs", visible = true) => <AppRequestCards navigator={navigator} inbox={entries} kernelId={kernel.id} installationId={installationId} roomId={null} visible={visible} />
 
 for (const [place, view] of [["the notification center", center], ["the App's own window", window_]] as const) {
   test(`a link an App offers opens from ${place}`, async t => {
@@ -121,6 +121,13 @@ test("a banner for such a request opens the center, where it can be answered", a
   const { press } = await show(t, <NotificationBanners waiting={[{ entries: [], loadedKernels, ...quiet }]} entries={[link()]} loadedKernels={loadedKernels} {...quiet} hidden={false} compact={false} targets={targets} />)
   await press(".notification-banner-body")
   assert.deepEqual(went, ["center"])
+  const asked = link()
+  if (asked.card.kind !== "needs_you") throw new Error("not a request")
+  const { hostAction: _, ...question } = asked.card.interaction
+  const signIn = { ...asked, key: "sign-in", card: { ...asked.card, cardId: "sign-in", roomId: "room-1", interaction: { ...question, id: "sign-in" } } } as InboxEntry
+  const inRoom = await show(t, <NotificationBanners waiting={[{ entries: [], loadedKernels, ...quiet }]} entries={[signIn]} loadedKernels={loadedKernels} {...quiet} hidden={false} compact={false} targets={targets} />)
+  await inRoom.press(".notification-banner-body")
+  assert.deepEqual(went, ["center", "center"], "a question in a Room that the App's window does not show")
 })
 
 test("a request the App's window in front shows raises no banner, until that window is behind", async t => {
@@ -146,22 +153,23 @@ test("on a computer an App's question lies over its page, which does not move", 
   assert.equal(window.getComputedStyle(host.querySelector(".app-view-requests")!).position, "absolute")
 })
 
-test("on the phone an App's questions are sheets, one after the other, and putting one aside is no answer", async t => {
+test("on the phone an App's questions are sheets, one after the other, and closing one declines it", async t => {
   const before = window.matchMedia
   window.matchMedia = ((query: string) => ({ matches: query.includes("max-width: 700px"), media: query, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   t.after(() => { window.matchMedia = before })
   const opened = tabs(t), { navigator, sent } = machine()
-  const { host } = await show(t, window_(navigator, [link(), copy()]))
+  const other = entry("host_action:op-other", "app_open_link", { url: "https://example.org/other" }, "accept_host_action", "other-app"), asked = [other, link(), copy()]
+  const { host } = await show(t, <>{window_(navigator, asked, "other-app", false)}{window_(navigator, asked)}</>)
   assert.equal(host.textContent, "", "nothing takes a place in the App's window")
   const sheets = () => [...document.querySelectorAll<HTMLElement>("[role=dialog].short-sheet")]
   const buttons = () => [...sheets()[0]!.querySelectorAll<HTMLButtonElement>(".dialog-actions > button")]
-  assert.equal(sheets().length, 1)
+  assert.equal(sheets().length, 1, "an App kept behind the window in front raises no sheet over it")
   assert.match(sheets()[0]!.textContent ?? "", /wants to open a link on this device.*https:\/\/example\.org\/a/)
   assert.deepEqual(buttons().map(button => button.dataset.choiceId), ["decline", "accept_host_action"])
-  await act(async () => { buttons()[1]!.click(); await new Promise(done => setTimeout(done, 20)) })
-  assert.deepEqual(opened.map(tab => tab.location.href), ["https://example.org/a"])
-  assert.deepEqual(sent, [{ AcceptAppHostAction: { session_id: "", operation_id: "op-link" } }])
-  await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+  await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await new Promise(done => setTimeout(done, 20)) })
+  assert.deepEqual(sent.map(({ AnswerUserDomainInteraction: answer }) => [answer?.interaction_id, answer?.choice_id]), [["card-host_action:op-link", "decline"]], "a request left open would hold back the App's next one")
   assert.match(sheets()[0]?.textContent ?? "", /wants to copy a text on this device/, "the next one shows")
-  assert.equal(sent.length, 1, "putting a sheet aside sends no answer")
+  await act(async () => { buttons()[1]!.click(); await new Promise(done => setTimeout(done, 20)) })
+  assert.deepEqual(sent.slice(1), [{ AcceptAppHostAction: { session_id: "", operation_id: "op-copy" } }])
+  assert.equal(opened.length, 0)
 })

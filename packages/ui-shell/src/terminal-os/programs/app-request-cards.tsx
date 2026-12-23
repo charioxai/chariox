@@ -19,9 +19,14 @@ import { useCompact } from "../use-compact.js"
 
 const AppRequestSheet = memo(function AppRequestSheet({ context, onClose }: { readonly context: InteractionCardRenderContext; readonly onClose: () => void }) {
   const { interaction, failed, pending, onSend, onChooseFiles } = context
+  const decline = interaction.choices.find(choice => choice.id === "decline")
+  const close = () => {
+    if (decline && !pending) onSend(decline)
+    onClose()
+  }
   const choices = interaction.choices.filter(choice => !(choice.id === "choose_files" && interaction.filePick))
   return (
-    <Overlay label={interaction.title || interaction.message} className="app-popup short-sheet" layer="app-popup-layer" deferFocus="after-transition" onClose={onClose}>
+    <Overlay label={interaction.title || interaction.message} className="app-popup short-sheet" layer="app-popup-layer" deferFocus="after-transition" onClose={close}>
       <div className="app-popup-body" data-interaction-detail={interaction.id}>
         {interaction.title ? <strong>{interaction.title}</strong> : null}
         <p className="interaction-message">{interaction.message}</p>
@@ -57,21 +62,23 @@ const AppRequestCard = memo(function AppRequestCard({ navigator, entry, phone, k
   return card.kind === "needs_you" ? <InteractionCards roomId={card.roomId} interactions={[card.interaction]} actions={actions} {...(phone ? { renderCard: context => <AppRequestSheet key={entry.key} context={context} onClose={() => putAside(entry.key)} /> } : {})} /> : null
 })
 
-export const AppRequestCards = memo(function AppRequestCards({ navigator, inbox, kernelId, installationId, roomId }: {
+export const AppRequestCards = memo(function AppRequestCards({ navigator, inbox, kernelId, installationId, roomId, visible }: {
   readonly navigator: Navigator
   readonly inbox: readonly InboxEntry[] | undefined
   readonly kernelId: KernelId
   readonly installationId: string
   readonly roomId: string | null
+  /** The person sees this window. A sheet leaves the window for the whole screen, so a kept window behind another must not raise one. */
+  readonly visible: boolean
 }) {
   const [notices, setNotices] = useState<readonly OfferNotice[]>([])
   const keep = useMemo(() => (notice: OfferNotice) => setNotices(keepNotice(notice)), [])
-  // A sheet put aside is no answer: its request waits in the notification center.
+  // Closing a sheet declines: an App asks one thing at a time, so a request left open would hold back its next one unseen.
   const [aside, setAside] = useState<ReadonlySet<string>>(() => new Set())
   const putAside = useMemo(() => (key: string) => setAside(keys => new Set([...keys, key])), [])
   const phone = useCompact()
   const open = appRequestsOf(inbox, kernelId, installationId, roomId)
-  const requests = phone ? open.filter(entry => !aside.has(entry.key)).slice(0, 1) : open
+  const requests = phone ? (visible ? open : []).filter(entry => !aside.has(entry.key)).slice(0, 1) : open
   if (!requests.length && !notices.length) return null
   const cards = requests.map(entry => <AppRequestCard key={entry.key} navigator={navigator} entry={entry} phone={phone} keep={keep} putAside={putAside} />)
   return (

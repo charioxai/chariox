@@ -16,6 +16,7 @@ warmHeadStyle("notification-banner", notificationBannerStyles)
 import type { RoomLaunch } from "./prepared-rooms.js"
 import { reportUiError } from "./ui-error.js"
 import type { InboxSnapshot } from "./use-notification-banners.js"
+import { isAppOwnRequest } from "./app-requests.js"
 
 /** Where a tapped banner leads: the shell's own openers. */
 export interface BannerTargets {
@@ -73,8 +74,8 @@ function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
       return
     }
   }
-  // An App's request outside any Room is answered on its card, and only the center has that card: the App's own window does not show it.
-  if (entry.card.kind === "needs_you" && entry.card.roomId === "" && entry.card.origin.itemTarget?.kind === "open_app") {
+  // An App's request is answered on its card. The center has every such card; the App's own window has only its files, links and copied texts.
+  if (entry.card.kind === "needs_you" && entry.card.origin.itemTarget?.kind === "open_app" && (entry.card.roomId === "" || !isAppOwnRequest(entry.card.interaction))) {
     targets.openNotifications()
     return
   }
