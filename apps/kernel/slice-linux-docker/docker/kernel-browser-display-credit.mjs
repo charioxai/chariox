@@ -20,8 +20,11 @@ const frameKinds={video:1,stripes:2,tiles:3,png:4};
 // its key, small damage continues that chain instead and the exact repair settles it. Only then: on a page that
 // never stops changing (an animation) video is always in hand, and the canvas would never become exact again.
 const SETTLING_MS=1000;
+// Row 1448: right after the kernel's own switch to video every picture goes as video. The viewer's worker shows those by itself; a
+// small patch waits for the page's main thread, which is taking the page copy down at that moment.
+const REVEAL_VIDEO_MS=250;
 export function nativePatchable(stream,sample,producer=stream.producer,now=performance.now()){
- return !(producer?.holdsVideo&&now-(stream.keyAt??-Infinity)<SETTLING_MS)&&stream.canPatchNative(sample);
+ return now-(stream.revealedAt??-Infinity)>=REVEAL_VIDEO_MS&&!(producer?.holdsVideo&&now-(stream.keyAt??-Infinity)<SETTLING_MS)&&stream.canPatchNative(sample);
 }
 // Row 341 (A): the exact still at the viewer's density, once per page picture (the native raster's signature), document,
 // input epoch and protection. Chrome repaints while it re-rasterizes for the capture; when the same pixels come back the
