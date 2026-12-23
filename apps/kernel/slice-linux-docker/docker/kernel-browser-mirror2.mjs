@@ -1783,7 +1783,8 @@ export class Mirror2 {
     const frames = async () => {
       if (tree) return tree;
       const { frameTree } = await world.connection.send('Page.getResourceTree', {}, world.sessionId);
-      tree = new Map(); const collect = node => { for (const r of node.resources ?? []) tree.set(r.url, node.frame.id); for (const child of node.childFrames ?? []) collect(child); }; collect(frameTree);
+      // While a file arrives Chrome lists it with size 0, and gives out the part it has as if it were the whole.
+      tree = new Map(); const collect = node => { for (const r of node.resources ?? []) if (r.contentSize !== 0 || r.failed) tree.set(r.url, node.frame.id); for (const child of node.childFrames ?? []) collect(child); }; collect(frameTree);
       return tree;
     };
     const out = [], deferredJumbo = []; let bytes = 0, stale = false;
