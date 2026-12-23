@@ -105,9 +105,9 @@ async fn the_screen_says_listening_at_once_and_shows_the_words_as_they_come() {
     assert_eq!(shown.last().unwrap().0.state, LockTalkState::Understanding);
     assert_eq!(last.state, LockTalkState::Heard);
     assert!(last.words.split(' ').count() >= 6, "{last:?}");
-    // The sentence ends at 3.5 s. The pause is noticed after 0.6 s, and the words are ready by then.
+    // The sentence ends at 3.5 s. The pause counts after 1.2 s, and the words are ready by then.
     assert!(
-        took < Duration::from_millis(4200),
+        took < Duration::from_millis(4800),
         "the words came late: {took:?}"
     );
     assert!(microphone_off.load(Ordering::SeqCst));
@@ -165,7 +165,7 @@ async fn the_voice_check_runs_while_the_phone_still_waits_for_the_end() {
     assert_eq!(last.state, LockTalkState::Heard);
     let after_the_voice = started.elapsed() - Duration::from_millis(2500);
     assert!(
-        after_the_voice < Duration::from_millis(800),
+        after_the_voice < Duration::from_millis(1400),
         "{after_the_voice:?}"
     );
     assert_eq!(check.0.lock().unwrap().len(), 1);
@@ -211,6 +211,63 @@ async fn words_that_fail_in_the_last_pause_are_worked_out_again() {
     .await;
     assert_eq!(last.state, LockTalkState::Heard);
     assert!(last.words.split(' ').count() >= 5, "{}", last.words);
+}
+
+/// Hears the same words in whatever was said, once it is longer than a second.
+struct Sentence(&'static str);
+
+impl CallTranscriber for Sentence {
+    fn early_decode(&self) -> bool {
+        true
+    }
+
+    fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+        let words = if sound.len() < SECOND_OF_SOUND {
+            ""
+        } else {
+            self.0
+        };
+        Box::pin(async move { Ok(words.to_owned()) })
+    }
+}
+
+/// How long the phone waited after the last sound of a voice.
+async fn waited(before: &[(i16, u64)], words: &'static str) -> Duration {
+    let spoken: u64 = before.iter().map(|(_, ms)| ms).sum();
+    let mut parts = before.to_vec();
+    parts.push((ROOM, 5000));
+    let (last, _, took) = hear(&parts, Arc::new(Sentence(words))).await;
+    assert_eq!(
+        (last.state, last.words.as_str()),
+        (LockTalkState::Heard, words)
+    );
+    took.checked_sub(Duration::from_millis(spoken))
+        .expect("the phone stopped listening while the person still spoke")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_finished_request_ends_soon_and_everything_else_gets_time_to_breathe() {
+    let soon = Duration::from_millis(480)..Duration::from_millis(600);
+    let later = Duration::from_millis(1180)..Duration::from_millis(1400);
+    let short = [(ROOM, 500), (VOICE, 1500)];
+    let long = [(ROOM, 500), (VOICE, 4000)];
+    let wait = waited(&short, "Add milk to my list.").await;
+    assert!(soon.contains(&wait), "{wait:?}");
+    for (said, words) in [
+        (&short, "Add milk to my list and"),
+        (&short, "Well."),
+        (&long, "I was thinking about the milk."),
+    ] {
+        let wait = waited(said, words).await;
+        assert!(later.contains(&wait), "{words}: {wait:?}");
+    }
+    // A breath of a second in an unfinished sentence, and in a long request also after a full stop.
+    let breath = [(ROOM, 500), (VOICE, 1500), (ROOM, 1000), (VOICE, 1500)];
+    let wait = waited(&breath, "Add milk to my list and").await;
+    assert!(later.contains(&wait), "{wait:?}");
+    let breath = [(ROOM, 500), (VOICE, 4000), (ROOM, 1000), (VOICE, 1500)];
+    let wait = waited(&breath, "I was thinking about the milk.").await;
+    assert!(later.contains(&wait), "{wait:?}");
 }
 
 #[tokio::test(start_paused = true)]

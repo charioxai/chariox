@@ -228,8 +228,9 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
   screen controller acts when the second press begins: it writes that moment as `talk_pressed_ms` (`CLOCK_BOOTTIME` in
   milliseconds) and leaves the screen lit, whatever the first press did. The value is gone again once the phone is to
   stop listening: after one more press, when the screen goes dark, when a call rings and when the phone is unlocked. The
-  kernel records only while the value is there, at most 30 s and 6 s without speech. An
-  unlocked phone ends locked. A single press never waits for a second one, and during a call there is no
+  kernel records only while the value is there, at most 30 s and 6 s without speech. A pause of 1.2 s ends it, and
+  0.5 s after a finished sentence of less than 3 s; until then the screen says "Listening" and no agent has the words.
+  An unlocked phone ends locked. A single press never waits for a second one, and during a call there is no
   double press.
 - **Talking to the locked phone**: with `talk_while_locked` on and the owner's voice recorded, the sentence is compared
   with that voice. Only if it fits (always, on a phone without a PIN) the words go as a turn of its own to the agent the

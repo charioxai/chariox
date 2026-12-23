@@ -804,6 +804,17 @@ impl BargeInDetector {
         }
     }
 
+    /// Ends an utterance only after this many silent 20 ms frames.
+    pub(crate) fn ending_after(mut self, frames: usize) -> Self {
+        self.hangover_frames = frames;
+        self
+    }
+
+    /// How many 20 ms frames the pause within the current utterance has lasted.
+    pub(crate) fn pause_frames(&self) -> usize {
+        self.silence_streak
+    }
+
     pub fn onset_threshold_dbfs(&self) -> f32 {
         if self.adaptive {
             (self.noise_floor_dbfs + CALL_ONSET_MARGIN_DB)
