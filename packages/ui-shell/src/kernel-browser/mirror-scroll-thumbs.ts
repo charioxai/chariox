@@ -5,9 +5,10 @@ import { hiddenViewportScrollbars } from "../kernel/browser-mirror2-scrollbar.js
 // Its scroll position is shown by one thumb per axis, drawn here over the page area like a Mac's overlay bar: it appears while the
 // page scrolls or the pointer is over it, and fades after FADE_MS.
 export const SCROLL_THUMB_FADE_MS = 750
-const MIN_THUMB = 28, EDGE = 2
+const MIN_THUMB = 28, EDGE = 2, REACH = 100_000
 
 export type ScrollMetrics = { position: number; viewport: number; content: number; negative?: boolean; track?: number }
+type Measured = ScrollMetrics & { readonly el: Element }
 /** The thumb's offset and length along its track, or null when the axis has nothing to scroll. */
 export function scrollThumbGeometry({ position, viewport, content, negative = false, track: span }: ScrollMetrics): { offset: number; length: number } | null {
   if (!(viewport > 0) || content <= viewport + 1) return null
@@ -89,15 +90,15 @@ function scrollerFor(doc: Document, axis: "x" | "y", requireVisibleBar = true): 
   return viewportCanScroll ? { el: root!, useWindow: true } : null
 }
 
-const metricsOf = (el: Element, axis: "x" | "y", negative = false): ScrollMetrics =>
-  axis === "x" ? { position: el.scrollLeft, viewport: el.clientWidth, content: el.scrollWidth, negative } : { position: el.scrollTop, viewport: el.clientHeight, content: el.scrollHeight, negative }
+const metricsOf = (el: Element, axis: "x" | "y", negative = false): Measured =>
+  axis === "x" ? { el, position: el.scrollLeft, viewport: el.clientWidth, content: el.scrollWidth, negative } : { el, position: el.scrollTop, viewport: el.clientHeight, content: el.scrollHeight, negative }
 
-function metrics(doc: Document, axis: "x" | "y"): ScrollMetrics | null {
+function metrics(doc: Document, axis: "x" | "y"): Measured | null {
   const target = scrollerFor(doc, axis), view = doc.defaultView
   return target && view ? metricsOf(target.el, axis, negativeRange(view.getComputedStyle(target.el), axis)) : null
 }
 
-function bothMetrics(doc: Document): { x: ScrollMetrics | null; y: ScrollMetrics | null } {
+function bothMetrics(doc: Document): { x: Measured | null; y: Measured | null } {
   const root = doc.scrollingElement, view = doc.defaultView, html = doc.documentElement
   if (!root || !view || !html) return { x: null, y: null }
   const htmlStyle = view.getComputedStyle(html)
@@ -147,6 +148,15 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
   // Y5: every presented packet attaches the same frame again. Its measure (scroll position and size) forces the page's layout,
   // so it waits for the next animation frame, where layout runs anyway, and packets within one frame share it.
   let measure: number | undefined
+  // Moved by the time of a standing animation, one ms per px: written into the style, each picture of a scroll would match every rule of
+  // the interface against the thumb again. (The made-up documents of the tests have no animations.)
+  const slides = thumbs.map(thumb => {
+    const slide = thumb.animate?.({ transform: ["translate3d(0, 0, 0)", thumb.dataset.axis === "x" ? `translate3d(${REACH}px, 0, 0)` : `translate3d(0, ${REACH}px, 0)`] }, { duration: REACH, fill: "both" })
+    slide?.pause()
+    return slide
+  })
+  const slide = (axis: "x" | "y", offset: number) => { const at = slides[axis === "x" ? 0 : 1]; if (at && at.currentTime !== offset) at.currentTime = offset }
+  let scrollers: { x: Measured | null; y: Measured | null } = { x: null, y: null }
   const later = () => { measure ??= doc.defaultView?.requestAnimationFrame(() => { measure = undefined; update() }) }
 
   const hold = (axis: "x" | "y") => { const thumb = thumbOf(axis); if (!thumb.hidden) thumb.dataset.shown = "" }
@@ -162,9 +172,11 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
   }
   let lastBox: { left: number; top: number; width: number; height: number } | undefined
   const trackFor = (axis: "x" | "y"): number | undefined => lastBox ? (axis === "x" ? lastBox.width : lastBox.height) : undefined
-  const update = (): { movedX: boolean; movedY: boolean } => {
+  /** `known`: only the positions and sizes of the scrollers found before, no styles. */
+  const update = (known = false): { movedX: boolean; movedY: boolean } => {
     const page = frame?.contentDocument
-    const measured = page ? bothMetrics(page) : { x: null, y: null }
+    const again = (axis: "x" | "y") => { const at = scrollers[axis]; return at && metricsOf(at.el, axis, at.negative) }
+    const measured = scrollers = !page ? { x: null, y: null } : known ? { x: again("x"), y: again("y") } : bothMetrics(page)
     const xGeometry = measured.x ? scrollThumbGeometry({ ...measured.x, track: trackFor("x") }) : null
     const yGeometry = measured.y ? scrollThumbGeometry({ ...measured.y, track: trackFor("y") }) : null
     const thumbX = thumbs[0]!, thumbY = thumbs[1]!
@@ -176,14 +188,14 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
     }
     if (thumbX.hidden !== !xGeometry) thumbX.hidden = !xGeometry
     if (xGeometry) {
-      const transform = `translate3d(${xGeometry.offset}px, 0, 0)`, width = `${xGeometry.length}px`
-      if (thumbX.style.transform !== transform) thumbX.style.transform = transform
+      const width = `${xGeometry.length}px`
+      slide("x", xGeometry.offset)
       if (thumbX.style.width !== width) thumbX.style.width = width
     }
     if (thumbY.hidden !== !yGeometry) thumbY.hidden = !yGeometry
     if (yGeometry) {
-      const transform = `translate3d(0, ${yGeometry.offset}px, 0)`, height = `${yGeometry.length}px`
-      if (thumbY.style.transform !== transform) thumbY.style.transform = transform
+      const height = `${yGeometry.length}px`
+      slide("y", yGeometry.offset)
       if (thumbY.style.height !== height) thumbY.style.height = height
     }
     return { movedX, movedY }
@@ -192,7 +204,8 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
   const scrolled = (event: Event) => {
     const page = frame?.contentDocument
     if (!page || event.target !== page && event.target !== page.documentElement && event.target !== page.body) return
-    const { movedX, movedY } = update()
+    // While the page goes on scrolling its styles are the ones read at the start; a packet that changes them measures anew by itself.
+    const { movedX, movedY } = update(fades.x !== undefined || fades.y !== undefined)
     if (movedX || movedY) { if (movedX) show("x"); if (movedY) show("y") }
     else { show("x"); show("y") }
   }
