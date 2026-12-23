@@ -64,6 +64,7 @@ console.log(
       signaturePath: result.signaturePath,
       signRequestPath: result.signRequestPath,
       sha256SumsPath: result.sha256SumsPath,
+      questions: result.questions,
     },
     null,
     2,

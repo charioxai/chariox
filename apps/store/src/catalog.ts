@@ -301,15 +301,17 @@ function reachesInternet(caps: NonNullable<ParsedManifest["capabilities"]>): boo
 }
 
 function hasAgentActions(manifest: ParsedManifest, files: Map<string, Buffer>): boolean {
-  if (manifest.uiActions) return true;
-  if (!manifest.tools) return false;
-  const { tools = [] } = JSON.parse(files.get(manifest.tools)?.toString("utf8") ?? "{}") as { tools?: Array<{ name: string }> };
-  return tools.some(tool => !VIEW_TOOLS.has(tool.name));
+  const read = (file?: string) =>
+    (file ? JSON.parse(files.get(file)?.toString("utf8") ?? "{}") : {}) as { tools?: Array<{ name: string }>; uiActions?: unknown[] };
+  const { uiActions = [] } = read(manifest.uiActions);
+  const { tools = [] } = read(manifest.tools);
+  return uiActions.length > 0 || tools.some(tool => !VIEW_TOOLS.has(tool.name));
 }
 
 /**
- * An App that can send something out must say what each action does, and a person confirms it before signing:
- * no program can see whether "Change" leaves out that someone else receives it.
+ * An App that can send something out must say what each action does, and whoever signs the catalog confirms it:
+ * no program can see whether "Change" leaves out that someone else receives it. The questions stand in the
+ * signing request, and the build returns them, because a build that signs at once writes no request.
  */
 export function reviewQuestions(manifest: ParsedManifest, files: Map<string, Buffer>): string[] {
   if (!reachesInternet(manifest.capabilities ?? {}) || !hasAgentActions(manifest, files)) return [];
@@ -350,6 +352,7 @@ export interface BuildCatalogResult {
   signaturePath: string | null;
   signRequestPath: string | null;
   sha256SumsPath: string | null;
+  questions: string[];
   appCount: number;
 }
 
@@ -415,6 +418,7 @@ export function buildStoreCatalog(options: BuildCatalogOptions): BuildCatalogRes
 
   const entries: StoreCatalogEntry[] = [];
   const questionLines: string[] = [];
+  const allQuestions: string[] = [];
   const checksumLines: string[] = [];
 
   for (const archivePath of archiveFiles) {
@@ -454,6 +458,7 @@ export function buildStoreCatalog(options: BuildCatalogOptions): BuildCatalogRes
 
     const questions = reviewQuestions(manifest, tarEntries);
     if (questions.length > 0) {
+      allQuestions.push(...questions.map(question => `${manifest.appId} ${manifest.version}: ${question}`));
       questionLines.push("", `### \`${manifest.appId}\` v${manifest.version}`, ...questions.map(question => `- [ ] ${question}`));
     }
 
@@ -580,6 +585,7 @@ export function buildStoreCatalog(options: BuildCatalogOptions): BuildCatalogRes
     signaturePath,
     signRequestPath,
     sha256SumsPath,
+    questions: allQuestions,
     appCount: entries.length,
   };
 }

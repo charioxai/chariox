@@ -286,7 +286,7 @@ test("row 1765: an App that can reach the internet must say what its actions do,
   try {
     const packagesDir = path.join(root, "packages");
     mkdirSync(packagesDir);
-    const build = (more: Record<string, unknown>, tools = ["send", "list"]) => {
+    const build = (more: Record<string, unknown>, tools = ["send", "list"], uiActions: unknown[] = []) => {
       const manifest = {
         appId: "com.example.chat",
         version: "1.0.0",
@@ -300,6 +300,7 @@ test("row 1765: an App that can reach the internet must say what its actions do,
         makeTar({
           "manifest.json": JSON.stringify(manifest),
           "schemas/tools.json": JSON.stringify({ tools: tools.map(name => ({ name })) }),
+          "schemas/ui-actions.json": JSON.stringify({ uiActions }),
         }),
       );
       const staged = buildStoreCatalog({
@@ -321,6 +322,9 @@ test("row 1765: an App that can reach the internet must say what its actions do,
     }
     assert.doesNotMatch(build({ capabilities: { externalFiles: ["read"] } }), /Questions before signing/);
     assert.doesNotMatch(build({ capabilities: waysOut[0] }, ["view_state"]), /Questions before signing/);
+    const uiActions = "schemas/ui-actions.json";
+    assert.doesNotMatch(build({ capabilities: waysOut[0], uiActions }, ["view_state"]), /Questions before signing/);
+    assert.throws(() => build({ capabilities: waysOut[0], uiActions }, [], [{ name: "send" }]), /Add "agentActions"/);
 
     const agentActions = [
       { id: "read", name: "Read messages", does: "read", labels: ["private"], actions: ["list"] },
