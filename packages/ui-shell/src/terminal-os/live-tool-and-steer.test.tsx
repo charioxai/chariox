@@ -96,3 +96,34 @@ test("row 1477: steer prompt in an open turn shows Steered and never worked for 
   assert.match(infoHtml, /delivered into turn/)
   assert.doesNotMatch(infoHtml, /worked for 0s/)
 })
+
+test("a settled turn keeps the message nobody confirmed and says so in full right after it", () => {
+  const now = Date.now()
+  const note = "The turn ended before the agent confirmed this message. It may not have reached the agent. Send it again if you still need it."
+  const turnWith = (answer: boolean) => ({
+    turn_id: "turn-1",
+    started_at_ms: now - 60_000,
+    completed_at_ms: now,
+    lifecycle: "completed",
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Initial task" } },
+    entries: [
+      ...(answer ? [{ entry_index: 2, entry: { kind: "provider_output", text: "The answer", merge_key: "answer" } }] : []),
+      { entry_index: 3, entry: { kind: "user_prompt", text: "Also the second file", merge_key: "steering-prompt:steer-1" } },
+      { entry_index: 4, entry: { kind: "notice", text: note } },
+    ],
+  }) as unknown as SessionHistoryOutlineTurn
+  for (const answer of [true, false]) {
+    const html = renderToStaticMarkup(
+      <RoomTranscript
+        agentId="a1"
+        transcript={{ turns: [turnWith(answer)], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
+        session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+      />,
+    )
+    const message = html.indexOf("Also the second file")
+    assert.ok(message > html.indexOf("Initial task"), "the message is still there")
+    assert.ok(html.indexOf(note) > message, "the whole note stands after the message")
+    assert.ok(html.includes(`role="status"><p>${note}</p>`), "as a plain line, not folded behind a label")
+    if (answer) assert.match(html, /ap-final/, "the answer is still the answer")
+  }
+})

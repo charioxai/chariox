@@ -45,8 +45,8 @@ pub(super) struct RemoteQueuedPromptSteerReceiptQuery {
 /// How a queued steer is committed to the queue and the transcript.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueuedSteerCommit {
-    /// The kernel records the steer now and dispatches it itself.
-    Dispatch,
+    /// The provider has the message: it enters the transcript now.
+    Sent,
     /// A trigger firing was recorded before the provider write: only the queue
     /// removal and the echoes remain.
     Recorded { sequence: u64 },
@@ -1437,7 +1437,7 @@ impl KernelRuntimeOwnedState {
         )?;
         let sequence = match commit {
             QueuedSteerCommit::Recorded { sequence } => sequence,
-            QueuedSteerCommit::Dispatch => self.append_steering_prompt_history(
+            QueuedSteerCommit::Sent => self.append_steering_prompt_history(
                 session_id,
                 &context.provider_run_id,
                 &target_active_prompt_id,
@@ -1489,39 +1489,52 @@ impl KernelRuntimeOwnedState {
             ),
         );
         let session = self.session_snapshot(session_id)?;
-        let dispatch = (commit == QueuedSteerCommit::Dispatch).then(|| {
-            Self::queued_prompt_steer_dispatch(
-                session_id,
-                agent_id,
-                &context,
-                &source_attachment_id,
-            )
-        });
-        Ok(crate::app::KernelQueuedPromptSteer {
-            dispatch,
-            prompt,
-            session,
-        })
+        Ok(crate::app::KernelQueuedPromptSteer { prompt, session })
     }
 
+    /// The steer without its provider write, for tests of what follows it.
+    #[cfg(test)]
     pub(super) fn steer_queued_prompt(
         &self,
         session_id: &str,
         agent_id: &str,
         attachment_id: &str,
         prompt_id: &str,
-    ) -> Result<Option<crate::app::KernelQueuedPromptSteer>, DaemonError> {
+    ) -> Result<crate::app::KernelQueuedPromptSteer, DaemonError> {
         let prepared =
             self.prepare_local_queued_prompt_steer(session_id, agent_id, attachment_id, prompt_id)?;
-        self.commit_queued_prompt_steer(
-            session_id,
-            agent_id,
-            attachment_id,
-            prompt_id,
-            prepared.context.clone(),
-            QueuedSteerCommit::Dispatch,
+        self.finish_sent_queued_prompt_steer(&prepared)
+    }
+
+    /// An agent acting on a notification needs its lineage from the first
+    /// moment, so it is bound before the provider write.
+    pub(super) fn bind_local_queued_prompt_steer_lineage(
+        &self,
+        prepared: &LocalQueuedPromptSteerPreparation,
+    ) -> Result<(), DaemonError> {
+        let context = &prepared.context;
+        if context.queued_prompt.prompt_origin() != crate::session::PromptOrigin::Notification {
+            return Ok(());
+        }
+        self.durable_state_store.bind_agent_notification_steer(
+            &prepared.dispatch.session_id,
+            context.queued_prompt.id(),
+            context.active_prompt.id(),
         )
-        .map(Some)
+    }
+
+    pub(super) fn finish_sent_queued_prompt_steer(
+        &self,
+        prepared: &LocalQueuedPromptSteerPreparation,
+    ) -> Result<crate::app::KernelQueuedPromptSteer, DaemonError> {
+        self.commit_queued_prompt_steer(
+            &prepared.dispatch.session_id,
+            &prepared.dispatch.agent_id,
+            &prepared.attachment_id,
+            &prepared.dispatch.prompt_id,
+            prepared.context.clone(),
+            QueuedSteerCommit::Sent,
+        )
     }
 
     /// Persists the intent to steer before the provider write, so a crash
@@ -1529,18 +1542,18 @@ impl KernelRuntimeOwnedState {
     /// never replay the firing.
     pub(super) fn hold_local_queued_prompt_steer(
         &self,
-        prepared: &LocalQueuedPromptSteerPreparation,
+        dispatch: &crate::app::KernelPromptDispatch,
         submitted: bool,
     ) -> Result<(), DaemonError> {
-        let session_id = &prepared.dispatch.session_id;
-        let agent_id = &prepared.dispatch.agent_id;
+        let session_id = &dispatch.session_id;
+        let agent_id = &dispatch.agent_id;
         let session = self.session_store.get_session(session_id)?;
         if !self
             .prompt_state_owner
             .set_queued_prompt_local_steer_submitted(
                 &session,
                 agent_id,
-                &prepared.dispatch.prompt_id,
+                &dispatch.prompt_id,
                 submitted,
             )
         {
@@ -1548,7 +1561,7 @@ impl KernelRuntimeOwnedState {
                 operation: "persist queued prompt steer intent",
                 message: format!(
                     "queued prompt `{}` disappeared before its steer could be recorded",
-                    prepared.dispatch.prompt_id
+                    dispatch.prompt_id
                 ),
             });
         }
@@ -1671,6 +1684,19 @@ impl KernelRuntimeOwnedState {
                             );
                             continue;
                         }
+                    } else if let Err(error) =
+                        self.record_stopped_queued_prompt_steer(session.id(), agent_id, prompt)
+                    {
+                        crate::logging::error_with_fields(
+                            "durable_state.recovery",
+                            "failed to show a message whose sending was cut off; keeping its delivery hold",
+                            serde_json::json!({
+                                "session_id": session.id(),
+                                "prompt_id": prompt.id(),
+                                "error": error.to_string(),
+                            }),
+                        );
+                        continue;
                     }
                     let held_position = current_queue
                         .iter()
@@ -1743,6 +1769,99 @@ impl KernelRuntimeOwnedState {
             }
         }
         dropped
+    }
+
+    /// Chariox stopped inside the provider write of a "send now": nobody knows
+    /// whether the agent has the message. It is not sent again by itself, so
+    /// the transcript keeps its text and says so.
+    fn record_stopped_queued_prompt_steer(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Result<(), DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        let active = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id);
+        let run_id = active
+            .as_ref()
+            .and_then(|active| active.durable_delivery_provider_run_id())
+            .unwrap_or_default();
+        let turn_prompt_id = active.as_ref().map_or(prompt.id(), |active| active.id());
+        self.append_steering_prompt_history(
+            session_id,
+            run_id,
+            turn_prompt_id,
+            prompt.source_attachment_id(),
+            agent_id,
+            prompt.id(),
+            prompt.prompt(),
+            prompt.attachments(),
+            prompt.prompt_origin(),
+        )?;
+        self.record_steer_delivery_note(
+            session_id,
+            agent_id,
+            run_id,
+            turn_prompt_id,
+            steer_delivery_notes::CHARIOX_STOPPED,
+        );
+        Ok(())
+    }
+
+    /// Nobody can say whether the agent has the message that was just recorded as sent: the person
+    /// reads that directly after it, and decides whether to send it again.
+    pub(super) fn note_unconfirmed_queued_prompt_steer(
+        &self,
+        prepared: &LocalQueuedPromptSteerPreparation,
+    ) {
+        let (session_id, agent_id) = (&prepared.dispatch.session_id, &prepared.dispatch.agent_id);
+        let turn_prompt_id = prepared.context.active_prompt.id();
+        let turn_runs = self
+            .session_store
+            .get_session(session_id)
+            .ok()
+            .and_then(|session| {
+                self.prompt_state_owner
+                    .active_prompt_for_agent(&session, agent_id)
+            })
+            .is_some_and(|active| {
+                active.id() == turn_prompt_id
+                    && active.status() == crate::session::PromptStatus::Running
+            });
+        self.record_steer_delivery_note(
+            session_id,
+            agent_id,
+            &prepared.context.provider_run_id,
+            turn_prompt_id,
+            if turn_runs {
+                steer_delivery_notes::NOT_CONFIRMED_IN_TIME
+            } else {
+                steer_delivery_notes::TURN_ENDED_FIRST
+            },
+        );
+    }
+
+    fn record_steer_delivery_note(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        provider_run_id: &str,
+        turn_prompt_id: &str,
+        note: &'static str,
+    ) {
+        self.record_notice_entry_in_turn(
+            crate::history::SessionHistoryEntry::notice(
+                session_id,
+                (!provider_run_id.is_empty()).then_some(provider_run_id),
+                Some(agent_id),
+                note,
+            ),
+            self.attachment_store
+                .list_session_attachment_ids(session_id),
+            Some(turn_prompt_id),
+        );
     }
 
     /// Shows the firing in the transcript before the provider write, so it
@@ -1972,11 +2091,7 @@ impl KernelRuntimeOwnedState {
             ),
         );
         let session = self.session_snapshot(session_id)?;
-        Ok(crate::app::KernelQueuedPromptSteer {
-            dispatch: None,
-            prompt,
-            session,
-        })
+        Ok(crate::app::KernelQueuedPromptSteer { prompt, session })
     }
 
     pub(super) fn reconcile_remote_queued_prompt_steer_receipt(

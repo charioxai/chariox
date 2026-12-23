@@ -37,6 +37,13 @@ const terminalTaskStatusNoticePatterns = [
 // The kernel narrates each task transition as "<agent>: <state>." Task state is projected from agent_work
 // (chip, goal bar, summary), so a transition line must not linger in the status strip beside it.
 
+// Nobody can say whether the agent has the message above it. The kernel's sentences stand in steer_delivery_notes.rs.
+const terminalSteerDeliveryNoticePatterns = [
+  /^The agent did not confirm this message in time\. /,
+  /^The turn ended before the agent confirmed this message\. /,
+  /^Chariox stopped while this message was being sent\. /,
+]
+
 const terminalWorkflowCorrectiveOutcomePatterns = [
   /^Workflow run `[^`]+` produced no structured output on attempt \d+\/\d+; a corrective turn was scheduled\.$/i,
   /^Workflow run `[^`]+` final output failed validation on attempt \d+\/\d+; a corrective turn was scheduled:/i,
@@ -54,12 +61,17 @@ export function terminalRuntimeNoticeShouldRenderInAgentPane(message: string): b
   return trimmed.length > 0
     && (terminalRuntimeNoticeEffect(trimmed) === "failure"
       || terminalWorkflowCorrectiveOutcomePatterns.some((pattern) => pattern.test(trimmed))
+      || terminalRuntimeNoticeIsSteerDelivery(trimmed)
       || terminalRuntimeNoticeIsTaskStatus(trimmed))
     && !terminalPaneSuppressedNoticePatterns.some((pattern) => pattern.test(trimmed))
 }
 
 export function terminalRuntimeNoticeIsTaskStatus(message: string): boolean {
   return terminalTaskStatusNoticePatterns.some((pattern) => pattern.test(message.trim()))
+}
+
+export function terminalRuntimeNoticeIsSteerDelivery(message: string): boolean {
+  return terminalSteerDeliveryNoticePatterns.some((pattern) => pattern.test(message.trim()))
 }
 
 export function terminalRuntimeNoticeEntryRole(message: string): "assistant" | "error" | "status" {

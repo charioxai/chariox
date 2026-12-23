@@ -170,7 +170,6 @@ impl KernelRuntimeState {
         Ok(crate::app::KernelQueuedPromptSteer {
             prompt: queued_item(&event, PromptStatus::Dispatching),
             session: self.owned.session_snapshot(session_id)?,
-            dispatch: None,
         })
     }
 }

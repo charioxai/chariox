@@ -1601,6 +1601,23 @@ impl PromptStateOwner {
         Some(active.clone())
     }
 
+    /// The moment between a worker's receipt and its provider's start, held for a test.
+    #[cfg(test)]
+    pub(crate) fn set_active_prompt_status_for_test(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        status: PromptStatus,
+    ) {
+        crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ensure_agent_state(session, agent_id)
+            .active_prompt
+            .as_mut()
+            .expect("an active prompt")
+            .set_status(status);
+    }
+
     pub(crate) fn mark_active_prompt_delivery(
         &self,
         session: &RuntimeSession,

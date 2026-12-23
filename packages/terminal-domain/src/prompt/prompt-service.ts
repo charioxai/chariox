@@ -296,7 +296,7 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
   let queueSeq = 0
   // A queue change shows at once; the kernel's answer settles it once the Room state shows it (or at once when no Room is held),
   // and a refusal takes the row back and says so in the agent's pane.
-  const changeQueue = async (agent: AgentRef, promptId: string, kind: QueueChange["kind"], send: () => Promise<void | "queued">, prompt?: string) => {
+  const changeQueue = async (agent: AgentRef, promptId: string, kind: QueueChange["kind"], send: () => Promise<void | "queued" | "next">, prompt?: string) => {
     const seq = ++queueSeq, mine = (row: QueueChange) => row.seq === seq
     queueChanges.update(rows => [...rows.filter(row => !(sameAgent(row.agent, agent) && row.promptId === promptId)), { agent, promptId, kind, ...(prompt === undefined ? {} : { prompt }), seq, answered: false }])
     settingRefusals.update(rows => rows.some(row => sameAgent(row.agent, agent)) ? rows.filter(row => !sameAgent(row.agent, agent)) : rows)
@@ -309,8 +309,10 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
       if (state?.id === roomId && Array.isArray(state.agents)) observed.session = state
     }) : () => {}
     try {
-      if (await send() === "queued") {
+      const outcome = await send()
+      if (outcome === "queued" || outcome === "next") {
         queueChanges.update(rows => rows.filter(row => !mine(row)))
+        if (outcome === "next") return
         const current = observed.session
         if (current && !records(record(record(current.prompt_states)?.[agent.agentId])?.queued_prompts).some(item => item.id === promptId)) return
         settingRefusals.update(rows => [...rows.filter(row => !sameAgent(row.agent, agent)), { agent, field: "queue", stays: "deferred", promptId }])
@@ -652,9 +654,11 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
         // A definitive refusal cannot have delivered it. Confirm the exact row is
         // still held by the kernel before promising delivery from the queue.
         const state = await session(link, agent.sessionId)
-        const queued = records(record(record(state.prompt_states)?.[agent.agentId])?.queued_prompts)
-        if (!queued.some(item => item.id === promptId)) throw error
-        return "queued" as const
+        const prompts = record(record(state.prompt_states)?.[agent.agentId])
+        // The turn ended behind it: the message is the next turn, or about to be, and there is nothing to report.
+        if (record(prompts?.active_prompt)?.id === promptId) return "next" as const
+        if (!records(prompts?.queued_prompts).some(item => item.id === promptId)) throw error
+        return prompts?.active_prompt ? "queued" as const : "next" as const
       }
       const expected = command === "SteerQueuedPrompt" ? "QueuedPromptSteered" : command === "CancelQueuedPrompt" ? "QueuedPromptCancelled" : "QueuedPromptUpdated"
       const confirmed = record(reply[expected])
@@ -1111,7 +1115,7 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
     shown: ids => pending.update(rows => rows.some(row => ids.includes(row.id)) ? rows.filter(row => !ids.includes(row.id)) : rows),
     sendQueued: (agent, promptId) => changeQueue(agent, promptId, "steer", async () => {
       const outcome = await queueCommand(agent, "SteerQueuedPrompt", promptId)
-      if (outcome !== "queued") pending.update(rows => rows.some(row => row.promptId === promptId) ? rows.filter(row => row.promptId !== promptId) : rows)
+      if (outcome === undefined) pending.update(rows => rows.some(row => row.promptId === promptId) ? rows.filter(row => row.promptId !== promptId) : rows)
       return outcome
     }),
     async close() {
