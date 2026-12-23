@@ -14,7 +14,7 @@ import {
   providerFamilyName,
 } from "@chariox/terminal-domain"
 import {
-  copyWording, providerLoginMenuText, providerLoginVaultEntries, providerLoginVaultOrigin, providerAccountFailure, kernelSupportsProviderLoginMethod, providerAccountProviders, providerLoginMethodOptions, ProviderLoginSession,
+  copyWording, providerLoginMenuText, providerLoginVaultEntries, providerLoginVaultOrigin, providerAccountFailure, kernelSupportsProviderLoginMethod, providerAccountProviders, providerLoginMethodOptions, providerPreferredLoginMethod, ProviderLoginSession,
 } from "@chariox/terminal-domain/provider-accounts"
 import { accountTopAgentsView, accountUsageReadingView } from "@chariox/terminal-domain/dist/usage-consumption-view.js"
 import { ProviderAccountsModel } from "@chariox/terminal-domain/dist/provider-accounts/model.js"
@@ -240,6 +240,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
           kind: "login",
           account,
           method,
+          preferredMethod: providerPreferredLoginMethod(model.state.get().providers, account.provider),
           askMethod: false,
           initialLogin: login,
           begin: next => {
@@ -323,7 +324,8 @@ const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, on
   const [busy, setBusy] = useState(false)
   const supported = supportedProviders.some(entry => entry.id === provider)
   const options = supported ? supportedProviders : [...supportedProviders, ...providerAccountProviders().filter(entry => entry.id === provider)]
-  const methods = providerLoginMethodOptions(provider)
+  const accounts = useStore(model.state).providers
+  const methods = providerLoginMethodOptions(provider, providerPreferredLoginMethod(accounts, provider))
   const chosen = methods.find(entry => entry.value === method) ?? methods[0]!
   const canSubmit = connected && supported && Boolean(label.trim()) && !busy
   const submit = (event: FormEvent) => {

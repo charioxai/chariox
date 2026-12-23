@@ -33,6 +33,11 @@ export function providerAccountGroups(kernelId: KernelId, profiles: readonly Pro
   return [...groups].map(([provider, accounts]) => ({ provider, accounts }))
 }
 
+/** The sign-in method the machine wants offered first for a new account of this provider: the one its listed accounts name. */
+export function providerPreferredLoginMethod(groups: readonly ProviderAccountsGroup[], provider: string): string | null {
+  return groups.find(group => group.provider === provider)?.accounts.find(account => account.preferredLoginMethod)?.preferredLoginMethod ?? null
+}
+
 function providerAccountPlan(profile: ProviderAccountProfile): string | null {
   const reported = profile.plan?.trim()
   if (reported) return reported
