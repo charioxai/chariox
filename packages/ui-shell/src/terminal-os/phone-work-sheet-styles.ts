@@ -18,10 +18,12 @@ export const phoneWorkSheetStyles = `
     inset: 0; padding: 0; display: block; backdrop-filter: none; animation: none;
     z-index: calc(var(--z-toast) * 7 + var(--z-sidebar) + var(--phone-sheet-level, 1));
   }
+  /* The line has the same width on all four sides, or Chromium draws every picture of the rounded sheet in up to three extra passes. Only the top
+   * is seen: the sides stand just outside the screen and the bottom has no color. */
   .terminal-os .shell .shell-overlay > [data-phone-sheet], .terminal-os .shell :is(.provider-menu,.session-flyout-panel)[data-phone-sheet] {
-    position: fixed; inset: var(--phone-sheet-top, 0px) 0 auto !important; z-index: calc(var(--z-toast) * 7 + var(--z-sidebar) + var(--phone-sheet-level, 1));
-    box-sizing: border-box; display: block; width: 100% !important; height: var(--phone-sheet-height, calc(100dvh - var(--phone-status-height, 0px)));
-    max-width: none; max-height: var(--phone-sheet-height, calc(100dvh - var(--phone-status-height, 0px))) !important; margin: 0; border: 0; border-top: var(--rule); border-radius: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) 0 0;
+    position: fixed; inset: var(--phone-sheet-top, 0px) calc(var(--px) * -1) auto !important; z-index: calc(var(--z-toast) * 7 + var(--z-sidebar) + var(--phone-sheet-level, 1));
+    box-sizing: border-box; display: block; width: calc(100% + var(--px) * 2) !important; height: var(--phone-sheet-height, calc(100dvh - var(--phone-status-height, 0px)));
+    max-width: none; max-height: var(--phone-sheet-height, calc(100dvh - var(--phone-status-height, 0px))) !important; margin: 0; border: var(--rule); border-bottom-color: transparent !important; border-radius: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) 0 0;
     background: var(--panel); color: var(--ink); overflow: auto; overscroll-behavior: contain; box-shadow: none !important;
     padding: env(safe-area-inset-top) max(0.625rem,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.625rem,env(safe-area-inset-left));
     transform: translateZ(0); contain: layout style paint;

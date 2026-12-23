@@ -113,3 +113,17 @@ test("row 1394: a sheet its owner only hides moves out too, and comes back whole
     leaveMoving(layer); await Promise.resolve(); clean()
   } finally { window.matchMedia = before; host.remove() }
 })
+
+test("row 1394: the line of a rounded phone sheet has the same width on every side, or each of its pictures needs extra drawing passes", () => {
+  const page = document.createElement("div"); page.className = "terminal-os"
+  page.innerHTML = '<div class="shell"><div class="shell-overlay"><div class="overview-sheet" data-phone-sheet></div><div class="short-sheet" data-phone-sheet></div></div><div class="provider-menu" role="menu" data-phone-sheet></div><div class="session-flyout-panel" data-phone-sheet></div></div>'
+  document.body.append(page)
+  try {
+    for (const sheet of page.querySelectorAll("[data-phone-sheet]")) {
+      assert.deepEqual(declared(phoneWorkSheetStyles, sheet, "border"), ["var(--rule)"], sheet.className)
+      for (const side of ["border-top", "border-bottom", "border-inline", "border-left", "border-right", "border-width"]) assert.deepEqual(declared(phoneWorkSheetStyles, sheet, side), [], `${sheet.className} ${side}`)
+      assert.deepEqual(declared(phoneWorkSheetStyles, sheet, "border-bottom-color"), ["transparent !important"])
+      assert.deepEqual(declared(phoneWorkSheetStyles, sheet, "width"), ["calc(100% + var(--px) * 2) !important"], "the side lines stand outside the screen")
+    }
+  } finally { page.remove() }
+})
