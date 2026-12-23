@@ -272,9 +272,9 @@ fn pidfd_open(pid: i32) -> std::io::Result<std::os::fd::OwnedFd> {
 fn still_member(root: u32, pid: u32, started: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read(format!("/proc/{pid}/stat"))
+        read_proc_stat(pid)
             .ok()
-            .and_then(|stat| linux_identity(&String::from_utf8_lossy(&stat)))
+            .and_then(|stat| linux_identity(&stat))
             .is_some_and(|process| process.group == root && process.started == started)
     }
     #[cfg(not(target_os = "linux"))]
@@ -384,7 +384,14 @@ fn proc_pids() -> Option<BTreeSet<u32>> {
 
 #[cfg(target_os = "linux")]
 fn read_proc_stat(pid: u32) -> std::io::Result<String> {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+    read_stat_file(std::path::Path::new(&format!("/proc/{pid}/stat")))
+}
+
+/// A process name may hold bytes that are not UTF-8. It is not used here, and it must not make the
+/// scan fail: one such process anywhere on the machine would leave every group unsignaled.
+#[cfg(target_os = "linux")]
+fn read_stat_file(path: &std::path::Path) -> std::io::Result<String> {
+    std::fs::read(path).map(|stat| String::from_utf8_lossy(&stat).into_owned())
 }
 
 /// Members of group `root` among `pids`. A process that exits while it is read
@@ -661,6 +668,19 @@ mod tests {
             .is_none(),
             "an unreadable member still fails closed"
         );
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_scan_reads_past_a_process_name_that_is_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("stat");
+        let mut stat = b"43 (a) \xff) S 42 42 42".to_vec();
+        stat.extend(b" 0".repeat(15));
+        stat.extend(b" 7 0");
+        std::fs::write(&file, stat).unwrap();
+        let members = linux_members(42, [43].into_iter(), |_| read_stat_file(&file)).unwrap();
+        assert_eq!(members[&43].parent, 42);
+        assert_eq!(members[&43].started, "7");
     }
     #[test]
     #[cfg(target_os = "linux")]
