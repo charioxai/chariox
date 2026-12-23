@@ -16,7 +16,7 @@ ROOT = "/tmp/chariox-browser-lifecycle-1001"
 UPLOAD_ROOT = "/tmp/chariox-browser-uploads-1001"
 LIMIT = 2 * 1024 * 1024
 ANSWER_SECONDS = 10
-NEXT_STEP = "Nothing was changed. Start the slice again; if this repeats, restart Docker."
+NEXT_STEP = "Start the slice again; if this repeats, restart Docker."
 
 
 def timestamp(value):
@@ -195,7 +195,7 @@ def archive_stat(docker, container_id, location, directory):
     if status == "404":
         return None
     if status != "200":
-        raise RuntimeError(f"Docker answered {status} instead of saying whether the browser left records in the stopped slice. {NEXT_STEP}")
+        raise RuntimeError(f"Docker answered {status} instead of saying whether the browser left records in the stopped slice. Nothing was changed. {NEXT_STEP}")
     values = [line.partition(":")[2].strip() for line in lines[1:] if line.lower().startswith("x-docker-container-path-stat:")]
     if len(values) != 1:
         raise RuntimeError("exact Docker archive stat required")

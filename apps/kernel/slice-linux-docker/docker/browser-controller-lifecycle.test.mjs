@@ -25,6 +25,6 @@ test("host restart reconciliation requires exact stopped generation and safe rec
   });
   assert.ifError(result.error);
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-  assert.match(result.stderr, /Ran 17 tests/);
+  assert.match(result.stderr, /Ran 21 tests/);
   assert.match(result.stderr, /\bOK\b/);
 });
