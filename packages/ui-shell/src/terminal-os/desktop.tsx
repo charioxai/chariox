@@ -21,7 +21,7 @@ import { prewarmHiddenPhoneFeature, useFastTouchTap } from "./use-fast-touch-tap
 import { preloadPhoneFeatureChunk } from "./programs/program-windows-chunk.js"
 import { useWindowSwap } from "./use-window-swap.js"
 import { useTabDrag, type TabDragActions } from "./use-tab-drag.js"
-import { windowIcon } from "./window-title.js"
+import { WindowIcon } from "./window-icon.js"
 import { isPoppedOutFrame } from "./popout-queue.js"
 import { WindowView, type WindowActions } from "./window-view.js"
 
@@ -258,7 +258,7 @@ export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps,
       </div>
       {tabDrag.drag ? createPortal(
         <div className="window-tab tab-drag-ghost" aria-hidden="true" data-tab-drag-ghost style={{ transform: `translate(${tabDrag.drag.x + 8}px, ${tabDrag.drag.y + 8}px)` }}>
-          <span className="window-tab-main"><span className="window-tab-icon"><Icon name={windowIcon(tabDrag.drag.tab)} /></span><span className="window-tab-label">{String(tabDrag.drag.tab.title ?? tabDrag.drag.tab.id)}</span></span>
+          <span className="window-tab-main"><span className="window-tab-icon"><WindowIcon tab={tabDrag.drag.tab} /></span><span className="window-tab-label">{String(tabDrag.drag.tab.title ?? tabDrag.drag.tab.id)}</span></span>
         </div>,
         area.current?.closest(".shell") ?? document.body,
       ) : null}

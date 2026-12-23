@@ -163,6 +163,11 @@ export const prototypeStyles = `
 .terminal-os .window-tab-main { display: flex; min-width: 18px; height: 100%; align-items: center; flex: 1 1 auto; gap: 2px; padding: 0 2px; overflow: hidden; border: 0; background: transparent; color: inherit; cursor: pointer; }
 .terminal-os .window-tab-icon { display: grid; width: 14px; height: 16px; flex: 0 0 14px; place-items: center; border-radius: 4px; background: var(--accent-soft); color: var(--accent); }
 .terminal-os .window-tab-icon .icon { width: 10px; height: 10px; }
+/* An App's own icon is a whole picture: it fills the badge and needs no tint behind it. */
+.terminal-os .window-app-icon { border-radius: 22%; object-fit: contain; }
+.terminal-os :is(.window-tab-icon, .window-kind):has(> .window-app-icon) { background: none; }
+.terminal-os .window-tab-icon > .window-app-icon { width: 14px; height: 14px; }
+.terminal-os .window-kind > .window-app-icon { width: 19px; height: 19px; }
 .terminal-os .window-tab-label { min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .window-tab-action { display: grid; width: 24px; height: 24px; flex: 0 0 24px; padding: 0; place-items: center; border: 0; border-radius: 5px; background: transparent; color: inherit; cursor: pointer; }
 .terminal-os .window-tab-action:hover, .terminal-os .window-tab-action.active { background: var(--surface-selected); color: var(--ink); }

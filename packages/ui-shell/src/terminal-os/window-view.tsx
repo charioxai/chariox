@@ -13,7 +13,8 @@ import { usePanelResize } from "./use-panel-resize.js"
 import { Icon } from "./icon.js"
 import { TabArrangementPopover } from "./lazy-surfaces.js"
 import type { TabDragView } from "./use-tab-drag.js"
-import { windowIcon, windowTitle } from "./window-title.js"
+import { WindowIcon } from "./window-icon.js"
+import { windowTitle } from "./window-title.js"
 import { AgentDot } from "./agent-dot.js"
 import { markWindowScrollTracked, rememberWindowScrollOffset } from "./window-scroll-memory.js"
 
@@ -234,7 +235,7 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
           <div role="group" className={`window-tabs${receiving ? " tab-preview-strip" : ""}`} aria-label="Window tabs">
             {entries.map(entry => entry === "placeholder"
               ? <div key="placeholder" className="window-tab tab-drop-placeholder" data-tab-placeholder>
-                <span className="window-tab-main"><span className="window-tab-icon"><Icon name={windowIcon(dragged!)} /></span><span className="window-tab-label">{String(dragged!.title ?? dragged!.id)}</span></span>
+                <span className="window-tab-main"><span className="window-tab-icon"><WindowIcon tab={dragged!} /></span><span className="window-tab-label">{String(dragged!.title ?? dragged!.id)}</span></span>
               </div>
               : (() => {
                 const title = String(entry.title ?? entry.id)
@@ -247,7 +248,7 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
                       <button type="button" className="window-tab-main" data-action="select-tab" data-tab-id={entry.id} aria-current={entry.id === active.id ? "true" : undefined} aria-label={tabLabel(entry)} data-tooltip={tabLabel(entry)} data-tooltip-overflow=".window-tab-label"
                         onPointerDown={event => tabDrag.begin(frame.id, entry.id, event)}
                         onClick={() => { if (!tabDrag.consumeClick(entry.id)) actions.selectTab(frame.id, entry.id) }}>
-                        <span className="window-tab-icon"><Icon name={windowIcon(entry)} /></span>
+                        <span className="window-tab-icon"><WindowIcon tab={entry} /></span>
                         <span className="window-tab-label">{title}</span>
                         {entry.id !== active.id && status ? <AgentDot status={status} role="img" aria-hidden={false} aria-label={status === "waiting" ? "Waiting" : "Unread reply"} data-tab-unread={status === "unread" ? "" : undefined} data-tab-waiting={status === "waiting" ? "" : undefined} /> : null}
                       </button>
@@ -262,7 +263,7 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
           const audio = tabAudio?.(active) ?? null
           return (
             <div className="window-single-title" data-window-audio={audio?.playing ? "playing" : undefined}>
-              <span className="window-kind"><Icon name={windowIcon(active)} /></span>
+              <span className="window-kind"><WindowIcon tab={active} /></span>
               <div className="window-title" data-tooltip={windowTitle(frame)} data-tooltip-overflow="strong"><strong>{windowTitle(frame)}</strong></div>
               {audio?.playing ? <button type="button" className="window-tab-action window-tab-audio" data-action="mute-window-audio" aria-label={`Mute audio in ${windowTitle(frame)}`} data-tooltip="Mute audio" onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); audio.mute() }}><Icon name="speaker" /></button> : null}
             </div>

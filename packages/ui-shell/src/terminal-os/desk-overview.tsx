@@ -15,7 +15,8 @@ import { useWindowPreviews } from "./use-window-previews.js"
 import { Overlay } from "./overlay.js"
 import { overviewStyles } from "./overview-styles.js"
 import { installOverviewStyles } from "./shell-sheets.js"
-import { windowIcon, windowTitle } from "./window-title.js"
+import { WindowIcon } from "./window-icon.js"
+import { windowTitle } from "./window-title.js"
 import { useMenuKeys } from "./use-choice-menu.js"
 
 installOverviewStyles(overviewStyles)
@@ -114,7 +115,7 @@ const DeskPicture = memo(function DeskPicture({ desk }: { readonly desk: Desk })
         const frame = frames.get(id)
         return frame ? [(
           <span key={id} className="desk-preview-window" data-focused={desk.focusedWindowId === id} style={{ left: `${rect.x * 100}%`, top: `${rect.y * 100}%`, width: `${rect.w * 100}%`, height: `${rect.h * 100}%`, zIndex: z }}>
-            <header><Icon name={windowIcon(activeTabForFrame(frame))} /><strong>{windowTitle(frame)}</strong></header>
+            <header><WindowIcon tab={activeTabForFrame(frame)} /><strong>{windowTitle(frame)}</strong></header>
             <span className="desk-preview-window-body"><div data-preview-window={frame.id} inert /></span>
           </span>
         )] : []

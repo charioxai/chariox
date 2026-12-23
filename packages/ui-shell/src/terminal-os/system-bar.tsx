@@ -19,7 +19,8 @@ import { MachineChip } from "./machine-chip.js"
 
 import { Icon } from "./icon.js"
 import { ActionControl } from "./action-control.js"
-import { windowIcon, windowTitle } from "./window-title.js"
+import { WindowIcon } from "./window-icon.js"
+import { windowTitle } from "./window-title.js"
 
 type OpenRoomActivities = Readonly<Record<string, string | null>>
 const EMPTY_ACTIVITIES: OpenRoomActivities = {}
@@ -160,7 +161,7 @@ export const SystemBar = memo(function SystemBar({ clock, status, isPoppedOut = 
               <div key={frame.id} className={`system-window-reference${focused ? " active" : ""}${poppedOut ? " popped-out" : frame.minimized ? " minimized" : ""}${audio?.playing ? " playing-audio" : ""}`} data-has-reveal="true" data-window-audio={audio?.playing ? "playing" : undefined}>
                 <ActionControl action="window.focus"><button type="button" className="system-window-reveal" data-action="reveal-window" data-reveal-window={frame.id} data-tooltip={poppedOut ? `${title}, open in browser tab` : title} data-tooltip-overflow="span" data-tooltip-icon-only data-tooltip-placement="bottom"
                   aria-label={`${poppedOut ? `${title}, open in browser tab` : frame.minimized ? `${title}, minimized` : title}${activity && activity !== "idle" ? `, ${activity.replace("-", " ")}` : ""}${audio?.playing ? ", playing audio" : ""}`} aria-current={focused ? "true" : undefined} onClick={() => reveal(frame)}>
-                  <Icon name={windowIcon(tab)} />
+                  <WindowIcon tab={tab} />
                   <span className="system-window-label">{title}</span>
                   {poppedOut ? <Icon name="popout" className="window-reference-popout" /> : null}
                 </button></ActionControl>
@@ -183,7 +184,7 @@ export const SystemBar = memo(function SystemBar({ clock, status, isPoppedOut = 
                 return (
                   <div key={frame.id} className={`provider-account window-menu-reference${focused ? " active" : ""}`}>
                     <ActionControl action="window.focus"><button type="button" role="menuitem" className="window-menu-reveal" data-reveal-window={frame.id} aria-label={`${poppedOut ? `${title}, open in browser tab` : frame.minimized ? `${title}, minimized` : title}${activity && activity !== "idle" ? `, ${activity.replace("-", " ")}` : ""}`} onClick={() => reveal(frame)}>
-                      <span className="provider-account-copy window-menu-copy"><Icon name={windowIcon(tab)} /><span className="provider-account-name">{title}</span></span>
+                      <span className="provider-account-copy window-menu-copy"><WindowIcon tab={tab} /><span className="provider-account-name">{title}</span></span>
                       <span className="provider-account-usage">{poppedOut ? "Browser tab" : focused ? "Focused" : frame.minimized ? "Minimized" : "Open"}</span>
                     </button></ActionControl>
                     <ActionControl action="window.close"><button type="button" role="menuitem" className="system-window-close" data-action="close-system-window" data-close-window={frame.id} aria-label={`Close ${title} window`} onClick={() => close(frame)}><Icon name="close" /></button></ActionControl>
