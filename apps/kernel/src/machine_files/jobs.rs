@@ -682,10 +682,19 @@ impl Run {
             .await;
         match &outcome {
             // A link that stayed down leaves the staged files, so the same transfer continues.
-            Err(reason) if reason.contains("stayed unreachable") => {}
+            Err(reason) if link_stayed_down(reason) => {}
             Err(_) => {
                 let stage = stage.clone();
-                let _ = tokio::task::spawn_blocking(move || stage.cleanup()).await;
+                let cleaned = tokio::task::spawn_blocking(move || stage.cleanup())
+                    .await
+                    .unwrap_or_else(|error| Err(error.to_string()));
+                if let Err(error) = cleaned {
+                    crate::logging::warn_with_fields(
+                        "machine_files",
+                        "the staging folder of a failed transfer stayed on the disk",
+                        serde_json::json!({ "error": error }),
+                    );
+                }
             }
             Ok(()) => {}
         }
@@ -1089,7 +1098,15 @@ fn resolved(path: &Path) -> PathBuf {
     }
 }
 
-/// Copies every item, a few at a time. `copy` is handed the token that stops it.
+/// Whether a copy ended because the link stayed down, which the same transfer can continue.
+fn link_stayed_down(reason: &str) -> bool {
+    reason.contains("stayed unreachable")
+}
+
+/// Copies every item, a few at a time. `copy` is handed the token that stops it: when one item
+/// fails or the job is canceled, the others stop at their next slice, and this ends only after
+/// them. A write that is under way cannot be taken back; one that outlived the copy would put its
+/// file into a staging folder that is being removed.
 async fn copy_each<I, T, F, Fut>(
     cancel: &CancelToken,
     items: Vec<I>,
@@ -1099,15 +1116,40 @@ where
     F: Fn(I, CancelToken) -> Fut,
     Fut: std::future::Future<Output = Result<T, String>>,
 {
+    let (stop_all, stop) = CancelToken::new();
     let results = futures_util::stream::iter(items)
-        .map(|item| copy(item, cancel.clone()))
+        .take_while(|_| std::future::ready(!stop.is_raised()))
+        .map(|item| copy(item, stop.clone()))
         .buffer_unordered(FILES_IN_FLIGHT);
     tokio::pin!(results);
     let mut copied = Vec::new();
-    while let Some(result) = results.next().await {
-        copied.push(result?);
+    let mut failure = None;
+    loop {
+        let result = tokio::select! {
+            () = cancel.raised(), if !stop.is_raised() => {
+                let _ = stop_all.send(true);
+                continue;
+            }
+            result = results.next() => result,
+        };
+        match result {
+            Some(Ok(done)) => copied.push(done),
+            // The staged bytes stay for a later resume; stopping the others would remove theirs.
+            Some(Err(reason)) if failure.is_none() && link_stayed_down(&reason) => {
+                return Err(reason);
+            }
+            Some(Err(reason)) => {
+                let _ = stop_all.send(true);
+                failure.get_or_insert(reason);
+            }
+            None => break,
+        }
     }
-    Ok(copied)
+    match failure {
+        Some(reason) => Err(reason),
+        None if cancel.is_raised() => Err(CANCELED.to_owned()),
+        None => Ok(copied),
+    }
 }
 
 #[cfg(test)]
