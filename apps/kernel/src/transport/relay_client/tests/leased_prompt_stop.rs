@@ -1156,10 +1156,11 @@ async fn a_worker_without_the_stopped_turn(doubt: bool) {
     }
     sleep(Duration::from_secs(10)).await;
     assert_eq!(world.worker.lock().unwrap().submitted, [first.as_str()]);
+    // Asked while the message still waits: once it has ended, a sweep may settle the stop.
+    assert_eq!(world.owed_stops(), 1, "the stop is still owed");
     if doubt {
         world.nothing_is_open_within(Duration::from_secs(30)).await;
         assert_eq!(world.worker.lock().unwrap().submitted, [first.as_str()]);
-        assert_eq!(world.owed_stops(), 1, "the stop is still owed");
     } else {
         world.waiting_message_runs(&waiting).await;
         assert_eq!(world.worker.lock().unwrap().submitted, [first, waiting]);
