@@ -2242,6 +2242,8 @@ export class Mirror2 {
     if (['click', 'move', 'focus', 'scroll', 'blur', 'set'].includes(action.kind) && !validId(action.node_id) || action.kind === 'selection' && (!validId(action.anchor_id) || !validId(action.focus_id))) throw new Error('MP-11: invalid mirror input');
     if (action.kind === 'move' && (!Number.isFinite(action.x) || !Number.isFinite(action.y)) || action.kind === 'click' && action.button !== undefined && !['middle', 'right'].includes(action.button)) throw new Error('MP-11: invalid mirror input');
     if (action.kind === 'text' && (typeof action.text !== 'string' || action.text.length > 16384 || action.node_id !== undefined && !validId(action.node_id))) throw new Error('MP-11: invalid mirror input');
+    if (action.kind === 'click' && action.button !== 'right' || action.kind === 'key' && action.key === 'Enter')
+      for (const display of this.host.displays?.values?.() ?? []) if (display.tab_id === tab.tab_id && display.observed_by === scope) display.armForInput?.();
     // A click target whose semantic attributes or node identity changed after the viewer's view is
     // refused (re-sync); cosmetic hover/tooltip churn is excluded because live point() + hitCheck()
     // still fence visibility, geometry, and occlusion. Scroll, focus, range, and control state refuse
