@@ -1,7 +1,25 @@
 //! Fixture-owned lease projection gate; dropping the handle resumes normal pumping.
 
 use super::RemoteLeaseRuntime;
+use crate::app::DaemonApp;
+use std::cell::RefCell;
 use std::sync::Arc;
+
+thread_local! {
+    static MEANWHILE: RefCell<Option<Box<dyn FnOnce(&mut DaemonApp)>>> = const { RefCell::new(None) };
+}
+
+/// What the worker does while this thread's next drain is between reading the turn's end and
+/// reading its output: neither read holds the other's writer back.
+pub(super) fn meanwhile(worker: impl FnOnce(&mut DaemonApp) + 'static) {
+    MEANWHILE.set(Some(Box::new(worker)));
+}
+
+pub(super) fn between_reads(app: &mut DaemonApp) {
+    if let Some(worker) = MEANWHILE.take() {
+        worker(app);
+    }
+}
 
 impl RemoteLeaseRuntime<'_> {
     pub(crate) fn hold_leased_runtime_projection_for_test(

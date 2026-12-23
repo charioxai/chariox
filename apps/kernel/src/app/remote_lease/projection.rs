@@ -348,6 +348,8 @@ impl<'a> RemoteLeaseRuntime<'a> {
             })
             .map(|record| record.message)
             .collect::<Vec<_>>();
+        #[cfg(test)]
+        test_pause::between_reads(self.app);
         let workflow_backing_prompt_id = self
             .app
             .leased_workflow_turns
@@ -3872,6 +3874,73 @@ mod explicit_completion_tests {
                 "a second drain must not settle the turn twice"
             );
         }
+    }
+
+    #[test]
+    fn row_1850_an_answer_reaches_home_before_the_end_of_its_turn() {
+        let (mut app, leased) = super::history_tests::worker_lease();
+        let (run, outcome) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt(&leased.id, "answer fast", Vec::new())
+            .unwrap();
+        let PromptSubmissionOutcome::Started { prompt } = outcome else {
+            panic!("the worker should start the prompt");
+        };
+        correlate_home_prompt(&mut app, &leased, &run, "home-turn");
+        // The turn answers and ends while the home's request is being served.
+        let (worker, worker_run) = (leased.clone(), run.clone());
+        test_pause::meanwhile(move |app| {
+            app.terminal_mut().fan_out_output(
+                &worker.backing_session_id,
+                &worker_run,
+                Some(&worker.backing_agent_id),
+                TerminalOutputKind::ProviderOutput,
+                None,
+                vec![worker.backing_attachment_id.clone()],
+                b"the answer",
+            );
+            app.prompt_owner_complete_active_prompt_only(
+                &worker.backing_session_id,
+                &worker.backing_agent_id,
+            )
+            .unwrap();
+            app.completed_git_turn_snapshot_store()
+                .record_prompt_settlement(
+                    &worker.backing_session_id,
+                    &worker.backing_agent_id,
+                    &worker_run,
+                    &prompt,
+                    crate::session::unix_epoch_ms(),
+                    Some(prompt.created_at_ms()),
+                    crate::git_observer::CompletedTurnSettlementStatus::Completed,
+                );
+        });
+        let mut answer = Vec::new();
+        for _ in 0..3 {
+            let Some((
+                _,
+                RelayPeerEvent::LeasedRuntimeProjection {
+                    output_chunks,
+                    completions,
+                    ..
+                },
+            )) = RemoteLeaseRuntime::new(&mut app)
+                .drain_leased_runtime_projection(&leased.id, &run, false)
+                .unwrap()
+            else {
+                continue;
+            };
+            answer.extend(output_chunks.into_iter().flat_map(|chunk| chunk.bytes));
+            if let Some(completion) = completions.first() {
+                assert_eq!(completion.home_prompt_id.as_deref(), Some("home-turn"));
+                assert_eq!(
+                    String::from_utf8_lossy(&answer),
+                    "the answer",
+                    "what comes after the end of a turn lands in the next one"
+                );
+                return;
+            }
+        }
+        panic!("the end of the turn must reach home");
     }
 
     #[test]
