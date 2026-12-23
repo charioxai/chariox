@@ -56,6 +56,7 @@ const fixedReasons=new Map([
  ['browser window geometry unavailable; refresh the browser view and resize again','browser_resize_geometry_unavailable'],
  ['MP-08: region video needs the browser\'s own display','region_video_no_display'],
  ['MP-08: region video portable encoder unavailable','region_video_no_display'],
+ ['MP-08: region video encoder not ready','region_video_not_ready'],
  ['MP-08: tab video needs H.264, which is off on this machine','tab_video_h264_off'],
  ['MP-11: native keys held; release desktop input first','native_keys_held'],
  ['MP-08: physical key channel unavailable (Pillow missing)','native_keyboard_pillow_missing'],

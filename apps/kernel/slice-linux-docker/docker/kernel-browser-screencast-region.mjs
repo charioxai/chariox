@@ -39,10 +39,10 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
  const pickBrowserEncoder=async()=>{
   if(!host.browser?.resolvePageTarget||!tab.target_id)return null;
   const candidate=new BrowserEncoder(host.browser,tab.target_id,null,{preferSoftware:process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1'});
-  try{
-   if(await candidate.probe(codec))return candidate;
-  }catch{}
+  if(await candidate.probe(codec))return candidate;
   await candidate.close().catch(()=>{});
+  // Row 1742: only a real "no" may tell the viewer to stop asking for this document; no answer is asked again.
+  if(candidate.probeUnanswered)throw Error('MP-08: region video encoder not ready');
   return null;
  };
  try{
