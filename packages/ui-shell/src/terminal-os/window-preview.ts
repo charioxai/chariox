@@ -10,6 +10,8 @@ const mayHaveScrollOffset = (el: Element) =>
   el.namespaceURI === "http://www.w3.org/1999/xhtml" &&
   !nonScrollableTag.test(el.localName) &&
   (el.childElementCount > 0 || el.localName === "textarea" || el.localName === "pre")
+/** What a window holds but does not show: a hidden part, a closed dialog, an agent's pane beside the ones in view. */
+const notShown = "[hidden], dialog:not([open]), [data-out-of-view]"
 /** Copy only the presented DOM and media. The kernel's admitted mirror remains the sole browser viewer. */
 export function windowPreview(source: HTMLElement, surface: HTMLElement, options?: { readonly onRefresh?: () => void }) {
   const view = source.ownerDocument.defaultView!
@@ -78,10 +80,18 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
   source.addEventListener("input", onFormEvent, formEventOptions)
   source.addEventListener("change", onFormEvent, formEventOptions)
   const loaded = () => refresh(true)
-  const isOmittedPreviewNode = (node: Node): boolean => {
-    if (node === source || node.nodeType !== 1) return false
-    const el = node as Element
-    return el.hasAttribute("hidden") || (el.localName === "dialog" && !el.hasAttribute("open"))
+  const isOmittedPreviewNode = (node: Node): boolean => node !== source && node.nodeType === 1 && (node as Element).matches(notShown)
+  /** Copies the source without what it does not show: in one piece, except along the way to each part that is left out. */
+  const copyShown = (doc: Document): HTMLElement => {
+    const ways = new Set<Node>()
+    for (const part of source.querySelectorAll(notShown)) for (let above = part.parentNode; above && !ways.has(above); above = above.parentNode) { ways.add(above); if (above === source) break }
+    const copyOf = (original: Node): Node => {
+      if (!ways.has(original)) return doc.importNode(original, true)
+      const copy = doc.importNode(original, false)
+      for (const child of original.childNodes) if (!isOmittedPreviewNode(child)) copy.appendChild(copyOf(child))
+      return copy
+    }
+    return copyOf(source) as HTMLElement
   }
   const children = (original: Node, copy: Node, seen: Set<Node>, deferredFrames?: Array<readonly [HTMLIFrameElement, HTMLIFrameElement]>) => {
     let next = copy.firstChild
@@ -159,12 +169,11 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
         children(element.shadowRoot, shadow, seen, deferredFrames)
       }
     }
-    let origChild = original.firstChild
     let copyChild = copy.firstChild
-    while (origChild && copyChild) {
-      registerClonedTree(origChild, copyChild, seen, deferredFrames)
-      origChild = origChild.nextSibling
-      copyChild = copyChild.nextSibling
+    for (const child of original.childNodes) {
+      if (isOmittedPreviewNode(child)) continue
+      registerClonedTree(child, copyChild!, seen, deferredFrames)
+      copyChild = copyChild!.nextSibling
     }
   }
   const syncFrame = (frame: HTMLIFrameElement, target: HTMLIFrameElement, seen: Set<Node>) => {
@@ -272,10 +281,8 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
     let body = nodes.get(source) as HTMLElement | undefined
     const needsAttach = !body || surface.firstChild !== body
     const deferredFrames = needsAttach ? [] as Array<readonly [HTMLIFrameElement, HTMLIFrameElement]> : undefined
-    if (!body && source.querySelector("[hidden], dialog:not([open])") === null) {
-      // Single native deep clone keeps initial switcher hydration off the JS node-by-node insertBefore path
-      // when there are no hidden subtrees or closed dialogs to prune.
-      body = surface.ownerDocument.importNode(source, true) as HTMLElement
+    if (!body) {
+      body = copyShown(surface.ownerDocument)
       registerClonedTree(source, body, seen, deferredFrames!)
     } else {
       body = sync(source, surface.ownerDocument, seen) as HTMLElement
