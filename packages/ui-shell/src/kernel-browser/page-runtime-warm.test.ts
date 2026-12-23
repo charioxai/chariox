@@ -5,6 +5,7 @@ import { startBrowserPage } from "./page-runtime.js"
 import { pageHoldsScreen } from "./screen-wake.js"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { Watched } from "./watched.js"
+import { setPageScreenBlanked } from "../terminal-os/page-screen-blank.js"
 
 function makeWatched(initial: boolean): Watched & { set(next: boolean): void } {
   let current = initial
@@ -262,4 +263,46 @@ test("row 1524: only a video that moves in the shown page holds the screen, neve
   assert.equal(moving, true)
   await page.close()
   assert.equal(moving, false, "a page that ends holds nothing")
+})
+
+test("row 1826: music goes on while the screen is dark: a page that plays keeps its stream until it has stopped", async t => {
+  t.after(() => setPageScreenBlanked(false))
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)) }
+  const minute = async () => { t.mock.timers.tick(60_000); await settle() }
+  const open = async (dark: boolean) => {
+    const watched = makeWatched(true), { container, canvas } = makeFakeDom()
+    let packet!: (packet: unknown) => void, released = 0
+    const page = startBrowserPage({
+      client: { localDaemonProtocolVersion: 1100, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+      binding: { tab_id: "t-bg", generation: 1, device_scale_factor: 1 },
+      container, canvas, watched, onMode() {}, onError() {}, onMirror() {},
+    }, {
+      mirror: async () => { throw Error("v1 unused") },
+      mirror2: async (_client, _container, _binding, callbacks) => {
+        packet = (callbacks as { packet: typeof packet }).packet
+        return { renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" }, close: async () => { released++ }, input: async () => {}, synchronize: async () => {}, wake() {}, rest() {} } as never
+      },
+      display: async () => { throw Error("unused") },
+      preloadDisplay: () => {},
+    })
+    t.after(() => page.close())
+    await settle()
+    packet({ ...completePacket, media_playing: true })
+    await settle()
+    setPageScreenBlanked(dark)
+    watched.set(false)
+    return { says: (media_playing: boolean) => packet({ ...completePacket, sequence: 2, media_playing }), released: () => released }
+  }
+
+  const music = await open(true)
+  for (let i = 0; i < 5; i++) await minute()
+  assert.equal(music.released(), 0, "five minutes in the dark")
+  music.says(false)
+  await minute()
+  assert.equal(music.released(), 1, "it has stopped: released like any hidden page")
+
+  const hidden = await open(false)
+  await minute()
+  assert.equal(hidden.released(), 1, "a page hidden with the screen on is released as before")
 })

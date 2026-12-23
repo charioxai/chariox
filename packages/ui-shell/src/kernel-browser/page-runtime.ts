@@ -8,6 +8,7 @@ import { browserInputRefused, browserVideoInterrupted, browserViewInterrupted } 
 import { type BrowserViewport } from "./input.js"
 import { browserReadCadence } from "./read-cadence.js"
 import { watchElement, type Watched } from "./watched.js"
+import { pageScreenIsBlanked } from "../terminal-os/page-screen-blank.js"
 import { attachBrowserMirror } from "../kernel/browser-mirror.js"
 import { attachBrowserMirror2, type Mirror2Packet } from "../kernel/browser-mirror2.js"
 import { Mirror2Retention } from "../kernel/browser-mirror2-retention.js"
@@ -206,17 +207,21 @@ export function startBrowserPage(options: {
   // subscribed again (one snapshot, the painted frame held meanwhile) when it is seen. The display streams follow `watched` themselves.
   // A short hide (a tab switch and back) keeps the subscription: only a hide that outlasts the grace releases it.
   let hideTimer:ReturnType<typeof setTimeout>|undefined
+  // Row 1826: the machine pauses the sound of a page nobody watches. On a dark screen the person still listens: a page
+  // that plays keeps its stream (its pictures rest already), and gives it back once it has stopped playing.
+  let mediaPlaying=false
+  const releaseAfterGrace=()=>{hideTimer=setTimeout(()=>{hideTimer=undefined;if(mediaPlaying&&pageScreenIsBlanked())releaseAfterGrace();else restartMirror?.(UNWATCHED)},options.hideGraceMs??60_000)}
   let resizedAt=-Infinity,resizeRetries=0,resizeApplied=false
   const unwatch=watched.subscribe(value=>{
     clearTimeout(hideTimer);hideTimer=undefined
     if(value){restoreChromeFocus(true);mirror2?.wake?.()}
-    if(!value)hideTimer=setTimeout(()=>{hideTimer=undefined;restartMirror?.(UNWATCHED)},options.hideGraceMs??60_000)
+    if(!value)releaseAfterGrace()
     // Row 486: a hidden page keeps one long poll; a flush ends the others now (the kernel admits 64 pending replies for all viewers).
     if(!value)void mirror2?.synchronize?.().catch(()=>{})
   })
   // Row 486: a page warmed while hidden (prefetch) never sees a hide: its grace starts now, so a hovered Tab that is not
   // shown gives its stream back like any hidden one and keeps its painted page.
-  if(options.prefetch&&!watched.value)hideTimer=setTimeout(()=>{hideTimer=undefined;restartMirror?.(UNWATCHED)},options.hideGraceMs??60_000)
+  if(options.prefetch&&!watched.value)releaseAfterGrace()
   const untilWatched=()=>new Promise<void>(resolve=>{
     if(watched.value||!active){resolve();return}
     const done=()=>{off();retryAbort.signal.removeEventListener("abort",done);resolve()}
@@ -502,7 +507,7 @@ export function startBrowserPage(options: {
           if(!active||!current)return
           if(!bgMode&&!packet.fallback)epoch={tab_id:packet.tab_id,generation:packet.generation,document_id:packet.document_id,subscription_id:packet.subscription_id,sequence:packet.sequence}
           if(packet.fallback){kernelFallback=true;if(!bgMode)mirrorSelection=undefined;settle(packet.fallback);return}
-          if(!bgMode&&typeof packet.media_playing==='boolean')options.onMediaPlaying?.(packet.media_playing)
+          if(!bgMode&&typeof packet.media_playing==='boolean'){mediaPlaying=packet.media_playing;options.onMediaPlaying?.(mediaPlaying)}
           present(packet)
         },presented:present},{preserveFrameOnFailure:true,retention,preattachedSubscription,liveCredits:()=>watched.value?Number.POSITIVE_INFINITY:1})
       own=attached
