@@ -1415,27 +1415,41 @@ fn row_1609_repro_30x_under_load() {
         atomic::{AtomicBool, Ordering},
         Arc,
     };
+    struct LoadWorkersGuard {
+        stop: Arc<AtomicBool>,
+        workers: Vec<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for LoadWorkersGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            for worker in self.workers.drain(..) {
+                let _ = worker.join();
+            }
+        }
+    }
+    let io_dir = Arc::new(crate::test_temp_dir::TestTempDir::new("row1609-load"));
     let stop = Arc::new(AtomicBool::new(false));
+    let mut load_guard = LoadWorkersGuard {
+        stop: Arc::clone(&stop),
+        workers: Vec::new(),
+    };
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let mut burners: Vec<_> = (0..(cpus * 6))
-        .map(|_| {
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                let mut acc: u64 = 1;
-                while !stop.load(Ordering::Relaxed) {
-                    acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    std::hint::black_box(acc);
-                }
-            })
-        })
-        .collect();
-    let io_dir = Arc::new(crate::test_temp_dir::TestTempDir::new("row1609-load"));
+    for _ in 0..(cpus * 6) {
+        let stop = Arc::clone(&stop);
+        load_guard.workers.push(std::thread::spawn(move || {
+            let mut acc: u64 = 1;
+            while !stop.load(Ordering::Relaxed) {
+                acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                std::hint::black_box(acc);
+            }
+        }));
+    }
     for worker in 0..2 {
         let stop = Arc::clone(&stop);
         let io_dir = Arc::clone(&io_dir);
-        burners.push(std::thread::spawn(move || {
+        load_guard.workers.push(std::thread::spawn(move || {
             let path = io_dir.path().join(format!("load-{worker}.bin"));
             let buf = vec![0x5au8; 64 * 1024];
             while !stop.load(Ordering::Relaxed) {
@@ -1538,10 +1552,7 @@ fn row_1609_repro_30x_under_load() {
             "ROW1609_GREEN iter={iter:02} status={status} elapsed_ms={elapsed_ms} state_after={state_after} eventually_running={eventually_running} note={note:?}"
         );
     }
-    stop.store(true, Ordering::Relaxed);
-    for b in burners {
-        let _ = b.join();
-    }
+    drop(load_guard);
     eprintln!(
         "ROW1609_GREEN SUMMARY: started={started_count} queued={queued_count} other={other_count}"
     );
