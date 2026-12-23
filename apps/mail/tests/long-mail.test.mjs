@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { MAX_QUOTED_BYTES, composeBodyWithSignatureAndQuote } from '../ui/components/utils.mjs';
+import { LINK_REPORTER_HASH } from '../../../packages/app-view-host/link-reporter.mjs';
 import { inChrome, startPackedMail } from './app-host.mjs';
 
 const PIECE = 10_000;
@@ -13,7 +14,7 @@ before(async () => { packed = await startPackedMail(); });
 after(() => packed?.stop());
 
 /** Mail's machine gives the email in pieces of 10,000 letters, 20 people and 20 files. */
-async function openLong(t, text, html = '', broken = null) {
+async function openLong(t, text, html = '', broken = null, linksListed = false) {
   const opened = await packed.open(t);
   await opened.page.evaluate(({ text: whole, html: page, people: all, files: allFiles, PIECE: size, broken: from }) => {
     window.broken = from;
@@ -35,6 +36,14 @@ async function openLong(t, text, html = '', broken = null) {
       };
     };
   }, { text, html, people, files, PIECE, broken });
+  // As in an older Chariox, whose page rules do not let the links in the email be pressed: Mail lists them below it.
+  if (linksListed) {
+    await opened.mail.evaluate((hash) => {
+      const rules = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+      if (!rules.content.includes(hash)) throw new Error('the page rules do not name the link reporter');
+      rules.content = rules.content.replace(hash, '');
+    }, LINK_REPORTER_HASH);
+  }
   await opened.mail.click('.msg-row');
   await opened.mail.locator('#reader-subject', { hasText: 'Your account' }).waitFor();
   return opened;
@@ -121,3 +130,52 @@ test('what does not fit a message is named in it', () => {
   assert.ok(JSON.stringify(quote(lines(30_000))).length < MAX_QUOTED_BYTES + 1024);
   assert.doesNotMatch(quote(lines(100)), /is longer/);
 });
+
+/** Every text of the message area with its contrast as a person sees it: all backgrounds behind it painted one over the other. */
+const contrasts = (mail) => mail.locator('.thread-msg-body-wrap').evaluate((area) => {
+  const brush = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
+  const paint = (colours) => {
+    brush.fillStyle = '#fff';
+    for (const colour of ['#fff', ...colours]) { brush.fillStyle = colour; brush.fillRect(0, 0, 1, 1); }
+    return [...brush.getImageData(0, 0, 1, 1).data].slice(0, 3);
+  };
+  const light = (rgb) => rgb.map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const seen = [];
+  const texts = document.createTreeWalker(area, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) {
+    const holder = texts.currentNode.parentElement;
+    if (!texts.currentNode.data.trim() || !holder.getClientRects().length) continue;
+    const behind = [];
+    for (let el = holder; el; el = el.parentElement) behind.unshift(getComputedStyle(el).backgroundColor);
+    const [a, b] = [light(paint(behind)), light(paint([...behind, getComputedStyle(holder).color]))].sort((x, y) => y - x);
+    seen.push({ text: texts.currentNode.data.trim().slice(0, 40), contrast: Math.round(((a + 0.05) / (b + 0.05)) * 10) / 10 });
+  }
+  return seen;
+});
+
+const manyLinks = Array.from({ length: 14 }, (_, i) => `<p><a href="https://shop.example.test/${i + 1}">Story ${i + 1}</a></p>`).join('');
+// The colours Chariox gives its Apps change with its look, so one of the two sets here is as wrong for the chosen background as it gets.
+for (const [theme, chosen, host] of [['dark', 'light', ['#f4efe6', '#c9c2b6', '#ff9d9d', '#1b1a18']], ['light', 'dark', ['#1f1b16', '#5c564d', '#a3261b', '#fffdf7']]]) {
+  for (const inChariox of [false, true]) {
+    test(`every text on a ${chosen} message background can be read in the ${theme} theme${inChariox ? ' with the colours of Chariox' : ''}`, inChrome, async (t) => {
+      for (const html of ['', manyLinks]) {
+        const { mail } = await openLong(t, 'See you at https://shop.example.test/noon.', html, 'toOffset', Boolean(html));
+        await saysWhy(mail);
+        await mail.evaluate(([base, colours]) => {
+          const root = document.documentElement;
+          root.dataset.theme = base;
+          if (!colours) return;
+          root.dataset.charioxTheme = base;
+          ['ink', 'muted', 'danger', 'panel'].forEach((name, i) => root.style.setProperty(`--chariox-${name}`, colours[i]));
+        }, [theme, inChariox ? host : null]);
+        await mail.locator('[data-reader-action="toggle-reader-theme"]').evaluate((item) => item.click());
+        await mail.locator(`.thread-msg-body-wrap.reader-${chosen}`).waitFor({ timeout: 5000 });
+        await mail.waitForTimeout(300);
+        const seen = await contrasts(mail);
+        const words = seen.map(({ text }) => text).join('\n');
+        for (const part of ['The rest of this email was not loaded', 'Show the whole email', ...(html ? ['Links:', 'Story 1 (', 'Show 2 more links'] : ['See you at', 'https://shop'])]) assert.ok(words.includes(part), `${part} is measured`);
+        assert.deepEqual(seen.filter(({ contrast }) => contrast < 4.5), []);
+      }
+    });
+  }
+}
