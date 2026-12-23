@@ -5,17 +5,17 @@
 // slot after its own rules (shell-sheets.ts), where they stood when all were one sheet.
 export const agentsPanelMoreStyles = `
 .terminal-os .agents-search input::-webkit-search-cancel-button { display: none; }
-.terminal-os .agents-search:focus-within { border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: -1px; }
+.terminal-os .agents-search:focus-within { border-color: var(--accent); outline: var(--line-2) solid var(--accent); outline-offset: -1px; }
 .terminal-os .agents-search:focus-within > .icon { color: var(--ink); }
 .terminal-os .agents-tool:hover { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .agents-filters-gap { flex: 1 1 0; min-width: 0; }
 .terminal-os .agents-section-open:hover { color: var(--ink); }
-.terminal-os .agents-filters-wide { opacity: 0; gap: 4px; }
+.terminal-os .agents-filters-wide { opacity: 0; gap: var(--size-4); }
 .terminal-os .agents-filters-wide .agents-filter { flex: 0 1 auto; min-width: 0; }
 .terminal-os .agents-filters-wide .agents-filter.plain { flex: 0 0 auto; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-filters-compact { opacity: 0; }
-.terminal-os .agents-panel[data-width="expanded"] .agents-filters-wide { opacity: 1; transition-delay: .12s; }
-.terminal-os .agents-cell-where { display: grid; min-width: 0; grid-template-columns: minmax(48px, 1fr) minmax(0, max-content); grid-auto-rows: var(--panel-line-height); gap: 0 8px; align-items: center; opacity: 0; transition: opacity .16s; }
+.terminal-os .agents-panel[data-width="expanded"] .agents-filters-wide { opacity: 1; transition-delay: var(--motion-120); }
+.terminal-os .agents-cell-where { display: grid; min-width: 0; grid-template-columns: minmax(var(--size-48), 1fr) minmax(0, max-content); grid-auto-rows: var(--panel-line-height); gap: 0 var(--size-8); align-items: center; opacity: 0; transition: opacity var(--motion-160); }
 /* Expanded rows are two lines like their text: the compact third line (machine and Room) takes no height there, and the Room column
    puts the Project and the machine side by side under the Room. */
 .terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-content { grid-template-rows: var(--panel-line-height) minmax(0, auto) 0; overflow: hidden; }
@@ -25,21 +25,21 @@ export const agentsPanelMoreStyles = `
 .terminal-os .agents-where-room { grid-column: 1 / -1; }
 .terminal-os .agents-where-project:only-child, .terminal-os .agents-where-room + .agents-where-project:last-child, .terminal-os .agents-where-machine:only-child, .terminal-os .agents-where-room + .agents-where-machine { grid-column: 1 / -1; }
 .terminal-os .agents-cell-where > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .agents-panel[data-width="expanded"] .agents-cell-where { opacity: 1; transition-delay: .14s; margin-left: var(--panel-column-gap); }
+.terminal-os .agents-panel[data-width="expanded"] .agents-cell-where { opacity: 1; transition-delay: var(--motion-140); margin-left: var(--panel-column-gap); }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-route { opacity: 0; height: 0; overflow: hidden; contain: inline-size; }
-.terminal-os .agents-row .room-agent-route { transition: opacity .16s; }
-.terminal-os .agents-filter-menu { position: fixed; z-index: 400; width: 200px; }
+.terminal-os .agents-row .room-agent-route { transition: opacity var(--motion-160); }
+.terminal-os .agents-filter-menu { position: fixed; z-index: 400; width: calc(var(--px) * 200); }
 .terminal-os .agents-filter-menu .agent-option-choice { justify-content: space-between; }
-.terminal-os .agents-filter-popover { width: 236px; }
+.terminal-os .agents-filter-popover { width: calc(var(--px) * 236); }
 .terminal-os .agents-filter-popover .agent-option-row { grid-template-columns: auto minmax(0, 1fr) auto; }
 .terminal-os .agents-filter-popover .agent-option-row > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
 .terminal-os .agents-filter-popover .agent-option-row.open { background: var(--surface-hover); }
-.terminal-os .agents-filter-rule { height: 1px; margin: var(--density-pad-block) calc(var(--density-pad-block) * -1); background: var(--line); }
+.terminal-os .agents-filter-rule { height: var(--size-1); margin: var(--density-pad-block) calc(var(--density-pad-block) * -1); background: var(--line); }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row { border-bottom: var(--rule); border-bottom-color: color-mix(in srgb, var(--line) 42%, transparent); border-radius: 0; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row:hover { border-radius: var(--density-radius); }
 .terminal-os .agents-section-actions { display: inline-flex; gap: calc(var(--density-pad-block) / 2); margin-left: auto; opacity: 0; }
 .terminal-os .agents-section:hover .agents-section-actions, .terminal-os .agents-section-actions:focus-within { opacity: 1; }
-.terminal-os .agents-section-action { display: grid; width: var(--panel-header-height); height: var(--panel-header-height); padding: 0; place-items: center; border: 0; border-radius: var(--density-radius); background: transparent; color: var(--muted); cursor: pointer; }
+.terminal-os .agents-section-action { display: grid; width: var(--panel-header-height); height: var(--panel-header-height); padding: 0; place-items: center; border: 0; border-radius: var(--density-radius); background: transparent; color: var(--muted); cursor: var(--cursor-pointer); }
 .terminal-os .agents-section-action:hover { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .agents-section-action .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
 .terminal-os .agents-now { color: color-mix(in srgb, var(--ink) 82%, var(--muted)); }
@@ -48,7 +48,7 @@ export const agentsPanelMoreStyles = `
 .terminal-os .agents-cell-where > span { color: var(--ink); }
 .terminal-os .agents-where-machine { display: inline-flex !important; align-items: center; gap: var(--density-pad-block); }
 .terminal-os .agents-where-machine > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.terminal-os .agents-row-match { display: block; width: 100%; height: 20px; margin: -2px 0 3px; padding: 0 8px 0 calc(8px + var(--nav-compact-icon-size, 12px) + 4px); border: 0; background: transparent; color: var(--muted); font: inherit; text-align: left; cursor: pointer; }
+.terminal-os .agents-row-match { display: block; width: 100%; height: var(--size-20); margin: -2px 0 var(--size-3); padding: 0 var(--size-8) 0 calc(var(--size-8) + var(--nav-compact-icon-size, var(--size-12)) + var(--size-4)); border: 0; background: transparent; color: var(--muted); font: inherit; text-align: left; cursor: var(--cursor-pointer); }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row-match { display: none; }
 .terminal-os .agents-said-match mark { border-radius: calc(var(--density-pad-block) / 2); background: var(--accent-soft); color: var(--ink); }
 .terminal-os .agents-row-match:hover { color: var(--ink); }

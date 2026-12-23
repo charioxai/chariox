@@ -161,6 +161,11 @@ export const structure = {
   // A phone control is at least 44 CSS px; rem is 14 px here (html font), so this is not a rem.
   "touch-target": "44px",
   "ms": "1ms",
+  // The scales: lengths, corners, line widths and times the shell uses again and again. The number is the value.
+  "size-1": "1px", "size-2": "2px", "size-3": "3px", "size-4": "4px", "size-5": "5px", "size-6": "6px", "size-7": "7px", "size-8": "8px", "size-9": "9px", "size-10": "10px", "size-12": "12px", "size-13": "13px", "size-14": "14px", "size-16": "16px", "size-18": "18px", "size-20": "20px", "size-22": "22px", "size-24": "24px", "size-26": "26px", "size-28": "28px", "size-30": "30px", "size-32": "32px", "size-48": "48px",
+  "radius-4": "4px", "radius-5": "5px", "radius-6": "6px", "radius-7": "7px", "radius-8": "8px", "radius-10": "10px", "radius-12": "12px", "radius-999": "999px",
+  "line-1": "1px", "line-2": "2px",
+  "motion-100": "100ms", "motion-120": "120ms", "motion-140": "140ms", "motion-160": "160ms", "motion-200": "200ms",
   "caller-scale": "2",
   "font-mono": "\"SFMono-Regular\", \"JetBrains Mono\", ui-monospace, monospace",
   "phone-dock-height": "4rem",
