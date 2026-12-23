@@ -117,6 +117,9 @@ export const phoneBrowserStyles = `
     text-overflow: ellipsis;
   }
   .terminal-os .phone-browser-url-edit .kernel-browser-omnibox:focus { outline: none; }
+  /* The clear button lies over the end of the field, whose text ends before it: the field keeps its width when a tap brings the button. */
+  .terminal-os .phone-browser-url-edit[data-editing] .kernel-browser-omnibox { padding-inline-end: calc(var(--touch-target) + var(--px) * 6); }
+  .terminal-os .phone-browser-url-edit > .phone-browser-url-action { position: absolute; inset-block-start: 0; inset-inline-end: 0; }
   .terminal-os .phone-browser-url-edit .kernel-browser-omnibox::placeholder { color: var(--muted); }
   .terminal-os .phone-browser-url-action {
     flex: none; display: grid; place-items: center; width: var(--touch-target); min-width: var(--touch-target); height: var(--touch-target); margin-block: calc(var(--px) * -1); padding: 0;
