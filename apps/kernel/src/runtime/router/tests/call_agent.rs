@@ -856,6 +856,8 @@ fn call_agent_out_of_usage_is_not_ready_and_an_incoming_call_rings_the_person() 
 #[test]
 fn call_agent_is_ready_again_after_account_switch_or_expired_reset() {
     crate::test_support::isolated_env_test!();
+    // An account offers its models only where the program of its provider is installed.
+    let _claude = crate::test_support::TestClaudeExecutable::new();
     let rig = Rig::new("call-agent-1273-recover");
     let state = rig.harness.runtime_state();
     let warm_and_discover = || {
@@ -1082,6 +1084,8 @@ fn call_agent_is_ready_again_after_account_switch_or_expired_reset() {
 #[test]
 fn call_agent_recovers_after_take_over_and_handles_subsequent_calls_cleanly() {
     crate::test_support::isolated_env_test!();
+    // An account offers its models only where the program of its provider is installed.
+    let _claude = crate::test_support::TestClaudeExecutable::new();
     let rig = Rig::new("call-agent-1273-post-takeover");
     let state = rig.harness.runtime_state();
     let warm_and_discover = || {
