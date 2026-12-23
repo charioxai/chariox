@@ -218,8 +218,13 @@ test("MP-08/MP-10 transient byte_budget recovery probes in background, drains vi
     )
 
     // Partial prefix on mirror #3 must keep live video visible and accepting input.
-    handlers[2].packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: false, css_width: 910, css_height: 460, device_scale_factor: 1 })
+    const prefix = { wire: 2, sequence: 1, reset: true, snapshot_complete: false, document_id: "d2", css_width: 910, css_height: 460, device_scale_factor: 1 }
+    // Row 1448: the real attach asks this before every reset. The live video already shows the page and hides the copy: a held
+    // copy never counts as painted and could not take over, a transition would open a second video.
+    assert.equal(handlers[2].prepareReset(prefix), false, "a background copy is not held back")
+    handlers[2].packet(prefix)
     await tick()
+    assert.equal(displays, 1, "a background probe must not open a second video of the same tab")
     assert.equal(canvas.hidden, false, "partial mirror must not hide live video")
     runtime.input({ kind: "text", text: "x" })
     await tick()
@@ -236,6 +241,7 @@ test("MP-08/MP-10 transient byte_budget recovery probes in background, drains vi
     for (let i = 0; i < 60 && !events.includes("display_close"); i++) {
       await new Promise(resolve => setTimeout(resolve, 5))
     }
+    assert.equal(displays, 1, "taking over needs no second video either")
     assert.equal(mirrors, 3, "promoted background probe must become active mirror without a 4th subscribe")
     assert.equal(canvas.hidden, true)
     assert.equal((container.style as any).opacity, "")
@@ -407,4 +413,243 @@ test("row 1667: the document the person sees is the copy's, and the video's once
   assert.equal(canvas.hidden, false)
   assert.equal(renderer.seenDocument!(), "seen-video")
   const closing = runtime.close(); for (const resolve of frames) resolve(false); await closing
+})
+
+test("Row 1448: a display that answers at once without a frame never keeps the page's turn and is asked less and less often", async () => {
+  const { container, canvas } = fakeSurface()
+  let reads = 0
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+      container,
+      canvas,
+      onMode() {},
+      onError: assert.fail,
+      onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        setTimeout(() => h.packet({ wire: 2, sequence: 1, fallback: "byte_budget" }), 0)
+        return { renderer: { frame: {}, painted: false }, close: async () => {} }
+      }) as any,
+      display: async () => ({
+        viewport: null,
+        documentId: undefined,
+        // Without a pause this would hold the event loop for good; the limit lets the test fail instead of hang.
+        next: async () => { if (++reads > 5000) throw Error("read without a pause"); return false },
+        close: async () => {},
+        input: async () => ({}),
+      }) as any,
+    } as any,
+  )
+  try {
+    await new Promise(resolve => setTimeout(resolve, 400))
+    assert.ok(reads > 1, `asks again before the first frame, got ${reads}`)
+    assert.ok(reads <= 12, `asks with growing pauses, got ${reads}`)
+  } finally { await runtime.close() }
+})
+
+test("Row 1448: a navigation during a background probe asks for the new document's mirror without a second video", async () => {
+  const { container, canvas } = fakeSurface()
+  let displays = 0
+  const handlers: any[] = [], closed: number[] = [], modes: string[] = []
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+      container,
+      canvas,
+      transientFallbackRetryMs: 25,
+      onMode: mode => modes.push(mode),
+      onError: assert.fail,
+      onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        const index = handlers.push(h)
+        return { renderer: { frame: { id: `m${index}` }, painted: true }, close: async () => { closed.push(index) } }
+      }) as any,
+      display: async () => {
+        displays++
+        let done = false
+        return {
+          viewport: { width: 910, height: 460 },
+          documentId: "d1",
+          next: async () => { await new Promise(resolve => setTimeout(resolve, 10)); return !done },
+          input: async () => {},
+          close: async () => { done = true },
+        }
+      },
+    },
+  )
+  const until = async (what: () => boolean) => { for (let i = 0; i < 80 && !what(); i++) await new Promise(resolve => setTimeout(resolve, 10)) }
+  const packet = { wire: 2, sequence: 1, reset: true, snapshot_complete: true, css_width: 910, css_height: 460, device_scale_factor: 1 }
+  try {
+    await tick()
+    handlers[0].packet(packet)
+    handlers[0].packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+    await until(() => handlers.length === 2)
+    handlers[1].preparing({ wire: 2, sequence: 1, fallback: "navigation_preview", document_id: "d2" })
+    await until(() => handlers.length === 3)
+    assert.equal(handlers.length, 3, "the probe starts again for the new document")
+    assert.ok(closed.includes(2), "the overtaken probe is closed")
+    assert.equal(displays, 1, "the live video stays the only one")
+    assert.equal(handlers[2].prepareReset({ ...packet, document_id: "d2" }), false)
+    handlers[2].packet({ ...packet, document_id: "d2" })
+    await until(() => modes.filter(mode => mode === "mirror").length === 2)
+    assert.deepEqual(modes, ["mirror", "video", "mirror"])
+    assert.equal(displays, 1)
+  } finally {
+    await runtime.close()
+  }
+})
+
+test("Row 1448: the first video frame shows before the page copy it replaces is taken apart", async () => {
+  const { doc, container, canvas } = fakeSurface()
+  const events: string[] = []
+  const frames: Array<() => void> = []
+  ;(doc as any).defaultView = { addEventListener() {}, removeEventListener() {}, requestAnimationFrame: (run: () => void) => frames.push(run), cancelAnimationFrame() {} }
+  let handler: any, frame!: (changed: boolean) => void, reads = 0
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+      container,
+      canvas,
+      watched: { value: true, subscribe: () => () => {} },
+      onMode: mode => events.push(`mode:${mode}`),
+      onError: assert.fail,
+      onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        handler = h
+        return { renderer: { frame: { id: "m1" }, painted: true }, close: async (options?: { preserveFrame?: boolean }) => { events.push(options?.preserveFrame ? "copy_closed" : "copy_removed") } }
+      }) as any,
+      display: async () => ({
+        viewport: { width: 910, height: 460 },
+        documentId: "d1",
+        tabDisplay: true,
+        park: async (parked: boolean) => { events.push(`park:${parked}`) },
+        next: () => reads++ ? new Promise<boolean>(() => {}) : new Promise<boolean>(resolve => { frame = resolve }),
+        input: async () => {},
+        close: async () => {},
+      }) as any,
+    },
+  )
+  try {
+    await tick()
+    handler.packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: true, document_id: "d1", css_width: 910, css_height: 460, device_scale_factor: 1 })
+    for (let i = 0; i < 60 && !frame; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    handler.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+    await tick()
+    events.length = 0
+    frame(true)
+    await tick()
+    assert.deepEqual(events, ["mode:video"], "nothing is taken apart in the task that shows the video")
+    assert.equal(canvas.hidden, false)
+    for (const run of frames.splice(0)) run()
+    for (let i = 0; i < 40 && !events.includes("copy_removed"); i++) await new Promise(resolve => setTimeout(resolve, 5))
+    assert.deepEqual(events, ["mode:video", "copy_closed", "copy_removed"])
+  } finally {
+    await runtime.close()
+  }
+})
+
+test("Row 1448: closing the page before that frame still takes the page copy apart once", async () => {
+  const { doc, container, canvas } = fakeSurface()
+  const events: string[] = []
+  ;(doc as any).defaultView = { addEventListener() {}, removeEventListener() {}, requestAnimationFrame: () => 1, cancelAnimationFrame() {} }
+  let handler: any, frame!: (changed: boolean) => void, reads = 0
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+      container,
+      canvas,
+      watched: { value: true, subscribe: () => () => {} },
+      onMode() {},
+      onError: assert.fail,
+      onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        handler = h
+        return { renderer: { frame: { id: "m1" }, painted: true }, close: async (options?: { preserveFrame?: boolean }) => { events.push(options?.preserveFrame ? "copy_closed" : "copy_removed") } }
+      }) as any,
+      display: async () => ({
+        viewport: { width: 910, height: 460 },
+        documentId: "d1",
+        tabDisplay: true,
+        park: async () => {},
+        next: () => reads++ ? new Promise<boolean>(resolve => setTimeout(resolve, 5, false)) : new Promise<boolean>(resolve => { frame = resolve }),
+        input: async () => {},
+        close: async () => {},
+      }) as any,
+    },
+  )
+  await tick()
+  handler.packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: true, document_id: "d1", css_width: 910, css_height: 460, device_scale_factor: 1 })
+  for (let i = 0; i < 60 && !frame; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  handler.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+  await tick()
+  frame(true)
+  await tick()
+  await runtime.close()
+  assert.deepEqual(events, ["copy_closed", "copy_removed"])
+})
+
+test("Row 1448: letters typed while a page switches to its parked video are kept, not lost with the copy", async () => {
+  const { doc, container, canvas } = fakeSurface()
+  const keys: ((event: any) => void)[] = [], notices: string[] = []
+  let sinks = 0, focused = 0, handler: any, frame!: (changed: boolean) => void, reads = 0
+  const sink = {
+    dataset: {} as Record<string, string>, style: {}, value: "", setAttribute() {}, removeAttribute() {}, remove() {}, blur() {}, removeEventListener() {},
+    addEventListener(name: string, run: (event: any) => void) { if (name === "keydown") keys.push(run) },
+    focus() { focused++; Object.assign(doc, { activeElement: sink }) },
+  }
+  const copy = { ownerDocument: doc, contentDocument: null, focus() {} }
+  Object.assign(doc, { createElement: () => { sinks++; return sink } })
+  Object.assign(container, { append() {}, contains: () => true, getBoundingClientRect: () => ({ left: 0, top: 0, width: 910, height: 460 }) })
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError: message => { if (message) notices.push(message) }, onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        handler ??= h
+        return { renderer: { frame: copy, painted: true, documentId: "d1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
+      }) as any,
+      display: (async () => ({
+        tabDisplay: true, viewport: { width: 910, height: 460 }, documentId: "d1", park: async () => {},
+        next: () => reads++ ? new Promise<boolean>(resolve => setTimeout(resolve, 5, false)) : new Promise<boolean>(resolve => { frame = resolve }),
+        input: async () => {}, close: async () => {},
+      })) as any,
+    },
+  )
+  try {
+    await tick()
+    handler.packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: true, document_id: "d1", css_width: 910, css_height: 460, device_scale_factor: 1 })
+    for (let i = 0; i < 60 && !frame; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    Object.assign(doc, { activeElement: copy })
+    handler.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+    await tick()
+    assert.equal(sinks, 1, "the switch keeps the keyboard")
+    assert.ok(focused > 0)
+    let kept = false
+    for (const run of keys) run({ key: "a", target: sink, preventDefault() { kept = true }, stopPropagation() {}, stopImmediatePropagation() {} })
+    assert.ok(kept, "a letter typed during the switch is taken, not left to the inert copy")
+    assert.match(notices.join(), /what you typed is kept/)
+  } finally {
+    const closing = runtime.close()
+    frame(false)
+    await closing
+  }
 })

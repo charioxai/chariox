@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { BrowserNavigationTransition, browserChromeFocus, mirrorViewportSettled } from './page-navigation.js'
+import { BrowserNavigationTransition, type NavigationDisplay, browserChromeFocus, mirrorViewportSettled } from './page-navigation.js'
 import { HeldClickKeeper } from './held-click.js'
 import { browserFailureDetail, browserFailureReason, emitBrowserDiagnostic, type BrowserPageDiagnostic } from "./diagnostics.js"
 import { isBrowserUnavailableError, isDisplayUnavailableError, waitForReadiness, waitUntilDisplayReady, type DisplayReadiness } from "./display-readiness.js"
@@ -139,7 +139,10 @@ export function startBrowserPage(options: {
   /** Row 668: initial backoff before standalone display-readiness `state` probes (default 1000 ms). */
   displayReadyProbeMs?: number
 }, adapters: {mirror:typeof attachBrowserMirror;mirror2?:typeof attachBrowserMirror2;display:(...args:Parameters<typeof attachBrowserDisplay>)=>Promise<Display>;preloadDisplay?:(document:Document)=>void} = {mirror:attachBrowserMirror,mirror2:attachBrowserMirror2,display:attachOptionalDisplay,preloadDisplay:preloadOptionalDisplay}) {
-  let active=true, mirror: Awaited<ReturnType<typeof attachBrowserMirror>>|undefined, mirror2: Mirror2|undefined, display: Display|undefined
+  let active=true, mirror: Awaited<ReturnType<typeof attachBrowserMirror>>|undefined, mirror2: Mirror2|undefined, display: NavigationDisplay|undefined
+  let resumedFrame:Promise<boolean|void>|undefined
+  let resumedNext:Promise<boolean|void>|undefined
+  let retiringMirror:Promise<void>|undefined
   let pendingSubscription: Record<string, unknown> | undefined = options.initialMirrorSubscription
   const closePendingSubscription = () => {
     const unused = pendingSubscription; pendingSubscription = undefined
@@ -170,6 +173,7 @@ export function startBrowserPage(options: {
   // credits outstanding; a labelled kernel fallback selects protected video.
   let stopMirror2=()=>{}
   let stopBgProbe=()=>{}
+  let advanceProbe:(()=>void)|undefined
   let heldMirror:Mirror2|undefined
   let movingMirrors=0
   // The live mirror's subscription, document and last packet: where typing that waited is sent again.
@@ -245,6 +249,11 @@ export function startBrowserPage(options: {
   let recovering=false
   let videoPainted=false
   let videoUnavailable: unknown
+  let deferredHeldRelease:(() => void)|undefined
+  let flushRevealWait:(() => void)|undefined
+  // The mirror closes before its held frame goes, whoever ends the wait.
+  let closeRetiredMirror:(()=>void)|undefined
+  const flushDeferredHeld=()=>{flushRevealWait?.();closeRetiredMirror?.();const run=deferredHeldRelease;deferredHeldRelease=undefined;run?.()}
   const displayInputs=new Set<Promise<unknown>>()
   // Typing that arrives while the video has no displayed document (a new subscription before its first frame, or a
   // reconnect) is kept in order and sent once a document shows, as the mirror keeps what is typed while it reconnects.
@@ -305,6 +314,7 @@ export function startBrowserPage(options: {
         if(value===undefined){if(!supportsBrowserLiveResize(options.client.localDaemonProtocolVersion))options.container.style?.removeProperty?.(name)}else options.container.style?.setProperty?.(name,`${value}px`)
     }
     if(!bgMode){
+      flushDeferredHeld()
       mirrorSelection=undefined
       applyLayoutVars()
     } else {
@@ -335,11 +345,19 @@ export function startBrowserPage(options: {
     const scheduleWarm = () => {
       if (warmed || !snapshotComplete || !watched.value || options.videoFallback === false || (options.client.localDaemonProtocolVersion ?? 0) < 720) return
       warmed = true
-      warmTimer = setTimeout(() => {
+      // Row 1448: a preparation that failed, or found the page or its display busy, comes again. Without it the next
+      // switch to video starts a stream from nothing, about a second instead of a tenth.
+      let attempts = 0
+      const prepare = () => {
         warmTimer = undefined
-        if (active && current && watched.value && !transition?.active && displayReady?.value !== false) ensureTransition().warm()
-        else if (!watched.value) warmed = false
-      }, 200)
+        if (!active || !current) return
+        if (!watched.value) { warmed = false; return }
+        const free = !transition?.active && displayReady?.value !== false
+        if (free && !ensureTransition().warm()) return
+        if (free) attempts++
+        if (attempts < 5) warmTimer = setTimeout(prepare, free ? 1000 * 2 ** (attempts - 1) : 500)
+      }
+      warmTimer = setTimeout(prepare, 200)
     }
     const unwatchWarm = watched.subscribe(value => {
       if (!active || !current) return
@@ -394,6 +412,7 @@ export function startBrowserPage(options: {
             if (!active || !current || !bgMode || !own) return
             const promotedPacket = pendingBgPacket ?? packet
             bgMode = false
+            flushDeferredHeld()
             stopBgProbe = () => {}
             mirror2 = own
             stopMirror2 = () => settle("closed")
@@ -443,6 +462,7 @@ export function startBrowserPage(options: {
       videoPainted=false
       shownPage.document_id=packet.document_id
       dropHeldTyping()
+      sizeRecovery='inactive'
       options.onMode("mirror")
       const position = JSON.stringify([packet.scroll, packet.focused, packet.selection, packet.fragment])
       if (packet.reset || packet.nodes?.length || packet.ops?.length || packet.resources?.length || packet.tiles?.length || Object.keys(packet.sheets ?? {}).length || position !== previewPosition) options.onChanged?.()
@@ -450,7 +470,7 @@ export function startBrowserPage(options: {
       typing.poke()
     }
     const ensureTransition=()=>transition??=new BrowserNavigationTransition({container:options.container,canvas:options.canvas,
-      attach:()=>adapters.display(options.client,options.binding,options.canvas,undefined,{tabDisplay:true,watched}),mirror:()=>mirror2,
+      attach:()=>adapters.display(options.client,options.binding,options.canvas,undefined,{tabDisplay:true,watched,presentedSize:size=>{if(!current&&display)presentedSize(size)}}),mirror:()=>mirror2,
       video:document=>{if(active&&current){videoPainted=true;options.onMode('video',document);flushHeldTyping()}},mirrorPaint:present,
       committed:document=>{if(active&&current)options.onNavigation?.("committed",document)},
       parked:async()=>(await options.client.send<{KernelBrowser?:{result?:{parked_input?:number}}}>({KernelBrowser:{command:{op:'state'}}},{timeoutMs:8000,retryOnTimeout:false}))?.KernelBrowser?.result?.parked_input??0,
@@ -460,8 +480,12 @@ export function startBrowserPage(options: {
     previewHistoryEpoch=()=>active&&current?(transition?.historyEpoch??0):undefined
     const prepareNavigation=(packet:Mirror2Packet)=>{
       if(!active||!current)return
+      // Row 1448: behind live video the page is on screen already. A transition here would open a second video of the same
+      // Tab and wait for a mirror that is not the shown one yet: ask again for the new document's copy instead.
+      if(bgMode){options.onNavigation?.("committed",packet.document_id);advanceProbe?.();stopBgProbe();return}
       const nav=ensureTransition()
-      regions?.update([]);mirrorSelection=undefined;nav.begin(packet);options.onNavigation?.("committed",packet.document_id)
+      regions?.update([]);mirrorSelection=undefined
+      nav.begin(packet);options.onNavigation?.("committed",packet.document_id)
     }
     try {
       diagnostic("mirror_attach","starting",{wire:2})
@@ -482,6 +506,8 @@ export function startBrowserPage(options: {
         ...(options.videoFallback !== false ? {preparing:prepareNavigation} : {}),
         prepareReset:(packet:Mirror2Packet)=>{
           if(!active||!current)return false
+          // Built out of sight behind the live video, so it is not held: present() takes over as soon as it has painted.
+          if(bgMode)return false
           if(heldMirror&&!videoPainted&&!transition?.active)return true
           if(options.videoFallback===false||!videoPainted&&!transition?.active)return false
           prepareNavigation(packet);return true
@@ -531,20 +557,56 @@ export function startBrowserPage(options: {
         restartMirror=undefined;previewHistory=undefined;cancelHistory=undefined;previewHistoryEpoch=undefined;epoch=undefined
         // Stop local painting in order, then wait once for all remote releases. Serial
         // unsubscribe round trips would leave the last mirror frame frozen throughout.
-        const closing=[transition?.close(),regions?.close(active&&kernelFallback&&!first)]
+        if(active&&kernelFallback&&!first&&(failure==='byte_budget'||failure==='node_budget')){
+          const parked=transition?.takeParked()
+          if(parked){display=parked.display;resumedFrame=parked.frame;resumedNext=parked.next}
+        }
+        const retiringTransition=transition,retiringRegions=regions,retiringMirror2=mirror2
+        const closingRegion=active&&kernelFallback&&!first
+        const preserveMirror=active&&Boolean(retiringMirror2)&&!first
+        let retiringPrevious:Mirror2|undefined
         transition=undefined;mirrorSelection=undefined
         // an empty retry cannot replace the last painted frame.
-        if(active&&mirror2&&!first){
-          handOverTyping(mirror2)
-          const previous=heldMirror
-          heldMirror=mirror2
-          captureKeys(mirror2.renderer)
-          closing.push(previous?.close(),mirror2.close({preserveFrame:true}))
-        }else closing.push(mirror2?.close())
+        if(preserveMirror&&retiringMirror2){
+          handOverTyping(retiringMirror2)
+          retiringPrevious=heldMirror
+          heldMirror=retiringMirror2
+          captureKeys(retiringMirror2.renderer)
+        }
         // A concurrent page close must join this bounded teardown through done,
         // not close the same subscription again and wait for its remote reply.
         mirror2=undefined
-        await bounded(Promise.allSettled(closing),teardownMs)
+        const closeRemote=()=>Promise.allSettled([
+          retiringRegions?.close(closingRegion),
+          retiringPrevious?.close(),
+          retiringMirror2?.close(preserveMirror?{preserveFrame:true}:undefined),
+        ])
+        // The parked Tab already owns its display. Row 1448: closing the mirror also takes its spare and history iframes
+        // out of the page (about 10 ms of the task that shows the first video frame), so all of it waits past that paint.
+        if(resumedFrame){
+          const localClosed=retiringTransition?.close()
+          const frameReady=resumedFrame.catch(()=>{})
+          let closingMirror:Promise<unknown>|undefined
+          const closeMirror=()=>closingMirror??=Promise.resolve(retiringMirror2?.close(preserveMirror?{preserveFrame:true}:undefined))
+          closeRetiredMirror=()=>{closeRetiredMirror=undefined;void closeMirror().catch(()=>{})}
+          const view=options.canvas.ownerDocument?.defaultView
+          const afterReveal=view?.requestAnimationFrame
+            ?()=>new Promise<void>(resolve=>{
+              let done=false
+              const finish=()=>{if(!done){done=true;clearTimeout(timer);if(flushRevealWait===finish)flushRevealWait=undefined;resolve()}}
+              flushRevealWait=finish
+              const timer=setTimeout(finish,80)
+              view.requestAnimationFrame(()=>{setTimeout(finish,40)})
+            })
+            :()=>Promise.resolve()
+          const heavyClose=()=>Promise.allSettled([retiringRegions?.close(closingRegion),retiringPrevious?.close()])
+          retiringMirror=bounded(Promise.allSettled([
+            localClosed,
+            frameReady.then(afterReveal).then(()=>{flushDeferredHeld();return Promise.allSettled([closeMirror(),heavyClose()])}),
+          ]),teardownMs)
+        }else{
+          await bounded(Promise.allSettled([retiringTransition?.close(),closeRemote()]),teardownMs)
+        }
       }
     }
     return {failure,painted:!first,completed,kernelFallback}
@@ -552,6 +614,7 @@ export function startBrowserPage(options: {
   // (plan 5.1): a fallback is never permanent. Video shows while
   // the mirror is retried after 30 s, doubling to 10 min.
   let mirrorRetryAt=Infinity
+  let sizeRecovery:'inactive'|'waiting'|'clicked'='inactive'
   let fallbackRetryMs=30_000
   // MIRROR-ROBUST-BYTES: a size verdict is about the page as it is right now (cnn.com exceeds the byte budget while it hydrates,
   // not once settled), so the mirror is retried within seconds, not after the 30 s a structural fallback (an opaque region) earns.
@@ -598,17 +661,23 @@ export function startBrowserPage(options: {
         // An explicit kernel fallback still selects video for non-DOM content.
         const linkRecovery=isTypingLinkFailure(ended.failure)||Boolean(heldMirror&&ended.failure instanceof Error&&/^(link resumed|layout changed)$/.test(ended.failure.message))
         if (options.videoFallback !== false && (!linkRecovery || ended.kernelFallback)) {
-          const transient=ended.kernelFallback&&/^(byte_budget|node_budget|observer_unavailable)$/.test(String(ended.failure))
+          const overBudget=ended.failure==='byte_budget'||ended.failure==='node_budget'
+          const transient=ended.kernelFallback===true&&(overBudget||ended.failure==='observer_unavailable')
           // A kernel run without the DOM mirror refuses every subscription: video is its view. Asking again closed that
           // video for half a second every few seconds (frames and wheel notches lost while it reopened).
           const mirrorDisabled=/\bMP-08: DOM mirroring disabled\b/.test(String((ended.failure as Error|undefined)?.message??ended.failure))
           diagnostic("mirror_video_fallback",ended.failure,{wire:2,detail:ended.kernelFallback?"kernel_fallback":mirrorDisabled?"mirror_disabled":"client_failure"})
           probeFallbackKind=!mirrorDisabled&&ended.kernelFallback?(transient?"transient":"structural"):null
           mirrorRetryAt=mirrorDisabled?Infinity:Date.now()+(transient?transientRetryMs:ended.kernelFallback?fallbackRetryMs:backoff)
+          // A click can dismiss the oversized content. Only advance the first retry:
+          // a page that still exceeds the budget must keep its backoff during input.
+          if(!overBudget||!ended.kernelFallback)sizeRecovery='inactive'
+          else if(sizeRecovery==='inactive')sizeRecovery='waiting'
           if(transient)transientRetryMs=Math.min(120_000,transientRetryMs*2)
           else if(ended.kernelFallback)fallbackRetryMs=Math.min(600_000,fallbackRetryMs*2)
           await video()
           probeFallbackKind=null
+          if(retiringMirror){await retiringMirror;retiringMirror=undefined}
           mirrorRetryAt=Infinity
           if(videoUnavailable!==undefined&&active){
             options.onMode(heldMirror?"recovering":"unavailable")
@@ -709,6 +778,7 @@ export function startBrowserPage(options: {
       let probeTimer:ReturnType<typeof setTimeout>|undefined
       let probePromise:Promise<Mirror2Outcome>|undefined
       const canBgProbe=()=>probeFallbackKind!==null&&supportsBrowserMirror2(options.client.localDaemonProtocolVersion)&&Boolean(adapters.mirror2)
+      let probeAgain=false
       const scheduleBgProbe=()=>{
         clearTimeout(probeTimer);probeTimer=undefined
         if(!active||!probeLoopActive||probePromoted||probeRunning||!canBgProbe()||mirrorRetryAt===Infinity)return
@@ -734,7 +804,10 @@ export function startBrowserPage(options: {
             probeRunning=false
             probePromise=undefined
             if(!active||!probeLoopActive)return
-            if(probeFallbackKind==="transient"){
+            if(probeAgain){
+              probeAgain=false
+              mirrorRetryAt=Date.now()
+            }else if(probeFallbackKind==="transient"){
               mirrorRetryAt=Date.now()+transientRetryMs
               transientRetryMs=Math.min(120_000,transientRetryMs*2)
             }else if(probeFallbackKind==="structural"){
@@ -745,31 +818,47 @@ export function startBrowserPage(options: {
           })
         },waitMs)
       }
+      // The person clicked on an oversized page: ask for its mirror now. A probe that already ran before the click asks once more.
+      advanceProbe=()=>{mirrorRetryAt=Date.now();if(probeRunning)probeAgain=true;else scheduleBgProbe()}
+      let framelessReads=0
       try {
-        display=await adapters.display(options.client,options.binding,options.canvas,undefined,{resume,watched,presentedSize})
+        display??=await adapters.display(options.client,options.binding,options.canvas,undefined,{resume,watched,presentedSize})
         if (display.generation!==undefined&&display.generation!==options.binding.generation) options.onGeneration?.(display.generation)
         scheduleBgProbe()
         while (active) {
-          const changed=await display.next()
+          const fromResumed=Boolean(resumedFrame)
+          const next=resumedFrame??resumedNext??display.next()
+          if(resumedFrame)resumedFrame=undefined
+          else resumedNext=undefined
+          const changed=await next
           if(probePromoted) return true
           // Row 487: the kernel applied this view's resize; the crop it retired for it is replaced now, not when its pump notices.
           if(resizeApplied){resizeApplied=false;throw RESIZE_APPLIED}
           if (!active) return false
           if(changed!==false && display.viewport!==null) {
             resizeRetries=0
-            releaseHeld(true)
             clearInterruptionNotice()
             if(recovering||warned){recovering=false;warned=false;options.onError("")}
+            // Expose the painted video canvas in the same task before notifying React or tearing down the held mirror.
+            options.canvas.hidden=false
             if(options.container.style)options.container.style.opacity="0"
             options.container.inert=true
-            options.canvas.hidden=false
             videoPainted=true
+            if(fromResumed&&options.canvas.ownerDocument?.defaultView?.requestAnimationFrame){
+              deferredHeldRelease=()=>releaseHeld(true)
+            }else{
+              releaseHeld(true)
+            }
             options.onMode("video")
             flushHeldTyping()
           }
           delay=125
           if (probeFallbackKind===null && Date.now()>=mirrorRetryAt) return false
-          await cadence.pause(changed!==false)
+          // Before the first video frame has painted, an expired parked read asks again almost at once instead of after the
+          // idle cadence (250-500 ms). A display that keeps answering without a frame is still asked less and less often:
+          // with no pause at all, one that answers locally would never give the page its turn back.
+          if(videoPainted){framelessReads=0;await cadence.pause(changed!==false)}
+          else await cadence.pause(changed!==false,framelessReads<6?8*(2**framelessReads++):250)
           if(probePromoted) return true
           // An idle page waits in the cadence (up to 8 s): the resize wakes it, and the swap happens before another read.
           if(resizeApplied){resizeApplied=false;throw RESIZE_APPLIED}
@@ -802,7 +891,8 @@ export function startBrowserPage(options: {
         }
         }
       } finally {
-        probeLoopActive=false
+        probeLoopActive=false;advanceProbe=undefined
+        resumedFrame=undefined;resumedNext=undefined
         clearTimeout(probeTimer);probeTimer=undefined
         if(!probePromoted&&probePromise){stopBgProbe();await bounded(probePromise,teardownMs)}
         const skipRemote=displayUnavailable||displayRetired
@@ -832,9 +922,16 @@ export function startBrowserPage(options: {
   const videoShowsDocument=()=>Boolean(transition?.showing||display&&(!videoReportsDocuments()||display.documentId))
   const sendDisplayInput=(value:KernelBrowserInput)=>{
     if(!active||options.inputAllowed?.()===false)return
-    const pending=transition?.showing?transition.input(value):display!.input(value)
+    const target=transition?.showing?transition:display!
+    const pending=target.input(value)
     displayInputs.add(pending)
-    void pending.then(()=>cadence.wake()).catch(error=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused(browserFailureReason(error)))}).finally(()=>displayInputs.delete(pending))
+    void pending.then(()=>{
+      if(active&&sizeRecovery==='waiting'&&target===display&&value.kind==='click'){
+        sizeRecovery='clicked'
+        advanceProbe?.()
+      }
+      cadence.wake()
+    }).catch(error=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused(browserFailureReason(error)))}).finally(()=>displayInputs.delete(pending))
   }
   // Sent without waiting for replies, like live typing: the kernel takes display input in arrival order.
   const flushHeldTyping=()=>{
@@ -847,7 +944,7 @@ export function startBrowserPage(options: {
     shownPage.document_id=videoDocument()??shownPage.document_id
     if(!heldTyping.length){clearTimeout(heldTimer);heldTimer=undefined}
   }
-  const done=run().finally(async()=>{releaseHeld();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{})})
+  const done=run().finally(async()=>{releaseHeld();await retiringMirror;await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{})})
   return {
     /** Snapshot the current navigation commit epoch so stale history replies cannot overwrite newer commits. */
     historyEpoch(): number | undefined { return active ? previewHistoryEpoch?.() : undefined },
@@ -915,6 +1012,6 @@ export function startBrowserPage(options: {
       if(!display&&!transition?.showing){if(active)options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
       sendDisplayInput(value)
     },
-    async close() {active=false;closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
+    async close() {active=false;flushDeferredHeld();closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
   }
 }

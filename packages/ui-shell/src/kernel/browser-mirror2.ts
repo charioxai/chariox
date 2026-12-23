@@ -2859,9 +2859,16 @@ export class BrowserMirror2Renderer {
   }
   private clearPlaceholders(): void { for (const url of this.placeholders.values()) URL.revokeObjectURL(url); this.placeholders.clear() }
   private keysOf(raw: string): string[] { return [...raw.matchAll(resourcePattern)].map(m => m[1]!) }
-  private async addResource(resource: Mirror2Resource): Promise<void> {
+  private async addResource(resource: Mirror2Resource, ops?: Mirror2Op[]): Promise<void> {
     const bytes = bytesOf(resource.data_base64)
     if (await digest(bytes) !== resource.resource_id) throw Error('mirror resource digest')
+    // A tile can disappear on the same update that inserts its replacement.
+    // Avoid a separate blob fetch before that image can paint.
+    if (resource.mime_type === 'image/png' && resource.data_base64.length <= BULK_ACK_BYTES && this.counts.tile > 0 &&
+      ops?.some(op => op.op === 'children' && op.nodes.some(node => node.tag === 'img' && node.res === resource.key))) {
+      this.setResource(resource, `data:image/png;base64,${btoa(atob(resource.data_base64))}`)
+      return
+    }
     const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: resource.mime_type })
     if (resource.mime_type.startsWith('font/')) this.fontCache.remember(resource.resource_id, blob)
     this.setResource(resource, resource.mime_type === 'image/svg+xml' ? `data:image/svg+xml;base64,${resource.data_base64}` : URL.createObjectURL(blob))
@@ -3331,7 +3338,7 @@ export class BrowserMirror2Renderer {
     this.dom.delete(id); this.records.delete(id); this.styled.delete(id); this.styled.delete(`${id}#style`); this.styled.delete(`${id}#adopted`); this.kept.delete(id)
     this.frameDocuments.delete(id); this.shadowRoots?.delete(id)
     if (this.fontRequirements.delete(id)) this.fontRequirementsVersion++
-    const tile = this.tileUrls.get(id); if (tile) { URL.revokeObjectURL(tile); this.tileUrls.delete(id) }; this.tileBoxes.delete(id); this.clearTiles.delete(id); this.tileTurns.delete(id); this.tileUnder.delete(id)
+    const tile = this.tileUrls.get(id); if (tile?.startsWith('blob:')) URL.revokeObjectURL(tile); this.tileUrls.delete(id); this.tileBoxes.delete(id); this.clearTiles.delete(id); this.tileTurns.delete(id); this.tileUnder.delete(id)
     if (node) this.ids.delete(node)
   }
   private forgetTree(node: Node): void {
@@ -3579,7 +3586,11 @@ export class BrowserMirror2Renderer {
     const complete: Mirror2Resource[] = []
     for (const slice of packet.resources) {
       if (slice.retained) { this.addRetained(slice); complete.push(slice); continue }
-      const resource = this.assemble(slice); if (resource) { await this.addResource(resource); complete.push(resource) }
+      const resource = this.assemble(slice)
+      if (resource) {
+        await this.addResource(resource, !packet.reset && packet.resources.length === 1 ? packet.ops : undefined)
+        complete.push(resource)
+      }
     }
     if (this.disposed || !this.doc) throw Error('mirror closed during validation')
     // A bounded loading-document resnapshot changes node ids, not the user's
@@ -3790,7 +3801,7 @@ export class BrowserMirror2Renderer {
     this.clearOptionHolds()
     this.clearAllCheckedHolds()
     this.regionSlots?.reset()
-    for (const url of this.tileUrls.values()) URL.revokeObjectURL(url)
+    for (const url of this.tileUrls.values()) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
     this.tileTurns.clear(); this.tileUnder.clear()
     this.tileUrls.clear(); this.tileBoxes.clear(); this.clearTiles.clear(); this.dom.clear(); this.records.clear(); this.styled.clear(); this.kept.clear(); this.frameDocuments.clear(); this.shadowRoots.clear(); this.ids = new WeakMap(); this.counts = { tile: 0, mask: 0 }; this.clocksUnread = 0; this.currentProtected = false
     this.fontRequirements.clear(); this.fontRequirementsVersion++
@@ -3927,8 +3938,12 @@ export class BrowserMirror2Renderer {
   // reflow with the mirrored layout instead of floating at a stale viewport box.
   private tile(tile: Mirror2Tile): void {
     const element = this.dom.get(tile.node_id) as HTMLElement | undefined; if (!element) return
-    const url = URL.createObjectURL(new Blob([bytesOf(tile.data_base64) as Uint8Array<ArrayBuffer>], { type: 'image/png' }))
     const shown = this.tileUrls.get(tile.node_id), shownBox = this.tileBoxes.get(tile.node_id)
+    // The sandbox paints a canvas through its CSS background. A small first
+    // still can paint without a blob fetch. Canonicalize before putting it in CSS.
+    const url = !shown && element.localName === 'canvas' && tile.data_base64.length <= BULK_ACK_BYTES
+      ? `data:image/png;base64,${btoa(atob(tile.data_base64))}`
+      : URL.createObjectURL(new Blob([bytesOf(tile.data_base64) as Uint8Array<ArrayBuffer>], { type: 'image/png' }))
     if (!shown || !shownBox) { this.showTile(tile, element, url); return }
     // Row 488 (NYT idle, "an image disappears for a moment and comes back"): a new still replaced the shown one's background,
     // which paints only once the new image is decoded (by the CSS image path, whatever was decoded before), so the tile was
@@ -3941,7 +3956,7 @@ export class BrowserMirror2Renderer {
         this.tileUnder.delete(tile.node_id)
         if (this.tileUrls.get(tile.node_id) === url && this.dom.get(tile.node_id) === element) this.paintTile(tile.node_id, element)
       }
-      URL.revokeObjectURL(shown)
+      if (shown.startsWith('blob:')) URL.revokeObjectURL(shown)
     }, 1000)
   }
   private showTile(tile: Mirror2Tile, element: HTMLElement, url: string): void {
@@ -4039,7 +4054,7 @@ export class BrowserMirror2Renderer {
     if(options?.preserveFrame) {this.navigation.preserve();return}
     this.doc = null
     for (const url of [...this.resources.values(), ...this.sprites.values()]) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
-    for (const url of this.tileUrls.values()) URL.revokeObjectURL(url)
+    for (const url of this.tileUrls.values()) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
     this.tileTurns.clear(); this.tileUnder.clear()
     URL.revokeObjectURL(this.absentFont); this.clearPlaceholders(); this.wheel.close(); this.sprites.clear(); this.deferred.clear(); this.resources.clear(); this.slices.clear(); this.tileUrls.clear(); this.tileBoxes.clear(); this.clearTiles.clear(); this.dom.clear(); this.records.clear(); this.styled.clear(); this.shadowRoots.clear(); this.navigation.close()
   }
@@ -4099,6 +4114,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   let layoutDelta = false
   // Up to eight credits while the page or the viewer is active (four once packets are big), one when idle (one heartbeat per wait).
   let closed = false, inflight = 0, applied = 0, sentAck = 0, needAckThrough = 0, wantReset = true, resetOutstanding = false, wantResend = false, resendOutstanding = false, activeAt = -Infinity, gapSince = 0, failures = 0, failingSince = 0, failGeneration = 0
+  let refillTimer: ReturnType<typeof setTimeout> | undefined
   const buffered = new Map<number, Mirror2WirePacket>()
   const included = new Map<number, number>() // by packet sequence: the viewer's newest page scroll answered when it was asked for
   // The credits in flight follow the size of recent replies: all `credits` while they are small, the floor once they are big.
@@ -4134,9 +4150,20 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   // Prepare the sandbox iframe in parallel with mirror_subscribe so first paint does not wait serially for both.
   // undo/redo keep the mirror's frame, focus and epoch admission.
   const renderer = createRenderer(container, async (action, epoch, onWritten, retried) => { activeAt = performance.now(); if (action.kind === 'click' && retried !== true && renderer.pressesLink?.(action.node_id)) handlers.linkPress?.()
-    // The input leaves first: the credits that refill an idle window queue behind it, never in front (each is its own request).
-    const pending = request(action.kind === 'drag' ? { op: 'input', tab_id: binding.tab_id, generation: binding.generation, input: action } : { op: 'mirror_input', tab_id: binding.tab_id, generation: binding.generation, document_id: epoch.document_id, subscription_id, sequence: epoch.sequence, action: mirrorTransportAction(action)! },onWritten)
-    fill()
+    // The input leaves first on the wire (after async encryption): only refill an idle window once the input
+    // has actually been written, and after a brief gap when a credit is already waiting in the kernel so redundant
+    // mirror_next packets never overtake the click or inflate its TCP segment burst on lossy links.
+    let refilled = false
+    const refill = () => {
+      if (refilled || closed) return
+      refilled = true
+      if (inflight > 0) {
+        clearTimeout(refillTimer)
+        refillTimer = setTimeout(() => { refillTimer = undefined; if (!closed) fill() }, 10)
+      } else fill()
+    }
+    const pending = request(action.kind === 'drag' ? { op: 'input', tab_id: binding.tab_id, generation: binding.generation, input: action } : { op: 'mirror_input', tab_id: binding.tab_id, generation: binding.generation, document_id: epoch.document_id, subscription_id, sequence: epoch.sequence, action: mirrorTransportAction(action)! }, () => { onWritten?.(); refill() })
+    void pending.finally(refill)
     try { const reply = await pending; if(retried===true)handlers.diagnostic?.('mirror_input_retried','input_retried',epoch.sequence); return reply } catch(error) { if(!closed){handlers.diagnostic?.('mirror_input_refused',error,epoch.sequence);if(retried===false&&staleMirrorInput(error))throw new Mirror2InputStale(error);handlers.inputFailure?.(error)} throw error } }, retention)
   const retentionToken = retention ? Symbol('mirror2-retention') : undefined
   const releaseRetention = () => { if (retentionToken) retention?.release(retentionToken) }
@@ -4344,7 +4371,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
       if (outstanding.some(entry => entry.wait > waitMs)) void this.synchronize().catch(() => {})
       fill()
     },
-    async close(options?:{preserveFrame?:boolean}) { releasePriority(); releaseRetention(); clearTimeout(firstWait); if (!closed) { closed = true; inflater?.close() } renderer.close(options); await closeRemote() },
+    async close(options?:{preserveFrame?:boolean}) { clearTimeout(refillTimer); refillTimer = undefined; releasePriority(); releaseRetention(); clearTimeout(firstWait); if (!closed) { closed = true; inflater?.close() } renderer.close(options); await closeRemote() },
     takeover: () => request({ op: 'display_takeover', tab_id: binding.tab_id, generation: binding.generation }),
     release: () => request({ op: 'display_release', tab_id: binding.tab_id, generation: binding.generation }),
   }

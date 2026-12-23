@@ -250,10 +250,10 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       }
       // the interactive canvas is the painted viewport. A tall
       // narrow-panel letterbox must not become part of its capture/input box.
-      if(paintMode==="video") {
-        screen.style.position="absolute";screen.style.left=`${g.left}px`;screen.style.top=`${g.top}px`
-        screen.style.width=`${g.width}px`;screen.style.height=`${g.height}px`
-      } else if(frame) {
+      // Pre-place the hidden video canvas during mirror mode too so revealing it on fallback avoids an extra layout/sync pass.
+      screen.style.position="absolute";screen.style.left=`${g.left}px`;screen.style.top=`${g.top}px`
+      screen.style.width=`${g.width}px`;screen.style.height=`${g.height}px`
+      if(paintMode!=="video" && frame) {
         const projection=g.fill===1?browserMirrorProjection(projectionProtocol,g.page,g):{width:g.page.width,height:g.page.height,transform:`scale(${g.fill})`}
         element.style.width=`${projection.width}px`;element.style.height=`${projection.height}px`;element.style.overflow="hidden"
         element.style.transform=projection.transform;element.style.transformOrigin="top left"

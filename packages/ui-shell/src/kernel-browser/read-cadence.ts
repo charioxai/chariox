@@ -13,9 +13,9 @@ export function browserReadCadence(document?: Document) {
   view?.addEventListener("online",wake)
   return {
     wake,
-    async pause(changed:boolean) {
+    async pause(changed:boolean,limit=Infinity) {
       if(closed)return
-      delay=changed?250:Math.min(8000,delay*2)
+      delay=Math.min(limit,changed?250:Math.min(8000,delay*2))
       if(woken&&document?.visibilityState!=="hidden"){woken=false;return}
       woken=false
       do {await new Promise<void>(done=>{clear();const prev=resolve;resolve=done;prev?.();if(closed){resolve=undefined;done()}else if(document?.visibilityState!=="hidden")timer=setTimeout(()=>{timer=undefined;const next=resolve;resolve=undefined;next?.()},delay)})} while(!closed&&document?.visibilityState==="hidden")
