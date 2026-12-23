@@ -285,7 +285,7 @@ const ExtensionRow = memo(function ExtensionRow({ item, detail }: {
       >
         <span className="extension-row-kind">{extensionKindAbbreviation(item.kind)}</span>
         <span className="extension-row-main">
-          <strong>{item.name}</strong>
+          <strong className="extension-row-name">{item.name}</strong>
           <span>{item.description}</span>
         </span>
       </Button>

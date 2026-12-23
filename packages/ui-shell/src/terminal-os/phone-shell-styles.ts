@@ -155,7 +155,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell .files-transfer-spinner,
   .terminal-os .shell .store-progress-ring[data-indeterminate="true"],
   .terminal-os .workspace-panel-button-spinner,
-  .terminal-os .extension-row[aria-busy="true"] .extension-row-main strong::after,
+  .terminal-os .extension-row[aria-busy="true"] .extension-row-main .extension-row-name::after,
   .terminal-os .kernel-browser-tab-loading-spinner { animation-timing-function: steps(8, end); will-change: transform; }
   .terminal-os .ap-skeleton,
   .terminal-os .ap-image-loading,

@@ -89,7 +89,7 @@ export const extensionsStyles = `.extensions-panel {min-height: 0;}
 .extensions-message[data-state="success"] {color: var(--status-idle);}
 .extensions-message[data-state="ready"] {color: var(--status-idle);}
 .extensions-message[data-state="warn"] {color: var(--muted);}
-.extension-row[aria-busy="true"] .extension-row-main strong::after {display: inline-block;width: var(--density-gap);height: var(--density-gap);margin-left: var(--tooltip-pad-inline);border: var(--px) solid color-mix(in srgb, var(--muted) 35%, transparent);border-top-color: var(--text);border-radius: 50%;content: "";animation: ds-spin calc(var(--ms)*800) linear infinite;}
+.extension-row[aria-busy="true"] .extension-row-main .extension-row-name::after {display: inline-block;width: var(--density-gap);height: var(--density-gap);margin-left: var(--tooltip-pad-inline);border: var(--px) solid color-mix(in srgb, var(--muted) 35%, transparent);border-top-color: var(--text);border-radius: 50%;content: "";animation: ds-spin calc(var(--ms)*800) linear infinite;}
 .provider-accounts-intro,
 .provider-account-heading,
 .provider-account-editor-actions,

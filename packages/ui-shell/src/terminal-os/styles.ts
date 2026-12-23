@@ -408,10 +408,10 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .kernel-status-dot.connecting, .terminal-os .kernel-status-dot.reconnecting { position: relative; background: transparent; color: var(--muted); }
 .terminal-os .kernel-status-dot:is(.connecting, .reconnecting):empty { width: calc(var(--px) * 11); height: calc(var(--px) * 11); flex: 0 0 calc(var(--px) * 11); border: calc(var(--px) * 1.5) solid color-mix(in srgb, currentColor 24%, transparent); border-top-color: currentColor; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) steps(8, end) infinite; }
 @keyframes kernel-dot-spin { to { transform: rotate(360deg); } }
-.terminal-os .kernel-status-dot svg { position: absolute; width: calc(var(--px) * 12); height: calc(var(--px) * 12); left: calc(var(--px) * -2.5); top: calc(var(--px) * -2.5); overflow: visible; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) steps(8, end) infinite; }
+.terminal-os .kernel-status-dot .kernel-status-spin { position: absolute; width: calc(var(--px) * 12); height: calc(var(--px) * 12); left: calc(var(--px) * -2.5); top: calc(var(--px) * -2.5); overflow: visible; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) steps(8, end) infinite; }
 .terminal-os .kernel-status-dot line { stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; opacity: .25; }
 .terminal-os .kernel-status-dot line:first-child { opacity: 1; }
-@media (prefers-reduced-motion: reduce) { .terminal-os .kernel-status-dot svg, .terminal-os .kernel-status-dot:is(.connecting, .reconnecting):empty { animation: none; will-change: auto; } }
+@media (prefers-reduced-motion: reduce) { .terminal-os .kernel-status-dot .kernel-status-spin, .terminal-os .kernel-status-dot:is(.connecting, .reconnecting):empty { animation: none; will-change: auto; } }
 .terminal-os .desk-card-preview { display: block; padding: 0; border: 0; cursor: pointer; }
 .terminal-os .desk-preview-window[data-focused="true"] { border-color: color-mix(in srgb, var(--accent) 38%, var(--line)); }
 .terminal-os .shell.self-hosted { grid-template: "system" var(--system-row-h) "desktop" minmax(0, 1fr) / minmax(0, 1fr); }

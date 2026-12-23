@@ -50,7 +50,7 @@ test("row 1433: KernelStatus SVG and empty connecting/reconnecting dots both use
     }
     assert.match(
       terminalOsStyles,
-      /\.terminal-os \.kernel-status-dot svg\s*\{[^}]*animation:\s*kernel-dot-spin[^}]*steps\(8,\s*end\)/,
+      /\.terminal-os \.kernel-status-dot \.kernel-status-spin\s*\{[^}]*animation:\s*kernel-dot-spin[^}]*steps\(8,\s*end\)/,
       "single SVG rotates in 8 discrete steps",
     )
     assert.doesNotMatch(
@@ -103,6 +103,7 @@ test("row 1433: hidden phone dock, hidden retained AppViews, and inert surfaces 
     ".desktop-home[inert]",
     "[hidden]",
     "[inert]",
+    "[data-under-sheet]",
     '.shell[data-phone-window="true"] > .dock',
     '.shell[data-phone-switcher="true"] > .desktop',
     '.shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)',
@@ -124,7 +125,7 @@ test("every animation that never ends is named in the pause rule, and no rule th
   assert.ok(endless.length >= endlessAnimations.length - 2, `found ${endless.length} endless animations in the styles`)
   const plain = (selector: string) => selector.replace(/\[[^\]]*\]/g, "").replace(/\.is-indeterminate/g, "")
   for (const selector of endless) assert.ok(endlessAnimations.some(element => plain(selector).endsWith(element)), `add "${selector}" to endlessAnimations in hidden-animation-styles.ts`)
-  for (const element of endlessAnimations) assert.doesNotMatch(element, /(?:^|\s|>)(?:\*|:is\([^)]*\))$/, `${element} must end in a class or an element name`)
+  for (const element of endlessAnimations) assert.doesNotMatch(element, /(?:^|\s|>)(?:\*|:is\([^)]*\)|[a-z][\w-]*(?:::[a-z-]+)?)$/, `${element} must end in a class`)
 })
 
 test("row 1433: phone stylesheet steps live shimmer, spinners, and pulses at low discrete cadence and disables lock-screen blur", () => {
