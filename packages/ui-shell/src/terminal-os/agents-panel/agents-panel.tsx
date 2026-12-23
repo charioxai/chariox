@@ -34,18 +34,25 @@ import { useScrollIndicator, useStatusRowFlip } from "./agents-panel-motion.js"
 import { agentsPanelMoreStyles } from "./agents-panel-more-styles.js"
 import { agentsPanelUsageStyles } from "./agents-panel-usage-styles.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
+import type { ListPlace } from "./phone-start-state.js"
 
 // The rules only the whole panel uses arrive with it. On phone compact Start open, defer the late
 // sheet write until after the enter slide (or first menu/expanded interaction) so cold open never
 // triggers a second full-shell UpdateLayoutTree mid-animation.
 /** On phone Start open, mount only the first viewport's worth of rows synchronously on Frame 1 and reveal off-screen rows after paint. */
 const PHONE_INITIAL_ROWS = 8
-type ListPlace = { readonly id: string; readonly offset: number }
-/** The row at the top edge of the list and where it begins. */
-function placeOf(box: HTMLElement): ListPlace | null {
-  const top = box.getBoundingClientRect().top
-  const first = [...box.querySelectorAll<HTMLElement>("[data-agent]")].find(row => row.getBoundingClientRect().bottom > top)
-  return first ? { id: first.dataset.agent!, offset: first.getBoundingClientRect().top - top } : null
+/** The lowest a row of the phone's list is. */
+const PHONE_ROW_MIN_PX = 44
+/** The rows the list shows, from its top edge down, and where each begins. */
+function placesOf(box: HTMLElement, limit = Infinity): ListPlace[] {
+  const edge = box.getBoundingClientRect(), shown: ListPlace[] = []
+  for (const row of box.querySelectorAll<HTMLElement>("[data-agent]")) {
+    const { top, bottom } = row.getBoundingClientRect()
+    if (bottom <= edge.top) continue
+    if (shown.length > 0 && top >= edge.bottom || shown.length >= limit) break
+    shown.push({ id: row.dataset.agent!, offset: top - edge.top, section: row.closest<HTMLElement>("[data-section]")?.dataset.section })
+  }
+  return shown
 }
 function scrollToPlace(box: HTMLElement, place: ListPlace): void {
   const row = box.querySelector<HTMLElement>(`[data-agent="${CSS.escape(place.id)}"]`)
@@ -121,19 +128,20 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   const thumbRef = useRef<HTMLDivElement>(null)
   const showScrollPlace = useScrollIndicator(listRef, thumbRef)
   // On the phone Start opens where the person left its list, already in its first picture. That is no scroll of theirs, so the mark at the side stays away.
-  const [openedAt] = useState(() => place.phone?.place ?? null)
+  const [left] = useState(() => place.phone?.place)
+  const opened = useRef<ListPlace | null>(undefined)
   const placing = useRef(false)
   const onListScroll = () => { if (placing.current) placing.current = false; else showScrollPlace() }
   useLayoutEffect(() => {
     const box = listRef.current, phone = place.phone
     if (!box || !phone) return
-    if (openedAt) {
+    if (opened.current) {
       const before = box.scrollTop
-      scrollToPlace(box, openedAt)
+      scrollToPlace(box, opened.current)
       placing.current = box.scrollTop !== before
     }
-    return () => { phone.place = box.scrollTop > 0 ? placeOf(box) ?? undefined : undefined }
-  }, [place.phone, openedAt])
+    return () => { phone.place = box.scrollTop > 0 ? placesOf(box) : undefined }
+  }, [place.phone])
   const { width, pinned } = place
   const { group } = choices
   const [tableSort, setTableSort] = useState<SortState>(null)
@@ -205,7 +213,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
     // The selected agent is in view when the panel opens; skip DOM query/reflow when nothing is selected,
     // and defer past first paint on phone so opening the Start sheet never forces synchronous layout (Row 1394).
     // A list that opens where the person left it stays there.
-    if (!selected || openedAt) return
+    if (!selected || opened.current) return
     const revealSelected = () => {
       const list = listRef.current
       if (!list || list.ownerDocument.visibilityState === "hidden" || list.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) return
@@ -222,7 +230,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   const anchor = useRef<ListPlace | null>(null)
   const changeWidth = (next: "compact" | "expanded") => {
     const box = listRef.current
-    if (box) anchor.current = placeOf(box)
+    if (box) anchor.current = placesOf(box, 1)[0] ?? null
     setMenu(null)
     place.setWidth(next)
   }
@@ -293,6 +301,16 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   )
   const view = { ...baseView, sections }
   const query = search.trim()
+  const folded = (section: (typeof view.sections)[number]) => !query && (section.hidden ? !hiddenOpen : group === "status" && collapsedStatuses.includes(section.key as PersonAgentStatus))
+  let firstRows = PHONE_INITIAL_ROWS
+  if (!phoneFullRows || opened.current === undefined) {
+    const drawn = left ? view.sections.flatMap(section => folded(section) ? [] : section.rows.map(({ row }) => ({ id: personAgentKey(row), section: section.key as string }))) : []
+    // An agent that was opened may be in another group now: the list opens at the next one that still stands where it stood.
+    if (opened.current === undefined) opened.current = left?.find(each => drawn.some(row => row.id === each.id && row.section === each.section)) ?? left?.find(each => drawn.some(row => row.id === each.id)) ?? null
+    // A list that opens further down has the rows above that place in its first picture too, and below it enough for the whole screen: a shorter list could not be moved that far.
+    const above = drawn.findIndex(row => row.id === opened.current?.id)
+    if (above >= 0) firstRows = above + Math.max(PHONE_INITIAL_ROWS, Math.ceil(window.innerHeight / PHONE_ROW_MIN_PX))
+  }
   const [assistantMachineId, setAssistantMachineId] = useState<string | null>(null)
   const offeredAssistantMachineChoices = useMemo(
     () => offeredAssistantMachines(assistants, assistantMachines),
@@ -403,10 +421,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
             onOpen={open}
           />
         ) : (() => {
-          const folded = (section: (typeof view.sections)[number]) => !query && (section.hidden ? !hiddenOpen : group === "status" && collapsedStatuses.includes(section.key as PersonAgentStatus))
-          // A list that opens further down has the rows above that place in its first picture too.
-          const above = openedAt && !phoneFullRows ? view.sections.flatMap(section => folded(section) ? [] : section.rows).findIndex(({ row }) => personAgentKey(row) === openedAt.id) : 0
-          let rowBudget = place.phone && !phoneFullRows && !query ? PHONE_INITIAL_ROWS + Math.max(0, above) : Infinity
+          let rowBudget = place.phone && !phoneFullRows && !query ? firstRows : Infinity
           return view.sections.map(section => {
             const isStatus = group === "status" && !section.hidden
             const collapsed = folded(section)
