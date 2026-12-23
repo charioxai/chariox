@@ -794,10 +794,10 @@ class ScreenController:
     def _start_talk(self, now):
         """The second press: the phone listens, with the screen lit, whatever the first press did to it."""
         self._talk()
-        locks_now = self.pin_configured and not self.locked and not self._lock_pending
+        locks_now = not self.locked and not self._lock_pending
         if locks_now:
-            # The first press woke an unlocked phone. The machine locks it when this press ends; the unlocked screen
-            # goes under the cover until the lock screen is drawn.
+            # The machine locks the phone on one of the two presses, with or without a PIN. Its word must not darken the
+            # screen again, and the unlocked screen goes under the cover until the lock screen is drawn.
             self._lock_pending = True
             self._locked_at = now
             self._lock_paint_confirmed = False

@@ -227,7 +227,7 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
 - **Double press of the power key**: a second press within 0.35 s after a short first one asks the phone to listen. The
   screen controller acts when the second press begins: it writes that moment as `talk_pressed_ms` (`CLOCK_BOOTTIME` in
   milliseconds; absent before the first double press) and leaves the screen lit, whatever the first press did. An
-  unlocked phone with a PIN ends locked. A single press never waits for a second one, and during a call there is no
+  unlocked phone ends locked. A single press never waits for a second one, and during a call there is no
   double press.
 - **Ring program socket**: `$XDG_RUNTIME_DIR/chariox-ring.sock`, a datagram socket of the pack's ring program, which asks
   the modem itself and plays the ring tone. When the page has drawn the ringing screen of a call, the kernel sends the

@@ -425,12 +425,20 @@ class KioskScreenTests(unittest.TestCase):
             self.assertTrue(ctrl.cover_visible)
             self.assertEqual(ctrl.on_page_shows((True, False), 10.7), "drawn")
 
-        with self.subTest("without a PIN"):
-            ctrl, _events, _scheduled, _releases, talks = self._talking_controller(False, pin=False)
-            self.assertEqual(self._press_twice(ctrl, 10.0), ("blank", "talk"))
-            self.assertIsNone(ctrl.on_power_key(0, 10.35))
-            self.assertEqual(ctrl.on_cover_release_timeout(10.3 + ks.WAKE_ABSORB_SECS), "hide_cover")
-            self.assertFalse(ctrl.locked)
+        # The machine locks a phone without a PIN too, and its word can come after the second press.
+        for dark in (False, True):
+            with self.subTest("without a PIN", dark=dark):
+                ctrl, events, _scheduled, _releases, talks = self._talking_controller(False, pin=False)
+                if dark:
+                    ctrl._request_blank(5.0)
+                self.assertEqual(self._press_twice(ctrl, 10.0), ("wake" if dark else "blank", "talk"))
+                self.assertIsNone(ctrl.on_power_key(0, 10.35))
+                del events[:]
+                ctrl.on_lock_changed(True, False, 10.4)
+                self.assertNotIn("display_off", events)
+                self.assertFalse(ctrl.screen_off)
+                self.assertEqual(ctrl.on_page_shows((True, False), 10.6), "drawn")
+                self.assertEqual(ctrl.on_cover_release_timeout(10.7), "hide_cover")
 
     def test_one_press_stays_one_press(self):
         # A single press darkens the screen on its release, with no wait for a second one.
