@@ -35,6 +35,8 @@ export const isTyping = (action: unknown): action is TypingAction => {
   const k = kindOf(action)
   return k === "text" || k === "key" || k === "selection"
 }
+/** Something a person typed or pressed; a selection carries no letters. */
+const isTyped = (action: unknown): boolean => isTyping(action) && kindOf(action) !== "selection"
 export const isFocusChange = (action: unknown): action is FocusAction => {
   const k = kindOf(action)
   return k === "click" || k === "focus" || k === "blur"
@@ -81,6 +83,8 @@ export class MirrorTypingHold {
     /** Called when typing starts or stops waiting (the view shows it is reconnecting). */
     changed?(waiting: boolean): void
     refused?(error: BrowserKernelRequestError): void
+    /** Letters or keys that waited here are gone without an attempt: another site opened, or they waited too long or were too many. */
+    dropped?(reason: 'other_site' | 'expired'): void
   }) {}
   private reported = false
   private slow = 0
@@ -248,7 +252,7 @@ export class MirrorTypingHold {
     if (hasBoundary) {
       while (end < this.held.length && !boundary(this.held[end]!)) end++
     }
-    this.held.splice(0, end)
+    if (this.held.splice(0, end).some(entry => isTyped(entry.action))) this.options.dropped?.('expired')
     return end
   }
 
@@ -281,7 +285,7 @@ export class MirrorTypingHold {
         if (!this.options.ready()) { this.options.trace?.('no_mirror', this.held.length); return }
         // A request already prepared names its own document, and the kernel refuses it on any other.
         const page = this.options.page()
-        if (!next.retry && !staysOnSite(next.page, page)) { this.held.shift(); this.options.trace?.('other_site', next.ticket); this.report(); continue }
+        if (!next.retry && !staysOnSite(next.page, page)) { this.held.shift(); this.options.trace?.('other_site', next.ticket); this.report(); if (isTyped(next.action)) this.options.dropped?.('other_site'); continue }
         if (!next.retry && next.pin) {
           const bound = next.pin(locator => this.options.resolve?.(locator) ?? null, this.options.frame?.())
           if (bound === undefined) return // layout has not painted yet; no missing-node timeout

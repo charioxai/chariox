@@ -63,3 +63,28 @@ test('on another page of the same site a waiting click presses nothing and the t
   await q.open('next')
   assert.deepEqual(q.played, ['focus n7', 'm', 'a', 'd', 'e'])
 })
+
+test('row 1721: the person is told that letters were dropped, not when only a click or a selection was', async () => {
+  const dropped: string[] = [], sent: string[] = []
+  let time = 0, live = false, page = 'form'
+  const make = (max: number) => new MirrorTypingHold({
+    now: () => time, maxAgeMs: 60_000, max, retryMs: 5, ready: () => live, page: () => page,
+    prepare: (action: HeldAction) => async () => { sent.push(action.kind) }, dropped: reason => dropped.push(reason),
+  })
+  const settle = () => new Promise(resolve => setTimeout(resolve, 30))
+  const moved = make(64)
+  moved.hold(click, 'form', () => click); moved.hold({ kind: 'text', text: 'a' }, 'form')
+  page = 'other'; live = true; moved.poke(); await settle(); moved.close()
+  assert.deepEqual(dropped, ['other_site'], 'once for the letter, not for the click')
+  dropped.length = 0; live = false
+  const late = make(64)
+  late.hold({ kind: 'text', text: 'a' }, 'other'); time = 60_001; late.poke(); await settle(); late.close()
+  assert.deepEqual(dropped, ['expired'])
+  dropped.length = 0
+  const full = make(1)
+  full.hold(click, 'other', () => click); full.hold(click, 'other', () => click)
+  assert.deepEqual(dropped, [], 'a click carries no letters')
+  full.hold({ kind: 'text', text: 'a' }, 'other'); full.hold({ kind: 'text', text: 'b' }, 'other'); full.close()
+  assert.deepEqual(dropped, ['expired'])
+  assert.deepEqual(sent, [])
+})

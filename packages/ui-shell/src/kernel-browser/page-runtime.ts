@@ -89,6 +89,7 @@ function layoutChanged(a:ReturnType<typeof displayLayout>,b:ReturnType<typeof di
 // re-bind) a refused subscribe goes again every RESIZE_RETRY_MS, for RESIZE_RECONNECT_MS after the resize at most.
 const RESIZE_RECONNECT_MS=3000,RESIZE_RETRY_MS=40,RESIZE_RETRIES=40
 /** A sentence about lost input that comes again within this time (every key of one burst) is not told again. */
+const OTHER_PAGE_DROPPED="Another page opened, so what you typed was dropped. Type it again."
 const LOST_NOTICE_REPEAT_MS=5_000
 const RESIZE_APPLIED=Error("resize applied")
 export function startBrowserPage(options: {
@@ -209,6 +210,7 @@ export function startBrowserPage(options: {
     pin:action=>mirror2?.renderer.pin?.(action),resolve:locator=>mirror2?.renderer.resolve?.(locator)??null,
     frame:()=>mirror2?.renderer.painted!==false?mirror2?.renderer.frame:undefined,
     refused:error=>{diagnostic('typing_refused',error,{detail:error.code??'unknown'});inputLost(browserInputRefused(browserFailureReason(error)))},
+    dropped:reason=>{if(active)inputLost(reason==='other_site'?OTHER_PAGE_DROPPED:"The page did not come back in time, so what you typed was dropped. Type it again.")},
     changed:waiting=>{typingWaiting=waiting;if(active&&!parked)options.onError(waiting?"Reconnecting… what you typed is kept and goes out when the page is back":"");if(waiting){if(displayReady?.value!==false)probe.start()}else probe.stop()}})
   // The link is back (the kernel answered after not answering): a retry wait ends now and a stalled mirror subscribes again at once.
   const handOverTyping=(handed:Mirror2)=>handed.renderer.holdPendingTyping?.((action,page,pin)=>typing.hold(action,page,pin),outcome=>typing.awaiting(outcome))
@@ -854,7 +856,7 @@ export function startBrowserPage(options: {
       const {value,page}=heldTyping.shift()!
       if(!page||!videoReportsDocuments()||staysOnSite(page,videoDocument()))sendDisplayInput(value);else lost=true
     }
-    if(lost)inputLost("Another page opened, so what you typed was dropped. Type it again.")
+    if(lost)inputLost(OTHER_PAGE_DROPPED)
     shownPage.document_id=videoDocument()??shownPage.document_id
     if(!heldTyping.length){clearTimeout(heldTimer);heldTimer=undefined}
   }
