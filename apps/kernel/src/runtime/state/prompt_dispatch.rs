@@ -1853,6 +1853,51 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Ends the agent's active turn as completed by `provider_run_id`, without starting the next
+    /// one: its task, its workflow node and the work that waited for it go on. Nothing happens
+    /// when `expected_prompt_id` is not the active turn any more.
+    pub(super) async fn complete_local_prompt_of_run(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        provider_run_id: Option<&str>,
+        expected_prompt_id: Option<&str>,
+    ) -> Result<Option<crate::session::PromptCompletion>, DaemonError> {
+        let owned = &self.owned;
+        let Some(completion) = owned.complete_local_prompt_without_advance_if_matches(
+            session_id,
+            agent_id,
+            provider_run_id,
+            expected_prompt_id,
+        )?
+        else {
+            return Ok(None);
+        };
+        let completed = &completion.completion.completed;
+        self.observe_git_after_completed_prompt(Some(session_id), provider_run_id, completed)
+            .await;
+        self.settle_task_of_completed_prompt(session_id, agent_id, provider_run_id, completed)
+            .await;
+        if completed.workflow_run_id().is_some() {
+            let dispatches =
+                owned.workflow_complete_prompt(session_id, completed, provider_run_id)?;
+            self.spawn_workflow_prompt_dispatches(dispatches);
+        } else if completion.released_claim {
+            self.spawn_workflow_prompt_dispatches(owned.workflow_retry_blocked_claims());
+        }
+        self.inject_orphaned_metaagent_task_event_after_turn(
+            session_id,
+            agent_id,
+            &completion.completion,
+        )?;
+        self.retire_stale_local_run_after_turn_end(session_id, agent_id)
+            .await;
+        self.spawn_workflow_prompt_dispatches(
+            owned.workflow_maybe_start_next_queued_prompt(session_id),
+        );
+        Ok(Some(completion.completion))
+    }
+
     /// A client that ends a turn itself leaves no provider event to settle the turn's task, so the
     /// completion does it, the way a native TUI turn's end does. A failure stays for the ledger sweep.
     async fn settle_task_of_completed_prompt(
@@ -1920,53 +1965,16 @@ impl KernelRuntimeState {
             return Ok(completion);
         }
         if next_queued_prompt.is_none() {
-            {
-                let owned = &self.owned;
-                if let Some(completion) = owned.complete_local_prompt_without_advance(
+            if let Some(completion) = self
+                .complete_local_prompt_of_run(
                     session_id,
                     target_agent_id,
                     owned_provider_run_id.as_deref(),
-                )? {
-                    self.observe_git_after_completed_prompt(
-                        Some(session_id),
-                        owned_provider_run_id.as_deref(),
-                        &completion.completion.completed,
-                    )
-                    .await;
-                    self.settle_task_of_completed_prompt(
-                        session_id,
-                        target_agent_id,
-                        owned_provider_run_id.as_deref(),
-                        &completion.completion.completed,
-                    )
-                    .await;
-                    if completion.completion.completed.workflow_run_id().is_some() {
-                        let dispatches = owned.workflow_complete_prompt(
-                            session_id,
-                            &completion.completion.completed,
-                            owned_provider_run_id.as_deref(),
-                        )?;
-                        self.spawn_workflow_prompt_dispatches(dispatches);
-                    }
-                    if completion.released_claim
-                        && completion.completion.completed.workflow_run_id().is_none()
-                    {
-                        self.spawn_workflow_prompt_dispatches(
-                            owned.workflow_retry_blocked_claims(),
-                        );
-                    }
-                    self.inject_orphaned_metaagent_task_event_after_turn(
-                        session_id,
-                        target_agent_id,
-                        &completion.completion,
-                    )?;
-                    self.retire_stale_local_run_after_turn_end(session_id, target_agent_id)
-                        .await;
-                    self.spawn_workflow_prompt_dispatches(
-                        owned.workflow_maybe_start_next_queued_prompt(session_id),
-                    );
-                    return Ok(completion.completion);
-                }
+                    None,
+                )
+                .await?
+            {
+                return Ok(completion);
             }
         } else if let Some(next_queued_prompt) = next_queued_prompt {
             if let Some(completion) =

@@ -420,6 +420,45 @@ impl<'a> ExternalProviderObservationPolicy<'a> {
         }
     }
 
+    /// The answer that ended the last of `turns` (oldest first), when the provider finished that
+    /// turn itself at or after `since_ms`. A turn that was stopped, failed, was cut off or still
+    /// works has none.
+    pub(crate) fn final_answer_since<'t>(
+        self,
+        turns: &'t [ObservedExternalProviderTurn],
+        since_ms: u64,
+    ) -> Option<&'t str> {
+        let mut latest_first = turns
+            .iter()
+            .rev()
+            .filter(|turn| !self.turn_is_passive_telemetry(turn));
+        let end = latest_first.next()?;
+        if end.role != ObservedExternalProviderTurnRole::Status || !self.status_finishes(&end.text)
+        {
+            return None;
+        }
+        // Codex reports the finished item between its answer and the turn's end.
+        let answer = latest_first.find(|turn| {
+            turn.role != ObservedExternalProviderTurnRole::Status
+                || status_reports_a_failure(&turn.text)
+        })?;
+        (answer.role == ObservedExternalProviderTurnRole::Assistant
+            && [end, answer]
+                .iter()
+                .all(|turn| turn.observed_at_ms.is_some_and(|at| at >= since_ms)))
+        .then_some(answer.text.as_str())
+    }
+
+    /// A settling status of a turn the provider brought to its own end.
+    fn status_finishes(self, text: &str) -> bool {
+        self.status_settles(text)
+            && !text.contains("turn_aborted")
+            && !status_reports_a_failure(text)
+            && !["max_tokens", "refusal", "pause_turn", "length"]
+                .iter()
+                .any(|reason| text.contains(&format!("\"{reason}\"")))
+    }
+
     pub(crate) fn observation_for_turn(
         self,
         turn: &ObservedExternalProviderTurn,
@@ -431,6 +470,14 @@ impl<'a> ExternalProviderObservationPolicy<'a> {
         }
         .useful()
     }
+}
+
+/// Whether the first line of a status, which names it, tells of an error or a stop.
+fn status_reports_a_failure(text: &str) -> bool {
+    let name = text.lines().next().unwrap_or_default();
+    ["error", "failed", "aborted"]
+        .iter()
+        .any(|word| name.contains(word))
 }
 
 fn status_text_starts_with(text: &str, prefix: &str) -> bool {
