@@ -1449,7 +1449,11 @@ impl KernelRuntimeState {
     ) -> tokio::task::JoinHandle<Result<super::agent_inbox_delivery::InboxDeliveryOutcome, String>>
     {
         let state = self.as_kernel();
+        #[cfg(test)]
+        let delivery_guard = self.in_flight_inbox_deliveries.track();
         tokio::spawn(async move {
+            #[cfg(test)]
+            let _delivery_guard = delivery_guard;
             match Box::pin(state.deliver_agent_inbox_with_outcome(&room, &agent)).await {
                 Ok(outcome) => Ok(outcome),
                 Err(error) => {

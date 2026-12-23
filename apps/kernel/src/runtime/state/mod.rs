@@ -260,6 +260,59 @@ pub(crate) use runtime_tool_call_activity::RuntimeToolCallActivity;
 /// When Cloud's kernel directory was read, and the kernels it listed as unlinked.
 type UnlinkedKernels = (u64, BTreeSet<String>);
 
+#[cfg(test)]
+pub(super) struct InboxDeliveryTracker {
+    in_flight: std::sync::atomic::AtomicUsize,
+    done: tokio::sync::watch::Sender<u64>,
+}
+
+#[cfg(test)]
+pub(super) struct InboxDeliveryGuard {
+    tracker: Arc<InboxDeliveryTracker>,
+}
+
+#[cfg(test)]
+impl Drop for InboxDeliveryGuard {
+    fn drop(&mut self) {
+        self.tracker
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.tracker.done.send_modify(|seq| *seq += 1);
+    }
+}
+
+#[cfg(test)]
+impl InboxDeliveryTracker {
+    fn new() -> Self {
+        let (done, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            done,
+        }
+    }
+
+    pub(super) fn track(self: &Arc<Self>) -> InboxDeliveryGuard {
+        self.in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InboxDeliveryGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    async fn wait_until_idle(&self) {
+        let mut rx = self.done.subscribe();
+        loop {
+            let _ = *rx.borrow_and_update();
+            if self.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct KernelRuntimeState {
     external_command_authority: Option<ExternalCommandAuthority>,
@@ -285,6 +338,8 @@ pub(crate) struct KernelRuntimeState {
     disk_volume_probe: Option<DiskVolumeProbe>,
     #[cfg(test)]
     queue_promotion_exit_probe: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    #[cfg(test)]
+    in_flight_inbox_deliveries: Arc<InboxDeliveryTracker>,
     app: Arc<Mutex<DaemonApp>>,
     provider_runtime_lanes: ProviderRunOperationLanes,
     provider_history_appends: provider_history_runtime::ProviderHistoryAppends,
@@ -1418,6 +1473,8 @@ impl KernelRuntimeState {
             disk_volume_probe: None,
             #[cfg(test)]
             queue_promotion_exit_probe: None,
+            #[cfg(test)]
+            in_flight_inbox_deliveries: Arc::new(InboxDeliveryTracker::new()),
             app,
             provider_runtime_lanes,
             provider_history_appends: Default::default(),

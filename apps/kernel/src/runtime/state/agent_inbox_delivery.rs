@@ -997,9 +997,18 @@ impl KernelRuntimeState {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) async fn wait_for_inbox_deliveries_for_tests(&self) {
+        self.in_flight_inbox_deliveries.wait_until_idle().await;
+    }
+
     fn spawn_agent_event_dispatch(&self, dispatch: crate::app::KernelPromptDispatch) {
         let state = self.clone();
+        #[cfg(test)]
+        let delivery_guard = self.in_flight_inbox_deliveries.track();
         tokio::spawn(async move {
+            #[cfg(test)]
+            let _delivery_guard = delivery_guard;
             let _permit = state
                 .provider_runtime_lanes
                 .acquire(&dispatch.provider_run_id)
