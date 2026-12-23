@@ -352,7 +352,47 @@ export const appLogoDataUrl = /^data:image\/(?:png|svg\+xml);base64,[A-Za-z0-9+/
 const readAppChannel = (value: unknown): "dev" | "release" | undefined =>
   value === "dev" || value === "release" ? value : undefined
 
-/** Every installed App with an active release and a view, in the kernel's order. Headless/background Apps
+/** Fixed canonical order for Chariox built-in Apps so every machine shows them in the same order regardless of installation UUID. */
+const BUILTIN_DESKTOP_APP_ORDER: Readonly<Record<string, number>> = {
+  "com.chariox.mail": 0,
+  "com.chariox.calendar": 1,
+  "com.chariox.contacts": 2,
+  "com.chariox.phone": 3,
+  "com.chariox.camera": 4,
+  "com.chariox.files": 5,
+}
+
+/** Deterministic order for built-in desktop Apps: Chariox built-in Apps always appear first in a fixed order, followed by other Apps in their existing order. */
+export function sortDesktopApps(apps: readonly DesktopApp[]): readonly DesktopApp[] {
+  let ordered = true
+  let prevRank = -1
+  for (let index = 0; index < apps.length; index += 1) {
+    const rank = BUILTIN_DESKTOP_APP_ORDER[apps[index]!.appId] ?? Number.MAX_SAFE_INTEGER
+    if (rank < prevRank || (rank !== Number.MAX_SAFE_INTEGER && rank === prevRank && apps[index]!.installationId.localeCompare(apps[index - 1]!.installationId, "en") < 0)) {
+      ordered = false
+      break
+    }
+    prevRank = rank
+  }
+  if (ordered) return apps
+  return [...apps].sort((left, right) => {
+    const lr = BUILTIN_DESKTOP_APP_ORDER[left.appId] ?? Number.MAX_SAFE_INTEGER
+    const rr = BUILTIN_DESKTOP_APP_ORDER[right.appId] ?? Number.MAX_SAFE_INTEGER
+    if (lr !== rr) return lr - rr
+    if (lr !== Number.MAX_SAFE_INTEGER) return left.installationId.localeCompare(right.installationId, "en")
+    return 0
+  })
+}
+
+const mergeDesktopAppsById = mergeById<DesktopApp>(app => app.installationId)
+const mergeDesktopApps = (previous: readonly DesktopApp[] | undefined, next: readonly DesktopApp[]): readonly DesktopApp[] => {
+  const merged = mergeDesktopAppsById(previous, next)
+  const sorted = sortDesktopApps(merged)
+  if (previous && sorted.length === previous.length && sorted.every((item, index) => item === previous[index])) return previous
+  return sorted
+}
+
+/** Every installed App with an active release and a view, in deterministic display order. Headless/background Apps
  * (`has_view: false`) stay out of the Desktop/launcher/phone home and live in Settings > Apps instead. */
 export const desktopAppsResource = defineResource<readonly DesktopApp[], undefined>({
   name: "kernel.apps", scope: "kernel", params: noParams, cache: "persist", maxBytes: 256 * 1024, schema: 1, revision: "kernel-feed", feed: "app_installations",
@@ -376,9 +416,9 @@ export const desktopAppsResource = defineResource<readonly DesktopApp[], undefin
         ...(generation ? { generation } : {}),
       }
     }
-    if (Array.isArray(value)) return value.filter((app): app is DesktopApp => isRecord(app) && text(app.installationId) !== null && text(app.appId) !== null && text(app.name) !== null && entryHasView(app)).map(tile)
+    if (Array.isArray(value)) return sortDesktopApps(value.filter((app): app is DesktopApp => isRecord(app) && text(app.installationId) !== null && text(app.appId) !== null && text(app.name) !== null && entryHasView(app)).map(tile))
     if (!isRecord(value) || !Array.isArray(value.installations)) return undefined
-    return value.installations.flatMap((entry): DesktopApp[] => {
+    return sortDesktopApps(value.installations.flatMap((entry): DesktopApp[] => {
       if (!isRecord(entry) || !text(entry.installation_id) || !text(entry.app_id) || !isRecord(entry.active_release) || !entryHasView(entry)) return []
       const release = entry.active_release
       const windowMode = entryWindowMode(entry)
@@ -397,9 +437,9 @@ export const desktopAppsResource = defineResource<readonly DesktopApp[], undefin
         ...(devRoomId ? { devRoomId } : {}),
         ...(generation ? { generation } : {}),
       })]
-    })
+    }))
   },
-  merge: mergeById(app => app.installationId),
+  merge: mergeDesktopApps,
 })
 
 /** One finished piece of the Room's agent work, as `session work` (`FinishedRoomWork`) names it. */
