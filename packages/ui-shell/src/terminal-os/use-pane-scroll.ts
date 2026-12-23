@@ -138,6 +138,14 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     }
     return target.stay
   }
+  // Whether the live turn still waits for its prompt to be placed. A turn that already fills the pane without its prompt (a page
+  // reloaded into a long reply draws the newest parts first) has nothing to keep in view, so it does not wait: it follows its end.
+  const awaitsPrompt = () => {
+    const pane = area.current
+    if (!live || stayed.current !== undefined || !pane) return false
+    const turn = pane.querySelector<HTMLElement>(".ap-turn:last-of-type")
+    return !turn || turn.offsetHeight < pane.clientHeight || turn.querySelector("[data-turn-prompt]") !== null
+  }
   // The send scroll heads for the new prompt's turn; the Room may re-read the turns above it meanwhile, so it follows the turn.
   // It measures the turn, so the prompt lands whole under the pane's top edge.
   // A turn already near the top of the pane stays where it is, its prompt whole.
@@ -154,7 +162,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
   // While the reply streams too: once it fills the space under the prompt, the pane follows its end until the person scrolls away.
   const resumeIfAtEnd = (reserved = 0) => {
     const pane = area.current
-    if (!resumeAtEnd.current || reserved > 0 || (live && topTurn.current === turnId && stayed.current === undefined) || !pane || (!wasAtEnd.current && pane.scrollHeight - pane.scrollTop - pane.clientHeight > END_GAP)) return
+    if (!resumeAtEnd.current || reserved > 0 || (topTurn.current === turnId && awaitsPrompt()) || !pane || (!wasAtEnd.current && pane.scrollHeight - pane.scrollTop - pane.clientHeight > END_GAP)) return
     resumeAtEnd.current = false
     state.current = paneScrollUpdate(state.current, { kind: "latest" })
   }
@@ -176,7 +184,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     }
     // Once the first reply fills the space under its prompt (or its turn has settled), a reader who has not scrolled since
     // sending follows it, even while the send scroll is still under way: a reply that arrives in one burst is never left below the fold.
-    if (topTurn.current === turnId && reserved === 0 && (stayed.current !== undefined || !live) && (resumeAtEnd.current || (state.current.following && Date.now() < scrollingUntil.current))) {
+    if (topTurn.current === turnId && reserved === 0 && !awaitsPrompt() && (resumeAtEnd.current || (state.current.following && Date.now() < scrollingUntil.current))) {
       resumeAtEnd.current = false
       scrollingUntil.current = -Infinity
       sentPrompt.current = null

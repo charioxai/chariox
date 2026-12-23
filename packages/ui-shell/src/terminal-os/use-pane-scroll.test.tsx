@@ -341,3 +341,34 @@ test("Row 1647: compact phone pane keeps first message unclipped under Start of 
   assert.equal(ctrl.scrollTop, 0, "compact phone first turn must stay at scrollTop 0")
   assert.ok(prompt!.getBoundingClientRect().top >= ctrl.pane!.getBoundingClientRect().top, "phone first prompt must stay unclipped")
 })
+
+test("Row 1647: a running turn that already fills the pane opens at its end while its prompt is not drawn yet", async t => {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  // Hooks run in this order: the page is taken down while the frame stub is still there.
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  const frames = installFrameStub(t)
+
+  const ctrl = createPaneController({ paneTop: 112, clientWidth: 1000, clientHeight: 657, paddingTop: 4, paddingBottom: 12, turnOffsetTop: 46, turnHeight: 2400 })
+  const atEnd = () => ctrl.pane!.scrollHeight - ctrl.pane!.clientHeight
+
+  // A reloaded page mounts the pane before the transcript is read, then draws the newest parts of the turn without its prompt.
+  await act(async () => {
+    root.render(<Harness revision="r0" turnId={undefined} live={false} onlyTurn={false} showPrompt={false} ctrl={ctrl} />)
+    frames.flush()
+  })
+  await act(async () => {
+    root.render(<Harness revision="r1" turnId="turn-1" live={true} onlyTurn={true} showPrompt={false} ctrl={ctrl} />)
+    frames.flush()
+  })
+  assert.equal(ctrl.scrollTop, atEnd(), "the first drawn parts must show the end of the reply")
+
+  // The rest of the turn and its prompt arrive above.
+  ctrl.layout.turnHeight = 3000
+  await act(async () => {
+    root.render(<Harness revision="r2" turnId="turn-1" live={true} onlyTurn={true} showPrompt={true} ctrl={ctrl} />)
+    frames.flush()
+  })
+  assert.equal(ctrl.scrollTop, atEnd(), "the pane must stay at the end when the prompt is drawn")
+})
