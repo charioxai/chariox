@@ -459,14 +459,7 @@ impl CallService {
         let plan = self
             .plan_call_voice(&binding.owner_id, &binding.live_voice)
             .await?;
-        let tracked = self.begin_action(call_id, |call| match call.state {
-            CallState::RingingIn => Ok(()),
-            _ => Err(refuse(
-                "call_not_ringing",
-                "This call is no longer ringing.",
-                false,
-            )),
-        })?;
+        let mut tracked = self.begin_answer(call_id)?;
         let conversation = self.new_conversation(call_id, &binding, &plan);
         let greeting = greeting(
             CallDirection::Incoming,
@@ -488,11 +481,7 @@ impl CallService {
             )
             .await;
         if let Err(error) = self
-            .answer_call(
-                &tracked.modem_id,
-                &tracked.modem_call_id,
-                CallAudioUse::KernelVoice,
-            )
+            .answer_ringing(call_id, &mut tracked, CallAudioUse::KernelVoice)
             .await
         {
             engine.close().await;

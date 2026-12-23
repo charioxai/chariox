@@ -6,6 +6,7 @@ mod agent_book;
 pub mod agent_call;
 pub mod agent_loop;
 pub mod alsa_bridge;
+pub(crate) mod answering;
 mod book;
 pub mod bridge;
 pub mod callaudiod;
@@ -34,6 +35,8 @@ pub mod watcher;
 mod agent_call_tests;
 #[cfg(test)]
 mod agent_loop_tests;
+#[cfg(test)]
+mod answering_tests;
 #[cfg(test)]
 mod book_tests;
 #[cfg(test)]
@@ -234,6 +237,8 @@ pub struct CallService {
     decline_timeout: std::time::Duration,
     /// One reconcile at a time: two could both take the same new call for theirs.
     reconciling: tokio::sync::Mutex<()>,
+    /// Told whenever an action on a call is over, for a decline that waits for a running answer.
+    answer_over: tokio::sync::Notify,
     /// One call audio start or stop at a time: a stop that comes while a start runs waits for it, so a call that
     /// ends while its audio starts never keeps the audio.
     audio_ops: Arc<tokio::sync::Mutex<()>>,
@@ -554,6 +559,7 @@ impl CallService {
             decline_retry_delays: TEST_DECLINE_RETRY_DELAYS,
             decline_timeout: DEFAULT_DECLINE_TIMEOUT,
             reconciling: tokio::sync::Mutex::new(()),
+            answer_over: tokio::sync::Notify::new(),
             audio_ops: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             test_parts: None,
@@ -866,7 +872,19 @@ impl CallService {
         validate_modem_id(modem_id)?;
         validate_call_id(call_id)?;
 
-        let mut accepted = self.backend.accept_call(modem_id, call_id).await?;
+        let accepted = self.backend.accept_call(modem_id, call_id).await?;
+        self.start_answered(modem_id, call_id, accepted, audio_use)
+            .await
+    }
+
+    /// The audio and the entry of a call the modem just accepted.
+    async fn start_answered(
+        &self,
+        modem_id: &str,
+        call_id: &str,
+        mut accepted: ModemCall,
+        audio_use: CallAudioUse,
+    ) -> Result<(ModemCall, Option<BridgeHandle>), DaemonError> {
         let bridge = match audio_use {
             CallAudioUse::Person => None,
             CallAudioUse::KernelVoice => {

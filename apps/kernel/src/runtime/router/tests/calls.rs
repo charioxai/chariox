@@ -477,6 +477,110 @@ fn row_1569_a_call_that_ended_during_a_failed_action_gets_no_card_again() {
     );
 }
 
+/// The modem refuses `times` answers in a row and lists the ringing call again as a new one each time.
+fn refuse_answers(harness: &LocalRouterTestHarness, times: usize) {
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    modem.refuse_accepts((0..times).map(|_| crate::calls::modem::AcceptRefusal {
+        ends_entry: true,
+        lists: vec![ANNA.into()],
+    }));
+}
+
+#[test]
+fn row_1794_an_answer_the_modem_refuses_once_answers_the_same_call_without_a_second_card() {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let (_, scope, card) = ring(&harness, ANNA);
+    let call_id = open_calls(&harness).remove(0).call_id;
+    refuse_answers(&harness, 1);
+
+    tap(&harness, &scope, &card, "answer");
+    wait_until(&harness, "the refused answer", || {
+        modem.accept_history().len() == 1
+    });
+    // ModemManager's signals of the ended and the new entry arrive while the answer still runs.
+    signal(&harness, ModemSignal::Calls);
+    assert!(
+        ringing_cards(&harness, "phone").is_empty(),
+        "the call listed again has no card of its own"
+    );
+    wait_until(&harness, "the answered call", || {
+        open_calls(&harness)
+            .iter()
+            .any(|call| call.state == CallState::Active)
+    });
+    settle(&harness);
+
+    let open = open_calls(&harness);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].call_id, call_id);
+    assert_eq!(modem.accept_history().len(), 2);
+    assert!(ringing_cards(&harness, "phone").is_empty());
+}
+
+#[test]
+fn row_1794_an_answer_the_modem_keeps_refusing_leaves_the_card_with_plain_words_and_a_working_button(
+) {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let (_, scope, card) = ring(&harness, ANNA);
+    refuse_answers(&harness, 2);
+
+    tap(&harness, &scope, &card, "answer");
+    wait_until(&harness, "the card with the reason", || {
+        ringing_cards(&harness, "phone")
+            .iter()
+            .any(|(_, card)| card.message().contains("Could not answer the call"))
+    });
+    settle(&harness);
+    let mut cards = ringing_cards(&harness, "phone");
+    assert_eq!(cards.len(), 1, "one card for the one call");
+    let (scope, again) = cards.remove(0);
+    assert_eq!(again.id(), card.id(), "the same card");
+    assert_eq!(modem.accept_history().len(), 2);
+
+    tap(&harness, &scope, &again, "answer");
+    wait_until(&harness, "the answered call", || {
+        open_calls(&harness)
+            .iter()
+            .any(|call| call.state == CallState::Active)
+    });
+    assert_eq!(modem.accept_history().len(), 3);
+    assert_eq!(open_calls(&harness).len(), 1);
+}
+
+#[test]
+fn row_1794_a_call_held_back_during_an_answer_rings_when_the_answer_failed() {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let (_, _, _) = ring(&harness, ANNA);
+    let call_id = open_calls(&harness).remove(0).call_id;
+    // Two calls of the same number cannot be told apart: neither is answered.
+    modem.refuse_accepts([crate::calls::modem::AcceptRefusal {
+        ends_entry: true,
+        lists: vec![ANNA.into(), ANNA.into()],
+    }]);
+
+    // Not from the card: the command itself has to look at the modem again.
+    try_call(
+        &harness,
+        "phone",
+        CallCommand::Answer {
+            call_id,
+            handler: CallHandlerChoice::Person,
+        },
+    )
+    .unwrap_err();
+
+    wait_until(&harness, "a card for each call that rings", || {
+        ringing_cards(&harness, "phone").len() == 2
+    });
+    assert_eq!(modem.accept_history().len(), 1);
+}
+
 #[test]
 fn ringing_card_info_log_traces_the_winning_choice_and_external_closures_without_contact_data() {
     crate::test_support::isolated_env_test!();

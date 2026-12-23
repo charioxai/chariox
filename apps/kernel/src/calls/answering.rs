@@ -1,0 +1,287 @@
+//! An Answer the modem refuses (row 1794). A tap about a second after the first ring can come too early for the modem.
+//! ModemManager then ends its own entry of the call (reason `error`) although the call still rings, and lists the same
+//! call again as a new one. The kernel call stays the same for the person: the answer looks for that new entry for a
+//! short time and answers it once. One tap never answers more than one call, and never another caller's.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use crate::error::DaemonError;
+
+use super::book::TrackedCall;
+use super::bridge::{BridgeHandle, CallAudioUse};
+use super::modem::{ModemCall, ModemCallState};
+use super::{refuse, CallService};
+
+/// How long an answer the modem refused looks for the call that still rings.
+const LOOK_FOR: Duration = Duration::from_secs(2);
+/// The least time the look after a refused second try gets.
+const LOOK_AGAIN_FOR: Duration = Duration::from_millis(500);
+const LOOK_EVERY: Duration = Duration::from_millis(100);
+/// The second try waits this long after the refusal. Measured on the phone: refused 1.06 s after the first ring, never
+/// refused from 1.2 s on (42 calls).
+const SECOND_TRY_AFTER: Duration = Duration::from_millis(500);
+/// Someone declined the call while its answer was still running.
+pub(crate) const DECLINED_FIRST: &str = "call_declined_first";
+
+/// What became of an Answer to a call that still rings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum AnswerStep {
+    #[default]
+    None,
+    /// On its way to the modem. `declined`: someone declined meanwhile, so nothing more is answered.
+    Running { declined: bool, refused: bool },
+    /// The modem refused it. ModemManager may still list the ringing call again as a new one.
+    Refused,
+}
+
+impl AnswerStep {
+    /// The step once the action is over; `ringing` says that the call was left as it was.
+    pub(super) fn settled(self, ringing: bool) -> Self {
+        match self {
+            Self::Running { refused: true, .. } if ringing => Self::Refused,
+            Self::Running { .. } => Self::None,
+            other => other,
+        }
+    }
+}
+
+enum Look {
+    /// Rings under this modem call id.
+    Ringing(String),
+    NotYet,
+    /// Answered, ended, or not to be told apart from another caller's.
+    Over,
+}
+
+/// ModemManager's own mark for an entry it ended because the modem refused the answer.
+pub(super) fn ended_by_refusal(state: ModemCallState, state_reason: Option<&str>) -> bool {
+    state == ModemCallState::Terminated && state_reason == Some("error")
+}
+
+/// The one ringing call of the same caller that no open call stands for yet. A caller without a number cannot be told
+/// apart from another one, and two such calls cannot be told apart from each other: neither is taken.
+pub(super) fn listed_again<'a>(
+    modem_calls: &'a [ModemCall],
+    open: &BTreeMap<String, TrackedCall>,
+    refused: &TrackedCall,
+) -> Option<&'a ModemCall> {
+    let number = refused.snapshot.number.as_deref()?;
+    let mut same_caller = modem_calls.iter().filter(|call| {
+        call.modem_id == refused.modem_id
+            && call.is_declinable_incoming()
+            && call.number.trim() == number
+            && !open.values().any(|tracked| {
+                tracked.modem_id == call.modem_id && tracked.modem_call_id == call.id
+            })
+    });
+    let call = same_caller.next()?;
+    same_caller.next().is_none().then_some(call)
+}
+
+impl TrackedCall {
+    /// Whether `call` may be this call, listed again while its answer runs: it gets no card of its own until the
+    /// answer is over. ModemManager can list a call a moment before its number.
+    pub(super) fn may_be_listed_again_as(&self, call: &ModemCall) -> bool {
+        let number = call.number.trim();
+        matches!(self.answer, AnswerStep::Running { .. })
+            && self.modem_id == call.modem_id
+            && self
+                .snapshot
+                .number
+                .as_deref()
+                .is_some_and(|own| number.is_empty() || number == own)
+    }
+
+    /// From now on this call stands for another entry of the modem's list.
+    pub(super) fn follow(&mut self, modem_call_id: &str) -> (String, String) {
+        // The ring sound waits for the ringing screen by modem call id.
+        self.screen_drawn = false;
+        let old = std::mem::replace(&mut self.modem_call_id, modem_call_id.to_string());
+        (self.modem_id.clone(), old)
+    }
+}
+
+/// A modem that did not reply at all may still act on the first try: it gets no second one.
+fn is_refusal(error: &DaemonError) -> bool {
+    !matches!(error, DaemonError::RelayTransport { code, .. } if matches!(
+        code.as_str(),
+        "calls_modem_unavailable" | "calls_modem_exec_failed" | "calls_modem_timeout"
+    ))
+}
+
+impl CallService {
+    /// Answers a call taken with `begin_answer`. `tracked` follows the call when ModemManager lists it again.
+    pub(super) async fn answer_ringing(
+        &self,
+        call_id: &str,
+        tracked: &mut TrackedCall,
+        audio_use: CallAudioUse,
+    ) -> Result<(ModemCall, Option<BridgeHandle>), DaemonError> {
+        self.not_declined(call_id)?;
+        let first = self
+            .backend
+            .accept_call(&tracked.modem_id, &tracked.modem_call_id)
+            .await;
+        let accepted = match first {
+            Ok(accepted) => accepted,
+            Err(error) if !is_refusal(&error) => return Err(error),
+            Err(error) => {
+                let refused_at = Instant::now();
+                let rings = self
+                    .find_after_refusal(call_id, tracked, &error, refused_at + LOOK_FOR)
+                    .await;
+                if !rings {
+                    return Err(error);
+                }
+                self.not_declined(call_id)?;
+                tokio::time::sleep(SECOND_TRY_AFTER.saturating_sub(refused_at.elapsed())).await;
+                self.not_declined(call_id)?;
+                match self
+                    .backend
+                    .accept_call(&tracked.modem_id, &tracked.modem_call_id)
+                    .await
+                {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // No third try, but the call that rings on keeps its card: ModemManager may need a moment
+                        // to list it once more.
+                        if is_refusal(&error) {
+                            let until =
+                                (refused_at + LOOK_FOR).max(Instant::now() + LOOK_AGAIN_FOR);
+                            self.find_after_refusal(call_id, tracked, &error, until)
+                                .await;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        let (modem_id, modem_call_id) = (tracked.modem_id.clone(), tracked.modem_call_id.clone());
+        self.start_answered(&modem_id, &modem_call_id, accepted, audio_use)
+            .await
+    }
+
+    /// Looks for the call after the modem refused to answer it, and logs what was found.
+    async fn find_after_refusal(
+        &self,
+        call_id: &str,
+        tracked: &mut TrackedCall,
+        error: &DaemonError,
+        until: Instant,
+    ) -> bool {
+        let refused_at = Instant::now();
+        let refused_at_ms = crate::session::unix_epoch_ms();
+        self.note_refusal(call_id);
+        let old = tracked.modem_call_id.clone();
+        let rings = self.look_for_ringing(call_id, tracked, until).await;
+        crate::logging::warn_with_fields(
+            "calls.answer",
+            if rings {
+                "the modem refused the answer; the call still rings"
+            } else {
+                "the modem refused the answer; no ringing call of the same caller was found"
+            },
+            serde_json::json!({
+                "call_id": call_id,
+                "modem_call_id": old,
+                "rings_as": rings.then_some(&tracked.modem_call_id),
+                "after_ring_ms": refused_at_ms.saturating_sub(tracked.snapshot.started_at_ms),
+                "looked_ms": refused_at.elapsed().as_millis() as u64,
+                "error": error.to_string(),
+            }),
+        );
+        rings
+    }
+
+    async fn look_for_ringing(
+        &self,
+        call_id: &str,
+        tracked: &mut TrackedCall,
+        until: Instant,
+    ) -> bool {
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            match tokio::time::timeout(left, self.look_once(call_id, tracked)).await {
+                Ok(Look::Ringing(modem_call_id)) => {
+                    tracked.modem_call_id = modem_call_id;
+                    return true;
+                }
+                Ok(Look::NotYet) => tokio::time::sleep(LOOK_EVERY.min(left)).await,
+                Ok(Look::Over) | Err(_) => return false,
+            }
+        }
+    }
+
+    async fn look_once(&self, call_id: &str, tracked: &TrackedCall) -> Look {
+        // No reconcile runs meanwhile: one that read the modem before the call was listed again would end it.
+        let _one_at_a_time = self.reconciling.lock().await;
+        let Ok(modem_calls) = self.read_modem_calls(&tracked.modem_id).await else {
+            return Look::NotYet;
+        };
+        match modem_calls
+            .iter()
+            .find(|call| call.id == tracked.modem_call_id)
+        {
+            Some(call) if call.is_declinable_incoming() => return Look::Ringing(call.id.clone()),
+            Some(call)
+                if ended_by_refusal(call.state, call.state_reason.as_deref())
+                    && tracked.snapshot.number.is_some() => {}
+            _ => return Look::Over,
+        }
+        let mut state = self.lock();
+        let Some(call) = listed_again(&modem_calls, &state.calls, tracked) else {
+            return Look::NotYet;
+        };
+        let Some(open) = state.calls.get_mut(call_id) else {
+            return Look::Over;
+        };
+        let old = open.follow(&call.id);
+        state.kernel_ended.insert(old);
+        Look::Ringing(call.id.clone())
+    }
+
+    fn note_refusal(&self, call_id: &str) {
+        if let Some(AnswerStep::Running { refused, .. }) = self
+            .lock()
+            .calls
+            .get_mut(call_id)
+            .map(|tracked| &mut tracked.answer)
+        {
+            *refused = true;
+        }
+    }
+
+    fn not_declined(&self, call_id: &str) -> Result<(), DaemonError> {
+        match self.lock().calls.get(call_id).map(|tracked| tracked.answer) {
+            Some(AnswerStep::Running { declined: true, .. }) => {
+                Err(refuse(DECLINED_FIRST, "The call was declined.", false))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Tells a running answer that the call was declined and waits until it is over. False when none was running.
+    pub(super) async fn decline_over_answer(&self, call_id: &str) -> bool {
+        let mut told = false;
+        loop {
+            let over = self.answer_over.notified();
+            tokio::pin!(over);
+            over.as_mut().enable();
+            match self
+                .lock()
+                .calls
+                .get_mut(call_id)
+                .map(|tracked| &mut tracked.answer)
+            {
+                Some(AnswerStep::Running { declined, .. }) => *declined = true,
+                _ => return told,
+            }
+            told = true;
+            over.await;
+        }
+    }
+}
