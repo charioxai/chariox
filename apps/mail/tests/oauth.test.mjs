@@ -352,10 +352,11 @@ async function withSettingsForm(backend, body, callbacks = {}) {
   try {
     const calls = [];
     const setupPanel = makeEl('div');
+    const accountsPanel = makeEl('div');
     const controller = createSettingsController({
       modalEl: makeEl('div'),
       tabsEl: makeEl('div'),
-      panelsByTab: { setup: setupPanel },
+      panelsByTab: { setup: setupPanel, accounts: accountsPanel },
       closeBtnEl: makeEl('button'),
       callBackend: async (method, input) => {
         calls.push({ method, input });
@@ -384,13 +385,49 @@ async function withSettingsForm(backend, body, callbacks = {}) {
     )[0];
     await discoverBtn.click();
     const oauthBtn = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Sign in with Google'))[0];
-    await body({ controller, oauthBtn, intervals, setupPanel, calls });
+    await body({ controller, oauthBtn, intervals, setupPanel, accountsPanel, calls });
   } finally {
     globalThis.document = origDocument;
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;
   }
 }
+
+describe('an account whose mail does not come', () => {
+  const servers = { imap: { host: 'imap.example.org', port: 993 }, smtp: { host: 'smtp.example.org', port: 465 } };
+  const google = { id: 'work', vaultAccountLabel: 'work', email: 'alice@example.org', displayName: 'Alice', provider: 'google', authKind: 'oauth2', imap: { host: 'imap.gmail.com', port: 993 }, smtp: { host: 'smtp.gmail.com', port: 465 } };
+  const own = { id: 'own', vaultAccountLabel: 'own', email: 'bob@example.org', displayName: 'Bob', provider: 'generic', authKind: 'app_password', ...servers };
+  const state = { accounts: [google, own], preferences: {}, availableActions: [] };
+  const button = (panel, text) => walk(panel, (n) => n.tagName === 'BUTTON' && n.textContent === text)[0];
+  const manual = (panel) => walk(panel, (n) => n.tagName === 'DETAILS')[0];
+
+  it('signs in again with the provider Mail knows, also for an address at a company', async () => {
+    await withSettingsForm(async () => undefined, async ({ controller, setupPanel, calls }) => {
+      calls.length = 0;
+      controller.open(state, 'setup', { account: google });
+      assert.equal(manual(setupPanel).open, false);
+      await button(setupPanel, 'Sign in with Google').click();
+      assert.deepEqual(calls.map(({ method }) => method), ['chariox.oauth.start']);
+      assert.equal(calls[0].input.email, 'alice@example.org');
+      assert.equal(calls[0].input.account, 'work');
+      controller.close();
+    });
+  });
+
+  it('shows its mail servers and opens the form with them', async () => {
+    await withSettingsForm(async () => undefined, async ({ controller, setupPanel, accountsPanel }) => {
+      controller.open(state, 'accounts', { account: own });
+      const shown = walk(accountsPanel, (n) => n.textContent.includes('imap.example.org'))[0];
+      assert.equal(shown?.textContent, 'Mail servers: imap.example.org (port 993) and smtp.example.org (port 465)');
+      await button(accountsPanel, 'Set up again').click();
+      assert.equal(manual(setupPanel).open, true);
+      const values = walk(setupPanel, (n) => n.tagName === 'INPUT').map((n) => n.value);
+      for (const value of ['bob@example.org', 'Bob', 'own', 'imap.example.org', 'smtp.example.org']) {
+        assert.ok(values.includes(value), `${value}: ${values}`);
+      }
+    });
+  });
+});
 
 describe('mail_setup_plan real entry point (MailActions.mailSetupPlan)', () => {
   it('routes email string and preferredRoute through MailActions.mailSetupPlan', async () => {

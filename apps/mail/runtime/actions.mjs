@@ -61,11 +61,12 @@ const UNREACHABLE = new Set([
   'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'ETIMEDOUT',
 ]);
 
-/** What keeps mail from coming, in the words the person and the agent both need: which server, and how it answered. */
-function mailTrouble(account) {
+/** An account's servers and what keeps mail from coming: the bar, Settings and the agent all name the same server. */
+function mailServers(account) {
   const code = account.lastErrorCode;
   const trouble = !code ? null : UNREACHABLE.has(code) ? 'server_unreachable' : code === 'sign_in_refused' ? 'server_refused' : 'mail_not_fetched';
-  return { server: account.imap?.host ?? '', trouble };
+  const named = (server) => ({ host: server?.host ?? '', port: server?.port ?? 0 });
+  return { server: account.imap?.host ?? '', trouble, imap: named(account.imap), smtp: named(account.smtp) };
 }
 const SIGN_IN_LOOKS_LOST = 5;
 
@@ -129,10 +130,11 @@ export class MailActions {
         email: a.email,
         displayName: a.displayName,
         provider: a.providerId,
+        authKind: a.authKind,
         vaultAccountLabel: a.vaultAccountLabel,
         status: a.status,
         lastErrorCode: a.lastErrorCode,
-        ...mailTrouble(a),
+        ...mailServers(a),
         unreadCount: a.unreadCount,
       })),
       folders,
@@ -316,7 +318,7 @@ export class MailActions {
         vaultAccountLabel: a.vaultAccountLabel,
         status: a.status,
         lastErrorCode: a.lastErrorCode,
-        ...mailTrouble(a),
+        ...mailServers(a),
         unreadCount: a.unreadCount,
         sendPermitted: true,
       })),
@@ -1504,7 +1506,7 @@ export class MailActions {
       this.db.endSignIn(flowId, 'connected');
       return standing('connected', null);
     }
-    const { server, trouble } = mailTrouble(kept);
+    const { server, trouble } = mailServers(kept);
     const next = {
       server_unreachable: `The sign-in worked, but Mail cannot reach ${server}. The person checks the server in Account settings; mail_sync tries again.`,
       server_refused: `${server} refused the sign-in for ${email}. Start again with mail_sign_in; the person signs in with that address.`,

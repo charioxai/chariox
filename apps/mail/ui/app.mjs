@@ -271,7 +271,7 @@ function updateHealthBanner() {
     showGlobalBanner(text, {
       tone: 'danger',
       actionLabel: action,
-      onAction: () => settings.open(state, opens, { email: opens === 'setup' ? errored.email : null }),
+      onAction: () => settings.open(state, opens, { account: errored }),
     });
     return;
   }

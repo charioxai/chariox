@@ -89,6 +89,8 @@ export function createSettingsController({
   let pendingSetupEmail = null;
   // The account that was just added, until its mail server has let it in.
   let connecting = null;
+  // An account Mail has, to be signed in or set up again: the form starts with what Mail knows of it.
+  let pendingSetupAccount = null;
   let editingAccountId = null;
   let activeOAuthCleanup = null;
 
@@ -587,7 +589,13 @@ export function createSettingsController({
     applyConfig(latestDiscovery?.imap ? latestDiscovery : GOOGLE_DEFAULT_CONFIG, { expandManual: false });
 
     panel.append(intro, emailField, actionsWrap, statusMsg, errBox, manualDetails);
-    if (pendingSetupEmail) {
+    if (pendingSetupAccount) {
+      const { email, displayName: name, provider, authKind, vaultAccountLabel, imap, smtp } = pendingSetupAccount;
+      pendingSetupAccount = null;
+      emailInput.value = email;
+      displayName.inp.value = name && name !== email ? name : '';
+      applyConfig({ providerId: provider, authKind, vaultAccountLabel, imap, smtp }, { expandManual: authKind !== 'oauth2' });
+    } else if (pendingSetupEmail) {
       emailInput.value = pendingSetupEmail;
       pendingSetupEmail = null;
       void runDiscovery();
@@ -783,8 +791,18 @@ export function createSettingsController({
       callbacks.onAccountsChanged?.();
     });
 
-    actionRow.append(saveBtn, removeBtn);
-    panel.append(selWrap, nameField, swatchField, avatarRow, replyToField, sigField, sigPosField, actionRow);
+    const serversNote = document.createElement('div');
+    serversNote.className = 'setup-manual-note';
+    const named = [acc.imap, acc.smtp].filter((server) => server?.host).map(({ host, port }) => `${host} (port ${port})`);
+    serversNote.textContent = `Mail servers: ${named.join(' and ')}`;
+    const againBtn = document.createElement('button');
+    againBtn.type = 'button';
+    againBtn.className = 'btn-ghost';
+    againBtn.textContent = acc.authKind === 'oauth2' ? 'Sign in again' : 'Set up again';
+    againBtn.addEventListener('click', () => open(state, 'setup', { account: acc }));
+
+    actionRow.append(saveBtn, againBtn, removeBtn);
+    panel.append(selWrap, serversNote, nameField, swatchField, avatarRow, replyToField, sigField, sigPosField, actionRow);
   }
 
   // ---- Tab 3: Sync, Delete & Display Policies ----
@@ -1097,8 +1115,10 @@ export function createSettingsController({
     panel.append(toggles, agentTitle, agentDesc, agentListWrap, allowTitle, allowListWrap, dataTitle, dataRow, dataNote);
   }
 
-  function open(state, tab = 'setup', { email = null } = {}) {
+  function open(state, tab = 'setup', { email = null, account = null } = {}) {
     pendingSetupEmail = email;
+    if (account && tab === 'setup') pendingSetupAccount = account;
+    if (account) editingAccountId = account.id;
     setTab(tab);
     render(state);
     modalEl?.classList.remove('hidden');
