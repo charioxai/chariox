@@ -5,15 +5,16 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import { MachineTerminal } from "./room-terminal.js"
+import RoomTerminal, { MachineTerminal } from "./room-terminal.js"
 import { setRoomTerminalEmulatorForTests } from "./room-terminal-emulator.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
-test("the question about a terminal that comes back because a program runs is closed with Escape", async t => {
-  const previous = { matchMedia: window.matchMedia, scrollIntoView: window.HTMLElement.prototype.scrollIntoView }
+for (const view of ["Room", "machine"] as const) test(`the question about a terminal that comes back because a program runs is closed with Escape (${view})`, async t => {
+  const previous = { observer: window.ResizeObserver, matchMedia: window.matchMedia, scrollIntoView: window.HTMLElement.prototype.scrollIntoView }
   window.matchMedia = (() => ({ matches: false, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   window.HTMLElement.prototype.scrollIntoView = () => {}
+  window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver
   setRoomTerminalEmulatorForTests(() => ({ screen: { reset() {}, ready() {}, write: async () => {} }, fit: () => ({ cols: 80, rows: 24 }), focus() {}, applyTheme() {}, dispose() {} }))
   let busy = false
   const asked: string[] = []
@@ -37,11 +38,13 @@ test("the question about a terminal that comes back because a program runs is cl
   const frame = document.body.appendChild(document.createElement("div")), root = createRoot(frame)
   t.after(async () => {
     await act(async () => root.unmount()); frame.remove(); setRoomTerminalEmulatorForTests(null)
-    window.matchMedia = previous.matchMedia; window.HTMLElement.prototype.scrollIntoView = previous.scrollIntoView
+    window.ResizeObserver = previous.observer; window.matchMedia = previous.matchMedia; window.HTMLElement.prototype.scrollIntoView = previous.scrollIntoView
   })
   const settle = () => new Promise(resolve => setTimeout(resolve, 20))
-  await act(async () => { root.render(<MachineTerminal navigator={navigator} host={host} selected={kernel} kernels={[kernel]} />); await settle() })
-  const close = () => frame.querySelector<HTMLElement>('[data-terminal-close="k1:t2"]')
+  await act(async () => { root.render(view === "Room"
+    ? <RoomTerminal host={host} kernelId={"k1" as never} roomId="r1" name="Room" agents={[]} selectedAgent={null} machineOf={() => null} visible />
+    : <MachineTerminal navigator={navigator} host={host} selected={kernel} kernels={[kernel]} />); await settle() })
+  const close = () => frame.querySelector<HTMLElement>(`[data-terminal-close="${view === "Room" ? "t2" : "k1:t2"}"]`)
   assert.ok(close(), "two terminals are shown")
   busy = true
   await act(async () => { close()!.click(); await settle() })
