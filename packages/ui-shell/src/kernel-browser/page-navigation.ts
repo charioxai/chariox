@@ -58,6 +58,8 @@ export class BrowserNavigationTransition {
  private retryTimer: ReturnType<typeof setTimeout> | undefined
  private running: Promise<void> | undefined
  private warming: Promise<void> | undefined
+ private warmRefused = false
+ private warmOthers = 0
  private closed = false
  private presented: {documentId:string;viewport:BrowserViewport;cropped:boolean} | undefined
  private restart = false
@@ -231,15 +233,21 @@ export class BrowserNavigationTransition {
   if(this.historyPaintPending!==packet.document_id)this.historyPaintPending=undefined
   this.beginDocument(packet.document_id)
  }
- /** Pre-attach and park the Tab display after initial mirror paint so the first navigation avoids a cold subscribe RTT. */
- warm(allowHistory = false): void {
-  if(this.closed||(this.active&&!(allowHistory&&this.showingHistory))||this.display||this.running||this.displayless||this.warming)return
+ /** Attaches and parks the Tab display before the first navigation needs it. "busy": an attempt or a switch is still under way, look again later; "done": it is there, or can never be. */
+ warm(allowHistory = false): "started" | "busy" | "done" {
+  if(this.closed||this.displayless||this.warmRefused)return "done"
+  if(this.warming||this.running||(this.active&&!(allowHistory&&this.showingHistory)))return "busy"
+  if(this.display)return "done"
   this.warming=this.options.attach().then(async display=>{
    if(this.closed||this.display){await display.close({preserveFrame:true}).catch(()=>{});return}
-   if(!display.tabDisplay||!display.park){await display.close({preserveFrame:true}).catch(()=>{});return}
+   if(!display.tabDisplay||!display.park){
+    // The kernel answers like this for a page it can never keep as a Tab display, but also for one that is opening its next document right now.
+    this.warmRefused=++this.warmOthers>=3
+    await display.close({preserveFrame:true}).catch(()=>{});return}
    this.display=display
    if(!this.active||this.showingHistory){await display.park(true).catch(()=>{});if(!this.closed&&this.display===display&&(!this.active||this.showingHistory)&&!this.running&&!this.pending){this.noteParked();this.watch(display)}}
-  },()=>{/* cold attach will retry on actual navigation */}).finally(()=>{this.warming=undefined})
+  },error=>{this.warmRefused=regionNeverBinds(error)||tabVideoIsOff(error)/* else asked again; an actual navigation attaches by itself */}).finally(()=>{this.warming=undefined})
+  return "started"
  }
  private markSuperseded(documentId: string | undefined): void {
   if(!documentId)return
