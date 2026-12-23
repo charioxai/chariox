@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncWriteExt as _, DuplexStream};
+use tokio::io::DuplexStream;
 
 use super::*;
 use crate::calls::CallFuture;

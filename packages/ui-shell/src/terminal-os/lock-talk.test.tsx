@@ -115,7 +115,7 @@ test("a tap on the microphone stops, and Talk again starts, with an answer at on
   await phone.says(locked)
   assert.equal(phone.text("[data-lock-talk]"), null)
 
-  for (const state of ["nothing_heard", "no_microphone", "heard", "failed"]) {
+  for (const state of ["nothing_heard", "no_microphone", "answered", "failed"]) {
     await phone.hears(state)
     const before: number = phone.asked.length
     await phone.click("[data-action='lock-talk-again']")
