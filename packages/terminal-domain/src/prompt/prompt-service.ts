@@ -739,7 +739,9 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
     for (const row of queueChanges.get()) {
       if (!row.answered || row.agent.kernelId !== kernelId || row.agent.sessionId !== roomId) continue
       const queued = records(record(record(session.prompt_states)?.[row.agent.agentId])?.queued_prompts).find(item => item.id === row.promptId)
-      if (row.kind === "edit" ? !queued || queued.prompt === row.prompt : !queued) queueChanges.update(rows => rows.filter(candidate => candidate !== row))
+      // A trigger's request is held inside its frame: it has the edited text once the same edit would leave it as it is.
+      const edited = queued?.prompt_origin === "http" ? withTriggerRequest(text(queued.prompt), row.prompt ?? "") : row.prompt
+      if (row.kind === "edit" ? !queued || queued.prompt === edited : !queued) queueChanges.update(rows => rows.filter(candidate => candidate !== row))
     }
     // A locally held queued prompt is pruned immediately once a fresher Room state reports it is no longer queued.
     if (pending.get().some(row => row.state === "queued" && row.promptId !== undefined && row.agent.kernelId === kernelId && row.agent.sessionId === roomId)) {

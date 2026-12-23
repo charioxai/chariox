@@ -61,7 +61,7 @@ function harness(shared = false) {
       if ("UpdateAgentProfile" in request || "UpdateAgentConfig" in request || "CreateWorkspaceWorktree" in request || "CreateWorkspaceDirectory" in request || "DestroyAgent" in request || "SetAgentParent" in request || "HideAgent" in request || "SpawnAgent" in request || "ListProviderAccountProfiles" in request || "GetProviderCatalog" in request) return reply as T
       if (("SteerQueuedPrompt" in request || "CancelQueuedPrompt" in request || "UpdateQueuedPrompt" in request) && hold.queue) await hold.queue
       if ("SteerQueuedPrompt" in request && queueErrors.length) throw queueErrors.shift()!
-      if ("CreateAgentTrigger" in request || "SteerQueuedPrompt" in request || "CancelQueuedPrompt" in request) return reply as T
+      if ("CreateAgentTrigger" in request || "SteerQueuedPrompt" in request || "CancelQueuedPrompt" in request || "UpdateQueuedPrompt" in request) return reply as T
       if ("CancelActivePrompt" in request) { if (cancelError) throw cancelError; return reply as T }
       if ("SubmitPrompt" in request && /^\/sudo\b/.test((request.SubmitPrompt as { prompt: string }).prompt) && !passkeyFeed) throw new Error("Machine access is not available on this connection yet. Wait for the passkey feed after connecting.")
       if ("SubmitPrompt" in request) { if (options?.expectedFailure) expectedSubmits.push(options.expectedFailure); if (hold.submit) await hold.submit; if (submitErrors.length) throw submitErrors.shift()!; return reply as T }
@@ -659,6 +659,22 @@ for (const held of [true, false]) test(`an edited trigger request is sent inside
   }
   assert.equal(await sent("q", "Two rooms"), framed("Two rooms"))
   assert.equal(await sent("own", "Two rooms"), "Two rooms", "a person's own prompt is sent as typed")
+  await h.service.close()
+})
+
+test("an edited trigger request leaves the row to the Room once the Room has it, so a later edit by somebody else shows", async () => {
+  const h = harness()
+  const framed = (input: unknown) => `Answer guests.\n\n<chariox-trigger-input kind="http">\n${JSON.stringify({ input })}\n</chariox-trigger-input>`
+  const room = (prompt: string) => ({ SessionState: { session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: [{ id: "q", prompt, prompt_origin: "http" }] } } } } })
+  h.answer({ QueuedPromptUpdated: { session_id: "r", prompt: { id: "q" } } })
+  for (const [before, typed, after] of [[{ name: "Ben" }, " Two rooms ", { prompt: " Two rooms " }], [{ name: "Ben" }, "name: Ben", { name: "Ben" }]] as const) {
+    h.held(room(framed(before)))
+    await h.service.updateQueued(agent, "q", typed)
+    h.roomChanged(room(framed({ prompt: "an older state" })))
+    assert.deepEqual(h.service.queueChanges.get().map(change => change.prompt), [typed], "the typed text stays until the Room has it")
+    h.roomChanged(room(framed(after)))
+    assert.deepEqual(h.service.queueChanges.get(), [], "the Room's own row shows from here on")
+  }
   await h.service.close()
 })
 
