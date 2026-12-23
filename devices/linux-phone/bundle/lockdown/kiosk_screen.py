@@ -440,7 +440,7 @@ class ScreenController:
         schedule_cover_release,
         cancel_cover_release,
         show_neutral=lambda ringing: None,
-        talk=lambda: None,
+        talk=lambda on: None,
         idle_secs=LOCK_IDLE_OFF_SECS,
         short_press_max_secs=SHORT_PRESS_MAX_SECS,
         wake_absorb_secs=WAKE_ABSORB_SECS,
@@ -474,6 +474,8 @@ class ScreenController:
         self.page_reports = False
         self.page_lock = False
         self.page_call = False
+        self.page_listens = False
+        self.talking = False
         # The page still said "lock screen" when the phone was unlocked: it has yet to draw the unlocked screen.
         self._page_lock_is_old = False
         self.cover_neutral = False
@@ -527,7 +529,9 @@ class ScreenController:
 
     def _may_go_dark(self):
         uncovered = not self.cover_visible or self.cover_neutral
-        return self.locked and not self.screen_off and uncovered and not self.ringing_in
+        # A page that says the phone listens keeps the screen lit. Without its word the screen goes dark in time, which
+        # ends the listening: nobody would see that the phone records.
+        return self.locked and not self.screen_off and uncovered and not self.ringing_in and not self.page_listens
 
     def _disarm_idle(self):
         self._idle_deadline = None
@@ -553,7 +557,13 @@ class ScreenController:
             self.cover_neutral = False
             self._hide_cover()
 
+    def _end_talk(self):
+        if self.talking:
+            self.talking = False
+            self._talk(False)
+
     def _request_blank(self, now):
+        self._end_talk()
         self._disarm_idle()
         self._cancel_release()
         self.screen_off = True
@@ -664,6 +674,8 @@ class ScreenController:
         self.page_reports = report is not None
         self.page_lock, self.page_call = report or (False, False)
         self._page_lock_is_old = self._page_lock_is_old and self.page_lock
+        if self.page_call:
+            self._end_talk()
         if not self.locked:
             return None
         if self.page_lock and not self._page_lock_is_old:
@@ -692,6 +704,14 @@ class ScreenController:
             return None
         self._release_when_drawn(now)
         return "drawn"
+
+    def on_page_listens(self, listens, now):
+        """The page's word that its lock screen shows "Listening"."""
+        if listens == self.page_listens:
+            return
+        self.page_listens = listens
+        if self.locked and not self.screen_off:
+            self._arm_idle(now)
 
     def set_initial_lock(self, locked, pin_configured, now):
         self.locked = bool(locked)
@@ -725,6 +745,7 @@ class ScreenController:
                 else:
                     self._release_when_drawn(now)
         elif not self.locked and prev_locked:
+            self._end_talk()
             self._lock_pending = False
             self._locked_at = None
             self._lock_paint_confirmed = False
@@ -793,7 +814,8 @@ class ScreenController:
 
     def _start_talk(self, now):
         """The second press: the phone listens, with the screen lit, whatever the first press did to it."""
-        self._talk()
+        self.talking = True
+        self._talk(True)
         locks_now = not self.locked and not self._lock_pending
         if locks_now:
             # The machine locks the phone on one of the two presses, with or without a PIN. Its word must not darken the
@@ -835,6 +857,7 @@ class ScreenController:
             return None
         self.ringing_in = ringing_in
         if ringing_in:
+            self._end_talk()
             self._disarm_idle()
             if self.screen_off:
                 self._wake(now, absorb_touch=False)
@@ -1008,6 +1031,7 @@ class ScreenGuard:
         report = self._page.glass_report()
         fd = self._page.fileno()
         self.controller.on_page_shows(report, time.monotonic())
+        self.controller.on_page_listens(self._page.page_listens(), time.monotonic())
         if fd is None:
             self._page_source = GLib.timeout_add_seconds(2, self._watch_page)
         else:
@@ -1024,6 +1048,7 @@ class ScreenGuard:
             self._watch_page()
             return False
         self.controller.on_page_shows(report, time.monotonic())
+        self.controller.on_page_listens(self._page.page_listens(), time.monotonic())
         return True
 
     def _write_state(self, blanked=None):
@@ -1034,8 +1059,8 @@ class ScreenGuard:
             self.screen_state_path, self._blanked, pid=os.getpid(), use=use, talk_pressed_ms=self._talk_pressed_ms
         )
 
-    def _talk(self):
-        self._talk_pressed_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+    def _talk(self, on):
+        self._talk_pressed_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000 if on else None
         self._write_state()
 
     def _make_cover(self):

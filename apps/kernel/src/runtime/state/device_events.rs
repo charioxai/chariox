@@ -119,6 +119,7 @@ impl KernelRuntimeState {
             lock_watch,
             lock_cleanup,
             call_hold,
+            self.run_press_to_talk(),
             connectivity_recovery
         );
     }

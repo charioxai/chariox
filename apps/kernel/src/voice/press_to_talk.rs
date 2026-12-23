@@ -1,0 +1,213 @@
+//! Row 1409: a double press of the power key makes a phone listen, also while it is locked. The machine records the
+//! sound itself, so that listening does not wait for the page. The sound stays in memory: it is never written to a
+//! file, and it is gone when listening ends.
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::calls::CallTranscriber;
+use crate::dictation::streaming::{
+    BargeInDetector, BargeInEvent, CALL_MIN_UTTERANCE_SPEECH_FRAMES, VAD_FRAME_BYTES,
+};
+use crate::error::DaemonError;
+use crate::local::{LockTalk, LockTalkState};
+
+/// A press in a pocket: nobody speaks, and the microphone goes off again.
+pub(crate) const NOBODY_SPEAKS: Duration = Duration::from_secs(6);
+/// The longest recording, also in a loud place where the end of the sentence cannot be heard.
+pub(crate) const LONGEST: Duration = Duration::from_secs(30);
+const SECOND_OF_SOUND: usize = 16_000 * 2;
+/// Sound before the detector's onset that still belongs to the sentence.
+const PRE_ROLL: usize = SECOND_OF_SOUND * 2 / 5;
+
+/// PipeWire's recorder, writing raw sound to its output. The process ends when this is dropped.
+pub(crate) struct Recorder {
+    sound: tokio::process::ChildStdout,
+    _process: tokio::process::Child,
+}
+
+impl AsyncRead for Recorder {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.sound).poll_read(context, buffer)
+    }
+}
+
+pub(crate) fn record(recorder: &Path, runtime_dir: &Path) -> std::io::Result<Recorder> {
+    let mut process = crate::process_spawn::async_command(recorder)
+        .args(["--raw", "--rate", "16000", "--channels", "1"])
+        .args(["--format", "s16", "--latency", "20ms", "-"])
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let sound = process
+        .stdout
+        .take()
+        .ok_or(std::io::ErrorKind::BrokenPipe)?;
+    Ok(Recorder {
+        sound,
+        _process: process,
+    })
+}
+
+/// Words being worked out from the first `sound` bytes; dropping it stops the work.
+struct Decode {
+    sound: usize,
+    words: JoinHandle<Result<String, DaemonError>>,
+}
+
+impl Decode {
+    fn start(transcriber: &Arc<dyn CallTranscriber>, heard: &[u8]) -> Self {
+        let (transcriber, sound) = (Arc::clone(transcriber), heard.to_vec());
+        Self {
+            sound: heard.len(),
+            words: tokio::spawn(async move { transcriber.transcribe_16khz_pcm(&sound).await }),
+        }
+    }
+
+    async fn words(&mut self) -> Result<String, DaemonError> {
+        match (&mut self.words).await {
+            Ok(words) => words.map(|words| words.trim().to_owned()),
+            Err(error) => Err(super::refuse("voice_stopped", &error.to_string(), true)),
+        }
+    }
+}
+
+impl Drop for Decode {
+    fn drop(&mut self) {
+        self.words.abort();
+    }
+}
+
+fn talk(state: LockTalkState, words: &str) -> LockTalk {
+    LockTalk {
+        state,
+        words: words.to_owned(),
+    }
+}
+
+/// Follows one sentence from the microphone and shows it as it is understood. Returns what stays on the screen.
+pub(crate) async fn listen<S: AsyncRead + Unpin>(
+    recorder: S,
+    transcriber: Arc<dyn CallTranscriber>,
+    show: impl Fn(LockTalk),
+) -> LockTalk {
+    use LockTalkState::*;
+    let started = Instant::now();
+    let mut recorder = Some(recorder);
+    let mut detector = BargeInDetector::for_phone_call();
+    let mut heard: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; VAD_FRAME_BYTES];
+    let (mut voiced_until, mut decoded, mut microphone_works) = (0, 0, false);
+    let mut words = String::new();
+    let mut decode: Option<Decode> = None;
+    show(talk(Listening, ""));
+    let spoke = loop {
+        let Some(microphone) = recorder.as_mut() else {
+            break true;
+        };
+        let speaking = detector.is_speaking();
+        let limit = if speaking { LONGEST } else { NOBODY_SPEAKS };
+        let read = tokio::select! {
+            read = microphone.read(&mut chunk) => read.unwrap_or(0),
+            result = async { decode.as_mut().expect("checked below").words().await }, if decode.is_some() => {
+                decode = None;
+                if let Ok(so_far) = result {
+                    if so_far != words {
+                        words = so_far;
+                        show(talk(Listening, &words));
+                    }
+                }
+                continue;
+            }
+            () = tokio::time::sleep_until(started + limit) => break speaking,
+        };
+        if read == 0 {
+            break speaking;
+        }
+        let sound = &chunk[..read];
+        microphone_works |= sound.iter().any(|byte| *byte != 0);
+        heard.extend_from_slice(sound);
+        for event in detector.feed_pcm_events(sound) {
+            // A cough or a knock is no sentence.
+            let long_enough = || {
+                detector
+                    .last_utterance_stats()
+                    .is_some_and(|said| said.speech_frames >= CALL_MIN_UTTERANCE_SPEECH_FRAMES)
+            };
+            if event == BargeInEvent::SpeechEnded && long_enough() {
+                recorder = None;
+            }
+        }
+        if !detector.is_speaking() {
+            if recorder.is_some() && heard.len() > PRE_ROLL {
+                heard.drain(..heard.len() - PRE_ROLL);
+                (voiced_until, decoded) = (0, 0);
+                decode = None;
+                if !words.is_empty() {
+                    words.clear();
+                    show(talk(Listening, ""));
+                }
+            }
+            continue;
+        }
+        if detector.voiced_frame() {
+            voiced_until = heard.len();
+        }
+        let paused = voiced_until > decoded
+            && detector.ready_for_early_decode(CALL_MIN_UTTERANCE_SPEECH_FRAMES);
+        if decode.is_none()
+            && transcriber.early_decode()
+            && (paused || heard.len() - decoded >= SECOND_OF_SOUND)
+        {
+            decoded = heard.len();
+            decode = Some(Decode::start(&transcriber, &heard));
+        }
+    };
+    drop(recorder);
+    if !spoke {
+        return talk(
+            if microphone_works {
+                NothingHeard
+            } else {
+                NoMicrophone
+            },
+            "",
+        );
+    }
+    show(talk(Understanding, &words));
+    if decoded < voiced_until || (decode.is_none() && words.is_empty()) {
+        decode = Some(Decode::start(&transcriber, &heard));
+    }
+    drop(heard);
+    if let Some(mut last) = decode {
+        match last.words().await {
+            Ok(all) => words = all,
+            Err(error) => {
+                // The failure only: never the words.
+                tracing::warn!(%error, "could not understand what was said to the locked phone");
+                return talk(Failed, "");
+            }
+        }
+    }
+    if words.is_empty() {
+        talk(NothingHeard, "")
+    } else {
+        talk(Heard, &words)
+    }
+}
+
+#[cfg(test)]
+#[path = "press_to_talk_tests.rs"]
+mod tests;

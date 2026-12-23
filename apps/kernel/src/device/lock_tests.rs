@@ -1818,6 +1818,35 @@ impl KioskPhone {
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test]
+async fn row_1409_a_double_press_reaches_the_machine_and_is_taken_back() {
+    let temp = TestTempDir::new("device-lock-talk-press");
+    let phone = KioskPhone::start(temp.path(), 60).await;
+    let mut presses = phone.services.subscribe_talk_press();
+    let kiosk = |pressed: Option<u64>, pid: u32| {
+        serde_json::json!({ "screen_blanked": false, "pid": pid, "in_use": true, "uses": 1,
+            "talk_pressed_ms": pressed })
+    };
+    let own = std::process::id();
+    phone.kiosk_says(kiosk(None, own)).await;
+    assert_eq!(*presses.borrow_and_update(), None);
+
+    let next = phone.screen_file.with_extension("next");
+    std::fs::write(&next, kiosk(Some(1234), own).to_string()).unwrap();
+    let started = std::time::Instant::now();
+    std::fs::rename(&next, &phone.screen_file).unwrap();
+    presses.changed().await.unwrap();
+    assert_eq!(*presses.borrow_and_update(), Some(1234));
+    assert!(started.elapsed() < Duration::from_millis(100));
+
+    phone.kiosk_says(kiosk(None, own)).await;
+    assert_eq!(*presses.borrow_and_update(), None);
+    // A press left behind by a kiosk session that ended is none.
+    phone.kiosk_says(kiosk(Some(5678), 0)).await;
+    assert_eq!(*presses.borrow_and_update(), None);
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
 async fn row_1524_every_use_of_the_kiosk_screen_starts_the_full_auto_lock_time_again() {
     let temp = TestTempDir::new("device-lock-use");
     let phone = KioskPhone::start(temp.path(), 60).await;

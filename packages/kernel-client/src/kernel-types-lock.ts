@@ -49,6 +49,23 @@ export interface DeviceLockState {
   readonly do_not_disturb?: boolean
   readonly notifications?: readonly LockNotificationSummary[]
   readonly cards?: readonly LockScreenCard[]
+  readonly talk?: LockTalk
+}
+
+/** `listening` alone means that the microphone records. */
+export type LockTalkState =
+  | "listening"
+  | "understanding"
+  | "heard"
+  | "nothing_heard"
+  | "no_microphone"
+  | "no_speech_model"
+  | "failed"
+
+/** What the phone hears after a double press of its power key. Sent only to the phone's own locked screen. */
+export interface LockTalk {
+  readonly state: LockTalkState
+  readonly words?: string
 }
 
 export interface DeviceLockResponse {

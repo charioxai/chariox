@@ -1,0 +1,229 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncWriteExt as _, DuplexStream};
+
+use super::*;
+use crate::calls::CallFuture;
+
+/// Hears one word for each half second of sound.
+struct Words;
+
+impl CallTranscriber for Words {
+    fn early_decode(&self) -> bool {
+        true
+    }
+
+    fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+        let words = vec!["word"; sound.len() / (SECOND_OF_SOUND / 2)].join(" ");
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(words)
+        })
+    }
+}
+
+struct Broken;
+
+impl CallTranscriber for Broken {
+    fn transcribe_16khz_pcm<'a>(&'a self, _sound: &'a [u8]) -> CallFuture<'a, String> {
+        Box::pin(async { Err(crate::voice::refuse("test", "no words", false)) })
+    }
+}
+
+/// A microphone that hands out sound at the speed of speech: (loudness, milliseconds) after each other.
+fn microphone(parts: &[(i16, u64)]) -> (DuplexStream, Arc<AtomicBool>) {
+    let (mut writer, reader) = tokio::io::duplex(VAD_FRAME_BYTES);
+    let parts = parts.to_vec();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&stopped);
+    tokio::spawn(async move {
+        for (level, ms) in parts {
+            for _ in 0..ms / 20 {
+                let frame: Vec<u8> = (0..VAD_FRAME_BYTES / 2)
+                    .flat_map(|i| (if i % 2 == 0 { level } else { -level }).to_le_bytes())
+                    .collect();
+                if writer.write_all(&frame).await.is_err() {
+                    seen.store(true, Ordering::SeqCst);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        std::future::pending::<()>().await;
+    });
+    (reader, stopped)
+}
+
+const ROOM: i16 = 12;
+const VOICE: i16 = 4000;
+
+async fn hear(
+    parts: &[(i16, u64)],
+    transcriber: Arc<dyn CallTranscriber>,
+) -> (LockTalk, Vec<LockTalk>, Duration) {
+    let shown = Mutex::new(Vec::new());
+    let (reader, _) = microphone(parts);
+    let started = Instant::now();
+    let last = listen(reader, transcriber, |talk| shown.lock().unwrap().push(talk)).await;
+    (last, shown.into_inner().unwrap(), started.elapsed())
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_screen_says_listening_at_once_and_shows_the_words_as_they_come() {
+    let (reader, stopped) = microphone(&[(ROOM, 500), (VOICE, 3000), (ROOM, 5000)]);
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let (seen, microphone_off) = (Arc::clone(&shown), Arc::new(AtomicBool::new(false)));
+    let started = Instant::now();
+    let last = listen(reader, Arc::new(Words), |talk| {
+        seen.lock().unwrap().push((talk, started.elapsed()));
+    })
+    .await;
+    let took = started.elapsed();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    microphone_off.store(stopped.load(Ordering::SeqCst), Ordering::SeqCst);
+
+    let shown = shown.lock().unwrap();
+    assert_eq!(
+        shown[0],
+        (talk(LockTalkState::Listening, ""), Duration::ZERO)
+    );
+    assert!(
+        shown
+            .iter()
+            .any(|(talk, at)| talk.state == LockTalkState::Listening
+                && !talk.words.is_empty()
+                && *at < Duration::from_millis(3000)),
+        "words show while the person still speaks: {shown:?}"
+    );
+    assert_eq!(shown.last().unwrap().0.state, LockTalkState::Understanding);
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert!(last.words.split(' ').count() >= 6, "{last:?}");
+    // The sentence ends at 3.5 s. The pause is noticed after 0.6 s, and the words are ready by then.
+    assert!(
+        took < Duration::from_millis(4200),
+        "the words came late: {took:?}"
+    );
+    assert!(microphone_off.load(Ordering::SeqCst));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_press_in_a_pocket_turns_the_microphone_off_again() {
+    let (last, _, took) = hear(&[(ROOM, 60_000)], Arc::new(Words)).await;
+    assert_eq!(last.state, LockTalkState::NothingHeard);
+    assert!(
+        took <= NOBODY_SPEAKS + Duration::from_millis(40),
+        "{took:?}"
+    );
+
+    // A knock is no sentence and does not keep it on.
+    let (last, _, took) = hear(
+        &[(ROOM, 1000), (VOICE, 120), (ROOM, 60_000)],
+        Arc::new(Words),
+    )
+    .await;
+    assert_eq!(last.state, LockTalkState::NothingHeard);
+    assert!(
+        took <= NOBODY_SPEAKS + Duration::from_millis(40),
+        "{took:?}"
+    );
+
+    let (last, _, _) = hear(&[(0, 60_000)], Arc::new(Words)).await;
+    assert_eq!(
+        last.state,
+        LockTalkState::NoMicrophone,
+        "a muted microphone"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loud_place_ends_at_the_longest_recording() {
+    // Loud and quiet in turn, so that it never counts as steady noise and never as a pause.
+    let loud: Vec<(i16, u64)> = (0..400).flat_map(|_| [(VOICE, 200), (900, 100)]).collect();
+    let mut parts = vec![(ROOM, 500)];
+    parts.extend(loud);
+    let (last, _, took) = hear(&parts, Arc::new(Words)).await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert!(
+        took >= LONGEST && took < LONGEST + Duration::from_millis(400),
+        "{took:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recorder_that_ends_and_words_that_fail_are_said_plainly() {
+    let ended = listen(tokio::io::empty(), Arc::new(Words), |_| {}).await;
+    assert_eq!(ended.state, LockTalkState::NoMicrophone);
+    let (last, _, _) = hear(
+        &[(ROOM, 500), (VOICE, 2000), (ROOM, 5000)],
+        Arc::new(Broken),
+    )
+    .await;
+    assert_eq!(last, talk(LockTalkState::Failed, ""));
+}
+
+fn files(dir: &Path, into: &mut BTreeSet<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files(&path, into);
+        }
+        into.insert(path);
+    }
+}
+
+#[tokio::test]
+async fn stopping_ends_the_recorder_and_leaves_no_sound_behind() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = crate::test_temp_dir::TestTempDir::new("press-to-talk");
+    let recorder = temp.path().join("pw-record");
+    let (pid, arguments) = (temp.path().join("pid"), temp.path().join("arguments"));
+    std::fs::write(
+        &recorder,
+        format!(
+            "#!/bin/sh\necho \"$@\" > {}\necho $$ > {}\nexec cat /dev/urandom\n",
+            arguments.display(),
+            pid.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&pid, "").unwrap();
+    std::fs::write(&arguments, "").unwrap();
+    let mut before = BTreeSet::new();
+    files(temp.path(), &mut before);
+
+    let sound = record(&recorder, temp.path()).unwrap();
+    let listening = tokio::spawn(listen(sound, Arc::new(Words), |_| {}));
+    let process = loop {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if let Ok(process) = std::fs::read_to_string(&pid).unwrap().trim().parse::<u32>() {
+            break process;
+        }
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(Path::new(&format!("/proc/{process}")).exists());
+    listening.abort();
+    let _ = listening.await;
+    for _ in 0..100 {
+        if !Path::new(&format!("/proc/{process}")).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !Path::new(&format!("/proc/{process}")).exists(),
+        "the recorder still runs"
+    );
+    // The recorder writes to its output only, and nothing here keeps what it said.
+    assert!(std::fs::read_to_string(&arguments)
+        .unwrap()
+        .trim()
+        .ends_with(" -"));
+    let mut after = BTreeSet::new();
+    files(temp.path(), &mut after);
+    assert_eq!(before, after);
+}

@@ -370,9 +370,9 @@ class KioskScreenTests(unittest.TestCase):
 
     def _talking_controller(self, locked, pin=True):
         talks = []
-        ctrl, events, scheduled, releases = self._make_controller(talk=lambda: talks.append(events[:]))
-        ctrl.on_page_shows((locked, False), 0.0)
+        ctrl, events, scheduled, releases = self._make_controller(talk=lambda on: talks.append(events[:] if on else None))
         ctrl.set_initial_lock(locked, pin, 0.0)
+        ctrl.on_page_shows((locked, False), 0.0)
         return ctrl, events, scheduled, releases, talks
 
     def _press_twice(self, ctrl, at, *, gap=0.2):
@@ -457,11 +457,11 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_power_key(0, 20.3)
         self.assertIsNone(ctrl.on_power_key(1, 20.4))
         self.assertEqual(ctrl.on_power_key(0, 20.45), "blank")
-        self.assertEqual(len(talks), 1)
+        self.assertEqual(talks[1:], [None], "and it ends the listening")
         ctrl.on_power_key(1, 30.0)
         self.assertEqual(ctrl.on_power_key(0, 32.0), "long_press_ignored")
         self.assertIsNone(ctrl.on_power_key(1, 32.1))
-        self.assertEqual(len(talks), 1)
+        self.assertEqual(len(talks), 2)
 
     def test_a_double_press_never_listens_during_a_call(self):
         for ringing in (True, False):
@@ -475,6 +475,42 @@ class KioskScreenTests(unittest.TestCase):
                 self.assertEqual(ctrl.on_power_key(0, 10.35), "wake")
                 self.assertEqual(talks, [])
 
+    def test_listening_ends_with_a_press_a_call_an_unlock_and_a_dark_screen(self):
+        def listening():
+            ctrl, _events, _scheduled, _releases, talks = self._talking_controller(True)
+            self._press_twice(ctrl, 10.0)
+            ctrl.on_power_key(0, 10.35)
+            ctrl.on_cover_release_timeout(11.0)
+            self.assertEqual(len(talks), 1)
+            return ctrl, talks
+
+        for name, end in (
+            ("press", lambda ctrl: (ctrl.on_power_key(1, 12.0), ctrl.on_power_key(0, 12.05))),
+            ("ring", lambda ctrl: ctrl.on_call_ringing(True, 12.0)),
+            ("call screen", lambda ctrl: ctrl.on_page_shows((False, True), 12.0)),
+            ("unlock", lambda ctrl: ctrl.on_lock_changed(False, True, 12.0)),
+            ("dark", lambda ctrl: ctrl.on_idle_timeout(30.0)),
+        ):
+            with self.subTest(name):
+                ctrl, talks = listening()
+                end(ctrl)
+                self.assertEqual(talks[1:], [None], "ended once")
+                ctrl._request_blank(40.0)
+                self.assertEqual(len(talks), 2)
+
+    def test_the_screen_stays_lit_only_while_the_page_says_that_it_listens(self):
+        ctrl, _events, scheduled, _releases, talks = self._talking_controller(True)
+        self._press_twice(ctrl, 10.0)
+        ctrl.on_power_key(0, 10.35)
+        ctrl.on_cover_release_timeout(11.0)
+        ctrl.on_page_listens(True, 11.1)
+        self.assertIsNone(ctrl.on_idle_timeout(35.0))
+        self.assertFalse(ctrl.screen_off)
+        ctrl.on_page_listens(False, 36.0)
+        self.assertEqual(scheduled[-1], ("schedule", 7.0))
+        self.assertEqual(ctrl.on_idle_timeout(43.0), "blank")
+        self.assertEqual(talks[1:], [None])
+
     def test_the_state_file_carries_the_time_of_the_double_press(self):
         with tempfile.TemporaryDirectory() as tmp:
             guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
@@ -482,12 +518,14 @@ class KioskScreenTests(unittest.TestCase):
             guard._write_state(False)
             self.assertNotIn("talk_pressed_ms", json.loads(guard.screen_state_path.read_text()))
             before = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
-            guard._talk()
+            guard._talk(True)
             pressed = json.loads(guard.screen_state_path.read_text())["talk_pressed_ms"]
             self.assertGreaterEqual(pressed, before)
             self.assertLess(pressed - before, 1000)
             guard._write_state(True)
             self.assertEqual(json.loads(guard.screen_state_path.read_text())["talk_pressed_ms"], pressed)
+            guard._talk(False)
+            self.assertNotIn("talk_pressed_ms", json.loads(guard.screen_state_path.read_text()))
 
     def test_screen_guard_syncs_wayland_cover_commit_before_dpms_off(self):
         # Integration test of ScreenGuard GTK/Wayland ordering without a live compositor.
@@ -869,9 +907,15 @@ class KioskScreenTests(unittest.TestCase):
             def glass_report(self):
                 return self.report
 
+            def page_listens(self):
+                return False
+
         guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
         guard._GLib, guard._page = FakeGLib, FakePage()
-        guard.controller = type("C", (), {"on_page_shows": lambda _self, report, _now: reports.append(report)})()
+        guard.controller = type("C", (), {
+            "on_page_shows": lambda _self, report, _now: reports.append(report),
+            "on_page_listens": lambda *_: None,
+        })()
         self.assertFalse(guard._watch_page())
         self.assertTrue(guard._page_says(5, FakeGLib.IOCondition.IN))
         self.assertEqual((watched, reports), ([5], [(True, False), (True, False)]))

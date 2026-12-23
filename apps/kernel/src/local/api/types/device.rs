@@ -1220,6 +1220,34 @@ pub struct LockState {
     /// owner terminals while `locked && !do_not_disturb`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<LockScreenCard>,
+    /// What the phone hears after a double press of its power key. Only for this device's own locked screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talk: Option<LockTalk>,
+}
+
+/// Talking to the locked phone, from the double press until the screen goes dark or the phone is unlocked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockTalk {
+    pub state: LockTalkState,
+    /// The words understood so far.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub words: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockTalkState {
+    /// The microphone records.
+    Listening,
+    /// The person stopped; the last words are being worked out. The microphone is off, as in every later state.
+    Understanding,
+    Heard,
+    NothingHeard,
+    NoMicrophone,
+    /// The speech recognition model is not on this device.
+    NoSpeechModel,
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

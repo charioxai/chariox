@@ -749,6 +749,35 @@ impl DeviceServices {
         self.lock.set_call_active(active);
     }
 
+    pub(crate) fn subscribe_talk_press(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
+        self.lock.subscribe_talk_press()
+    }
+
+    pub(crate) fn talk(&self) -> Option<crate::local::LockTalk> {
+        self.lock.talk()
+    }
+
+    pub(crate) fn show_talk(&self, talk: Option<crate::local::LockTalk>) {
+        if self.lock.set_talk(talk) {
+            self.panels.tell(Followed::Area(DeviceArea::Lock));
+        }
+    }
+
+    /// The second press can be held long, which does not lock: what the phone hears shows on its lock screen only.
+    pub(crate) async fn lock_to_talk(&self) {
+        self.lock.lock_from_power_or_sleep().await;
+    }
+
+    /// PipeWire's recorder and where it finds this device's sound, or `None` without one.
+    pub(crate) fn sound_recorder(&self) -> Option<(PathBuf, PathBuf)> {
+        let runtime_dir = self.environment.runtime_dir.clone()?;
+        let tools = self.environment.tool_path.as_deref()?;
+        let recorder = std::env::split_paths(tools)
+            .map(|dir| dir.join("pw-record"))
+            .find(|file| file.is_file())?;
+        Some((recorder, runtime_dir))
+    }
+
     #[cfg(test)]
     pub(crate) fn set_shell_lock_for_test(&self, locked: bool) {
         self.lock.set_shell_observation(Some(locked), None);

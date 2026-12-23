@@ -939,6 +939,8 @@ mod declined_workspace_trust_runtime;
 // Device events come only from the Linux device services.
 #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 mod device_events;
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+mod press_to_talk;
 #[cfg(test)]
 mod device_events_tests;
 pub(crate) mod device_runtime;

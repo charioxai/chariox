@@ -167,6 +167,9 @@ struct KioskScreenState {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     #[serde(default)]
     uses: u64,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    #[serde(default)]
+    talk_pressed_ms: Option<u64>,
 }
 
 impl KioskScreenState {
@@ -219,6 +222,15 @@ impl KioskScreenFile {
             return false;
         };
         parsed.screen_blanked && parsed.writer_lives()
+    }
+
+    /// The moment (`CLOCK_BOOTTIME` in milliseconds) of the double press the phone listens after, or `None` once it is
+    /// over.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn read_talk_press(runtime_dir: Option<&Path>) -> Option<u64> {
+        let bytes = std::fs::read(runtime_dir?.join(KIOSK_SCREEN_STATE_FILE)).ok()?;
+        let state = serde_json::from_slice::<KioskScreenState>(&bytes).ok()?;
+        state.talk_pressed_ms.filter(|_| state.writer_lives())
     }
 
     /// Whether a person uses the screen. Only a live writer that says so counts as use.

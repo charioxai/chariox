@@ -3153,6 +3153,41 @@ fn locked_device_screen_answers_incoming_call_by_agent_with_default_instruction_
         panic!("expected DeviceResult::Lock");
     };
     assert!(lock.locked && lock.enforced_for_client);
+    assert_eq!(lock.talk, None);
+
+    // What the phone hears goes to its own locked screen and to nobody else.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    {
+        let talk = crate::local::LockTalk {
+            state: crate::local::LockTalkState::Listening,
+            words: "what is on today".into(),
+        };
+        let devices = rig.harness.runtime_state().device_services();
+        devices.show_talk(Some(talk.clone()));
+        let mut remote = phone_screen.clone();
+        remote.public_key_thumbprint = Some("another-screen".into());
+        for (caller, sees) in [(phone_screen.clone(), Some(talk)), (remote, None)] {
+            let status = rig
+                .harness
+                .dispatch_with_caller(
+                    LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                        command: crate::local::DeviceCommand::Lock(
+                            crate::local::LockCommand::Status,
+                        ),
+                    }),
+                    caller,
+                )
+                .expect("lock status");
+            let LocalDaemonResponse::Device {
+                result: crate::local::DeviceResult::Lock { lock },
+            } = status
+            else {
+                panic!("expected DeviceResult::Lock");
+            };
+            assert_eq!(lock.talk, sees);
+        }
+        devices.show_talk(None);
+    }
 
     // Custom instruction on direct Call.Answer(Agent) remains refused while locked.
     let custom_err = rig

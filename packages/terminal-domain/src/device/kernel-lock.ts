@@ -9,6 +9,7 @@ import type {
   LockNotificationSummary,
   LockScreenCard,
   LockScreenCardKind,
+  LockTalk,
 } from "@chariox/kernel-client/lock"
 import { mergeValue } from "../data/merge.js"
 import { defineResource, noParams } from "../data/resource.js"
@@ -69,6 +70,12 @@ function parseLockNotifications(value: unknown): readonly LockNotificationSummar
  */
 export type DeviceLockState = Omit<DeviceLockWireState, "cards"> & { readonly cards?: unknown }
 
+function parseTalk(value: unknown): LockTalk | undefined {
+  if (!isRecord(value) || typeof value.state !== "string") return undefined
+  // A state this page does not know still says that the phone was asked to listen.
+  return { state: value.state as LockTalk["state"], ...(typeof value.words === "string" ? { words: value.words } : {}) }
+}
+
 export function parseDeviceLockState(value: unknown): DeviceLockState | null {
   if (!isRecord(value)) return null
   if (
@@ -103,6 +110,7 @@ export function parseDeviceLockState(value: unknown): DeviceLockState | null {
   if (value.do_not_disturb !== undefined && typeof value.do_not_disturb !== "boolean") return null
   const doNotDisturb = value.do_not_disturb
   const notifications = parseLockNotifications(value.notifications)
+  const talk = parseTalk(value.talk)
   return {
     pin_configured: value.pin_configured,
     ...(pinLength !== undefined ? { pin_length: pinLength } : {}),
@@ -117,6 +125,7 @@ export function parseDeviceLockState(value: unknown): DeviceLockState | null {
     ...(doNotDisturb !== undefined ? { do_not_disturb: doNotDisturb } : {}),
     ...(notifications !== undefined ? { notifications } : {}),
     ...(value.cards !== undefined && value.cards !== null ? { cards: value.cards } : {}),
+    ...(talk ? { talk } : {}),
   }
 }
 

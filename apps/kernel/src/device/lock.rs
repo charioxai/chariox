@@ -81,6 +81,10 @@ struct LockInner {
     runtime: Mutex<LockRuntime>,
     policy_changes: tokio::sync::watch::Sender<u64>,
     lock_changes: tokio::sync::watch::Sender<bool>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    talk_press: tokio::sync::watch::Sender<Option<u64>>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    talk: Mutex<Option<crate::local::LockTalk>>,
 }
 
 #[derive(Clone)]
@@ -108,7 +112,48 @@ impl LockController {
             }),
             policy_changes,
             lock_changes,
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            talk_press: tokio::sync::watch::channel(None).0,
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            talk: Mutex::new(None),
         }))
+    }
+
+    /// Follows the double press of the power key: its moment, or `None` once the phone is to stop listening.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn subscribe_talk_press(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
+        self.0.talk_press.subscribe()
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn set_talk_press(&self, pressed_ms: Option<u64>) {
+        self.0.talk_press.send_if_modified(|known| {
+            let changed = *known != pressed_ms;
+            *known = pressed_ms;
+            changed
+        });
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn talk(&self) -> Option<crate::local::LockTalk> {
+        self.0
+            .talk
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Returns whether the lock screen has something new to show.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn set_talk(&self, talk: Option<crate::local::LockTalk>) -> bool {
+        let mut known = self
+            .0
+            .talk
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let changed = *known != talk;
+        *known = talk;
+        changed
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -541,6 +586,7 @@ fn snapshot_from(guard: &LockRuntime, now_ms: u64) -> LockState {
         notifications: Vec::new(),
         do_not_disturb: false,
         cards: Vec::new(),
+        talk: None,
     }
 }
 
@@ -1208,12 +1254,13 @@ pub(super) mod linux {
         screen: std::sync::Arc<dyn crate::device_interface::Lock>,
         runtime_dir: Option<&Path>,
         tell: &Tell,
+        controller: &super::LockController,
     ) {
         if let Some(client) = screen.events() {
             // The kiosk session still says whether the screen is in use.
             tokio::join!(
                 watch_pack_screen_events(client, tell),
-                watch_kiosk_screen_state(runtime_dir, tell)
+                watch_kiosk_screen_state(runtime_dir, tell, controller)
             );
             return;
         }
@@ -1223,7 +1270,7 @@ pub(super) mod linux {
         let Some(dir) = file.parent() else {
             return;
         };
-        watch_kiosk_screen_state(Some(dir), tell).await;
+        watch_kiosk_screen_state(Some(dir), tell, controller).await;
     }
 
     async fn watch_pack_screen_events(client: crate::device_interface::PackClient, tell: &Tell) {
@@ -1243,12 +1290,23 @@ pub(super) mod linux {
         }
     }
 
-    async fn watch_kiosk_screen_state(runtime_dir: Option<&Path>, tell: &Tell) {
+    async fn watch_kiosk_screen_state(
+        runtime_dir: Option<&Path>,
+        tell: &Tell,
+        controller: &super::LockController,
+    ) {
         use notify::{EventKind, RecursiveMode, Watcher as _};
         let Some(dir) = runtime_dir.filter(|path| path.is_dir()) else {
             return;
         };
         let said = tell.clone();
+        let (presses, state_dir) = (controller.clone(), dir.to_path_buf());
+        // Read here, not after the slower question to the desktop: a person talks at once after the double press.
+        let read_press = move || {
+            presses.set_talk_press(crate::device_interface::KioskScreenFile::read_talk_press(
+                Some(&state_dir),
+            ));
+        };
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let relevant =
                 match event {
@@ -1264,6 +1322,7 @@ pub(super) mod linux {
                     Err(_) => true,
                 };
             if relevant {
+                read_press();
                 said.changed();
             }
         });
@@ -1337,6 +1396,7 @@ pub(super) mod linux {
                 environment.screen_state(),
                 environment.runtime_dir.as_deref(),
                 &notify_kiosk_screen,
+                controller,
             )
             .await;
         };
