@@ -2,6 +2,7 @@
 //! sound itself, so that listening does not wait for the page. The sound stays in memory: it is never written to a
 //! file, and it is gone when listening ends.
 use std::collections::VecDeque;
+use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -67,31 +68,49 @@ pub(crate) fn record(recorder: &Path, runtime_dir: &Path) -> std::io::Result<Rec
     })
 }
 
-/// Words being worked out; dropping it stops the work.
-struct Decode {
-    words: JoinHandle<Result<String, DaemonError>>,
+/// Work on the sound heard so far; dropping it stops the work.
+struct Early<T> {
+    work: JoinHandle<Result<T, DaemonError>>,
 }
 
-impl Decode {
-    fn start(transcriber: &Arc<dyn CallTranscriber>, heard: &[u8]) -> Self {
-        let (transcriber, sound) = (Arc::clone(transcriber), heard.to_vec());
+impl<T: Send + 'static> Early<T> {
+    fn start(work: impl Future<Output = Result<T, DaemonError>> + Send + 'static) -> Self {
         Self {
-            words: tokio::spawn(async move { transcriber.transcribe_16khz_pcm(&sound).await }),
+            work: tokio::spawn(work),
         }
     }
 
-    async fn words(&mut self) -> Result<String, DaemonError> {
-        match (&mut self.words).await {
-            Ok(words) => words.map(|words| words.trim().to_owned()),
-            Err(error) => Err(super::refuse("voice_stopped", &error.to_string(), true)),
-        }
+    async fn result(&mut self) -> Result<T, DaemonError> {
+        (&mut self.work)
+            .await
+            .unwrap_or_else(|error| Err(super::refuse("voice_stopped", &error.to_string(), true)))
     }
 }
 
-impl Drop for Decode {
+impl<T> Drop for Early<T> {
     fn drop(&mut self) {
-        self.words.abort();
+        self.work.abort();
     }
+}
+
+fn decode_words(transcriber: &Arc<dyn CallTranscriber>, heard: &[u8]) -> Early<String> {
+    let (transcriber, sound) = (Arc::clone(transcriber), heard.to_vec());
+    Early::start(async move {
+        let words = transcriber.transcribe_16khz_pcm(&sound).await?;
+        Ok(words.trim().to_owned())
+    })
+}
+
+/// Whose voice it is, and when that was known.
+fn compare_voice(
+    owner: &Arc<dyn CallerVoiceCheck>,
+    heard: &[u8],
+) -> Early<(VoiceMatch, Option<Instant>)> {
+    let (owner, sound) = (Arc::clone(owner), heard.to_vec());
+    Early::start(async move {
+        let voice = owner.compare(sound).await?;
+        Ok((voice, Some(Instant::now())))
+    })
 }
 
 /// PipeWire's player, taking raw sound. It falls silent when this is dropped.
@@ -195,7 +214,9 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     let mut chunk = [0u8; VAD_FRAME_BYTES];
     let (mut voiced_until, mut decoded, mut microphone_works) = (0, 0, false);
     let mut words = String::new();
-    let mut decode: Option<Decode> = None;
+    let mut decode: Option<Early<String>> = None;
+    // Started with each pause, like the words, so that the answer does not wait for it.
+    let (mut recognise, mut compared) = (None, 0);
     let (mut first_sound, mut voiced_at) = (None, started);
     let mut levels = Levels::new();
     let listening = |words: &str, levels: &Levels| {
@@ -213,7 +234,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         let limit = if speaking { LONGEST } else { NOBODY_SPEAKS };
         let read = tokio::select! {
             read = microphone.read(&mut chunk) => read.unwrap_or(0),
-            result = async { decode.as_mut().expect("checked below").words().await }, if decode.is_some() => {
+            result = async { decode.as_mut().expect("checked below").result().await }, if decode.is_some() => {
                 decode = None;
                 if let Ok(so_far) = result {
                     if so_far != words {
@@ -249,8 +270,8 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         if !detector.is_speaking() {
             if recorder.is_some() && heard.len() > PRE_ROLL {
                 heard.drain(..heard.len() - PRE_ROLL);
-                (voiced_until, decoded) = (0, 0);
-                decode = None;
+                (voiced_until, decoded, compared) = (0, 0, 0);
+                (decode, recognise) = (None, None);
                 if !words.is_empty() {
                     words.clear();
                     listening("", &levels);
@@ -262,14 +283,18 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
             voiced_until = heard.len();
             voiced_at = Instant::now();
         }
-        let paused = voiced_until > decoded
-            && detector.ready_for_early_decode(CALL_MIN_UTTERANCE_SPEECH_FRAMES);
+        let pause = detector.ready_for_early_decode(CALL_MIN_UTTERANCE_SPEECH_FRAMES);
+        if let Some(owner) = owner.as_ref().filter(|_| pause && voiced_until > compared) {
+            compared = heard.len();
+            recognise = Some(compare_voice(owner, &heard));
+        }
+        let paused = pause && voiced_until > decoded;
         if decode.is_none()
             && transcriber.early_decode()
             && (paused || heard.len() - decoded >= SECOND_OF_SOUND)
         {
             decoded = heard.len();
-            decode = Some(Decode::start(&transcriber, &heard));
+            decode = Some(decode_words(&transcriber, &heard));
         }
     };
     drop(recorder);
@@ -301,24 +326,26 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     }
     show(talk(Understanding, &words));
     if decoded < voiced_until || (decode.is_none() && words.is_empty()) {
-        decode = Some(Decode::start(&transcriber, &heard));
+        decode = Some(decode_words(&transcriber, &heard));
     }
     let understand = async {
         let said = match decode {
-            Some(mut last) => last.words().await,
+            Some(mut last) => last.result().await,
             None => Ok(words),
         };
         (said, voiced_at.elapsed())
     };
-    // At the same time as the last words, so that the answer does not wait for it.
+    if let Some(owner) = owner.as_ref().filter(|_| compared < voiced_until) {
+        recognise = Some(compare_voice(owner, &heard));
+    }
     let recognise = async {
-        match owner {
-            Some(owner) => (owner.compare(heard).await, Some(voiced_at.elapsed())),
-            None => (Ok(VoiceMatch::Fits), None),
+        match recognise {
+            Some(mut last) => last.result().await,
+            None => Ok((VoiceMatch::Fits, None)),
         }
     };
-    let ((words, words_ready), (voice, voice_known)) = tokio::join!(understand, recognise);
-    let (words, voice) = match (words, voice) {
+    let ((words, words_ready), voice) = tokio::join!(understand, recognise);
+    let (words, (voice, known_at)) = match (words, voice) {
         (Ok(words), Ok(voice)) => (words, voice),
         (Err(error), _) | (_, Err(error)) => {
             // The failure only: never the words.
@@ -326,7 +353,10 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
             return talk(Failed, "");
         }
     };
-    measured(Some(words_ready), voice_known);
+    measured(
+        Some(words_ready),
+        known_at.map(|at| at.saturating_duration_since(voiced_at)),
+    );
     if words.is_empty() {
         talk(NothingHeard, "")
     } else if voice != VoiceMatch::Fits {

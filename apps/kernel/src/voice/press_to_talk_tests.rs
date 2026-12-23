@@ -143,6 +143,49 @@ async fn only_the_owners_voice_gets_its_words_through() {
     }
 }
 
+/// Keeps how much sound each comparison got.
+struct Counted(Mutex<Vec<usize>>);
+
+impl CallerVoiceCheck for Counted {
+    fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+        self.0.lock().unwrap().push(speech.len());
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok(VoiceMatch::Fits)
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_voice_check_runs_while_the_phone_still_waits_for_the_end() {
+    let check = Arc::new(Counted(Mutex::default()));
+    let (reader, _) = microphone(&[(ROOM, 500), (VOICE, 2000), (ROOM, 5000)]);
+    let started = Instant::now();
+    let last = listen(reader, Arc::new(Words), Some(check.clone()), |_| {}).await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    let after_the_voice = started.elapsed() - Duration::from_millis(2500);
+    assert!(
+        after_the_voice < Duration::from_millis(800),
+        "{after_the_voice:?}"
+    );
+    assert_eq!(check.0.lock().unwrap().len(), 1);
+
+    // Who goes on after a pause is compared again, with everything that was said.
+    let check = Arc::new(Counted(Mutex::default()));
+    let (reader, _) = microphone(&[
+        (ROOM, 500),
+        (VOICE, 2000),
+        (ROOM, 300),
+        (VOICE, 2000),
+        (ROOM, 5000),
+    ]);
+    let last = listen(reader, Arc::new(Words), Some(check.clone()), |_| {}).await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    let sizes = check.0.lock().unwrap().clone();
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes[1] >= sizes[0] + 2 * SECOND_OF_SOUND, "{sizes:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_log_has_the_times_and_never_the_words() {
     let log = crate::logging::capture::start();
