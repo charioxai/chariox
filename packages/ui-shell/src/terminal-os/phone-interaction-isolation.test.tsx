@@ -467,6 +467,7 @@ test("shell and phone stylesheets avoid global universal sibling, inert, and inh
   // Hidden keyboard and off-screen dock avoid inherited pointer-events/visibility recalculations across descendants.
   const kbdHiddenRule = phoneKeyboardStyles.match(/\.phone-inapp-kbd\[hidden\]\s*\{[^}]*\}/)?.[0] ?? ""
   assert.ok(kbdHiddenRule.includes("clip-path:"), "hidden keyboard must clip hit-testing without inherited pointer-events")
+  assert.match(kbdHiddenRule, /clip-path 0s linear var\(--move-duration, 260ms\) allow-discrete/, "the clip waits for the end of the way down, or the keyboard is gone at once (row 1394)")
   assert.ok(!kbdHiddenRule.includes("pointer-events"), "hidden keyboard must not toggle inherited pointer-events")
 
   assert.doesNotMatch(phonePromptStyles, /\.dock\[data-phone-typing="true"\][^}]*(?<!-)visibility\s*:\s*hidden/)

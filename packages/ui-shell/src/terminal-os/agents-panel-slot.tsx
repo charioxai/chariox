@@ -3,13 +3,14 @@
 // Where the agents panel sits: below the top bar, against the dock (or the screen edge while the dock is hidden). A pinned
 // panel moves the Desktop over by the compact width; expanded, it lies over the content and the Desktop stays put. An
 // unpinned panel closes on Esc and on a click outside it. Start opens and closes it. The panel's content is the agents panel's own.
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
 
 import { agentsPanelOf, type AgentsPanelPreferences, type AgentsPanelWidth } from "@chariox/terminal-os-model"
 
 import { ActionControl } from "./action-control.js"
 import type { PhoneStartState } from "./agents-panel/phone-start-state.js"
 import type { PersonLayout } from "./person-layout.js"
+import { leaveMoving } from "./phone-leave.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
@@ -78,8 +79,15 @@ export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, com
   readonly start: () => HTMLElement | null
   readonly children: (controls: AgentsPanelControls) => ReactNode
 }) {
-  const slot = useRef<HTMLElement>(null)
+  const slot = useRef<HTMLElement>(null), shade = useRef<HTMLDivElement>(null)
   const { open, controls } = panel
+  const leave = useRef<() => void>(undefined)
+  useLayoutEffect(() => {
+    const element = slot.current, behind = shade.current, host = element?.parentElement
+    if (!open || !element || !behind || !host) return
+    const list = element.querySelector<HTMLElement>(".agents-list")
+    leave.current = () => { leaveMoving(behind, { host }); leaveMoving(element, { host, ...(list ? { scroller: list } : {}) }) }
+  }, [open, compact])
   useFastTouchTap(slot, Boolean(compact && open), "[data-start-back], .agents-row, .agents-section-toggle, .agents-new-room", ".agents-list")
   useEffect(() => {
     const element = slot.current, doc = element?.ownerDocument
@@ -98,9 +106,9 @@ export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, com
     <div className="agents-panel-host" style={{ display: "contents" }}>
       {open ? (
         <>
-          {compact ? <div className="phone-agents-backdrop" aria-hidden="true" onClick={() => { controls.close(); start()?.focus() }} /> : null}
+          {compact ? <div ref={shade} className="phone-agents-backdrop" aria-hidden="true" onClick={() => { controls.close(); start()?.focus() }} /> : null}
           <aside ref={slot} className={`agents-panel${controls.pinned ? " pinned" : ""}`} role={controls.phone ? "dialog" : undefined} aria-modal={controls.phone ? true : undefined} aria-label="Agents" data-agents-panel data-phone-start-panel={controls.phone ? true : undefined} data-width={controls.width} data-pinned={controls.pinned}>
-            {compact ? <ActionControl action="panel.open"><PhoneAgentsBack onBack={controls.close} /></ActionControl> : null}
+            {compact ? <ActionControl action="panel.open"><PhoneAgentsBack onBack={controls.close} leave={leave} /></ActionControl> : null}
             {children(controls)}
           </aside>
         </>
@@ -109,7 +117,9 @@ export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, com
   )
 })
 
-const PhoneAgentsBack = memo(function PhoneAgentsBack({ onBack }: { readonly onBack: () => void }) {
+const PhoneAgentsBack = memo(function PhoneAgentsBack({ onBack, leave }: { readonly onBack: () => void; readonly leave: RefObject<(() => void) | undefined> }) {
   usePhoneScreenBack(onBack)
+  // From inside the panel: the slot's own cleanup runs after React has taken the panel out, and its list has lost its place by then.
+  useLayoutEffect(() => () => leave.current?.(), [leave])
   return null
 })

@@ -178,11 +178,12 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
       dragRef.current?.cancel()
       scrimRef.current = null
       if (fitFrame) view?.cancelAnimationFrame(fitFrame)
-      if (!modal && sheet.dataset.sheetGone === undefined) {
+      if (sheet.dataset.sheetGone === undefined) {
         const over = sheet.dataset.phoneWindowSheet, top = sheet.style.getPropertyValue("--phone-sheet-top"), height = sheet.style.getPropertyValue("--phone-sheet-height")
         // One level down it stays above the sheet that opened it and below one that opens now; the scrim goes back first, so it lies under its menu.
         if (scrim) leaveMoving(scrim)
-        leaveMoving(overlay ?? sheet, { scroller: sheet, dress: () => {
+        // A dialog's owner can take away all it stood in (the screenshot editor does).
+        leaveMoving(overlay ?? modal ?? sheet, { scroller: sheet, ...(modal ? { topLayer: true, host: doc.body } : {}), dress: () => {
           dress(level - 1)
           if (over) sheet.dataset.phoneWindowSheet = over
           if (top) sheet.style.setProperty("--phone-sheet-top", top)

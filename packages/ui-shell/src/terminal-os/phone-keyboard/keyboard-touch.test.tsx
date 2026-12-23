@@ -5,6 +5,7 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { computeKeyRects } from "./hit-resolver.js"
+import { phoneKeyboardStyles } from "./keyboard-styles.js"
 import PhoneKeyboardHost from "./keyboard-view.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
@@ -89,4 +90,29 @@ test("1365 Wave 10: control keys (backspace, shift, symbols, alpha) and touch di
   assert.equal(kbd.hidden, true)
   await act(async () => { dismiss.click() })
   assert.equal(kbd.hidden, true)
+})
+
+test("row 1394: a keyboard above a dialog goes down where it stands and only then goes back to the page", async t => {
+  const host = document.createElement("div"), dialog = document.createElement("dialog")
+  dialog.setAttribute("open", ""); dialog.setAttribute("aria-modal", "true"); dialog.innerHTML = "<textarea></textarea>"; document.body.append(host, dialog)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove(); dialog.remove() })
+  await act(async () => root.render(<PhoneKeyboardHost enabled initialLang="en" />))
+  await act(async () => { dialog.querySelector("textarea")!.focus() })
+  const keyboard = dialog.querySelector<HTMLElement>("[data-phone-keyboard]")!
+  assert.equal(keyboard.hidden, false); assert.equal(dialog.dataset.phoneKbdOpen, "true")
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  await act(async () => { keyboard.querySelector<HTMLElement>("[data-action=kbd-dismiss]")!.click() })
+  assert.equal(dialog.querySelector("[data-phone-keyboard]"), keyboard, "the same keys move down"); assert.equal(keyboard.hidden, true)
+  assert.equal(dialog.dataset.phoneKbdOpen, undefined, "the dialog has its whole height again at once")
+  await act(async () => { t.mock.timers.tick(600) })
+  assert.equal(dialog.querySelector("[data-phone-keyboard]"), null); assert.equal(host.querySelector<HTMLElement>("[data-phone-keyboard]")!.hidden, true)
+
+  await act(async () => { dialog.querySelector("textarea")!.blur(); dialog.querySelector("textarea")!.focus() })
+  dialog.dataset.leaving = ""
+  await act(async () => { dialog.dispatchEvent(new window.Event("close")) })
+  assert.equal(dialog.dataset.phoneKbdOpen, "true", "the keyboard leaves with its dialog"); assert.equal(dialog.querySelector<HTMLElement>("[data-phone-keyboard]")!.hidden, true)
+  assert.match(phoneKeyboardStyles, /dialog\[data-leaving\]\[data-phone-kbd-open\] > \.phone-inapp-kbd\[hidden\] \{ animation: phone-kbd-leaves/)
+  await act(async () => { t.mock.timers.tick(600) })
+  assert.equal(dialog.dataset.phoneKbdOpen, undefined); assert.equal(dialog.querySelector("[data-phone-keyboard]"), null)
 })

@@ -7,6 +7,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import PhoneSheetControls from "./phone-sheet-controls.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
+import { AgentsPanelSlot, type AgentsPanelState } from "./agents-panel-slot.js"
 
 /** A phone shell over a window. `open` puts a surface in it as React would, and returns what closes it. */
 function phone(t: TestContext) {
@@ -76,4 +77,42 @@ test("row 1394: a sheet its owner only hides leaves with its Back bar in place",
   assert.equal(layer.dataset.leaving, ""); assert.ok(sheet.firstElementChild?.matches(".phone-sheet-controls"))
   layer.dispatchEvent(new window.Event("animationend"))
   assert.equal(sheet.querySelector(".phone-sheet-controls"), null); assert.deepEqual([layer.dataset.leaving, layer.dataset.hasPhoneSheet, sheet.dataset.phoneSheet], [undefined, undefined, undefined])
+})
+
+test("row 1394: a dialog leaves in the phone look it had, also when its owner takes away all it stood in", async t => {
+  const { open } = phone(t), owner = document.createElement("div"); document.body.append(owner)
+  const holder = document.createElement("div"); owner.append(holder)
+  holder.innerHTML = '<dialog class="ds-modal"></dialog>'
+  const dialog = holder.firstElementChild as HTMLElement, { sheet, close } = await open('<div class="ds-modal-inner"></div>', dialog)
+  assert.equal(dialog.dataset.hasPhoneSheet, "true")
+  const closing = close(); dialog.remove(); owner.remove(); await closing
+  t.after(() => dialog.remove())
+  assert.equal(dialog.parentElement, document.body); assert.equal(dialog.dataset.leaving, ""); assert.equal(dialog.inert, true)
+  assert.equal(dialog.dataset.hasPhoneSheet, "true"); assert.equal(sheet.dataset.phoneSheet, "")
+  dialog.dispatchEvent(new window.Event("animationend")); assert.equal(dialog.isConnected, false)
+})
+
+test("row 1394: the Start panel moves out above its shade, and only once", async t => {
+  const { shell } = phone(t), root = createRoot(shell)
+  const show = (open: boolean) => act(async () => root.render(<AgentsPanelSlot compact start={() => null} panel={{ open, controls: { phone: {}, width: "compact", pinned: false, close: () => {} } } as unknown as AgentsPanelState}>{() => <div className="agents-list">Rooms</div>}</AgentsPanelSlot>))
+  t.after(() => act(async () => root.unmount()))
+  await show(true)
+  const panel = shell.querySelector("[data-phone-start-panel]")!, shade = shell.querySelector(".phone-agents-backdrop")!
+  await show(false)
+  const left = [...shell.querySelectorAll("[data-leaving]")]
+  assert.deepEqual(left, [shade, panel]); assert.ok(left.every(part => (part as HTMLElement).inert && part.getAttribute("aria-hidden") === "true"))
+  await show(true); assert.equal(shell.querySelectorAll("[data-phone-start-panel]:not([data-leaving])").length, 1, "Start opens again while the old one leaves")
+  for (const part of left) part.dispatchEvent(new window.Event("animationend"))
+  assert.equal(shell.querySelectorAll("[data-leaving]").length, 0); assert.equal(shell.querySelectorAll("[data-phone-start-panel]").length, 1)
+})
+
+test("row 1394: a menu pulled down over a sheet fades its own shade and leaves the one of that sheet", t => {
+  const { shell } = phone(t); shell.innerHTML = '<div class="shell-overlay"><div aria-modal="true"></div><div class="phone-menu-scrim"></div><div class="provider-menu" role="menu"></div></div>'
+  const layer = shell.firstElementChild as HTMLElement, [, scrim, menu] = [...layer.children] as HTMLElement[]
+  Object.defineProperty(menu!, "offsetHeight", { value: 400 })
+  const drag = createSheetDrag(() => ({ sheet: menu!, scrim: scrim! }), () => {})
+  const at = (clientY: number, timeStamp: number) => ({ clientY, timeStamp, pointerId: 1, isPrimary: true, button: 0, target: menu, currentTarget: {} }) as never
+  drag.onPointerDown(at(0, 0)); drag.onPointerMove(at(200, 100)); drag.onPointerUp(at(200, 110))
+  assert.equal(scrim!.style.opacity, "0"); assert.equal(layer.style.backgroundColor, "")
+  drag.cancel()
 })

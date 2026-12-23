@@ -66,7 +66,18 @@ export const phoneWorkSheetStyles = `
   @keyframes phone-sheet-leaves { to { transform: translate3d(0, var(--sheet-way, 100dvh), 0); } }
   @keyframes phone-shade-leaves { to { background-color: transparent; } }
   @keyframes phone-shade-comes { from { background-color: transparent; } }
+  @keyframes phone-dialog-stays { from, to { opacity: 1; } }
+  @keyframes phone-dialog-shade-leaves { to { opacity: 0; } }
   @media (prefers-reduced-motion: no-preference) {
+    /* A dialog can stand outside the shell, where the length of a movement has no name. */
+    dialog.ds-modal > .ds-modal-inner[data-phone-sheet] { will-change: transform; }
+    dialog.ds-modal:not([data-leaving]) > .ds-modal-inner[data-phone-sheet]:not([data-sheet-dragging]) {
+      transition: transform var(--move-duration, var(--desk-slide-duration)) cubic-bezier(0.22, 1, 0.36, 1);
+      @starting-style { transform: translate3d(0, 100dvh, 0); }
+    }
+    dialog.ds-modal[data-leaving] { display: grid; pointer-events: none; animation: phone-dialog-stays var(--move-duration, var(--desk-slide-duration)) forwards; }
+    dialog.ds-modal[data-leaving]::backdrop { animation: phone-dialog-shade-leaves var(--move-duration, var(--desk-slide-duration)) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
+    dialog.ds-modal[data-leaving] > .ds-modal-inner[data-phone-sheet] { animation: phone-sheet-leaves var(--move-duration, var(--desk-slide-duration)) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
     .terminal-os .shell :is(.shell-overlay > :is(.short-sheet,.phone-machine-detail),.provider-menu[role=menu])[data-phone-sheet] {
       will-change: transform; --sheet-way: 100%;
     }

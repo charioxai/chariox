@@ -6,6 +6,7 @@ import { readdirSync, readFileSync } from "node:fs"
 import test from "node:test"
 import { setBatteryMode } from "./battery-mode.js"
 import { leaveMoving, stopLeaving } from "./phone-leave.js"
+import { phoneModelSheetStyles } from "./phone-model-sheet.js"
 import { phoneQuickStyles } from "./phone-quick-styles.js"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
@@ -146,4 +147,29 @@ test("row 1394: every style file that places a rounded phone sheet itself keeps 
     }
   }
   assert.deepEqual(placed.sort(), ["terminal-os/notification-center/notification-center-styles.ts", "terminal-os/phone-work-sheet-styles.ts", "terminal-os/programs/app-view-styles.ts", "terminal-os/uninstall-app-confirm-styles.ts"])
+})
+
+test("row 1394: the Start panel, the model sheet and the screenshot editor's dialog move out with their shade, take no touch and have a line of one width", () => {
+  const page = document.createElement("div"); page.className = "terminal-os"
+  page.innerHTML = '<div class="shell variant-a"><div class="agents-panel-host"><div class="phone-agents-backdrop" data-leaving data-shade></div><aside class="agents-panel" data-phone-start-panel="true" data-leaving data-moves></aside></div>'
+    + '<div class="phone-model-sheet-scrim" data-leaving><div class="phone-model-sheet-backdrop" data-shade></div><div class="phone-model-sheet" data-moves></div></div></div>'
+    + '<dialog class="ds-modal screenshot-editor" data-has-phone-sheet="true" data-leaving><div class="ds-modal-inner" data-phone-sheet data-moves></div></dialog>'
+  document.body.append(page)
+  const styles = phoneShellStyles + phoneWorkSheetStyles + phoneModelSheetStyles, last = (node: Element, property: string) => declared(styles, node, property).at(-1) ?? ""
+  const curve = (animation: string) => /cubic-bezier\([^)]*\)/.exec(animation)?.[0]
+  try {
+    for (const surface of page.querySelectorAll("[data-moves]")) {
+      assert.match(last(surface, "animation"), /^phone-(start|model-sheet|sheet)-leaves /, surface.className)
+      assert.equal(last(surface.closest("[data-leaving]")!, "pointer-events"), "none", surface.className)
+    }
+    const [start, model] = page.querySelectorAll("[data-moves]"), [startShade, modelShade] = page.querySelectorAll("[data-shade]")
+    for (const [surface, shade] of [[start!, startShade!], [model!, modelShade!]] as const) {
+      assert.match(last(shade, "animation"), /-shade-leaves /); assert.equal(curve(last(shade, "animation")), curve(last(surface, "animation")))
+      assert.equal(last(shade, "background"), "var(--sheet-shade)")
+      assert.deepEqual([last(surface, "border"), last(surface, "border-top"), last(surface, "border-bottom-color")], ["var(--rule)", "", "transparent !important"])
+    }
+    const dialog = page.querySelector("dialog")!
+    assert.equal(last(dialog, "display"), "grid", "a closed dialog is seen on its way out"); assert.match(last(dialog, "animation"), /^phone-dialog-stays /)
+    assert.match(phoneWorkSheetStyles, /dialog\.ds-modal\[data-leaving\]::backdrop \{ animation: phone-dialog-shade-leaves/)
+  } finally { page.remove() }
 })
