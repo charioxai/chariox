@@ -8,6 +8,13 @@ import type { InboxEntry } from "./use-person-inbox.js"
 /** An unlock stays visible until the machine removes it or asks for another attempt. */
 export async function answerInboxCard(navigator: Navigator, entry: InboxEntry, choiceId: string, reply?: string) {
   if (entry.card.kind !== "needs_you") throw new Error("Only a card that needs you takes an answer.")
+  const { roomId, interaction } = entry.card
+  // What an App asks while the person has it open belongs to no Room, and the machine takes its answer apart from a Room's.
+  if (roomId === "" && reply === undefined) {
+    const answered = await navigator.requestKernel(entry.kernel.id, { AnswerUserDomainInteraction: { interaction_id: interaction.id, choice_id: choiceId, passkey: null, passkey_remember_minutes: null } })
+    if (!answered || typeof answered !== "object" || !("UserDomainInteractionAnswered" in answered)) throw new Error("The machine did not confirm the answer.")
+    return
+  }
   const response = await navigator.requestKernel(entry.kernel.id, respondToInteractionRequest(entry.card.roomId, entry.card.interaction.id, choiceId, reply ?? null))
   const acknowledgement = entry.card.roomId === "kernel-access" ? "KernelAccessDecisionResponded" : "InteractionResponded"
   if (!response || typeof response !== "object" || !(acknowledgement in response)) throw new Error("The machine did not confirm the answer.")

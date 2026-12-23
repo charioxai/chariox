@@ -47,7 +47,9 @@ function machine() {
       sent.push(request)
       if (request.AcceptAppHostAction) { const operation_id = request.AcceptAppHostAction.operation_id as string; return { AppHostActionAccepted: { operation_id, action: offered[`host_action:${operation_id}` as keyof typeof offered] } } }
       if (request.SaveAppFileExport) return { AppFileExport: { operation_id: request.SaveAppFileExport.operation_id, name: "notes.md", contents_base64: "aGk=" } }
-      if (request.RespondToInteraction) return { InteractionResponded: request.RespondToInteraction }
+      // As the machine does it: an answer sent to a Room needs one, and these cards belong to none.
+      if (request.RespondToInteraction) { if (!request.RespondToInteraction.session_id) throw new Error("session `` was not found"); return { InteractionResponded: request.RespondToInteraction } }
+      if (request.AnswerUserDomainInteraction) return { UserDomainInteractionAnswered: { interaction_id: request.AnswerUserDomainInteraction.interaction_id } }
       throw new Error(`unexpected ${Object.keys(request)[0]}`)
     },
   } as unknown as Navigator
@@ -100,7 +102,8 @@ for (const [place, view] of [["the notification center", center], ["the App's ow
     assert.deepEqual(sent, [{ SaveAppFileExport: { session_id: "", operation_id: "op-file" } }])
     const other = machine(), second = await show(t, view(other.navigator, [link()]))
     await second.press('[data-choice-id="decline"]')
-    assert.equal(other.sent[0]?.RespondToInteraction.choice_id, "decline")
+    assert.deepEqual(other.sent, [{ AnswerUserDomainInteraction: { interaction_id: "card-host_action:op-link", choice_id: "decline", passkey: null, passkey_remember_minutes: null } }])
+    assert.doesNotMatch(second.host.textContent ?? "", /was not found|did not confirm/)
   })
 }
 
