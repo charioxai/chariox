@@ -193,7 +193,7 @@ impl ProviderRunTermination {
             reason,
             "provider process stopped responding",
             timestamp_ms,
-            TurnOutcome::provider_failure(TurnOutcomeKind::ProviderCrashed, true),
+            TurnOutcome::provider_unresponsive(),
         )
     }
 

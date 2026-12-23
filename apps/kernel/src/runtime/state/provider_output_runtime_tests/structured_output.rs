@@ -2880,6 +2880,10 @@ async fn repeated_stalled_opencode_session_status_settles_as_retryable_provider_
         (crate::provider::TurnOutcomeKind::ProviderCrashed, true),
         "stalled OpenCode poll must settle as retryable provider_crashed, got: {failure:?}"
     );
+    assert_eq!(
+        failure.reason,
+        "The provider no longer answered, so Chariox stopped it."
+    );
     let run_after = runtime
         .owned
         .provider_store
@@ -2984,6 +2988,10 @@ async fn stalled_opencode_prompt_dispatch_settles_as_provider_crashed_not_cancel
         (failure.kind, failure.retryable),
         (crate::provider::TurnOutcomeKind::ProviderCrashed, true),
         "stalled OpenCode dispatch must classify as retryable provider_crashed, got: {failure:?}"
+    );
+    assert_eq!(
+        failure.reason,
+        "The provider no longer answered, so Chariox stopped it."
     );
     let run_after = runtime
         .owned
@@ -3257,5 +3265,9 @@ async fn fail_prompt_dispatch_with_opencode_stall_retires_running_provider_run()
     assert_eq!(
         (failure.kind, failure.retryable),
         (crate::provider::TurnOutcomeKind::ProviderCrashed, true)
+    );
+    assert_eq!(
+        failure.reason,
+        "The provider no longer answered, so Chariox stopped it."
     );
 }

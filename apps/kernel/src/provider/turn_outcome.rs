@@ -283,6 +283,15 @@ impl TurnOutcome {
         Self::of(kind, retryable, reason)
     }
 
+    /// Row 1871: the provider's process ran but answered no request, and the kernel ended it.
+    pub(crate) fn provider_unresponsive() -> Self {
+        Self::of(
+            TurnOutcomeKind::ProviderCrashed,
+            true,
+            "The provider no longer answered, so Chariox stopped it.",
+        )
+    }
+
     /// Types a prompt admission failure (before a turn starts) into a public,
     /// bounded, redacted `TurnOutcome`.
     pub(crate) fn from_admission_error(
@@ -310,7 +319,7 @@ impl TurnOutcome {
             DaemonError::ProviderProtocol { .. }
                 if is_opencode_server_stall_error(adapter_key, error) =>
             {
-                Self::provider_failure(TurnOutcomeKind::ProviderCrashed, true)
+                Self::provider_unresponsive()
             }
             DaemonError::ProviderProtocol { .. } => Self::provider_failure_for_message(
                 TurnOutcomeKind::Other,
@@ -428,8 +437,14 @@ impl TurnOutcome {
             "finished without sending a reply",
         ]) {
             (TurnOutcomeKind::StreamEnded, true)
+        } else if let Some(server) = opencode_unconnected_tool_server(adapter_key, message) {
+            return Self::new(
+                TurnOutcomeKind::Other,
+                true,
+                &format!("OpenCode could not connect to the tool server `{server}` in time."),
+            );
         } else if is_opencode_local_server_stall(adapter_key, &normalized) {
-            return Self::provider_failure(TurnOutcomeKind::ProviderCrashed, true);
+            return Self::provider_unresponsive();
         } else if has(&[
             "exited before",
             "exited unexpectedly",
@@ -616,6 +631,16 @@ fn extract_reset_clause(text: &str) -> Option<String> {
     Some(format!("{first}{}.", chars.as_str()))
 }
 
+/// The tool server OpenCode, which did answer, reported as not connected until the wait ended
+/// (`OpenCodeClient::wait_until_mcp_server_connected`).
+fn opencode_unconnected_tool_server<'a>(adapter_key: &str, message: &'a str) -> Option<&'a str> {
+    let (server, _) = message
+        .split_once("timed out waiting for OpenCode MCP server `")?
+        .1
+        .split_once("` to become connected")?;
+    (adapter_key == "opencode").then_some(server)
+}
+
 fn is_opencode_local_server_stall(adapter_key: &str, normalized: &str) -> bool {
     adapter_key == "opencode"
         && (normalized.contains("provider protocol `")
@@ -659,7 +684,8 @@ pub(crate) fn is_opencode_server_stall_error(
         && matches!(
             error,
             crate::error::DaemonError::ProviderProtocol { message, .. }
-                if is_opencode_server_stall_text(&message.to_lowercase())
+                if opencode_unconnected_tool_server(adapter_key, message).is_none()
+                    && is_opencode_server_stall_text(&message.to_lowercase())
         )
 }
 
@@ -925,6 +951,13 @@ mod tests {
             // The exit status and signal stay in the termination record and the log.
             assert_eq!(failure.reason, "The provider process stopped unexpectedly.");
         }
+        // Such a process did not stop by itself: it was ended because it answered nothing.
+        let unresponsive = ProviderRunTermination::unresponsive_provider("poll timed out", 1);
+        assert_eq!(unresponsive.reason, "poll timed out");
+        assert_eq!(
+            unresponsive.failure,
+            Some(TurnOutcome::provider_unresponsive())
+        );
         // A lost host or an unobserved exit carries a written explanation, which the person and
         // the parent agent need: only a raw exit status or signal is replaced by the calm text.
         let lost = ProviderRunTermination::host_lost("The machine hosting the run was lost", 1)
