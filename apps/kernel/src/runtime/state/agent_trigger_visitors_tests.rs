@@ -232,6 +232,28 @@ impl Desk {
             .unwrap();
     }
 
+    /// Other work fills the agent's queue, up to its limit.
+    fn fill_queue(&self, agent: &str) {
+        let prompts = &self.runtime.owned.prompt_state_owner;
+        let session = self.runtime.owned.session_snapshot(&self.session).unwrap();
+        for number in 0..=crate::runtime::prompt_state::PROMPT_QUEUE_LIMIT {
+            let other = crate::session::PromptQueueItem::new(
+                format!("other-{number}"),
+                "attachment-other",
+                agent,
+                "other work",
+                crate::session::PromptStatus::Queued,
+            );
+            if prompts
+                .submit_prepared_prompt(&session, other, true)
+                .is_err()
+            {
+                return;
+            }
+        }
+        panic!("the queue has a limit");
+    }
+
     fn settle(&self, prompt: &str) {
         self.runtime
             .owned
@@ -530,29 +552,30 @@ async fn an_answer_goes_on_for_its_visitor_after_the_kernel_restarted() {
 async fn a_message_the_queue_refuses_is_no_request_of_the_visitor() {
     let desk = Desk::open(AgentTriggerBusyPolicy::Queue).await;
     let ada = desk.visitor(None);
-    let send = |text: String| {
-        desk.runtime.invoke_agent_trigger(
+    desk.send(Some(&ada), "ada-taken").await;
+    desk.fill_queue(&desk.agent);
+    let refused = desk
+        .runtime
+        .invoke_agent_trigger(
             InvokeAgentTriggerRequest {
                 session_id: desk.session.clone(),
                 trigger_id: desk.trigger.clone(),
-                input: serde_json::json!({ "prompt": text }),
+                input: serde_json::json!({ "prompt": "ada-refused" }),
                 http: None,
                 visitor: Some(ada.clone()),
             },
             "local",
         )
-    };
-    let mut taken = 0;
-    // One may run while the queue fills.
-    while taken <= crate::runtime::prompt_state::PROMPT_QUEUE_LIMIT
-        && send(format!("ada-{taken}")).await.is_ok()
-    {
-        taken += 1;
-    }
-    assert!(send("ada-refused".into()).await.is_err(), "{taken} taken");
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("overloaded"), "{refused}");
     let page = desk.page(Some(&ada), None).await;
-    let newest = page.turns.last().unwrap();
-    assert_eq!(newest.input["prompt"], format!("ada-{}", taken - 1));
+    let asked: Vec<_> = page
+        .turns
+        .iter()
+        .map(|turn| &turn.input["prompt"])
+        .collect();
+    assert_eq!(asked, ["ada-taken"]);
 }
 
 #[tokio::test]
