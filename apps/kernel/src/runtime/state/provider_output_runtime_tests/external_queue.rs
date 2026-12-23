@@ -831,7 +831,7 @@ async fn losing_queue_claim_does_not_release_the_winning_workflow_workspace_clai
                 loser_prepared = true;
                 runtime
                     .owned
-                    .ensure_workflow_prompt_workspace_claim(session.id(), prompt)?;
+                    .ensure_workflow_prompt_workspace_claim(&session, prompt)?;
                 Ok(true)
             },
         )

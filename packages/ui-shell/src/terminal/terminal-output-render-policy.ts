@@ -11,7 +11,7 @@ export function terminalOutputEntryShouldRenderInAgentPane(
   entry: RenderableEntry,
 ): boolean {
   return entry.role !== "status"
-    || entry.noticeReason === "agent_deadline_reached"
+    || entry.noticeReason !== undefined
     || (entry.source !== "local_terminal_status"
       && !entry.externalObservation
       && entry.key.startsWith("runtime-notice:")

@@ -2829,6 +2829,33 @@ test("R1a: a browser with no display of its own streams a region as a crop of th
     assert(encoded.includes(true), `the encoder produced video for the crop (${JSON.stringify(encoded)})`);
     await host.request({ op: "display_unsubscribe", subscription_id: reply.subscription_id }).catch(() => {});
   }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+// Row 1742: Chrome's first answer about video gets lost (a slow start). The refusal is one the viewer asks again after, and the
+// next try gives live video. It used to say region_video_no_display, and the page kept one still a second until it was reopened.
+test("Row 1742: a region whose first video check got no answer streams at the next try", () => mirrored(
+  '<style>body{margin:0}canvas{width:200px;height:100px}</style><canvas id="c" width="200" height="100"></canvas><script>const g=document.getElementById("c").getContext("2d");let n=0;(function f(){g.fillStyle=`hsl(${(n++*7)%360},80%,50%)`;g.fillRect(0,0,200,100);requestAnimationFrame(f)})()</script>',
+  async ({ host, next, subscription_id, generation, tab_id }) => {
+    const packet = await next(), stream = host.mirror.streams.get(subscription_id);
+    const region_id = [...stream.regionRecords].find(([, r]) => r.kind === "tile")?.[0];
+    const target = { kind: "region", mirror_subscription_id: subscription_id, document_id: stream.document_id, sequence: packet.sequence, region_id };
+    const subscribe = () => host.request({ op: "display_subscribe", tab_id, generation, target, codecs: ["png", "avc1.420033"], bitrate: 2_000_000, device_scale_factor: 1 });
+    host.portableEncoderUnavailable = true; // as on a machine without the video library: Chrome's own encoder does the work
+    const { connection } = await host.browser.resolvePageTarget(host.tabs.get(tab_id).target_id), send = connection.send;
+    let lost = 0;
+    connection.send = function (method, params, ...rest) {
+      if (!lost && method === "Runtime.callFunctionOn" && params.functionDeclaration.includes(".probe(")) { lost++; return Promise.reject(Error("browser_cdp_timeout")); }
+      return send.call(this, method, params, ...rest);
+    };
+    const refused = await subscribe().then(() => null, error => error);
+    assert.equal(lost, 1, "fixture: the first check was lost"); assert(refused, "the first try is refused");
+    assert.match(hostFailureMessage(refused), /\bregion_video_not_ready\b/, `the reply names a reason that passes: ${hostFailureMessage(refused)}`);
+    const reply = await subscribe();
+    assert.equal(reply.source_kind, "region", JSON.stringify(reply));
+    const display = host.displays.get(reply.subscription_id), encode = display.encoder.encode.bind(display.encoder);
+    let video = 0; display.encoder.encode = async (...args) => { const result = await encode(...args); if (result?.data_base64) video++; return result; };
+    for (let i = 0; i < 30 && video < 3; i++) { await host.request({ op: "screenshot", generation, display_subscription_id: reply.subscription_id, after_sequence: display.sequence }).catch(() => null); await settle(100); }
+    assert(video >= 3, `the next try gives moving pictures (${video})`);
+    await host.request({ op: "display_unsubscribe", subscription_id: reply.subscription_id }).catch(() => {});
+  }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
 // R1 review 1 (P1): once a screencast region stops moving, its lossless exact still is the region's own crop at the viewer's
 // density (the presenter accepts only css size x DPR), never the whole viewport.
 for (const dpr of [1, 2]) test(`R1: a screencast region at rest gets its exact still at the region's size (viewer DPR${dpr})`, () => mirrored(

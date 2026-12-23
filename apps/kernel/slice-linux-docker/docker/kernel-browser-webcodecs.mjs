@@ -126,14 +126,18 @@ export class BrowserEncoder {
  handedOff(encoded){this.fallback?.handedOff?.(encoded)}
  retire(){this.fallback?.retire?.()}
  async encodeStripes(...args){if(!this.fallback)throw Error('MD-DISPLAY: stripes unavailable');return this.fallback.encodeStripes(...args)}
+ // Row 1742: "no" from Chrome is final; no answer (a slow start, a navigation, a lost context) leaves probeUnanswered set.
  async probe(codec='avc1.420033'){
+  this.probeUnanswered=false;
   if(this.closed)return false;
   try{
    const c=await this.contextFor();
-   if(!c||this.closed)return false;
+   if(!c)return false;
+   if(this.closed){this.probeUnanswered=true;return false;}
    const reply=await c.connection.send('Runtime.callFunctionOn',{executionContextId:c.id,functionDeclaration:'function(value){return globalThis.charioxDisplayCodec.probe(value)}',arguments:[{value:{codec,preferSoftware:this.preferSoftware||process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1'}}],awaitPromise:true,returnByValue:true},c.sessionId);
-   return !reply.exceptionDetails&&reply.result?.value===true;
-  }catch{return false;}
+   this.probeUnanswered=Boolean(reply.exceptionDetails)||typeof reply.result?.value!=='boolean';
+   return !this.probeUnanswered&&reply.result.value;
+  }catch{this.probeUnanswered=true;return false;}
  }
  async contextFor(){
   const {connection,sessionId}=await this.browser.resolvePageTarget(this.targetId);

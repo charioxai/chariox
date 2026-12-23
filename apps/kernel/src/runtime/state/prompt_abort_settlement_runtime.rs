@@ -8,6 +8,14 @@ enum PromptAbortDispatchOutcome {
     Done,
     Retry,
 }
+/// What the settlement of one aborted turn did with its provider run.
+#[derive(PartialEq)]
+enum AbortedRun {
+    /// A newer run already serves the agent.
+    Superseded,
+    Kept,
+    Ended,
+}
 #[cfg(test)]
 pub(super) struct PromptAbortFlushProbe {
     pub(super) reached: tokio::sync::Notify,
@@ -428,11 +436,13 @@ impl KernelRuntimeState {
                 let agent = run.agent_instance_id().ok_or_else(|| DaemonError::NoActiveProviderRun {
                     session_id: dispatch.session_id.clone(),
                 })?;
-                owned.prompt_state_owner.with_cancelling_prompt_if_matches(
+                // A prompt to any agent takes the sessions before the prompts, so the Room lets go
+                // of the ended run only after the prompts are free again.
+                let settled = owned.prompt_state_owner.with_cancelling_prompt_if_matches(
                     &session, agent, &dispatch.prompt_id, || {
                         if owned.provider_store.get_latest_run_for_agent(&dispatch.session_id, agent)
                             .is_none_or(|run| run.id() != dispatch.provider_run_id) {
-                            return Ok(false);
+                            return Ok(AbortedRun::Superseded);
                         }
                         let process_key = app.pty().process_key(&dispatch.provider_run_id).ok()
                             .or_else(|| owned.provider_process_tracking.read().run_processes.get(&dispatch.provider_run_id).cloned());
@@ -458,16 +468,20 @@ impl KernelRuntimeState {
                                 &dispatch.session_id, &dispatch.provider_run_id,
                             )?;
                             owned.provider_run_projection.update(ended.into_run());
-                            owned.clear_active_provider_run_session_pointer(
-                                &dispatch.session_id, &dispatch.provider_run_id,
-                            )?;
+                            return Ok(AbortedRun::Ended);
                         }
-                        Ok(true)
+                        Ok(AbortedRun::Kept)
                     },
-                )
+                )?;
+                if settled == Some(AbortedRun::Ended) {
+                    owned.clear_active_provider_run_session_pointer(
+                        &dispatch.session_id, &dispatch.provider_run_id,
+                    )?;
+                }
+                Ok(settled)
             }).await?
         };
-        if finished != Some(true) {
+        if !matches!(finished, Some(AbortedRun::Ended | AbortedRun::Kept)) {
             return Ok(WorkflowPromptDispatches::default());
         }
         // Reader teardown and actor leases must hand off their old prompt's

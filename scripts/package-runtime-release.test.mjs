@@ -15,7 +15,7 @@ function runNode(args) {
   return spawnSync(process.execPath, args, { encoding: 'utf8' })
 }
 
-async function createFixture(root) {
+async function createFixture(root, arch = 'linux-x64') {
   const source = join(root, 'source')
   const inputs = join(root, 'inputs')
   const builtinApps = join(inputs, 'builtin-apps')
@@ -67,7 +67,7 @@ async function createFixture(root) {
   for (const [flag, name] of artifactFiles) {
     const filePath = join(inputs, name)
     const elfKind = elfKinds.get(flag)
-    await writeFile(filePath, elfKind ? createMinimalLinuxElfFixture('linux-x64', elfKind, `synthetic-${name}`) : `synthetic-${name}\n`)
+    await writeFile(filePath, elfKind ? createMinimalLinuxElfFixture(arch, elfKind, `synthetic-${name}`) : `synthetic-${name}\n`)
     flags.push(`--${flag}`, filePath)
   }
   for (const app of ['calendar', 'mail']) {
@@ -313,6 +313,13 @@ test('package-runtime-release defaults to x86_64-unknown-linux-gnu, supports aar
   assert.equal(defaultRes.status, 0, defaultRes.stderr)
   const defaultAtt = JSON.parse(await readFile(join(outDefault, 'artifacts', 'chariox-build-attestation'), 'utf8'))
   assert.equal(defaultAtt.target, 'x86_64-unknown-linux-gnu')
+
+  const fxArm = await createFixture(join(root, 'arm64-fixture'), 'linux-arm64')
+  const outArm = join(root, 'out-arm64')
+  const armRes = runNode([packager, ...fxArm.sharedFlags, '--signing-key', fxArm.signingKeyPath, '--target', 'aarch64-unknown-linux-gnu', '--output', outArm])
+  assert.equal(armRes.status, 0, armRes.stderr)
+  const armAtt = JSON.parse(await readFile(join(outArm, 'artifacts', 'chariox-build-attestation'), 'utf8'))
+  assert.equal(armAtt.target, 'aarch64-unknown-linux-gnu')
 
   const outBad = join(root, 'out-bad')
   const badRes = runNode([packager, ...fx.sharedFlags, '--signing-key', fx.signingKeyPath, '--target', 'arm-unknown-linux-gnueabi', '--output', outBad])

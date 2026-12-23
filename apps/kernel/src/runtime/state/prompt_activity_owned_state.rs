@@ -1655,10 +1655,28 @@ impl KernelRuntimeOwnedState {
         workflow_run_id: &str,
         workflow_node_run_id: &str,
     ) -> Result<(), DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        self.acquire_workflow_node_workspace_claim_in(
+            &session,
+            claim_id,
+            agent_id,
+            workflow_run_id,
+            workflow_node_run_id,
+        )
+    }
+
+    /// Reads no session itself: queue promotion calls it while it holds the prompt state.
+    fn acquire_workflow_node_workspace_claim_in(
+        &self,
+        session: &crate::session::RuntimeSession,
+        claim_id: &str,
+        agent_id: &str,
+        workflow_run_id: &str,
+        workflow_node_run_id: &str,
+    ) -> Result<(), DaemonError> {
         if self.prompt_workspace_claims.contains(claim_id) {
             return Ok(());
         }
-        let session = self.session_store.get_session(session_id)?;
         let agent = self.agent_store.get_agent(agent_id)?;
         let workspace_id = session.workspace_id().to_string();
         let worktree_id = agent
@@ -1668,7 +1686,7 @@ impl KernelRuntimeOwnedState {
         let claim = self.workspace_coordinator.acquire_worktree_write_claim(
             workspace_id,
             worktree_id,
-            session_id,
+            session.id(),
             Some(format!("{workflow_run_id}:{workflow_node_run_id}")),
             "workflow_node_dispatch",
         )?;
@@ -1679,7 +1697,7 @@ impl KernelRuntimeOwnedState {
 
     pub(super) fn ensure_workflow_prompt_workspace_claim(
         &self,
-        session_id: &str,
+        session: &crate::session::RuntimeSession,
         prompt: &crate::session::PromptQueueItem,
     ) -> Result<Option<bool>, DaemonError> {
         let (Some(workflow_run_id), Some(workflow_node_run_id)) =
@@ -1688,20 +1706,20 @@ impl KernelRuntimeOwnedState {
             return Ok(None);
         };
         let claim_id =
-            self.workflow_dispatch_claim_id(session_id, workflow_run_id, workflow_node_run_id);
+            self.workflow_dispatch_claim_id(session.id(), workflow_run_id, workflow_node_run_id);
         // The launch path keys the same node's claim by provider run, not by node.
         let owner = format!("{workflow_run_id}:{workflow_node_run_id}");
         if self.prompt_workspace_claims.contains(&claim_id)
             || self.prompt_workspace_claims.any_matching(|claim| {
-                claim.session_id == session_id
+                claim.session_id == session.id()
                     && claim.attachment_id.as_deref() == Some(owner.as_str())
                     && claim.operation == "workflow_node_dispatch"
             })
         {
             return Ok(Some(false));
         }
-        self.acquire_workflow_node_workspace_claim(
-            session_id,
+        self.acquire_workflow_node_workspace_claim_in(
+            session,
             &claim_id,
             prompt.target_agent_id(),
             workflow_run_id,

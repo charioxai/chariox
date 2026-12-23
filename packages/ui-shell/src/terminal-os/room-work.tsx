@@ -58,14 +58,16 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
   const stack = useRef<HTMLElement | null>(null)
   // A prompt still on its way to the kernel's queue is a queue row already (`queue:` id): the same element, without the controls the kernel's id gives it.
   const inQueue = (banner: RoomBanner) => banner.queuedPromptId !== undefined || banner.id.startsWith("queue:")
-  // Queue changes show at once (UI-OPTIMISTIC-01): a removed or steered prompt leaves its row, an edited one shows its new text.
+  // Queue changes show at once (UI-OPTIMISTIC-01): a removed prompt leaves its row, a steered one says it is being sent, an edited one shows its new text.
   const queueChanges = useFilteredStore(
     navigator.prompts.queueChanges,
     `${agent.kernelId}\0${agent.sessionId}\0${agent.agentId}`,
     row => row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId,
   )
-  const shown = useMemo(() => triggers.banners.flatMap(banner => {
+  const shown = useMemo(() => triggers.banners.flatMap((banner): readonly RoomBanner[] => {
     const change = banner.queuedPromptId ? queueChanges.find(row => row.promptId === banner.queuedPromptId && row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId) : undefined
+    // A steered prompt keeps its row until the machine says the agent has it: it is still in the queue, and may stay there.
+    if (change?.kind === "steer" && !change.answered) return [{ ...banner, queuedPromptId: undefined, outcome: "Sending…" }]
     return !change ? [banner] : change.kind === "edit" ? [{ ...banner, text: change.prompt ?? banner.text }] : []
   }), [triggers.banners, queueChanges, agent.kernelId, agent.sessionId, agent.agentId])
   const [deadlineNow, setDeadlineNow] = useState(Date.now)
@@ -129,7 +131,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
     const queued = banner.queuedPromptId
     const inspectProps = { type: "button" as const, className: "work-copy", "data-action": "inspect-work", "aria-haspopup": "dialog" as const, "aria-label": `${banner.label}: ${banner.text}`, onClick: (event: React.MouseEvent<HTMLButtonElement>) => { event.currentTarget.focus(); inspect(banner.id) } }
     return (
-      <div role="status" key={banner.id} className={`pane-work-status ${leaving ? "ap-leave" : "ap-enter"}`} inert={leaving} data-banner-id={banner.id}>
+      <div role="status" key={banner.id} className={`pane-work-status ${leaving ? "ap-leave" : "ap-enter"}`} inert={leaving} data-banner-id={banner.id} data-sending={!phone && banner.outcome === "Sending…" ? "true" : undefined}>
         <span className="work-kind" data-tooltip={kind !== banner.label ? banner.label : undefined}>{kind}</span>
         {phone ? (
           queued || inQueue(banner) ? <ActionControl action="agent.queue"><button {...inspectProps}><span>{banner.text}</span></button></ActionControl>
@@ -151,7 +153,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
         ) : (
           <span className="work-copy" title={banner.need} data-tooltip={banner.need ? undefined : (detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text)} data-tooltip-overflow={banner.need ? undefined : "span"}><span>{detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text}</span></span>
         )}
-        {!phone && workActions(banner)}
+        {!phone ? workActions(banner) : banner.outcome === "Sending…" ? <span className="work-actions"><span className="work-countdown">{banner.outcome}</span></span> : null}
       </div>
     )
   }

@@ -956,12 +956,12 @@ export class KernelBrowserHost {
     };
     let entry=takeOrRetire();
     if(!entry){
-      const [{connection,sessionId},{RegionScreencast}]=await Promise.all([this.browser.resolvePageTarget(tab.target_id),import('./kernel-browser-screencast-region.mjs')]);
+      const [{connection,sessionId},{RegionScreencast,screencastProtected}]=await Promise.all([this.browser.resolvePageTarget(tab.target_id),import('./kernel-browser-screencast-region.mjs')]);
       entry=takeOrRetire();
       if(!entry){
         const policy=this.protection,generation=this.generation;
         const source=new RegionScreencast({connection,sessionId,tab,width:this.pageSize(tab.tab_id).width*scale,height:this.pageSize(tab.tab_id).height*scale,policy,timing:this.timing,
-          allowed:p=>this.protection===p&&!p.unknown&&!p.values.length&&!p.targets.length&&this.generation===generation});
+          allowed:p=>this.protection===p&&!screencastProtected(this,tab,p)&&this.generation===generation});
         const prior=this.regionScreencastClosing.get(tab.tab_id)??Promise.resolve();
         entry={source,document:tab.document_id,scale,users:0,ready:prior.then(()=>source.start()).catch(()=>null)};
         this.regionScreencasts.set(tab.tab_id,entry);

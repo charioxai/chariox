@@ -253,6 +253,7 @@ pub(crate) trait NativePromptHandoffPolicy: Send + Sync {
 pub(crate) struct ProviderOutputClaudeNativeBridge<'a> {
     app: &'a mut DaemonApp,
     prompt_handoff: Option<&'a dyn NativePromptHandoffPolicy>,
+    before_prompt_write: Option<&'a dyn Fn() -> Result<(), DaemonError>>,
 }
 
 /// Ctrl-U clears only a managed composer that Claude has not acknowledged.
@@ -609,11 +610,22 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
         Self {
             app,
             prompt_handoff: None,
+            before_prompt_write: None,
         }
     }
 
     pub(crate) fn with_prompt_handoff(mut self, policy: &'a dyn NativePromptHandoffPolicy) -> Self {
         self.prompt_handoff = Some(policy);
+        self
+    }
+
+    /// Runs directly before the prompt's text is first typed into Claude, not while an
+    /// attempt only waits, for a permission for example. Its error stops the write.
+    pub(crate) fn with_before_prompt_write(
+        mut self,
+        before: &'a dyn Fn() -> Result<(), DaemonError>,
+    ) -> Self {
+        self.before_prompt_write = Some(before);
         self
     }
 
@@ -2798,6 +2810,9 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
             operation: "claude_hidden_context_write",
             message: error.to_string(),
         })?;
+        if let Some(before) = self.before_prompt_write {
+            before()?;
+        }
         if !visible.is_empty() {
             let input = if provider_run.provider() == "claude-headless" {
                 normalize_claude_visible_prompt_for_headless(&visible)

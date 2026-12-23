@@ -1369,14 +1369,17 @@ impl DaemonApp {
         provider_run: &RuntimeProviderRun,
         dispatch: &crate::app::KernelPromptDispatch,
         context_handoff: &dyn Fn(usize) -> String,
+        before_prompt_write: &dyn Fn() -> Result<(), DaemonError>,
     ) -> Result<crate::app::ClaudeNativeDispatchAttempt, DaemonError> {
-        ProviderOutputClaudeNativeBridge::new(self).process_prompt_dispatch_attempt(
-            session_id,
-            provider_run_id,
-            provider_run,
-            dispatch,
-            context_handoff,
-        )
+        ProviderOutputClaudeNativeBridge::new(self)
+            .with_before_prompt_write(before_prompt_write)
+            .process_prompt_dispatch_attempt(
+                session_id,
+                provider_run_id,
+                provider_run,
+                dispatch,
+                context_handoff,
+            )
     }
 
     pub(crate) fn process_claude_native_terminal_output_bridge_for_runtime(
