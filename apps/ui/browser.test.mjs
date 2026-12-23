@@ -5,6 +5,7 @@ import { existsSync } from "node:fs"
 import { join } from "node:path"
 import test from "node:test"
 import { chromium } from "playwright-core"
+import { phoneShellStyles } from "@chariox/ui-shell/terminal-os/phone-shell-styles"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
@@ -106,6 +107,24 @@ test("a menu's second list is placed on the screen, not inside the menu", { time
         blurred: [getComputedStyle(parent), getComputedStyle(parent, "::before")].filter(style => style.backdropFilter.includes("blur")).length }
     })
     assert.deepEqual(seen, { left: 990, top: 117, onTop: true, blurred: 1 }, menu)
+  }
+})
+
+// The line under a Room has its pane overview only while agents are shown. It must not grow and push the Room up when they come.
+test("the line under a Room is as high without its pane overview as with it", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const field = `<div class="room-footer-context"><span class="room-footer-field"><span class="room-footer-value">work</span></span></div>`
+  const panes = `<div class="room-footer-panes"><button class="pane-action room-footer-step"></button><div class="room-minimap"></div><button class="pane-action room-footer-step"></button></div>`
+  for (const width of [390, 1440]) {
+    const page = await browser.newPage({ viewport: { width, height: 700 } })
+    await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}${phoneShellStyles}</style><body style="margin:0"><div class="terminal-os"><div class="shell variant-a">
+      <footer class="app-kernel-footer room-window-footer">${field}${panes}</footer><footer class="app-kernel-footer room-window-footer">${field}</footer></div></div></body></html>`)
+    const [shown, hidden] = await page.locator("footer").evaluateAll(lines => lines.map(line => line.getBoundingClientRect().height))
+    assert.equal(hidden, shown, `${width} px wide`)
+    await page.close()
   }
 })
 

@@ -232,7 +232,8 @@ export const prototypeStyles = `
 .terminal-os .new-room-popup .new-room-retry { padding: 0; border: 0; background: transparent; color: var(--accent); font-weight: 600; cursor: var(--cursor-pointer); }
 .terminal-os .app-kernel-footer { display: flex; min-width: 0; min-height: var(--app-footer-height, 26px); align-items: center; gap: var(--density-gap); padding: 0 var(--density-pad-inline); border-top: var(--rule); background: var(--chrome); color: var(--muted); }
 .terminal-os .app-kernel-footer .kernel-status-dot { flex-shrink: 0; }
-.terminal-os .room-window-footer { container: room-footer / inline-size; gap: var(--density-gap); flex-wrap: nowrap; overflow: hidden; }
+/* As high as with its pane overview, which comes and goes with the agents shown: the Room above it keeps its size. */
+.terminal-os .room-window-footer { container: room-footer / inline-size; min-height: calc(var(--density-row-compact) + var(--px)); gap: var(--density-gap); flex-wrap: nowrap; overflow: hidden; }
 .terminal-os .room-footer-context { display: flex; flex: 1 1 0; min-width: 0; align-items: center; gap: var(--density-gap); overflow: hidden; }
 .terminal-os .room-footer-field { display: flex; flex: 0 1 auto; min-width: 0; align-items: center; gap: var(--density-pad-block); padding: 2px 0; overflow: hidden; border: 0; background: transparent; color: var(--muted); font: inherit; white-space: nowrap; text-overflow: ellipsis; cursor: default; }
 .terminal-os .room-footer-field > .icon, .terminal-os .room-agent-summary > .icon { width: 12px; height: 12px; flex: 0 0 auto; }
