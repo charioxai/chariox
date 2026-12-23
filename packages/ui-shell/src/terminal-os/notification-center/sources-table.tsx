@@ -16,12 +16,12 @@ import { sourceActionLabels, sourceRows, type SourceAction, type SourceRow } fro
 export type SourcesChange = (work: (sources: KernelWatcherSources) => Promise<void>) => Promise<boolean>
 
 const sourceColumns: readonly DataTableColumn<SourceRow>[] = [
-  { key: "source", label: "Source", width: "23%", sort: { value: row => row.name } },
+  { key: "source", label: "Source", width: "21%", sort: { value: row => row.name } },
   { key: "kind", label: "Kind", width: "8%", sort: { value: () => "Watcher" } },
-  { key: "runsOn", label: "Runs on", width: "12%", sort: { value: row => row.runsOn } },
+  { key: "runsOn", label: "Runs on", width: "11%", sort: { value: row => row.runsOn } },
   { key: "checked", label: "Checked", width: "11%", numeric: true, sort: { value: row => row.watcher.last_check_ms, defaultDirection: "descending" } },
-  { key: "lastFired", label: "Last fired", width: "9%", numeric: true, sort: { value: row => row.watcher.last_fired_ms, defaultDirection: "descending" } },
-  { key: "subscribers", label: "Subscribers", width: "12%", sort: { value: row => row.subscribers === "None" ? null : row.subscribers } },
+  { key: "lastFired", label: "Last fired", width: "11%", numeric: true, sort: { value: row => row.watcher.last_fired_ms, defaultDirection: "descending" } },
+  { key: "subscribers", label: "Subscribers", width: "13%", sort: { value: row => row.subscribers === "None" ? null : row.subscribers } },
   { key: "madeBy", label: "Made by", width: "12%", sort: { value: row => row.madeBy } },
   { key: "health", label: "Health", width: "13%", sort: { value: row => row.health } },
   { key: "actions", label: "", ariaLabel: "Row menu", width: "calc(var(--px) * 34)" },
