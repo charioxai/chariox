@@ -11,6 +11,10 @@ use crate::local::{
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
+pub(super) mod forget;
+#[cfg(test)]
+mod forget_tests;
+
 const RECORD_MESSAGE: &str = "messages.record";
 const MARK_THREAD_READ: &str = "messages.thread_read";
 const DELETE_MESSAGE: &str = "messages.message_deleted";
@@ -107,10 +111,21 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
             rules_json TEXT NOT NULL,
             updated_at_ms INTEGER NOT NULL
         );",
-    )
+    )?;
+    forget::initialize(connection)
 }
 
 pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> rusqlite::Result<()> {
+    if !matches!(
+        kind,
+        RECORD_MESSAGE | MARK_THREAD_READ | DELETE_MESSAGE | DELETE_THREAD | SET_RULES
+    ) {
+        return Ok(());
+    }
+    forget::overwriting_freed_content(tx, || apply_message_event(tx, kind, payload))
+}
+
+fn apply_message_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> rusqlite::Result<()> {
     let decode =
         |error: serde_json::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
     match kind {
@@ -194,7 +209,7 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
             if let Some(thread_id) = thread_id {
                 recompute_thread(tx, &event.owner_user_id, &thread_id, None)?;
             }
-            Ok(())
+            forget::rewrite_remaining_texts(tx)
         }
         DELETE_THREAD => {
             let event: DeleteThreadEvent = serde_json::from_str(payload).map_err(decode)?;
@@ -206,7 +221,7 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
                 "DELETE FROM sms_threads WHERE owner_user_id = ?1 AND thread_id = ?2",
                 params![event.owner_user_id, event.thread_id],
             )?;
-            Ok(())
+            forget::rewrite_remaining_texts(tx)
         }
         SET_RULES => {
             let event: SetRulesEvent = serde_json::from_str(payload).map_err(decode)?;
@@ -421,6 +436,7 @@ impl DurableKernelStateStore {
             Some(message_id.to_string()),
             to_payload(&event)?,
         )?;
+        forget::empty_write_ahead_file_soon(&self.path);
         self.sms_unread_count(owner_user_id)
     }
 
@@ -438,6 +454,7 @@ impl DurableKernelStateStore {
             Some(thread_id.to_string()),
             to_payload(&event)?,
         )?;
+        forget::empty_write_ahead_file_soon(&self.path);
         self.sms_unread_count(owner_user_id)
     }
 

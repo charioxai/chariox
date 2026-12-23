@@ -1075,7 +1075,6 @@ async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_cleara
             "thread-1",
             "sms-msg-1",
             "Sam",
-            "On my way",
         )
         .await
         .unwrap();

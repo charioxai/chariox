@@ -2162,7 +2162,6 @@ mod device {
                 "thread-1",
                 "sms-msg-1",
                 "Mom",
-                "Secret gate code 9988",
             )
             .await
             .unwrap();

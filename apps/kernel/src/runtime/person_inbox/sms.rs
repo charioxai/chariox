@@ -37,7 +37,6 @@ impl KernelRuntimeState {
         thread_id: &str,
         message_id: &str,
         sender_label: &str,
-        preview: &str,
     ) -> Result<(), DaemonError> {
         if self
             .effective_app_notification_rule(owner_user_id, crate::local::BUILTIN_MESSAGES_APP_ID)
@@ -72,7 +71,8 @@ impl KernelRuntimeState {
             session_id: String::new(),
             agent_id: format!("{ORIGIN}{thread_id}"),
             title: format!("Message from {sender_label}"),
-            body: Some(preview.to_string()),
+            // The Inbox reads the preview from the unread text itself; a copy would outlive it.
+            body: None,
             link: Some(link),
             priority: PersonInboxPriority::High,
             created_at_ms: now,

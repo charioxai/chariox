@@ -774,17 +774,127 @@ fn messages_partial_read_preserves_the_newer_notice_in_the_same_thread() {
     // A delayed notification must not recreate a card the receipt already cleared.
     harness.block_on_test_task(async {
         state
-            .notify_incoming_sms(
-                "alice",
-                &thread_id,
-                &second.message_id,
-                "Delivery",
-                "Second",
-            )
+            .notify_incoming_sms("alice", &thread_id, &second.message_id, "Delivery")
             .await
             .unwrap();
     });
     assert_eq!(notices(), [other.thread_id]);
+}
+
+/// Row 1935: Delete in Messages takes the words out of the notice and out of every file of the
+/// kernel's folder. The texts are made up.
+#[test]
+fn messages_row1935_delete_leaves_no_words_in_the_kernel_folder() {
+    fn holds(folder: &std::path::Path, words: &str) -> bool {
+        std::fs::read_dir(folder).unwrap().flatten().any(|entry| {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                return holds(&entry.path(), words);
+            }
+            kind.is_file()
+                && String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap_or_default())
+                    .contains(words)
+        })
+    }
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    state.set_messages_backend(backend.clone());
+    let folder = harness.block_on_test_task(async {
+        let database = state.config_snapshot().await.durable_state_path();
+        database.parent().unwrap().to_path_buf()
+    });
+    let receive = |sender: &str, body: &str, at| {
+        let item = backend.push_incoming(sender, body, at);
+        harness.block_on_test_task(async {
+            let event = state
+                .messages_service()
+                .ingest_modem_sms("alice", item)
+                .await
+                .unwrap()
+                .expect("incoming message");
+            let message = event.message.clone();
+            state.handle_incoming_sms_event(event).await;
+            message
+        })
+    };
+    let previews = || {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = harness
+            .dispatch_as_user(
+                "alice",
+                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+            )
+            .unwrap()
+        else {
+            panic!("expected inbox")
+        };
+        let mut previews: Vec<String> = cards
+            .into_iter()
+            .filter_map(|card| match card.body {
+                PersonInboxCardBody::Notice(notice)
+                    if matches!(
+                        notice.action,
+                        Some(PersonInboxNoticeAction::OpenMessages { .. })
+                    ) =>
+                {
+                    notice.body
+                }
+                _ => None,
+            })
+            .collect();
+        previews.sort();
+        previews
+    };
+    let delete = |message_id: &str| {
+        messages(
+            &harness,
+            "alice",
+            MessagesCommand::DeleteMessage {
+                message_id: message_id.into(),
+            },
+        )
+    };
+
+    let first = receive("+15550000101", "Birnbaum am Zaun", 1_700_000_000_000);
+    let second = receive("+15550000101", "Kirschkern im Schuh", 1_700_000_000_001);
+    let other = receive("+15550000102", "Haselnuss im Moos", 1_700_000_000_002);
+    let sent = messages(
+        &harness,
+        "alice",
+        MessagesCommand::Send {
+            to: "+15550000103".into(),
+            body: "Pflaumenmus im Glas".into(),
+        },
+    );
+    let MessagesResult::Sent { message: sent, .. } = sent else {
+        panic!("expected the sent text")
+    };
+    assert_eq!(previews(), ["Haselnuss im Moos", "Kirschkern im Schuh"]);
+    for words in ["Birnbaum", "Kirschkern", "Haselnuss", "Pflaumenmus"] {
+        assert!(
+            holds(&folder, words),
+            "the search finds a text that is there"
+        );
+    }
+
+    delete(&second.message_id);
+    assert!(!holds(&folder, "Kirschkern"));
+    assert_eq!(previews(), ["Birnbaum am Zaun", "Haselnuss im Moos"]);
+    delete(&sent.message_id);
+    assert!(!holds(&folder, "Pflaumenmus"));
+    delete(&first.message_id);
+    assert!(!holds(&folder, "Birnbaum"));
+    assert_eq!(previews(), ["Haselnuss im Moos"]);
+
+    messages(
+        &harness,
+        "alice",
+        MessagesCommand::DeleteThread {
+            thread_id: other.thread_id,
+        },
+    );
+    assert!(!holds(&folder, "Haselnuss"));
+    assert!(previews().is_empty());
 }
 
 struct SendPreviewRig {

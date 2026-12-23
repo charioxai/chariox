@@ -38,6 +38,7 @@ const REMOVE_NOTICE_PREFIX: &str = "person_inbox.notice_prefix_removed";
 pub(crate) const PHONE_NOTICE_PREFIX: &str = "phone:";
 /// Origin prefix of generic installed-App notifications (row 1225, e.g. Mail).
 pub(crate) const APP_NOTICE_PREFIX: &str = "app:";
+const SMS_NOTICE_ORIGIN: &str = "sms:";
 const SMS_NOTICE_PATTERN: &str = "sms:*";
 const PHONE_NOTICE_PATTERN: &str = "phone:*";
 const APP_NOTICE_PATTERN: &str = "app:*";
@@ -732,7 +733,7 @@ fn read_notices(
         ORDER BY created_at_ms DESC, card_id ASC"
     };
     let mut stmt = connection.prepare(sql)?;
-    let notices = stmt
+    let mut notices = stmt
         .query_map(
             params![
                 owner_user_id,
@@ -766,7 +767,42 @@ fn read_notices(
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    for notice in &mut notices {
+        // A text's words stay with the text, so its deletion takes them out of the notice too.
+        if let Some(thread_id) = notice.agent_id.strip_prefix(SMS_NOTICE_ORIGIN) {
+            if notice.card_id.starts_with(SMS_NOTICE_ORIGIN) {
+                notice.body =
+                    super::messages::forget::unread_preview(connection, owner_user_id, thread_id)?;
+            }
+        }
+    }
     Ok(notices)
+}
+
+/// Clears the text previews older versions stored with a notice and in its events.
+pub(super) fn clear_text_previews(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    let mut cleared = tx.execute(
+        "UPDATE durable_state_events
+         SET payload_json = json_set(payload_json, '$.body', NULL)
+         WHERE kind IN (?1, ?2) AND json_valid(payload_json)
+           AND json_extract(payload_json, '$.card_id') GLOB ?3
+           AND json_extract(payload_json, '$.body') IS NOT NULL",
+        params![NOTICE, REPLACE_NOTICE, SMS_NOTICE_PATTERN],
+    )?;
+    let stored: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master
+         WHERE type = 'table' AND name = 'person_inbox_notices')",
+        [],
+        |row| row.get(0),
+    )?;
+    if stored {
+        cleared += tx.execute(
+            "UPDATE person_inbox_notices SET body = NULL
+             WHERE card_id GLOB ?1 AND body IS NOT NULL",
+            [SMS_NOTICE_PATTERN],
+        )?;
+    }
+    Ok(cleared)
 }
 
 fn to_payload(value: &impl Serialize) -> Result<serde_json::Value, DaemonError> {

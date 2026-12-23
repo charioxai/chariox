@@ -580,6 +580,7 @@ impl DurableKernelStateStore {
 
     pub(crate) fn open_owned(path: PathBuf) -> Result<Self, DaemonError> {
         let owner = owner::acquire(&path)?;
+        messages::forget::remove_words_left_by_older_versions(&path);
         let mut store = Self::open(path)?;
         store._owner = Some(Arc::new(owner));
         // A deadline counts uptime: the time this kernel was stopped is given back before anything reads it.
@@ -640,6 +641,13 @@ impl DurableKernelStateStore {
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(|error| DaemonError::LocalTransport {
                 operation: "durable_state.wal",
+                message: error.to_string(),
+            })?;
+        // Creating a table can take over a page that held texts; its old content is overwritten.
+        connection
+            .execute_batch("PRAGMA secure_delete=FAST;")
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.secure_delete",
                 message: error.to_string(),
             })?;
         connection
@@ -2425,7 +2433,7 @@ fn commit_durable_write_batch(
                         kind,
                         subject_id,
                         *timestamp_ms as i64,
-                        payload_json
+                        messages::forget::logged_payload(kind, payload_json)
                     ],
                 )
                 .and_then(|_| {

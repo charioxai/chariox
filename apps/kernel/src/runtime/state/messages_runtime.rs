@@ -338,7 +338,16 @@ impl KernelRuntimeState {
                 })
             }
             MessagesCommand::DeleteMessage { message_id } => {
+                let thread_id = self
+                    .durable_state_store()
+                    .get_sms_message(owner_user_id, &message_id)?
+                    .map(|message| message.thread_id);
                 let unread_count = service.delete_message(owner_user_id, &message_id)?;
+                if let Some(thread_id) = thread_id {
+                    let _ = self.clear_thread_sms_notice(owner_user_id, &thread_id);
+                    // A notice that stays shows the thread's newest unread text now.
+                    self.record_person_inbox_change();
+                }
                 self.notify_messages_changed();
                 Ok(MessagesResult::Deleted {
                     id: message_id,
@@ -385,7 +394,6 @@ impl KernelRuntimeState {
                 &thread.thread_id,
                 &event.message.message_id,
                 &sender_label,
-                &thread.last_message_preview,
             )
             .await;
         self.notify_messages_changed();
