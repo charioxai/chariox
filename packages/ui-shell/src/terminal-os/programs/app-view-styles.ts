@@ -9,8 +9,8 @@ export const appViewStyles = `
 .terminal-os .workspace-app-view .app-view-frame { position: relative; flex: 1; min-height: 0; width: 100%; height: 100%; background: transparent; }
 .terminal-os .workspace-app-view .app-view-frame > iframe { background: transparent; }
 .terminal-os .workspace-app-view .app-view-frame-staged { position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: calc(var(--z-raised) * -1); }
-/* What the App asks lies over its page, so the page never moves when a question comes or goes. On the phone it is a sheet. */
-.terminal-os .workspace-app-view .app-view-requests { position: absolute; inset: 0 0 auto; z-index: var(--z-dropdown); max-height: 100%; overflow: auto; background: var(--panel); border-bottom: var(--rule); }
+/* What the App asks is a small popup in the middle of its window: the page never moves when a question comes or goes, and its bars at the top and the bottom stay free. On the phone it is a sheet. */
+.terminal-os .workspace-app-view .app-view-requests { position: absolute; inset: 0; z-index: var(--z-dropdown); box-sizing: border-box; width: min(calc(var(--density-row) * 14), calc(100% - 4 * var(--density-gap))); height: fit-content; max-height: calc(100% - 4 * var(--density-gap)); margin: auto; overflow: auto; background: var(--paper); border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); box-shadow: var(--window-shadow); }
 .terminal-os .workspace-app-view .app-view-drop-overlay { position: absolute; inset: 0; z-index: var(--z-dropdown); display: grid; place-items: center; background: color-mix(in srgb, var(--panel) 84%, transparent); border: calc(var(--density-pad-block) / 2) dashed var(--accent); color: var(--ink); font-weight: 500; }
 .terminal-os .workspace-app-view[data-state=failed] .app-view-frame,
 .terminal-os .workspace-app-view[data-state=blocked] .app-view-frame { display: none; }

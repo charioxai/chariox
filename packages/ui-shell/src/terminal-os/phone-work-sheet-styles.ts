@@ -40,6 +40,7 @@ export const phoneWorkSheetStyles = `
   .terminal-os .shell .provider-menu[role=menu][data-phone-sheet][data-sheet-dragging], .terminal-os[data-look] .shell .shell-overlay > [data-phone-sheet][data-sheet-dragging], .terminal-os[data-look] .shell :is(.provider-menu,.session-flyout-panel)[data-phone-sheet][data-sheet-dragging], .terminal-os .shell [data-phone-sheet][data-sheet-dragging] { box-shadow: none !important; }
   .terminal-os .shell .phone-menu-scrim { position: fixed; inset: 0; pointer-events: auto; background: var(--sheet-shade); transform: translateZ(0); contain: strict; }
   .terminal-os .shell-overlay[data-has-short-phone-sheet="true"] { background: var(--sheet-shade); }
+  .terminal-os .short-sheet[data-phone-sheet] .ui-input.ui-input.ui-input { height: auto; min-height: var(--touch-target); }
   .terminal-os .short-sheet[data-phone-sheet] .dialog-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .terminal-os .phone-sheet-controls { position: sticky; top: 0; display: flex; align-items: center; min-height: var(--touch-target); padding-top: var(--density-pad-inline); z-index: calc(var(--z-raised) + 1); background: var(--panel); touch-action: none; }
   .terminal-os .phone-sheet-controls[data-has-back="true"]::before { content: ""; position: absolute; top: var(--density-radius); left: calc(50% - 1.125rem); width: 2.25rem; height: var(--density-pad-block); background: color-mix(in srgb, var(--muted) 42%, transparent); border-radius: var(--density-pad-block); }

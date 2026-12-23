@@ -136,6 +136,7 @@ test("a folder an App asks for is named on the App's own window, and a path the 
   const { navigator, sent } = machine()
   const { host, press } = await show(t, window_(navigator, [folder()]))
   assert.match(host.textContent ?? "", /Docs asks for a folder/)
+  assert.equal(host.querySelector('[data-action="reply-interaction-inline"]')?.textContent, "Approve", "the same word as on the phone")
   await type(host.querySelector<HTMLInputElement>("[data-inline-reply] input")!, "/missing")
   await press('[data-action="reply-interaction-inline"]')
   assert.match(host.querySelector("[role=alert]")?.textContent ?? "", /There is no such folder on that machine/)
@@ -150,6 +151,7 @@ test("a folder is answered from the notification center, too", async t => {
   const { navigator, sent } = machine()
   const { host, press } = await show(t, center(navigator, [folder()]))
   const field = () => host.querySelector<HTMLInputElement>("[data-inline-reply] input")!
+  assert.equal(host.querySelector('[data-action="reply-interaction-inline"]')?.textContent, "Approve")
   await type(field(), "/missing")
   await press('[data-action="reply-interaction-inline"]')
   assert.match(host.textContent ?? "", /There is no such folder on that machine/)

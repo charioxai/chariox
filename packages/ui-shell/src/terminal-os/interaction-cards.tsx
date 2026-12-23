@@ -100,8 +100,11 @@ export const ChooseFilesButton = memo(function ChooseFilesButton({ disabled, com
   )
 })
 
+/** The word on the button beside a typed answer: a folder is approved, on every screen; any other answer is sent. */
+export const replyWord = (interaction: RoomInteraction) => interaction.folderPick ? interaction.customChoice?.label : undefined
+
 /** A question's free-text answer ("Something else") on the card itself, as the old UI had it: the person answers without opening the request. A secret reply stays in the popup. */
-export const InlineReply = memo(function InlineReply({ custom, primary, disabled, className = "work-inline-reply", onSend }: { readonly custom: NonNullable<RoomInteraction["customChoice"]>; readonly primary: boolean; readonly disabled: boolean; readonly className?: string; readonly onSend: (reply: string) => void }) {
+export const InlineReply = memo(function InlineReply({ custom, primary, disabled, word = "Send", className = "work-inline-reply", onSend }: { readonly custom: NonNullable<RoomInteraction["customChoice"]>; readonly primary: boolean; readonly disabled: boolean; readonly word?: string | undefined; readonly className?: string; readonly onSend: (reply: string) => void }) {
   const [reply, setReply] = useState("")
   // The kernel counts a reply's characters, so the field has no length attribute that would count UTF-16 units.
   const tooShort = reply.trim().length === 0 || customReplyProblem(custom, reply) !== null
@@ -109,7 +112,7 @@ export const InlineReply = memo(function InlineReply({ custom, primary, disabled
   return (
     <form className={className} data-inline-reply onSubmit={event => { event.preventDefault(); send() }}>
       <input type="text" autoComplete="off" value={reply} aria-label={custom.label || "Your answer"} title={custom.description} placeholder={custom.placeholder || custom.label || undefined} disabled={disabled} onInput={event => setReply(event.currentTarget.value)} />
-      <ActionControl action="interaction.answer"><button type="submit" className={`work-icon-action work-choice${primary ? " primary" : ""}`} data-action="reply-interaction-inline" disabled={disabled || tooShort}>Send</button></ActionControl>
+      <ActionControl action="interaction.answer"><button type="submit" className={`work-icon-action work-choice${primary ? " primary" : ""}`} data-action="reply-interaction-inline" disabled={disabled || tooShort}>{word}</button></ActionControl>
     </form>
   )
 })
@@ -246,7 +249,7 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
               ))}
               {!unlock && !confirming && visibleChoices.length === 0 ? <ActionControl key="cancel" action="interaction.answer"><button type="button" className="work-icon-action work-choice" data-choice-id="cancel" disabled={pending === interaction.id} onClick={() => { void send(interaction, { id: "cancel" }) }}>{runtimeCardCopy.Question.dismiss_label}</button></ActionControl> : null}
               {interaction.customChoice && (unlock || interaction.customChoice.secret) ? <ActionControl action="interaction.answer"><button type="button" className={`work-icon-action work-choice${!unlock && leading === undefined ? " primary" : ""}`} data-action="reply-interaction" title={interaction.customChoice.description && interaction.customChoice.description !== (unlock ? "Unlock" : interaction.customChoice.label) ? interaction.customChoice.description : undefined} aria-description={interaction.customChoice.description} disabled={pending === interaction.id} onClick={() => read(interaction)}>{unlock ? "Unlock" : interaction.customChoice.label}</button></ActionControl> : null}
-              {interaction.customChoice && !unlock && !interaction.customChoice.secret ? <InlineReply key={interaction.id} custom={interaction.customChoice} primary={leading === undefined} disabled={pending === interaction.id} onSend={reply => { void send(interaction, { id: interaction.customChoice!.id }, reply) }} /> : null}
+              {interaction.customChoice && !unlock && !interaction.customChoice.secret ? <InlineReply key={interaction.id} custom={interaction.customChoice} word={replyWord(interaction)} primary={leading === undefined} disabled={pending === interaction.id} onSend={reply => { void send(interaction, { id: interaction.customChoice!.id }, reply) }} /> : null}
               {menu?.(interaction)}
             </span>
           </article>

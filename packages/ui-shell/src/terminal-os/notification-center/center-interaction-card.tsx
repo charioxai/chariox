@@ -6,7 +6,7 @@ import { isStoppedWork, sudoCardContent, type RoomInteraction } from "@chariox/t
 import { ActionControl } from "../action-control.js"
 import type { InteractionActions } from "../interaction-stripes.js"
 import { AppConfirmationPreviewRows, appConfirmationTitle, hasInlineAppConfirmationPreview, isAppConfirmationCancelChoice } from "../app-confirmation-card.js"
-import { cardText, ChooseFilesButton, InlineReply, type InteractionCardRenderContext } from "../interaction-cards.js"
+import { cardText, ChooseFilesButton, InlineReply, replyWord, type InteractionCardRenderContext } from "../interaction-cards.js"
 import { formatLocaleDateTime } from "../locale-format.js"
 import { formatRecentTimestamp } from "../recent-timestamp.js"
 import { compactCardActionLabel, splitCardActions, type CardActionItem } from "./card-actions.js"
@@ -184,14 +184,14 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
         </>}
       </>}
       {summary ? (hasFooter ? <div className="center-card-foot">
-        {hasInlineReply ? <InlineReply key={interaction.id} custom={interaction.customChoice!} primary={leading === undefined} disabled={held || pending} className="center-card-reply" onSend={reply => ctx.onSend({ id: interaction.customChoice!.id }, reply)} /> : null}
+        {hasInlineReply ? <InlineReply key={interaction.id} custom={interaction.customChoice!} word={replyWord(interaction)} primary={leading === undefined} disabled={held || pending} className="center-card-reply" onSend={reply => ctx.onSend({ id: interaction.customChoice!.id }, reply)} /> : null}
         {hasChooseFiles || row.length > 0 ? <div className="center-card-actions">
           {hasChooseFiles ? <ChooseFilesButton disabled={held || pending} onChosen={ctx.onChooseFiles} /> : null}
           {row.map(item => item.renderRow())}
         </div> : null}
         {footer}
       </div> : null) : <div className={`center-card-foot${hasFooter ? "" : " is-empty"}`}>
-        {hasInlineReply ? <InlineReply key={interaction.id} custom={interaction.customChoice!} primary={leading === undefined} disabled={held || pending} className="center-card-reply" onSend={reply => ctx.onSend({ id: interaction.customChoice!.id }, reply)} /> : null}
+        {hasInlineReply ? <InlineReply key={interaction.id} custom={interaction.customChoice!} word={replyWord(interaction)} primary={leading === undefined} disabled={held || pending} className="center-card-reply" onSend={reply => ctx.onSend({ id: interaction.customChoice!.id }, reply)} /> : null}
         {hasChooseFiles || row.length > 0 ? <div className="center-card-actions">
           {hasChooseFiles ? <ChooseFilesButton disabled={held || pending} onChosen={ctx.onChooseFiles} /> : null}
           {row.map(item => item.renderRow())}
