@@ -385,7 +385,7 @@ for (const [name, before, arrives] of [["a tab that showed no page yet: its firs
   } finally { await runtime.close() }
 })
 
-for (const [name, next, arrives] of [["its own page", "restart-2", true], ["another site", "restart-3", false]] as const) test(`row 1692: what waits for the kernel when the view ends goes on in the tab's next view, on ${name}: ${arrives}`, async () => {
+for (const [name, next, arrives, overlap] of [["its own page", "restart-2", true, false], ["another site", "restart-3", false, false], ["its own page, which starts before the old view ends", "restart-2", true, true], ["another site, which starts before the old view ends", "restart-3", false, true]] as const) test(`row 1692: what waits for the kernel when the view ends goes on in the tab's next view, on ${name}: ${arrives}`, async () => {
   notePageSite("restart-1", "https://shop.example/"); notePageSite("restart-2", "https://shop.example/"); notePageSite("restart-3", "https://bank.example/")
   const tab = `restart-${name}`, typed: string[] = []
   let away = false
@@ -415,8 +415,10 @@ for (const [name, next, arrives] of [["its own page", "restart-2", true], ["anot
   const first = await view("restart-1", 1)
   await first.type("a"); away = true
   for (const text of "bc") await first.type(text)
-  await first.runtime.close(); away = false
+  const leave = async () => { await first.runtime.close(); away = false }
+  if (!overlap) await leave()
   const second = await view(next, 2)
+  if (overlap) await leave()
   for (let i = 0; i < 60 && typed.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 25))
   assert.deepEqual(typed, ["restart-1 a", ...arrives ? [`${next} b`, `${next} c`] : []])
   await second.runtime.close()

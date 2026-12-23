@@ -51,8 +51,16 @@ export interface ShownPage {
   addressed?: AddressedTyping
   /** The tab's view looks again whether what was typed after an address can go to the page on screen. */
   showing?: () => void
-  /** Input that still waited for the kernel when the tab's last view ended. */
+  /** Input that still waited for the kernel when a view of the tab ended, until another view takes it. */
   waiting?: HeldInput[]
+  /** The tab's newest view takes what waits. It starts before the view it replaces ends: that one stays on screen until the new one paints. */
+  adopting?: () => void
+}
+/** A view of the tab ended with this input still waiting. The tab's other view takes it now, or else its next one does. */
+export function handOverWaiting(page: ShownPage, waiting: HeldInput[]): void {
+  if (!waiting.length) return
+  page.waiting = [...page.waiting ?? [], ...waiting]
+  page.adopting?.()
 }
 const tabs = pageRuntimeState('browser-shown-pages', () => new Map<string, ShownPage>())
 export function shownPageOfTab(tab_id: string): ShownPage {
