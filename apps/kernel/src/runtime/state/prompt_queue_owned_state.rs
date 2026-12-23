@@ -1249,6 +1249,16 @@ impl KernelRuntimeOwnedState {
         let Some(remote_execution) = context.agent.remote_execution().cloned() else {
             return Ok(None);
         };
+        // Asked again after each wait: the person may have stopped the turn meanwhile.
+        if context.active_prompt.status() != crate::session::PromptStatus::Running {
+            return Err(DaemonError::LocalTransport {
+                operation: "steer remote queued prompt",
+                message: format!(
+                    "the turn `{}` is no longer running",
+                    context.active_prompt.id()
+                ),
+            });
+        }
         Ok(Some(RemoteQueuedPromptSteerPreparation {
             remote_execution,
             target_active_prompt_id: context.active_prompt.id().to_string(),
