@@ -1098,13 +1098,13 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         event.preventDefault()
         document.defaultView?.getSelection()?.removeAllRanges()
         if (!element) return
-        if (phoneRouteRef.current.active && phoneRouteRef.current.folded) phoneRouteRef.current.fold(false)
+        if (phoneRouteRef.current.active && phoneRouteRef.current.folded) flushSync(() => phoneRouteRef.current.fold(false))
         element.focus()
         element.select()
         return
       }
       if (!shouldFocusPromptForKey(event, activeFacts, context) || !element) return
-      if (phoneRouteRef.current.active && phoneRouteRef.current.folded) phoneRouteRef.current.fold(false)
+      if (phoneRouteRef.current.active && phoneRouteRef.current.folded) flushSync(() => phoneRouteRef.current.fold(false))
       if (element.readOnly) { element.focus(); return }
       const key = event.key || ""
       // Insert the first typed character synchronously rather than relying on the browser to retarget

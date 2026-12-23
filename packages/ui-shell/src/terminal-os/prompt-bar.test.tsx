@@ -61,3 +61,42 @@ test("row 1808: typing outside the prompt preserves the first letter and Ctrl/Cm
   assert.equal(area.value, "H")
   otherInput.remove()
 })
+
+test("row 1808: folded compact prompt unfolds synchronously before focusing or selecting", async t => {
+  const shell = await mount(t, { compact: true })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const area = input(shell)
+  const ViewKey = shell.doc.defaultView!.KeyboardEvent
+
+  // Fold the phone prompt via + menu -> Hide prompt
+  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!.click() })
+  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='hide-prompt']")!.click() })
+  assert.equal(bar.getAttribute("data-phone-folded"), "true")
+
+  // Spy on focus() to verify data-phone-folded is ALREADY false when focus() executes (otherwise display:none drops focus).
+  let foldedAtFocus: string | null = null
+  const origFocus = area.focus.bind(area)
+  area.focus = ((opts?: FocusOptions) => {
+    foldedAtFocus = bar.getAttribute("data-phone-folded")
+    origFocus(opts)
+  }) as typeof area.focus
+
+  const key = new ViewKey("keydown", { key: "A", bubbles: true, cancelable: true })
+  await act(async () => { shell.doc.body.dispatchEvent(key) })
+  assert.equal(foldedAtFocus, "false", "prompt bar must unfold synchronously before textarea.focus() runs on first letter")
+  assert.equal(area.value, "A")
+  assert.equal(shell.doc.activeElement, area)
+
+  // Fold again and press Ctrl+A: must unfold synchronously before focus() and select() run.
+  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!.click() })
+  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='hide-prompt']")!.click() })
+  assert.equal(bar.getAttribute("data-phone-folded"), "true")
+  foldedAtFocus = null
+  const ctrlA = new ViewKey("keydown", { key: "a", ctrlKey: true, bubbles: true, cancelable: true })
+  await act(async () => { shell.doc.body.dispatchEvent(ctrlA) })
+  assert.equal(foldedAtFocus, "false", "prompt bar must unfold synchronously before textarea.focus()/select() runs on Ctrl+A")
+  assert.equal(shell.doc.activeElement, area)
+  assert.equal(area.selectionStart, 0)
+  assert.equal(area.selectionEnd, 1)
+})
