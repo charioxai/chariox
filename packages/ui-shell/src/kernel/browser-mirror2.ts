@@ -3122,9 +3122,11 @@ export class BrowserMirror2Renderer {
     if (element.localName === 'img') {
       const attrs = this.records.get(id)?.attrs, density = Number(attrs?.['chariox-density'] ?? 1), auto = attrs?.['chariox-sizes']
       if (auto) {
-        // `sizes="auto"` sizes the box without the picture (contain: size, also by the page's own rules), so an `x` density will do.
+        // `sizes="auto"` sizes the box without the picture (contain: size, lazy or not, also by the page's own rules), so an `x`
+        // density will do: a `w` one would be read against the width this image has here.
         element.setAttribute('sizes', auto)
-        if (url && density > 0 && density !== 1) element.setAttribute('srcset', `${url} ${density}x`); else element.removeAttribute('srcset')
+        if (url && Number.isFinite(density) && density > 0 && density !== 1) element.setAttribute('srcset', `${url} ${density}x`)
+        else if (element.hasAttribute('srcset')) { element.removeAttribute('srcset'); element.removeAttribute('src') } // forgets the density of the same URL
         if (url || key) element.setAttribute('src', url ?? pendingImageUrl(attrs?.['chariox-intrinsic'])); else element.removeAttribute('src')
       } else if (url && Number.isFinite(density) && density > 0 && density !== 1) {
         // Width descriptors (`w` + `sizes`) omit `src` from HTML srcset candidate selection, so keeping `src`
