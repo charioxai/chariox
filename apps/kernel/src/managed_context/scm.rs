@@ -1187,6 +1187,36 @@ fn configure_command_environment(command: &mut Command, context: &GitCredentialC
     if let Some(path) = &context.gh_config_dir {
         command.env("GH_CONFIG_DIR", path);
     }
+    #[cfg(target_os = "linux")]
+    command.env(
+        "DBUS_SESSION_BUS_ADDRESS",
+        session_bus_address(
+            |name| std::env::var_os(name),
+            // SAFETY: getuid takes no arguments and cannot fail.
+            unsafe { libc::getuid() },
+        ),
+    );
+}
+
+/// The session bus `gh` asks for a login kept in the desktop's keyring: the one this kernel was
+/// given, else the one of the user's runtime folder. Without one `gh` starts a bus of its own,
+/// and the bus and the keyring service on it stay running after every call, so it is switched
+/// off there; `gh` then reads its configuration file.
+#[cfg(target_os = "linux")]
+fn session_bus_address(get: impl Fn(&str) -> Option<OsString>, uid: u32) -> OsString {
+    if let Some(address) = get("DBUS_SESSION_BUS_ADDRESS").filter(|value| !value.is_empty()) {
+        return address;
+    }
+    let runtime = get("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(format!("/run/user/{uid}")), PathBuf::from);
+    let bus = runtime.join("bus");
+    if !bus.exists() {
+        return "disabled:".into();
+    }
+    let mut address = OsString::from("unix:path=");
+    address.push(bus);
+    address
 }
 
 fn wait_for_child(
@@ -1387,6 +1417,51 @@ esac
         ManagedContextGitCredentialSelection::Selected {
             credential_ids: vec![GITHUB_CREDENTIAL_ID.to_string()],
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gh_uses_an_existing_session_bus_and_never_starts_its_own() {
+        let runtime =
+            std::env::temp_dir().join(format!("chariox-scm-bus-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&runtime).expect("create runtime folder");
+        let address = |bus: Option<&str>| {
+            session_bus_address(
+                |name| match name {
+                    "DBUS_SESSION_BUS_ADDRESS" => bus.map(OsString::from),
+                    "XDG_RUNTIME_DIR" => Some(runtime.clone().into_os_string()),
+                    _ => None,
+                },
+                1000,
+            )
+        };
+        assert_eq!(address(None), "disabled:");
+        assert_eq!(address(Some("")), "disabled:");
+        assert_eq!(address(Some("unix:path=/given")), "unix:path=/given");
+        fs::write(runtime.join("bus"), "").expect("create the bus of the runtime folder");
+        assert_eq!(
+            address(None).to_string_lossy(),
+            format!("unix:path={}", runtime.join("bus").display())
+        );
+        assert_eq!(address(Some("unix:path=/given")), "unix:path=/given");
+        fs::remove_dir_all(runtime).expect("remove runtime folder");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_gh_call_names_a_session_bus() {
+        let (root, _, context) = fake_target("bus", None);
+        let mut command = Command::new("/usr/bin/env");
+        context.configure_command(&mut command);
+        let output = command.output().expect("print the environment");
+        let environment = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            environment
+                .lines()
+                .any(|line| line.starts_with("DBUS_SESSION_BUS_ADDRESS=") && !line.ends_with('=')),
+            "gh starts a bus of its own when none is named: {environment}"
+        );
+        fs::remove_dir_all(root).expect("remove fake target");
     }
 
     #[test]
