@@ -3,6 +3,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { JSDOM } from "jsdom"
+import { BrowserMirror2Renderer } from "../kernel/browser-mirror2.js"
 import { notePageSite, shownPageOfTab } from "../kernel/mirror-input-page.js"
 import { typeAfterAddress, type OpenedPage } from "./address-typing.js"
 import { BrowserNavigationTransition } from "./page-navigation.js"
@@ -166,4 +167,10 @@ for (const [what, holder] of [["the Browser window", "section"], ["the video", "
     transition.packet(packet); for (let i = 0; i < 100 && !handed; i++) await settle()
     assert.ok(handed); assert.ok(document.activeElement === frame)
   } finally { await transition.close(); dom.window.close() }
+})
+
+test("row 1698: a letter that waited reaches the copy as a key press, so a page without a field of its own hears it", () => {
+  const copy = { typeAhead: [] as { action: object; page: string }[], flushTypeAhead() {} }
+  for (const action of [{ kind: "text", text: "c" }, { kind: "key", key: "Enter" }, { kind: "text", text: "pasted words" }] as const) BrowserMirror2Renderer.prototype.typeFor.call(copy as never, "new", action)
+  assert.deepEqual(copy.typeAhead.map(({ action, page }) => ({ action, page })), [{ kind: "key", key: "c" }, { kind: "key", key: "Enter" }, { kind: "text", text: "pasted words" }].map(action => ({ action, page: "new" })))
 })
