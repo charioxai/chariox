@@ -225,6 +225,8 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   const runningCall = running.at(-1)
   const compacting = running.some(source => source.compactionStartedAt !== undefined)
   const lastPart = parts.at(-1)
+  // A call that was stopped is not going on: a resumed turn that has made no new call yet shows its clock below it.
+  const lastCallStopped = lastPart?.kind === "run" && lastPart.items.at(-1)!.source!.member.status === "stopped"
   onParts?.(turn.turn_id, parts.length + 1)
   // The first unit drawn (0 is the prompt, i is parts[i - 1]). While the transcript draws progressively it never moves down: output that
   // arrives mid-draw adds parts below without taking any drawn part away (review c#754).
@@ -261,7 +263,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
       const first = partIndex(part)
       const final = part.kind === "single" && part.item.item.kind === "entry" && part.item.item.entry.key === finalKey
       // The open turn's latest work is still going between its calls: its mark stays the spinner until something follows it.
-      const working = turn.lifecycle === "open" && !compacting && part === parts.at(-1)
+      const working = turn.lifecycle === "open" && !compacting && !lastCallStopped && part === parts.at(-1)
       let body: ReactNode
       if (part.kind === "single") {
         const { item } = part.item
@@ -281,7 +283,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
       </div>
     })}</PaneStreamingContext.Provider>
     {/* A running line shows its own time; the turn's clock stands in only while no line runs, or to say what it waits on. */}
-    {turn.lifecycle === "open" && !compacting && !hideClock && (status !== undefined || !lastPart || lastPart.kind === "single" && lastPart.item.source === null) ? <TurnClock turn={turn} step={step} sinceMs={status !== undefined ? statusSinceMs : undefined} liveness={liveness} /> : null}
+    {turn.lifecycle === "open" && !compacting && !hideClock && (status !== undefined || !lastPart || lastCallStopped || lastPart.kind === "single" && lastPart.item.source === null) ? <TurnClock turn={turn} step={step} sinceMs={status !== undefined ? statusSinceMs : undefined} liveness={liveness} /> : null}
     {outcome && failed ? <TurnFailure outcome={outcome} kernelId={session.kernelId} /> : null}
     {outcome && failed && outcome.retryable && onContinue ? <ActionControl action="agent.continue"><button type="button" className="ap-btn" disabled={continuing} onClick={() => { if (continuePending.current) return; continuePending.current = true; setContinuing(true); void onContinue().catch(error => reportUiError("turn.continue", error)).finally(() => { continuePending.current = false; setContinuing(false) }) }}>Continue</button></ActionControl> : null}
   </article>

@@ -17,7 +17,7 @@ import type { AgentPathStep } from "./sub-agent-path.js"
 import { SettingRefusal, type ReportedSettings } from "./agent-settings.js"
 import { Icon } from "./icon.js"
 import { useCarryAgent } from "./carry-state.js"
-import { fullReplyPending, hasInlineAppConfirmationPreview, livenessWithoutShownCards, longMessages, stopTurnOf, turnOutcomeFailed, waitReasonText } from "@chariox/terminal-domain"
+import { fullReplyPending, hasInlineAppConfirmationPreview, livenessWithoutShownCards, longMessages, stopTurnOf, turnOutcomeFailed, waitReasonText, withRunningTurn } from "@chariox/terminal-domain"
 import { RoomTranscript } from "./room-transcript.js"
 import { PaneFind, PromptFailures, RoomWork } from "./lazy-surfaces.js"
 import { useAgentNotices } from "./data/person-notices.js"
@@ -84,6 +84,30 @@ function useOutputRevision(latestTurn: SessionHistoryOutlineTurn | undefined, mi
   return String(nextRevision)
 }
 
+/** How long a followed turn may run on after its work ended, while the kernel's history still names the end it had before. */
+const FOLLOWED_END_MS = 2_000
+
+/**
+ * The prompt whose turn the agent goes on with. The Room says that this work is over a moment before the history says how it ended,
+ * so the turn runs until it does and never shows its earlier end in between. A goal that was paused or stopped ends at once.
+ */
+function useFollowedPrompt(agent: RoomAgent, history: Transcript | undefined): string | undefined {
+  const last = useRef<string | undefined>(undefined)
+  const [over, setOver] = useState<string | undefined>(undefined)
+  const now = agent.followsPromptId
+  const goal = agent.banners.find(banner => banner.goal?.id === `goal:${last.current}`)?.goal
+  const settling = now === undefined && last.current !== undefined && over !== last.current
+    && goal !== undefined && !goal.paused && goal.state !== "blocked" && goal.state !== "cancelled"
+    && history?.turns.find(turn => (turn.prompt_id ?? turn.turn_id) === last.current)?.lifecycle !== "completed"
+  useLayoutEffect(() => {
+    if (now !== undefined) { last.current = now; setOver(undefined); return }
+    if (!settling) { last.current = undefined; return }
+    const timer = setTimeout(() => setOver(last.current), FOLLOWED_END_MS)
+    return () => clearTimeout(timer)
+  }, [now, settling])
+  return now ?? (settling ? last.current : undefined)
+}
+
 export interface CarriedPaneView {
   readonly style: CSSProperties
   readonly className: string
@@ -96,10 +120,13 @@ export { AgentDot }
 /** A sub-agent's pane is read: its transcript and header, with the path down from the Room agent. The person steers it through its parent, so nothing here sends to it. */
 export interface SubAgentView { readonly path: readonly AgentPathStep[]; readonly open: (agentId: string) => void; readonly settings: ReportedSettings; /** What the child waits on, from its node of the kernel's tree. */ readonly liveness?: RoomLiveness | undefined; /** Public failure reason from the agent tree when the sub-agent failed before or without a failed turn in its transcript. */ readonly reason?: string | undefined }
 
-export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser, creation, floating, tab, navigator, kernelId, roomId, agent, mentions = [agent], onMention, decisions = [], subAgents, showPage, transcript, session, audit, active, focused, refreshing, ready, deskActive = true, initialTranscriptParts, onHide, holdDone = false, onFocus, canControlGoal = false }: { readonly openWorkflowRun?: (workflowId: string, runId: string) => void; readonly subAgent?: SubAgentView; readonly deskActive?: boolean; readonly initialTranscriptParts?: number | undefined; readonly onHide?: () => void; readonly holdDone?: boolean; readonly canControlGoal?: boolean; readonly creation?: import("@chariox/terminal-os-model").CreatingRoom | null; readonly mentions?: readonly RoomAgent[]; readonly onMention?: (id: string) => void; readonly decisions?: readonly RoomDecision[]; readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void }; readonly showPage?: InteractionActions["showPage"]; readonly interactionBrowser?: InteractionActions["browser"]; readonly floating?: CarriedPaneView; readonly tab: WindowTab;
+export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser, creation, floating, tab, navigator, kernelId, roomId, agent, mentions = [agent], onMention, decisions = [], subAgents, showPage, transcript: history, session, audit, active, focused, refreshing, ready, deskActive = true, initialTranscriptParts, onHide, holdDone = false, onFocus, canControlGoal = false }: { readonly openWorkflowRun?: (workflowId: string, runId: string) => void; readonly subAgent?: SubAgentView; readonly deskActive?: boolean; readonly initialTranscriptParts?: number | undefined; readonly onHide?: () => void; readonly holdDone?: boolean; readonly canControlGoal?: boolean; readonly creation?: import("@chariox/terminal-os-model").CreatingRoom | null; readonly mentions?: readonly RoomAgent[]; readonly onMention?: (id: string) => void; readonly decisions?: readonly RoomDecision[]; readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void }; readonly showPage?: InteractionActions["showPage"]; readonly interactionBrowser?: InteractionActions["browser"]; readonly floating?: CarriedPaneView; readonly tab: WindowTab;
   readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agent: RoomAgent; readonly transcript: Transcript | undefined
   readonly session: RoomSession; readonly audit: readonly RoomBanner[]; readonly active: boolean; readonly focused: boolean; readonly refreshing: boolean; readonly ready: boolean; readonly onFocus?: () => void
 }) {
+  // Work that goes on under an earlier message (a resumed goal) makes that message's turn run again, everywhere in this pane.
+  const followed = useFollowedPrompt(agent, history)
+  const transcript = useMemo(() => history && withRunningTurn(history, followed), [history, followed])
   const kioskLink = useContext(KioskLinkContext)
   const carry = useCarryAgent()
   const cancelCreatingMachine = useCancelCreatingMachine()

@@ -12,6 +12,7 @@ import { kernelAccessRequester, type KernelAccessRequester } from "../passkeys/k
 import { sudoPresentation, type SudoRequestPresentation } from "../passkeys/passkey-prompts.js"
 import { readJobEstimate, type JobEstimate } from "./remote-jobs.js"
 import { isStripeUsageLimitCard, readUsageLimit, type RoomUsageLimit } from "./usage-limit-stop.js"
+import { followedUpPrompt } from "./goal-follow-up.js"
 import { readLiveness, roomWaitKinds, type RoomLiveness, type RoomWaitKind } from "./wait-reason.js"
 
 /** The label a Room shows for an agent everywhere: its alias, else its short reference, else its id. */
@@ -109,6 +110,8 @@ export interface RoomAgent extends Partial<AgentSettings> {
   // effort, mode and permission are the kernel's own words; absent while only the Room list has spoken of the agent.
   readonly status: AgentStatus
   readonly outcome?: TurnOutcome
+  /** The person's prompt whose task the agent goes on with in a turn of the kernel's own, such as after Resume. */
+  readonly followsPromptId?: string
   readonly unread: boolean
   /** The kernel says the agent has armed waits or events; its dot is orange once nothing unread or running outranks it. */
   /** Kept out of the Room's panes by the owner while its work goes on; the kernel clears it when the work is over. */
@@ -308,6 +311,7 @@ export function readRoomSnapshot(response: unknown, roomId: string): { readonly 
       const outcome = readTurnOutcome(record(current?.last_completed_turn)?.outcome)
       const working = current?.status === "working" || current?.busy === true || current?.working === true || Number(current?.active_prompt_count ?? 0) > 0
       const usageLimit = readUsageLimit(agent.usage_limit_stop)
+      const followsPromptId = followedUpPrompt(text(record(current?.active_turn)?.prompt_id))
       const goalTaskIds = records(session.agent_tasks).filter(task => task.agent_id === id && record(task.goal)).map(task => text(task.task_id)).filter(Boolean)
       const waitEvents = readWaitEvents(record(current?.liveness)?.waiting_events)
       const liveness = readLiveness(current?.liveness)
@@ -328,6 +332,7 @@ export function readRoomSnapshot(response: unknown, roomId: string): { readonly 
         ...(interactions.length ? { interactions } : {}),
         ...(operationStatuses.length ? { operationStatuses } : {}),
         ...(subscriptionErrors.length ? { subscriptionErrors } : {}),
+        ...(followsPromptId ? { followsPromptId } : {}),
         ...(goalTaskIds.length ? { goalTaskIds } : {}),
         ...(waitEvents.length ? { waitEvents } : {}),
         ...(liveness ? { liveness } : {}),
