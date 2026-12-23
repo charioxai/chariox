@@ -286,7 +286,8 @@ test('MP-08/MP-10 small damage of a settling page continues the video chain in h
   assert.equal(nativePatchable(stream,{serial:12,raw:{...raw,serial:12,base_serial:10}}),false,'queued video work of a settling page keeps the chain');
   assert.equal(nativePatchable(stream,{serial:11,raw},{holdsVideo:false}),true);
   assert.equal(nativePatchable(stream,{serial:12,raw:{...raw,serial:12,base_serial:10}},f.m,stream.keyAt+1001),true,'a second after the key an animated page patches again: its canvas becomes exact');
-  const small={serial:11,raw},at=performance.now();stream.revealedAt=at;
+  const small={serial:11,raw},at=Math.round(performance.now()); // whole ms: (at+250)-at is exact
+ stream.revealedAt=at;
   assert.equal(nativePatchable(stream,small,{holdsVideo:false},at),false,'right after the kernel switched the page to video its pictures go as video');
   assert.equal(nativePatchable(stream,small,{holdsVideo:false},at+249),false);
   assert.equal(nativePatchable(stream,small,{holdsVideo:false},at+250),true,'then small damage patches again');
