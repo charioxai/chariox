@@ -75,6 +75,10 @@ export const notificationBannerStyles = `
   object-fit: cover;
   display: block;
 }
+.terminal-os .notification-banner-app-icon.app-icon-monochrome {
+  width: 72%;
+  height: 72%;
+}
 .terminal-os .notification-banner-copy {
   display: grid;
   gap: calc(var(--px) * 2);

@@ -5,6 +5,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { pickDefaultStoreKernel, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { useAppStore, type StoreInstallTracker } from "../data/use-app-store.js"
+import { AppIconArtwork } from "../app-icon.js"
 import { Icon } from "../icon.js"
 import { LiveKernelStatus } from "../kernel-status.js"
 import { OptionChooser } from "../lazy-surfaces.js"
@@ -220,7 +221,7 @@ export const StoreWindow = memo(function StoreWindow({
                 <div className="store-detail-hero">
                   <span className="store-detail-icon">
                     {detail.iconDataUrl ? (
-                      <img src={detail.iconDataUrl} alt="" draggable={false} />
+                      <AppIconArtwork src={detail.iconDataUrl} />
                     ) : (
                       <span className="store-card-monogram">
                         {[...detail.displayName][0]?.toUpperCase()}
@@ -338,7 +339,7 @@ export const StoreWindow = memo(function StoreWindow({
                     >
                       <span className="store-card-icon">
                         {app.iconDataUrl ? (
-                          <img src={app.iconDataUrl} alt="" draggable={false} />
+                          <AppIconArtwork src={app.iconDataUrl} />
                         ) : (
                           <span className="store-card-monogram">
                             {[...app.displayName][0]?.toUpperCase()}

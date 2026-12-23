@@ -7,7 +7,8 @@ import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
 import { StartButton } from "./start-button.js"
-import { windowIcon, windowTitle } from "./window-title.js"
+import { WindowIcon } from "./window-icon.js"
+import { windowTitle } from "./window-title.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useWindowPreviews } from "./use-window-previews.js"
@@ -266,11 +267,11 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
           const detail = win.minimized ? "Minimized" : status(tab)
           return <article className="phone-card" key={win.id} data-phone-card={win.id} data-origin={win.id === initial.current || undefined}>
             <header className="phone-card-head" onClick={event => chooseCard(win.id, tab.id, event.currentTarget.closest<HTMLElement>("[data-phone-card]"))}>
-              <span className="phone-card-icon" aria-hidden="true"><Icon name={windowIcon(tab)} /></span>
+              <span className="phone-card-icon" aria-hidden="true"><WindowIcon tab={tab} /></span>
               <span className="phone-card-title"><strong>{title}</strong>{detail ? <small>{detail}</small> : null}</span>
             </header>
             <div className="phone-card-screen">
-              <div className="phone-card-preview" inert aria-hidden="true"><Icon name={windowIcon(tab)} /><div data-preview-window={win.id} /></div>
+              <div className="phone-card-preview" inert aria-hidden="true"><WindowIcon tab={tab} /><div data-preview-window={win.id} /></div>
               <ActionControl action="window.focus"><button type="button" className="phone-card-open" data-autofocus={win.id === desk.focusedWindowId || undefined} data-reveal-window={win.id} aria-label={detail ? `${title}, ${detail}` : title} aria-current={win.id === selected || undefined}
                 onClick={event => chooseCard(win.id, tab.id, event.currentTarget.closest<HTMLElement>("[data-phone-card]"))}
                 onKeyDown={event => { if (event.key === "Delete" || event.key === "Backspace") { event.preventDefault(); closeWindow(win.id) } }} /></ActionControl>

@@ -3,6 +3,7 @@
 // Origin icon + name badge for every Notification Center card (Row 1225 / plan section 17.1).
 import { memo } from "react"
 import { BUILTIN_MAIL_APP_ID, BUILTIN_MESSAGES_APP_ID, BUILTIN_PHONE_APP_ID, type OutlineKernel, type PersonInboxCardOriginInfo } from "@chariox/terminal-domain"
+import { AppIconArtwork } from "../app-icon.js"
 import { Icon } from "../icon.js"
 import { KernelStatusOf } from "../kernel-status.js"
 
@@ -66,7 +67,7 @@ export const OriginBadge = memo(function OriginBadge({ origin, machineName, kern
     <span className="center-origin-badge" data-origin-kind={origin.kind} data-origin-app-id={origin.appId ?? undefined}>
       <span className="center-origin-primary">
         {origin.kind === "app" && appIcon
-          ? <img src={appIcon} alt="" className="center-origin-icon center-origin-app-icon" draggable={false} />
+          ? <AppIconArtwork src={appIcon} className="center-origin-icon center-origin-app-icon" />
           : <Icon name={icon} className="center-origin-icon" />}
         <span className="center-origin-label">{primary}</span>
       </span>

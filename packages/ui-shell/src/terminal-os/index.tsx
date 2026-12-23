@@ -9,6 +9,7 @@ import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenContacts
 import { PlaceholderView } from "./programs/program-window.js"
 import { MachineContributionsContext, type MachineContributions } from "./machine-contributions.js"
 import { useWindowPopouts, windowPopoutTarget } from "./use-window-popouts.js"
+import { WindowAppIcons, windowAppIcons } from "./window-icon.js"
 import { roomContextLabel } from "./window-title.js"
 import { lookKit, filesLocationOf, filesSplitOf, setFilesLocation, setFilesSplit, swapWindows, toggleWindowMaximized } from "@chariox/terminal-os-model"
 import { multidomainEnabled } from "../platform/multidomain-feature.js"
@@ -434,6 +435,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   const machineApps = useMachineApps(navigator, kernelChoicesOutline)
   const calendarFor = (id: KernelId | null) => machineApps.find(app => app.kernelId === id && app.appId === "com.chariox.calendar" && app.channel === "release")
   const dock = useDock(layout, machineApps)
+  const appIcons = useMemo(() => windowAppIcons(machineApps), [machineApps])
   const [uninstallTarget, setUninstallTarget] = useState<UninstallAppTarget | null>(null)
   const requestAppUninstall = useCallback((app: UninstallAppTarget) => {
     setUninstallTarget({
@@ -1308,7 +1310,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     <PersonNoticesContext.Provider value={personNotices}>
     <RemoteJobsContext.Provider value={remoteJobs ?? null}>
     <OpenAccountsContext.Provider value={openAccounts}><OpenAssistantContext.Provider value={openAssistantForInbox}><OpenPhoneContext.Provider value={openPhone}><OpenContactsContext.Provider value={openContacts}><OpenMessagesContext.Provider value={openMessages}><StoreAvailable.Provider value={stores.length > 0}><SmsKernels.Provider value={capable}><NonSmsKernels.Provider value={nonSms}><OpenMachinesRowContext.Provider value={openMachinesRow}>
-    <DownloadAnnouncementContext.Provider value={downloadAnnouncements}>
+    <DownloadAnnouncementContext.Provider value={downloadAnnouncements}><WindowAppIcons.Provider value={appIcons}>
     <CarryProvider key={session.status === "ready" ? session.principal : identity.lastPrincipal() ?? "loading"} state={session.status === "ready" ? session.state : null} change={change ?? undefined} navigator={navigator} controlsRef={carryRef}>
     {compact && topInset && !popouts.child ? <Suspense fallback={null}><PhoneStatusBar navigator={navigator} kernel={phoneKernel}
       calendar={phoneCalendar}
@@ -1434,7 +1436,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     ) : null}
     {screenLocked ? incomingCallSurface : null}
     </CarryProvider>
-    </DownloadAnnouncementContext.Provider>
+    </WindowAppIcons.Provider></DownloadAnnouncementContext.Provider>
     </OpenMachinesRowContext.Provider></NonSmsKernels.Provider></SmsKernels.Provider></StoreAvailable.Provider></OpenMessagesContext.Provider></OpenContactsContext.Provider></OpenPhoneContext.Provider></OpenAssistantContext.Provider></OpenAccountsContext.Provider>
     </RemoteJobsContext.Provider>
     </PersonNoticesContext.Provider>

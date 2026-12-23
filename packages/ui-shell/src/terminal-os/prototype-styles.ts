@@ -43,7 +43,8 @@ export const prototypeStyles = `
 .terminal-os :focus-visible:where(input:not([type="checkbox"], [type="radio"], [type="range"]), select, textarea) { outline-offset: -1px; border-color: var(--accent); }
 .terminal-os button, .terminal-os input, .terminal-os textarea { font: inherit; }
 .terminal-os button { color: inherit; }
-.terminal-os .icon { width: 19px; height: 19px; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
+.terminal-os .icon { width: 19px; height: 19px; flex: 0 0 auto; }
+.terminal-os .icon:not(.app-icon-monochrome) { fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
 .terminal-os .kernel-status-dot { display: inline-block; width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: var(--status-idle); }
 .terminal-os .kernel-status-dot.unreachable { background: var(--muted); }
 .terminal-os .kernel-status-dot.checking { background: color-mix(in srgb, var(--muted) 45%, transparent); }
@@ -114,9 +115,10 @@ export const prototypeStyles = `
 .terminal-os .desktop-icon-bubble { position: relative; display: grid; width: 76px; height: 76px; align-self: center; place-items: center; overflow: hidden; border: var(--rule); border-radius: 21px; background: linear-gradient(160deg, color-mix(in srgb, var(--panel) 84%, var(--accent-soft)), color-mix(in srgb, var(--panel) 94%, var(--surface-selected))); box-shadow: 0 2px 6px color-mix(in srgb, var(--ink) 8%, transparent); }
 .terminal-os .desktop-icon-bubble > .icon { z-index: 1; width: 31px; height: 31px; color: color-mix(in srgb, var(--accent) 78%, var(--ink)); stroke-width: 1.7; }
 .terminal-os .desktop-app-icon > img { z-index: 1; width: 70%; height: 70%; min-width: 0; min-height: 0; object-fit: contain; }
+.terminal-os .desktop-app-icon > :is(.app-icon-monochrome, .app-icon-monochrome-raster) { z-index: 1; width: 31px; height: 31px; min-width: 0; min-height: 0; color: color-mix(in srgb, var(--accent) 78%, var(--ink)); display: block; }
 .terminal-os .settings-app-icon { width: 32px; height: 32px; border-radius: 9px; flex: 0 0 auto; box-shadow: none; }
 .terminal-os .settings-app-icon::after { display: none; }
-.terminal-os .settings-app-icon > .icon { width: 18px; height: 18px; }
+.terminal-os .settings-app-icon > :is(.icon, .app-icon-monochrome, .app-icon-monochrome-raster) { width: 18px; height: 18px; }
 .terminal-os .settings-app-identity { display: grid; flex: 1 1 auto; min-width: 0; gap: 1px; text-align: left; }
 .terminal-os .settings-app-meta { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .desktop-add-icon { border-style: dashed; background: color-mix(in srgb, var(--panel) 88%, var(--accent-soft)); box-shadow: 0 2px 6px color-mix(in srgb, var(--ink) 6%, transparent); }
@@ -163,6 +165,11 @@ export const prototypeStyles = `
 .terminal-os .window-tab-main { display: flex; min-width: 18px; height: 100%; align-items: center; flex: 1 1 auto; gap: 2px; padding: 0 2px; overflow: hidden; border: 0; background: transparent; color: inherit; cursor: pointer; }
 .terminal-os .window-tab-icon { display: grid; width: 14px; height: 16px; flex: 0 0 14px; place-items: center; border-radius: 4px; background: var(--accent-soft); color: var(--accent); }
 .terminal-os .window-tab-icon .icon { width: 10px; height: 10px; }
+/* An App's own icon is a whole picture: it fills the badge and needs no tint behind it. */
+.terminal-os .window-app-icon { border-radius: 22%; object-fit: contain; }
+.terminal-os :is(.window-tab-icon, .window-kind):has(> .window-app-icon) { background: none; }
+.terminal-os .window-tab-icon > .window-app-icon { width: 14px; height: 14px; }
+.terminal-os .window-kind > .window-app-icon { width: 19px; height: 19px; }
 .terminal-os .window-tab-label { min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .window-tab-action { display: grid; width: 24px; height: 24px; flex: 0 0 24px; padding: 0; place-items: center; border: 0; border-radius: 5px; background: transparent; color: inherit; cursor: pointer; }
 .terminal-os .window-tab-action:hover, .terminal-os .window-tab-action.active { background: var(--surface-selected); color: var(--ink); }
