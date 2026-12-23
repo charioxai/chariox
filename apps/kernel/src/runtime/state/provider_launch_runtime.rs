@@ -619,28 +619,58 @@ impl KernelRuntimeState {
         }
     }
 
-    pub(crate) fn has_starting_run_without_active_prompt(
+    pub(crate) fn starting_run_id_without_active_prompt(
         &self,
         session_id: &str,
         agent_id: &str,
-    ) -> bool {
-        let Some(run) = self
+    ) -> Option<String> {
+        let run = self
             .owned
             .provider_store
-            .get_run_for_agent(session_id, agent_id)
-        else {
-            return false;
-        };
+            .get_run_for_agent(session_id, agent_id)?;
         if run.state() != crate::provider::ProviderRunState::Starting {
-            return false;
+            return None;
         }
-        let Ok(session) = self.owned.session_store.get_session(session_id) else {
-            return false;
-        };
+        let session = self.owned.session_store.get_session(session_id).ok()?;
         self.owned
             .prompt_state_owner
             .active_prompt_for_agent(&session, agent_id)
             .is_none()
+            .then(|| run.id().to_string())
+    }
+
+    /// Ends the observed `Starting` run for Stop only if, under the app lock at the mutation
+    /// boundary, that exact run is still `Starting` and the agent still has no active prompt.
+    /// Returns `Ok(false)` when startup already completed or a prompt started, so Stop continues
+    /// through the ordinary agent-actor cancellation path.
+    pub(crate) async fn end_starting_provider_run_for_stop(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        expected_run_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let session_id = session_id.to_string();
+        let agent_id = agent_id.to_string();
+        let expected_run_id = expected_run_id.to_string();
+        self.with_app_side_effect(move |app| {
+            let Some(run) = app.providers().get_run_for_agent(&session_id, &agent_id) else {
+                return Ok(false);
+            };
+            if run.id() != expected_run_id
+                || run.state() != crate::provider::ProviderRunState::Starting
+            {
+                return Ok(false);
+            }
+            if app
+                .prompt_owner_active_prompt_for_agent(&session_id, &agent_id)?
+                .is_some()
+            {
+                return Ok(false);
+            }
+            app.end_agent_provider_run(&session_id, &agent_id)?;
+            Ok(true)
+        })
+        .await
     }
 
     /// Runs on a blocking thread; refused once the kernel stops (see the store's).

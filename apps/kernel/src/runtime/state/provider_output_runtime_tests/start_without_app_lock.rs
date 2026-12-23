@@ -330,6 +330,49 @@ async fn row_419_stop_command_during_provider_start_does_not_wait_behind_submit(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_stop_rechecks_starting_run_at_app_lock_after_handshake_completes() {
+    let room = Room::new(1);
+    let agent = room.agents[0].as_str();
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let submission = room.submit(agent, "hello after handshake", false);
+    until("the provider start is held", || hold.holding()).await;
+
+    // Initial check observes the Starting run before handshake completion.
+    let observed_run_id = room
+        .runtime
+        .starting_run_id_without_active_prompt(&room.session, agent)
+        .expect("Starting run with no active prompt must be observed");
+
+    // Handshake completes between the initial check and the app-lock mutation boundary.
+    hold.release();
+    let submitted = tokio::time::timeout(PROMPT_ANSWER, submission)
+        .await
+        .expect("submit must finish after handshake")
+        .unwrap()
+        .expect("submit must succeed");
+    assert!(matches!(
+        submitted.outcome,
+        PromptSubmissionOutcome::Started { .. }
+    ));
+    assert_eq!(room.run_states(agent), [ProviderRunState::Running]);
+    assert_eq!(room.active(agent).as_deref(), Some("hello after handshake"));
+
+    // The starting-only retirement must refuse to end the now-Running run so Stop falls through
+    // to the ordinary active-prompt cancellation path.
+    let ended_starting = room
+        .runtime
+        .end_starting_provider_run_for_stop(&room.session, agent, &observed_run_id)
+        .await
+        .expect("rechecking starting run at app-lock boundary must not fail");
+    assert!(
+        !ended_starting,
+        "completed handshake must prevent starting-only teardown from ending a Running run"
+    );
+    assert_eq!(room.run_states(agent), [ProviderRunState::Running]);
+    assert_eq!(room.active(agent).as_deref(), Some("hello after handshake"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn row1514_a_start_whose_sender_went_away_still_ends_starting() {
     let room = Room::new(1);
     let agent = room.agents[0].as_str();
