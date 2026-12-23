@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
+import { isEmailAddress, readAddresses } from '../ui/components/utils.mjs';
 import { inChrome, startPackedMail } from './app-host.mjs';
 
 // Writing a message in the real App host. The open email reached the second of two accounts.
@@ -162,6 +163,19 @@ describe('what the person typed', inChrome, () => {
     await bodies(['Last words'], 0);
   });
 
+  test('is saved with an address that was not finished when it last saved itself', async (t) => {
+    const { page, mail, kept } = await open(t);
+    await mail.click('#btn-compose');
+    await mail.fill('#cmp-subject', 'Hi');
+    await mail.locator('#cmp-to-input').pressSequentially('carol@example.net');
+    await page.waitForFunction(() => window.kept.size === 1, null, { timeout: 4000 });
+    await mail.locator('#compose-autosave', { hasText: 'Draft saved' }).waitFor({ timeout: 2000 });
+    assert.deepEqual((await kept())[0].to, [], 'nobody is added while the person types');
+    assert.equal(await page.evaluate(() => window.shown.hasUnsavedChanges()), true);
+    await page.evaluate(() => window.shown.close());
+    assert.deepEqual((await kept()).map(({ to }) => to), [['carol@example.net']]);
+  });
+
   test('is kept when a discarded message comes back in its place', async (t) => {
     const { page, mail, bodies, write } = await open(t);
     await mail.click('#btn-compose');
@@ -200,5 +214,47 @@ describe('what the person typed', inChrome, () => {
     assert.match(await sender(mail), /alice@work\.example/);
     assert.match(await mail.locator('#cmp-to-wrap').textContent(), /bob@example\.net/);
     await bodies(['Hello Bob. It costs ten.']);
+  });
+});
+
+test('addresses are read as people write them', () => {
+  assert.deepEqual(readAddresses('bob@example.net, carol@example.net;dora@example.net\nemil@example.net frida@example.net'), ['bob@example.net', 'carol@example.net', 'dora@example.net', 'emil@example.net', 'frida@example.net']);
+  assert.deepEqual(readAddresses('"Berg, Ben" <ben@example.net>, Carl M\u00f6ller <carl@example.net>'), ['ben@example.net', 'carl@example.net']);
+  assert.deepEqual(readAddresses(' , '), []);
+  for (const right of ['a@b.co', 'first.last+tag@sub.example.com', "o'neil@example.com", 'j\u00f6rg@m\u00fcller.example']) assert.ok(isEmailAddress(right), right);
+  for (const wrong of ['bob', 'bob@', '@example.com', 'bob@example', 'bob@@example.com', 'bob@example..com', 'bob@example.com.', '.bob@example.com', 'bob@exa mple.com', '<bob@example.com>']) assert.ok(!isEmailAddress(wrong), wrong);
+});
+
+describe('a wrong address', inChrome, () => {
+  let packed;
+  before(async () => { packed = await startPackedMail(received, { accounts, identitiesByAccount }); });
+  after(() => packed?.stop());
+
+  test('is shown, keeps the message here, and is corrected with one press', async (t) => {
+    const { page, mail, calls } = await packed.open(t);
+    await page.evaluate(() => { window.answers.mail_draft = (input) => ({ draftId: 'd-1', draftVersion: 1, sendSnapshot: input }); });
+    await mail.click('#btn-compose');
+    await mail.fill('#cmp-to-input', 'Bob <bob@example.net>, carol@example');
+    await mail.press('#cmp-to-input', 'Enter');
+    assert.equal(await mail.locator('#cmp-to-wrap .addr-chip').count(), 2);
+    await mail.click('#btn-send-mail');
+    await mail.locator('#compose-autosave', { hasText: 'carol@example is not an email address.' }).waitFor({ timeout: 2000 });
+    assert.deepEqual(await calls('mail_send'), []);
+    await mail.getByRole('button', { name: 'Correct carol@example' }).click();
+    assert.equal(await mail.locator('#cmp-to-input').inputValue(), 'carol@example');
+    await mail.press('#cmp-to-input', 'End');
+    await page.keyboard.type('.net');
+    await mail.click('#btn-send-mail');
+    await mail.locator('#compose-modal.hidden').waitFor({ state: 'attached', timeout: 3000 });
+    assert.deepEqual((await calls('mail_send'))[0].to, ['bob@example.net', 'carol@example.net']);
+  });
+
+  test('is not made of one that is still being typed', async (t) => {
+    const { page, mail } = await packed.open(t);
+    await mail.click('#btn-compose');
+    await mail.fill('#cmp-subject', 'Hi');
+    await mail.locator('#cmp-to-input').pressSequentially('carol@exa');
+    await page.waitForFunction(() => window.calls.some(([method]) => method === 'mail_draft'), null, { timeout: 4000 });
+    assert.equal(await mail.locator('#cmp-to-input').inputValue(), 'carol@exa');
   });
 });

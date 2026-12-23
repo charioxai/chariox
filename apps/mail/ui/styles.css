@@ -1632,6 +1632,14 @@ button.att-chip:hover:not(:disabled) {
   font-size: 12px;
 }
 .addr-chip button:hover { color: var(--color-danger); }
+.addr-chip.invalid {
+  border-color: var(--color-danger-border);
+  background: var(--color-danger-bg);
+}
+.addr-chip.invalid button:first-child {
+  color: var(--color-danger);
+  font-size: inherit;
+}
 
 .compose-format-bar {
   display: flex;

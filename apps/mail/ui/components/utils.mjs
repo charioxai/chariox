@@ -89,6 +89,19 @@ export function normalizeSenderEmail(from) {
   return (match ? match[1] : raw).trim().toLowerCase();
 }
 
+/** The addresses in what a person types or pastes: apart by comma, semicolon, line or space, with or without a name. */
+export function readAddresses(text) {
+  const entries = String(text ?? '').match(/(?:"[^"]*"|<[^>]*>|[^,;\n"<])+/g) ?? [];
+  return entries.flatMap((entry) => {
+    const named = /<([^>]*)>/.exec(entry);
+    return named ? [named[1].trim()] : entry.trim().split(/\s+/);
+  }).filter(Boolean);
+}
+
+export function isEmailAddress(address) {
+  return /^[^\s@<>()[\],;:\\"]+@[^\s@<>()[\],;:\\".]+(?:\.[^\s@<>()[\],;:\\".]+)+$/.test(address) && !/^\.|\.\.|\.@/.test(address);
+}
+
 export function getMonogram(label) {
   const clean = String(label || '?').replace(/<[^>]*>/g, '').trim();
   if (!clean) return '?';

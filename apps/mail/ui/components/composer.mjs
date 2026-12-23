@@ -17,7 +17,9 @@ import {
   composeBodyWithSignatureAndQuote,
   formatBytes,
   getOutboxActionsForRow,
+  isEmailAddress,
   normalizeSenderEmail,
+  readAddresses,
   stageAttachmentChunks,
 } from './utils.mjs';
 
@@ -30,7 +32,23 @@ function createChipField(containerEl, inputEl, datalistId, onChange) {
     for (const addr of chips) {
       const span = document.createElement('span');
       span.className = 'addr-chip';
-      span.textContent = addr;
+      if (isEmailAddress(addr)) span.textContent = addr;
+      else {
+        // Pressed, it goes back into the field to be corrected.
+        const wrong = document.createElement('button');
+        wrong.type = 'button';
+        wrong.textContent = addr;
+        wrong.title = 'Not an email address. Press to correct it.';
+        wrong.setAttribute('aria-label', `Correct ${addr}, not an email address`);
+        wrong.addEventListener('click', () => {
+          chips = chips.filter((c) => c !== addr);
+          renderChips();
+          inputEl.value = addr;
+          inputEl.focus();
+        });
+        span.classList.add('invalid');
+        span.append(wrong);
+      }
       const rm = document.createElement('button');
       rm.type = 'button';
       rm.textContent = '×';
@@ -48,8 +66,7 @@ function createChipField(containerEl, inputEl, datalistId, onChange) {
   function commitInput() {
     const raw = inputEl.value.trim();
     if (!raw) return;
-    const parts = raw.split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
-    for (const p of parts) {
+    for (const p of readAddresses(raw)) {
       if (!chips.includes(p)) chips.push(p);
     }
     inputEl.value = '';
@@ -75,6 +92,9 @@ function createChipField(containerEl, inputEl, datalistId, onChange) {
       commitInput();
       return [...chips];
     },
+    /** Without the address the person is still typing. */
+    finished: () => [...chips],
+    isTyping: () => inputEl.value.trim() !== '',
     setValues(values = []) {
       chips = [...new Set(values.map((v) => String(v || '').trim()).filter(Boolean))];
       inputEl.value = '';
@@ -171,16 +191,16 @@ export function createComposerController({
     if (autosaveStatusEl) autosaveStatusEl.textContent = 'Unsaved changes';
     clearTimeout(autosaveTimer);
     // After a pause, and every few seconds while the person goes on typing.
-    autosaveTimer = setTimeout(saveUnsaved, Math.max(0, Math.min(AUTOSAVE_PAUSE_MS, typingSince + AUTOSAVE_LATEST_MS - Date.now())));
+    autosaveTimer = setTimeout(() => void saveUnsaved({ whileTyping: true }), Math.max(0, Math.min(AUTOSAVE_PAUSE_MS, typingSince + AUTOSAVE_LATEST_MS - Date.now())));
   }
 
   /** Saves what is typed and not saved yet. False when the machine did not take it. */
-  async function saveUnsaved() {
+  async function saveUnsaved({ whileTyping = false } = {}) {
     clearTimeout(autosaveTimer);
     autosaveTimer = null;
     if (!isOpen || !dirty || !selectedIdentity) return true;
     try {
-      await saveDraft({ silent: true });
+      await saveDraft({ silent: true, whileTyping });
       return !filesMissing();
     } catch {
       return false;
@@ -671,7 +691,8 @@ export function createComposerController({
     }
   }
 
-  function buildDraftInput(preferences = {}, { omitDraftId = false } = {}) {
+  function buildDraftInput(preferences = {}, { omitDraftId = false, whileTyping = false } = {}) {
+    const addresses = (field) => (whileTyping ? field.finished() : field.getValues());
     const ident = selectedIdentity;
     if (!ident) throw new Error('Add an account before composing.');
     const textBody = isHtmlMode
@@ -685,9 +706,9 @@ export function createComposerController({
       identityId: ident.id,
       openCompose: false,
       ...(ident.replyTo ? { replyTo: ident.replyTo } : {}),
-      to: toField.getValues(),
-      cc: ccField.getValues(),
-      bcc: bccField.getValues(),
+      to: addresses(toField),
+      cc: addresses(ccField),
+      bcc: addresses(bccField),
       subject: subjectInputEl?.value || '',
       ...(replyContext.inReplyTo ? { inReplyTo: replyContext.inReplyTo } : {}),
       ...(replyContext.references?.length ? { references: replyContext.references } : {}),
@@ -724,22 +745,24 @@ export function createComposerController({
     return saving;
   }
 
-  async function saveNow({ silent = false, asCopy = false } = {}) {
+  async function saveNow({ silent = false, asCopy = false, whileTyping = false } = {}) {
     clearTimeout(autosaveTimer);
     autosaveTimer = null;
     try {
       if (!silent) await filesArrived();
       const prefs = callbacks.getPreferences?.() ?? {};
-      const input = buildDraftInput(prefs, { omitDraftId: asCopy });
+      const input = buildDraftInput(prefs, { omitDraftId: asCopy, whileTyping });
       const saved = edits;
+      const unfinished = whileTyping && [toField, ccField, bccField].some((field) => field.isTyping());
       const openThen = opened;
       if (!silent && autosaveStatusEl) autosaveStatusEl.textContent = 'Saving draft…';
       const res = await callBackend('mail_draft', input);
       if (openThen !== opened) return res;
       activeDraftId = res.draftId;
       activeDraftVersion = res.draftVersion;
-      // What was typed while this ran is saved by the timer that typing started. A file still on its way is not in the draft.
-      if (saved === edits) setDirty(filesMissing());
+      // What was typed while this ran is saved by the timer that typing started. An address not finished yet, or a file
+      // still on its way, is not in the draft: that is saved when the message closes.
+      if (saved === edits) setDirty(unfinished || filesMissing());
       if (autosaveStatusEl) autosaveStatusEl.textContent = 'Draft saved';
       return res;
     } catch (err) {
@@ -752,6 +775,11 @@ export function createComposerController({
     try {
       if (toField.getValues().length === 0) {
         if (autosaveStatusEl) autosaveStatusEl.textContent = 'Add at least one recipient in To.';
+        return;
+      }
+      const wrong = [toField, ccField, bccField].flatMap((field) => field.getValues()).find((address) => !isEmailAddress(address));
+      if (wrong) {
+        if (autosaveStatusEl) autosaveStatusEl.textContent = `${wrong} is not an email address.`;
         return;
       }
       let sendAfterMs = null;
