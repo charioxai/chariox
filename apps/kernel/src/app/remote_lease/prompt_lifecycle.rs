@@ -371,7 +371,12 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 execution_lease_id: Some(execution_lease_id.to_string()),
             });
         }
-        self.settle_interrupted_leased_prompt_admission(leased_agent_id, home_prompt_id)?;
+        let lease_held = held_lease.is_some();
+        self.settle_interrupted_leased_prompt_admission(
+            leased_agent_id,
+            home_prompt_id,
+            lease_held,
+        )?;
         if let Some(receipt) = self.leased_prompt_receipt(leased_agent_id, home_prompt_id)? {
             return Ok(receipt);
         }
@@ -400,11 +405,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
     /// lease: the reconciliation holds the admission lock, so none is still running. Its receipt
     /// tells how far it got. Before the provider run was bound the prompt never reached the
     /// provider; after, the turn may have started and nothing will finish it. One whose worker
-    /// prompt exists is Accepted already.
+    /// prompt exists is Accepted already. One that waits for memory was answered, not
+    /// interrupted: while the lease is held the home sends it again.
     fn settle_interrupted_leased_prompt_admission(
         &mut self,
         leased_agent_id: &str,
         home_prompt_id: &str,
+        lease_held: bool,
     ) -> Result<(), DaemonError> {
         let Some(record) = self
             .app
@@ -417,6 +424,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             WorkerPromptReceiptPhase::Accepted | WorkerPromptReceiptPhase::Rejected(_) => {
                 return Ok(())
             }
+            WorkerPromptReceiptPhase::WaitingForMemory if lease_held => return Ok(()),
             WorkerPromptReceiptPhase::WaitingForMemory => {
                 crate::transport::relay_peer::LeasedPromptRejection::NotReceived
             }
@@ -1992,6 +2000,32 @@ mod receipt_tests {
         ] {
             assert_eq!(reconciled_phase(&mut app, &leased, home_prompt), phase);
         }
+    }
+
+    // A worker short of memory answers the home, which keeps the message and sends it again. That
+    // is over only when the lease is.
+    #[test]
+    fn a_prompt_that_waits_for_memory_is_settled_only_without_its_lease() {
+        use crate::transport::relay_peer::LeasedPromptRejection;
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, ..) = submit_cancellable_prompt(&mut app, "before-the-wait");
+        RemoteLeaseRuntime::new(&mut app)
+            .wait_for_leased_prompt_memory(&leased, "waits")
+            .unwrap();
+        assert_eq!(
+            reconciled_phase(&mut app, &leased, "waits"),
+            LeasedPromptReceiptPhase::WaitingForMemory
+        );
+        let lease_id = app.leased_agents.remove(&leased).unwrap().lease_id;
+        assert_eq!(
+            RemoteLeaseRuntime::new(&mut app)
+                .reconcile_leased_prompt_receipt(&leased, "waits", &lease_id)
+                .unwrap()
+                .phase,
+            LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::NotReceived)
+        );
     }
 
     // MP-08 / MP-10 / MP-11: queue admission journals the native invocation,
