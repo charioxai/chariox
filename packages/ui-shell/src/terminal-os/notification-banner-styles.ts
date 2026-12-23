@@ -7,6 +7,9 @@ export const notificationBannerStyles = `
   from { opacity: 0; transform: translate3d(0, calc(var(--px) * -18), 0); }
   to { opacity: 1; transform: translate3d(0, 0, 0); }
 }
+@keyframes notification-banner-slide-out {
+  to { opacity: 0; transform: translate3d(0, calc(var(--px) * -18), 0); }
+}
 .terminal-os .notification-banner-layer {
   position: fixed;
   z-index: calc(var(--z-toast) * 8);
@@ -15,14 +18,14 @@ export const notificationBannerStyles = `
   left: auto;
   width: min(calc(var(--px) * 392), calc(100vw - var(--density-gap) * 3));
   pointer-events: none;
-  animation: notification-banner-slide-in calc(var(--ms) * 180) cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: notification-banner-slide-in var(--move-duration, var(--desk-slide-duration)) cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 .terminal-os .notification-banner-layer[data-compact="true"] {
   top: calc(max(var(--phone-status-height, 0px), env(safe-area-inset-top, 0px)) + var(--system-row-h, 0px) + var(--density-gap));
   left: var(--density-gap);
   right: var(--density-gap);
   width: auto;
-  animation: notification-banner-slide-in calc(var(--ms) * 180) cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: notification-banner-slide-in var(--move-duration, var(--desk-slide-duration)) cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 .terminal-os .notification-banner {
   pointer-events: auto;
@@ -146,9 +149,12 @@ export const notificationBannerStyles = `
   color: var(--ink);
   outline: 0;
 }
+.terminal-os .notification-banner-layer[data-leaving] {
+  animation: notification-banner-slide-out var(--move-duration, var(--desk-slide-duration)) cubic-bezier(0.3, 0.2, 0.6, 0.9) both;
+}
 @media (prefers-reduced-motion: reduce) {
   .terminal-os .notification-banner-layer,
-  .terminal-os .notification-banner-layer[data-compact="true"] {
+  .terminal-os .notification-banner-layer:is([data-compact="true"], [data-leaving]) {
     animation: none;
   }
 }

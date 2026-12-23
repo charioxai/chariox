@@ -132,7 +132,7 @@ export const phoneBrowserStyles = `
     position: relative; grid-row: span 2; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid; min-width: 0;
     margin-bottom: var(--density-gap); border: var(--rule); border-radius: calc(var(--density-gap) * 1.5);
     background: var(--panel); overflow: hidden; touch-action: pan-y;
-    transition: translate var(--desk-slide-duration) ease-out, opacity var(--desk-slide-duration) ease-out;
+    transition: translate var(--move-duration, var(--desk-slide-duration)) ease-out, opacity var(--move-duration, var(--desk-slide-duration)) ease-out;
   }
   .terminal-os .phone-browser-page-row[data-swiping="true"] { transition: none; }
   .terminal-os .phone-browser-page-row[data-selected] {

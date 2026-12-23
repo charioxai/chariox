@@ -3,7 +3,7 @@
 // Top-of-screen notification banner rendered over any desktop or phone screen (Row 1226 / plan §17.5).
 // The shell loads this chunk at idle or with the first Inbox change (use-notification-banners.ts); tap opens its target, close or auto-hide
 // hides only the banner while the card stays in the Notification center.
-import { memo, useCallback, useEffect, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import type { InboxEntry } from "./data/use-person-inbox.js"
@@ -186,6 +186,19 @@ export function playNotificationChime(closeFallbackMs = 600): void {
   }
 }
 
+/** A banner that has gone moves out the way it came, as a picture: it takes no press, no focus and has no name. Returns what takes it away at once. */
+function moveOut(layer: HTMLElement, host: Element): () => void {
+  layer.inert = true
+  layer.setAttribute("aria-hidden", "true")
+  layer.dataset.leaving = ""
+  for (const node of [layer, ...layer.querySelectorAll<HTMLElement>("*")]) for (const name of ["data-notification-banner-layer", "data-notification-banner", "data-action"]) node.removeAttribute(name)
+  host.append(layer)
+  const gone = () => layer.remove(), movements = layer.getAnimations?.() ?? []
+  if (movements.length === 0) gone()
+  else void Promise.allSettled(movements.map(movement => movement.finished)).then(gone)
+  return gone
+}
+
 export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, hidden, compact, targets }: {
   readonly waiting: readonly InboxSnapshot[]
   readonly entries: readonly InboxEntry[]
@@ -215,6 +228,16 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
     recordBannerArrival(entry, soundedArrivals.current)
     if (audible) playNotificationChime()
   }, [hidden, entry, quiet, audible])
+  const standing = useRef<HTMLElement | null>(null), place = useRef<Element | null>(null), leaving = useRef<(() => void) | null>(null)
+  const shown = hidden || !entry || quiet ? null : entry.key
+  useLayoutEffect(() => {
+    const before = standing.current, host = place.current
+    standing.current = shown === null ? null : document.querySelector<HTMLElement>("[data-notification-banner-layer]")
+    place.current = standing.current?.parentElement ?? null
+    // What the lock screen covers is gone at once.
+    if (hidden) leaving.current?.()
+    else if (before && host?.isConnected && !before.isConnected) leaving.current = moveOut(before, host)
+  }, [hidden, shown])
   const openEntry = useCallback((item: InboxEntry) => openBannerTarget(item, targets), [targets])
   // Checked again as the banner draws: the queue catches up with a Do Not Disturb change one render later.
   if (hidden || !entry || quiet) return null

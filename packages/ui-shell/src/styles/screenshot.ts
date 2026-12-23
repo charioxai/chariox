@@ -96,7 +96,7 @@ export const screenshotStyles = `
 .kernel-browser-empty .kernel-browser-new-tab { width: calc(var(--px) * 56); height: calc(var(--px) * 56); margin: 0; font-size: var(--ui-text); }
 .kernel-browser-page-inputs, .kernel-browser-page-pointer { position: absolute; inset: 0; transform: var(--page-zoom, none); transform-origin: 0 0; }
 .kernel-browser-page-pointer { z-index: calc(var(--z-raised) + 3); pointer-events: none; }
-.kernel-browser-page-surface[data-page-zoom-moves] > :is(.kernel-browser-page-inputs, .kernel-browser-page-pointer) { transition: transform var(--desk-slide-duration) ease-out; }
+.kernel-browser-page-surface[data-page-zoom-moves] > :is(.kernel-browser-page-inputs, .kernel-browser-page-pointer) { transition: transform var(--move-duration, var(--desk-slide-duration)) ease-out; }
 .kernel-browser-agent-pointer { position: absolute; z-index: calc(var(--z-raised) + 3); display: flex; align-items: flex-start; gap: var(--density-pad-block); color: var(--terminal-prompt); pointer-events: none; transition: left calc(var(--ms) * 156) ease-out, top calc(var(--ms) * 156) ease-out, opacity var(--desk-slide-duration); }
 .kernel-browser-agent-pointer[data-color="green"] { color: var(--pane-ansi-green); }
 .kernel-browser-agent-pointer[data-color="blue"] { color: var(--pane-ansi-blue); }
