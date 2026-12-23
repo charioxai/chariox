@@ -14,7 +14,13 @@ const workflowView = "[data-room-panel='workflows'], [data-room-workflow]"
 /** What a window shows first, read from the machine. The data layer keeps the answer, so the window finds it there. */
 async function readFirst(feature: "vault" | "files", navigator: Navigator, data: DataStore, kernel: KernelId, phone: boolean): Promise<void> {
   const windows = await loadWindows()
-  if (feature === "vault") { await windows.accountRegistryFor(navigator).vaultForKernel(kernel).refresh(); return }
+  if (feature === "vault") {
+    const registry = windows.accountRegistryFor(navigator), vault = registry.vaultForKernel(kernel)
+    await vault.refresh()
+    // An open Vault shows its entries first (names and uses, never a value); a locked one shows the way to unlock it.
+    if (vault.state.get().locked === false) await registry.entriesForKernel(kernel).refresh()
+    return
+  }
   const files = windows.filesRegistryFor(navigator, data).forKernel(kernel)
   const home = await files.home()
   // A phone shows one folder, a desktop a column for each one above it too.

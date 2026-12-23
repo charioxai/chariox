@@ -9,6 +9,7 @@ import type { DataStore, KernelId, Navigator } from "@chariox/terminal-domain"
 
 import { readyWorkflowWorkbench } from "../use-room-desk-views.js"
 import { usePreparedWindowData } from "./prepare-window-data.js"
+import { accountRegistryFor } from "./program-windows.js"
 
 test("a pointer on the tile of the Vault or Files asks the machine once, before the press; other tiles ask nothing", async t => {
   const asked: string[] = []
@@ -68,4 +69,30 @@ test("the pointer near a Room's Workflows button fetches the Workflow view's cod
   over("workflows")
   for (let turn = 0; turn < 200 && readyWorkflowWorkbench() === null; turn++) await new Promise(done => setTimeout(done, 25))
   assert.ok(readyWorkflowWorkbench() !== null)
+})
+
+test("an open Vault has its entries before the first press, a locked one is asked for none", async t => {
+  const host = document.body.appendChild(document.createElement("div")), root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  function Shell({ navigator }: { readonly navigator: Navigator }) { usePreparedWindowData(navigator, {} as DataStore, "k-1" as KernelId, false); return null }
+  for (const unlocked of [true, false]) {
+    const asked: string[] = []
+    const navigator = {
+      kernels: { get: () => ({ byId: { "k-1": { link: { state: "ready", protocol: 9_999 } } } }), subscribe: () => () => {} },
+      watchKernelResource: () => () => {},
+      requestKernel: async (_kernel: KernelId, request: Record<string, unknown>) => {
+        const name = Object.keys(request)[0]!; asked.push(name)
+        if (name === "GetCredentialVaultStatus") return { CredentialVaultStatus: { status: { unlocked }, unlock: { default: { kind: "once" }, durations: [{ kind: "once" }] } } }
+        if (name === "ListCredentials") return { CredentialsListed: { credentials: [] } }
+        throw Error("no answer")
+      },
+    } as unknown as Navigator
+    await act(async () => root.render(<Shell key={String(unlocked)} navigator={navigator}/>))
+    const status = () => accountRegistryFor(navigator).vaultForKernel("k-1" as KernelId).state.get().locked
+    for (let turn = 0; turn < 200 && status() === null; turn++) await new Promise(done => setTimeout(done, 25))
+    await new Promise(done => setTimeout(done, 50))
+    assert.equal(status(), !unlocked)
+    assert.equal(accountRegistryFor(navigator).entriesForKernel("k-1" as KernelId).state.get().received, unlocked)
+    assert.equal(asked.includes("ListCredentials"), unlocked)
+  }
 })
