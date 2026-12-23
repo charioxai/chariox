@@ -2574,7 +2574,8 @@ export class KernelBrowserHost {
       }
       this.header.invalidate(tab.tab_id);
       this.restoredOpeners.delete(tab.tab_id);
-      if (navigated?.still_loading) return { ...this.observe(await this.reconcile(), null, scope), still_loading: true };
+      // Reading the pages waits for the same server: answer with what is known, later state reads bring the new document.
+      if (navigated?.still_loading) return { ...this.observe(this.tabState(), null, scope), still_loading: true };
       const stored = this.tabs.get(tab.tab_id);
       if (!stored || typeof navigated?.document_id !== 'string' || !navigated.document_id) return withLoadError(this.observe(await this.reconcile(), null, scope));
       // A redirect commits another address: read the committed target, fenced to this document.

@@ -1343,9 +1343,9 @@ test('MP-08/MP-10 an address typed while the home page commits during the page r
 // Chrome answers an address once its server did. A server slower than the request limit is still loading for the person.
 for (const agent of [false, true]) test(`an address whose server answers late is ${agent ? 'reported to an agent' : 'still loading for the person'}`, () => using(async ({ host, pages, connection, handlers }) => {
   const opened = await host.request({ op: 'open', url: 'about:blank' }), send = connection.send, target = host.tabs.get(opened.tab_id).target_id;
-  let slow = 'Page.navigate';
+  let slow = ['Page.navigate', 'Page.getFrameTree', 'Runtime.evaluate'];
   connection.send = async (method, params, session) => {
-    if (method === slow) throw new BrowserControllerError('browser_cdp_timeout', `browser CDP method ${method} timed out after 5000ms`);
+    if (slow.includes(method)) throw new BrowserControllerError('browser_cdp_timeout', `browser CDP method ${method} timed out after 5000ms`);
     return send(method, params, session);
   };
   const navigate = () => host.request({ op: 'navigate', tab_id: opened.tab_id, generation: opened.generation, url: 'https://slow.example/', ...(agent ? { focused_agent: true } : {}) });
@@ -1353,11 +1353,11 @@ for (const agent of [false, true]) test(`an address whose server answers late is
   const reply = await navigate();
   assert.equal(reply.still_loading, true);
   assert.equal(reply.tabs[0].tab_id, opened.tab_id);
+  slow = [];
   pages.set(target, { url: 'https://slow.example/', document_id: 'doc-slow' });
   for (const handler of [...handlers]) handler({ method: 'Page.frameNavigated', sessionId: `session-${target}`, params: { frame: { id: 'frame', url: 'https://slow.example/', loaderId: 'doc-slow' } } });
   assert.equal((await host.request({ op: 'state' })).tabs[0].url, 'https://slow.example/', 'the page appears by itself once its server answered');
   // Another request that timed out never reached the page: that stays a failure.
-  slow = null;
   host.browser.navigate = async () => { throw new BrowserControllerError('browser_cdp_timeout', 'browser CDP method Page.getFrameTree timed out after 5000ms'); };
   await assert.rejects(navigate(), { code: 'browser_cdp_timeout' });
 }, { realCdp: true }));
