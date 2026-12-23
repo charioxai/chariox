@@ -174,7 +174,9 @@ html[data-route-shell="terminal"] { line-height: normal; }
 @media (max-width: 680px) { .terminal-os [data-interaction-detail] .interaction-message { margin: 0; padding: calc(var(--density-gap) * 1.5); max-height: 28vh; } .terminal-os [data-interaction-detail] .work-editor-field { margin-bottom: 0; } }
 .terminal-os .work-editor-field select { width: 100%; height: calc(var(--density-row) + var(--density-gap)); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); padding: var(--density-pad-block) calc(var(--density-gap) * 3) var(--density-pad-block) var(--density-pad-inline); background: var(--panel); color: var(--ink); font: inherit; }
 .terminal-os .work-editor-field select:focus-visible { border-color: var(--accent); outline: calc(var(--density-pad-block) / 2) solid var(--accent); outline-offset: calc(var(--density-pad-block) / -4); }
-.terminal-os .passkey-popup-layer { z-index: calc(var(--z-toast) * 5 + var(--z-dropdown) + var(--z-sidebar)); inset: 0; }
+.terminal-os .passkey-popup-layer { z-index: calc(var(--z-toast) * 8 + var(--z-dropdown)); inset: 0; }
+.terminal-os .app-popup-body > [data-chunk-load-failed] { margin: 0; color: var(--ink); line-height: 1.45; }
+.terminal-os .app-popup-body > [data-action="reload-after-failed-chunk"] { justify-self: start; }
 .terminal-os .passkey-popup-meta { margin: 0 0 var(--density-gap); color: var(--muted); overflow-wrap: anywhere; }
 .terminal-os .app-install-hero { display: flex; align-items: center; gap: calc(var(--density-gap) * 1.5); margin: 0 0 calc(var(--density-gap) * 1.5); }
 .terminal-os .app-install-icon { width: calc(var(--px) * 40); height: calc(var(--px) * 40); border-radius: var(--density-radius); overflow: hidden; flex: none; display: grid; place-items: center; }

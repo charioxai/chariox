@@ -69,8 +69,10 @@ const LoadedPasskeyPopup = memo(function LoadedPasskeyPopup({ state, asking, ins
   const [dismissed, setDismissed] = useState<string | null>(null)
   useEffect(() => { if (popup.state() === "failed") void popup.load().catch(() => {}) }, [asking])
   if (chunk === "loading" || chunk === "failed" && dismissed === asking) return null
-  if (chunk === "failed") return <Overlay label="Approval" className="app-popup passkey-popup" layer="app-popup-layer passkey-popup-layer" dismissible={!install} onClose={install ? () => undefined : () => setDismissed(asking)}>
-    <ChunkLoadFailed message="This approval did not load." autoFocus />
+  if (chunk === "failed") return <Overlay label="Approval" className="app-popup passkey-popup short-sheet" layer="app-popup-layer passkey-popup-layer" dismissible={!install} onClose={install ? () => undefined : () => setDismissed(asking)}>
+    <div className="app-popup-body" data-passkey-chunk-failed>
+      <ChunkLoadFailed message="This approval did not load." autoFocus />
+    </div>
   </Overlay>
   return <chunk.PasskeyPopup state={state} machineName={machineName} />
 })

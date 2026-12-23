@@ -26,6 +26,13 @@ export const phoneWorkSheetStyles = `
     padding: env(safe-area-inset-top) max(0.625rem,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.625rem,env(safe-area-inset-left));
     transform: translateZ(0); contain: layout style paint;
   }
+  .terminal-os .shell-overlay.passkey-popup-layer[data-has-phone-sheet="true"],
+  .terminal-os .shell .shell-overlay.passkey-popup-layer > [data-phone-sheet] {
+    z-index: calc(var(--z-toast) * 8 + var(--z-dropdown) + var(--phone-sheet-level, 1));
+  }
+  .terminal-os .passkey-popup[data-phone-sheet] [data-action="reload-after-failed-chunk"] {
+    min-height: var(--touch-target); width: 100%; justify-self: stretch;
+  }
   /* Align short lists to the visible bottom, including above a raised keyboard. */
   .terminal-os .shell :is(.shell-overlay > :is(.short-sheet,.phone-machine-detail),.provider-menu[role=menu])[data-phone-sheet] {
     bottom: calc(100% - var(--phone-sheet-height, 100%) - var(--phone-sheet-top, 0px)) !important;
