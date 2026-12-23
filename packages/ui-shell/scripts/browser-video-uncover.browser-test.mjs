@@ -29,16 +29,17 @@ test('row 1448 after the new page is on the front canvas, the page copy is never
       const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
       const sink = new Layers.VideoSink(screen, () => {}, { direct: true, offscreen: true })
       sink.setup({ setCanvas() {}, setFront() {}, showFront() {} })
-      const name = element => element === sink.front ? 'front' : copy.contains(element) ? 'copy' : 'video'
+      const name = element => element === sink.front ? 'front' : copy.contains(element) ? 'copy' : element?.localName === 'canvas' ? 'video' : 'nothing'
       const through = element => { for (let e = element; e; e = e.parentElement) if (getComputedStyle(e).opacity === '0') return e !== screen; return false }
-      const top = () => name(document.elementsFromPoint(200, 150).find(element => !through(element)))
+      // The page copy takes no input once the video is shown (inert), and a hit test leaves such an element out: only what is drawn counts here.
+      const top = () => { const inert = copy.inert; copy.inert = false; const drawn = document.elementsFromPoint(200, 150).find(element => !through(element)); copy.inert = inert; return name(drawn) }
       const seen = [top()]
       if (order === 'front canvas first') sink.armFront()
       await frame(); seen.push(top())
       Layers.uncoverVideo(screen, copy)
       let gone = -1, left = -1
       for (let i = 0; i < 12; i++) { await frame(); seen.push(top()); if (gone < 0 && copy.style.opacity === '0') gone = i; if (left < 0 && sink.front.hidden) left = i }
-      sink.close(); screen.hidden = true; copy.style.opacity = ''
+      sink.close(); screen.hidden = true; copy.style.opacity = ''; copy.inert = false
       return { seen, gone, left }
     }, order)
     const after = seen.slice(1)
