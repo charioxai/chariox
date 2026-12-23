@@ -138,7 +138,7 @@ test("a tap on the microphone stops, and Talk again starts, with an answer at on
 
 test("the late answer to a tap never hides that the phone listens", async t => {
   const phone = await lockedPhone(t)
-  await phone.hears("heard", "What is the weather today?")
+  await phone.hears("answered", "What is the weather today?", undefined, "It is sunny.")
   const answers = phone.holdAnswers()
   await phone.click("[data-action='lock-talk-again']")
   await phone.hears("listening")
