@@ -3163,7 +3163,8 @@ fn locked_device_screen_answers_incoming_call_by_agent_with_default_instruction_
             words: "what is on today".into(),
             levels: vec![0, 40],
         };
-        let devices = rig.harness.runtime_state().device_services();
+        let state = rig.harness.runtime_state();
+        let devices = state.device_services();
         devices.show_talk(Some(talk.clone()));
         let mut another_screen = phone_screen.clone();
         another_screen.public_key_thumbprint = Some("another-screen".into());
