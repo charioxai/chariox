@@ -1075,8 +1075,20 @@ impl KernelRuntimeState {
             .await;
             // A02: a rejected submission must not leave a task that later
             // blocks on the owner for work that never started.
+            // One that a Stop cancelled during the start stays cancelled, and the sender reads why
+            // its start ended.
             if submission.is_err() && admitted {
-                self.owned.withdraw_agent_task(prepared.prompt.id())?;
+                let stopped = self
+                    .owned
+                    .durable_state_store
+                    .agent_task(prepared.prompt.id())?
+                    .is_some_and(|task| {
+                        task.state
+                            == crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+                    });
+                if !stopped {
+                    self.owned.withdraw_agent_task(prepared.prompt.id())?;
+                }
             }
             if submission.is_ok() {
                 self.reconcile_delegated_prompt(delegated_parent, &prepared);

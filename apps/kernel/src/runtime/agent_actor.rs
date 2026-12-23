@@ -364,12 +364,11 @@ impl AgentRuntime {
                 {
                     return Ok(response);
                 }
-                if let Some(response) = prompt_commands
+                // The prompt being started already has its task (Room agent tools): it is cancelled
+                // first, and the start ends with it.
+                let cancelled_task = prompt_commands
                     .cancel_parked_agent_task(&request, &agent_id)
-                    .await?
-                {
-                    return Ok(response);
-                }
+                    .await?;
                 if self
                     .store
                     .starting_run_id_without_active_prompt(&request.session_id, &agent_id)
@@ -390,10 +389,22 @@ impl AgentRuntime {
                         &self.agent_runtime_projection,
                         &session,
                     );
-                    return Ok(LocalDaemonResponse::NothingToStop {
-                        session_id: request.session_id,
-                        agent_id,
-                    });
+                    return Ok(
+                        cancelled_task.unwrap_or(LocalDaemonResponse::NothingToStop {
+                            session_id: request.session_id,
+                            agent_id,
+                        }),
+                    );
+                }
+                // The start went through meanwhile: a turn it made active still needs its Stop.
+                if let Some(response) = cancelled_task {
+                    if !self
+                        .store
+                        .state
+                        .agent_has_active_prompt(&request.session_id, &agent_id)?
+                    {
+                        return Ok(response);
+                    }
                 }
             }
         }

@@ -219,8 +219,20 @@ async fn row1514_a_stop_during_the_start_ends_the_run_and_its_prompt_never_runs(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn row_419_stop_command_during_provider_start_does_not_wait_behind_submit() {
+    stop_command_during_provider_start(false).await;
+}
+
+/// With Room agent tools the prompt being started already has its task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_stop_command_with_room_agent_tools_ends_the_start_and_its_task() {
+    stop_command_during_provider_start(true).await;
+}
+
+async fn stop_command_during_provider_start(room_agent_tools: bool) {
     let workspace = crate::test_support::TestWorktree::new("row-419-stop-during-start");
-    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = room_agent_tools;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(workspace.session_request().with_agent_defaults(
             crate::session::SessionAgentDefaults {
@@ -285,13 +297,15 @@ async fn row_419_stop_command_during_provider_start_does_not_wait_behind_submit(
             .await
             .expect("Stop must not wait behind the starting provider handshake")
             .expect("Stop during provider start must succeed");
-    assert!(
-        matches!(
-            stop_response,
-            crate::local::LocalDaemonResponse::NothingToStop { .. }
-        ),
-        "unexpected Stop response: {stop_response:?}"
-    );
+    let answered = match &stop_response {
+        crate::local::LocalDaemonResponse::NothingToStop { .. } => !room_agent_tools,
+        crate::local::LocalDaemonResponse::AgentTaskUpdated { task, .. } => {
+            room_agent_tools
+                && task.state == crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+        }
+        _ => false,
+    };
+    assert!(answered, "unexpected Stop response: {stop_response:?}");
 
     let submit_result = tokio::time::timeout(Duration::from_secs(2), submit)
         .await
@@ -327,6 +341,42 @@ async fn row_419_stop_command_during_provider_start_does_not_wait_behind_submit(
         .prompt_state_owner
         .active_prompt_for_agent(&snapshot, &agent_id)
         .is_none());
+}
+
+/// The cleanup of a failed start ends its run too: that is no Stop, and the sender reads the
+/// provider's own error once the cleanup is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_a_failed_start_tells_its_sender_the_provider_error() {
+    let room = Room::new(1);
+    let agent = room.agents[0].as_str();
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let submission = room.submit(agent, "provider fails", false);
+    until("the provider start is held", || hold.holding()).await;
+    let run_id = room
+        .runtime
+        .starting_run_id_without_active_prompt(&room.session, agent)
+        .expect("the held start is Starting");
+    let _failure = crate::provider::ProviderLifecycleFailureInjection::install(
+        &run_id,
+        crate::provider::ProviderLifecycleFailureStage::Bind,
+    );
+    hold.release();
+
+    let refused = tokio::time::timeout(PROMPT_ANSWER, submission)
+        .await
+        .expect("a failed start must answer its sender")
+        .unwrap()
+        .map(|submission| submission.outcome);
+    assert!(
+        matches!(
+            &refused,
+            Err(DaemonError::ProviderProtocol { operation, .. })
+                if *operation == "injected_provider_restart_binding"
+        ),
+        "the sender must read the provider's error: {refused:?}"
+    );
+    assert_eq!(room.run_states(agent), [ProviderRunState::Ended]);
+    assert_eq!(room.active(agent), None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

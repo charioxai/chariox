@@ -602,12 +602,15 @@ impl KernelRuntimeState {
             let binding = tokio::task::spawn_blocking(handshake)
                 .await
                 .unwrap_or_else(|error| Err(handshake_failed(error)));
-            let run_id = started.provider_run_id().to_string();
-            let result = state
+            // The handshake has answered: from here the caller gets this task's own result. The
+            // cleanup of a failed start ends the run, which must not read as a Stop.
+            state
+                .owned
+                .provider_store
+                .clear_start_cancellation(started.provider_run_id());
+            state
                 .with_app_side_effect(|app| app.finish_prompt_provider_run(started, binding))
-                .await;
-            state.owned.provider_store.clear_start_cancellation(&run_id);
-            result
+                .await
         });
         tokio::select! {
             result = handle => result.unwrap_or_else(|error| Err(handshake_failed(error))),
@@ -631,12 +634,21 @@ impl KernelRuntimeState {
         if run.state() != crate::provider::ProviderRunState::Starting {
             return None;
         }
-        let session = self.owned.session_store.get_session(session_id).ok()?;
-        self.owned
+        let has_active_prompt = self.agent_has_active_prompt(session_id, agent_id).ok()?;
+        (!has_active_prompt).then(|| run.id().to_string())
+    }
+
+    pub(crate) fn agent_has_active_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let session = self.owned.session_store.get_session(session_id)?;
+        Ok(self
+            .owned
             .prompt_state_owner
             .active_prompt_for_agent(&session, agent_id)
-            .is_none()
-            .then(|| run.id().to_string())
+            .is_some())
     }
 
     /// Ends the observed `Starting` run for Stop only if, under the app lock at the mutation
