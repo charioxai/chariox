@@ -81,6 +81,38 @@ The existing person Inbox notice carries optional `action: {kind: "provider_sign
 
 Run builds/tests through cargo-slot.sh. Run drill kernels, relay and Chrome on buildfarm machines, with isolated CHARIOX_HOME. A synthetic public-router/encrypted-relay regression proves transaction behavior; it does not replace real provider rotation or the web cells above.
 
+## Test kernels on a validation stack
+
+A validation stack signs people and kernels in under its own identity. Its
+kernels therefore have a different owner than your own, and account copy
+between the two is refused in both directions: your login is not offered
+there, and sending it there answers `provider_account_copy_unauthorized`.
+This is the intended rule and no setting changes it. Give the stack a login
+of its own and copy that one.
+
+1. Sign in to the stack with its test identity and enroll two kernels there,
+   each with its own `CHARIOX_HOME`: one keeps the login, the other is the
+   disposable test kernel. Both must be online on the stack's relay.
+2. Create and unlock the Vault on both. On the first kernel sign in to the
+   provider account set aside for tests through the provider's official
+   sign-in. For Claude that is `/provider setup-token claude default --run`:
+   only this login lives in the Vault, which a copy needs. A run that does
+   not test the provider itself uses a made-up login or a stand-in model.
+3. On the test kernel choose **Copy login to this machine** for the first
+   kernel and that profile. The list shows this one login. Keep the profile
+   ID from the receipt.
+4. Create a Room on the test kernel, select that profile ID and complete one
+   short turn.
+5. Remove the copy, retire the test kernel's enrollment, stop it and delete
+   its `CHARIOX_HOME`. The first kernel stays signed in for the next run.
+
+No login of a person's own account belongs on a validation stack, and no
+token file is passed to a test kernel instead of the copy.
+
+Focused checks, with made-up logins and a real encrypted relay:
+`row1280_account_copy_stays_within_a_test_site_in_another_realm` and
+`row1280_account_copy_stays_within_a_test_site_in_the_same_realm`.
+
 ## Same-host benchmark and drill kernels
 
 Use an independently enrolled kernel in the source's Cloud realm. A fresh

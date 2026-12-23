@@ -17,6 +17,8 @@ mod antigravity;
 mod codex;
 #[path = "account_copy_opencode.rs"]
 mod opencode;
+#[path = "account_copy_test_site.rs"]
+mod test_site;
 
 struct Environment(Vec<(&'static str, Option<std::ffi::OsString>)>);
 impl Drop for Environment {
