@@ -22,7 +22,7 @@
   "docker/browser-controller-upload-staging.mjs": "60b3424157903cf61ed447c35095c0b399ef4eb367405e197142ac5b31701cf2",
   "docker/tint2rc": "e3d74c6480c9746d0b6238de32559dbb90e46e767ba5d84db690efb78a0f8812",
   "chromium-seccomp.json": "9bca667a1e5f4ff084f2784f37d38d69bee86f1a305ec9dc30d3e1c61b5125b5",
-  "restore-script": "9364299c68d6bc1fae7ff9e7edeb6739f3b268ec8a1ceab0fa50282016964478",
+  "restore-script": "8c31703ba66964b61af5744b29cc15555d6daf470539588f27f31b2dfd4dbc0e",
   "docker/browser-controller-capture.mjs": "322740af631bf69bade92f2b51e47a1c28e3d1a1fd306de83a949bea3fc75689",
   "docker/browser-controller-cursor.mjs": "2324b05c9aed630471aef29039ed6047a4e92244d6b4ef29fe8c106a59397d96",
   "docker/browser-controller-notes.mjs": "eb90d007c971443f307c0dea088b79110be472a6f7765e3a10019bc00e771e98",

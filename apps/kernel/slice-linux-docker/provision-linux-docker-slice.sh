@@ -274,10 +274,10 @@ run_guarded_command() {
       command="$(type -P docker)" || return 127
     fi
   fi
-  if [[ -n "$SLICE_INSIDE_GUARDED_STEP" ]]; then
+  if [[ -n "${SLICE_INSIDE_GUARDED_STEP:-}" ]]; then
     # The guard of the whole step owns this command and counts its limit from this line.
-    "$command" "$@" || return
-    printf 'done\n'
+    printf '%s\n' "${!#}"
+    "$command" "$@"
   elif [[ "$mode" == run ]]; then
     python3 "$SCRIPT_DIR/slice-command-guard.py" run "$seconds" -- "$command" "$@"
   else
@@ -553,14 +553,14 @@ refresh_slice_support_files() {
     fi
   ' || fail "could not prepare desktop services in the existing slice image"
   # About 200 copies under one guard: a guard for each reads every process of the machine each time.
-  local status=0
-  CHARIOX_SLICE_NAME="$SLICE_NAME" CHARIOX_SLICE_VIEWER_BACKEND="$SLICE_VIEWER_BACKEND" \
+  local status=0 last_file
+  last_file="$(CHARIOX_SLICE_NAME="$SLICE_NAME" CHARIOX_SLICE_VIEWER_BACKEND="$SLICE_VIEWER_BACKEND" \
     python3 "$SCRIPT_DIR/slice-command-guard.py" progress 30 -- "$BASH" -p "${BASH_SOURCE[0]}" copy-support-files \
-    > /dev/null || status=$?
+    | tail -n 1)" || status=$?
   case "$status" in
     0) ;;
     1) exit 1 ;; # The step named what failed.
-    *) fail "failed to refresh required slice support overlays (status $status)" ;;
+    *) fail "failed to refresh required slice support overlays (status $status) at ${last_file#*:}" ;;
   esac
 }
 

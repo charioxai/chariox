@@ -119,6 +119,13 @@ test("recovery fails closed on representative required overlay errors before sta
       assert.equal(await runtimeStarted(root), false, "runtime startup must follow successful overlay refresh");
     });
 
+    await t.test("a copy step that is ended names the copy it stopped at", async () => {
+      const result = await recover(root, { endStepAtCopy: "chariox-slice-fixture:/opt/chariox-slice/start-runtime.sh" });
+      assert.notEqual(result.status, 0, result.stdout + result.stderr);
+      assert.match(result.stderr, /support overlays \(status \d+\) at \/opt\/chariox-slice\/start-runtime\.sh/);
+      assert.equal(await runtimeStarted(root), false);
+    });
+
     await t.test("browser import directory failure", async () => {
       const result = await recover(root, { failImportDirectory: true });
       assert.notEqual(result.status, 0, result.stdout + result.stderr);
@@ -200,6 +207,7 @@ async function recover(root, options = {}) {
       CHARIOX_TEST_DOCKER_LOG: log,
       CHARIOX_TEST_RUNTIME_STARTED: started,
       CHARIOX_TEST_FAIL_COPY_DESTINATION: options.failCopyDestination ?? "",
+      CHARIOX_TEST_END_STEP_AT_COPY: options.endStepAtCopy ?? "",
       CHARIOX_TEST_FAIL_IMPORT_DIRECTORY: options.failImportDirectory ? "1" : "0",
       CHARIOX_TEST_FAIL_REQUIRED_CHMOD: options.failRequiredChmod ? "1" : "0",
       CHARIOX_TEST_BROWSER_DISPOSITION: options.browserDisposition ?? "clear",
@@ -259,6 +267,7 @@ if [[ "\${1:-}" == inspect ]]; then
 fi
 if [[ "\${1:-}" == cp ]]; then
   target="\${@: -1}"
+  if [ "\${!#}" = "\${CHARIOX_TEST_END_STEP_AT_COPY:-}" ]; then kill -KILL "$PPID"; exit 1; fi
   IFS='|' read -ra rejected <<< "\${CHARIOX_TEST_FAIL_COPY_DESTINATION:-}"
   for destination in "\${rejected[@]}"; do
     if [[ "$target" == "$destination" ]]; then
