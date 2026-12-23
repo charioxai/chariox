@@ -339,6 +339,12 @@ impl SkillDispatchService {
         // this worker back while the native hook holds its app mutation lane.
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|_| failure("skill delivery runtime unavailable"))?;
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            // The answer arrives over this runtime, so its thread goes on with other work.
+            return tokio::task::block_in_place(|| {
+                handle.block_on(self.request_home_skill_tool(&context, tool_name, arguments))
+            });
+        }
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
