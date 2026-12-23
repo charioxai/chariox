@@ -51,6 +51,8 @@ export async function startNativeReadback(capture,config){
     else if(/^MD-DISPLAY: native rejected (stale_document|epoch|region_revision|serial_skipped|shift_hold) \d+$/.test(line)){
      const [,reason,count]=line.match(/rejected (\w+) (\d+)$/);capture.timing?.event?.('native_rejected',{reason:['stale_document','epoch','region_revision','serial_skipped','shift_hold'].indexOf(reason),count:Number(count),worker:child.pid});
     }
+    // Row 1363: whether the X server writes a film's pictures into the screen's memory, or why the worker copies them.
+    else if(/^MD-DISPLAY: film (written_once|copied (library_missing|x_server_too_old|memory_not_passed|x_server_refused))$/.test(line))capture.timing?.(line.replace('MD-DISPLAY: film ','film_').replace(' ','_'),performance.timeOrigin+performance.now());
     else if(/^MD-DISPLAY: native geometry requested \d+x\d+ owned (none|\d+x\d+(,\d+x\d+){0,7})$/.test(line))capture.timing?.(line.replace('MD-DISPLAY: native geometry ','native_geometry '),performance.timeOrigin+performance.now());
    }});
    const raster=new NativeRaster();

@@ -665,24 +665,24 @@ int cx_capture_read_fast(struct Capture *c, uint8_t *out, int *bounds) {
     return 1;
 }
 
-/* One line a film: which way its pictures take. */
-static int film_copied(const char *why) {fprintf(stderr,"MD-DISPLAY: film pictures are copied: %s\n",why);return 0;}
+/* One line a film: which way its pictures take. Node knows these words and writes them to the timing log. */
+static int film_copied(const char *why) {fprintf(stderr,"MD-DISPLAY: film copied %s\n",why);return 0;}
 /* Row 1363: the Browser's screen writes a film's picture straight into the memory `fd` that the phone's screen program
  * shows, mapped here at `pool`. 0: this X server or its libraries cannot, and the caller copies as before. */
 int cx_capture_film_attach(struct Capture *c,int fd,uint8_t *pool) {
     int major=0,minor=0;Bool pixmaps;
     cx_capture_film_detach(c);
     pthread_once(&film_once,film_load);
-    if(!film_x.attach)return film_copied("libX11-xcb.so.1 or libxcb-shm.so.0 is missing");
-    if(!film_x.version(c->display,&major,&minor,&pixmaps)||major<1||(major==1&&minor<2))return film_copied("the X server is too old");
+    if(!film_x.attach)return film_copied("library_missing");
+    if(!film_x.version(c->display,&major,&minor,&pixmaps)||major<1||(major==1&&minor<2))return film_copied("x_server_too_old");
     void *connection=film_x.connection(c->display);
     int own=fcntl(fd,F_DUPFD_CLOEXEC,3); /* the request closes the file it sends */
-    if(!connection||own<0){if(own>=0)close(own);return film_copied("the memory cannot be passed on");}
+    if(!connection||own<0){if(own>=0)close(own);return film_copied("memory_not_passed");}
     uint32_t segment=film_x.id(connection);
     void *error=film_x.check(connection,film_x.attach(connection,segment,own,0));
-    if(error||segment==UINT32_MAX){free(error);return film_copied("the X server refused the memory");}
+    if(error||segment==UINT32_MAX){free(error);return film_copied("x_server_refused");}
     c->film.shmseg=segment;c->film.shmid=-1;c->film.shmaddr=(char*)pool;
-    fprintf(stderr,"MD-DISPLAY: film pictures are written once, by the X server\n");
+    fprintf(stderr,"MD-DISPLAY: film written_once\n");
     return 1;
 }
 /* One readback into `out` inside the film's memory: the X server's own write is the only copy. `last` is the film's

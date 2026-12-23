@@ -24,7 +24,6 @@ test('Row 1363 the X server writes a film picture straight into the shown memory
   assert.equal(run.status,0,run.stderr||run.error?.message);
   assert.match(run.stdout,/Row 1363 film picture in one copy PASS/);
   // The worker says once a film which way its pictures take, so a measurement shows it.
-  assert.deepEqual(run.stderr.match(/film pictures .*/g),['once','once','copied','once'].map(way=>way==='once'?
-   'film pictures are written once, by the X server':'film pictures are copied: the memory cannot be passed on'));
+  assert.deepEqual(run.stderr.match(/film .*/g),['film written_once','film written_once','film copied memory_not_passed','film written_once']);
  }finally{await display.close();await rm(root,{recursive:true,force:true})}
 });
