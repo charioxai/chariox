@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -48,7 +47,6 @@ const MICROPHONE: Lines = Lines {
 const LONGEST: usize = 10 * SAMPLE_RATE;
 /// Less than this says nothing about a voice.
 const SHORTEST: usize = SAMPLE_RATE / 2;
-const RELEASE_AFTER: Duration = Duration::from_secs(300);
 
 /// 3D-Speaker CAM++ (Apache-2.0), as published for sherpa-onnx.
 fn model_spec() -> FileSpec {
@@ -99,6 +97,7 @@ pub struct OwnerVoice {
     /// Recording and deleting never overlap, so a print cannot come back after its deletion.
     writing: Mutex<()>,
     uses: AtomicU64,
+    rest: crate::speech_rest::ModelRest,
 }
 
 impl OwnerVoice {
@@ -127,7 +126,13 @@ impl OwnerVoice {
             model_file,
             writing: Mutex::new(()),
             uses: AtomicU64::new(0),
+            rest: Default::default(),
         })
+    }
+
+    /// How long the model stays loaded.
+    pub(crate) fn rest(&self) -> &crate::speech_rest::ModelRest {
+        &self.rest
     }
 
     fn model_path(&self) -> PathBuf {
@@ -353,8 +358,8 @@ impl OwnerVoice {
         let latest = self.uses.load(Ordering::SeqCst);
         let voice = Arc::clone(self);
         tokio::spawn(async move {
-            tokio::time::sleep(RELEASE_AFTER).await;
-            if voice.uses.load(Ordering::SeqCst) == latest {
+            let unused = || voice.uses.load(Ordering::SeqCst) == latest;
+            if voice.rest.is_over(unused).await {
                 let _ = tokio::task::spawn_blocking(move || voice.model.release()).await;
             }
         });

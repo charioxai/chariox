@@ -147,6 +147,20 @@ impl DeviceServices {
         None
     }
 
+    pub(crate) fn note_battery_low(&self, _low: bool) {}
+
+    /// There is no lock screen to talk to, and no reading of the battery or the heat.
+    pub(crate) fn speech_rest(&self, on_call: bool) -> crate::speech_rest::Rest {
+        crate::speech_rest::Machine {
+            talks_while_locked: false,
+            in_use: on_call,
+            memory_short: crate::speech_rest::memory_is_short(),
+            battery_low: false,
+            hottest_celsius: None,
+        }
+        .rest()
+    }
+
     pub(crate) fn talk(&self) -> Option<crate::local::LockTalk> {
         None
     }

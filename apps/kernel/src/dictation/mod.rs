@@ -47,7 +47,8 @@ pub(crate) fn phone_runtime() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-const RELEASE_MODEL_AFTER: Duration = Duration::from_secs(300);
+/// How long live words pause on a machine that is too slow for them.
+const PARTIALS_PAUSE: Duration = Duration::from_secs(300);
 const MIN_SPEECH_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3 / 10;
 const PARTIAL_SLOW_THRESHOLD: Duration = Duration::from_millis(2500);
 const SHORT_PARTIAL_AUDIO_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3;
@@ -112,6 +113,7 @@ pub struct DictationService {
     transcribing: Arc<tokio::sync::Semaphore>,
     /// Changes whenever the model is touched, so only the newest idle timer releases it.
     model_use: Arc<AtomicU64>,
+    rest: Arc<crate::speech_rest::ModelRest>,
 }
 
 fn refuse(code: &str, message: &str, retryable: bool) -> DaemonError {
@@ -164,6 +166,7 @@ impl DictationService {
             }),
             transcribing: Arc::new(tokio::sync::Semaphore::new(1)),
             model_use: Arc::new(AtomicU64::new(0)),
+            rest: Arc::default(),
         })
     }
 
@@ -317,6 +320,11 @@ impl DictationService {
 
     pub(crate) fn model_path(&self) -> PathBuf {
         self.spec.path(&self.dir)
+    }
+
+    /// How long the model stays loaded.
+    pub(crate) fn rest(&self) -> &crate::speech_rest::ModelRest {
+        &self.rest
     }
 
     pub(crate) fn uses_parakeet(&self) -> bool {
@@ -1026,7 +1034,7 @@ impl DictationService {
             provider == DictationProvider::Local && elapsed >= inner.partial_slow_threshold;
         // Only a slow warm decode trips the host-wide breaker; a cold load pauses only this upload.
         if is_slow && was_loaded && window_bytes <= SHORT_PARTIAL_AUDIO_BYTES {
-            inner.partials_slow_until = Some(std::time::Instant::now() + RELEASE_MODEL_AFTER);
+            inner.partials_slow_until = Some(std::time::Instant::now() + PARTIALS_PAUSE);
         }
         if inner
             .uploads
@@ -1143,9 +1151,10 @@ impl DictationService {
         let latest = self.model_use.fetch_add(1, Ordering::SeqCst) + 1;
         let engine = self.engine.clone();
         let model_use = self.model_use.clone();
+        let rest = Arc::clone(&self.rest);
         tokio::spawn(async move {
-            tokio::time::sleep(RELEASE_MODEL_AFTER).await;
-            if model_use.load(Ordering::SeqCst) == latest {
+            let unused = || model_use.load(Ordering::SeqCst) == latest;
+            if rest.is_over(unused).await {
                 engine.release();
             }
         });

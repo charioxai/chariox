@@ -318,6 +318,7 @@ pub struct DeviceServices {
     camera: std::sync::Arc<camera::CameraController>,
     location: location::Controller,
     panels: Panels,
+    battery_low: std::sync::atomic::AtomicBool,
     radio_lock: tokio::sync::Mutex<()>,
     notification_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -365,6 +366,7 @@ impl DeviceServices {
             buses: Arc::new(BusPool::default()),
             location: location::Controller::default(),
             panels: Panels::new(),
+            battery_low: Default::default(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
@@ -392,6 +394,7 @@ impl DeviceServices {
             buses: Arc::new(BusPool::default()),
             location: location::Controller::default(),
             panels: Panels::new(),
+            battery_low: Default::default(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
             test_contacts: std::sync::Mutex::new(None),
@@ -422,6 +425,7 @@ impl DeviceServices {
             buses: Arc::new(BusPool::default()),
             location: location::Controller::default(),
             panels: Panels::new(),
+            battery_low: Default::default(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
             test_contacts: std::sync::Mutex::new(None),
@@ -779,6 +783,35 @@ impl DeviceServices {
 
     pub(crate) fn talks_while_locked(&self) -> bool {
         self.lock.talks_while_locked()
+    }
+
+    /// The machine warned that its battery is low, or that this is over.
+    pub(crate) fn note_battery_low(&self, low: bool) {
+        self.battery_low
+            .store(low, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether models for speech may stay loaded. `on_call`: somebody talks in a call.
+    pub(crate) fn speech_rest(&self, on_call: bool) -> crate::speech_rest::Rest {
+        let talks_while_locked = self.talks_while_locked();
+        if !talks_while_locked {
+            return crate::speech_rest::Rest::Soon;
+        }
+        use crate::local::LockTalkState::*;
+        let talks_now = self.talk().is_some_and(|talk| {
+            matches!(
+                talk.state,
+                Listening | Understanding | Heard | Thinking | Answering
+            )
+        });
+        crate::speech_rest::Machine {
+            talks_while_locked,
+            in_use: on_call || talks_now,
+            memory_short: crate::speech_rest::memory_is_short(),
+            battery_low: self.battery_low.load(std::sync::atomic::Ordering::SeqCst),
+            hottest_celsius: camera_thermal::hottest_celsius(),
+        }
+        .rest()
     }
 
     pub(crate) fn is_pin_configured(&self) -> bool {

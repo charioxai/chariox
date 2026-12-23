@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::KernelRuntimeState;
-use crate::device::{DeviceEvent, DeviceSignal};
+use crate::device::{DeviceCondition, DeviceEvent, DeviceSignal};
 use crate::durable_state::workflow_notifications::{
     error, NotificationOperation, NotificationOutcome, SourceAdmission,
 };
@@ -148,6 +148,9 @@ impl KernelRuntimeState {
                     .map(drop)
             }
             DeviceSignal::Condition { condition, holds } => {
+                if condition == DeviceCondition::BatteryLow {
+                    self.device_services().note_battery_low(holds);
+                }
                 self.reconcile_device_notice(condition, holds)
             }
         }

@@ -41,8 +41,6 @@ pub const VOICE_MAX_CHUNK_BYTES: usize = 128 * 1024;
 pub const VOICE_UTTERANCE_TTL: Duration = Duration::from_secs(120);
 /// Maximum concurrent buffered utterances held by the kernel across all owners.
 pub const VOICE_MAX_CONCURRENT_UTTERANCES: usize = 4;
-/// Idle duration after which local engine resources are released.
-pub const RELEASE_MODEL_AFTER: Duration = Duration::from_secs(300);
 /// Maximum character count accepted when `raw` bypasses spoken-text summarization.
 pub const MAX_RAW_SPEAK_CHARS: usize = 4_096;
 
@@ -299,6 +297,7 @@ pub struct VoiceService {
     inner: Mutex<Inner>,
     synthesizing: tokio::sync::Semaphore,
     model_use: Arc<AtomicU64>,
+    rest: Arc<crate::speech_rest::ModelRest>,
     app_bindings: Arc<crate::voice_capabilities::AppVoiceBindings>,
     replies: replies::ReplyListeners,
 }
@@ -346,6 +345,7 @@ impl VoiceService {
             }),
             synthesizing: tokio::sync::Semaphore::new(1),
             model_use: Arc::new(AtomicU64::new(0)),
+            rest: Arc::default(),
             app_bindings,
             replies: replies::ReplyListeners::default(),
         })
@@ -366,6 +366,11 @@ impl VoiceService {
             self.status_without_vault(owner).model,
             VoiceModelState::Ready
         )
+    }
+
+    /// How long the local voice stays loaded.
+    pub(crate) fn rest(&self) -> &crate::speech_rest::ModelRest {
+        &self.rest
     }
 
     /// Where this kernel keeps its voices and voice settings.
@@ -943,9 +948,10 @@ impl VoiceService {
         let latest = self.model_use.fetch_add(1, Ordering::SeqCst) + 1;
         let engine = self.engine.clone();
         let model_use = self.model_use.clone();
+        let rest = Arc::clone(&self.rest);
         tokio::spawn(async move {
-            tokio::time::sleep(RELEASE_MODEL_AFTER).await;
-            if model_use.load(Ordering::SeqCst) == latest {
+            let unused = || model_use.load(Ordering::SeqCst) == latest;
+            if rest.is_over(unused).await {
                 // Stopping the voice waits for its process, so it never holds up other work.
                 let _ = tokio::task::spawn_blocking(move || engine.release()).await;
             }

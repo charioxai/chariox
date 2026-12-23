@@ -1,5 +1,4 @@
 //! Row 1409: listens after a double press of the phone's power key and shows what it hears on the lock screen.
-#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 use std::sync::Arc;
 
 use super::KernelRuntimeState;
@@ -138,6 +137,7 @@ impl KernelRuntimeState {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(super) async fn run_press_to_talk(&self) {
         let device = self.device_services();
+        self.keep_speech_loaded();
         let mut presses = device.subscribe_talk_press();
         loop {
             let pressed = *presses.borrow_and_update();
@@ -158,6 +158,21 @@ impl KernelRuntimeState {
             if presses.changed().await.is_err() {
                 return;
             }
+        }
+    }
+
+    /// Loading takes longer than the question. Who talks to the locked phone finds the models loaded for longer.
+    fn keep_speech_loaded(&self) {
+        let owned = &self.owned;
+        let rule = || {
+            // The calls own the models that ask.
+            let (device, calls) = (Arc::clone(&owned.device), Arc::downgrade(&owned.calls));
+            move || device.speech_rest(calls.upgrade().is_some_and(|calls| calls.call_open()))
+        };
+        owned.dictation.rest().follow(rule());
+        owned.voice.rest().follow(rule());
+        if let Some(voice) = owned.calls.owner_voice() {
+            voice.rest().follow(rule());
         }
     }
 
@@ -493,5 +508,7 @@ impl KernelRuntimeState {
     }
 
     #[cfg(not(all(target_os = "linux", not(chariox_device_unsupported))))]
-    pub(super) async fn run_press_to_talk(&self) {}
+    pub(super) async fn run_press_to_talk(&self) {
+        self.keep_speech_loaded();
+    }
 }

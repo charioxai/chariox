@@ -667,7 +667,7 @@ async fn the_model_is_released_after_five_idle_minutes_even_when_transcription_f
         .err()
         .unwrap();
     assert_eq!(code(error), "dictation_transcription_failed");
-    tokio::time::sleep(RELEASE_MODEL_AFTER - Duration::from_secs(1)).await;
+    tokio::time::sleep(crate::speech_rest::SOON - Duration::from_secs(1)).await;
     assert_eq!(engine.released.load(Ordering::SeqCst), 0, "not yet idle");
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(engine.released.load(Ordering::SeqCst), 1);

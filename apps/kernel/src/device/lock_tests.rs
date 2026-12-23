@@ -1874,6 +1874,38 @@ async fn row_1409_talking_while_locked_is_off_until_the_person_says_yes() {
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test]
+async fn row_1409_speech_models_stay_longer_only_for_who_talks_to_the_locked_phone() {
+    use crate::local::{LockTalk, LockTalkState};
+    use crate::speech_rest::Rest;
+    let temp = TestTempDir::new("device-speech-rest");
+    let device = DeviceServices::new(DeviceEnvironment::without_buses(temp.path()));
+    device.note_battery_low(true);
+    assert_eq!(device.speech_rest(true), Rest::Soon, "not turned on");
+    device
+        .lock
+        .run_command(LockCommand::SetTalkWhileLocked { on: true }, None, async {
+            false
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        device.speech_rest(false),
+        Rest::AtOnce,
+        "the battery is low"
+    );
+    assert_eq!(device.speech_rest(true), Rest::InUse, "a call");
+    for (state, rest) in [
+        (LockTalkState::Listening, Rest::InUse),
+        (LockTalkState::Answering, Rest::InUse),
+        (LockTalkState::Answered, Rest::AtOnce),
+    ] {
+        device.show_talk(Some(LockTalk::new(state)));
+        assert_eq!(device.speech_rest(false), rest, "{state:?}");
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
 async fn row_1409_a_tap_makes_the_phone_listen_and_a_tap_or_a_dark_screen_ends_it() {
     let temp = TestTempDir::new("device-lock-talk-tap");
     let phone = KioskPhone::start(temp.path(), 60).await;
