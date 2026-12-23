@@ -70,6 +70,35 @@ test("search: a workflow step's answer shows what the agent wrote, with and with
   }
 })
 
+test("search: a code block in a step's answer does not end it, and its closing fence can be missing", () => {
+  const block = JSON.stringify({ summary: "Done.", output: { message: "Run this in the harbour:\n```sh\nls \"a}b\"\n```\nthen stop" } })
+  for (const content of ["```json\n" + block + "\n```", "```json\n" + block, "First.\n```json\n" + block + "\n```\nLast words."]) {
+    assert.deepEqual(linesFor("provider_output", content, "harbour"), ["Run this in the harbour:"])
+    assert.deepEqual(linesFor("provider_output", content, "then stop"), ["then stop"])
+    assert.deepEqual(linesFor("provider_output", content, "output"), [])
+  }
+  assert.deepEqual(linesFor("provider_output", "```json\n" + block + "\n```\nLast words.", "last"), ["Last words."])
+  const broken = '```json\n{"summary":"the harbour'
+  assert.deepEqual(linesFor("provider_output", broken, "harbour"), ['{"summary":"the harbour'], "an answer cut off is shown as it came")
+})
+
+test("search: a message with fields reads the same in the answer and in the hand-over", () => {
+  const message = { verdict: "sunny in the harbour", files: ["a.ts"] }
+  const passedOn = JSON.stringify([{ id: "01a2", handoff_payload: JSON.stringify({ invocation_prompt: "Look.", completion: { summary: "Looked.", output: { message: JSON.stringify(message), artifacts: [{ id: "image:map.png", kind: "image", path: "/tmp/map.png", display_name: "map.png" }] } } }) }])
+  for (const [kind, content] of [["provider_output", JSON.stringify({ summary: "Looked.", output: { message } })], ["user_prompt", passedOn]] as const) {
+    assert.deepEqual(linesFor(kind, content, "harbour"), ["sunny in the harbour"])
+    for (const data of ["verdict", "map.png", "image"]) assert.deepEqual(linesFor(kind, content, data), [], `${data} is nobody's word`)
+  }
+})
+
+test("search: an answer that goes to several next steps shows its words, not where they go", () => {
+  const routes = [{ edge_id: "edge-harbour", to_node_id: "node-harbour", summary: "To the boat.", output: { message: "Sail at noon." } }]
+  for (const content of [JSON.stringify({ workflow_handoffs: routes }), JSON.stringify({ summary: "Sorted.", output: { message: { workflow_handoffs: routes } } })]) {
+    assert.deepEqual(linesFor("provider_output", content, "noon"), ["Sail at noon."])
+    assert.deepEqual(linesFor("provider_output", content, "harbour"), [])
+  }
+})
+
 test("search: data a person or an agent wrote themselves is shown as written", () => {
   assert.deepEqual(linesFor("user_prompt", '{"port":8080,"name":"harbour"}', "harbour"), ['{"port":8080,"name":"harbour"}'])
   assert.deepEqual(linesFor("user_prompt", "[harbour] is not data", "harbour"), ["[harbour] is not data"])

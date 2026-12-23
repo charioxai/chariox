@@ -20,19 +20,59 @@ const pageSize = 500
 const conversationKinds = new Set(["user_prompt", "prompt_input", "provider_output"])
 
 const parsed = (value: string): unknown => { try { return JSON.parse(value) } catch { return null } }
-const wordsIn = (value: unknown): readonly string[] =>
-  typeof value === "string" ? [value] : Array.isArray(value) ? value.flatMap(wordsIn) : isRecord(value) ? Object.values(value).flatMap(wordsIn) : []
-/** What an agent answered at the end of a workflow step: its summary and what it hands on. */
-const stepAnswer = (value: unknown): readonly string[] | null =>
-  isRecord(value) && typeof value.summary === "string" && "output" in value ? [value.summary, ...wordsIn(value.output)] : null
+/** What a routed answer names its next steps by. */
+const routes = new Set(["edge_id", "to_node_id"])
+/** The texts of a message. A message with fields reaches the next step as JSON in a text. */
+const wordsIn = (value: unknown): readonly string[] => {
+  if (typeof value === "string") {
+    const fields = /^\s*[[{]/.test(value) ? parsed(value) : null
+    return fields !== null && typeof fields === "object" ? wordsIn(fields) : [value]
+  }
+  if (Array.isArray(value)) return value.flatMap(wordsIn)
+  return isRecord(value) ? Object.entries(value).flatMap(([name, each]) => routes.has(name) ? [] : wordsIn(each)) : []
+}
+/** What an agent answered at the end of a workflow step: its summary and the message it hands on, or one for each next step. */
+const stepAnswer = (value: unknown): readonly string[] | null => {
+  if (!isRecord(value)) return null
+  const routed = Array.isArray(value.workflow_handoffs) && value.workflow_handoffs.length > 0 ? value.workflow_handoffs : null, summary = typeof value.summary === "string" ? [value.summary] : []
+  if (!routed && (summary.length === 0 || !("output" in value))) return null
+  return [...summary, ...wordsIn(routed ?? (isRecord(value.output) ? value.output.message : value.output))]
+}
+
+/** Where the JSON object or list that starts at `from` ends, or -1. */
+function dataEnd(content: string, from: number): number {
+  let depth = 0, quoted = false
+  for (let at = from; at < content.length; at++) {
+    const sign = content[at]
+    if (quoted) { if (sign === "\\") at++; else if (sign === '"') quoted = false }
+    else if (sign === '"') quoted = true
+    else if (sign === "{" || sign === "[") depth++
+    else if ((sign === "}" || sign === "]") && --depth <= 0) return depth === 0 ? at + 1 : -1
+  }
+  return -1
+}
+
+const fence = "```json"
+/** A message with each fenced answer of a step as its words. As in the kernel, the data ends where its brackets close: a fence can stand in a word of it, and the closing one can be missing. */
+function answersAsWords(content: string): string {
+  let words = "", from = 0
+  for (let at = content.indexOf(fence); at >= 0; at = content.indexOf(fence, Math.max(at + fence.length, from))) {
+    const end = dataEnd(content, at + fence.length), answer = end < 0 ? null : stepAnswer(parsed(content.slice(at + fence.length, end)))
+    if (!answer) continue
+    words += content.slice(from, at) + answer.join("\n")
+    const closing = /\s*```/y
+    closing.lastIndex = end
+    from = closing.test(content) ? closing.lastIndex : end
+  }
+  return words + content.slice(from)
+}
 
 /**
  * The words of a message as a person or an agent wrote them. A step of a workflow is asked and answered in the kernel's own data format
  * (the hand-over of the step before, and an answer as JSON); its ids, field names and escapes are nobody's words.
  */
 function writtenWords(content: string): string {
-  const bare = content.replace(/<\/?(?:endpoint-prompt|workflow-handoff-payloads)>/g, "")
-    .replace(/```json\s*([\s\S]*?)\s*```/g, (fence, data: string) => stepAnswer(parsed(data))?.join("\n") ?? fence).trim()
+  const bare = answersAsWords(content.replace(/<\/?(?:endpoint-prompt|workflow-handoff-payloads)>/g, "")).trim()
   if (bare[0] !== "[" && bare[0] !== "{") return bare
   const data = parsed(bare), answer = stepAnswer(data)
   if (answer) return answer.join("\n")
@@ -40,7 +80,7 @@ function writtenWords(content: string): string {
   return data.flatMap((each: { readonly handoff_payload: string }) => {
     const payload = parsed(each.handoff_payload)
     if (!isRecord(payload)) return [each.handoff_payload]
-    return [...wordsIn(payload.invocation_prompt), ...stepAnswer(payload.completion) ?? wordsIn(payload.completion)]
+    return [...typeof payload.invocation_prompt === "string" ? [payload.invocation_prompt] : [], ...stepAnswer(payload.completion) ?? wordsIn(payload.completion)]
   }).join("\n")
 }
 
