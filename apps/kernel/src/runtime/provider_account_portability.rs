@@ -156,21 +156,16 @@ pub(super) fn preflight_selection(
     Ok(carries_vault_login)
 }
 
-/// Row 582 / #457: every signed-in login the owner holds on this kernel that can travel under
-/// `All`, in provider then profile order. Native-only Claude logins without a Vault setup token are
-/// left out of `All` so renting a machine never copies a full Claude login file or fails the rent.
-pub(crate) fn all_owner_accounts(
+/// Row 583: every signed-in login the owner holds on this kernel, in provider then profile order.
+/// Used by local Docker slice installs, which must fail clearly when an authenticated owner account
+/// is not portable instead of silently omitting it.
+pub(crate) fn all_authenticated_owner_accounts(
     profiles: &ProviderAccountProfileRegistry,
     owner: &str,
 ) -> Result<Vec<crate::managed_context::package::ManagedContextProviderAccount>, DaemonError> {
     let mut accounts = Vec::new();
     for profile in profiles.list(owner, None)? {
         if profile.auth_state != ProviderAccountAuthState::Authenticated {
-            continue;
-        }
-        if profile.provider == "claude"
-            && !profiles.login_is_vault_credential(owner, "claude", &profile.profile_id)?
-        {
             continue;
         }
         accounts.push(
@@ -182,6 +177,25 @@ pub(crate) fn all_owner_accounts(
     }
     accounts
         .sort_by(|a, b| (&a.provider, &a.account_profile).cmp(&(&b.provider, &b.account_profile)));
+    Ok(accounts)
+}
+
+/// Row 582 / #457: every signed-in login the owner holds on this kernel that can travel under
+/// `All`, in provider then profile order. Native-only Claude logins without a Vault setup token are
+/// left out of `All` so renting a machine never copies a full Claude login file or fails the rent.
+pub(crate) fn all_owner_accounts(
+    profiles: &ProviderAccountProfileRegistry,
+    owner: &str,
+) -> Result<Vec<crate::managed_context::package::ManagedContextProviderAccount>, DaemonError> {
+    let mut accounts = Vec::new();
+    for account in all_authenticated_owner_accounts(profiles, owner)? {
+        if account.provider == "claude"
+            && !profiles.login_is_vault_credential(owner, "claude", &account.account_profile)?
+        {
+            continue;
+        }
+        accounts.push(account);
+    }
     Ok(accounts)
 }
 
