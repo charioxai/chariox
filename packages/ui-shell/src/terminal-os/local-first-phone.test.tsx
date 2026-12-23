@@ -133,6 +133,78 @@ test("row 1124: Mode A kiosk phone mounts status bar, lock screen, and SIM PIN p
   assert.equal(locked, true)
 })
 
+test("row 1431: a kiosk phone locked without a PIN shows the lock screen and a swipe up unlocks it with no PIN prompt", async t => {
+  const phone = new FakeKernel(id("phone-1"))
+  const lockState = (locked: boolean) => ({
+    op: "lock",
+    lock: {
+      pin_configured: false,
+      locked,
+      chariox_locked: locked,
+      shell_locked: false,
+      screen_blanked: false,
+      failed_attempts: 0,
+      enforced_for_client: true,
+      do_not_disturb: false,
+    },
+  })
+  const unlockPins: unknown[] = []
+  const baseSend = phone.send.bind(phone)
+  phone.send = async function<T>(request: Parameters<typeof baseSend>[0]): Promise<T> {
+    if ("Device" in request) {
+      const command = (request.Device as { command: Record<string, unknown> }).command
+      if (command.op === "lock" && command.action === "unlock") {
+        unlockPins.push(command.pin)
+        return { Device: { result: lockState(false) } } as T
+      }
+    }
+    return baseSend<T>(request)
+  }
+  const push = async (area: string, result: unknown) => {
+    const data = { result }
+    await act(async () => phone.emit({
+      event: "kernel_resource_changed",
+      resource: area ? "device_area" : "device_areas",
+      params: area ? { area } : {},
+      revision: JSON.stringify(data),
+      body: { snapshot: { data } },
+    } as never))
+  }
+  const { doc } = await mount(t, {
+    compact: true,
+    url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32",
+    localKernelId: id("phone-1"),
+    principal: "local-ui:phone-1",
+    kernels: [phone],
+    entries: [phoneEntry],
+  })
+  await act(async () => phone.setStatus({ state: "ready", protocol: 1041 }))
+  await push("", { op: "areas", areas: [{ area: "lock", availability: { state: "available", service: "chariox" } }] })
+  await push("lock", lockState(true))
+  const lockScreen = () => doc.querySelector<HTMLElement>("[data-device-lock-screen]")
+  for (let i = 0; i < 8 && !lockScreen(); i += 1) {
+    await act(async () => { await Promise.resolve() })
+  }
+  const screen = lockScreen()
+  assert.ok(screen, "the lock screen shows without a PIN configured")
+  assert.ok(doc.querySelector("[data-lock-clock]"), "the cover shows the clock")
+
+  const View = doc.defaultView!
+  const swipe = async (type: string, clientY: number) => {
+    await act(async () => { screen.dispatchEvent(new View.MouseEvent(type, { bubbles: true, cancelable: true, clientY })) })
+  }
+  await swipe("pointerdown", 700)
+  await swipe("pointerup", 690)
+  assert.deepEqual(unlockPins, [], "a tap does not unlock")
+  await swipe("pointerdown", 700)
+  await swipe("pointerup", 500)
+  for (let i = 0; i < 8 && lockScreen(); i += 1) {
+    await act(async () => { await Promise.resolve() })
+  }
+  assert.deepEqual(unlockPins, [""], "the swipe unlocks once, with an empty PIN")
+  assert.equal(lockScreen(), null, "the lock screen is gone after the swipe")
+})
+
 for (const kiosk of [true, false]) test(kiosk
   ? "row 1524: the kiosk phone's page leaves the auto-lock time to the kernel, and Power locks at once"
   : "row 1524: without a kiosk the page itself locks the chosen time after the last touch", async t => {
