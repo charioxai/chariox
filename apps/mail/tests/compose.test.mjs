@@ -36,7 +36,7 @@ describe('the sender of a message', inChrome, () => {
     test(`${title} writes from the account the email reached`, async (t) => {
       const { page, mail, calls } = await work.open(t);
       await mail.click('.msg-row');
-      await mail.locator('.reader-toolbar-group').first().waitFor();
+      await mail.locator('#reader-subject', { hasText: 'Offer' }).waitFor();
       await page.keyboard.press(key);
       await mail.locator('#compose-modal:not(.hidden)').waitFor();
       assert.match(await sender(mail), /alice@work\.example/);
@@ -58,7 +58,7 @@ describe('the sender of a message', inChrome, () => {
   test('an answer comes from the address the email was sent to', async (t) => {
     const { page, mail } = await info.open(t);
     await mail.click('.msg-row');
-    await mail.locator('.reader-toolbar-group').first().waitFor();
+    await mail.locator('#reader-subject', { hasText: 'Offer' }).waitFor();
     await page.keyboard.press('r');
     await mail.locator('#compose-modal:not(.hidden)').waitFor();
     assert.match(await sender(mail), /info@work\.example/);
@@ -68,7 +68,7 @@ describe('the sender of a message', inChrome, () => {
   test('an update of Mail keeps the sender and the conversation of an open answer', async (t) => {
     const { page, mail, calls } = await info.open(t);
     await mail.click('.msg-row');
-    await mail.locator('.reader-toolbar-group').first().waitFor();
+    await mail.locator('#reader-subject', { hasText: 'Offer' }).waitFor();
     await page.keyboard.press('r');
     await mail.locator('#compose-modal:not(.hidden)').waitFor();
     await page.evaluate(() => window.shown.requestBeforeUpdate({ handoffId: 'update-1', generation: '1', nextGeneration: '2' }));
@@ -197,7 +197,7 @@ describe('what the person typed', inChrome, () => {
   test('comes back after Discard, with its recipients and its sender', async (t) => {
     const { page, mail, bodies, write } = await open(t);
     await mail.click('.msg-row');
-    await mail.locator('.reader-toolbar-group').first().waitFor();
+    await mail.locator('#reader-subject', { hasText: 'Offer' }).waitFor();
     await page.keyboard.press('r');
     await mail.click('#btn-discard-draft');
     assert.equal(await mail.locator('#toast-bar:not(.hidden)').count(), 0, 'an answer never touched is just closed');

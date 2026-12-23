@@ -60,6 +60,7 @@ const storedUi = loadLocalUiPrefs();
 const state = {
   revision: 0,
   offline: false,
+  notOpened: null, // { id, text }: the email pressed last, when it did not open for want of a connection
   accounts: [],
   folders: [],
   messages: [],
@@ -247,7 +248,15 @@ async function callBackend(method, input = {}) {
   }
 }
 
+/** Says on the pressed row that it did not open: the bar above the list already says why. */
+function answerOnRow(id, text = null) {
+  if (!text && !state.notOpened) return;
+  state.notOpened = text ? { id, text } : null;
+  messageList.render(state);
+}
+
 function updateHealthBanner() {
+  if (!state.offline) answerOnRow(null);
   if (state.offline) {
     showGlobalBanner('You are offline. Emails open again when there is a connection, and what you send goes out then.', {
       tone: 'warn',
@@ -710,6 +719,7 @@ const composer = createComposerController({
   scheduleInputEl: el('cmp-schedule'),
   autosaveStatusEl: el('compose-autosave'),
   problemEl: el('compose-problem'),
+  noticeEl: el('toast-bar'),
   correspondentDatalistEl: el('correspondent-list'),
   saveDraftBtnEl: el('btn-save-draft'),
   discardBtnEl: el('btn-discard-draft'),
@@ -1016,13 +1026,14 @@ function advanceAfterRemoval(removedId) {
 
 let lastAppliedAgentComposeKey = null;
 
-async function openDraftById(draftId, { title = null } = {}) {
+async function openDraftById(draftId, { title = null, rowId = null } = {}) {
   if (!draftId) return false;
   let hydrated;
   try {
     hydrated = await callBackend('mail_draft_get', { draftId });
   } catch (err) {
-    showToast(err?.message || 'Draft is no longer available', { tone: 'danger' });
+    if (rowId && state.offline) answerOnRow(rowId, 'Not opened: no connection.');
+    else showToast(err?.message || 'Draft is no longer available', { tone: 'danger' });
     return false;
   }
   if (composer.isOpen()) {
@@ -1056,8 +1067,9 @@ let openingTurn = 0;
 async function openConversation(msg) {
   imageLoader.reset();
   if (!msg) return;
+  answerOnRow(msg.id, state.offline ? 'Opening…' : null);
   if (msg.isLocalDraft && msg.draftId) {
-    await openDraftById(msg.draftId);
+    if (await openDraftById(msg.draftId, { rowId: msg.id })) answerOnRow(msg.id);
     return;
   }
   const turn = ++openingTurn;
@@ -1086,7 +1098,10 @@ async function openConversation(msg) {
       if (res.threadId) threadId = res.threadId;
       msgs.push(...(res.messages ?? []));
     }
-    if (msgs.length === 0) return;
+    if (msgs.length === 0) {
+      answerOnRow(null);
+      return;
+    }
 
     // Sort oldest -> newest so conversation reads chronologically and newest is selected by default.
     msgs.sort((a, b) => (a.dateMs || 0) - (b.dateMs || 0));
@@ -1100,6 +1115,7 @@ async function openConversation(msg) {
 
     // The person has pressed another mail since.
     if (turn !== openingTurn) return;
+    state.notOpened = null;
     state.selectedThreadId = threadId;
     state.selectedThreadMessages = msgs;
     state.selectedMessage = selected;
@@ -1111,7 +1127,8 @@ async function openConversation(msg) {
   } catch (err) {
     if (turn !== openingTurn) return;
     setStatus('');
-    showToast(`This mail was not opened. ${err?.message || ''}`.trim(), { tone: 'danger' });
+    if (state.offline) answerOnRow(msg.id, 'Not opened: no connection.');
+    else showToast(`This mail was not opened. ${err?.message || ''}`.trim(), { tone: 'danger' });
   }
 }
 

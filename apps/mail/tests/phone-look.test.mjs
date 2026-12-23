@@ -37,6 +37,27 @@ test('a notice is as wide as the page and stays above Compose', inChrome, async 
   assert.ok(await lines(mail, '#toast-text') <= 2);
 });
 
+for (const wide of [width, 1440]) {
+  test(`a notice covers nothing of the message being written, ${wide} pixels wide`, inChrome, async (t) => {
+    const { page, mail } = await packed.open(t, { width: wide });
+    await page.evaluate(() => { window.answers.mail_draft = (input) => ({ draftId: 'd-1', draftVersion: 1, sendSnapshot: input }); });
+    const write = wide === width ? '#btn-mobile-fab' : '#btn-compose';
+    await mail.click(write);
+    await mail.fill('#cmp-plain-body', 'The first message');
+    await mail.click('#btn-discard-draft');
+    await mail.locator('#toast-bar', { hasText: 'Draft discarded' }).waitFor({ timeout: 5000 });
+    await mail.click(write);
+    const [notice, content, buttons] = [await box(mail, '#toast-bar'), await box(mail, '#compose-modal .modal-body'), await box(mail, '#compose-modal .modal-footer')];
+    assert.ok(notice.bottom > notice.top, 'the notice is still there');
+    assert.ok(content.bottom <= notice.top && notice.bottom <= buttons.top, `fields end at ${content.bottom}, notice ${notice.top} to ${notice.bottom}, buttons start at ${buttons.top}`);
+    await mail.click('#btn-toast-undo');
+    await mail.waitForFunction(() => document.getElementById('cmp-plain-body').value.includes('The first message'), null, { timeout: 5000 });
+    await mail.click('#btn-compose-close');
+    await mail.locator('#compose-modal').waitFor({ state: 'hidden', timeout: 5000 });
+    assert.equal(await mail.locator('.modal-card .toast-bar').count(), 0, 'closed, notices are back on the page');
+  });
+}
+
 test('"Try again" stays on one line', inChrome, async (t) => {
   const { context, mail } = await packed.open(t, { width });
   await context.setOffline(true);

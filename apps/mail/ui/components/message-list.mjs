@@ -519,9 +519,11 @@ export function createMessageListView({
 
       subjLine.append(subj, indicators);
 
+      const notOpened = state.notOpened?.id === m.id ? state.notOpened.text : null;
       const snippet = document.createElement('div');
-      snippet.className = 'msg-snippet';
-      snippet.textContent = m.snippet || '';
+      snippet.className = notOpened ? 'msg-not-opened' : 'msg-snippet';
+      if (notOpened) snippet.setAttribute('role', 'status');
+      snippet.textContent = notOpened ?? (m.snippet || '');
 
       main.append(top, subjLine, snippet);
 

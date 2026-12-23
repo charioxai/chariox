@@ -132,6 +132,7 @@ export function createComposerController({
   scheduleInputEl,
   autosaveStatusEl,
   problemEl,
+  noticeEl,
   correspondentDatalistEl,
   saveDraftBtnEl,
   discardBtnEl,
@@ -966,6 +967,8 @@ export function createComposerController({
     }
     syncEditorMode();
     renderAttachments();
+    // While a message is open a notice has its own line above the buttons, so it covers no field.
+    if (noticeEl) problemEl?.before(noticeEl);
     modalEl?.classList.remove('hidden');
     // A handoff or host navigation can open Compose without a user gesture.
     if (navigator.userActivation?.isActive) toInputEl?.focus();
@@ -979,6 +982,7 @@ export function createComposerController({
     isOpen = false;
     opened += 1;
     setDirty(false);
+    if (noticeEl) document.body.append(noticeEl);
     modalEl?.classList.add('hidden');
     callbacks.onClosed?.();
   }

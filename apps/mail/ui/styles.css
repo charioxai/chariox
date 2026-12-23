@@ -1125,6 +1125,7 @@ input[type="checkbox"]:checked {
   word-break: break-word;
 }
 :root[data-preview-lines="0"] .msg-snippet { display: none; }
+.msg-not-opened { font-size: var(--text-xs); color: var(--text); }
 
 .msg-labels {
   display: flex;
@@ -1951,6 +1952,14 @@ button.att-chip:hover:not(:disabled) {
 }
 #toast-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .toast-bar button { flex-shrink: 0; white-space: nowrap; }
+.modal-card > .toast-bar {
+  position: static;
+  flex-shrink: 0;
+  max-width: none;
+  margin: var(--space-2) var(--space-4);
+  box-shadow: none;
+  transform: none;
+}
 
 /* Mobile Compose FAB */
 .mobile-fab {
