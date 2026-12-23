@@ -59,6 +59,9 @@ struct Worker {
     /// The home was sent that rest. As the real one, the worker keeps it under its number, apart
     /// from what it says next, and repeats it to a question that does not name the number.
     rest_sent: bool,
+    /// The first turn is over and left a command running, which writes on. Only a stop that names
+    /// its run ends it.
+    command_runs: bool,
     /// A healthy worker: the stop ends the run at once.
     ends_at_stop: bool,
     /// The answer with the first turn's completion is on its way and does not arrive yet.
@@ -270,6 +273,7 @@ impl Worker {
                 let first = self.submitted.is_empty();
                 self.overlapped |= !first
                     && (!self.first_run_over
+                        || self.command_runs
                         || (self.rest && !self.rest_sent)
                         || self.said_sent < self.said.len());
                 self.said_before = self.said.len();
@@ -382,7 +386,18 @@ impl Worker {
                 if self.ends_before_stop && !self.first_run_over {
                     self.end_first_turn_of_one_run();
                 }
-                if self.ends_at_stop && !self.first_run_over {
+                if self.command_runs {
+                    if self.cancelled.last()
+                        != Some(&(home_prompt_id.clone(), run_of(&home_prompt_id)))
+                    {
+                        return Some(Err(chariox_relay::protocol::RelayError {
+                            code: "request_failed".to_string(),
+                            message: "the run still works".to_string(),
+                            retryable: false,
+                        }));
+                    }
+                    self.command_runs = false;
+                } else if self.ends_at_stop && !self.first_run_over {
                     self.first_run_over = true;
                     self.rest = true;
                 } else if self.first_run_over {
@@ -584,6 +599,7 @@ impl StopWorld {
             stop_asked: false,
             rest: false,
             rest_sent: false,
+            command_runs: false,
             ends_at_stop: false,
             holds_completion: false,
             receipt_stays_active: false,
@@ -1370,6 +1386,50 @@ fn stop_ends_a_turn_whose_submission_the_worker_never_answers() {
         assert!(!world.worker.lock().unwrap().overlapped);
         assert_eq!(world.owed_stops(), 0);
         assert_eq!(world.active().await, Some(waiting));
+        world.end().await;
+    });
+}
+
+/// Row 1925: the person stopped the message before the home knew its run, and the turn is over by
+/// the time the worker says so, but a command it started still runs. The worker is told to stop
+/// that run, and only then the waiting message goes out.
+#[test]
+fn a_stop_before_the_run_is_known_also_ends_a_command_the_turn_left_running() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-command-left", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Never, Answer::Undecided, Answer::Yes).await;
+        let first = world.message(STOPPED).await;
+        world
+            .until(
+                "the first message reaches the worker",
+                Duration::from_secs(5),
+                |worker| worker.submitted == [first.clone()],
+            )
+            .await;
+        let waiting = world.message(WAITING).await;
+        world.stop_turn(&first).await;
+
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.first_run_over = true;
+            worker.command_runs = true;
+            worker.first_receipt = Answer::Yes;
+        }
+        world.waiting_message_runs(&waiting).await;
+        {
+            let worker = world.worker.lock().unwrap();
+            assert!(
+                worker.cancelled.contains(&(first.clone(), run_of(&first))),
+                "the worker is told to stop the run: {:?}",
+                worker.cancelled
+            );
+            assert!(!worker.command_runs, "the command has ended");
+            assert!(!worker.overlapped);
+            assert_eq!(worker.submitted, [first.clone(), waiting.clone()]);
+        }
+        assert_eq!(world.owed_stops(), 0);
         world.end().await;
     });
 }

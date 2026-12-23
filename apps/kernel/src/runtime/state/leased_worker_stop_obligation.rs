@@ -128,6 +128,9 @@ impl KernelRuntimeState {
         named: bool,
         worker_provider_run_id: &mut Option<String>,
     ) -> WorkerStopAnswer {
+        // Row 1925: a turn that is over can have left a command running, and only a stop that names
+        // its run reaches that. The home knew no run until this receipt named it.
+        let mut turn_is_over = false;
         if !named {
             match self
                 .stopped_prompt_receipt(run, worker_provider_run_id)
@@ -135,6 +138,9 @@ impl KernelRuntimeState {
             {
                 // A worker that lost the agent with everything it stored refuses the question.
                 WorkerStopAnswer::Stopping | WorkerStopAnswer::Unknown => {}
+                WorkerStopAnswer::Stopped if worker_provider_run_id.is_some() => {
+                    turn_is_over = true;
+                }
                 settled => return settled,
             }
         }
@@ -165,6 +171,8 @@ impl KernelRuntimeState {
                 let receipt = if named {
                     self.stopped_prompt_receipt(run, worker_provider_run_id)
                         .await
+                } else if turn_is_over {
+                    WorkerStopAnswer::Stopped
                 } else {
                     // Read just now.
                     WorkerStopAnswer::Stopping
