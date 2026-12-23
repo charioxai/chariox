@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // An App install, update or reinstall waiting for its owner: the kernel's signed review as readable lines, and the outcome after the owner approves.
 
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
+
 export type AppInstallOperation = "install" | "update" | "reinstall"
 
 /** What the kernel established about the App from its verified package; nothing else is shown. */
@@ -126,6 +128,8 @@ function networkAccessLines(network: unknown): string[] {
   return lines
 }
 
+const installCopy = runtimeCardCopy.app_install
+
 function tcpAccessLine(tcp: unknown): string | null {
   if (!record(tcp)) return null
   const dynamic = tcp["allowDynamicHosts"] === true
@@ -139,14 +143,20 @@ function tcpAccessLine(tcp: unknown): string | null {
   }
   const ports = Array.from(portSet).sort((a, b) => a - b)
   if (dynamic) {
-    if (ports.length === 0) return "Looks up DNS records for any server"
-    return `Connects to any server (${ports.length === 1 ? `port ${ports[0]}` : `ports ${ports.join(", ")}`})`
+    if (ports.length === 0) return installCopy.tcp_dns_any
+    return ports.length === 1
+      ? installCopy.tcp_connect_port.replace("{port}", String(ports[0]))
+      : installCopy.tcp_connect_ports.replace("{ports}", ports.join(", "))
   }
   const rawPrefixes = tcp["dnsSrvPrefixes"]
-  const prefixes = Array.isArray(rawPrefixes)
-    ? Array.from(new Set(rawPrefixes.filter(text).map((prefix) => prefix.trim())))
-    : []
-  if (prefixes.length > 0) return `Looks up DNS SRV records (${prefixes.join(", ")})`
+  const prefixSet = new Set<string>()
+  if (Array.isArray(rawPrefixes)) {
+    for (let i = 0; i < rawPrefixes.length; i++) {
+      const prefix = rawPrefixes[i]
+      if (text(prefix)) prefixSet.add(prefix.trim())
+    }
+  }
+  if (prefixSet.size > 0) return installCopy.tcp_dns_srv.replace("{prefixes}", Array.from(prefixSet).join(", "))
   return null
 }
 
@@ -160,7 +170,7 @@ export function appInstallSummary(install: AppInstallPrompt): AppInstallSummary 
   if (capabilities) {
     const tcpLine = tcpAccessLine(capabilities["tcp"])
     if (tcpLine) access.push(tcpLine)
-    if (capabilities["deviceCamera"] === true) access.push("Use this machine's camera")
+    if (capabilities["deviceCamera"] === true) access.push(installCopy.device_camera)
     const clipboard = capabilities["clipboard"]
     if (Array.isArray(clipboard)) {
       for (let i = 0; i < clipboard.length; i++) {
