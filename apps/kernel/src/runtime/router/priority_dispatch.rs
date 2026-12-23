@@ -1250,6 +1250,14 @@ pub(crate) fn redact_call_words(result: &mut crate::local::CallResult) {
     }
 }
 
+/// The same for a receipt on disk, which also keeps nothing of what the agent asked the call agent to say.
+pub(crate) fn redact_call_words_for_receipt(result: &mut crate::local::CallResult) {
+    redact_call_words(result);
+    if let crate::local::CallResult::CallRequested { call, .. } = result {
+        scrub_snapshot(call);
+    }
+}
+
 /// Scrubs private call policy, call-agent settings, agent guidance/instructions, and live
 /// transcript lines from any call response returned to a locked device screen while preserving
 /// active-call controls.

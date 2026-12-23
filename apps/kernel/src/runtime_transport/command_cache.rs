@@ -113,7 +113,9 @@ impl CachedCommandResult {
         match serde_json::from_value::<crate::local::CallResult>(stored.clone()) {
             Ok(mut result) => {
                 let before = result.clone();
-                crate::runtime::router::priority_dispatch::redact_call_words(&mut result);
+                crate::runtime::router::priority_dispatch::redact_call_words_for_receipt(
+                    &mut result,
+                );
                 if result == before {
                     return false;
                 }
@@ -771,12 +773,11 @@ impl CommandResultCache {
     async fn persist_completed_result(
         &self,
         command_id: String,
-        mut cached: CachedCommandResult,
+        cached: CachedCommandResult,
     ) -> io::Result<()> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
-        cached.drop_call_words();
         let persisted = PersistentCommandResult {
             command_id,
             completed_at_ms: cached.completed_at_ms,
@@ -1271,6 +1272,20 @@ fn restrict_to_owner(path: &std::path::Path) -> io::Result<()> {
     }
 }
 
+/// The one way a receipt gets into a file, appended or rewritten: the copy in memory may still hold what was said on
+/// a call, for a repeated request of the same client.
+fn write_receipt(file: &mut impl Write, entry: &PersistentCommandResult) -> io::Result<()> {
+    let written = if entry.result.fingerprint.command_type == "call" {
+        let mut entry = entry.clone();
+        entry.result.drop_call_words();
+        serde_json::to_writer(&mut *file, &entry)
+    } else {
+        serde_json::to_writer(&mut *file, entry)
+    };
+    written.map_err(io::Error::other)?;
+    file.write_all(b"\n")
+}
+
 fn append_persistent_result(path: &PathBuf, entry: &PersistentCommandResult) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = BufWriter::new(
@@ -1280,8 +1295,7 @@ fn append_persistent_result(path: &PathBuf, entry: &PersistentCommandResult) -> 
             .mode(0o600)
             .open(path)?,
     );
-    serde_json::to_writer(&mut file, entry).map_err(io::Error::other)?;
-    file.write_all(b"\n")?;
+    write_receipt(&mut file, entry)?;
     file.flush()
 }
 
@@ -1311,8 +1325,7 @@ fn rewrite_persistent_results(
         Err(error) => return Err(error),
     }
     for entry in entries {
-        serde_json::to_writer(&mut file, entry).map_err(io::Error::other)?;
-        file.write_all(b"\n")?;
+        write_receipt(&mut file, entry)?;
     }
     file.flush()?;
     file.get_ref().sync_all()?;

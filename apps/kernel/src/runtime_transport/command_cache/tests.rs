@@ -1299,6 +1299,10 @@ async fn row_1936_receipts_on_disk_hold_no_word_of_a_call_and_old_ones_lose_thei
     let parsed: crate::local::LocalDaemonResponse = serde_json::from_value(answer.clone())
         .expect("the fixture is a call answer of this protocol");
     assert_eq!(serde_json::to_value(parsed).unwrap(), answer);
+    // The answer to an agent that asked for a call: it holds what the call agent was asked to say.
+    let requested = serde_json::json!({"Call": {"result": {
+        "event": "call_requested", "request_id": "call-1936", "call": answer["Call"]["result"]["call"].clone(),
+    }}});
     let mut unreadable = answer.clone();
     unreadable["Call"]["result"]["of_another_version"] = true.into();
 
@@ -1321,7 +1325,12 @@ async fn row_1936_receipts_on_disk_hold_no_word_of_a_call_and_old_ones_lose_thei
             "calls-client"
         });
         let now = crate::session::unix_epoch_ms();
-        let left = [("read-1", &answer), ("read-2", &unreadable)].map(|(id, answer)| {
+        let left = [
+            ("read-1", &answer),
+            ("read-2", &unreadable),
+            ("asked-for", &requested),
+        ]
+        .map(|(id, answer)| {
             let entry = persistent_result_for_test(
                 id,
                 CommandResultCache::fingerprint_for_test(&request),
@@ -1336,9 +1345,11 @@ async fn row_1936_receipts_on_disk_hold_no_word_of_a_call_and_old_ones_lose_thei
         let cache = open(&path);
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("WORDS"), "gateway {gateway}: {text}");
-        assert!(text.contains("read-1") && text.contains("read-2"), "{text}");
+        for id in ["read-1", "read-2", "asked-for"] {
+            assert!(text.contains(id), "{id}: {text}");
+        }
         assert!(text.contains("Mia Berg"), "{text}");
-        for id in ["read-1", "read-2"] {
+        for id in ["read-1", "read-2", "asked-for"] {
             let results = cache.results.lock().await;
             let Some(CommandResultEntry::Completed(kept)) = results.get(id) else {
                 panic!("the receipt of {id} stays");
@@ -1360,14 +1371,35 @@ async fn row_1936_receipts_on_disk_hold_no_word_of_a_call_and_old_ones_lose_thei
                 .await
                 .unwrap();
         } else {
-            cache
-                .persist_completed_result(
-                    "hangup-1".into(),
-                    persistent_result_for_test("hangup-1", fingerprint, now, Some(answer.clone()))
-                        .result,
-                )
-                .await
-                .unwrap();
+            let complete = |id: &'static str, answer: &Value| {
+                let frame = KernelOutgoingFrame::Response {
+                    kernel: None,
+                    request_id: id.into(),
+                    response: Box::new(Some(answer.clone())),
+                    error: None,
+                };
+                let (cache, fingerprint) = (&cache, fingerprint.clone());
+                async move { cache.complete(id.into(), fingerprint, &frame).await }
+            };
+            complete("hangup-1", &answer).await;
+            complete("request-1", &requested).await;
+            assert!(!fs::read_to_string(&path).unwrap().contains("WORDS"));
+            // The file is also written anew from memory, which keeps the full answers for a repeated request.
+            let in_memory = cache.completed_results_snapshot().await;
+            assert!(serde_json::to_string(&in_memory).unwrap().contains("WORDS"));
+            let skipped = &cache.persistence.as_ref().unwrap().skipped_compactions;
+            skipped.store(COMMAND_RESULT_COMPACTION_SKIP_LIMIT, Ordering::Release);
+            complete("hangup-2", &answer).await;
+            assert_eq!(
+                skipped.load(Ordering::Acquire),
+                0,
+                "the file was written anew"
+            );
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains("request-1") && text.contains("hangup-2"),
+                "{text}"
+            );
         }
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("hangup-1"), "{text}");
