@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
+import { browserCanvasInputState } from "./canvas-text-input.js"
 import { browserKeyInput } from "./input.js"
 
 /** A key that waited for the page's copy, as the video takes it. */
@@ -17,7 +18,9 @@ export function videoKey(action: { kind: string; key?: string; text?: string; mo
 export function keepPageKeys(canvas: HTMLCanvasElement, container: HTMLElement, typed: (input: KernelBrowserInput) => boolean) {
   const doc = canvas.ownerDocument as Document | undefined
   let kept = false
-  const inPage = (element: Element | null) => !!element && (element === canvas || container.contains?.(element) === true)
+  // A click on the video gives the focus to its text input, which stands beside the canvas.
+  const inPage = (element: Element | null) => !!element && (element === canvas || container.contains?.(element) === true
+    || element === doc?.activeElement && browserCanvasInputState(canvas).focused)
   const movedOn = (event: Event) => { if (event.target !== doc?.body && !inPage(event.target as Element | null)) kept = false }
   const onKey = (event: KeyboardEvent) => {
     if (!kept || event.target !== doc?.body || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return

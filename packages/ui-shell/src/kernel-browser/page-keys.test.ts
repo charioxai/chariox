@@ -5,13 +5,14 @@ import test from "node:test"
 import { JSDOM } from "jsdom"
 import { BrowserMirror2Renderer } from "../kernel/browser-mirror2.js"
 import { notePageSite, shownPageOfTab } from "../kernel/mirror-input-page.js"
+import { bindBrowserCanvasInput } from "./canvas-text-input.js"
 import { startBrowserPage } from "./page-runtime.js"
 
 const settle = (ms = 5) => new Promise<void>(resolve => setTimeout(resolve, ms))
 for (const [id, url] of [["old", "https://shop.example/"], ["new", "https://shop.example/film"], ["third", "https://third.example/"]] as const) notePageSite(id, url)
 
 /** A Browser window on the copy of page "old", with the person's keys in it. */
-async function onPage(name: string) {
+async function onPage(name: string, retryMs = 60_000) {
   const dom = new JSDOM("<!doctype html><section data-room-browser tabindex='-1'><div></div><canvas tabindex='0'></canvas></section><input>", { pretendToBeVisual: true })
   const { document } = dom.window, container = document.querySelector("div")!, canvas = document.querySelector("canvas")!
   canvas.hidden = true
@@ -23,7 +24,7 @@ async function onPage(name: string) {
   const frame = document.createElement("iframe"); container.append(frame)
   const renderer: any = { frame, painted: true, acceptsInput: true, documentId: "old", typeFor: note, readyForHandover: async () => true, handover() {}, takeTypeAhead: () => waiting.splice(0) }
   const runtime = startBrowserPage(
-    { client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) }, binding: { tab_id: `keys-${name}`, generation: 1, device_scale_factor: 1 }, container, canvas, transientFallbackRetryMs: 60_000, shownPage: shownPageOfTab(`keys-${name}`), onMode() {}, onMirror() {}, onError() {} },
+    { client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) }, binding: { tab_id: `keys-${name}`, generation: 1, device_scale_factor: 1 }, container, canvas, transientFallbackRetryMs: retryMs, shownPage: shownPageOfTab(`keys-${name}`), onMode() {}, onMirror() {}, onError() {} },
     {
       mirror: async () => assert.fail("not used"),
       mirror2: (async (_t: any, _c: any, _b: any, h: any) => { copies++; handlers = h; return { renderer, close: async () => {}, input: async () => {}, synchronize: async () => latest, wake() {} } }) as any,
@@ -35,11 +36,14 @@ async function onPage(name: string) {
   const packet = (page: string, more: object = {}) => ({ wire: 2, sequence: ++sequence, document_id: page, reset: true, css_width: 910, css_height: 460, scroll: [0, 0], resources: [], tiles: [], ...more })
   handlers.packet(packet("old", { snapshot_complete: true })); await settle()
   frame.focus(); assert.ok(document.activeElement === frame)
+  // A browser does not focus anything inside an inert element; jsdom does.
+  const focus = frame.focus.bind(frame)
+  frame.focus = () => { if (!(container as any).inert) focus() }
   return {
     first: (listener: typeof chat) => { chat = listener },
     got, document, canvas, frame, copies: () => copies,
     /** The link was followed: the old copy goes inert, and a browser takes the focus out of an inert frame. */
-    follow: async (page = "new", url?: string) => { renderer.documentId = page; latest = packet(page, url ? { url } : {}); handlers.preparing(latest); frame.blur(); assert.ok(document.activeElement === document.body); await settle() },
+    follow: async (page = "new", url?: string, blurred = true) => { renderer.documentId = page; latest = packet(page, url ? { url } : {}); handlers.preparing(latest); if (blurred) { frame.blur(); assert.ok(document.activeElement === document.body); await settle() } },
     /** Typed while nothing has the focus and the next page's copy is on its way: that copy keeps it. */
     ahead: (key: string, page = "old") => { waiting.push({ action: { kind: "key", key }, page }) },
     noCopy: async () => { handlers.packet({ wire: 2, sequence: ++sequence, fallback: "byte_budget" }); await settle() },
@@ -91,6 +95,44 @@ test("row 1754: a preview that stays takes the keys, with what waited for its co
     await b.follow(); await b.paint(); b.ahead("a", "new"); assert.ok(b.document.activeElement === b.document.body, "its copy may still come")
     await settle(2_600); b.type("b"); await settle()
     assert.deepEqual(b.got, ["new a", "new b"])
+  } finally { await b.close() }
+})
+
+test("row 1754: a preview whose picture keeps changing takes the keys just as soon", async () => {
+  const b = await onPage("moving")
+  try {
+    await b.follow(); await b.paint(); b.ahead("a", "new")
+    for (let count = 0; count < 9; count++) { await settle(300); await b.paint() }
+    b.type("b"); await settle(); assert.deepEqual(b.got, ["new a", "new b"])
+  } finally { await b.close() }
+})
+
+test("row 1754: a click on the preview keeps the keys with the page", async () => {
+  const b = await onPage("click"), unbind = bindBrowserCanvasInput(b.canvas, () => {})
+  try {
+    await b.follow(); await b.paint(); b.ahead("a", "new")
+    b.canvas.dispatchEvent(new b.document.defaultView!.Event("pointerdown", { bubbles: true })); b.canvas.focus()
+    const input = b.document.activeElement as HTMLTextAreaElement
+    assert.equal(input.localName, "textarea", "the video's own text input has the focus"); input.value = "half a word"
+    await settle(2_600); assert.deepEqual(b.got, ["new a"])
+    assert.ok(b.document.activeElement === input); assert.equal(input.value, "half a word")
+  } finally { unbind(); await b.close() }
+})
+
+test("row 1754: a page without a copy that comes before the browser took the focus away still gets the keys", async () => {
+  const b = await onPage("fast")
+  try {
+    await b.follow("new", undefined, false); await b.noCopy(); await b.paint(); b.type("ab")
+    assert.deepEqual(b.got, ["new a", "new b"]); assert.ok(b.document.activeElement === b.canvas)
+  } finally { await b.close() }
+})
+
+test("row 1754: a copy that replaces the video has the person's keys", async () => {
+  const b = await onPage("back", 50)
+  try {
+    await b.follow(); await b.noCopy(); await b.paint(); assert.ok(b.document.activeElement === b.canvas)
+    for (let i = 0; i < 100 && b.copies() < 2; i++) { await b.paint(); await settle(10) }
+    assert.equal(b.copies(), 2); await b.copy(); assert.ok(b.canvas.hidden); assert.ok(b.document.activeElement === b.frame)
   } finally { await b.close() }
 })
 
