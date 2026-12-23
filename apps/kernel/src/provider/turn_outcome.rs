@@ -663,6 +663,21 @@ pub(crate) fn is_opencode_server_stall_error(
         )
 }
 
+/// Any provider's local server or transport stopped answering requests (Row 1509).
+pub(crate) fn is_unresponsive_provider_error(error: &crate::error::DaemonError) -> bool {
+    match error {
+        crate::error::DaemonError::ProviderProtocol { message, .. }
+        | crate::error::DaemonError::LocalTransport { message, .. } => {
+            let normalized = message.to_lowercase();
+            is_opencode_server_stall_text(&normalized)
+                || normalized.contains("stopped responding")
+                || normalized.contains("not responding")
+                || normalized.contains("no longer answers")
+        }
+        _ => false,
+    }
+}
+
 /// Before a prompt is written, a stalled or vanished local `opencode serve`
 /// process can be retired and replaced transparently on an idle managed run.
 pub(crate) fn is_opencode_idle_prewrite_transport_error(error: &crate::error::DaemonError) -> bool {

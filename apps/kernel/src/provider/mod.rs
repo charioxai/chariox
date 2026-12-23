@@ -284,6 +284,7 @@ pub(crate) use termination::{
 pub use termination::{ProviderRunTermination, ProviderRunTerminationCategory};
 pub(crate) use turn_outcome::{
     is_opencode_idle_prewrite_transport_error, is_opencode_server_stall_error,
+    is_unresponsive_provider_error,
 };
 pub use turn_outcome::{AnsweredTurnReceipt, TurnOutcome, TurnOutcomeKind};
 pub(crate) use types::provider_workspace_live_sync_mode_for_session;
@@ -304,7 +305,7 @@ pub(crate) fn adapter_key_for_provider(provider: &str) -> &str {
         "claude-headless" | "claude-p" => "claude",
         // Deferred queue promotion may relaunch these structured fixtures.
         #[cfg(test)]
-        "slow-structured" | "lost-ack-structured" => "dev-stub",
+        "slow-structured" | "lost-ack-structured" | "unresponsive-structured" => "dev-stub",
         value => value,
     }
 }
@@ -445,7 +446,10 @@ pub(crate) fn provider_run_uses_structured_prompt_io(run: &RuntimeProviderRun) -
             && !provider_run_uses_claude_native_bridge(run))
         || provider_run_uses_opencode_io(run)
         || (run.adapter_key() == "dev-stub"
-            && matches!(run.provider(), "slow-structured" | "lost-ack-structured"))
+            && matches!(
+                run.provider(),
+                "slow-structured" | "lost-ack-structured" | "unresponsive-structured"
+            ))
 }
 
 pub(crate) fn provider_run_requires_authoritative_turn_completion(

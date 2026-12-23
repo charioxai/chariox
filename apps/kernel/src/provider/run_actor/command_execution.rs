@@ -78,6 +78,11 @@ pub(super) fn execute_submit_command(
             message: "provider acknowledgement lost".into(),
         });
     }
+    if run.adapter_key() == "dev-stub" && run.provider() == "unresponsive-structured" {
+        return Ok(ProviderPromptSubmitAcknowledgement {
+            resume_state: run.resume_state().clone(),
+        });
+    }
     if run.adapter_key() == "dev-stub" && run.provider() == "slow-structured" {
         // A provider that took the write but lost its acknowledgement.
         #[cfg(test)]
@@ -191,6 +196,9 @@ pub(super) fn execute_abort_command(
 ) -> Result<(), DaemonError> {
     let run_id = run.id().to_string();
     runtime_registry.take_assessment_output(&run_id);
+    if run.adapter_key() == "dev-stub" && run.provider() == "unresponsive-structured" {
+        return Ok(());
+    }
     if run.adapter_key() == "dev-stub" && run.provider() == "slow-structured" {
         thread::sleep(slow_structured_io_delay(&run));
         return Ok(());
@@ -573,6 +581,14 @@ pub(super) fn execute_output_poll_command(
     let run_id = run.id();
     if let Some(output) = runtime_registry.take_assessment_output(run_id) {
         return Ok(Some(output));
+    }
+    if run.adapter_key() == "dev-stub" && run.provider() == "unresponsive-structured" {
+        return Err(DaemonError::ProviderProtocol {
+            provider_run_id: run_id.to_string(),
+            operation: "poll_structured_output",
+            message: "provider stopped responding: timed out waiting for response (os error 11)"
+                .to_string(),
+        });
     }
     if run.adapter_key() == "dev-stub" && run.provider() == "slow-structured" {
         thread::sleep(slow_structured_io_delay(run));

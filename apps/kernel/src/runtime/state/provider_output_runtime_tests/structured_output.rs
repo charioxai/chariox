@@ -2877,8 +2877,15 @@ async fn repeated_stalled_opencode_session_status_settles_as_retryable_provider_
         .expect("stalled turn should record a typed failure outcome");
     assert_eq!(
         (failure.kind, failure.retryable),
-        (crate::provider::TurnOutcomeKind::ProviderCrashed, true),
-        "stalled OpenCode poll must settle as retryable provider_crashed, got: {failure:?}"
+        (crate::provider::TurnOutcomeKind::StreamEnded, true),
+        "stalled OpenCode poll must settle as retryable stream_ended, got: {failure:?}"
+    );
+    assert!(
+        failure.reason.contains("OpenCode stopped responding")
+            && failure
+                .reason
+                .contains("Send your message again to continue."),
+        "stalled OpenCode poll must tell the conversation in plain words with next step, got: {failure:?}"
     );
     let run_after = runtime
         .owned
@@ -2982,8 +2989,15 @@ async fn stalled_opencode_prompt_dispatch_settles_as_provider_crashed_not_cancel
         .expect("stalled dispatch must record provider_crashed failure outcome");
     assert_eq!(
         (failure.kind, failure.retryable),
-        (crate::provider::TurnOutcomeKind::ProviderCrashed, true),
-        "stalled OpenCode dispatch must classify as retryable provider_crashed, got: {failure:?}"
+        (crate::provider::TurnOutcomeKind::StreamEnded, true),
+        "stalled OpenCode dispatch must classify as retryable stream_ended, got: {failure:?}"
+    );
+    assert!(
+        failure.reason.contains("OpenCode stopped responding")
+            && failure
+                .reason
+                .contains("Send your message again to continue."),
+        "stalled OpenCode dispatch must tell the conversation in plain words with next step, got: {failure:?}"
     );
     let run_after = runtime
         .owned
@@ -3256,6 +3270,11 @@ async fn fail_prompt_dispatch_with_opencode_stall_retires_running_provider_run()
         .expect("stalled dispatch must record unresponsive_provider termination");
     assert_eq!(
         (failure.kind, failure.retryable),
-        (crate::provider::TurnOutcomeKind::ProviderCrashed, true)
+        (crate::provider::TurnOutcomeKind::StreamEnded, true)
+    );
+    assert!(
+        failure.reason.contains("OpenCode stopped responding"),
+        "expected plain-language unresponsive notice, got {:?}",
+        failure.reason
     );
 }

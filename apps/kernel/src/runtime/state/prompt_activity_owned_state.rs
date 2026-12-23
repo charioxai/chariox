@@ -529,11 +529,16 @@ impl KernelRuntimeOwnedState {
                 &error,
             )
         };
+        let provider_name = provider_run
+            .as_ref()
+            .map(|run| run.provider())
+            .unwrap_or(adapter_key);
         let provider_termination =
-            crate::provider::is_opencode_server_stall_error(adapter_key, &error).then(|| {
+            crate::provider::is_unresponsive_provider_error(&error).then(|| {
                 let reason =
                     self.scrub_room_provider_diagnostic(&finished.session_id, diagnostic.clone());
-                crate::provider::ProviderRunTermination::unresponsive_provider(
+                crate::provider::ProviderRunTermination::unresponsive_provider_for(
+                    provider_name,
                     &reason,
                     crate::session::unix_epoch_ms(),
                 )

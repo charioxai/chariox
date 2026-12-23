@@ -235,10 +235,25 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         termination: &crate::provider::ProviderRunTermination,
     ) {
+        self.record_failed_provider_tools_with_reason(
+            session_id,
+            provider_run_id,
+            agent_id,
+            &termination.reason,
+        );
+    }
+
+    pub(super) fn record_failed_provider_tools_with_reason(
+        &self,
+        session_id: &str,
+        provider_run_id: &str,
+        agent_id: &str,
+        reason: &str,
+    ) {
         let metadata = self.active_prompt_transcript_metadata_for_agent(session_id, Some(agent_id));
         let outputs = self
             .prompt_activity
-            .take_failed_provider_tools(provider_run_id, &termination.reason)
+            .take_failed_provider_tools(provider_run_id, reason)
             .into_iter()
             .map(|chunk| {
                 let entry = SessionHistoryEntry::provider_output(

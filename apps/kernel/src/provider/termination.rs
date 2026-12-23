@@ -188,12 +188,23 @@ impl ProviderRunTermination {
 
     /// The local provider server stopped answering requests and was retired.
     pub fn unresponsive_provider(reason: &str, timestamp_ms: u64) -> Self {
+        Self::unresponsive_provider_for("", reason, timestamp_ms)
+    }
+
+    /// Any provider stopped answering requests and Chariox ended the turn (Row 1509).
+    pub fn unresponsive_provider_for(provider: &str, reason: &str, timestamp_ms: u64) -> Self {
+        let name = super::descriptors::provider_descriptor_for_launch_id(provider)
+            .map(|descriptor| descriptor.display_name)
+            .unwrap_or("The provider");
+        let plain = format!(
+            "{name} stopped responding, so Chariox stopped this reply. Send your message again to continue."
+        );
         Self::bounded(
             ProviderRunTerminationCategory::RuntimeFailure,
             reason,
             "provider process stopped responding",
             timestamp_ms,
-            TurnOutcome::provider_failure(TurnOutcomeKind::ProviderCrashed, true),
+            TurnOutcome::new(TurnOutcomeKind::StreamEnded, true, &plain),
         )
     }
 

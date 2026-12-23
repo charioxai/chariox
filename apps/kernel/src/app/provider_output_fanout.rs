@@ -83,10 +83,25 @@ impl ProviderOutputFanout {
         provider_run_id: &str,
         termination: &crate::provider::ProviderRunTermination,
     ) {
+        self.fail_pending_tools_with_reason(
+            activity,
+            session_id,
+            provider_run_id,
+            &termination.reason,
+        );
+    }
+
+    pub(crate) fn fail_pending_tools_with_reason(
+        &self,
+        activity: &crate::app::PromptActivityStore,
+        session_id: &str,
+        provider_run_id: &str,
+        reason: &str,
+    ) {
         let recipients = self
             .attachment_store
             .list_session_attachment_ids(session_id);
-        for chunk in activity.take_failed_provider_tools(provider_run_id, &termination.reason) {
+        for chunk in activity.take_failed_provider_tools(provider_run_id, reason) {
             self.fan_out(
                 session_id,
                 provider_run_id,

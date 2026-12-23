@@ -124,10 +124,6 @@ impl KernelRuntimeState {
                 );
             }
         }
-        if let Some(termination) = provider_termination.as_ref() {
-            // Settle tools before failure clears activity or promotes a queued turn.
-            owned.record_failed_provider_tools(session_id, provider_run_id, &agent_id, termination);
-        }
         let guarded_prompt_id = active_prompt.id().to_string();
         // A stop from Health is plain to the person; what the provider printed
         // while its tree was stopped stays in the kernel log.
@@ -168,6 +164,20 @@ impl KernelRuntimeState {
             return Ok(true);
         }
         let safe_message = failure.notice();
+        if failure.is_error() {
+            // Settle any in-progress tools before failure clears activity or promotes a queued turn,
+            // even when a provider stall settles without a separate ProviderRunTermination (Row 1509).
+            let tool_reason = provider_termination
+                .as_ref()
+                .map(|termination| termination.reason.as_str())
+                .unwrap_or(&safe_message);
+            owned.record_failed_provider_tools_with_reason(
+                session_id,
+                provider_run_id,
+                &agent_id,
+                tool_reason,
+            );
+        }
         let resume_notice = self.usage_limit_resume_notice(&agent_id, &active_prompt, &failure);
         let failed_attempt = FailedProviderAttempt {
             provider_run: &provider_run,
@@ -1016,14 +1026,11 @@ impl KernelRuntimeState {
         };
         let diagnostic =
             format!("Structured provider output polling failed after repeated failures: {error}");
-        let adapter_key = self
-            .owned
-            .provider_store
-            .get_run(provider_run_id)?
-            .adapter_key()
-            .to_string();
-        let termination = if crate::provider::is_opencode_server_stall_error(&adapter_key, error) {
-            crate::provider::ProviderRunTermination::unresponsive_provider(
+        let run = self.owned.provider_store.get_run(provider_run_id)?;
+        let adapter_key = run.adapter_key().to_string();
+        let termination = if crate::provider::is_unresponsive_provider_error(error) {
+            crate::provider::ProviderRunTermination::unresponsive_provider_for(
+                run.provider(),
                 &diagnostic,
                 crate::session::unix_epoch_ms(),
             )
