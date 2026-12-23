@@ -46,27 +46,30 @@ function machineWith(answer: readonly AppInstallationRecord[] | null, remembered
   return { seen, navigator: { watchKernelResource, data } }
 }
 
-/** Presses the notices one after the other, without a pause, and waits for the last word. */
-async function tap(entries: InboxEntry | readonly InboxEntry[], { answer = onlyNotes, remembered = null, state = "connected", afterMs = 5 }: { readonly afterMs?: number; readonly answer?: readonly AppInstallationRecord[]; readonly remembered?: readonly AppInstallationRecord[] | null; readonly state?: OutlineKernel["connectivity"]["state"] } = {}) {
+/** Presses the notices one after the other, `pauseMs` apart, and waits for the last word. */
+async function tap(entries: InboxEntry | readonly InboxEntry[], { answer = onlyNotes, remembered = null, state = "connected", afterMs = 5, pauseMs = 0 }: { readonly afterMs?: number; readonly pauseMs?: number; readonly answer?: readonly AppInstallationRecord[]; readonly remembered?: readonly AppInstallationRecord[] | null; readonly state?: OutlineKernel["connectivity"]["state"] } = {}) {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "https://chariox.test/" })
   const names = ["window", "document", "HTMLElement", "Node", "Event", "IS_REACT_ACT_ENVIRONMENT"] as const
   const globals = globalThis as Record<string, unknown>, previous = names.map(name => [name, globals[name]] as const)
   Object.assign(globals, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, Event: dom.window.Event, IS_REACT_ACT_ENVIRONMENT: true })
   const said: string[] = [], opened: string[] = [], { navigator, seen } = machineWith(answer, remembered, false, afterMs)
   const root = createRoot(dom.window.document.getElementById("root")!)
-  let open: ReturnType<typeof useNotificationAppOpener> | null = null
+  let open: ReturnType<typeof useNotificationAppOpener> | null = null, shown: string | null = null
   function Probe() {
-    open = useNotificationAppOpener(navigator, [notes], outlineOf(state), (_kernel, installationId, name) => { opened.push(`${installationId} ${name}`) }, message => { said.push(message) })
+    open = useNotificationAppOpener(navigator, [notes], outlineOf(state), (_kernel, installationId, name) => { opened.push(`${installationId} ${name}`) }, message => { said.push(message); shown = message }, message => { if (shown === message) shown = null })
     return null
   }
   try {
     act(() => { root.render(<Probe />) })
     let result = false
-    for (const entry of [entries].flat()) result = openInboxTarget(entry, { openRoom: () => {}, openApp: open! })
+    for (const [index, entry] of [entries].flat().entries()) {
+      if (index > 0 && pauseMs > 0) await new Promise(done => setTimeout(done, pauseMs))
+      result = openInboxTarget(entry, { openRoom: () => {}, openApp: open! })
+    }
     const atOnce = [...said]
     for (let i = 0; i < 200 && !result && (said.at(-1) ?? "Looking for ").startsWith("Looking for "); i++) await new Promise(done => setTimeout(done, 5))
     await new Promise(done => setTimeout(done, 20))
-    return { result, said, atOnce, opened, seen }
+    return { result, said, shown: shown as string | null, atOnce, opened, seen }
   } finally {
     act(() => root.unmount())
     Object.assign(globals, Object.fromEntries(previous))
@@ -147,7 +150,7 @@ test("a machine known to be out of reach is not asked: the press says so at once
   for (const [state, words] of [
     ["offline", "Home server is offline. Old App can’t be opened now."],
     ["unreachable", "Home server can’t be reached. Old App can’t be opened now."],
-    ["access-expired", "Old App can’t open: you are not signed in to Home server."],
+    ["access-expired", "Your access to Home server has ended. Old App can’t be opened now."],
   ] as const) {
     const { said, atOnce, seen } = await tap(old, { state })
     assert.deepEqual(atOnce, [words])
@@ -159,7 +162,12 @@ test("a machine known to be out of reach is not asked: the press says so at once
 test("only the notice pressed last gets an answer, and none comes after another App opened", async () => {
   const old = notice({ appId: "com.example.old", appName: "Old App" }), older = notice({ appId: "com.example.older", appName: "Older App" })
   assert.deepEqual((await tap([old, older], { afterMs: 400 })).said, ["Looking for Older App on Home server…", "Older App is no longer installed on Home server."])
-  const { said, opened } = await tap([old, notice({ appId: "com.example.notes", appName: "Notes" })], { afterMs: 10 })
+  const notesNotice = notice({ appId: "com.example.notes", appName: "Notes" })
+  const { said, opened } = await tap([old, notesNotice], { afterMs: 10 })
   assert.deepEqual(said, [])
   assert.deepEqual(opened, ["inst-notes Notes"])
+  const slow = await tap([old, notesNotice], { afterMs: 400, pauseMs: 250 })
+  assert.deepEqual(slow.said, ["Looking for Old App on Home server…"])
+  assert.equal(slow.shown, null, "the words of the wait go when another App opens")
+  assert.deepEqual(slow.opened, ["inst-notes Notes"])
 })
