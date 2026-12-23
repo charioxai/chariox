@@ -86,17 +86,26 @@ test('typing while the same page reloads still arrives there, once and in order'
 })
 
 /** The next page has begun but shows nothing yet, so the old one is still on screen: letters typed there wait for it. */
-const typedBeforeItShows = (page, url) => page.evaluate(async url => {
+const typedBeforeItShows = (page, url, seen) => page.evaluate(async ({ url, seen }) => {
+  if (seen) kernel.session.renderer.seenDocument = () => seen === 'nothing' ? undefined : seen
   kernel.open('two', url, false); await kernel.wait(100)
   for (const key of 'made') { kernel.key(key); await kernel.wait(20) }
   const waited = kernel.took.length === 0
   kernel.open('two', url); await kernel.wait(1200)
   return { waited, took: kernel.took, failure: kernel.failure }
-}, url)
+}, { url, seen })
 
 test('letters typed ahead on the old page follow to its own site only', async t => {
   assert.deepEqual(await typedBeforeItShows(await viewer(t), 'https://a.example/next'), { waited: true, took: ['two m', 'two a', 'two d', 'two e'], failure: undefined })
   assert.deepEqual(await typedBeforeItShows(await viewer(t), 'https://b.example/form'), { waited: true, took: [], failure: undefined })
+})
+
+test('letters typed for the next page while the video already shows it arrive there, whatever copy lies under the video', async t => {
+  assert.deepEqual(await typedBeforeItShows(await viewer(t), 'https://b.example/form', 'two'), { waited: true, took: ['two m', 'two a', 'two d', 'two e'], failure: undefined })
+})
+
+test('letters typed before the tab showed any page go to its first page', async t => {
+  assert.deepEqual(await typedBeforeItShows(await viewer(t), 'https://b.example/form', 'nothing'), { waited: true, took: ['two m', 'two a', 'two d', 'two e'], failure: undefined })
 })
 
 test('letters typed on the kept copy of a page visited before go to that page when it opens again', async t => {

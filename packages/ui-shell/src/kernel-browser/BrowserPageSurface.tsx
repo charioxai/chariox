@@ -27,6 +27,7 @@ import { pageHoldsScreen, useScreenWake } from "./screen-wake.js"
 import { watchElement } from "./watched.js"
 import { createMirrorScrollThumbs } from "./mirror-scroll-thumbs.js"
 import { lastBrowserPicture } from "./last-picture.js"
+import { shownPageOfTab } from "../kernel/mirror-input-page.js"
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
 import { BrowserContextMenu, type BrowserContextMenuActions, type BrowserContextMenuRequest } from "./BrowserContextMenu.js"
 
@@ -293,7 +294,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     // initial snapshots and hidden handover frames never lay out at the 1280x800 fallback.
     seedMirrorFrameSize(root.getBoundingClientRect())
     setVideoMoving(false)
-    runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onVideoMoving:moving=>{if(active)setVideoMoving(moving)},onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
+    runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,shownPage:shownPageOfTab(view.tab.tab_id),displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onVideoMoving:moving=>{if(active)setVideoMoving(moving)},onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
       // Protocol 482 renderers own wheel/selection handling inside the sandbox.
       onMirror:(mirror,wire)=>{if(!active)return;releaseWheel?.();releaseWheel=undefined;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active)activity.current?.(latest.current)};releaseActivity=watchMirrorActivity(frame,noteActivity);zoom?.attach();mirror.renderer.activity=()=>{zoom?.attach();unlockRemoteBrowserAudio();noteActivity()};if(wire===1&&frame.contentDocument)releaseWheel=guardMirrorWheel(frame.contentDocument);frame.title="Browser page";lastPlacedViewport="";resize()},
       // A navigation is page activity: the cached view (os-view-cache-page) never copies a page mid-navigation.
