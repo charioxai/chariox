@@ -2516,6 +2516,53 @@ mod tests {
             .any(|prompt| prompt.id() == queued.id()));
     }
 
+    /// Row 1770: "Send now" waits until the messages before it have been answered. When the person
+    /// stops the turn meanwhile, the message stays in the queue: nothing goes to the worker.
+    #[tokio::test]
+    async fn row_1770_a_message_that_waited_is_not_sent_into_a_stopped_turn() {
+        let (runtime, session, agent, attachment, _) =
+            mp11_fixture(crate::DaemonConfig::for_tests()).await;
+        mp11_submit(&runtime, &session, &agent, &attachment, "active");
+        let queued = mp11_submit(&runtime, &session, &agent, &attachment, "queued");
+        let snapshot = runtime.owned.session_store.get_session(&session).unwrap();
+        let prompts = &runtime.owned.prompt_state_owner;
+        let waiting = || {
+            let (_, waiting) = prompts.state_parts(&snapshot, &agent);
+            waiting
+                .into_iter()
+                .find(|prompt| prompt.id() == queued.id())
+                .expect("the message should still wait")
+        };
+        let message_before_it = runtime.leased_agent_operations.lock(&agent).await;
+        let stop_meanwhile = async {
+            while !waiting().remote_steer_reserved() {
+                tokio::task::yield_now().await;
+            }
+            prompts
+                .begin_cancelling_active_prompt(&snapshot, &agent)
+                .expect("the running turn should stop");
+            drop(message_before_it);
+        };
+        let (sent, ()) = tokio::join!(
+            runtime.steer_queued_prompt_with_external_authority(
+                &session,
+                &agent,
+                &attachment,
+                queued.id(),
+                None,
+            ),
+            stop_meanwhile,
+        );
+        let refusal = sent.err().expect("a stopped turn takes no message");
+        assert!(
+            refusal.to_string().contains("is no longer running"),
+            "{refusal}"
+        );
+        let waiting = waiting();
+        assert!(waiting.remote_steer_outcome_uncertainty().is_none());
+        assert!(!waiting.remote_steer_reserved());
+    }
+
     #[tokio::test]
     async fn mp11_credential_release_revalidates_after_approval_wait() {
         let (runtime, session, agent, _, binding) =
