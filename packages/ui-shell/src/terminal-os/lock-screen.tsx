@@ -191,7 +191,7 @@ const LockSound = memo(function LockSound({ navigator, kernelId, value }: {
   const sound = parseLockScreenSound(value)
   if (!sound) return null
   const shown = JSON.stringify(sound), failed = refused === shown
-  const line = failed ? "That did not work. Try again." : sound.line
+  const line = failed ? "Did not work. Try again." : sound.line
   return (
     <section className="device-lock-notif-card device-lock-sound" aria-label="Now playing" data-lock-sound={sound.playing ? "playing" : "paused"}>
       <span className="device-lock-notif-icon" aria-hidden="true"><IconMusic size={20} stroke={1.8} /></span>

@@ -32,7 +32,7 @@ const NO_SCREEN: &str = "no_screen";
 /// A locked screen offers to go on with a paused or failed sound for this long.
 const OFFERED_ON_LOCK_SCREEN: Duration = Duration::from_secs(10 * 60);
 /// What a locked screen says of a failed sound. The App knows the exact reason and what else helps.
-const FAILED_ON_LOCK_SCREEN: &str = "This could not be played. Try again.";
+const FAILED_ON_LOCK_SCREEN: &str = "Could not play. Try again.";
 /// The page moves the position with the clock itself; only a larger difference is a change.
 const DRIFT_MS: u64 = 1_500;
 

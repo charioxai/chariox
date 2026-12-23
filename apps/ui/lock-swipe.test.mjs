@@ -120,7 +120,7 @@ test("row 1764: what plays is named and paused without a PIN, above the ways to 
   assert.equal(await lock.stage(), "cover", "no PIN asked")
   await page.evaluate(() => globalThis.lock.refuse())
   await press.tap()
-  await bar.getByText("That did not work. Try again.").waitFor()
+  await bar.getByText("Did not work. Try again.").waitFor()
   await lock.swipe(bar, 0, -200)
   assert.equal(await lock.stage(), "pin", "a swipe that starts on it unlocks")
 })
@@ -136,7 +136,7 @@ test("row 1764: only a refused press says so, and only while the same is shown",
   const one = { title: "One", line: "The Tones", playing: true }
   const lock = await openLockScreen(t, 0, one)
   if (!lock) return
-  const { page } = lock, bar = page.locator("[data-lock-sound]"), refused = bar.getByText("That did not work. Try again.")
+  const { page } = lock, bar = page.locator("[data-lock-sound]"), refused = bar.getByText("Did not work. Try again.")
   await page.evaluate(() => { globalThis.free = globalThis.lock.hold() })
   await bar.getByRole("button", { name: "Pause", exact: true }).tap()
   await page.evaluate(sound => globalThis.lock.show(0, sound), { ...one, playing: false })
