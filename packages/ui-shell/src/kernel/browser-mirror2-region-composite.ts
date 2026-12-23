@@ -188,6 +188,111 @@ export function ancestorClipRect(element: Element, owner: Document): RegionClipB
   return hasClip ? { left, top, right, bottom } : undefined
 }
 
+const colorAlpha = (value: string | undefined): number => {
+  if (!value) return 0
+  const s = value.trim().toLowerCase()
+  if (!s || s === 'transparent' || s === 'none' || s === 'initial') return 0
+  const slash = s.match(/\/\s*([\d.]+%?)\s*\)$/)
+  if (slash) {
+    const raw = slash[1]!
+    const n = parseFloat(raw)
+    if (!Number.isFinite(n)) return 0
+    return Math.max(0, Math.min(1, raw.endsWith('%') ? n / 100 : n))
+  }
+  const comma = s.match(/^(?:rgba|hsla)\([^,]+,[^,]+,[^,]+,\s*([\d.]+%?)\s*\)$/)
+  if (comma) {
+    const raw = comma[1]!
+    const n = parseFloat(raw)
+    if (!Number.isFinite(n)) return 0
+    return Math.max(0, Math.min(1, raw.endsWith('%') ? n / 100 : n))
+  }
+  return 1
+}
+
+const hasTranslucentBackgroundImage = (value: string | undefined): boolean =>
+  Boolean(value && value !== 'none' && /(?:rgba|hsla)\([^)]*\)|\/\s*0?\.\d+|\/\s*[1-9]?\d%/i.test(value))
+
+const isOwnOverlayNode = (el: Element): boolean =>
+  el.hasAttribute?.('data-chariox-region-video') || el.hasAttribute?.('data-chariox-region-held')
+
+/**
+ * Row 1724: an overlying element painted above `element` (for example a cookie-notice dark backdrop)
+ * already composites over the kernel's captured pixels. Showing the captured video inside `element`
+ * would lay the mirrored copy's semi-transparent cover over it a second time, darkening it twice.
+ */
+function coveredByTranslucentOverlay(element: HTMLElement, owner: Document): boolean {
+  const root = rootRect(element, owner)
+  const doc = root.doc
+  const view = doc.defaultView
+  if (!view || typeof doc.elementsFromPoint !== 'function' || !(root.width > 2 && root.height > 2)) return false
+  const bounds = ancestorClipRect(element, owner)
+  const left = Math.max(root.x, bounds?.left ?? 0, 0)
+  const top = Math.max(root.y, bounds?.top ?? 0, 0)
+  const right = Math.min(root.x + root.width, bounds?.right ?? Infinity, view.innerWidth > 0 ? view.innerWidth : Infinity)
+  const bottom = Math.min(root.y + root.height, bounds?.bottom ?? Infinity, view.innerHeight > 0 ? view.innerHeight : Infinity)
+  const visW = right - left, visH = bottom - top
+  if (!(visW > 2 && visH > 2)) return false
+
+  // Walk composed ancestors up to `root.doc` so we know both `element`'s target in `root.doc`
+  // and which shared ancestors to exclude when computing an overlay's own effective opacity.
+  const ownChain = new Set<Element>()
+  let targetInRoot: Element | null = null
+  for (let at: Element | null = element, depth = 0; at && depth < DEPTH; depth++) {
+    ownChain.add(at)
+    if (!targetInRoot && at.ownerDocument === doc) targetInRoot = at
+    const nodeRoot = at.getRootNode?.() as (Node & { host?: Element }) | undefined
+    const frame: Element | null | undefined = at.ownerDocument?.defaultView?.frameElement
+    at = at.assignedSlot ?? at.parentElement ?? (nodeRoot?.nodeType === 11 ? nodeRoot.host ?? null : null) ?? (frame && frame.ownerDocument !== owner ? frame : null)
+  }
+  const target = targetInRoot ?? element
+
+  const samples: ReadonlyArray<readonly [number, number]> = [
+    [left + visW * 0.5, top + visH * 0.5],
+    [left + visW * 0.25, top + visH * 0.25],
+    [left + visW * 0.75, top + visH * 0.25],
+    [left + visW * 0.25, top + visH * 0.75],
+    [left + visW * 0.75, top + visH * 0.75],
+  ]
+
+  for (const [x, y] of samples) {
+    const stack = doc.elementsFromPoint(x, y)
+    const targetIdx = stack.indexOf(target)
+    const limit = targetIdx >= 0 ? targetIdx : stack.length
+    for (let i = 0; i < limit; i++) {
+      const above = stack[i]!
+      if (above === target || ownChain.has(above) || target.contains(above) || isOwnOverlayNode(above)) continue
+      if (above === doc.documentElement || above === doc.body) continue
+      const st = view.getComputedStyle(above)
+      if (st.visibility && st.visibility !== 'visible') continue
+      let op = 1
+      for (let a: Element | null = above, d = 0; a && d < DEPTH && !ownChain.has(a); d++) {
+        const aView = a.ownerDocument?.defaultView
+        if (aView) {
+          const raw = aView.getComputedStyle(a).opacity
+          if (raw !== '' && raw !== undefined) {
+            const n = Number(raw)
+            if (Number.isFinite(n)) op *= Math.max(0, Math.min(1, n))
+          }
+        }
+        const aRoot = a.getRootNode?.() as (Node & { host?: Element }) | undefined
+        a = a.assignedSlot ?? a.parentElement ?? (aRoot?.nodeType === 11 ? aRoot.host ?? null : null)
+      }
+      if (op <= 0) continue
+      const bgAlpha = colorAlpha(st.backgroundColor)
+      const hasBgImage = Boolean(st.backgroundImage && st.backgroundImage !== 'none')
+      const hasBackdropFilter = Boolean(st.backdropFilter && st.backdropFilter !== 'none')
+      const hasBlend = Boolean(st.mixBlendMode && st.mixBlendMode !== 'normal')
+      if (hasBackdropFilter || hasBlend) return true
+      if (bgAlpha > 0 && bgAlpha < 1) return true
+      if ((bgAlpha > 0 || hasBgImage) && op < 1) return true
+      if (hasTranslucentBackgroundImage(st.backgroundImage)) return true
+      // A solid opaque layer above this sample point hides any translucent backdrop behind it here.
+      if (bgAlpha >= 1 && op >= 1) break
+    }
+  }
+  return false
+}
+
 /** The element's on-screen size when it is composited, else undefined. */
 export function compositedSize(element: HTMLElement, layout: readonly [number, number], owner: Document): [number, number] | undefined {
   const r = element.getBoundingClientRect()
@@ -205,5 +310,6 @@ export function compositedSize(element: HTMLElement, layout: readonly [number, n
     const frame: Element | null | undefined = view?.frameElement
     at = at.assignedSlot ?? at.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null) ?? (frame && frame.ownerDocument !== owner ? frame : null)
   }
+  if (!composited && coveredByTranslucentOverlay(element, owner)) composited = true
   return composited ? [Math.ceil(r.width), Math.ceil(r.height)] : undefined
 }

@@ -2958,6 +2958,84 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // The cause (a fixed token, never page text) or false: diagnostics and the service's settle window.
     const hasMask = v => Boolean(v && !/^(?:none(?:\s*,\s*none)*)$/i.test(v.trim()));
+    // Row 1724: an overlying element painted above `node` (e.g. a cookie-notice semi-transparent dark backdrop)
+    // already composites over the kernel's captured screen pixels; rendering the captured video inside `node`
+    // would lay the mirrored copy's semi-transparent cover over it a second time.
+    const colorAlpha = value => {
+      if (!value) return 0;
+      const s = String(value).trim().toLowerCase();
+      if (!s || s === 'transparent' || s === 'none' || s === 'initial') return 0;
+      const slash = s.match(/\/\s*([\d.]+%?)\s*\)$/);
+      if (slash) {
+        const raw = slash[1], n = parseFloat(raw);
+        return Number.isFinite(n) ? Math.max(0, Math.min(1, raw.endsWith('%') ? n / 100 : n)) : 0;
+      }
+      const comma = s.match(/^(?:rgba|hsla)\([^,]+,[^,]+,[^,]+,\s*([\d.]+%?)\s*\)$/);
+      if (comma) {
+        const raw = comma[1], n = parseFloat(raw);
+        return Number.isFinite(n) ? Math.max(0, Math.min(1, raw.endsWith('%') ? n / 100 : n)) : 0;
+      }
+      return 1;
+    };
+    const hasTranslucentBgImage = value => Boolean(value && value !== 'none' && /(?:rgba|hsla)\([^)]*\)|\/\s*0?\.\d+|\/\s*[1-9]?\d%/i.test(value));
+    const coveredByTranslucentOverlay = node => {
+      if (node.nodeType !== 1) return false;
+      const [bx, by, bw, bh] = topBox(node);
+      const rootDoc = document, rootView = window;
+      if (!rootView || typeof rootDoc.elementsFromPoint !== 'function' || !(bw > 2 && bh > 2)) return false;
+      const left = Math.max(bx, 0), top = Math.max(by, 0);
+      const right = Math.min(bx + bw, rootView.innerWidth > 0 ? rootView.innerWidth : Infinity);
+      const bottom = Math.min(by + bh, rootView.innerHeight > 0 ? rootView.innerHeight : Infinity);
+      const visW = right - left, visH = bottom - top;
+      if (!(visW > 2 && visH > 2)) return false;
+      const ownChain = new Set();
+      let targetInRoot = null;
+      for (let a = node, d = 0; a && d < DEPTH; d++, a = flatAncestor(a, true)) {
+        ownChain.add(a);
+        if (!targetInRoot && a.ownerDocument === rootDoc) targetInRoot = a;
+      }
+      targetInRoot ??= node;
+      const samples = [
+        [left + visW * 0.5, top + visH * 0.5],
+        [left + visW * 0.25, top + visH * 0.25],
+        [left + visW * 0.75, top + visH * 0.25],
+        [left + visW * 0.25, top + visH * 0.75],
+        [left + visW * 0.75, top + visH * 0.75],
+      ];
+      for (const [x, y] of samples) {
+        const stack = rootDoc.elementsFromPoint(x, y);
+        const at = stack.indexOf(targetInRoot);
+        const limit = at >= 0 ? at : stack.length;
+        for (let i = 0; i < limit; i++) {
+          const above = stack[i];
+          if (above === targetInRoot || ownChain.has(above) || targetInRoot.contains(above)) continue;
+          if (above === rootDoc.documentElement || above === rootDoc.body) continue;
+          if (at < 0 && !paintsBehind(targetInRoot, above)) continue;
+          const st = styleOf(above);
+          if (st.visibility && st.visibility !== 'visible') continue;
+          let op = 1;
+          for (let a = above, d = 0; a && d < DEPTH && !ownChain.has(a); d++, a = flatAncestor(a, false)) {
+            if (a.nodeType !== 1) continue;
+            const raw = styleOf(a).opacity;
+            if (raw !== '' && raw !== undefined) {
+              const n = Number(raw);
+              if (Number.isFinite(n)) op *= Math.max(0, Math.min(1, n));
+            }
+          }
+          if (op <= 0) continue;
+          const bgAlpha = colorAlpha(st.backgroundColor);
+          const hasBgImage = Boolean(st.backgroundImage && st.backgroundImage !== 'none');
+          const hasBackdropFilter = Boolean(st.backdropFilter && st.backdropFilter !== 'none');
+          const hasBlend = Boolean(st.mixBlendMode && st.mixBlendMode !== 'normal');
+          if (hasBackdropFilter || hasBlend) return true;
+          if (bgAlpha > 0 && bgAlpha < 1) return true;
+          if ((bgAlpha > 0 || hasBgImage) && op < 1) return true;
+          if (hasTranslucentBgImage(st.backgroundImage)) return true;
+          if (bgAlpha >= 1 && op >= 1) break;
+        }
+      }
+      return false;
+    };
     const distorted = node => {
       const [, , width, height] = box(node), [layoutWidth, layoutHeight] = layoutSize(node);
       if (Math.abs(width - layoutWidth) > 1 || Math.abs(height - layoutHeight) > 1) return 'size';
@@ -2967,6 +3045,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const cause = style.filter !== 'none' ? 'filter' : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : (hasMask(style.maskImage) || hasMask(style.webkitMaskImage)) ? 'mask' : '';
         if (cause) return cause + (at === node ? '' : '_ancestor');
       }
+      if (coveredByTranslucentOverlay(node)) return 'overlay';
       // A script-disabled mirror cannot reliably paint video inside canvas fallback content.
       // Its region is already composited by Chrome and must use a root video patch.
       return node.namespaceURI === HTML && node.localName === 'canvas' ? 'canvas' : false;

@@ -690,3 +690,147 @@ test('Row 1449: Shadow DOM wrapper attr mutations end direct leases and break st
   assert.equal(external.ended(), 0, 'external sibling direct lease must stay active');
   await f.stream.chain;
 });
+
+test('Row 1724: translucent cookie cover marks video distorted=overlay in observer and retires lease cleanly when dismissed', async () => {
+  // 1. Real observer expression detects translucent overlay above <video> and clears it once removed.
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const HTML = 'http://www.w3.org/1999/xhtml';
+  const makeNode = (tag, style, rect) => {
+    const node = {
+      nodeType: 1,
+      namespaceURI: HTML,
+      localName: tag,
+      tagName: tag.toUpperCase(),
+      attributes: [],
+      childNodes: [],
+      children: [],
+      isConnected: true,
+      parentNode: null,
+      parentElement: null,
+      offsetWidth: rect.width,
+      offsetHeight: rect.height,
+      clientLeft: 0,
+      clientTop: 0,
+      clientWidth: rect.width,
+      clientHeight: rect.height,
+      readyState: tag === 'video' ? 4 : 0,
+      videoWidth: tag === 'video' ? rect.width : 0,
+      videoHeight: tag === 'video' ? rect.height : 0,
+      _style: style,
+      getBoundingClientRect: () => rect,
+      getAttribute: () => null,
+      hasAttribute: () => false,
+      getRootNode: () => doc,
+      matches: () => false,
+      querySelectorAll: () => [],
+      getElementsByTagName: () => [],
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      style: { cssText: '' },
+      classList: [],
+      contains: other => other === node,
+      compareDocumentPosition: () => 0,
+    };
+    return node;
+  };
+  const baseStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none',
+    rotate: 'none', scale: 'none', mixBlendMode: 'normal', maskImage: 'none', webkitMaskImage: 'none',
+    backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none', backdropFilter: 'none',
+    position: 'static', zIndex: 'auto', overflow: 'visible', overflowX: 'visible', overflowY: 'visible',
+    clipPath: 'none', isolation: 'auto', perspective: 'none', contain: 'none', willChange: 'auto',
+    contentVisibility: 'visible', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px', borderLeftWidth: '0px',
+    paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', paddingLeft: '0px', objectFit: 'contain',
+    content: 'none', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal', fontStretch: '100%',
+  };
+  const videoRect = { x: 400, y: 120, left: 400, top: 120, right: 900, bottom: 420, width: 500, height: 300 };
+  const fullRect = { x: 0, y: 0, left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 };
+  const htmlEl = makeNode('html', { ...baseStyle }, fullRect);
+  const bodyEl = makeNode('body', { ...baseStyle }, fullRect);
+  const videoEl = makeNode('video', { ...baseStyle }, videoRect);
+  const overlayEl = makeNode('div', { ...baseStyle, position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0.5)' }, fullRect);
+  bodyEl.parentNode = bodyEl.parentElement = htmlEl;
+  videoEl.parentNode = videoEl.parentElement = bodyEl;
+  overlayEl.parentNode = overlayEl.parentElement = bodyEl;
+  htmlEl.childNodes = htmlEl.children = [bodyEl];
+  bodyEl.childNodes = bodyEl.children = [videoEl, overlayEl];
+
+  let activeStack = [overlayEl, videoEl, bodyEl, htmlEl];
+  const doc = {
+    nodeType: 9,
+    documentElement: htmlEl,
+    body: bodyEl,
+    head: null,
+    childNodes: [htmlEl],
+    baseURI: 'https://cnn.example/',
+    location: { href: 'https://cnn.example/', hash: '' },
+    styleSheets: [],
+    adoptedStyleSheets: [],
+    fonts: { status: 'loaded', size: 0, [Symbol.iterator]: function* () {}, addEventListener() {}, removeEventListener() {} },
+    activeElement: bodyEl,
+    getSelection: () => null,
+    compatMode: 'CSS1Compat',
+    readyState: 'complete',
+    elementsFromPoint: () => activeStack,
+    querySelectorAll: () => [],
+    getElementsByTagName: () => [],
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  htmlEl.parentNode = doc;
+  const win = {
+    document: doc,
+    innerWidth: 1280,
+    innerHeight: 800,
+    scrollX: 0,
+    scrollY: 0,
+    devicePixelRatio: 2,
+    location: doc.location,
+    getComputedStyle: el => el._style ?? baseStyle,
+    matchMedia: () => ({ matches: true }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    DOMMatrixReadOnly: class { constructor() { this.is2D = true; this.a = 1; this.b = 0; this.c = 0; this.d = 1; } },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 },
+    CSSStyleSheet: class {},
+    AbortController, URL, TextEncoder, Map, Set, WeakMap, WeakSet, Promise, RegExp, Math, JSON, Object, Array, Number, String, Boolean, Error,
+    setTimeout: () => 0, clearTimeout: () => {},
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+  };
+  doc.defaultView = win;
+  for (const n of [htmlEl, bodyEl, videoEl, overlayEl]) n.ownerDocument = doc;
+  win.window = win; win.self = win; win.top = win; win.parent = win; win.globalThis = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const api = win.__charioxMirror2.get('s-r1724');
+  assert.ok(api, 'mirror2 observer initialized');
+  api.snapshot([]);
+  const withCover = api.opaqueBoxes();
+  assert.equal(withCover.length, 1);
+  assert.equal(withCover[0].distorted, 'overlay', 'translucent cookie backdrop must mark video distorted=overlay');
+
+  // Transparent click wrapper (alpha 0) must NOT mark video distorted.
+  overlayEl._style = { ...baseStyle, position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0)' };
+  assert.equal(api.opaqueBoxes()[0].distorted, undefined, 'transparent wrapper must not mark video distorted');
+
+  // OneTrust style: solid color with opacity < 1 must mark video distorted=overlay.
+  overlayEl._style = { ...baseStyle, position: 'fixed', backgroundColor: 'rgb(0, 0, 0)', opacity: '0.5' };
+  assert.equal(api.opaqueBoxes()[0].distorted, 'overlay', 'opacity < 1 solid backdrop must mark video distorted=overlay');
+
+  // Dismissing the cookie overlay clears distorted so lease transitions back cleanly.
+  activeStack = [videoEl, bodyEl, htmlEl];
+  assert.equal(api.opaqueBoxes()[0].distorted, undefined, 'removing overlay clears distorted');
+
+  // 2. Mirror2Regions lease stays steady while overlay persists and retires cleanly when sibling overlay is dismissed.
+  const f = fixture();
+  f.boxes[0].distorted = 'overlay';
+  const lease = await f.regions.resolve(f.target, 'owner');
+  assert.equal(await lease.publishCurrent(), true, 'overlay lease stays steady while cover remains');
+  f.boxes[0].distorted = false;
+  f.regions.revalidateStreamLeases(f.stream);
+  await f.stream.chain;
+  assert.equal(lease.isAlive(), false, 'dismissing translucent cover retires overlay lease for clean re-open');
+});
