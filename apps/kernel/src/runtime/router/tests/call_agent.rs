@@ -3799,6 +3799,16 @@ fn row_1967_the_agent_that_asked_for_a_call_reads_it_by_itself_and_its_room_keep
     let (rig, vault) = rig_with_vault(&dir);
     let (helper, helper_token) = rig.second_agent("helper");
     let (_, other_token) = rig.second_agent("other");
+    let (child, child_token) = rig.second_agent("child");
+    rig.harness
+        .dispatch(LocalDaemonRequest::SetAgentParent(
+            crate::local::SetAgentParentRequest {
+                session_id: rig.session_id.clone(),
+                agent_id: child,
+                parent_agent_id: Some(helper.clone()),
+            },
+        ))
+        .expect("the helper gets an agent of its own");
     let state = rig.harness.runtime_state();
     let read = |token: &str, call_id: &str| {
         rig.tool_as(
@@ -3813,7 +3823,8 @@ fn row_1967_the_agent_that_asked_for_a_call_reads_it_by_itself_and_its_room_keep
         assert!(refused.contains("the person's own question"), "{refused}");
     };
 
-    let missed = rig.ring("+491701234567");
+    // Another call with the same person, before the one that is asked for.
+    let missed = rig.ring("+49301234567");
     rig.call(CallCommand::Decline {
         call_id: missed.call_id.clone(),
     });
@@ -3840,6 +3851,7 @@ fn row_1967_the_agent_that_asked_for_a_call_reads_it_by_itself_and_its_room_keep
     let answer = read(&helper_token, &call_id).unwrap();
     assert!(answer.contains("SECRETWORD, nine to five."), "{answer}");
     not_asked(read(&other_token, &call_id));
+    not_asked(read(&child_token, &call_id));
     not_asked(read(&helper_token, &missed.call_id));
     not_asked(
         rig.tool_as(&helper_token, "chariox.call.read", serde_json::json!({}))
