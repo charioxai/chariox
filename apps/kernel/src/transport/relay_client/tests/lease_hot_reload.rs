@@ -21,13 +21,23 @@ struct Worker {
     app: Arc<Mutex<DaemonApp>>,
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
-    // Restart recovery, which ends with the worker.
+    // Restart recovery and the output pump, which end with the worker.
     _recovery: Box<dyn std::any::Any + Send + Sync>,
 }
 
-/// The worker kernel as `run` starts it: handed-over clients first, then restart recovery and
-/// the relay connector on one router. In this test both programs share one process, so the next
-/// one waits for the background tasks of the stopped one to let go of the durable state.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The worker kernel as `run` starts it: handed-over clients first, then the output pump, restart
+/// recovery and the relay connector on one router. The pump also finishes the end of a turn that
+/// could not be published at once; until then the agent's queue waits. In this test both programs
+/// share one process, so the next one waits for the background tasks of the stopped one to let go
+/// of the durable state.
 async fn start_worker(config: &DaemonConfig) -> Worker {
     let app = crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await;
     // A program counts its prompts on from the last one's, which it reads from a file. A test build
@@ -45,6 +55,10 @@ async fn start_worker(config: &DaemonConfig) -> Worker {
             crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
         ),
     );
+    let output = router.runtime_state();
+    let output = AbortOnDrop(tokio::spawn(async move {
+        output.run_provider_output_pump().await
+    }));
     let recovery = router.runtime_state().spawn_durable_restart_recovery();
     let (stop, stop_rx) = watch::channel(false);
     let task = tokio::spawn({
@@ -61,7 +75,7 @@ async fn start_worker(config: &DaemonConfig) -> Worker {
         app,
         stop,
         task,
-        _recovery: Box::new(recovery),
+        _recovery: Box::new((recovery, output)),
     }
 }
 

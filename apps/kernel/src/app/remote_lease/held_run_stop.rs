@@ -6,6 +6,7 @@ use crate::error::DaemonError;
 use crate::execution_lease::LeasedAgent;
 use crate::provider::ProviderRunState;
 use crate::session::{PromptCancellation, PromptQueueItem, PromptStatus};
+use crate::transport::relay_peer::LeasedPromptRejection;
 
 use super::RemoteLeaseRuntime;
 
@@ -112,7 +113,9 @@ impl RemoteLeaseRuntime<'_> {
     /// Whether the turn of a home prompt that is not the agent's active one is over here for
     /// certain. The worker's own prompt of it decides, not the run the home names: a relaunch can
     /// have changed that run, and the home may never have known it. The home sends its next
-    /// message on this answer, so whatever may still start, run or write is not certain.
+    /// message on this answer, so whatever may still start, run or write is not certain. A prompt
+    /// recorded as never received is: its provider never got it, and its receipt keeps a late copy
+    /// out.
     pub(super) fn leased_turn_is_certainly_over(
         &self,
         leased_agent: &LeasedAgent,
@@ -121,17 +124,21 @@ impl RemoteLeaseRuntime<'_> {
         if leased_agent.active_home_prompt_id.as_deref() == Some(home_prompt_id) {
             return Ok(false);
         }
-        let Some(backing_prompt_id) = self
+        let Some(record) = self
             .app
             .worker_prompt_receipts
             .get(&leased_agent.id, home_prompt_id)
-            .filter(|record| {
-                record.receipt.execution_lease_id == leased_agent.lease_id
-                    && record.receipt.phase == WorkerPromptReceiptPhase::Accepted
-            })
-            .and_then(|record| record.backing_prompt_id.clone())
+            .filter(|record| record.receipt.execution_lease_id == leased_agent.lease_id)
         else {
             return Ok(false);
+        };
+        let never_received = match record.receipt.phase {
+            WorkerPromptReceiptPhase::Accepted => false,
+            WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::NotReceived) => true,
+            _ => return Ok(false),
+        };
+        let Some(backing_prompt_id) = record.backing_prompt_id.clone() else {
+            return Ok(never_received);
         };
         let session_id = &leased_agent.backing_session_id;
         let agent_id = &leased_agent.backing_agent_id;
