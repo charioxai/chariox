@@ -103,6 +103,7 @@ Building on `CharioxEncryptedCredentialVaultStore` (M26), `GrantAppAccount` (`do
 - **Owner authority for account binding (`GrantAppAccount`):**
   - Preserves Apps v2 §10: **only the owner may bind an account to an App installation (`GrantAppAccount`); there is no agent tool that binds silently.**
   - Each binding records `auth_kind`, `tcp_endpoints: [{ host, port, starttls }]`, and `vault_binding_id`.
+  - **Questions in Mail's own page (`ui/components/action-modal.mjs`, new in Mail 0.1.5):** an App's page runs in a sandbox that ignores `confirm()`, `alert()` and `prompt()`. Removing an account, deleting with "Confirm before deleting", opening a link whose text names another address, adding a link in rich text and a settings file Mail cannot read all ask or tell in Mail's own window.
   - **Direct UI setup (human actor):** When the owner completes Add Account inside the Mail App view, the owner's client invokes `GrantAppAccount` directly after Vault storage / OAuth capture.
   - **Agent-driven setup:** An agent may run autoconfig discovery and drive the kernel browser up to sign-in/2FA/consent (`popup_browser_region` / `owner_handoff_click` / `owner_handoff_input`) or request an app password (`vault_secret_request` / `credential_secret_capture`). Binding the resulting Vault entry to `com.chariox.mail` ALWAYS requires an explicit owner decision through the existing registered `app_binding_permission` card; only the owner's approval executes `GrantAppAccount`.
 - **Zero-secret worker authentication (`tcp.bind_account`):**

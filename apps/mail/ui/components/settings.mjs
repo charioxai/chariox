@@ -3,6 +3,7 @@
  * Covers: ACC-03..ACC-08, ACC-12, ACC-13, FLD-05..FLD-07, FLD-10,
  *         PRV-01, PRV-02, RD-02 allowlist manager, APP-01..APP-03.
  */
+import { ask, tell } from './action-modal.mjs';
 import {
   ACCOUNT_AVATAR_ICONS,
   ACTOR_COLORS,
@@ -785,8 +786,19 @@ export function createSettingsController({
     removeBtn.className = 'btn-danger-ghost';
     removeBtn.textContent = 'Remove account';
     removeBtn.addEventListener('click', async () => {
-      if (!window.confirm(`Remove ${acc.email} and purge its local cache?`)) return;
-      await callBackend('mail_account_remove', { accountId: acc.id });
+      const yes = await ask({
+        title: `Remove ${acc.email}?`,
+        text: 'Mail deletes what it has stored for this account on this machine. The messages on the mail server stay.',
+        confirmLabel: 'Remove account',
+        danger: true,
+      });
+      if (!yes) return;
+      try {
+        await callBackend('mail_account_remove', { accountId: acc.id });
+      } catch (error) {
+        await tell({ title: `${acc.email} was not removed`, text: error?.message || 'Mail could not remove the account.' });
+        return;
+      }
       callbacks.onAccountsChanged?.();
     });
 
@@ -1032,13 +1044,10 @@ export function createSettingsController({
     importInput.addEventListener('change', async (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
-      try {
-        const parsed = JSON.parse(await file.text());
-        callbacks.onImportSettings(parsed);
-      } catch {
-        window.alert('Invalid settings JSON file.');
-      }
+      const parsed = await file.text().then(JSON.parse).catch(() => null);
       e.target.value = '';
+      if (parsed && typeof parsed === 'object') callbacks.onImportSettings(parsed);
+      else await tell({ title: 'Settings were not imported', text: `${file.name} is not a file with Mail settings.` });
     });
     importLabel.append(importInput);
 

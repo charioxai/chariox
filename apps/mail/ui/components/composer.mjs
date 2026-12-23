@@ -8,6 +8,7 @@
  * - Autosave drafts + `chariox.view.beforeUpdate` flush serialization
  * - Outbox recovery drawer (`paused_rebind`, `partial_failure`, `uncertain`, `queued`, `failed`)
  */
+import { askWebAddress } from './action-modal.mjs';
 import { createCharioxMenu } from './menu.mjs';
 import {
   MAX_DRAFT_SNAPSHOT_BYTES,
@@ -399,16 +400,37 @@ export function createComposerController({
     markDirty();
   });
 
+  /** Asking takes the selection out of the message, so it is put back before the link goes in. */
+  async function addLink() {
+    const selection = document.getSelection();
+    const range = selection?.rangeCount && htmlEditorEl?.contains(selection.anchorNode) ? selection.getRangeAt(0).cloneRange() : null;
+    const address = await askWebAddress({ title: 'Add link', confirmLabel: 'Add link' });
+    if (!address || !isOpen) return;
+    if (navigator.userActivation?.isActive) htmlEditorEl?.focus();
+    if (range) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    if (range && !range.collapsed) {
+      document.execCommand('createLink', false, address);
+    } else {
+      const link = document.createElement('a');
+      link.href = address;
+      link.textContent = address;
+      document.execCommand('insertHTML', false, link.outerHTML);
+    }
+    markDirty();
+  }
+
   formatBarEl?.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-cmd]');
     if (!btn) return;
     const cmd = btn.dataset.cmd;
     if (cmd === 'createLink') {
-      const url = window.prompt('Link URL (https://...)');
-      if (url && /^https?:\/\//i.test(url)) document.execCommand('createLink', false, url);
-    } else {
-      document.execCommand(cmd, false, null);
+      void addLink();
+      return;
     }
+    document.execCommand(cmd, false, null);
     if (navigator.userActivation?.isActive) htmlEditorEl?.focus();
     markDirty();
   });

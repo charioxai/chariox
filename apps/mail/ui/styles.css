@@ -1505,6 +1505,9 @@ input[type="checkbox"]:checked {
   gap: var(--space-3);
 }
 
+#btn-action-confirm { margin-left: auto; }
+.action-modal-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
 .modal-footer {
   display: flex;
   align-items: center;

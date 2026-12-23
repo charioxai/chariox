@@ -4,6 +4,7 @@
  * `chariox.view.beforeUpdate`, `chariox.view.onHandoff`, `chariox.onNavigate`),
  * global keyboard shortcuts, offline/account health banners, Undo toast, and view modules.
  */
+import { ask, closeActionModal, isActionModalOpen, openActionModal } from './components/action-modal.mjs';
 import { createComposerController } from './components/composer.mjs';
 import { createPhoneController } from './components/phone-controller.mjs';
 import {
@@ -271,29 +272,7 @@ function mergeAccountAppearance(accounts) {
   });
 }
 
-// ---- Action Modal helper (Move / Label / Permanent Delete confirm) ----
-function openActionModal({ title, bodyEl, confirmLabel = 'Confirm', danger = false, onConfirm }) {
-  const modal = el('action-modal');
-  const titleEl = el('action-modal-title');
-  const body = el('action-modal-body');
-  const confirmBtn = el('btn-action-confirm');
-  if (!modal || !titleEl || !body || !confirmBtn) return;
-
-  titleEl.textContent = title;
-  body.replaceChildren(bodyEl);
-  confirmBtn.textContent = confirmLabel;
-  confirmBtn.className = danger ? 'btn-danger' : 'btn-primary';
-  confirmBtn.onclick = async () => {
-    modal.classList.add('hidden');
-    await onConfirm();
-  };
-  modal.classList.remove('hidden');
-}
-
-function closeActionModal() {
-  el('action-modal')?.classList.add('hidden');
-}
-
+// ---- Questions about messages ----
 function promptMoveMessages(rawIds) {
   const { messageIds } = partitionSelectionByDraft(state.messages, rawIds);
   if (messageIds.length === 0) return;
@@ -576,13 +555,15 @@ const reader = createReaderView({
         showToast(err?.message || 'Failed saving remote image allowlist');
       }
     },
-    onOpenExternalLink(link) {
+    async onOpenExternalLink(link) {
       if (!link?.href) return;
       if (
         link.deceptive &&
-        !window.confirm(
-          `This link displays "${link.text}" but points to "${link.host}". Open ${link.href}?`,
-        )
+        !(await ask({
+          title: 'Open this link?',
+          text: `The link says "${link.text}" but leads to ${link.host}:\n${link.href}`,
+          confirmLabel: 'Open link',
+        }))
       ) {
         return;
       }
@@ -748,7 +729,9 @@ const settings = createSettingsController({
         setStatus('Syncing…');
         renderAll();
       }
-      void refreshAll();
+      void refreshAll().then(() => {
+        if (settings.isOpen()) settings.render(state);
+      });
     },
     async onUpdateAccountAppearance(accountId, patch) {
       state.accountAppearance[accountId] = {
@@ -928,7 +911,8 @@ async function runDelete(rawIds) {
         : draftIds.length > 0
           ? `Discard ${formatCount(draftIds.length, 'draft')}?`
           : `Move ${formatCount(messageIds.length, 'message')} to Trash?`;
-    if (!window.confirm(promptText)) return;
+    const confirmLabel = draftIds.length === 0 ? 'Move to Trash' : messageIds.length === 0 ? 'Discard' : 'Delete';
+    if (!(await ask({ title: 'Delete', text: promptText, confirmLabel, danger: true }))) return;
   }
   let discarded = 0;
   for (const draftId of draftIds) {
@@ -1278,17 +1262,17 @@ document.addEventListener('keydown', (event) => {
     settings.isOpen() ||
     !el('outbox-modal')?.classList.contains('hidden') ||
     !el('raw-headers-modal')?.classList.contains('hidden') ||
-    !el('action-modal')?.classList.contains('hidden');
+    isActionModalOpen();
 
   const action = resolveKeyboardShortcut(event, { modalOpen });
   if (!action) return;
 
   if (action === 'escape') {
-    if (composer.isOpen()) void composer.requestClose();
+    if (isActionModalOpen()) closeActionModal();
+    else if (composer.isOpen()) void composer.requestClose();
     else if (settings.isOpen()) settings.close();
     else if (!el('outbox-modal')?.classList.contains('hidden')) el('outbox-modal')?.classList.add('hidden');
     else if (!el('raw-headers-modal')?.classList.contains('hidden')) el('raw-headers-modal')?.classList.add('hidden');
-    else if (!el('action-modal')?.classList.contains('hidden')) closeActionModal();
     else if (state.selectedIds.size > 0) {
       state.selectedIds.clear();
       messageList.render(state);
