@@ -157,7 +157,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   // The wait counts from the first card that holds the turn, not from the turn's start.
   const awaitingSince = !inlineConfirmOnly && mine.length > 0 ? Math.min(...mine.map(interaction => interaction.requestedAtMs)) : undefined
   // A Stop in progress is said by the turn it stops, in its status, from the click until the turn has ended: no row comes and goes.
-  const stopping = useSyncExternalStore(
+  const stopOpen = useSyncExternalStore(
     navigator.stops.turns.subscribe,
     () => stopTurnOf(navigator.stops.turns.get(), { kernelId, sessionId: roomId, agentId: agent.id }) !== undefined,
   )
@@ -248,6 +248,11 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   // Tail following is local to each pane. Paging and scrolling never pull a
   // person away from the earlier output they chose to read.
   const latestTurn = transcript?.turns.at(-1)
+  const runningTurn = latestTurn?.lifecycle === "open" ? latestTurn : undefined
+  // The Stop is for the turn that ran at the click: a queued prompt's turn that starts right after it is not the one stopping.
+  const stoppedTurn = useRef<string | undefined>(undefined)
+  if (!stopOpen) stoppedTurn.current = runningTurn?.turn_id
+  const stopping = stopOpen && (stoppedTurn.current === undefined || stoppedTurn.current === latestTurn?.turn_id)
   const output = useOutputRevision(latestTurn, mine)
   const turnIdsKey = useMemo(() => transcript?.turns.map(turn => turn.turn_id).join() ?? "", [transcript])
   const follow = usePaneScroll(scroll, transcript?.revision ?? "", latestTurn?.turn_id, latestTurn?.lifecycle === "open", output, transcript?.turns.length === 1 && !transcript.cursor, pageAtBoundary, !floating)
@@ -288,12 +293,19 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   }, [acceptedHere, session])
   // The person's pending prompts show where the kernel will put them, from the first frame: the turn they start, or the queue.
   const shownTurns = useMemo(() => transcript?.turns.map(turn => ({ id: turn.turn_id, promptId: turn.prompt_id ?? undefined, text: shownPromptText(turn) })) ?? [], [transcript])
+  // The transcript can show a queued prompt's turn before the Room's list lets go of its queue entry: a prompt that runs is no longer queued.
+  const runningIds = runningTurn ? `${runningTurn.turn_id}\0${runningTurn.prompt_id ?? ""}` : ""
+  const agentBanners = useMemo(() => {
+    const ids = runningIds.split("\0")
+    const started = (banner: RoomBanner) => banner.queuedPromptId !== undefined && ids.includes(banner.queuedPromptId)
+    return agent.banners.some(started) ? agent.banners.filter(banner => !started(banner)) : agent.banners
+  }, [agent.banners, runningIds])
   const queuedBanners = useMemo(() => {
-    if (agent.banners.length === 0) return EMPTY_QUEUED_BANNERS
+    if (agentBanners.length === 0) return EMPTY_QUEUED_BANNERS
     const queued: { readonly id: string; readonly text: string }[] = []
-    for (const banner of agent.banners) if (banner.queuedPromptId) queued.push({ id: banner.queuedPromptId, text: banner.text })
+    for (const banner of agentBanners) if (banner.queuedPromptId) queued.push({ id: banner.queuedPromptId, text: banner.text })
     return queued.length > 0 ? queued : EMPTY_QUEUED_BANNERS
-  }, [agent.banners])
+  }, [agentBanners])
   const pendingSeen = useRef(new Map<string, PendingSeen>())
   const placed = placePendingPrompts(agentPending, shownTurns, queuedBanners, agent.status === "working" || latestTurn?.lifecycle === "open", pendingSeen.current, Date.now())
   const handedOff = placed.shown.join()
@@ -310,7 +322,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   // A queue entry keeps the key it had while it was only the person's, so it does not leave and enter again when the Room lists it.
   const queueKeys = useRef(new Map<string, string>())
   for (const row of placed.queue) if (row.promptId) queueKeys.current.set(row.promptId, `queue:local:${row.id}`)
-  const banners = [...agent.banners.map(banner => banner.queuedPromptId && queueKeys.current.has(banner.queuedPromptId) ? { ...banner, id: queueKeys.current.get(banner.queuedPromptId)! } : banner), ...placed.queue.map(row => ({ id: `queue:local:${row.id}`, label: "Queued prompt", text: row.text })), ...agent.status === "unreachable" ? [{ id: "kernel-unreachable", label: "Not reachable", text: unreachableNotice }] : []]
+  const banners = [...agentBanners.map(banner => banner.queuedPromptId && queueKeys.current.has(banner.queuedPromptId) ? { ...banner, id: queueKeys.current.get(banner.queuedPromptId)! } : banner), ...placed.queue.map(row => ({ id: `queue:local:${row.id}`, label: "Queued prompt", text: row.text })), ...agent.status === "unreachable" ? [{ id: "kernel-unreachable", label: "Not reachable", text: unreachableNotice }] : []]
   const agentNotices = useAgentNotices(kernelId, roomId, agent.id)
   const hasVisibleSubAgents = subAgents !== undefined && subAgents.tree.nodes.some(node => node.hidden !== true)
   const hasRoomWork = banners.length > 0 || audit.length > 0 || requests.length > 0 || offerNotices.length > 0 || limited.length > 0 || sudo.length > 0 || passkeyStripes.length > 0 || hasVisibleSubAgents || agentNotices.entries.length > 0
