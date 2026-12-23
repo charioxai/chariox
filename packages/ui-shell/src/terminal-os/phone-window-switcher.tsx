@@ -77,8 +77,10 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
   onDeskRef.current = onDesk
   const closingRef = useRef(false)
   const closeCleanupRef = useRef<(() => void) | null>(null)
+  const undoArrivalRef = useRef<(() => void) | undefined>(undefined)
   const scrollRafRef = useRef<{ readonly view: Window; readonly id: number } | null>(null)
   useEffect(() => () => {
+    undoArrivalRef.current?.()
     closeCleanupRef.current?.()
     closeCleanupRef.current = null
     if (scrollRafRef.current) {
@@ -103,13 +105,14 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
       return
     }
     closingRef.current = true
-    arriveWindow(layer, winId)
+    undoArrivalRef.current = arriveWindow(layer, winId)
     let done = false
     const finish = () => {
       if (done) return
       done = true
       closeCleanupRef.current?.()
       closeCleanupRef.current = null
+      undoArrivalRef.current = undefined
       onChoose(winId, tabId)
     }
     const ZOOM_MS = 115
@@ -222,6 +225,8 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
   }
   const onSurfaceClick = (event: React.MouseEvent<HTMLDivElement>) => {
     if (swallowed.current) { swallowed.current = false; return }
+    // A chosen window is on its way in: a second tap beside the cards must not turn it round.
+    if (closingRef.current) return
     const target = event.target as Element | null
     if (!target || target.closest("[data-phone-card], button")) return
     onDesk()

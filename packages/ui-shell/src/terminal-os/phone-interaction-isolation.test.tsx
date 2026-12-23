@@ -16126,7 +16126,7 @@ test("Row 1394: the resting phone prompt bar and dock hold no graphics layer of 
   ] as const
   for (const [styles, selector] of resting) {
     const bodies = [...styles.matchAll(/([^{}]*)\{([^{}]*)\}/g)].filter(([, rule]) => rule!.trim() === selector).map(([, , body]) => body!)
-    assert.ok(bodies.some((body) => /transform: (?:none|translateY)/.test(body)), `${selector} sets its resting place`)
+    assert.ok(bodies.some((body) => /transform: (?:none|translateY|var\(--prompt-(?:desk|window)-place\))/.test(body)), `${selector} sets its resting place`)
     for (const body of bodies) assert.doesNotMatch(body, /will-change|translate3d|translateZ/, selector)
   }
 })

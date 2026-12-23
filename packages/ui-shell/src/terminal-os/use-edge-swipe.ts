@@ -50,7 +50,7 @@ export function useEdgeSwipe(
       engaged: boolean
     } | null = null
     let arrived: (() => void) | null = null
-    let settling: { readonly home: HTMLElement | null; readonly frame: HTMLElement; readonly controls: HTMLElement | null; readonly dock: HTMLElement | null } | null = null
+    let settling: { readonly home: HTMLElement | null; readonly frame: HTMLElement; readonly controls: HTMLElement | null; readonly dock: HTMLElement | null; readonly finish: (() => void) | null } | null = null
     let settleTimer: ReturnType<typeof setTimeout> | null = null
     let settleCleanup: (() => void) | null = null
 
@@ -120,7 +120,11 @@ export function useEdgeSwipe(
         : "input,textarea,[contenteditable=true]"
       const valid = event.touches.length === 1 && touch && !(event.target as Element).closest(excluded)
       if (!valid) return cancel()
-      arrived?.()
+      if (arrived) {
+        // On its way to the Desk: a second touch brings it there at once and drags nothing, the window is already leaving.
+        settling?.finish?.()
+        return cancel()
+      }
       if (settling) {
         const prev = settling
         clearSettle()
@@ -210,7 +214,6 @@ export function useEdgeSwipe(
         const vy = touch.clientY !== active.lastY ? (active.lastY - touch.clientY) / Math.max(1, rawDt) : rawDt <= 80 ? active.vy : 0
         const committed = (distance >= COMMIT_PX || (distance >= FLICK_PX && vy >= FLICK_PX_PER_MS)) && distance > dx * 1.5
         const { home, frame, controls, dock, prompt } = active
-        settling = { home, frame, controls, dock }
         let finished = false
         const done = () => {
           if (finished) return
@@ -219,6 +222,7 @@ export function useEdgeSwipe(
           if (!arrived) clearInline(home, frame, controls, dock)
           if (committed) run()
         }
+        settling = { home, frame, controls, dock, finish: committed ? done : null }
         const onEnd = (e: TransitionEvent) => { if (e.target === frame && e.propertyName === "transform") done() }
         frame.addEventListener("transitionend", onEnd)
         settleCleanup = () => frame.removeEventListener("transitionend", onEnd)

@@ -19,8 +19,8 @@ export function readyWindow(from: Element | null, windowId: string | null): (() 
 }
 
 /** Lets the chosen window and the input bar come in with the tap, under the leaving list. The page then only has to say that the window
- * is open: the movement has the same name in both rules, so it goes on where it is. */
-export function arriveWindow(from: Element | null, windowId: string): void {
+ * is open: the movement has the same name in both rules, so it goes on where it is. The answer puts the window away again. */
+export function arriveWindow(from: Element | null, windowId: string): (() => void) | undefined {
   const frame = putAwayWindow(from, windowId), shell = frame?.closest<HTMLElement>(".shell")
   if (!frame || !shell) return
   const prompt = shell.querySelector<HTMLElement>(":scope > .prompt-bar:not([data-phone-typing='true'])")
@@ -35,4 +35,5 @@ export function arriveWindow(from: Element | null, windowId: string): void {
     prompt?.style.removeProperty("transform")
   }
   observer.observe(frame, { attributes: true, attributeFilter: ["hidden"] })
+  return arrived
 }

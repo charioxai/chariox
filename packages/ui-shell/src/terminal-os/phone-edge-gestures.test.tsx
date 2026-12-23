@@ -566,17 +566,28 @@ test("1394 Wave 24: PhoneStatusBar bottom home-edge drag targets the active Desk
   assert.equal(inactiveFrame.style.transform, "")
 
   const dock = shell.querySelector<HTMLElement>(":scope > .dock")!, prompt = shell.querySelector<HTMLElement>(":scope > .prompt-bar")!
-  await act(async () => { fire("touchend", 216, 720, 280) })
+  const bars = () => [dock.style.transform, dock.style.opacity, prompt.style.transform]
+  await act(async () => {
+    fire("touchmove", 216, 890, 400)
+    fire("touchend", 216, 890, 600)
+  })
+  assert.deepEqual(bars(), ["", "", ""], "a swipe taken back leaves the Dock and the input bar with the window")
+  await act(async () => {
+    const back = new doc.defaultView!.Event("transitionend", { bubbles: true })
+    activeFrame.dispatchEvent(Object.assign(back, { propertyName: "transform" }))
+  })
+  assert.equal(shell.getAttribute("data-phone-window"), "true", "a swipe taken back keeps the window")
+  await act(async () => {
+    fire("touchstart", 216, 904, 700)
+    fire("touchmove", 216, 800, 780)
+  })
+  await act(async () => { fire("touchend", 216, 720, 840) })
   assert.equal(shell.getAttribute("data-phone-window"), "true", "the page has not drawn the Desk yet")
   assert.equal(dock.style.transform, "none", "the Dock comes in with the finger's lift")
   assert.equal(prompt.style.transform, "var(--prompt-desk-place)", "the input bar goes to its place on the Desk with the finger's lift")
-  await act(async () => {
-    const endEv = new doc.defaultView!.Event("transitionend", { bubbles: true })
-    Object.assign(endEv, { propertyName: "transform" })
-    activeFrame.dispatchEvent(endEv)
-  })
-  assert.equal(shell.getAttribute("data-phone-window"), null, "completing active Desk 2 swipe returns to Desk")
-  assert.deepEqual([dock.style.transform, dock.style.opacity, prompt.style.transform], ["", "", ""], "the Desk's own rules hold the bars again")
+  await act(async () => { fire("touchstart", 216, 904, 900) })
+  assert.equal(shell.getAttribute("data-phone-window"), null, "a second touch on the way brings the Desk at once")
+  assert.deepEqual(bars(), ["", "", ""], "the Desk's own rules hold the bars again")
   assert.equal(activeHome.dataset.homeDragging, undefined)
   assert.equal(activeFrame.dataset.homeDragging, undefined)
 })

@@ -43,6 +43,15 @@ test("row 1394: a chosen window and the input bar move in with the tap, not when
   } finally { page.remove() }
 })
 
+test("row 1394: a list closed on the way in puts the window away again", () => {
+  const { page, chosen, prompt, list } = desk()
+  try {
+    arriveWindow(list, "a")?.()
+    assert.equal(chosen.dataset.phoneArriving, undefined)
+    assert.equal(prompt.style.transform, "")
+  } finally { page.remove() }
+})
+
 test("row 1394: the movement of a chosen window goes on when the page shows it", () => {
   const movement = (rule: RegExp) => rule.exec(phoneShellStyles)?.[1]
   const tapped = movement(/\.window-frame\[hidden\]\[data-phone-arriving="true"\][^{]*\{[^}]*?animation: ([^;]+);/)
