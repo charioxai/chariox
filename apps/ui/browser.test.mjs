@@ -86,3 +86,21 @@ test("the standalone directory contains the hosts, styles, fonts and lazy render
   assert.ok(bundle.includes("url(./assets/fonts/instrument-sans-latin."))
   assert.ok(!bundle.includes("url(/assets/"))
 })
+
+test("Chrome compiles what every start and the first Room need while it loads, and nothing else ahead", async () => {
+  const { readdir, readFile } = await import("node:fs/promises")
+  const dir = join(import.meta.dirname, "dist/assets")
+  const names = (await readdir(dir)).filter(name => /^(part|main)\..+\.js$/.test(name))
+  const files = new Map(await Promise.all(names.map(async name => [name, await readFile(join(dir, name), "utf8")])))
+  const needed = new Set()
+  const need = name => {
+    if (needed.has(name)) return
+    needed.add(name)
+    for (const [, next] of files.get(name).matchAll(/(?:\bfrom|\bimport)\s*"\.\/([^"]+\.js)"/g)) need(next)
+  }
+  need(names.find(name => name.startsWith("main.")))
+  const start = needed.size
+  need(names.find(name => files.get(name).includes("inner-panel-width-splitter")))
+  assert.ok(needed.size > start && needed.size < names.length, `${start}, ${needed.size} of ${names.length}`)
+  assert.deepEqual(names.filter(name => files.get(name).startsWith("//# allFunctionsCalledOnLoad\n")).sort(), [...needed].sort())
+})
