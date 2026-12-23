@@ -3616,7 +3616,9 @@ export class BrowserMirror2Renderer {
       if (packet.reset) this.rootScrollExpected = 0 // a rebuilt page starts at the kernel's position; a scroll still under way is sent again below
       const outdatedScroll = includedScroll !== undefined && includedScroll < this.rootScrollExpected
       const mayAnchor = !this.navigation.holding && (outdatedScroll || this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest)
-      const anchors = mayAnchor && !SCROLL_ANCHORING ? this.pickScrollAnchors(this.doc, packet.ops) : [], placeBefore = this.doc.defaultView?.scrollY ?? 0
+      // Reading the position lays the page out: a rebuilt page has its stylesheets only with the ops below, and would start its
+      // transitions from the browser's own colours and sizes.
+      const anchors = mayAnchor && !SCROLL_ANCHORING ? this.pickScrollAnchors(this.doc, packet.ops) : [], placeBefore = packet.reset ? null : this.doc.defaultView?.scrollY ?? 0
       this.keepPlace(SCROLL_ANCHORING && (mayAnchor || !this.navigation.holding && this.targetScrolling(this.doc)))
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
@@ -3670,7 +3672,7 @@ export class BrowserMirror2Renderer {
       if (!this.navigation.holding || packet.snapshot_complete === true || packet.snapshot_viewport_complete === true) {
         const force = packet.reset === true
         // The layout of what this packet changed, with Chrome's correction of the position.
-        const held = this.placeKept && this.doc.documentElement.offsetHeight ? this.doc.defaultView!.scrollY - placeBefore : 0
+        const held = placeBefore !== null && this.placeKept && this.doc.documentElement.offsetHeight ? this.doc.defaultView!.scrollY - placeBefore : 0
         this.applyDeferredScrolls(force)
         const view = this.frame.contentWindow!, position = rootScroll ?? packet.scroll, prevRoot = this.applied.get(this.doc)
         const kernelRootChanged = !prevKernelRoot || prevKernelRoot[0] !== packet.scroll[0] || prevKernelRoot[1] !== packet.scroll[1]

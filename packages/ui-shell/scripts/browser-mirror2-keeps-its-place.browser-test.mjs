@@ -129,3 +129,18 @@ test('a late picture on a page at rest is no scroll of the viewer', async t => {
   })
   assert.deepEqual(sent, { sent: [], y: 1120 })
 })
+// dev.to: 245 transitions ran when its copy was shown, and the page moved with them.
+test('a page whose stylesheet comes beside its elements starts no transition', async t => {
+  const page = await scrolling(t)
+  const running = await page.evaluate(async () => {
+    const nodes = [
+      { id: 'n1', kind: 'document', parent: null }, { id: 'n2', kind: 'element', tag: 'html', parent: 'n1' }, { id: 'n3', kind: 'element', tag: 'head', parent: 'n2' },
+      { id: 'n4', kind: 'element', tag: 'style', parent: 'n3', css: '' }, { id: 'n5', kind: 'element', tag: 'body', parent: 'n2' }, { id: 'n6', kind: 'element', tag: 'input', parent: 'n5' },
+    ]
+    await view.apply({ wire: 2, subscription_id: 's', tab_id: 't', generation: 1, document_id: 'e', css_width: 800, css_height: 600, device_scale_factor: 1, scroll: [0, 0], focused: null, selection: null, resources: [], tiles: [],
+      base_sequence: null, sequence: 2, reset: true, snapshot_complete: true, root: 'n1', page_wheel: false, nodes, ops: [{ op: 'css', id: 'n4', css: 'input{border:9px solid rgb(1,2,3);transition:all 5s}' }] })
+    const input = view.frame.contentDocument.querySelector('input')
+    return { transitions: input.getAnimations().length, border: getComputedStyle(input).borderTopWidth }
+  })
+  assert.deepEqual(running, { transitions: 0, border: '9px' })
+})
