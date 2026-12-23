@@ -8030,7 +8030,7 @@ test("1394 Wave 83: useFilteredStore, RoomWork, DeleteAgentConfirm, and PasskeyP
 
   // 2) RoomWork + DeleteAgentConfirm + PasskeyPopup stores.
   const queueListeners = new Set<() => void>()
-  let queueChanges: readonly { readonly promptId: string; readonly kind: "edit" | "cancel"; readonly prompt?: string; readonly agent: { readonly kernelId: string; readonly sessionId: string; readonly agentId: string } }[] = []
+  let queueChanges: readonly { readonly promptId: string; readonly kind: "edit" | "cancel" | "steer"; readonly answered?: boolean; readonly prompt?: string; readonly agent: { readonly kernelId: string; readonly sessionId: string; readonly agentId: string } }[] = []
   const pendingListeners = new Set<() => void>()
   let pendingPrompts: readonly { readonly id: string; readonly agent: { readonly kernelId: string; readonly sessionId: string; readonly agentId: string }; readonly state: "sending" | "accepted"; readonly prompt: string }[] = []
   const kState = { byId: { k1: { id: "k1", name: "Phone", link: { state: "ready", protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" } } }, order: ["k1"] }
@@ -8139,6 +8139,27 @@ test("1394 Wave 83: useFilteredStore, RoomWork, DeleteAgentConfirm, and PasskeyP
   })
   assert.ok(roomWorkCommits > baseRoomWork, "RoomWork must commit on target agent queueChanges")
   assert.match(mountNode.textContent ?? "", /Updated queued prompt/)
+
+  // A steered prompt keeps its row and says it is being sent until the machine answers, then leaves it.
+  const steer = async (answered: boolean) => act(async () => {
+    queueChanges = [{ promptId: "qp-1", kind: "steer", answered, agent: { kernelId: "k1", sessionId: "r1", agentId: "a1" } }]
+    for (const fn of queueListeners) fn()
+  })
+  const row = () => mountNode.querySelector('.pane-work-status[data-banner-id="q1"]:not(.ap-leave)')
+  const rowBefore = row()
+  assert.ok(rowBefore)
+  await steer(false)
+  assert.equal(row(), rowBefore, "the row stays where it is")
+  assert.match(row()?.textContent ?? "", /Original queued prompt.*Sending…/)
+  assert.equal(row()?.querySelectorAll("button:not([disabled])").length, 0, "nothing on the row can send, change or remove it meanwhile")
+  assert.equal(row()?.getAttribute("data-sending"), "true", "the styles keep the row's height by this mark")
+  await act(async () => { queueChanges = []; for (const fn of queueListeners) fn() })
+  assert.doesNotMatch(row()?.textContent ?? "", /Sending…/, "a refused prompt is an ordinary queued row again")
+  assert.equal(row()?.getAttribute("data-sending"), null)
+  assert.ok(row()?.querySelector("[data-action=cancel-queued-prompt]"))
+  await steer(true)
+  assert.equal(row(), null, "a taken prompt leaves the queue")
+  await act(async () => { queueChanges = []; for (const fn of queueListeners) fn() })
 
   // Target room pending prompt commits DeleteHookHarness.
   await act(async () => {

@@ -1320,7 +1320,7 @@ async fn an_owners_agent_cover_survives_the_exec_of_the_covered_launcher() {
     let scratch = ShellDrillScratch::new();
     let dir = scratch.path().display().to_string();
     let script = format!(
-        "(sh -c 'while [ ! -e {dir}/exec ]; do sleep 0.05; done; exec sleep 120' & \
+        "(sh -c 'echo 1 > {dir}/running; while [ ! -e {dir}/exec ]; do sleep 0.05; done; exec sleep 120' & \
          echo $! > {dir}/launcher; sleep 120 & echo $! > {dir}/sibling; \
          while [ ! -e {dir}/release ]; do sleep 0.05; done) & while :; do sleep 1; done"
     );
@@ -1331,6 +1331,8 @@ async fn an_owners_agent_cover_survives_the_exec_of_the_covered_launcher() {
         async move { file(&path).await.trim().parse::<u32>().unwrap() }
     };
     let (launcher, sibling) = (pid("launcher").await, pid("sibling").await);
+    // The shell publishes $! before its child execs: wait until the launcher itself runs.
+    file(&scratch.path().join("running")).await;
     let identity = |pid: u32| inspect(pid).unwrap().0;
     let cover = |pid: u32| {
         let run_id = f.state.reach_for_peer(&identity(pid)).unwrap().run_id;

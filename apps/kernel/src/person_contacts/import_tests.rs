@@ -330,8 +330,8 @@ fn an_undo_takes_a_country_code_back_unless_the_number_was_changed_since() {
             .store
             .change_person_contacts(undo.changes, NOW)
             .unwrap();
-        let after = &contacts.shown().people()[0].details;
-        assert!(*after == if changed { edited } else { before });
+        let after = contacts.shown().people()[0].details.clone();
+        assert!(after == if changed { edited } else { before });
     }
 }
 

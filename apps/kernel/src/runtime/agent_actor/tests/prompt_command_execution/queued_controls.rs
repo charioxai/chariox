@@ -329,15 +329,34 @@ async fn prompt_steer_queued_removes_queue_entry_without_settling_active_prompt(
         None,
         &local_request,
     );
+    // This provider's write needs the app lock, so while it is held nobody has the prompt.
     let app_guard = app.lock().await;
-    let response = timeout(
+    let mut steer = Box::pin(runtime.dispatch_prompt_steer_queued(&command, request.clone()));
+    assert!(
+        timeout(Duration::from_millis(100), &mut steer)
+            .await
+            .is_err(),
+        "a prompt that was not written must not be called steered"
+    );
+    assert!(
+        session_projection
+            .get(&session_id)
+            .unwrap()
+            .queued_prompts_for_agent(&agent_id)
+            .is_some_and(|queued| queued
+                .iter()
+                .any(|prompt| prompt.id() == queued_prompt.id())),
+        "the prompt keeps its place until the provider has it"
+    );
+    let second = timeout(
         Duration::from_millis(100),
         runtime.dispatch_prompt_steer_queued(&command, request),
     )
     .await
-    .expect("owned queued prompt steer should not wait for the app lock")
-    .expect("queued prompt steer should succeed");
+    .expect("the agent's other commands should not wait for the app lock");
+    assert!(second.is_err(), "the prompt is already being sent");
     drop(app_guard);
+    let response = steer.await.expect("queued prompt steer should succeed");
 
     let LocalDaemonResponse::QueuedPromptSteered {
         prompt,

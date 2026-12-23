@@ -690,7 +690,7 @@ impl KernelRuntimeOwnedState {
                 {
                     if let Ok(_admission) = self.begin_managed_activity_admission() {
                         let acquired_workflow_claim = match self
-                            .ensure_workflow_prompt_workspace_claim(session_id, next_prompt)
+                            .ensure_workflow_prompt_workspace_claim(&session, next_prompt)
                         {
                             Ok(acquired) => acquired,
                             Err(DaemonError::WorkspaceClaimConflict { .. }) => None,

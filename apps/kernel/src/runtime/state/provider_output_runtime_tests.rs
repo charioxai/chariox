@@ -197,6 +197,7 @@ mod provider_turn_adoption;
 mod publication_settlement;
 mod pump_selection;
 mod quiet_drain_workflow;
+mod session_prompt_lock_order;
 mod start_without_app_lock;
 mod steered_prompt;
 mod structured_exit_diagnostic;

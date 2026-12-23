@@ -30,7 +30,7 @@ export interface RoomBanner {
   readonly id: string
   readonly label: string
   readonly text: string
-  readonly outcome?: "Stopped"
+  readonly outcome?: "Stopped" | "Sending…"
   /** Set on an unfinished `/goal` stripe: kernel id, revision, state and block reason for owner controls. */
   readonly goal?: RoomGoalControl
   /** Set on an agent trigger: the id the kernel turns it off, on and deletes it by. */

@@ -379,11 +379,6 @@ impl AgentRuntimeCommandExecutor {
             &prepared.session,
         );
 
-        if let Some(dispatch) = prepared.dispatch {
-            self.prompt_commands
-                .spawn_queued_prompt_steer_dispatch(dispatch);
-        }
-
         Ok(LocalDaemonResponse::QueuedPromptSteered {
             session_id: request.session_id,
             prompt: (&prepared.prompt).into(),
