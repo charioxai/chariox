@@ -5820,12 +5820,13 @@ impl ClaudeAccess {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Login {
-            access_token: zeroize::Zeroizing<String>,
+            access_token: String,
             expires_at: u64,
         }
         let login = serde_json::from_slice::<File>(contents).ok()?.login;
-        (!login.access_token.trim().is_empty()).then_some(Self {
-            token: login.access_token,
+        let token = zeroize::Zeroizing::new(login.access_token);
+        (!token.trim().is_empty()).then_some(Self {
+            token,
             ends_at_ms: login.expires_at,
         })
     }

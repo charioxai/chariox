@@ -549,7 +549,7 @@ impl KernelRuntimeState {
         let answered_by = request.agent_id.clone();
         let turn = self
             .owned
-            .visitor_turn(&session, &trigger, &visitor, request)?;
+            .visitor_turn(&session, &trigger, &visitor, request, false)?;
         Ok((turn, answered_by))
     }
 }
