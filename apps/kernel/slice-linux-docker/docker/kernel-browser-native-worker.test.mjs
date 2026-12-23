@@ -108,14 +108,20 @@ test('MP-10 #933 review 7 a busy native exact repair is retried, not a sticky re
  const refiner=new NativeRefiner(async()=>sample,{now:()=>100,pixels:{run(){throw Error('unused')},close:async()=>{}},prepareTiles:true});
  try{refiner.request({native:true,sample,source:{},document:'d',policy:{},epoch:0,serial:1,encoder:'e',repairLimit:192000},0,()=>true);await refiner.active;assert.equal(refiner.failure,undefined);}finally{await refiner.close()}
 });
-test('MP-08/MP-10: Retina whole-frame motion encodes at the reduced geometry; stripes and masks stay native',async()=>{
+test('MP-08/MP-10: whole-frame motion reduces geometry only under CPU contention; uncontended, stripes, and masks stay native',async()=>{
+ const {cpuContention}=await import('./kernel-browser-contention.mjs');
  const encoder=new PortableEncoder(),requests=[];
  const raw=(width,regions=[])=>({width,height:width===2560?1600:800,[displayMaskRegions]:regions,nativeEncode:async request=>{requests.push(request);return {backend:'native-x264',stripes:[],revision:1}}});
- await encoder.nativeEncode(raw(2560),8000000,false,false);
- await encoder.nativeEncode(raw(2560),8000000,false,true);
- await encoder.nativeEncode(raw(2560,[{x:0,y:0,width:10,height:10}]),8000000,false,false);
- await encoder.nativeEncode(raw(1280),8000000,false,false);
- assert.deepEqual(requests.map(r=>r.reduced===true),[true,false,false,false]);
+ const originalEngaged=cpuContention.engaged;
+ try{
+  cpuContention.engaged=()=>false;
+  await encoder.nativeEncode(raw(2560),8000000,false,false);
+  cpuContention.engaged=()=>true;
+  await encoder.nativeEncode(raw(2560),8000000,false,false);
+  await encoder.nativeEncode(raw(2560),8000000,false,true);
+  await encoder.nativeEncode(raw(2560,[{x:0,y:0,width:10,height:10}]),8000000,false,false);
+ }finally{cpuContention.engaged=originalEngaged;}
+ assert.deepEqual(requests.map(r=>r.reduced===true),[false,true,false,false]);
 });
 
 test('MP-11 native rejection count is written before document retirement closes the bridge',()=>{
