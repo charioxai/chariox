@@ -620,6 +620,10 @@ struct KernelRuntimeOwnedState {
     remote_prompt_projection_serial: Arc<remote_prompt_claim_runtime::RemotePromptProjectionSerialStore>,
     /// Rung on every Stop of a remote turn.
     remote_prompt_stopped: Arc<tokio::sync::Notify>,
+    /// Stops a worker took without having ended the run yet. Nothing is owed for them; the agent's
+    /// next message still waits for that end.
+    taken_worker_stops:
+        Arc<std::sync::Mutex<Vec<crate::durable_state::agent_lifecycle::UnstoppedWorkerRun>>>,
     remote_prompt_recoveries: remote_prompt_claim_runtime::RemotePromptRecoveryClaimStore,
     remote_steer_receipt_reconciliations:
         Arc<std::sync::Mutex<BTreeSet<(String, String, String)>>>,
@@ -1723,6 +1727,7 @@ impl KernelRuntimeState {
                 remote_prompt_projection_drains: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 remote_prompt_projection_serial: Arc::default(),
                 remote_prompt_stopped: Arc::default(),
+                taken_worker_stops: Arc::default(),
                 remote_prompt_recoveries: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 remote_steer_receipt_reconciliations: Arc::new(std::sync::Mutex::new(
                     BTreeSet::new(),

@@ -47,10 +47,10 @@ impl KernelRuntimeState {
     }
 
     /// Asks each worker to cancel the run the home gave up on. An obligation ends
-    /// only when the worker answers that it no longer holds the run or its leased
-    /// agent. A worker that took the stop is asked again at the next sweep: until
-    /// the run is over the agent's next message waits for it. Any other answer,
-    /// including none, keeps it too, spaced further apart after each failure.
+    /// only when the worker answers: it took the stop, or no longer holds the run or
+    /// its leased agent. Until a run whose stop was taken is over, the agent's next
+    /// message still waits for it. Any other answer, including none, keeps the
+    /// obligation, spaced further apart after each failure.
     pub(super) async fn discharge_worker_stop_obligations(
         &self,
         now: u64,
@@ -76,6 +76,10 @@ impl KernelRuntimeState {
             // restore it.
             let over = match answer {
                 WorkerStopAnswer::Stopped => true,
+                WorkerStopAnswer::Stopping => {
+                    self.remember_taken_worker_stop(&run);
+                    true
+                }
                 WorkerStopAnswer::Absent => run.attempts > 0,
                 _ => false,
             };
@@ -84,7 +88,7 @@ impl KernelRuntimeState {
             } else {
                 let sweep = crate::durable_state::agent_lifecycle::SWEEP_MS;
                 let delay = match answer {
-                    WorkerStopAnswer::Stopping | WorkerStopAnswer::Absent => sweep,
+                    WorkerStopAnswer::Absent => sweep,
                     _ => sweep
                         .saturating_mul(1 << run.attempts.min(10))
                         .min(MAX_RETRY_DELAY_MS),
@@ -211,7 +215,27 @@ impl KernelRuntimeState {
         }
     }
 
+    /// The next message of an agent that is gone never comes, so its run is not remembered.
+    fn remember_taken_worker_stop(&self, run: &UnstoppedWorkerRun) {
+        let mut taken = self.taken_worker_stops();
+        taken.retain(|other| {
+            !same_stop(other, run) && self.owned.agent_store.get_agent(&other.agent_id).is_ok()
+        });
+        if self.owned.agent_store.get_agent(&run.agent_id).is_ok() {
+            taken.push(run.clone());
+        }
+    }
+
+    pub(super) fn taken_worker_stops(&self) -> std::sync::MutexGuard<'_, Vec<UnstoppedWorkerRun>> {
+        self.owned
+            .taken_worker_stops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(super) fn discharge_worker_stop(&self, run: UnstoppedWorkerRun) -> Result<(), DaemonError> {
+        self.taken_worker_stops()
+            .retain(|other| !same_stop(other, &run));
         self.owned
             .durable_state_store
             .agent_lifecycle(Operation::WorkerStop(WorkerStopMutation::Discharge(run)))
@@ -230,6 +254,12 @@ impl KernelRuntimeState {
             .active_prompt_for_agent(&session, &run.agent_id)
             .is_none_or(|prompt| prompt.id() != run.home_prompt_id)
     }
+}
+
+fn same_stop(left: &UnstoppedWorkerRun, right: &UnstoppedWorkerRun) -> bool {
+    left.binding.execution_lease_id == right.binding.execution_lease_id
+        && left.home_prompt_id == right.home_prompt_id
+        && left.worker_provider_run_id == right.worker_provider_run_id
 }
 
 /// Whether a worker that did not settle the stop was out of reach or said something else.

@@ -196,7 +196,7 @@ impl KernelRuntimeState {
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
     ) -> Result<(), DaemonError> {
-        let earlier = self.owed_stops_where(|run| {
+        let earlier = self.stops_not_over_where(|run| {
             run.binding.leased_agent_id == dispatch.leased_agent_id
                 && run.home_prompt_id != dispatch.prompt_id
         })?;
@@ -222,7 +222,7 @@ impl KernelRuntimeState {
             prompt_id.to_string(),
         );
         tokio::spawn(async move {
-            let settled = match state.owed_stops_where(|run| {
+            let settled = match state.stops_not_over_where(|run| {
                 run.room_id == session_id
                     && run.agent_id == agent_id
                     && run.home_prompt_id == prompt_id
@@ -245,25 +245,29 @@ impl KernelRuntimeState {
         });
     }
 
-    fn owed_stops_where(
+    /// The stopped runs not known to be over, with each one whether its worker took the stop.
+    fn stops_not_over_where(
         &self,
         wanted: impl Fn(&UnstoppedWorkerRun) -> bool,
-    ) -> Result<Vec<UnstoppedWorkerRun>, DaemonError> {
-        let mut owed = self.owned.durable_state_store.unstopped_worker_runs()?;
-        owed.retain(wanted);
-        Ok(owed)
+    ) -> Result<Vec<(UnstoppedWorkerRun, bool)>, DaemonError> {
+        // Owed ones first: a sweep remembers a taken stop before it is no longer owed.
+        let owed = self.owned.durable_state_store.unstopped_worker_runs()?;
+        let taken = self.taken_worker_stops().clone();
+        let mut runs: Vec<_> = owed.into_iter().map(|run| (run, false)).collect();
+        runs.extend(taken.into_iter().map(|run| (run, true)));
+        runs.retain(|(run, _)| wanted(run));
+        Ok(runs)
     }
 
     /// Asks until every run is over and its rest is taken. `Some`: why one of them is not, once
     /// the patience is used up.
     async fn settle_stopped_runs(
         &self,
-        runs: Vec<UnstoppedWorkerRun>,
+        runs: Vec<(UnstoppedWorkerRun, bool)>,
         next_prompt_id: Option<&str>,
     ) -> Result<Option<&'static str>, DaemonError> {
         let started = tokio::time::Instant::now();
-        // With each one: whether the worker took its stop.
-        let mut open: Vec<_> = runs.into_iter().map(|run| (run, false)).collect();
+        let mut open = runs;
         loop {
             let mut unfinished = Vec::new();
             let mut silent = false;

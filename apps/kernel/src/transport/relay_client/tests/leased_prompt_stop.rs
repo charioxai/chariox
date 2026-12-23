@@ -240,6 +240,13 @@ impl Worker {
                     projection_sequence: None,
                 })
             }
+            RelayPeerRequest::ObserveLeasedGitAfter {
+                provider_run_id, ..
+            } if !self.away => Ok(RelayPeerResponse::LeasedGitObserved {
+                provider_run_id,
+                git_observations: Vec::new(),
+                workspace_live_sync_change: None,
+            }),
             // Nothing else decides about a turn here.
             _ => return None,
         };
@@ -909,6 +916,7 @@ fn a_message_sent_after_the_sweep_told_the_worker_still_waits_for_the_stopped_ru
             .await;
         world.stop_turn(&first).await;
         world.sweep().await;
+        assert_eq!(world.owed_stops(), 0, "the worker was told");
 
         let waiting = world.message(WAITING).await;
         sleep(Duration::from_secs(1)).await;
