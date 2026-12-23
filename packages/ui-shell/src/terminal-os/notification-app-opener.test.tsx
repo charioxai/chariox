@@ -15,7 +15,8 @@ import { useNotificationAppOpener } from "./notification-app-opener.js"
 import { openInboxTarget } from "./notification-center/open-inbox-target.js"
 
 const machine = "machine-1" as KernelId
-const kernels = [{ id: machine, name: "Home server" }] as unknown as readonly OutlineKernel[]
+const outlineOf = (state: OutlineKernel["connectivity"]["state"]) => [{ id: machine, name: "Home server", connectivity: { state } }] as unknown as readonly OutlineKernel[]
+const kernels = outlineOf("connected")
 const notes: MachineAppEntry = { key: "app:machine-1:inst-notes", kernelId: machine, kernelName: "Home server", installationId: "inst-notes", appId: "com.example.notes", name: "Notes", icon: null }
 
 type Origin = { readonly appId: string; readonly appName: string | null; readonly target?: boolean }
@@ -32,36 +33,40 @@ const installed = (installationId: string, appId: string, more: Partial<AppInsta
 const onlyNotes = [installed("inst-notes", "com.example.notes")]
 
 /** A machine whose page remembers `remembered` and which answers `answer` a moment later, `atOnce` when another view already follows the list, or never. */
-function machineWith(answer: readonly AppInstallationRecord[] | null, remembered: readonly AppInstallationRecord[] | null = null, atOnce = false) {
+function machineWith(answer: readonly AppInstallationRecord[] | null, remembered: readonly AppInstallationRecord[] | null = null, atOnce = false, afterMs = 5) {
   const seen = { asked: 0, stopped: 0 }
   const watchKernelResource = ((_kernel: KernelId, _resource: unknown, _params: unknown, _feed: unknown, show: (list: readonly AppInstallationRecord[]) => void) => {
     seen.asked += 1
     if (remembered) show(remembered)
     if (answer && atOnce) show(answer)
-    const timer = answer && !atOnce ? setTimeout(() => { show(answer) }, 5) : null
+    const timer = answer && !atOnce ? setTimeout(() => { show(answer) }, afterMs) : null
     return () => { seen.stopped += 1; if (timer) clearTimeout(timer) }
   }) as unknown as Navigator["watchKernelResource"]
   const data = { view: () => remembered ? { state: "data", data: remembered, fresh: false } : { state: "never-loaded" } } as unknown as NonNullable<Navigator["data"]>
   return { seen, navigator: { watchKernelResource, data } }
 }
 
-async function tap(entry: InboxEntry, { answer = onlyNotes, remembered = null }: { readonly answer?: readonly AppInstallationRecord[]; readonly remembered?: readonly AppInstallationRecord[] | null } = {}) {
+/** Presses the notices one after the other, without a pause, and waits for the last word. */
+async function tap(entries: InboxEntry | readonly InboxEntry[], { answer = onlyNotes, remembered = null, state = "connected", afterMs = 5 }: { readonly afterMs?: number; readonly answer?: readonly AppInstallationRecord[]; readonly remembered?: readonly AppInstallationRecord[] | null; readonly state?: OutlineKernel["connectivity"]["state"] } = {}) {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "https://chariox.test/" })
   const names = ["window", "document", "HTMLElement", "Node", "Event", "IS_REACT_ACT_ENVIRONMENT"] as const
   const globals = globalThis as Record<string, unknown>, previous = names.map(name => [name, globals[name]] as const)
   Object.assign(globals, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, Event: dom.window.Event, IS_REACT_ACT_ENVIRONMENT: true })
-  const said: string[] = [], opened: string[] = [], { navigator, seen } = machineWith(answer, remembered)
+  const said: string[] = [], opened: string[] = [], { navigator, seen } = machineWith(answer, remembered, false, afterMs)
   const root = createRoot(dom.window.document.getElementById("root")!)
   let open: ReturnType<typeof useNotificationAppOpener> | null = null
   function Probe() {
-    open = useNotificationAppOpener(navigator, [notes], kernels, (_kernel, installationId, name) => { opened.push(`${installationId} ${name}`) }, message => { said.push(message) })
+    open = useNotificationAppOpener(navigator, [notes], outlineOf(state), (_kernel, installationId, name) => { opened.push(`${installationId} ${name}`) }, message => { said.push(message) })
     return null
   }
   try {
     act(() => { root.render(<Probe />) })
-    const result = openInboxTarget(entry, { openRoom: () => {}, openApp: open! })
-    for (let i = 0; i < 200 && !result && said.length === 0; i++) await new Promise(done => setTimeout(done, 5))
-    return { result, said, opened, seen }
+    let result = false
+    for (const entry of [entries].flat()) result = openInboxTarget(entry, { openRoom: () => {}, openApp: open! })
+    const atOnce = [...said]
+    for (let i = 0; i < 200 && !result && (said.at(-1) ?? "Looking for ").startsWith("Looking for "); i++) await new Promise(done => setTimeout(done, 5))
+    await new Promise(done => setTimeout(done, 20))
+    return { result, said, atOnce, opened, seen }
   } finally {
     act(() => root.unmount())
     Object.assign(globals, Object.fromEntries(previous))
@@ -127,4 +132,34 @@ test("a notice of an installed App still opens it", async () => {
   assert.deepEqual(said, [])
   assert.deepEqual(opened, ["inst-notes Notes"])
   assert.equal(seen.asked, 0)
+})
+
+test("a machine that takes its time: the notice says that it is being asked, and presses meanwhile add no message", async () => {
+  const old = notice({ appId: "com.example.old", appName: "Old App" })
+  const { said, seen } = await tap([old, old, old], { afterMs: 400 })
+  assert.deepEqual(said, ["Looking for Old App on Home server…", "Old App is no longer installed on Home server."])
+  assert.equal(seen.asked, 1)
+  assert.deepEqual((await tap([old, old, old])).said, ["Old App is no longer installed on Home server."], "an answer that is there at once needs no other words before it")
+})
+
+test("a machine known to be out of reach is not asked: the press says so at once", async () => {
+  const old = notice({ appId: "com.example.old", appName: "Old App" })
+  for (const [state, words] of [
+    ["offline", "Home server is offline. Old App can’t be opened now."],
+    ["unreachable", "Home server can’t be reached. Old App can’t be opened now."],
+    ["access-expired", "Old App can’t open: you are not signed in to Home server."],
+  ] as const) {
+    const { said, atOnce, seen } = await tap(old, { state })
+    assert.deepEqual(atOnce, [words])
+    assert.deepEqual(said, atOnce)
+    assert.equal(seen.asked, 0)
+  }
+})
+
+test("only the notice pressed last gets an answer, and none comes after another App opened", async () => {
+  const old = notice({ appId: "com.example.old", appName: "Old App" }), older = notice({ appId: "com.example.older", appName: "Older App" })
+  assert.deepEqual((await tap([old, older], { afterMs: 400 })).said, ["Looking for Older App on Home server…", "Older App is no longer installed on Home server."])
+  const { said, opened } = await tap([old, notice({ appId: "com.example.notes", appName: "Notes" })], { afterMs: 10 })
+  assert.deepEqual(said, [])
+  assert.deepEqual(opened, ["inst-notes Notes"])
 })

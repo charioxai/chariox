@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Opens the App a notice came from, or says in the person's words why it cannot.
-import { useCallback } from "react"
+import { useCallback, useRef } from "react"
 import type { AppWindowMode, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import type { InstalledAppAnswer } from "./installed-app-check.js"
 import type { MachineAppEntry } from "./machine-apps.js"
@@ -18,22 +18,52 @@ function shownAppName(appId: string, appName: string | null | undefined): string
   return installationId !== null && installationId.replace(/^inst[-_]/, "") === name.toLowerCase().replace(/^inst[-_]/, "") ? null : name
 }
 
-export function missingAppText(appId: string, appName: string | null | undefined, machine: string | undefined, answer: InstalledAppAnswer): string {
+/** `offline` and `no-access`: the machine can't be asked. `asking`: it is being asked now. */
+export type MissingAppState = InstalledAppAnswer | "offline" | "unreachable" | "no-access" | "asking"
+
+/** How long an answer may take before the notice says that the machine is being asked. */
+const askingWordsMs = 150
+
+/** What is known the moment a notice is pressed, from the state the page already shows for the machine. */
+function stateNow(kernel: OutlineKernel | undefined): Exclude<MissingAppState, InstalledAppAnswer> {
+  switch (kernel?.connectivity.state) {
+    case "offline": return "offline"
+    case "unreachable": return "unreachable"
+    case "access-expired": return "no-access"
+    default: return "asking"
+  }
+}
+
+export function missingAppText(appId: string, appName: string | null | undefined, machine: string | undefined, answer: MissingAppState): string {
   const where = machine?.trim() || "this machine", app = shownAppName(appId, appName) ?? "This App"
   if (answer === "removed") return `${app} is no longer installed on ${where}.`
   if (answer === "background") return `${app} has no window to open. It is installed on ${where}.`
+  if (answer === "offline") return `${where} is offline. ${app} can’t be opened now.`
+  if (answer === "unreachable") return `${where} can’t be reached. ${app} can’t be opened now.`
+  if (answer === "no-access") return `${app} can’t open: you are not signed in to ${where}.`
+  if (answer === "asking") return `Looking for ${app} on ${where}…`
   return `The Apps on ${where} have not loaded yet. Try again in a moment.`
 }
 
 export function useNotificationAppOpener(navigator: Pick<Navigator, "watchKernelResource" | "data">, machineApps: readonly MachineAppEntry[], kernels: readonly OutlineKernel[], openAppView: OpenAppView, notify: (message: string) => void): (kernelId: KernelId, appId: string, item?: OpenAppItem) => boolean {
+  // The question that is open now: pressing its notice again waits for the same answer, and another notice takes its place.
+  const asking = useRef<string | null>(null)
   return useCallback((kernelId, appId, item) => {
     const found = resolveNotificationAppEntry(machineApps, kernelId, appId)
     if (!found) {
+      const kernel = kernels.find(other => other.id === kernelId), question = JSON.stringify([kernelId, appId]), known = stateNow(kernel)
+      const say = (answer: MissingAppState) => { notify(missingAppText(appId, item?.appName, kernel?.name, answer)) }
+      if (known !== "asking") { asking.current = null; say(known); return false }
+      if (asking.current === question) return false
+      asking.current = question
+      // The page mostly knows the answer already; only a real wait gets words of its own, still within the press.
+      const waiting = setTimeout(() => { if (asking.current === question) say("asking") }, askingWordsMs)
       // The desk lists only Apps with a window, so the machine itself has to say whether this one is gone.
-      const say = (answer: InstalledAppAnswer) => { notify(missingAppText(appId, item?.appName, kernels.find(kernel => kernel.id === kernelId)?.name, answer)) }
-      void import("./installed-app-check.js").then(check => check.askInstalledApp(navigator, kernelId, appId)).then(say, () => { say("unknown") })
+      const settle = (answer: InstalledAppAnswer) => { clearTimeout(waiting); if (asking.current === question) { asking.current = null; say(answer) } }
+      void import("./installed-app-check.js").then(check => check.askInstalledApp(navigator, kernelId, appId)).then(settle, () => { settle("unknown") })
       return false
     }
+    asking.current = null
     const params: Record<string, string> = {}
     if (item?.itemId) params.itemId = item.itemId
     if (item?.itemData && typeof item.itemData === "object") {
