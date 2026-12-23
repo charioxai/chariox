@@ -58,11 +58,15 @@ impl Room {
         let mut led = Vec::new();
         for number in 0..count {
             let agent = crate::app::KernelSessionService::new(&mut app)
-                .spawn_agent(
-                    crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
-                        .with_parent_agent_id(lead.id()),
-                )
+                .spawn_agent(crate::agent::CreateAgentRequest::new(
+                    session.id(),
+                    "dev-stub",
+                ))
                 .expect("the led agent should spawn");
+            // An agent starts others only from a running turn, and the lead has none here.
+            app.agents
+                .set_parent_agent(agent.id(), Some(crate::agent::AgentRef::local(lead.id())))
+                .expect("the agent should get its lead");
             let run = format!("{WORKER_RUN_ID}-{number}");
             app.agents
                 .bind_remote_execution(

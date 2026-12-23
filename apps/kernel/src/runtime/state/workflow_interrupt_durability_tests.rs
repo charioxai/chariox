@@ -2374,15 +2374,38 @@ async fn a_run_stop_never_stops_the_turn_that_follows_one_of_its_own() {
         .get_session(&fixture.session_id)
         .unwrap();
     // The second agent works on the run as well.
+    // Messages that are not a run's go first, so both of those end before its turn of the run.
+    for _ in 0..2 {
+        owned
+            .prompt_state_owner
+            .complete_active_prompt_only(&session, &fixture.second_target_agent_id)
+            .expect("its unrelated turn should end");
+        owned
+            .prompt_state_owner
+            .activate_next_queued_prompt_for_dispatch(
+                &session,
+                &fixture.second_target_agent_id,
+                None,
+            )
+            .unwrap()
+            .expect("its next turn should start");
+    }
+    // A message that is not the run's waits behind that turn.
     owned
         .prompt_state_owner
-        .complete_active_prompt_only(&session, &fixture.second_target_agent_id)
-        .expect("its unrelated turn should end");
-    owned
-        .prompt_state_owner
-        .activate_next_queued_prompt_for_dispatch(&session, &fixture.second_target_agent_id, None)
-        .unwrap()
-        .expect("its turn of the run should start");
+        .submit_prepared_prompt_with_queue_policy(
+            &session,
+            crate::session::PromptQueueItem::new(
+                "interrupt-second-target-later",
+                crate::scheduler::runtime::workflow_prompt_source_attachment_id("a-later-run"),
+                &fixture.second_target_agent_id,
+                "second target's later unrelated prompt",
+                crate::session::PromptStatus::Queued,
+            ),
+            true,
+            true,
+        )
+        .expect("a later message should wait");
     owned
         .mirror_prompt_owner_agent_state(&fixture.session_id, &fixture.second_target_agent_id)
         .unwrap();
