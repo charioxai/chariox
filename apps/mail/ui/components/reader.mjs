@@ -14,6 +14,7 @@
 import { readLink, splitTextLinks } from './link-address.mjs';
 import { LINK_REPORTER_HASH } from '../../../../packages/app-view-host/link-reporter.mjs';
 import { createCharioxMenu } from './menu.mjs';
+import { hasRest } from './whole-message.mjs';
 import {
   blockedImageUrls,
   buildReaderIframeSpec,
@@ -437,11 +438,11 @@ export function createReaderView({
     const missing = hasHtml && formatMode === 'html'
       ? (msg.nextHtmlOffset != null ? msg.sanitizedHtmlTotalBytes - msg.nextHtmlOffset : 0)
       : (msg.nextBodyOffset != null ? msg.textBodyTotalBytes - msg.nextBodyOffset : 0);
-    if (missing > 0) {
+    if (missing > 0 || hasRest(msg, ['to', 'cc', 'files'])) {
       const moreBtn = document.createElement('button');
       moreBtn.type = 'button';
       moreBtn.className = 'btn-secondary reader-more';
-      moreBtn.textContent = `Show the whole email (${formatBytes(missing)} more)`;
+      moreBtn.textContent = missing > 0 ? `Show the whole email (${formatBytes(missing)} more)` : 'Show the whole email';
       moreBtn.addEventListener('click', async () => {
         moreBtn.disabled = true;
         await callbacks.onLoadRest(msg.id);
