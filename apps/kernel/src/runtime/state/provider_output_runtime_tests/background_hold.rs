@@ -2409,3 +2409,100 @@ async fn row1899_a_silent_held_turn_waits_for_the_turn_that_took_in_its_commands
     assert_eq!(told.len(), 1, "{told:?}");
     assert_eq!(told[0]["outcome"]["kind"], "answered_in_turn", "{told:?}");
 }
+
+/// Row 1899, the case seen on 12-23: the agent waits on a watched program for an earlier task, a
+/// short turn answers with a text and leaves a command running, and the command's end is taken in
+/// by a later turn that goes on waiting for the program. The short turn's parent hears that it
+/// finished, with its text, although the agent has no running turn and still waits.
+#[tokio::test]
+async fn row1899_a_short_turn_with_a_text_is_finished_while_the_agent_waits_on_a_program() {
+    let team = child_with_a_call_running("row1899-program").await;
+    let message_prompt = status_message(&team, false).await;
+    wait_for_prompt_delivery(&team, &message_prompt).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let later = store
+        .agent_turn_task(&team.room, &team.child, &message_prompt)
+        .unwrap()
+        .unwrap();
+    let now = crate::session::unix_epoch_ms();
+    let wake: crate::durable_state::agent_lifecycle::AgentWake =
+        serde_json::from_value(serde_json::json!({
+            "id": "program", "task_id": later.task_id, "room_id": team.room,
+            "agent_id": team.child, "registration_id": "completion-program", "kind": "process",
+            "label": "watched build", "state": "starting", "created_at_ms": now,
+            "verified_at_ms": null, "next_due_ms": null, "interval_ms": null, "command": [],
+            "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
+            "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null, "last_sequence": null,
+            "last_delivery": null, "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null, "alerted_sequence": null
+        }))
+        .unwrap();
+    for operation in [
+        Operation::ArmWake {
+            task: later.task_id.clone(),
+            prompt: later.prompt_id.clone(),
+            wake: Box::new(wake),
+        },
+        Operation::ProcessStarted {
+            id: "program".into(),
+            pid: 42,
+            now,
+        },
+        Operation::Yield {
+            task: later.task_id.clone(),
+            prompt: later.prompt_id.clone(),
+            registrations: vec!["completion-program".into()],
+            cursor: u32::MAX.into(),
+            deadline: Some(now + 60 * MINUTE_MS),
+            reason: "Wait for the watched build".into(),
+            now,
+        },
+    ] {
+        store.agent_lifecycle(operation).unwrap();
+    }
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                background_notifications: vec![crate::provider::ProviderBackgroundNotification {
+                    tool_use_id: Some("toolu_bg".into()),
+                    task_id: Some("b1".into()),
+                }],
+                chunks: vec![
+                    ended_at(now - 2 * MINUTE_MS),
+                    text_chunk("the build goes on"),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    apply_own_turn(&team, ProviderOwnTurnSignal::None, true, Vec::new()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    team.runtime
+        .settle_owned_provider_prompt(&team.room, &team.child_run, false, false, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.agent_task(&later.task_id).unwrap().unwrap().state,
+        ExecutionState::Waiting
+    );
+    for _ in 0..3 {
+        team.runtime
+            .sweep_agent_lifecycle_at_for_test(crate::session::unix_epoch_ms() + 2 * MINUTE_MS)
+            .await
+            .unwrap();
+    }
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["success"], true, "{told:?}");
+    assert_eq!(told[0]["outcome"]["kind"], "completed", "{told:?}");
+    assert!(
+        told[0]["public_answer"]["excerpt"]
+            .as_str()
+            .is_some_and(|text| text.contains("started the server")),
+        "the turn's own text: {told:?}"
+    );
+}

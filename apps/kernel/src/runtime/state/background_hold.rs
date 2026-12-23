@@ -185,19 +185,8 @@ impl KernelRuntimeOwnedState {
         if self.background_answer_target(task)?.is_some() {
             return Ok(true);
         }
-        if let Some(answer) = self.durable_state_store.answer_turn(&task.task_id)? {
-            if self
-                .durable_state_store
-                .agent_task(&answer.turn.task_id)?
-                .is_some_and(|target| {
-                    !matches!(
-                        target.state,
-                        ExecutionState::Done | ExecutionState::Cancelled
-                    )
-                })
-            {
-                return Ok(false);
-            }
+        if self.held_turn_answered_elsewhere(task)? {
+            return Ok(false);
         }
         // Its notification turn runs, waiting for adoption behind another prompt: the turn's end
         // releases it, after the output that answers it is in history.
@@ -260,7 +249,8 @@ impl KernelRuntimeOwnedState {
         Ok(held.into_iter().next().map(|(_, task)| task.prompt))
     }
 
-    /// Whether another turn took in the end of a call of the held `task` and has not ended itself.
+    /// Whether another turn took in the end of a call of the held `task` and still runs. Once that
+    /// turn ended, the held task is over too, even if the other task goes on waiting for more.
     pub(super) fn held_turn_answered_elsewhere(
         &self,
         task: &AgentTaskExecution,
@@ -273,10 +263,8 @@ impl KernelRuntimeOwnedState {
                 .durable_state_store
                 .agent_task(&answer.turn.task_id)?
                 .is_some_and(|target| {
-                    !matches!(
-                        target.state,
-                        ExecutionState::Done | ExecutionState::Cancelled
-                    )
+                    target.state == ExecutionState::Working
+                        && target.prompt_id == answer.turn.prompt_id
                 }))
     }
 
