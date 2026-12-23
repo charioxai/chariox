@@ -3409,7 +3409,13 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('row 962: repeated full syncs without LIST-STATUS resume deferred folders instead of starving later folders', async () => {
+  it('row 962: repeated full syncs without LIST-STATUS resume deferred folders instead of starving later folders', async (ctx) => {
+    // The test's own clock: only the server's answers take time, so a busy machine changes nothing.
+    let now = Date.now();
+    ctx.mock.method(Date, 'now', () => now);
+    const take = (ms) => {
+      if (slowMode) now += ms;
+    };
     const dir = makeTempDir();
     const db = new MailDatabase(dir);
     db.upsertAccount({
@@ -3435,12 +3441,12 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
         capabilities: new Set(),
         mailbox: null,
         async connect() {
-          if (slowMode) await new Promise((r) => setTimeout(r, 15));
+          take(15);
         },
         async logout() {},
         close() {},
         async list() {
-          if (slowMode) await new Promise((r) => setTimeout(r, 20));
+          take(20);
           return [
             { path: 'INBOX', delimiter: '/', specialUse: '\\Inbox', flags: new Set() },
             { path: 'Sent', delimiter: '/', specialUse: '\\Sent', flags: new Set() },
@@ -3448,7 +3454,7 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
           ];
         },
         async getMailboxLock(folderPath) {
-          if (slowMode) await new Promise((r) => setTimeout(r, 25));
+          take(25);
           this.mailbox = { path: folderPath, uidValidity: 10, uidNext: 2, exists: 0, noModseq: true };
           syncedOrder.push(folderPath);
           return { release() {} };
