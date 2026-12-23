@@ -6404,7 +6404,9 @@ without one). `null` means unknown: a client keeps Back and Forward disabled for
 hints; they never admit input or pixels. `mp08_mp10_browser_header_933_shape_and_hash` pins the shape.
 
 Allocated 932 (relay peer 381; allocated as 386) adds the HTTP trigger source `{"kind": "http", "ingress_id", "port"}` (the
-create request sends `{"kind": "http"}` and the kernel picks both), `InvokeAgentTrigger
+create request sends `{"kind": "http"}` and the kernel picks both; `ingress_id` is the key of the address, 256 random bits that only
+the Room's owner is sent, and the local gateway answers 401 on every path without it. An address of an earlier kernel, whose key
+was the trigger's `id`, gets a new one when this kernel starts), `InvokeAgentTrigger
 {session_id, trigger_id, payload}` answering `AgentTriggerInvoked {invocation}` and
 `ReadAgentTriggerTranscript {session_id, trigger_id, cursor?}` answering `AgentTriggerTranscript`.
 The `schedule`, `http` and `notification` prompt origins also travel in

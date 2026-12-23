@@ -714,6 +714,8 @@ pub(crate) use agent_settings_change::{
     run_profile_is_stale_for_agent,
 };
 mod agent_settings_swap_runtime;
+#[cfg(test)]
+mod agent_trigger_address_tests;
 mod agent_trigger_gateway;
 mod agent_trigger_http;
 mod agent_trigger_notification;

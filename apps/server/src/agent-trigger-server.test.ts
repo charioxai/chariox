@@ -157,6 +157,30 @@ test("MP-08/MP-10/MP-11: non-loopback ingress is refused", () => {
   for (const host of ["0.0.0.0", "::", "example.org"]) assert.throws(() => loopbackHost(host), /loopback/)
   assert.equal(loopbackHost("127.0.0.1"), "127.0.0.1")
 })
+test("row 2000: a program without the key in the address reaches nothing and is not told the key", async () => {
+  const f = await fixture()
+  try {
+    const refused = [
+      ...(["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"] as const).map(method => ({ method, url: "/" })),
+      ...["/http-test/", "/http-test/?prompt=hi", "/local-tes/", "/local-test2/", "/local-tesT/?prompt=hi", "//local-test/", "/x/local-test/?prompt=hi", "/local-test%2f?prompt=hi", "/health", "/local-tes/events", "/favicon.ico"].map(url => ({ method: "GET" as const, url })),
+      { method: "POST" as const, url: "/http-test/", payload: { prompt: "hi" } },
+      { method: "POST" as const, url: "/http-test/send", payload: { prompt: "hi" } },
+      { method: "GET" as const, url: "/", headers: { host: "other.example" } },
+    ]
+    for (const accept of ["application/json", "text/html"]) for (const request of refused) {
+      const response = await f.app.inject({ ...request, headers: { ...("headers" in request ? request.headers : {}), accept } })
+      assert.equal(response.statusCode, 401, `${request.method} ${request.url}`)
+      assert.doesNotMatch(response.body + JSON.stringify(response.headers), /local-test/, "a refusal does not tell the key")
+      if (request.method !== "HEAD") assert.match(response.body, /This address needs its key/)
+    }
+    assert.equal(f.invocations.length, 0)
+    // The kernel asks whether its gateway is up by the trigger's id and learns nothing else.
+    const ready = await f.app.inject("/http-test/health")
+    assert.deepEqual([ready.statusCode, ready.json()], [200, { trigger_id: "http-test" }])
+    assert.equal((await f.app.inject("/local-test/")).statusCode, 200)
+    assert.equal((await f.app.inject("/local-test/none")).statusCode, 404)
+  } finally { await f.app.close() }
+})
 test("MP-08/MP-10/MP-11: URL GET and POST invoke once; HEAD and prefetch do not", async () => {
   const f = await fixture()
   try {

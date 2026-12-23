@@ -1,5 +1,6 @@
 import Fastify from "fastify"
 import type { FastifyReply, FastifyRequest } from "fastify"
+import { timingSafeEqual } from "node:crypto"
 import { readFile, readdir } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -9,6 +10,9 @@ import { installRawBodyParsers } from "./publication-raw-body-parsers.js"
 import { agentTriggerPage, agentTriggerErrorPage } from "./agent-trigger-page.js"
 import { foreignRequestReason } from "./agent-trigger-origin-guard.js"
 import { invocationPath, invokeHttpTrigger, sendPageMessage, type HttpTriggerKernel, type HttpTriggerResponse } from "./agent-trigger-http.js"
+
+const KEY_NEEDED = "This address needs its key"
+const KEY_HINT = "Copy the full address from the agent's trigger in Chariox."
 
 export function loopbackHost(value: string): string {
   if (value !== "127.0.0.1" && value !== "::1") throw Error("agent HTTP triggers bind to loopback only")
@@ -111,13 +115,27 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
       query: request.query as Record<string, unknown>, headers: request.headers, body: request.body ?? null, raw,
       contentType: String(request.headers["content-type"] ?? "text/plain"), visitor: visitorCookie(request) }, kernel, base, limit))
   }
+  // Every program and every account of this computer reaches the port; only the owner is told the key in the address.
+  const address = Buffer.from(base.slice(0, -1)), readiness = `/${meta.trigger.id}/health`
+  const hasKey = (request: FastifyRequest) => {
+    const path = request.url.split("?")[0]!, shown = Buffer.from(path.slice(0, address.length))
+    return shown.length === address.length && timingSafeEqual(shown, address) && ["", "/"].includes(path.charAt(address.length))
+  }
+  app.addHook("onRequest", async (request, reply) => {
+    if (request.url === readiness || hasKey(request)) return
+    // Before every other answer, and without the address: a refusal must not tell the key.
+    reply.code(401).header("Cache-Control", "no-store")
+    if (String(request.headers.accept).includes("text/html")) return reply.type("text/html; charset=utf-8").send(agentTriggerErrorPage(KEY_NEEDED, null, KEY_HINT))
+    return reply.send({ error: `${KEY_NEEDED}. ${KEY_HINT}` })
+  })
   app.addHook("onRequest", async (request, reply) => {
     const reason = options.localOriginGuard === false ? null : foreignRequestReason(request, base)
     if (!reason) return
     const refusal = failure(request, reply, 403, reason, "Another website sent this request. Open this address in your browser on this computer.")
     return refusal === reply ? reply : reply.send(refusal)
   })
-  app.get(base + "health", async () => ({ ingress_id: ingress }))
+  // For the kernel that started this gateway. It asks by the trigger's id, which is no secret.
+  app.get(readiness, async () => ({ trigger_id: meta.trigger.id }))
   app.get(base + "assets/*", async (request, reply) => {
     const name = (request.params as { "*": string })["*"]
     const bytes = assets.get(name)

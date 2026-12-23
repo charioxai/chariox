@@ -288,11 +288,11 @@ impl AgentTrigger {
         now_ms: u64,
     ) -> Self {
         Self {
-            id: id.clone(),
+            id,
             agent_id: agent_id.into(),
             created_by_user_id: Some(owner.into()),
             source: AgentTriggerSource::Http {
-                ingress_id: id,
+                ingress_id: new_address_key(),
                 port,
                 options,
             },
@@ -368,6 +368,29 @@ impl AgentTrigger {
         self.dispatch_in_flight = true;
         self.dispatch_generation = self.dispatch_generation.wrapping_add(1);
         true
+    }
+
+    /// Whether the address still has the trigger's own id as its key, as kernels made it before
+    /// row 2000. The id is no secret: it is a time and a number, and stands in command lines.
+    pub(crate) fn address_is_guessable(&self) -> bool {
+        matches!(&self.source, AgentTriggerSource::Http { ingress_id, .. } if *ingress_id == self.id)
+    }
+
+    /// Gives an address that can be guessed a key; the old address answers nobody afterwards.
+    pub(crate) fn key_guessable_address(&mut self) -> bool {
+        let guessable = self.address_is_guessable();
+        if let (true, AgentTriggerSource::Http { ingress_id, .. }) = (guessable, &mut self.source) {
+            *ingress_id = new_address_key();
+        }
+        guessable
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_guessable_address(mut self) -> Self {
+        if let AgentTriggerSource::Http { ingress_id, .. } = &mut self.source {
+            ingress_id.clone_from(&self.id);
+        }
+        self
     }
 
     pub fn id(&self) -> &str {
@@ -638,6 +661,16 @@ impl AgentTrigger {
                 .map_or(u64::MAX, |next| next.max(earliest)),
         };
     }
+}
+
+/// The key in the address of an HTTP trigger: 256 random bits, safe in a URL. Whoever has the
+/// address may use it; the kernel hands it to the Room's owner only.
+fn new_address_key() -> String {
+    use base64::Engine as _;
+    use rand::RngCore as _;
+    let mut random = [0_u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut random);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random)
 }
 
 /// A session's triggers, serialized as `agent_triggers`.

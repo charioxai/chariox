@@ -22,10 +22,7 @@ impl KernelRuntimeState {
         session_id: &str,
         trigger: &AgentTrigger,
     ) -> Result<(), DaemonError> {
-        let crate::session::AgentTriggerSource::Http {
-            ingress_id, port, ..
-        } = trigger.source()
-        else {
+        let crate::session::AgentTriggerSource::Http { port, .. } = trigger.source() else {
             return Ok(());
         };
         let key = format!("{session_id}:{}", trigger.id());
@@ -40,7 +37,7 @@ impl KernelRuntimeState {
             }
         }
         gateways.children.remove(&key);
-        let result = launch_gateway(self, session_id, trigger.id(), ingress_id, port.get()).await;
+        let result = launch_gateway(self, session_id, trigger.id(), port.get()).await;
         match result {
             Ok(child) => {
                 gateways.children.insert(key.clone(), child);
@@ -56,7 +53,37 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Row 2000: an address made by an earlier kernel gets a key before its gateway starts.
+    pub(super) fn key_guessable_agent_addresses(&self) {
+        let rooms: Vec<String> = self
+            .owned
+            .session_store
+            .read()
+            .non_ended_session_refs()
+            .filter(|session| {
+                session
+                    .agent_triggers()
+                    .iter()
+                    .any(crate::session::AgentTrigger::address_is_guessable)
+            })
+            .map(|session| session.id().to_owned())
+            .collect();
+        for room in rooms {
+            let changed = self
+                .owned
+                .session_store
+                .write()
+                .key_guessable_agent_addresses(&room);
+            if changed.is_ok_and(|changed| changed) {
+                let _ = self
+                    .owned
+                    .persist_agent_trigger_session(&room, "agent_trigger_address_keyed");
+            }
+        }
+    }
+
     pub(super) async fn reconcile_agent_trigger_gateways(&self) {
+        self.key_guessable_agent_addresses();
         // Only the HTTP triggers are copied; the guard ends before any await.
         let desired: BTreeMap<_, _> = self
             .owned
@@ -127,7 +154,6 @@ async fn launch_gateway(
     state: &KernelRuntimeState,
     session: &str,
     trigger: &str,
-    ingress: &str,
     port: u16,
 ) -> Result<Child, DaemonError> {
     let cli = super::workflow_publication_runtime_lifecycle::resolve_chariox_cli_bin()?;
@@ -192,7 +218,7 @@ async fn launch_gateway(
             path,
         );
     }
-    let started = start_gateway(command, port, ingress).await;
+    let started = start_gateway(command, port, trigger).await;
     if let Some(path) = credential {
         let _ = std::fs::remove_file(path);
     }
@@ -202,7 +228,7 @@ async fn launch_gateway(
 async fn start_gateway(
     mut command: Command,
     port: u16,
-    ingress: &str,
+    trigger: &str,
 ) -> Result<Child, DaemonError> {
     let mut child = command
         .spawn()
@@ -217,7 +243,7 @@ async fn start_gateway(
         if let Some(status) = child.try_wait().map_err(|e| http_error(e.to_string()))? {
             return Err(http_error(format!("local HTTP gateway exited ({status}); check the server build and recreate the trigger")));
         }
-        if gateway_ready(port, ingress).await {
+        if gateway_ready(port, trigger).await {
             return Ok(child);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -229,12 +255,13 @@ async fn start_gateway(
     }
 }
 
-async fn gateway_ready(port: u16, ingress: &str) -> bool {
+/// Asks by the trigger's id, never by the address's key: another program may hold the port.
+async fn gateway_ready(port: u16, trigger: &str) -> bool {
     tokio::time::timeout(std::time::Duration::from_millis(250), async {
         let mut stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.ok()?;
-        stream.write_all(format!("GET /{ingress}/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes()).await.ok()?;
+        stream.write_all(format!("GET /{trigger}/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes()).await.ok()?;
         let mut bytes = Vec::new(); stream.take(4096).read_to_end(&mut bytes).await.ok()?;
         let body = String::from_utf8(bytes).ok()?;
-        Some(body.starts_with("HTTP/1.1 200") && body.contains(ingress))
+        Some(body.starts_with("HTTP/1.1 200") && body.contains(trigger))
     }).await.ok().flatten().unwrap_or(false)
 }

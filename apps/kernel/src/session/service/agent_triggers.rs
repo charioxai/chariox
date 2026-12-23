@@ -120,6 +120,19 @@ impl SessionService {
             .add_agent_trigger(trigger))
     }
 
+    /// Gives every address of this session that can be guessed a key; true when there was one.
+    pub(crate) fn key_guessable_agent_addresses(
+        &mut self,
+        session_id: &str,
+    ) -> Result<bool, DaemonError> {
+        Ok(self
+            .agent_trigger_session_mut(session_id)?
+            .agent_triggers_mut()
+            .iter_mut()
+            .map(AgentTrigger::key_guessable_address)
+            .fold(false, |any, changed| any | changed))
+    }
+
     /// The notification trigger of an agent: the picker's name for the source is kept for display.
     #[expect(
         clippy::too_many_arguments,
@@ -459,6 +472,17 @@ impl SessionService {
             return Ok(session.remove_agent_trigger(trigger_id));
         }
         Ok(Some(trigger.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_agent_trigger_for_test(
+        &mut self,
+        session_id: &str,
+        trigger: AgentTrigger,
+    ) {
+        let session = self.agent_trigger_session_mut(session_id).unwrap();
+        session.remove_agent_trigger(trigger.id());
+        session.add_agent_trigger(trigger);
     }
 
     fn agent_trigger_session_mut(
