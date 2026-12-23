@@ -28,7 +28,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
-use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
+use crate::runtime::command::{ForwardedAgent, KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
 use crate::runtime_transport::command_cache::{
     request_is_cacheable, CommandFingerprint, CommandReservation, CommandResultCache,
@@ -1194,7 +1194,7 @@ async fn dispatch_on_behalf_of(
         return remote_assistant_outcome(router, &command, &request, on_behalf_of).await;
     }
     // Row 1936: what an agent of another machine asks for stays an agent's request on this kernel.
-    let forwarded_for_agent = (!from_the_person).then_some(on_behalf_of.person_asked);
+    let forwarded_for_agent = (!from_the_person).then(|| ForwardedAgent::of(on_behalf_of));
     if is_repeatable(&request) || reads_calls(&request) {
         let mut outcome = dispatch_forwarded_request(
             router,
@@ -1404,7 +1404,7 @@ async fn dispatch_forwarded_request(
     command_id: Option<String>,
     command_result_cache: &CommandResultCache,
     same_computer: bool,
-    forwarded_for_agent: Option<bool>,
+    forwarded_for_agent: Option<ForwardedAgent>,
 ) -> RelayDispatchOutcome {
     let sequence = command_sequence.fetch_add(1, Ordering::Relaxed);
     let command_id = command_id.unwrap_or_else(|| {

@@ -3217,7 +3217,8 @@ Rules:
   Local 1075: an agent gets the words of a call only when the person's own message started its turn or
   came into it. Otherwise
   `read` answers `call_text_not_asked` and `history` leaves the words out. While the phone is locked an agent's
-  `read` and `history` answer `call_text_locked`. The same agent's `person_inbox` says that a call took place, without
+  `read` and `history` answer `call_text_locked`. An agent outside Chariox gets no words at all: `read` answers
+  `call_text_only_in_chariox`. The same agent's `person_inbox` says that a call took place, without
   the summary. A forwarded `Call` or Inbox request says that the person asked in the optional
   `on_behalf_of.person_asked`, sent only to a kernel that advertises `person_asked_v1`; absent means not asked.
   A withheld number, missing contact name or unavailable machine name is `null`.

@@ -91,6 +91,44 @@ impl CachedCommandResult {
     }
 }
 
+impl CachedCommandResult {
+    /// Row 1936: a receipt on disk says that a call request ran and which call it was, never what was said on the
+    /// call. True when something was taken out.
+    fn drop_call_words(&mut self) -> bool {
+        if self.fingerprint.command_type != "call" {
+            return false;
+        }
+        let Some(mut response) = *self.response_value() else {
+            return false;
+        };
+        // The gateway ledger keeps the answer under `ok`.
+        let answer = if response.get("ok").is_some() {
+            &mut response["ok"]
+        } else {
+            &mut response
+        };
+        let Some(stored) = answer.pointer_mut("/Call/result") else {
+            return false;
+        };
+        match serde_json::from_value::<crate::local::CallResult>(stored.clone()) {
+            Ok(mut result) => {
+                let before = result.clone();
+                crate::runtime::router::priority_dispatch::redact_call_words(&mut result);
+                if result == before {
+                    return false;
+                }
+                *stored = serde_json::to_value(result).expect("a call result is JSON");
+            }
+            // Another kernel version wrote it: only that the request ran is kept.
+            Err(_) => {
+                *answer = crate::runtime::kernel_gateway::ledger::completed_without_details(answer)
+            }
+        }
+        self.response = serialized_response(&Some(response));
+        true
+    }
+}
+
 fn serialized_response(response: &Option<Value>) -> Option<Arc<RawValue>> {
     response
         .as_ref()
@@ -546,6 +584,10 @@ impl CommandResultCache {
             .entries
             .retain(|entry| !expired.contains(&entry.entry.command_id));
         retained.compact_after_load |= retained.entries.len() != count;
+        // Up to v0.1.0 the receipts also kept what was said on a call: the file is written anew without it.
+        for entry in &mut retained.entries {
+            retained.compact_after_load |= entry.entry.result.drop_call_words();
+        }
         cache.receipt_retention = Mutex::new(expired);
         if retained.compact_after_load {
             let entries = retained
@@ -729,11 +771,12 @@ impl CommandResultCache {
     async fn persist_completed_result(
         &self,
         command_id: String,
-        cached: CachedCommandResult,
+        mut cached: CachedCommandResult,
     ) -> io::Result<()> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
+        cached.drop_call_words();
         let persisted = PersistentCommandResult {
             command_id,
             completed_at_ms: cached.completed_at_ms,

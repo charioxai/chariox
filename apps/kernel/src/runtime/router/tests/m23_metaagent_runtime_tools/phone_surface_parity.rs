@@ -962,6 +962,22 @@ async fn row_1936_an_agent_of_another_machine_needs_its_kernels_word_that_the_pe
             "{id}: {text}"
         );
     }
+    // An agent that runs outside Chariox there has no turn that the person could have begun.
+    for asked in [false, true] {
+        assert_eq!(
+            send("grant-of-a-terminal", "outside-1", asked, read())
+                .await
+                .unwrap_err(),
+            "call_text_only_in_chariox"
+        );
+        let text = send("grant-of-a-terminal", "outside-2", asked, history())
+            .await
+            .unwrap();
+        assert!(
+            text.contains("Mia Berg") && !text.contains("WORDS"),
+            "{text}"
+        );
+    }
     // The person's own request, which their other machine passes on, needs no reason.
     let own = format!(
         "{}{owner}",
@@ -1011,5 +1027,50 @@ async fn row_1936_an_agent_of_another_machine_needs_its_kernels_word_that_the_pe
             !text.contains("Mia Berg") && !text.contains("WORDS"),
             "{id}: {text}"
         );
+    }
+}
+
+/// Row 1936: an agent outside Chariox, on this machine or another, is told who can read the text; so also while the
+/// phone is locked, because unlocking it would not help.
+#[tokio::test]
+async fn row_1936_an_agent_outside_chariox_is_told_who_can_read_the_text() {
+    use crate::runtime::command::{ForwardedAgent, KernelCommand};
+    let room = setup_room("r1936-outside");
+    let state = room.router.runtime_state();
+    let read = CallCommand::Read {
+        call_id: "call-1936".into(),
+        after_seq: 0,
+    };
+    let history = CallCommand::History {
+        before_ms: None,
+        limit: 5,
+    };
+    let from = |here: bool| {
+        let request = LocalDaemonRequest::Call(CallRequest {
+            command: read.clone(),
+        });
+        let mut command = KernelCommand::from_local_request("outside", None, None, &request);
+        if here {
+            command.caller = command
+                .caller
+                .clone()
+                .with_connection_class(crate::local::KernelConnectionClass::ExternalAgent);
+            command.caller.caller_id = "grant-of-a-terminal".into();
+        } else {
+            command.forwarded_for_agent = Some(ForwardedAgent::OutsideChariox);
+        }
+        command
+    };
+    for locked in [false, true] {
+        state.device_services_arc().set_shell_lock_for_test(locked);
+        for here in [true, false] {
+            let texts = state.call_texts_for(&from(here));
+            let refused = texts.admit(&read).unwrap_err().to_string();
+            assert!(
+                refused.contains("The text of a call can be read by an agent in Chariox"),
+                "locked {locked}, here {here}: {refused}"
+            );
+            assert_eq!(texts.admit(&history).is_err(), locked, "here {here}");
+        }
     }
 }

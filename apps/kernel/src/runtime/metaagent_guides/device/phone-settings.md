@@ -20,7 +20,8 @@ What was said in a call is private. Read it with `calls read <id>` only when the
 that call. When no message of theirs started your turn or came into it, the kernel refuses with
 `call_text_not_asked`, and `calls history` and `notifications list` show the calls without what was
 said. While the phone is locked `calls read` and `calls history` are refused with
-`call_text_locked`; tell the person to unlock it.
+`call_text_locked`; tell the person to unlock it. An agent that runs outside Chariox is always refused
+with `call_text_only_in_chariox`.
 
 Send one kernel request with `chariox_kernel_request`. The request is `Device`, with a `command`
 naming the area in `op` and the step in `action`:

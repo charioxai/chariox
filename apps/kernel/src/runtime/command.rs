@@ -36,10 +36,9 @@ pub struct KernelCommand {
     pub(crate) terminal_lifetime: Option<TerminalLifetime>,
     #[serde(skip)]
     pub(crate) same_computer: bool,
-    /// An agent on another of the owner's kernels sent this through its gateway, and whether that kernel vouches
-    /// that the person asked in the agent's current turn. `None`: not forwarded for an agent.
+    /// An agent on another of the owner's kernels sent this through its gateway. `None`: not forwarded for an agent.
     #[serde(skip)]
-    pub(crate) forwarded_for_agent: Option<bool>,
+    pub(crate) forwarded_for_agent: Option<ForwardedAgent>,
     pub session_id: Option<String>,
     pub attachment_id: Option<String>,
     pub agent_id: Option<String>,
@@ -51,6 +50,29 @@ pub struct KernelCommand {
     pub correlation_id: String,
     pub priority: KernelCommandPriority,
     pub payload: Value,
+}
+
+/// The agent a request was forwarded for, as its own kernel describes it (row 1936).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForwardedAgent {
+    /// An agent in Chariox, and its kernel vouches that the person asked in its current turn.
+    Asked,
+    NotAsked,
+    /// It runs outside Chariox and has no turn there: it came in with an access grant.
+    OutsideChariox,
+}
+
+impl ForwardedAgent {
+    pub(crate) fn of(on_behalf_of: &crate::local::OnBehalfOf) -> Self {
+        let in_chariox = [crate::runtime::state::reach::REACH_PREFIX, "sudo:"]
+            .iter()
+            .any(|prefix| on_behalf_of.grant_id.starts_with(prefix));
+        match (in_chariox, on_behalf_of.person_asked) {
+            (false, _) => Self::OutsideChariox,
+            (true, true) => Self::Asked,
+            (true, false) => Self::NotAsked,
+        }
+    }
 }
 
 impl KernelCommand {

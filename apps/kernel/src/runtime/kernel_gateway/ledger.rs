@@ -212,7 +212,7 @@ fn has_location_points(response: &Value) -> bool {
             .is_some_and(|points| !points.is_empty())
 }
 
-fn completed_without_details(response: &Value) -> Value {
+pub(crate) fn completed_without_details(response: &Value) -> Value {
     let (response_kind, payload) = response
         .as_object()
         .and_then(|tagged| tagged.iter().next())

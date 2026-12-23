@@ -841,6 +841,12 @@ async fn run_daemon_relay_connector_inner(
                 return;
             }
         };
+    // Opened with every start, not with the first forwarded request: that also takes the words of calls out of the
+    // receipts an older version left (row 1936).
+    let ledger_owner = Arc::clone(&router);
+    tokio::task::spawn_blocking(move || {
+        ledger_owner.kernel_gateway().ledger();
+    });
     let command_sequence = Arc::new(AtomicU64::new(1));
     let local_browser = LocalBrowserDirect::new(
         Arc::clone(&router),

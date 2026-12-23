@@ -1262,3 +1262,117 @@ fn location_current_is_cached_in_memory_only_and_never_persisted() {
         assert!(!should_persist_completed_result(&fingerprint));
     }
 }
+
+/// A call as a client or an agent got it from v0.1.0, with everything that was said and agreed on it.
+fn call_answer_with_words() -> Value {
+    serde_json::json!({"Call": {"result": {
+        "event": "call", "next_seq": 2,
+        "lines": [{"seq": 1, "at_ms": 1, "speaker": "caller", "text": "WORDS of the caller", "final": true}],
+        "call": {
+            "call_id": "call-1936", "direction": "incoming", "number": "+15550100142", "contact_name": "Mia Berg",
+            "state": {"phase": "ended", "reason": "remote_ended"},
+            "handler": {"kind": "agent", "session_id": "s", "agent_id": "a", "instruction": "WORDS in the handler"},
+            "audio": {"muted": false, "speaker": false},
+            "started_at_ms": 1, "answered_at_ms": 2, "ended_at_ms": 3,
+            "audit": {
+                "instruction": "WORDS of the instruction", "voice_mode": "cascade", "voice_services": [],
+                "disclosure_played": true, "tools_used": [], "summary": "WORDS of the summary", "audio_kept": false,
+                "guidance": ["WORDS of the guidance"]
+            }
+        }
+    }}})
+}
+
+/// Row 1936: the receipt files keep no word of a call. What v0.1.0 left in them is gone after the next start, the
+/// identity of the request stays, and new receipts are written without the words.
+#[tokio::test]
+async fn row_1936_receipts_on_disk_hold_no_word_of_a_call_and_old_ones_lose_theirs() {
+    let request: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+        "Call": {"command": {"op": "read", "call_id": "call-1936"}}
+    }))
+    .unwrap();
+    let hangup: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+        "Call": {"command": {"op": "hangup", "call_id": "call-1936"}}
+    }))
+    .unwrap();
+    let answer = call_answer_with_words();
+    let parsed: crate::local::LocalDaemonResponse = serde_json::from_value(answer.clone())
+        .expect("the fixture is a call answer of this protocol");
+    assert_eq!(serde_json::to_value(parsed).unwrap(), answer);
+    let mut unreadable = answer.clone();
+    unreadable["Call"]["result"]["of_another_version"] = true.into();
+
+    for gateway in [false, true] {
+        let stored = |answer: &Value| match gateway {
+            true => serde_json::json!({"ok": answer}),
+            false => answer.clone(),
+        };
+        let open = |path: &PathBuf| {
+            let opened = if gateway {
+                CommandResultCache::new_at_most_once_expiring(path, 900_000, 64)
+            } else {
+                CommandResultCache::new_with_persistent_path(path)
+            };
+            opened.unwrap()
+        };
+        let path = temp_cache_path(if gateway {
+            "calls-gateway"
+        } else {
+            "calls-client"
+        });
+        let now = crate::session::unix_epoch_ms();
+        let left = [("read-1", &answer), ("read-2", &unreadable)].map(|(id, answer)| {
+            let entry = persistent_result_for_test(
+                id,
+                CommandResultCache::fingerprint_for_test(&request),
+                now,
+                Some(stored(answer)),
+            );
+            serde_json::to_string(&entry).unwrap() + "\n"
+        });
+        fs::write(&path, left.concat()).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("WORDS"));
+
+        let cache = open(&path);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("WORDS"), "gateway {gateway}: {text}");
+        assert!(text.contains("read-1") && text.contains("read-2"), "{text}");
+        assert!(text.contains("Mia Berg"), "{text}");
+        for id in ["read-1", "read-2"] {
+            let results = cache.results.lock().await;
+            let Some(CommandResultEntry::Completed(kept)) = results.get(id) else {
+                panic!("the receipt of {id} stays");
+            };
+            let kept = kept.response_value().unwrap().to_string();
+            assert!(!kept.contains("WORDS"), "{kept}");
+        }
+
+        let fingerprint = CommandResultCache::fingerprint_for_test(&hangup);
+        if gateway {
+            let unknown = serde_json::json!({"interrupted": true});
+            let reserved = cache
+                .reserve_at_most_once("hangup-1", &fingerprint, unknown.clone())
+                .await
+                .unwrap();
+            assert!(matches!(reserved, CommandReservation::Dispatch));
+            cache
+                .complete_at_most_once("hangup-1".into(), fingerprint, stored(&answer), unknown)
+                .await
+                .unwrap();
+        } else {
+            cache
+                .persist_completed_result(
+                    "hangup-1".into(),
+                    persistent_result_for_test("hangup-1", fingerprint, now, Some(answer.clone()))
+                        .result,
+                )
+                .await
+                .unwrap();
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("hangup-1"), "{text}");
+        assert!(!text.contains("WORDS"), "gateway {gateway}: {text}");
+        drop(cache);
+        fs::remove_file(&path).unwrap();
+    }
+}

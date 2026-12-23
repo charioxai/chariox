@@ -4,19 +4,33 @@
 //! person's own message began, and no agent does while this phone is locked, from whichever machine it asks.
 use super::*;
 use crate::local::{CallCommand, CallResult, PersonInboxCard, PersonInboxCardBody};
+use crate::runtime::command::ForwardedAgent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallTexts {
     Open,
     Locked,
     NotAsked,
+    /// An agent outside Chariox has no turn here that the person could have begun, so it never gets the words.
+    OutsideChariox {
+        locked: bool,
+    },
 }
 
 impl CallTexts {
     /// Refuses what is only words, and while the phone is locked also the call list with its names and times.
     pub(crate) fn admit(self, command: &CallCommand) -> Result<(), DaemonError> {
         let (code, message) = match (self, command) {
-            (Self::Locked, CallCommand::Read { .. } | CallCommand::History { .. }) => (
+            // First, also while locked: unlocking the phone would not help it.
+            (Self::OutsideChariox { .. }, CallCommand::Read { .. }) => (
+                "call_text_only_in_chariox",
+                "The text of a call can be read by an agent in Chariox.",
+            ),
+            (Self::Locked, CallCommand::Read { .. })
+            | (
+                Self::Locked | Self::OutsideChariox { locked: true },
+                CallCommand::History { .. },
+            ) => (
                 "call_text_locked",
                 "The phone is locked. The person has to unlock it, then ask again.",
             ),
@@ -35,13 +49,18 @@ impl CallTexts {
     }
 
     pub(crate) fn redact(self, result: &mut CallResult) {
-        match self {
-            Self::Open => {}
-            Self::Locked => {
-                crate::runtime::router::priority_dispatch::redact_call_result_for_lock(result)
-            }
-            Self::NotAsked => crate::runtime::router::priority_dispatch::redact_call_words(result),
+        use crate::runtime::router::priority_dispatch::{
+            redact_call_result_for_lock, redact_call_words,
+        };
+        if self.locked() {
+            redact_call_result_for_lock(result);
+        } else if self != Self::Open {
+            redact_call_words(result);
         }
+    }
+
+    fn locked(self) -> bool {
+        matches!(self, Self::Locked | Self::OutsideChariox { locked: true })
     }
 }
 
@@ -136,7 +155,7 @@ impl KernelRuntimeState {
                         continue;
                     }
                     // The kernel's own title says with whom and how long; the call agent's own is its words.
-                    if !about_a_call || texts == CallTexts::Locked {
+                    if !about_a_call || texts.locked() {
                         notice.title = "The phone's call agent left a notice about a call.".into();
                     }
                     notice.body = None;
@@ -155,20 +174,26 @@ impl KernelRuntimeState {
         &self,
         command: &crate::runtime::command::KernelCommand,
     ) -> CallTexts {
-        let asked = match command.forwarded_for_agent {
-            Some(asked) => asked,
+        let agent = match command.forwarded_for_agent {
+            Some(agent) => agent,
             // The person's own client, or the kernel itself (no connection).
             None if command.is_terminal_caller() || command.caller.connection_class.is_none() => {
                 return CallTexts::Open
             }
-            None => self.reach_person_asked(&command.caller.caller_id),
+            None if command.caller.connection_class
+                == Some(crate::local::KernelConnectionClass::ExternalAgent) =>
+            {
+                ForwardedAgent::OutsideChariox
+            }
+            None if self.reach_person_asked(&command.caller.caller_id) => ForwardedAgent::Asked,
+            None => ForwardedAgent::NotAsked,
         };
-        if self.device_services().is_locked() {
-            CallTexts::Locked
-        } else if asked {
-            CallTexts::Open
-        } else {
-            CallTexts::NotAsked
+        let locked = self.device_services().is_locked();
+        match agent {
+            ForwardedAgent::OutsideChariox => CallTexts::OutsideChariox { locked },
+            _ if locked => CallTexts::Locked,
+            ForwardedAgent::Asked => CallTexts::Open,
+            ForwardedAgent::NotAsked => CallTexts::NotAsked,
         }
     }
 }
