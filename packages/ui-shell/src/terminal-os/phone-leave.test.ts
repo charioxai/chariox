@@ -96,7 +96,7 @@ test("row 1394: no style holds or outranks the way in of a phone sheet", () => {
     for (const [, selectors, body] of readFileSync(new URL(file, source), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}`;]+)\{([^{}]*)\}/g)) {
       const animation = /(?:^|;)\s*animation(?:-name)?:\s*([^;]+)/.exec(body!)?.[1]
       if (!animation || /^phone-sheet-(comes|leaves)\b/.test(animation)) continue
-      for (const selector of selectors!.split(/,(?![^(]*\))/)) if (/\[data-phone-sheet\]|\.shell-overlay\s*>/.test(selector.replaceAll(":not([data-phone-sheet])", "")) && !selector.includes(":not([data-phone-sheet])")) held.push(`${file}: ${selector.trim()}`)
+      for (const selector of selectors!.split(/,(?![^(]*\))/)) if (/\[data-phone-sheet\]|\.shell-overlay\s*>|\S\s+\.ds-modal-inner$/.test(selector.trim().replaceAll(":not([data-phone-sheet])", "")) && !selector.includes(":not([data-phone-sheet])")) held.push(`${file}: ${selector.trim()}`)
     }
   }
   assert.deepEqual(held, [], "a sheet comes in by an animation, so a rule that turns it off or puts another in its place makes the sheet just stand there")
