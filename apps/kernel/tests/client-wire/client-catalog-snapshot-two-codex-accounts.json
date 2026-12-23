@@ -800,7 +800,7 @@
         "provider_accounts": "<provider-accounts-revision>",
         "provider_catalog": "47193af00cbe29e14ad65de5cead3b0f60501beb86f4d034a70df2578112fe2e",
         "provider_commands": "5c6e99bf7485e323f7c84249278fc7a42a89b228b37ea07e0947ec6a5141b48e",
-        "terminal_commands": "sha256:7746987a2a487be6028adf70d53bb4923d857451f7c7feeaed9b91a80c41603d"
+        "terminal_commands": "sha256:2e86ae892fc2ae956e54a906cb2441a9163a85d179a6d8e6bf46497e33e3e059"
       },
       "terminal_commands": {
         "nodes": [
@@ -6431,7 +6431,7 @@
             "value": "/app"
           }
         ],
-        "revision": "sha256:7746987a2a487be6028adf70d53bb4923d857451f7c7feeaed9b91a80c41603d"
+        "revision": "sha256:2e86ae892fc2ae956e54a906cb2441a9163a85d179a6d8e6bf46497e33e3e059"
       }
     }
   }

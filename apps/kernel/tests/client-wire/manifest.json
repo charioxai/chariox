@@ -16,7 +16,7 @@
           }
         }
       },
-      "sha256": "37d3165ad078e9338b424096166e931bd5b942e7c94d9fce8f65f9a93b69d73a"
+      "sha256": "09b3d4ceab8439946b73b701d9ccbe6f6a300a6fb6d2d8ffcf9c097944b1ed33"
     },
     "client-catalog-snapshot-codex-linked-account.json": {
       "kernel": "a kernel with two Codex accounts that offer different models (tests/hot_reload/fake_codex.py; a login file and models.json in each account's CODEX_HOME, the second linked)",
@@ -34,7 +34,7 @@
           }
         }
       },
-      "sha256": "e32bfb63224eb5101d8476b72474f25d91f05006b44aceef359332c3e1b9db74"
+      "sha256": "947ca02cc298553c5a9e5f4f1f5e3fdbdf20f33e1f3aae2c03c88233c27250a3"
     },
     "client-catalog-snapshot-codex-signed-in.json": {
       "kernel": "a kernel with Codex signed in (tests/hot_reload/fake_codex.py and a login file in CODEX_HOME)",
@@ -50,7 +50,7 @@
           }
         }
       },
-      "sha256": "6dde21dd69d3706f5c046467266180b27fc8baf7e2c8d1f3dbf889771a7bae8f"
+      "sha256": "51beb813ffeb7016ae958c2a68d8e542f006aa5331ea54623d160deabc70b3e5"
     },
     "client-catalog-snapshot-two-codex-accounts.json": {
       "kernel": "a kernel with two Codex accounts that offer different models (tests/hot_reload/fake_codex.py; a login file and models.json in each account's CODEX_HOME, the second linked)",
@@ -66,7 +66,7 @@
           }
         }
       },
-      "sha256": "f76966a2d5b4e1a63387d3ef12aa08c36ff9d152b3917c92438e2d23f23c4995"
+      "sha256": "1f7f8127507cf0f51160dd6fc6ed6850815d931a0d84717c3817d472ce809db6"
     },
     "client-catalog-snapshot.json": {
       "kernel": "a kernel with no provider CLI",
@@ -82,7 +82,7 @@
           }
         }
       },
-      "sha256": "08322bf943176e1c295690f772e519c44774b7b37ef123ea18e76d2d77e6da7a"
+      "sha256": "4d73d1d098adc5ca4357923ecad407ab7518c3b58b5e4ac9992cce11e89d12c5"
     },
     "provider-catalog.json": {
       "kernel": "a kernel with no provider CLI",
