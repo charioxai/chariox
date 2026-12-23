@@ -137,3 +137,66 @@ test("Row 1576: CancelWorkflowRun settles the workflow bar to Idle and saves Sto
     await session.close()
   }
 })
+
+/** A machine that keeps one run and, like the kernel, sends no runs with the Room's state. */
+function machineWithRun(first: string) {
+  const listeners = new Set<(event: Record<string, unknown>) => void>()
+  let status = first
+  const ended = () => status === "Stopped"
+  const link = {
+    kernelId: "kernel-1",
+    status: () => ({ state: "ready" }),
+    onStatus: () => () => {},
+    onEvent: (handler: (event: Record<string, unknown>) => void) => { listeners.add(handler); return () => { listeners.delete(handler) } },
+    watchSession: async () => {},
+    unwatchSession: async () => {},
+    close: async () => {},
+    send: async (request: Record<string, unknown>) => {
+      if ("AttachToSession" in request) return { SessionAttached: { attachment: { id: "att-wf", session_id: "room-1" } } }
+      if ("GetSessionState" in request) return { SessionState: { session: { id: "room-1", agents: [] }, room_workflows: { revision: status, workflows: [{ workflow_id: "wf-1", runs: ended() ? [] : [{ run_id: "run-1", status }] }] } } }
+      if ("ListWorkflows" in request) return { WorkflowsListed: { workflows: [{ id: "wf-1", alias: "demo", nodes: [], edges: [], endpoints: [] }] } }
+      if ("ListWorkflowRuns" in request) return { WorkflowRunsListed: { workflow_runs: [makeRun("run-1", status)] } }
+      if ("ResumeWorkflowRun" in request) { status = "Waiting"; return { WorkflowRunResumed: { workflow_run: makeRun("run-1", status), session: { id: "room-1", agents: [] } } } }
+      return {}
+    },
+  } as unknown as KernelLink
+  const move = (next: string) => {
+    status = next
+    for (const listener of listeners) listener({ event: "workflow_run_updated", session_id: "room-1", workflow_run: makeRun("run-1", next) })
+  }
+  return { link, move }
+}
+
+const settled = async (read: () => boolean) => { for (let i = 0; i < 60 && !read(); i += 1) await new Promise(resolve => setTimeout(resolve, 10)) }
+
+for (const [how, resume] of [
+  ["from this view", "request"],
+  ["by someone else", "event"],
+] as const) test(`a stopped run resumed ${how} is active again and can be stopped`, async () => {
+  const { link, move } = machineWithRun("Stopped")
+  const session = startWorkflowSession(link, "room-1")
+  const active = () => resolveActiveWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? [])?.status
+  try {
+    await settled(() => session.state.get().phase === "ready")
+    assert.equal(active(), undefined)
+    if (resume === "request") {
+      await session.request({ ResumeWorkflowRun: { session_id: "room-1", workflow_run_ref: "run-1" } })
+      assert.equal(active(), "Waiting")
+    }
+    move("Running")
+    await settled(() => active() === "Running")
+    assert.equal(active(), "Running")
+  } finally { await session.close() }
+})
+
+test("a page reopened with a remembered Stopped copy shows the run that was resumed meanwhile", async () => {
+  const { link } = machineWithRun("Running")
+  const session = startWorkflowSession(link, "room-1", undefined, {
+    session: { id: "room-1", workflows: [{ id: "wf-1", alias: "demo", nodes: [], edges: [], endpoints: [] }], workflow_runs: [makeRun("run-1", "Stopped")] },
+    save: () => {},
+  })
+  try {
+    await settled(() => session.state.get().phase === "ready")
+    assert.equal(resolveActiveWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? [])?.status, "Running")
+  } finally { await session.close() }
+})

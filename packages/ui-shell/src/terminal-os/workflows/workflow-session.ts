@@ -217,11 +217,12 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
         bridge.reconcileSessionSnapshot({ ...session, workflows: definitions.workflows })
         const activeInventoryIds = roomWorkflowsActiveRunIds(statePayload?.room_workflows)
         const currentRuns = store.findRouteSession(roomId)?.workflow_runs ?? []
-        const hasStaleActiveRun = activeInventoryIds !== null && currentRuns.some(run => !isTerminalWorkflowRunStatus(run.status) && !activeInventoryIds.has(run.id))
-        if (historyGeneration !== epoch || hasStaleActiveRun) {
+        // Ended here but active on the machine is a resumed run; active here but ended there is a missed stop.
+        const runsDisagree = activeInventoryIds !== null && currentRuns.some(run => isTerminalWorkflowRunStatus(run.status) === activeInventoryIds.has(run.id))
+        if (historyGeneration !== epoch || runsDisagree) {
           // The Room snapshot omits workflow_runs (without_room_workflow_details). Hydrate on first
-          // load and whenever room_workflows shows a locally non-terminal run has already ended.
-          await bridge.hydrateWorkflowRunHistory(roomId)
+          // load and whenever room_workflows disagrees with a run held here.
+          await bridge.hydrateWorkflowRunHistory(roomId, activeInventoryIds)
           if (closed) return
           if (epoch !== generation) { again = true; continue }
           historyGeneration = epoch
@@ -295,7 +296,7 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
   const send = async (value: Record<string, unknown>) => {
     const response = await (await getBridge()).sendKernelRequest(value)
     const updatedRun = responseWorkflowRun(response)
-    if (updatedRun && store.applyWorkflowRun(roomId, updatedRun) === "changed") {
+    if (updatedRun && store.applyWorkflowRun(roomId, updatedRun, "WorkflowRunResumed" in response) === "changed") {
       publish()
       const answered = state.get().session
       if (answered) remembered?.save(answered)

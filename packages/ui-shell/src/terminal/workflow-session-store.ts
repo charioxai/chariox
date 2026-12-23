@@ -251,9 +251,11 @@ export class WorkflowSessionStore {
     return changed ? "changed" : "unchanged"
   }
 
+  /** `activeRunIds` are the runs the kernel listed as active before this history was read: only those may leave an ended state. */
   mergeWorkflowRunHistory(
     sessionId: string,
     workflowRuns: readonly RuntimeWorkflowRunSummary[],
+    activeRunIds: ReadonlySet<string> | null = null,
   ): WorkflowRunUpdateResult {
     const previous = this.baseSession(sessionId)
     if (!previous) {
@@ -262,15 +264,17 @@ export class WorkflowSessionStore {
     const merged = new Map((previous.workflow_runs ?? []).map((run) => [run.id, run]))
     for (const run of workflowRuns) {
       const existing = merged.get(run.id)
-      if (existing && workflowRunIsTerminal(existing) && !workflowRunIsTerminal(run)) continue
+      if (existing && workflowRunIsTerminal(existing) && !workflowRunIsTerminal(run) && !activeRunIds?.has(run.id)) continue
       merged.set(run.id, run)
     }
     return this.applyWorkflowRuns(sessionId, [...merged.values()])
   }
 
+  /** `resumed` is true only for the kernel's own answer to a resume, the one way an ended run becomes active again. */
   applyWorkflowRun(
     sessionId: string,
     workflowRun: RuntimeWorkflowRunSummary,
+    resumed = false,
   ): WorkflowRunUpdateResult {
     const previous = this.sessionsById.get(sessionId) ?? this.findRouteSession(sessionId)
     if (!previous) {
@@ -279,9 +283,8 @@ export class WorkflowSessionStore {
     const runs = [...(previous.workflow_runs ?? [])]
     const existingIndex = runs.findIndex((run) => run.id === workflowRun.id)
     if (existingIndex >= 0) {
-      // Row 1576: a workflow run never moves from terminal back to non-terminal; an
-      // out-of-order snapshot diff from another attachment must not revert Stopped -> Running.
-      if (workflowRunIsTerminal(runs[existingIndex]!) && !workflowRunIsTerminal(workflowRun)) {
+      // An event can arrive late from another attachment and must not turn Stopped back into Running.
+      if (!resumed && workflowRunIsTerminal(runs[existingIndex]!) && !workflowRunIsTerminal(workflowRun)) {
         return "unchanged"
       }
       runs[existingIndex] = workflowRun
