@@ -8,10 +8,10 @@ import { paneStyles } from "./pane-styles.js"
 // MP-08 dataplane W2 hosted: a reopened transcript drew its first turns at the 140 px estimate of content-visibility, then at their
 // size a frame later, which moved the latest answer (CLS 0.06). The browser lays out the turns near the viewport before the first frame
 // (scripts/agent-pane-long-transcript-browser-regression.mjs), so only the latest and the live turn are kept laid out wherever they are.
-test("MP-08 the latest and the live turn stay laid out; older turns keep the offscreen estimate", () => {
+test("MP-08 the latest, the live and each turn laid out ahead stay laid out; older turns keep the offscreen estimate", () => {
   const rule = /\n(\.ap-turn\.live[^{}\n]*)\{ content-visibility: visible; \}/.exec(paneStyles)
   assert.ok(rule, "a rule keeps turns laid out")
-  assert.deepEqual(rule[1].split(",").map(selector => selector.trim()), [".ap-turn.live", ".ap-turn.latest"])
+  assert.deepEqual(rule[1].split(",").map(selector => selector.trim()), [".ap-turn.live", ".ap-turn.latest", ".ap-turn[data-laid-out]:not([data-preview-window] *)"])
   assert.match(paneStyles, /\.ap-turn \{[^}]*content-visibility: auto;/, "older turns keep the offscreen estimate, so a long history stays cheap")
 })
 

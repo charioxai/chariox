@@ -14,8 +14,8 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 const agents = ["agent-a", "agent-b", "agent-c"]
 
 /** A Room of three agents in a view as wide as a phone, which shows one of them, on a page whose idle moments the test gives. */
-async function openRoom(t: TestContext, phone = false) {
-  const idle: Array<() => void> = [], laidOut: string[] = [], heights: number[] = []
+async function openRoom(t: TestContext, phone = false, turns = 0) {
+  const idle: Array<() => void> = [], laidOut: string[] = [], heights: number[] = [], turnsLaidOut: string[] = []
   const define = (target: object, name: string, descriptor: PropertyDescriptor) => {
     const before = Object.getOwnPropertyDescriptor(target, name)
     Object.defineProperty(target, name, { configurable: true, ...descriptor })
@@ -27,6 +27,7 @@ async function openRoom(t: TestContext, phone = false) {
   define(window.HTMLElement.prototype, "offsetWidth", { get: () => 390 })
   define(window.HTMLElement.prototype, "clientHeight", { get: () => 700 })
   define(window.HTMLElement.prototype, "scrollHeight", { get(this: HTMLElement) { laidOut.push(this.dataset.of!); return heights.shift() ?? 700 } })
+  define(window.HTMLElement.prototype, "getBoundingClientRect", { value(this: HTMLElement) { if (this.dataset.turnPart) turnsLaidOut.push(this.dataset.turnPart); return { x: 0, y: 0, top: 0, left: 0, right: 390, bottom: 700, width: 390, height: 700 } } })
   let choose = (_id: string) => {}, read = () => {}
   function Room() {
     const [selected, select] = useState("agent-a"), [ready, setReady] = useState(false)
@@ -34,13 +35,13 @@ async function openRoom(t: TestContext, phone = false) {
     read = () => setReady(true)
     const strip = useRoomStrip({ storage: null, principal: null, kernelId: "k", roomId: "r", agents, ready: true, selected, select })
     return <PaneStrip strip={strip} agents={agents} ready={ready} label="Agents" overviewAgents={new Map()}
-      renderPane={(id, drawn) => drawn ? <article className="agent-terminal" data-of={id}>{`talk of ${id}`}</article> : <article />} />
+      renderPane={(id, drawn) => drawn ? <article className="agent-terminal" data-of={id}>{`talk of ${id}`}{Array.from({ length: turns }, (_, turn) => <div key={turn} className="ap-turn"><p data-turn-part={`${id} ${turn + 1}`} /></div>)}</article> : <article />} />
   }
   const host = document.body.appendChild(document.createElement("div")), root = createRoot(host)
   t.after(async () => { await act(async () => root.unmount()); host.remove() })
   await act(async () => root.render(<Room />))
   return {
-    laidOut, heights,
+    laidOut, heights, turnsLaidOut,
     pane: (id: string) => host.querySelector<HTMLElement>(`[data-strip-pane="${id}"]`)!,
     drawn: () => agents.filter(id => host.textContent!.includes(`talk of ${id}`)),
     choose: (id: string) => act(async () => choose(id)),
@@ -80,6 +81,22 @@ test("a conversation still being drawn is laid out ahead until all of it is", as
   assert.equal(room.laidOut.length, 4)
   for (let moment = 0; moment < 3; moment++) await room.idle()
   assert.deepEqual([room.drawn(), room.laidOut.slice(4)], [agents, ["agent-c", "agent-c"]])
+})
+
+test("the last five turns of a pane out of view are laid out one at a time, from the end, before the next pane is drawn", async t => {
+  const room = await openRoom(t, true, 7)
+  await room.read()
+  for (let moment = 0; moment < 2; moment++) await room.idle()
+  assert.deepEqual(room.turnsLaidOut, [], "first the pane itself")
+  for (const turn of [7, 6, 5, 4, 3]) {
+    await room.idle()
+    assert.equal(room.turnsLaidOut.at(-1), `agent-b ${turn}`)
+  }
+  assert.deepEqual([room.turnsLaidOut.length, room.drawn()], [5, ["agent-a", "agent-b"]])
+  for (let moment = 0; moment < 2; moment++) await room.idle()
+  assert.deepEqual([room.turnsLaidOut.length, room.drawn()], [5, agents])
+  for (let moment = 0; moment < 8; moment++) await room.idle()
+  assert.deepEqual(room.turnsLaidOut.slice(5), [7, 6, 5, 4, 3].map(turn => `agent-c ${turn}`), "then the next pane's")
 })
 
 test("an agent chosen before the page is idle is drawn at once, and stays drawn when another one is chosen", async t => {

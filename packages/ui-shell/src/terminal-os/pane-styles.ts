@@ -20,6 +20,7 @@
 // - Keep each region usable; panes too short to show them together scroll their content.
 // - Boundary gestures reach the pane's header and footer without scrolling the surrounding Room.
 // - What a call returned is the work, not the answer: it reads in the work's size and colour.
+// - A turn laid out ahead stays laid out, except in the small copy of a window, which would lay it out once more.
 // - A file name opens the file: a link set in code type.
 // - A file name leads with the code icon; a web link whose words are not its address names its site after it, as text.
 // - Inside code (a reply's block or a call's output) a path is part of the text: no icon.
@@ -68,7 +69,7 @@ padding-top: 8px;
 content-visibility: auto;
 contain-intrinsic-size: auto 140px;
 }
-.ap-turn.live, .ap-turn.latest { content-visibility: visible; }
+.ap-turn.live, .ap-turn.latest, .ap-turn[data-laid-out]:not([data-preview-window] *) { content-visibility: visible; }
 .ap-turn + .ap-turn { margin-top: 28px; }
 .terminal-os .agents-found { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; transition: outline-color .4s; }
 .ap-turn > .pane-transcript-prompt {
