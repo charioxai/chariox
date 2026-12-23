@@ -708,13 +708,23 @@ async fn attach(room: &PhoneSurfaceRoom, who: Option<&str>) -> String {
 /// Starts a turn of the Room's agent with a message from the person, or from another agent; its prompt id. The turn
 /// that runs, such as the one the test provider's launch begins as the Room's owner, ends first.
 async fn starts_a_turn(room: &PhoneSurfaceRoom, agent: Option<&str>, text: &str) -> String {
+    submits(room, agent, attach(room, agent).await, text).await
+}
+
+/// The same through the client with this id, whoever that belongs to.
+async fn submits(
+    room: &PhoneSurfaceRoom,
+    agent: Option<&str>,
+    client: String,
+    text: &str,
+) -> String {
     the_turn_ends(room).await;
     let submitted = send_as(
         room,
         agent,
         LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
             session_id: room.session_id.clone(),
-            attachment_id: attach(room, agent).await,
+            attachment_id: client,
             target_agent_id: Some(room.agent_id.clone()),
             prompt: text.into(),
             attachments: Vec::new(),
@@ -822,11 +832,12 @@ async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
         assert_eq!(read.ok, words, "{what}: {text}");
     };
 
-    let writes_into = async |turn: &str, who: Option<&str>| {
+    // The client whose id the request names; a guest may name one of the owner's.
+    let writes_through = async |turn: &str, who: Option<&str>, client: String| {
         let request =
             LocalDaemonRequest::SteerActivePrompt(crate::local::SteerActivePromptRequest {
                 session_id: room.session_id.clone(),
-                attachment_id: attach(&room, who).await,
+                attachment_id: client,
                 target_agent_id: room.agent_id.clone(),
                 expected_active_prompt_id: turn.into(),
                 require_exact_turn: false,
@@ -834,6 +845,9 @@ async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
                 attachments: Vec::new(),
             });
         send_as(&room, who, request).await;
+    };
+    let writes_into = async |turn: &str, who: Option<&str>| {
+        writes_through(turn, who, attach(&room, who).await).await;
     };
 
     let turn = starts_a_turn(&room, Some(GUEST), "What did Mia say?").await;
@@ -848,8 +862,21 @@ async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
     writes_into(&turn, Some(GUEST)).await;
     reads("the owner's turn, the guest wrote into it", false).await;
 
-    starts_a_turn(&room, None, "What did Mia say?").await;
+    let turn = starts_a_turn(&room, None, "What did Mia say?").await;
     reads("the owner's next turn", true).await;
+    writes_through(&turn, Some(GUEST), attach(&room, None).await).await;
+    reads(
+        "the owner's turn, the guest wrote into it in the owner's name",
+        false,
+    )
+    .await;
+
+    let owners_client = attach(&room, None).await;
+    submits(&room, Some(GUEST), owners_client, "What did Mia say?").await;
+    reads("a turn the guest began in the owner's name", false).await;
+
+    starts_a_turn(&room, None, "What did Mia say?").await;
+    reads("the owner's turn after that", true).await;
 }
 
 /// Row 1936: the Inbox tells an agent that a call took place; what was said only when the person asked.

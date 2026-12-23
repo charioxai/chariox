@@ -6406,6 +6406,46 @@ async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_
     }
 }
 
+/// What an agent of the person sends from a turn that a guest wrote in is the guest's too, also once that turn ended.
+#[tokio::test]
+async fn row_1936_a_message_sent_from_a_turn_a_guest_wrote_in_counts_as_the_guests() {
+    for guest in [false, true] {
+        let f = fixture(&format!("sent-for-a-guest-{guest}"), true).await;
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let agents = &f.runtime.owned.agent_store;
+        let reader = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub");
+        let reader = agents.create_agent_for_session(reader, &session).unwrap();
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let sender = agents.get_agent(&f.agent).unwrap();
+        if guest {
+            let guest = crate::session::PromptWriter::Guest;
+            f.runtime
+                .note_someone_writes(&f.room, &f.agent, Ok((guest, None)))
+                .expect("the turn runs");
+        }
+        let message = serde_json::json!({
+            "agent": reader.id(),
+            "message": "Tell me what Mia said.",
+            "origin_prompt_id": f.prompt_id,
+        });
+        f.runtime
+            .send_durable_agent_message(&session, &sender, serde_json::from_value(message).unwrap())
+            .await
+            .unwrap();
+        f.runtime
+            .owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+        let events = f.store().agent_inbox(&f.room, reader.id(), 0).unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            f.runtime.is_from_a_guests_agent(&events[0]),
+            guest,
+            "{events:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn row_1059_nonzero_process_exit_wakes_with_source_completed_and_finished_prompt() {
     for (case, exit_code, expected_kind, expected_header) in [

@@ -14,6 +14,8 @@ pub(crate) struct AgentPromptCommandService {
     external_authority: Option<(String, crate::local::LocalDaemonRequest)>,
     /// The commands come from an agent: their words are not the person's (row 1936).
     from_an_agent: bool,
+    /// The commands come from the login of a guest of the Room, or of an agent of theirs.
+    from_a_guest: bool,
     provider_runtime_lanes: ProviderRunOperationLanes,
 }
 
@@ -60,29 +62,26 @@ impl AgentPromptCommandService {
             state,
             external_authority: None,
             from_an_agent: false,
+            from_a_guest: false,
             provider_runtime_lanes,
         }
     }
 
-    pub(crate) fn sent_by_an_agent(mut self, from_an_agent: bool) -> Self {
+    pub(crate) fn sent_by(mut self, from_an_agent: bool, from_a_guest: bool) -> Self {
         self.from_an_agent = from_an_agent;
+        self.from_a_guest = from_a_guest;
         self
     }
 
-    /// Whether what comes from this client is the word of the person whose phone it is: neither an agent's nor that
-    /// of a guest who may write to the owner's agents in this Room.
-    fn is_the_persons_word(&self, attachment_id: &str) -> bool {
-        !self.from_an_agent && self.state.is_the_phone_owners_client(attachment_id)
-    }
-
-    /// `None`: an agent of the owner.
+    /// Whose words these are: the person's whose phone it is, or those of a guest who may write to the owner's agents
+    /// in this Room. The login that sent them decides first: a request can name the owner's client. `None`: an agent
+    /// of the owner.
     fn writer(&self, attachment_id: &str) -> Option<PromptWriter> {
-        if self.is_the_persons_word(attachment_id) {
-            Some(PromptWriter::Person)
+        if self.from_a_guest || self.state.is_a_guests_client(attachment_id) {
+            Some(PromptWriter::Guest)
         } else {
-            self.state
-                .is_a_guests_client(attachment_id)
-                .then_some(PromptWriter::Guest)
+            (!self.from_an_agent && self.state.is_the_phone_owners_client(attachment_id))
+                .then_some(PromptWriter::Person)
         }
     }
 
@@ -282,9 +281,10 @@ impl AgentPromptCommandService {
         prompt: &str,
     ) -> Result<KernelQueuedPromptUpdate, DaemonError> {
         // Before the edit: these words must not start a turn as the person's in between.
-        if !self.is_the_persons_word(attachment_id) {
+        let writer = self.writer(attachment_id);
+        if writer != Some(PromptWriter::Person) {
             self.state
-                .note_another_edits(session_id, target_agent_id, prompt_id, attachment_id);
+                .note_another_edits(session_id, target_agent_id, prompt_id, writer);
         }
         self.state
             .update_queued_prompt(

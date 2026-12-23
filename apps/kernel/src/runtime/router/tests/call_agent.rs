@@ -693,19 +693,19 @@ fn row_1904_the_card_says_why_the_agent_did_not_answer_when_the_microphone_stays
     });
     let call_id = rig.open_calls()[0].call_id.clone();
     assert_eq!(rig.open_calls()[0].agent_unavailable, None);
+    rig.until("the agent's turn about the call", || {
+        rig.harness.with_app(|app| {
+            app.sessions()
+                .get_session(&rig.session_id)
+                .unwrap()
+                .active_prompt_for_agent(&rig.agent_id)
+                .is_some()
+        })
+    });
     rig.call(CallCommand::Hangup { call_id });
     rig.until("the end", || rig.open_calls().is_empty());
     // Free for the next call: a turn about the first one would be another reason not to answer.
-    let busy = rig.harness.with_app(|app| {
-        app.sessions()
-            .get_session(&rig.session_id)
-            .unwrap()
-            .active_prompt_for_agent(&rig.agent_id)
-            .is_some()
-    });
-    if busy {
-        rig.end_turn(&rig.agent_id);
-    }
+    rig.end_turn(&rig.agent_id);
 
     bridge.refuse_starts(Some(crate::calls::MICROPHONE_STAYED_ON));
     let caller = allow_automatic_answer(&rig, true);
