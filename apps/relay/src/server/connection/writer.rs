@@ -779,10 +779,7 @@ where
                         active.push_back(transfer);
                         if let Some(binary) = binary {
                             usage.sent(&scope, &binary);
-                            // Row 1448: the checkpoint behind it flushes both, so they share a packet. In a packet of
-                            // its own it held up the next picture on a line with jitter or loss.
-                            if writer.feed(binary).await.is_err() {
-                                let _ = writer.flush().await;
+                            if !write(&mut writer, binary).await {
                                 return "write_failed";
                             }
                         }
@@ -858,42 +855,7 @@ mod tests {
     use super::*;
     use crate::outgoing::RelaySender;
     use futures_util::StreamExt;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
     use std::time::Duration;
-
-    // Reports the bytes each flush carries: one report is one write to the wire.
-    struct RecordingSink {
-        buffered: usize,
-        flushes: mpsc::UnboundedSender<usize>,
-    }
-
-    impl Sink<Message> for RecordingSink {
-        type Error = std::convert::Infallible;
-
-        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn start_send(mut self: Pin<&mut Self>, message: Message) -> Result<(), Self::Error> {
-            self.buffered += message.len();
-            Ok(())
-        }
-
-        fn poll_flush(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-        ) -> Poll<Result<(), Self::Error>> {
-            let bytes = std::mem::take(&mut self.buffered);
-            let _ = self.flushes.send(bytes);
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-            self.poll_flush(cx)
-        }
-    }
-
     async fn sockets() -> (
         tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
         tokio_tungstenite::WebSocketStream<
@@ -1095,6 +1057,46 @@ mod tests {
 
     #[tokio::test]
     async fn peer_reply_flushes_multiple_frames_before_waiting_for_receipts() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct RecordingSink {
+            buffered: usize,
+            flushes: mpsc::UnboundedSender<usize>,
+        }
+
+        impl Sink<Message> for RecordingSink {
+            type Error = std::convert::Infallible;
+
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(mut self: Pin<&mut Self>, message: Message) -> Result<(), Self::Error> {
+                self.buffered += message.len();
+                Ok(())
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                let bytes = std::mem::take(&mut self.buffered);
+                let _ = self.flushes.send(bytes);
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_close(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                self.poll_flush(cx)
+            }
+        }
+
         let (sender, rx) = RelaySender::channel(4);
         let reply = "x".repeat(2 * CHUNK_BYTES);
         sender.try_send_peer_reply(reply.len() + 2, &reply).unwrap();
@@ -1864,54 +1866,6 @@ mod tests {
         assert_eq!(credit.bytes, 0);
         assert!(credit.check_receipt(3, 0, &mut active).is_err());
     }
-    // Row 1448: every display picture used to be followed by its checkpoint in a packet of its own, which held up the
-    // next picture on a line with jitter or loss.
-    #[tokio::test]
-    async fn row1448_small_binary_event_and_its_checkpoint_leave_in_one_write() {
-        let header = crate::binary_event::EventHeader {
-            kind: "client_event".into(),
-            subscription_id: "display".into(),
-            event_id: 1,
-            sender_public_key: "opaque".into(),
-            nonce: "abcdefghijklmnop".into(),
-        };
-        let picture = crate::binary_event::encode(&header, &[7; 4096]).unwrap();
-        let (tx, rx) = mpsc::channel(4);
-        tx.send(Message::Binary(picture.clone().into()))
-            .await
-            .unwrap();
-        let (_ack_tx, ack_rx) = mpsc::channel(4);
-        let (control_tx, control_rx) = mpsc::channel(1);
-        let (flush_tx, mut flush_rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run_writer(
-            RecordingSink {
-                buffered: 0,
-                flushes: flush_tx,
-            },
-            rx,
-            true,
-            true,
-            false,
-            ack_rx,
-            control_rx,
-            WriterUsage::fixture(true),
-        ));
-        let first_write = tokio::time::timeout(Duration::from_secs(1), flush_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let checkpoint = serde_json::to_string(&TransportFrame::TransportChunk {
-            transfer_id: 1,
-            offset: 0,
-            total_bytes: 0,
-            payload: String::new(),
-        })
-        .unwrap();
-        assert_eq!(first_write, picture.len() + checkpoint.len());
-        control_tx.send(Message::Close(None)).await.unwrap();
-        assert_eq!(task.await.unwrap(), "control_write");
-    }
-
     #[tokio::test]
     async fn mp08_mp10_mp11_small_binary_event_checkpoint_and_window_stop() {
         let (socket, mut client) = sockets().await;
