@@ -211,6 +211,30 @@ impl KernelRuntimeState {
         Ok(crate::local::LocalDaemonResponse::AgentTriggerUpdated { trigger, session })
     }
 
+    /// Row 2000: gives the owner's trigger a new key for `chariox.vault.generate`, which stores
+    /// the address. The caller restarts the gateway.
+    pub(super) fn renew_agent_address(
+        &self,
+        session_id: &str,
+        trigger_id: &str,
+        owner_user_id: &str,
+    ) -> Result<AgentTrigger, DaemonError> {
+        self.ensure_agent_trigger_access(
+            session_id,
+            trigger_id,
+            owner_user_id,
+            "store agent trigger address",
+        )?;
+        let trigger = self
+            .owned
+            .session_store
+            .write()
+            .renew_agent_address_key(session_id, trigger_id)?;
+        self.owned
+            .persist_agent_trigger_session(session_id, "agent_trigger_updated")?;
+        Ok(trigger)
+    }
+
     pub(crate) async fn delete_agent_trigger(
         &self,
         request: crate::local::DeleteAgentTriggerRequest,

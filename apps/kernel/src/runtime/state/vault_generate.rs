@@ -33,6 +33,9 @@ struct GenerateArgs {
     symbols: Option<bool>,
     #[serde(default)]
     format: GenerateFormat,
+    /// Row 2000: the value is this HTTP trigger's address with a new key, not a random value.
+    #[serde(default)]
+    trigger_id: Option<String>,
 }
 
 #[derive(serde::Deserialize, Default, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +104,8 @@ pub(crate) fn vault_generate_spec() -> RuntimeToolSpec {
             "format":{"type":"string","enum":["password","hex"]},
             "description":{"type":"string","maxLength":200},
             "length":{"type":"integer","minimum":16,"maximum":128},
-            "symbols":{"type":"boolean"}},"additionalProperties":false}),
+            "symbols":{"type":"boolean"},
+            "trigger_id":{"type":"string","description":"Your HTTP trigger: gives its address a new key and stores the full address as the value; the old address stops working"}},"additionalProperties":false}),
     }
 }
 
@@ -203,14 +207,27 @@ impl KernelRuntimeState {
                 copied_from: None,
             }),
         };
-        let secret = zeroize::Zeroizing::new(match args.format {
-            GenerateFormat::Password => generate_password(length, symbols),
-            GenerateFormat::Hex => generate_hex(length),
+        let service = self.home_runtime_secret_service()?;
+        let mutation = self.vault_observation_mutation_guard().await;
+        let mut renewed = None;
+        let secret = zeroize::Zeroizing::new(match (&args.trigger_id, args.format) {
+            (Some(trigger), _) => {
+                // A retry that waited here must not replace the key the first one stored.
+                if let Some(existing) = registry.get(&handle)? {
+                    self.record_vault_resource(&existing)?;
+                    return committed(&existing, actor, &destination);
+                }
+                recheck()?;
+                let trigger =
+                    self.renew_agent_address(&actor.session_id, trigger, &actor.owner_user_id)?;
+                renewed.insert(trigger).address().unwrap_or_default()
+            }
+            (None, GenerateFormat::Password) => generate_password(length, symbols),
+            (None, GenerateFormat::Hex) => generate_hex(length),
         });
-        let _mutation = self.vault_observation_mutation_guard().await;
         let stored = self
             .upsert_vault_credential_locked_for_agent(
-                &self.home_runtime_secret_service()?,
+                &service,
                 &registry,
                 credential,
                 secret.as_str(),
@@ -218,6 +235,14 @@ impl KernelRuntimeState {
                 Some(recheck),
             )
             .await;
+        drop(mutation);
+        if let Some(trigger) = &renewed {
+            // The entry is stored whatever happens here: a gateway that does not start is
+            // started again, and reported at the trigger, by the regular check.
+            let _ = self
+                .restart_agent_trigger_gateway(&actor.session_id, trigger)
+                .await;
+        }
         match stored {
             Ok(_) => Ok(RuntimeToolResult {
                 ok: true,

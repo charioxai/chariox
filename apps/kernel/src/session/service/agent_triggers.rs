@@ -140,7 +140,7 @@ impl SessionService {
         &mut self,
         session_id: &str,
         trigger_id: &str,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<AgentTrigger, DaemonError> {
         let trigger = self
             .agent_trigger_session_mut(session_id)?
             .agent_triggers_mut()
@@ -148,7 +148,7 @@ impl SessionService {
             .find(|trigger| trigger.id() == trigger_id)
             .ok_or_else(|| agent_trigger_not_found(session_id, trigger_id))?;
         if trigger.renew_address_key() {
-            return Ok(());
+            return Ok(trigger.clone());
         }
         Err(DaemonError::LocalTransport {
             operation: "agent trigger update",

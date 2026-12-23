@@ -270,3 +270,49 @@ fn stored_len(f: &Fixture, handle: &str) -> usize {
         .chars()
         .count()
 }
+
+/// Row 2000: an agent never sees the key in an address, and still gives the address to the
+/// program that needs it: a new address goes straight into the Vault.
+#[tokio::test]
+async fn row2000_a_triggers_new_address_is_stored_for_one_use_and_not_shown() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let turn = elevated(&f);
+    unlock(&f);
+    let options = crate::session::AgentHttpOptions::from_request(Default::default()).unwrap();
+    let made = f
+        .state
+        .owned
+        .session_store
+        .write()
+        .create_agent_http_trigger(
+            &turn.session_id,
+            &turn.agent_id,
+            "local",
+            std::num::NonZeroU16::new(32124).unwrap(),
+            options,
+            crate::session::AgentTriggerBusyPolicy::Queue,
+            None,
+        )
+        .unwrap();
+    let address = || {
+        let session = f.state.owned.session_snapshot(&turn.session_id).unwrap();
+        session.agent_triggers()[0].address().unwrap()
+    };
+    let first = address();
+    let arguments = json!({"trigger_id": made.id(), "use_binding": env_binding("HOOK_URL")});
+    let stored_once = generate(&f, "address", arguments.clone()).await.unwrap();
+    let handle = stored_once["credential_id"].as_str().unwrap().to_string();
+    let second = address();
+    assert_ne!(first, second, "the stored address has a new key");
+    assert_eq!(stored(&f, &handle).as_str(), second);
+    assert!(!stored_once.to_string().contains(&second));
+
+    let again = generate(&f, "address", arguments).await.unwrap();
+    assert_eq!(again["credential_id"], handle.as_str());
+    assert_eq!(address(), second, "a retry leaves the stored address valid");
+
+    let unknown = json!({"trigger_id": "no-such", "use_binding": env_binding("HOOK_URL")});
+    assert!(generate(&f, "unknown", unknown).await.is_err());
+    assert_eq!(address(), second);
+}

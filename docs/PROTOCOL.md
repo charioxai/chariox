@@ -6415,7 +6415,8 @@ new key at once. `ingress_id` is that key: 256 random bits, sent to the Room's o
 answers agents get. The local gateway answers 401 on every path without it. An address of an earlier kernel, whose key was the
 trigger's `id`, gets a new one when this kernel starts. After each new key the trigger's `last_error` says that the address must be
 copied again, until a request arrives. Whoever calls the address from a command line shows the key to the computer's other users
-while that command runs.
+while that command runs. An agent that sets the address up elsewhere calls `chariox.vault.generate` with `trigger_id`: the address gets
+a new key and is stored in the Vault for the one use named there, and the agent gets the entry's id only.
 
 Allocated 1070 (relay peer unchanged, row 1855) makes an HTTP trigger's page a visitor's own: a
 visitor sees their own requests and the answers to them, the Room stays the owner's full view.

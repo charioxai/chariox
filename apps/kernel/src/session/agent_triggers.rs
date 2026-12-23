@@ -384,6 +384,16 @@ impl AgentTrigger {
         }
     }
 
+    /// The full address of an HTTP trigger, as its owner copies it.
+    pub(crate) fn address(&self) -> Option<String> {
+        match &self.source {
+            AgentTriggerSource::Http {
+                ingress_id, port, ..
+            } => Some(format!("http://127.0.0.1:{port}/{ingress_id}/")),
+            _ => None,
+        }
+    }
+
     /// Gives the address a new key: the old address answers nobody afterwards, and the trigger
     /// says so until a request comes in through the new one. False without an address.
     pub(crate) fn renew_address_key(&mut self) -> bool {
