@@ -1802,7 +1802,7 @@ mod receipt_reconciliation {
         let (_, _, _, mut ending) = actual_worker_output_then_completion(
             &fixture.session_id,
             &fixture.agent_id,
-            ended_prompt_id.unwrap_or(&fixture.dispatch.prompt_id),
+            &fixture.dispatch.prompt_id,
         );
         let RelayPeerEvent::LeasedRuntimeProjection {
             provider_run_id,
@@ -1811,6 +1811,9 @@ mod receipt_reconciliation {
             ..
         } = &mut ending;
         assert_eq!(completions.len(), 1, "the worker projects one ending");
+        if let Some(ended_prompt_id) = ended_prompt_id {
+            completions[0].home_prompt_id = Some(ended_prompt_id.to_string());
+        }
         *provider_run_id = "run-after-relaunch".to_string();
         *provider_run = Some(
             provider_run
