@@ -132,6 +132,16 @@ pub(crate) struct CommandRouter {
 }
 
 #[cfg(test)]
+impl CommandRouter {
+    pub(crate) async fn send_now_order_for_test(
+        &self,
+        agent_id: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+        self.agent_runtime.send_now_order_for_test(agent_id).await
+    }
+}
+
+#[cfg(test)]
 mod tests {
     mod agent_deadline_owner;
     mod agent_parent_owner;

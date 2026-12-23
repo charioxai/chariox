@@ -98,6 +98,25 @@ impl AgentRuntime {
         )
     }
 
+    /// Row 1770: the waiting messages told to go now, in the order they stand in the agent's line.
+    #[cfg(test)]
+    pub(crate) async fn send_now_order_for_test(
+        &self,
+        agent_id: &str,
+    ) -> mpsc::UnboundedReceiver<String> {
+        let (tx, mut rx) = mpsc::channel::<AgentCommandEnvelope>(AGENT_COMMAND_QUEUE_LIMIT);
+        let (order_tx, order) = mpsc::unbounded_channel();
+        self.lanes.lock().await.insert(agent_id.to_owned(), tx);
+        tokio::spawn(async move {
+            while let Some(envelope) = rx.recv().await {
+                if let AgentCommand::SteerQueuedPrompt { request } = envelope.command {
+                    let _ = order_tx.send(request.prompt_id);
+                }
+            }
+        });
+        order
+    }
+
     pub(super) async fn dispatch_to_agent(
         &self,
         agent_id: String,

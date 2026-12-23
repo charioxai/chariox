@@ -6,6 +6,7 @@ mod agent_cli;
 mod kernel_browser_terminals;
 #[cfg(target_os = "linux")]
 mod location_receipts;
+mod send_now_order;
 mod session_feed_events;
 mod task_subscriptions;
 
