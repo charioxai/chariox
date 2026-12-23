@@ -43,6 +43,7 @@ export const notificationCenterStyles = `
 .terminal-os .center-group-section:first-child .center-group { margin-top:0; }
 .terminal-os .center-card { display:flex; flex-direction:column; min-width:0; padding:calc(var(--density-gap) * 1.5); border:var(--rule); border-radius:var(--density-radius); background:var(--panel); color:var(--ink); }
 .terminal-os .center-card-grid > .center-card { display:grid; grid-template-rows:calc(var(--ui-text) * 3.1) minmax(calc(var(--ui-text) * 1.45), auto) minmax(0, 1fr) auto; row-gap:var(--density-gap); height:calc(var(--ui-text) * 16.5); min-height:calc(var(--ui-text) * 16.5); max-height:calc(var(--ui-text) * 16.5); overflow:hidden; margin-bottom:0; }
+.terminal-os .center-card-grid > .center-card[data-command-approval-card="true"] { height:auto; min-height:calc(var(--ui-text) * 16.5); max-height:calc(var(--ui-text) * 26); align-self:start; }
 .terminal-os .center-card-grid > .center-card[data-body-empty="true"] { grid-template-rows:calc(var(--ui-text) * 3.1) minmax(0, 1fr) auto; }
 .terminal-os .center-card:hover { border-color:var(--pane-focus-border); background:var(--surface-hover); }
 .terminal-os .center-card-head { display:flex; flex-direction:column; justify-content:flex-start; gap:calc(var(--density-pad-block) / 2); min-width:0; min-height:calc(var(--ui-text) * 3.1); }
@@ -60,6 +61,11 @@ export const notificationCenterStyles = `
 .terminal-os .center-card-message[data-overflow-bottom="true"] { -webkit-mask-image:linear-gradient(to bottom, var(--ink) calc(100% - var(--density-gap) * 3), transparent 100%); mask-image:linear-gradient(to bottom, var(--ink) calc(100% - var(--density-gap) * 3), transparent 100%); }
 .terminal-os .center-card-note { display:block; color:var(--ink); white-space:pre-wrap; overflow-wrap:anywhere; }
 .terminal-os .center-card-note.has-inline-code code { padding:calc(var(--density-pad-block) / 4) var(--tooltip-radius); border:var(--rule); border-radius:calc(var(--density-radius) / 2); background:var(--paper); color:var(--ink); word-break:break-word; }
+.terminal-os .center-card-command-approval { display:grid; grid-template-columns:minmax(0, 1fr); gap:var(--density-pad-block); min-width:0; }
+.terminal-os .center-card-command { margin:0; min-width:0; max-width:100%; padding:var(--density-pad-block) var(--density-gap); border:var(--rule); border-radius:calc(var(--density-radius) * 0.75); background:var(--paper); color:var(--ink); font:inherit; line-height:1.42; white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; }
+.terminal-os .center-card-approval-meta { display:grid; grid-template-columns:auto minmax(0, 1fr); gap:var(--density-gap); align-items:baseline; min-width:0; }
+.terminal-os .center-card-approval-label { color:var(--muted); font-weight:500; white-space:nowrap; }
+.terminal-os .center-card-approval-value { min-width:0; color:var(--ink); white-space:pre-wrap; overflow-wrap:anywhere; }
 .terminal-os .center-card-sudo-body { display:flex; flex-direction:column; gap:var(--density-pad-block); }
 .terminal-os .center-card-sudo-title { display:block; color:var(--ink); font-weight:600; line-height:1.35; }
 .terminal-os .center-card-sudo-request { display:block; color:var(--ink); line-height:1.45; white-space:normal; overflow-wrap:anywhere; }
@@ -174,6 +180,13 @@ export const notificationCenterStyles = `
     contain-intrinsic-size:auto calc(var(--ui-text) * 17.5);
     contain:layout style;
   }
+  .terminal-os .center-card-grid > .center-card[data-command-approval-card="true"] {
+    height:auto;
+    min-height:calc(var(--ui-text) * 17.5);
+    max-height:calc(var(--ui-text) * 34);
+    align-self:stretch;
+    contain-intrinsic-size:auto calc(var(--ui-text) * 26);
+  }
   .terminal-os .center-card-grid > .center-card > .center-card-head,
   .terminal-os .center-card-grid > .center-card > .center-card-title,
   .terminal-os .center-card-grid > .center-card > .center-card-foot {
@@ -183,6 +196,9 @@ export const notificationCenterStyles = `
     flex:1 1 0;
     min-height:0;
     max-height:none;
+  }
+  .terminal-os .center-card-grid > .center-card[data-command-approval-card="true"] > .center-card-message {
+    flex:0 1 auto;
   }
 }
 `
