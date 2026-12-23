@@ -149,3 +149,91 @@ fn row_1802_only_an_answer_with_words_leaves_a_row_also_from_a_newer_phone() {
     let history = serde_json::json!({ "event": "history", "calls": [{ "call_id": "call-1" }] });
     assert!(calls_read(&history).is_empty());
 }
+
+/// The words of a call go to the agent, not into the Room's history, whichever tool brought them.
+#[test]
+fn row_1802_the_rooms_history_keeps_the_row_of_a_read_call_without_its_words() {
+    use crate::terminal::TerminalOutputKind;
+    let answer =
+        serde_json::json!({ "call": { "call_id": "call-1" }, "said": [{ "text": "WORDS" }] });
+    let row = |tool: &str, input: serde_json::Value, output: serde_json::Value| {
+        serde_json::json!({
+            "id": "t1", "tool": tool, "status": "completed", "input": input, "output": output,
+            "started_at_ms": 5, "raw": "WORDS",
+        })
+    };
+    let kept = |row: &serde_json::Value| {
+        let bytes = serde_json::to_vec(row).unwrap();
+        row_without_call_words(&TerminalOutputKind::ProviderTool, &bytes)
+            .map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+    };
+    let text = serde_json::json!(answer.to_string());
+    let request = serde_json::json!({ "request": { "Call": { "command": { "op": "read" } } } });
+    for (tool, input) in [
+        (
+            "mcp__chariox__chariox_call_read",
+            serde_json::json!({ "who": "Mia" }),
+        ),
+        ("chariox.call.read", serde_json::json!({})),
+        (
+            "chariox.tools.find",
+            serde_json::json!({ "call": { "name": "chariox.call.read", "arguments": {} } }),
+        ),
+        (
+            "call_mcp_tool",
+            serde_json::json!({ "Arguments": "{\"name\":\"chariox_call_read\"}" }),
+        ),
+        (
+            "mcp__chariox__chariox_room_run_command",
+            serde_json::json!({ "command": "calls read call-1" }),
+        ),
+        (
+            "chariox.room.run_command",
+            serde_json::json!({ "command": "calls" }),
+        ),
+        ("chariox_kernel_request", request.clone()),
+        (
+            "chariox_kernel_request",
+            serde_json::json!({ "request": request["request"].to_string() }),
+        ),
+    ] {
+        for output in [&text, &answer] {
+            let row = kept(&row(tool, input.clone(), output.clone()))
+                .unwrap_or_else(|| panic!("{tool} {input}"));
+            assert!(!row.to_string().contains("WORDS"), "{tool}: {row}");
+            assert_eq!(row["output"], NOT_KEPT, "{tool}");
+            assert_eq!(
+                (&row["id"], &row["input"]),
+                (&"t1".into(), &input),
+                "{tool}"
+            );
+            assert_eq!(row["started_at_ms"], 5, "{tool}");
+        }
+    }
+    for (tool, input, output) in [
+        // Work on this very code is not a call.
+        (
+            "Bash",
+            serde_json::json!({ "command": "grep chariox.call.read" }),
+            text.clone(),
+        ),
+        (
+            "chariox.room.run_command",
+            serde_json::json!({ "command": "callsigns" }),
+            text.clone(),
+        ),
+        (
+            "chariox.send_agent_message",
+            serde_json::json!({ "message": "hi" }),
+            text,
+        ),
+        // Why it was refused stays readable.
+        (
+            "chariox.call.read",
+            serde_json::json!({}),
+            "The phone is locked.".into(),
+        ),
+    ] {
+        assert_eq!(kept(&row(tool, input, output)), None, "{tool}");
+    }
+}

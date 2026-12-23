@@ -14,6 +14,7 @@ const MAX_FITTING: usize = 10;
 /// The most text one answer holds; the next lines come with `after_line`.
 const MAX_TEXT_CHARS: usize = 40_000;
 const WITHHELD: &str = "a withheld number";
+const NOT_KEPT: &str = "What was said on the call is not kept in this Room.";
 const NO_TEXT: &str = "No text was kept of this call.";
 
 #[derive(serde::Deserialize)]
@@ -410,6 +411,63 @@ impl KernelRuntimeState {
             self.show_call_was_read(&session_id, &reach.agent_id, &run_id, call);
         }
     }
+}
+
+/// A provider's row of a tool that read a call, without what the call holds: the words go to the agent, and the Room's
+/// history never keeps them, so that a deleted call leaves none there. `None`: the row stays as it came.
+pub(super) fn row_without_call_words(
+    kind: &crate::terminal::TerminalOutputKind,
+    bytes: &[u8],
+) -> Option<Vec<u8>> {
+    if *kind != crate::terminal::TerminalOutputKind::ProviderTool {
+        return None;
+    }
+    // Every record of a call has its id; a refusal has none and stays readable.
+    let text = std::str::from_utf8(bytes)
+        .ok()
+        .filter(|text| text.contains("call_id"))?;
+    let mut row: serde_json::Value = serde_json::from_str(text).ok()?;
+    let holds_a_call = |value: &serde_json::Value| value.to_string().contains("call_id");
+    if !holds_a_call(row.get("output")?) || !reads_calls(&row) {
+        return None;
+    }
+    row["output"] = NOT_KEPT.into();
+    for copy in ["raw", "text"] {
+        row.as_object_mut()?.remove(copy);
+    }
+    serde_json::to_vec(&row).ok()
+}
+
+/// Whether the row is a Chariox tool's that reads calls: the tool itself, the tool that runs a found one, the `calls`
+/// command or a kernel request. A shell command that only names them is not.
+fn reads_calls(row: &serde_json::Value) -> bool {
+    let compact = |text: &str| {
+        text.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let tool = compact(row["tool"].as_str().unwrap_or_default());
+    let of_chariox = tool.contains("chariox")
+        || tool == "callmcptool"
+        || row["title"].as_str().map(compact).as_deref() == Some("chariox");
+    if !of_chariox {
+        return false;
+    }
+    if tool.ends_with("callread") {
+        return true;
+    }
+    // A provider may keep the arguments as text inside text.
+    let input = row["input"].to_string().replace('\\', "");
+    ["chariox.call.read", "chariox_call_read", "\"Call\":"]
+        .iter()
+        .any(|name| input.contains(name))
+        || ["\"calls", "\"recents"].iter().any(|command| {
+            input
+                .split(command)
+                .skip(1)
+                .any(|rest| rest.starts_with([' ', '"']))
+        })
 }
 
 #[cfg(test)]

@@ -588,6 +588,11 @@ impl KernelRuntimeState {
         poll_result
             .chunks
             .retain(|chunk| !jobs::is_job_launch_snapshot(&chunk.kind, &chunk.bytes));
+        for chunk in &mut poll_result.chunks {
+            if let Some(row) = call_read::row_without_call_words(&chunk.kind, &chunk.bytes) {
+                chunk.bytes = row;
+            }
+        }
         if !poll_result.chunks.is_empty()
             || !poll_result.completions.is_empty()
             || !poll_result.notices.is_empty()
