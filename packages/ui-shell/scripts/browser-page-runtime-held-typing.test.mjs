@@ -14,7 +14,7 @@ const esbuild = require(process.env.ESBUILD_MODULE || path.join(root, "node_modu
 async function loadPageRuntime() {
   const built = await esbuild.build({
     stdin: {
-      contents: 'export * from "./kernel-browser/page-runtime.js"; export { notePageSite } from "./kernel/mirror-input-page.js"',
+      contents: 'export * from "./kernel-browser/page-runtime.js"; export { notePageSite } from "./kernel/mirror-input-page.js"; export { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-kernel-errors"; export { BrowserNetworkError } from "@chariox/kernel-transport/errors"',
       resolveDir: path.join(root, "packages/ui-shell/src"), loader: "ts",
     },
     bundle: true,
@@ -256,4 +256,125 @@ test("Row 1449: mirror paint clears stale held canvas typing so 15s video drop e
   } finally {
     await page.close()
   }
+})
+
+test("Row 1667: page-runtime drops cross-document held stale clicks onto non-editable targets and keeps text-field clicks", async () => {
+  const { startBrowserPage, notePageSite, BrowserKernelRequestError, BrowserNetworkError } = await loadPageRuntime()
+  notePageSite("r1667-rt-a", "https://same.example/a")
+  notePageSite("r1667-rt-b", "https://same.example/b")
+
+  async function runScenario(targetNodeId, editableOnReplacement) {
+    const { container, canvas, frame } = makeFakeDom()
+    const sent = []
+    let mirrorTransport
+    let mirrorHooks
+    let clickCalls = 0
+    const page = startBrowserPage(
+      {
+        client: {
+          localDaemonProtocolVersion: 1041,
+          async send(request) {
+            const cmd = request?.KernelBrowser?.command
+            if (cmd?.op === "state") return { KernelBrowser: { result: {} } }
+            if (cmd?.op === "mirror_input") {
+              if (cmd.action?.kind === "click" && cmd.document_id === "r1667-rt-a") {
+                clickCalls++
+                if (clickCalls === 1) throw new BrowserNetworkError("kernel", "kernel request timed out")
+                throw new BrowserKernelRequestError({ code: "user_domain_stale_reference", message: "User-domain request refused" })
+              }
+              sent.push({ document_id: cmd.document_id, action: cmd.action })
+            }
+            return { KernelBrowser: { result: {} } }
+          },
+        },
+        binding: { tab_id: "tab-1", generation: 1, device_scale_factor: 1 },
+        container,
+        canvas,
+        watched: { value: true, subscribe: () => () => {} },
+        linkProbeMs: 10,
+        onMode: () => {},
+        onError: () => {},
+        onMirror: () => {},
+      },
+      {
+        mirror: async () => { throw new Error("unused v1") },
+        preloadDisplay: () => {},
+        mirror2: async (transport, _container, _binding, hooks) => {
+          mirrorTransport = transport
+          mirrorHooks = hooks
+          return {
+            renderer: {
+              frame,
+              documentId: "r1667-rt-a",
+              painted: true,
+              acceptsInput: true,
+              pin: action => () => action,
+              resolve: () => targetNodeId,
+              isTextEditable: nodeId => nodeId === targetNodeId && editableOnReplacement,
+            },
+            close: async () => {},
+          }
+        },
+        display: async () => { throw new Error("unused display") },
+      },
+    )
+    try {
+      for (let i = 0; i < 4; i++) await Promise.resolve()
+      mirrorHooks.packet({
+        tab_id: "tab-1", generation: 1, document_id: "r1667-rt-a", subscription_id: "sub-1",
+        sequence: 1, css_width: 1280, css_height: 800, device_scale_factor: 1,
+        reset: true, snapshot_complete: true,
+      })
+      await Promise.resolve()
+
+      // Send click on doc A through page-runtime's transport wrapper; first attempt times out and holds.
+      await mirrorTransport.request({
+        KernelBrowser: {
+          command: {
+            op: "mirror_input", tab_id: "tab-1", generation: 1, document_id: "r1667-rt-a",
+            subscription_id: "sub-1", sequence: 1,
+            action: { kind: "click", node_id: targetNodeId, x: 12, y: 12 },
+          },
+        },
+      })
+      for (const text of ["a", "b"]) {
+        await mirrorTransport.request({
+          KernelBrowser: {
+            command: {
+              op: "mirror_input", tab_id: "tab-1", generation: 1, document_id: "r1667-rt-a",
+              subscription_id: "sub-1", sequence: 1,
+              action: { kind: "text", text },
+            },
+          },
+        })
+      }
+
+      // Same-site replacement document arrives and becomes active.
+      mirrorHooks.packet({
+        tab_id: "tab-1", generation: 1, document_id: "r1667-rt-b", subscription_id: "sub-1",
+        sequence: 2, css_width: 1280, css_height: 800, device_scale_factor: 1,
+        reset: true, snapshot_complete: true,
+      })
+      await new Promise(resolve => setTimeout(resolve, 60))
+      return sent
+    } finally {
+      await page.close()
+    }
+  }
+
+  // Non-editable target (button/link): cross-document stale click + queued keys must be dropped.
+  const buttonSent = await runScenario("n-btn", false)
+  assert.deepEqual(buttonSent, [], "cross-document held click onto a non-editable target must drop click and dependent keys")
+
+  // Text-editable field: cross-document stale click converts to focus and replays queued keys.
+  const fieldSent = await runScenario("n-input", true)
+  assert.deepEqual(
+    fieldSent,
+    [
+      { document_id: "r1667-rt-b", action: { kind: "focus", node_id: "n-input" } },
+      { document_id: "r1667-rt-b", action: { kind: "text", text: "a" } },
+      { document_id: "r1667-rt-b", action: { kind: "text", text: "b" } },
+    ],
+    "cross-document held click onto a text-editable field must focus and replay dependent keys",
+  )
 })

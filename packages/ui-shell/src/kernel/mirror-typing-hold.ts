@@ -78,6 +78,8 @@ export class MirrorTypingHold {
     pin?(action: HeldAction): Pin | undefined
     /** Finds a pinned node in the mirror that is live now. */
     resolve?(locator: NodeLocator): string | null
+    /** Whether a resolved node in the live mirror is a text-editable field that may take cross-document focus. */
+    isTextEditable?(nodeId: string): boolean
     /** Painted replacement for clicks made on the native window pixels. */
     frame?(): HTMLIFrameElement | undefined
     /** Called when typing starts or stops waiting (the view shows it is reconnecting). */
@@ -295,8 +297,18 @@ export class MirrorTypingHold {
             if (this.options.now() - next.unplacedAt < PLACE_MS) { this.options.trace?.('unplaced', this.held.length); return }
             this.dropDependents(new BrowserKernelRequestError({ code: 'mirror_node_gone', message: 'The field this input was for is no longer on the page' })); continue
           }
-          // A click waits for its own document only. On another page of the site it presses nothing: the typing behind it still finds its field.
-          next.action = bound.kind === 'click' && next.page !== page ? { kind: 'focus', node_id: bound.node_id } : bound
+          // A click waits for its own document only. On another page of the site it presses nothing and
+          // converts to focus only when the replacement node is a text-editable field; otherwise drop the
+          // click and its dependent typing so keys never redirect onto a button or link.
+          if (bound.kind === 'click' && next.page !== page) {
+            if (this.options.isTextEditable?.(bound.node_id) !== true) {
+              this.dropDependents(new BrowserKernelRequestError({ code: 'mirror_focus_refused', message: 'The clicked target on the replacement page is not a text field' }))
+              continue
+            }
+            next.action = { kind: 'focus', node_id: bound.node_id }
+          } else {
+            next.action = bound
+          }
         }
         const hadRetry = !!next.retry
         next.retry ??= this.options.prepare(next.action)
