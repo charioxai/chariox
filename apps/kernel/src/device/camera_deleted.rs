@@ -113,8 +113,20 @@ pub(super) fn drop_over(save_dir: &Path, now_ms: u64) {
 
 /// Removes the oldest deleted files until `needed` bytes are free on the camera folder's disk.
 pub(super) fn make_room(save_dir: &Path, needed: u64) {
+    drop_oldest_while_short(save_dir, needed, || fs2::available_space(save_dir));
+}
+
+/// Free space that cannot be read is not short space: then nothing is removed.
+pub(super) fn drop_oldest_while_short(
+    save_dir: &Path,
+    needed: u64,
+    free_space: impl Fn() -> std::io::Result<u64>,
+) {
     for (_, folder) in deletions(save_dir).into_iter().rev() {
-        if fs2::available_space(save_dir).is_ok_and(|free| free >= needed) {
+        let Ok(free) = free_space() else {
+            return;
+        };
+        if free >= needed {
             return;
         }
         let _ = std::fs::remove_dir_all(folder);

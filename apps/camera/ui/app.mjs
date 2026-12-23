@@ -744,6 +744,7 @@ function wireEvents() {
       if (state.firstFramePainted || el('camera-app').dataset.view === 'gallery') {
         flushGalleryMedia();
       }
+      undoBar.run();
     });
   }
 

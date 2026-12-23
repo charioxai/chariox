@@ -81,6 +81,8 @@ function makeCameraHarness({ wideDesktop = false, callImpl, changesImpl } = {}) 
   const docListeners = new Map();
   const winListeners = new Map();
   const timers = new Set();
+  let wide = wideDesktop;
+  const onWideChange = [];
 
   const stubDocument = {
     hidden: false,
@@ -97,8 +99,8 @@ function makeCameraHarness({ wideDesktop = false, callImpl, changesImpl } = {}) 
       changes: changesImpl,
     },
     matchMedia: (query) => ({
-      matches: wideDesktop && query.includes('min-width: 820px'),
-      addEventListener() {},
+      matches: wide && query.includes('min-width: 820px'),
+      addEventListener: (_type, fn) => onWideChange.push(fn),
       removeEventListener() {},
     }),
     requestAnimationFrame: (fn) => {
@@ -133,6 +135,10 @@ function makeCameraHarness({ wideDesktop = false, callImpl, changesImpl } = {}) 
   return {
     elements,
     getEl,
+    resizeTo(isWide) {
+      wide = isWide;
+      for (const fn of onWideChange) fn({});
+    },
     install() {
       const prevDoc = globalThis.document;
       const prevWin = globalThis.window;
@@ -442,5 +448,38 @@ test('app.mjs on wide desktop keeps pre-first-frame reads at zero and populates 
     assert.equal(calls.filter((c) => c.tool === 'camera_read_media').length, 4, 'all 4 desktop side-rail thumbnails load after frame #1');
   } finally {
     cleanup();
+  }
+});
+
+test('row 1762: an Undo offer waiting behind the viewfinder starts its time when the window grows and the album appears', async () => {
+  const state = {
+    ...makeState({ revision: 2, viewfinder_open: true, in_use: true }),
+    deleted: [{ path: '/Pictures/Camera/a.jpg', name: 'a.jpg', kind: 'photo', deleted_at_ms: 10 }],
+  };
+  const harness = makeCameraHarness({
+    callImpl: (tool) =>
+      tool === 'camera_preview_frame' ? new Promise(() => {}) : Promise.resolve({ state, item: { mime_type: 'image/jpeg' } }),
+    changesImpl: () => new Promise(() => {}),
+  });
+  const realSetTimeout = globalThis.setTimeout;
+  const offerTimes = [];
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    if (ms !== 6000) return realSetTimeout(fn, ms, ...rest);
+    offerTimes.push(fn);
+    return undefined;
+  };
+  const cleanup = harness.install();
+  try {
+    await import(pathToFileURL(path.join(cameraDir, 'ui/app.mjs')).href + `?undo-resize=${Date.now()}`);
+    await new Promise((r) => realSetTimeout(r, 20));
+    assert.equal(harness.getEl('undo-bar').hidden, false, 'the offer waits');
+    assert.equal(offerTimes.length, 0, 'its time does not run while the album is out of view');
+    harness.resizeTo(true);
+    assert.equal(offerTimes.length, 1, 'its time runs once the album is in view');
+    offerTimes[0]();
+    assert.equal(harness.getEl('undo-bar').hidden, true);
+  } finally {
+    cleanup();
+    globalThis.setTimeout = realSetTimeout;
   }
 });

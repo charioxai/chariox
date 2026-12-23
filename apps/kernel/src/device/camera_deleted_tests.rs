@@ -189,6 +189,10 @@ fn row_1762_deleted_photos_make_room_only_when_space_is_short() {
     };
     camera_deleted::make_room(save_dir, 0);
     assert_eq!(names(), ["new.jpg", "old.jpg"]);
+    camera_deleted::drop_oldest_while_short(save_dir, u64::MAX, || {
+        Err(std::io::Error::other("the disk did not answer"))
+    });
+    assert_eq!(names(), ["new.jpg", "old.jpg"], "unreadable free space");
     camera_deleted::make_room(save_dir, u64::MAX);
     assert!(names().is_empty());
     assert!(save_dir.join("kept.jpg").exists());
