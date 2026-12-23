@@ -3,7 +3,9 @@
 //! ends, and its parent hears of one `child_finished` that carries that turn's text.
 use super::background_tool_settlement::{lifecycle, tool_chunk};
 use super::child_finished::{child_finished, team_with, Team};
-use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+use crate::durable_state::agent_lifecycle::{
+    AgentTaskExecution, ExecutionState, Operation, Outcome,
+};
 use crate::provider::{
     ProviderAssistantCompletion, ProviderOwnTurnSignal, ProviderPromptChunk,
     ProviderPromptSignalBatch,
@@ -2410,7 +2412,48 @@ async fn row1899_a_silent_held_turn_waits_for_the_turn_that_took_in_its_commands
     assert_eq!(told[0]["outcome"]["kind"], "answered_in_turn", "{told:?}");
 }
 
-/// Row 1899, the case seen on 12-23: the agent waits on a watched program for an earlier task, a
+/// The running turn of `task` waits on a watched program.
+fn wait_on_program(team: &Team, task: &AgentTaskExecution) {
+    let store = &team.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let wake: crate::durable_state::agent_lifecycle::AgentWake =
+        serde_json::from_value(serde_json::json!({
+            "id": "program", "task_id": task.task_id, "room_id": team.room,
+            "agent_id": team.child, "registration_id": "completion-program", "kind": "process",
+            "label": "watched build", "state": "starting", "created_at_ms": now,
+            "verified_at_ms": null, "next_due_ms": null, "interval_ms": null, "command": [],
+            "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
+            "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null, "last_sequence": null,
+            "last_delivery": null, "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null, "alerted_sequence": null
+        }))
+        .unwrap();
+    for operation in [
+        Operation::ArmWake {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            wake: Box::new(wake),
+        },
+        Operation::ProcessStarted {
+            id: "program".into(),
+            pid: 42,
+            now,
+        },
+        Operation::Yield {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            registrations: vec!["completion-program".into()],
+            cursor: u32::MAX.into(),
+            deadline: Some(now + 60 * MINUTE_MS),
+            reason: "Wait for the watched build".into(),
+            now,
+        },
+    ] {
+        store.agent_lifecycle(operation).unwrap();
+    }
+}
+
+/// Row 1899: the agent waits on a watched program for an earlier task, a
 /// short turn answers with a text and leaves a command running, and the command's end is taken in
 /// by a later turn that goes on waiting for the program. The short turn's parent hears that it
 /// finished, with its text, although the agent has no running turn and still waits.
@@ -2424,42 +2467,8 @@ async fn row1899_a_short_turn_with_a_text_is_finished_while_the_agent_waits_on_a
         .agent_turn_task(&team.room, &team.child, &message_prompt)
         .unwrap()
         .unwrap();
+    wait_on_program(&team, &later);
     let now = crate::session::unix_epoch_ms();
-    let wake: crate::durable_state::agent_lifecycle::AgentWake =
-        serde_json::from_value(serde_json::json!({
-            "id": "program", "task_id": later.task_id, "room_id": team.room,
-            "agent_id": team.child, "registration_id": "completion-program", "kind": "process",
-            "label": "watched build", "state": "starting", "created_at_ms": now,
-            "verified_at_ms": null, "next_due_ms": null, "interval_ms": null, "command": [],
-            "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
-            "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null, "last_sequence": null,
-            "last_delivery": null, "last_delivered_at_ms": null,
-            "last_acknowledged_at_ms": null, "alerted_sequence": null
-        }))
-        .unwrap();
-    for operation in [
-        Operation::ArmWake {
-            task: later.task_id.clone(),
-            prompt: later.prompt_id.clone(),
-            wake: Box::new(wake),
-        },
-        Operation::ProcessStarted {
-            id: "program".into(),
-            pid: 42,
-            now,
-        },
-        Operation::Yield {
-            task: later.task_id.clone(),
-            prompt: later.prompt_id.clone(),
-            registrations: vec!["completion-program".into()],
-            cursor: u32::MAX.into(),
-            deadline: Some(now + 60 * MINUTE_MS),
-            reason: "Wait for the watched build".into(),
-            now,
-        },
-    ] {
-        store.agent_lifecycle(operation).unwrap();
-    }
     team.runtime
         .apply_owned_structured_output_batch(
             &team.room,
@@ -2504,5 +2513,90 @@ async fn row1899_a_short_turn_with_a_text_is_finished_while_the_agent_waits_on_a
             .as_str()
             .is_some_and(|text| text.contains("started the server")),
         "the turn's own text: {told:?}"
+    );
+}
+
+/// Row 1899, the case seen on 12-23: a turn ends waiting on a watched program, and the queued next
+/// turn has started when the row of that wait is written, so the row is filed in the next turn.
+/// That turn answers with a text and leaves nothing running: it is finished when it ends, and its
+/// parent hears so, with its text, while the earlier task goes on waiting.
+#[tokio::test]
+async fn row1899_a_turn_is_not_held_for_the_wait_of_the_turn_before_it() {
+    let team = team_with("row1899-wait-row", None, false).await;
+    let owned = &team.runtime.owned;
+    let store = &owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let Outcome::Task(earlier) = store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            prompt: "turn-earlier".into(),
+            run: Some(team.child_run.clone()),
+            now,
+        })
+        .unwrap()
+    else {
+        panic!("the earlier turn has a task");
+    };
+    wait_on_program(&team, &earlier);
+    let Outcome::Settled { task: waiting, .. } = store
+        .agent_lifecycle(Operation::Settle {
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            prompt: "turn-earlier".into(),
+            run: team.child_run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now,
+        })
+        .unwrap()
+    else {
+        panic!("the earlier turn ended");
+    };
+    assert_eq!(waiting.state, ExecutionState::Waiting);
+    owned.record_wait_started(&waiting);
+    let rows = owned
+        .operational_history_store
+        .load_provider_tool_entries_for_prompt(&team.room, &team.child_run, team.child_prompt.id())
+        .unwrap();
+    assert!(
+        rows.iter().any(|row| row.text.contains("chariox.wait")),
+        "the wait's row stands in the turn that runs: {rows:?}"
+    );
+
+    apply(&team, vec![text_chunk("the short answer")]).await;
+    owned
+        .complete_local_prompt_without_advance(&team.room, &team.child, Some(&team.child_run))
+        .unwrap();
+    let settlement = owned
+        .settle_agent_task(
+            &team.room,
+            &team.child,
+            &team.child_prompt,
+            &team.child_run,
+            false,
+        )
+        .unwrap();
+    assert!(!working(&team), "the turn left nothing running");
+    team.runtime
+        .finish_agent_task_settlement(settlement, &team.child_prompt)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sweep(&team).await;
+    }
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["outcome"]["kind"], "completed", "{told:?}");
+    assert!(
+        told[0]["public_answer"]["excerpt"]
+            .as_str()
+            .is_some_and(|text| text.contains("the short answer")),
+        "{told:?}"
+    );
+    assert_eq!(
+        store.agent_task(&earlier.task_id).unwrap().unwrap().state,
+        ExecutionState::Waiting
     );
 }

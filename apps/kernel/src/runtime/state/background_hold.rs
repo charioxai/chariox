@@ -118,9 +118,23 @@ impl KernelRuntimeOwnedState {
         prompt: &str,
     ) -> Result<BackgroundCalls, DaemonError> {
         Ok(crate::app::background_calls(
-            self.operational_history_store
-                .load_provider_tool_entries_for_prompt(room, run, prompt)?,
+            self.provider_calls_of_prompt(room, run, prompt)?,
         ))
+    }
+
+    /// The rows of the provider's own calls in `prompt`'s turn. Row 1899: the kernel's row of an
+    /// earlier task's wait can be filed there too, and is no command this turn left running.
+    pub(super) fn provider_calls_of_prompt(
+        &self,
+        room: &str,
+        run: &str,
+        prompt: &str,
+    ) -> Result<Vec<crate::history::SessionHistoryEntry>, DaemonError> {
+        let mut entries = self
+            .operational_history_store
+            .load_provider_tool_entries_for_prompt(room, run, prompt)?;
+        entries.retain(|entry| !super::agent_wait_rows::is_wait_row(entry));
+        Ok(entries)
     }
 
     /// A child's plain turn ends while a background call runs: its task stays Working, so the

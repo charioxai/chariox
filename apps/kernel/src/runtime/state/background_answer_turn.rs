@@ -12,10 +12,7 @@ impl KernelRuntimeOwnedState {
             return Ok(BTreeMap::new());
         };
         let mut calls = BTreeMap::new();
-        for entry in self
-            .operational_history_store
-            .load_provider_tool_entries_for_prompt(&task.room_id, run, &task.prompt_id)?
-        {
+        for entry in self.provider_calls_of_prompt(&task.room_id, run, &task.prompt_id)? {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&entry.text) else {
                 continue;
             };
