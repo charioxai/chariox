@@ -525,7 +525,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
           if (event.currentTarget.value) { selectNewTabAddress.current = false; setEditing(true); event.currentTarget.select() }
           else if (!selectNewTabAddress.current) setEditing(true)
         }}
-        onBlur={() => { keepFocusSelection.current = false; selectNewTabAddress.current = false; setEditing(false) }}
+        onBlur={event => { event.currentTarget.scrollLeft = 0; keepFocusSelection.current = false; selectNewTabAddress.current = false; setEditing(false) }}
         onChange={event => { keepFocusSelection.current = false; selectNewTabAddress.current = false; setEditing(true); setUrl(event.target.value) }}
         />
       {!phone && session}

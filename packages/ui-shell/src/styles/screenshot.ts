@@ -47,8 +47,8 @@ export const screenshotStyles = `
 .kernel-browser-warning { color: var(--warning); }
 .kernel-browser-toolbar { display: flex; align-items: center; gap: var(--density-radius); min-width: 0; height: calc(var(--px) * 40); padding: 0 var(--density-gap); background: var(--surface-selected); border-bottom: var(--rule); }
 .kernel-browser-tool { width: calc(var(--px) * 32); height: calc(var(--px) * 32); font-size: var(--ui-text); }
-.kernel-browser-omnibox { flex: 1 1 0; min-width: 0; height: calc(var(--px) * 30); padding: 0 calc(var(--px) * 14); border: 0; border-radius: var(--ap-text); background: var(--paper); color: var(--text); font: inherit; font-size: var(--ui-text); outline: none; }
-.kernel-browser-omnibox:focus { outline: calc(var(--px) * 2) solid var(--accent); outline-offset: 0; }
+.kernel-browser-omnibox { flex: 1 1 0; min-width: 0; height: calc(var(--px) * 30); padding: 0 calc(var(--px) * 14); border: 0; border-radius: var(--ap-text); background: var(--paper); color: var(--text); font: inherit; font-size: var(--ui-text); outline: none; overflow: hidden; text-overflow: ellipsis; }
+.kernel-browser-omnibox:focus { outline: calc(var(--px) * 2) solid var(--accent); outline-offset: 0; text-overflow: clip; }
 @container kernel-browser-bar (max-width: 520px) {
   .kernel-browser-toolbar { gap: var(--density-pad-block); padding-inline: var(--density-pad-block); }
   .kernel-browser-tool { width: calc(var(--px) * 28); height: calc(var(--px) * 28); }

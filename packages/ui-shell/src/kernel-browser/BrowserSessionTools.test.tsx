@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client"
 import { BrowserSessionTools } from "./BrowserSessionTools.js"
 import type { KernelBrowserController } from "./controller.js"
 import { screenshotStyles } from "../styles/screenshot.js"
+import { tooltipHasVisibleOverflow } from "../terminal-os/tooltip.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -92,11 +93,24 @@ test("row 1741 vaultOnly trigger keeps an accessible icon-only narrow form and t
   const trigger = host.querySelector<HTMLButtonElement>("button.kernel-browser-vault-button")
   assert.ok(trigger, "vaultOnly button must carry kernel-browser-vault-button class for narrow container styling")
   assert.equal(trigger.getAttribute("aria-label"), "Fill from Vault")
-  assert.equal(trigger.getAttribute("title"), "Fill from Vault")
+  assert.equal(trigger.getAttribute("data-tooltip"), "Fill from Vault")
+  assert.equal(trigger.getAttribute("data-tooltip-overflow"), ".kernel-browser-vault-label")
+  assert.equal(trigger.hasAttribute("data-tooltip-icon-only"), true)
   assert.ok(trigger.querySelector("svg.icon-vault"), "vaultOnly button must render the vault icon for icon-only narrow layout")
-  assert.equal(trigger.querySelector(".kernel-browser-vault-label")?.textContent, "Fill from Vault")
+  const label = trigger.querySelector<HTMLElement>(".kernel-browser-vault-label")
+  assert.equal(label?.textContent, "Fill from Vault")
+
+  // When collapsed to icon-only (label clientWidth 0, button clientWidth > 0), the shell tooltip shows on hover and keyboard focus.
+  Object.defineProperty(trigger, "clientWidth", { value: 28, configurable: true })
+  Object.defineProperty(label!, "clientWidth", { value: 0, configurable: true })
+  assert.equal(tooltipHasVisibleOverflow(trigger), true)
+  // When wide (label visible without truncation), no redundant tooltip is shown.
+  Object.defineProperty(label!, "clientWidth", { value: 96, configurable: true })
+  Object.defineProperty(label!, "scrollWidth", { value: 96, configurable: true })
+  assert.equal(tooltipHasVisibleOverflow(trigger), false)
 
   assert.match(screenshotStyles, /container:\s*kernel-browser-bar\s*\/\s*inline-size/)
-  assert.match(screenshotStyles, /\.kernel-browser-omnibox\s*\{[^}]*min-width:\s*0\b/)
+  assert.match(screenshotStyles, /\.kernel-browser-omnibox\s*\{[^}]*min-width:\s*0\b[^}]*overflow:\s*hidden;\s*text-overflow:\s*ellipsis;/)
+  assert.match(screenshotStyles, /\.kernel-browser-omnibox:focus\s*\{[^}]*text-overflow:\s*clip;/)
   assert.match(screenshotStyles, /@container\s+kernel-browser-bar\s*\(max-width:\s*520px\)[\s\S]*\.kernel-browser-vault-label\s*\{\s*display:\s*none;\s*\}/)
 })
