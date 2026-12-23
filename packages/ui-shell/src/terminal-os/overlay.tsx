@@ -19,6 +19,9 @@ function outsideOpenerOf(active: HTMLElement | null): HTMLElement | null {
   return parentOverlay && overlayOutsideOpeners.has(parentOverlay) ? (overlayOutsideOpeners.get(parentOverlay) ?? null) : null
 }
 
+/** Controls a closing overlay is about to return focus to on the next frame; a parent overlay's delayed initial focus yields to them. */
+const pendingFocusReturns = new Set<HTMLElement>()
+
 /** The page behind the top sheet takes no input. A browser that does not know `inert` has it only as a property. */
 function takesNoInput(node: Element): boolean {
   if (node.closest("[inert]")) return true
@@ -68,9 +71,13 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
     let focusTransitionCleanup: (() => void) | null = null
     const applyFocus = () => {
       focusFrame = 0
-      if (!dialog?.isConnected) return
+      if (!dialog?.isConnected || takesNoInput(dialog)) return
+      for (const target of pendingFocusReturns) {
+        if (!target.isConnected) pendingFocusReturns.delete(target)
+        else if (dialog.contains(target)) return
+      }
       const first = dialog.querySelector<HTMLElement>("[data-autofocus]") ?? dialog.querySelector<HTMLElement>(focusable)
-      if (!dialog.closest("[inert]") && !dialog.contains(document.activeElement)) (first ?? dialog).focus({ preventScroll: true })
+      if (!dialog.contains(document.activeElement)) (first ?? dialog).focus({ preventScroll: true })
     }
     const view = dialog?.ownerDocument.defaultView
     const overlayLayer = dialog?.parentElement
@@ -106,12 +113,14 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
       const target = before?.isConnected ? before : outside?.isConnected ? outside : originStack.current
       if (!target) return
       if (deferFocus === "after-transition" && typeof view?.requestAnimationFrame === "function") {
+        pendingFocusReturns.add(target)
         view.requestAnimationFrame(() => {
+          pendingFocusReturns.delete(target)
           const activeNow = document.activeElement
           if (activeNow && activeNow !== document.body && !dialog?.contains(activeNow)) return
-          if (target.isConnected && !target.closest("[inert]")) target.focus({ preventScroll: true })
+          if (target.isConnected && !takesNoInput(target)) target.focus({ preventScroll: true })
         })
-      } else if (!target.closest("[inert]")) {
+      } else if (!takesNoInput(target)) {
         target.focus({ preventScroll: true })
       }
     }
