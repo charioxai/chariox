@@ -70,7 +70,7 @@ impl Peers {
             home_session_id: "home-session".into(),
             home_agent_id: "home-agent".into(),
             home_agent_metaagent: false,
-            owner_user_id: "user-home".into(),
+            owner_user_id: "user-1".into(),
         }
     }
 }
