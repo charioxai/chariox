@@ -335,15 +335,6 @@ export const freeformMarkdownStyles = `
   font-size: 1.1em;
 }
 
-.freeform-md-math-display .katex-display {
-  margin: 0.25em 0;
-  text-align: left;
-}
-
-.freeform-md-math-display .katex-display > .katex {
-  text-align: left;
-}
-
 .freeform-diff {
   display: flex;
   flex-direction: column;
@@ -476,8 +467,8 @@ export const freeformMarkdownStyles = `
 }
 
 .freeform-tool-patch .freeform-diff {
-  border: var(--freeform-output-frame-border);
-  border-radius: var(--freeform-output-frame-radius);
+  border: unset;
+  border-radius: unset;
   background: color-mix(in srgb, var(--brand-black) 88%, var(--surface) 12%);
 }
 
