@@ -11,8 +11,13 @@ const waiting = new WeakSet<Element>()
 export const addressTypingWaits = (browser: Element | null | undefined): boolean => !!browser && waiting.has(browser)
 
 /** The page an address opened. No document: the tab is new and does not name its page yet, so it is the tab's first one.
- *  A slow page can still carry the document before it: then its address says which site its letters are for. */
-export interface OpenedPage { tab_id: string; document_id?: string; url?: string }
+ *  A slow page can still carry the document before it: then its address says which site its letters are for.
+ *  Only an address: it got no answer in time, and a page of its site can still open. */
+export interface OpenedPage {
+  tab_id: string; document_id?: string; url?: string
+  /** The page the tab had before this address. It never gets these letters. */
+  left?: string
+}
 
 /** Enter in the address bar leaves the focus on the Browser window until the page takes it. What the person types there is for the
  *  page this address opens: it waits until the tab shows that page and goes to no other one. `opened` answers with that page, or
@@ -44,10 +49,16 @@ export function typeAfterAddress(browser: HTMLElement, opened: Promise<OpenedPag
     const tab = shownPageOfTab(page.tab_id), before = tab.document_id
     const addressed: AddressedTyping = {
       typed,
-      reach: shown => isBlankPage(shown) && (shown !== page.document_id || siteOf(page.url)) ? "waits"
-        : shown === page.document_id ? "arrived"
-        : shown === before ? "waits"
-          : !page.document_id || staysOnSite(page.document_id, shown) || isPageOfSite(shown, page.url) ? "arrived" : "other_page",
+      reach: shown => {
+        if (isBlankPage(shown) && (shown !== page.document_id || siteOf(page.url))) return "waits"
+        if (shown === page.document_id) return "arrived"
+        if (shown === page.left) return "waits"
+        const itsSite = isPageOfSite(shown, page.url)
+        if (page.document_id) return shown === before ? "waits" : itsSite || staysOnSite(page.document_id, shown) ? "arrived" : "other_page"
+        // A new tab without an address yet: the first page it shows is the one.
+        if (!page.url) return "arrived"
+        return itsSite ? "arrived" : shown === before ? "waits" : "other_page"
+      },
       end,
     }
     tab.addressed = addressed
