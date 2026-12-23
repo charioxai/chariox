@@ -4,6 +4,9 @@
 //! process and is never linked into `chariox-kernel`. Keeping one warm `piper --json-input`
 //! process alive per active call, and while the phone speaks its replies, avoids paying the ~1.2–1.5 s ONNX model load on every turn
 //! (measured on OnePlus 6 sdm845: cold 2.00 s -> warm 0.83 s / RTF 0.21).
+//!
+//! With the phone's speech library installed, `piper_voice.py` speaks the same voices in its place and with the same
+//! lines: it starts as many threads as the phone has small cores, and Piper one for every core of the machine.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +21,9 @@ use crate::phone_cores::SpeechCores;
 use crate::runtime::bounded_process::BoundedChildExt as _;
 use crate::voice::catalog::VoiceSpec;
 use crate::voice::engine::{SynthesizedAudio, TtsEngine, PIPER_MAX_OUTPUT_BYTES, PIPER_TIMEOUT};
+
+/// Threads of `piper_voice.py`: one for each small core of a phone.
+const LIBRARY_THREADS: &str = "4";
 
 #[derive(Serialize)]
 struct PiperJsonRequest<'a> {
@@ -35,11 +41,18 @@ struct RunningPiper {
     finished: Receiver<String>,
     temp_dir: tempfile::TempDir,
     next_seq: u64,
+    /// Piper itself brings every sentence to full volume; the library leaves that to the caller.
+    full_volume: bool,
     cores: SpeechCores,
 }
 
 impl RunningPiper {
-    fn spawn(dir: &Path, voice: &VoiceSpec, cores: &SpeechCores) -> Result<Self, DaemonError> {
+    fn spawn(
+        dir: &Path,
+        voice: &VoiceSpec,
+        library: Option<&Path>,
+        cores: &SpeechCores,
+    ) -> Result<Self, DaemonError> {
         let lib_dir = dir.join("runtime").join("piper");
         let binary = lib_dir.join("piper");
         let model_path = voice.model_path(dir);
@@ -67,17 +80,31 @@ impl RunningPiper {
                 )
             })?;
 
-        let mut command = crate::process_spawn::command(&binary);
+        let mut command = if let Some(library) = library {
+            let mut command = crate::process_spawn::command("/usr/bin/python3");
+            command
+                .env_clear()
+                .env("LD_LIBRARY_PATH", library.join("sherpa_onnx/lib"))
+                .args(["-I", "-S", "-B", "-c", include_str!("piper_voice.py")])
+                .args([library, &lib_dir, &model_path, &config_path])
+                .arg(temp_dir.path())
+                .arg(LIBRARY_THREADS);
+            command
+        } else {
+            let mut command = crate::process_spawn::command(&binary);
+            command
+                .arg("--model")
+                .arg(&model_path)
+                .arg("--config")
+                .arg(&config_path)
+                .arg("--json-input");
+            prepend_library_path(&mut command, &lib_dir);
+            command
+        };
         command
-            .arg("--model")
-            .arg(&model_path)
-            .arg("--config")
-            .arg(&config_path)
-            .arg("--json-input")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        prepend_library_path(&mut command, &lib_dir);
 
         let mut child = command.spawn().map_err(|_| {
             super::refuse(
@@ -125,6 +152,7 @@ impl RunningPiper {
             finished,
             temp_dir,
             next_seq: 0,
+            full_volume: library.is_none(),
             cores: cores.clone(),
         })
     }
@@ -215,6 +243,9 @@ impl RunningPiper {
                 true,
             ));
         }
+        if !self.full_volume {
+            to_full_volume(&mut pcm);
+        }
         Ok(SynthesizedAudio {
             pcm,
             sample_rate_hz: if sample_rate_hz > 0 {
@@ -232,10 +263,21 @@ impl RunningPiper {
 }
 
 /// Persistent out-of-process Piper TTS worker reusing one loaded voice model across call turns.
-#[derive(Default)]
 pub struct PersistentPiperEngine {
     worker: Mutex<Option<RunningPiper>>,
+    /// The phone's speech library, where one is installed.
+    library: Option<PathBuf>,
     cores: SpeechCores,
+}
+
+impl Default for PersistentPiperEngine {
+    fn default() -> Self {
+        Self {
+            worker: Mutex::default(),
+            library: crate::dictation::phone_runtime(),
+            cores: SpeechCores::default(),
+        }
+    }
 }
 
 impl PersistentPiperEngine {
@@ -262,7 +304,12 @@ impl PersistentPiperEngine {
             if let Some(old) = worker.take() {
                 old.stop();
             }
-            *worker = Some(RunningPiper::spawn(dir, voice, &self.cores)?);
+            *worker = Some(RunningPiper::spawn(
+                dir,
+                voice,
+                self.library.as_deref(),
+                &self.cores,
+            )?);
         }
         Ok(())
     }
@@ -291,7 +338,8 @@ impl TtsEngine for PersistentPiperEngine {
                 if let Some(old) = guard.take() {
                     old.stop();
                 }
-                let mut fresh = RunningPiper::spawn(dir, voice, &self.cores)?;
+                let mut fresh =
+                    RunningPiper::spawn(dir, voice, self.library.as_deref(), &self.cores)?;
                 let result = fresh.synthesize(text);
                 if result.is_ok() {
                     *guard = Some(fresh);
@@ -378,6 +426,20 @@ pub(crate) fn parse_wav_pcm16(bytes: &[u8]) -> Result<(u32, Vec<u8>), DaemonErro
         ));
     };
     Ok((sample_rate_hz, pcm.to_vec()))
+}
+
+/// Brings speech to the volume Piper gives it. Near silence stays quiet.
+fn to_full_volume(pcm: &mut [u8]) {
+    let samples = pcm.as_chunks_mut::<2>().0;
+    let loudest = samples
+        .iter()
+        .map(|sample| i16::from_le_bytes(*sample).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    let by = f32::from(i16::MAX) / f32::from(loudest.max(327));
+    for sample in samples {
+        *sample = ((f32::from(i16::from_le_bytes(*sample)) * by) as i16).to_le_bytes();
+    }
 }
 
 fn prepend_library_path(command: &mut std::process::Command, lib_dir: &Path) {
@@ -509,5 +571,94 @@ done
         }
         // The first sentence can meet the program while it still loads; the threads are taken back meanwhile.
         assert_eq!(lines(dir.path(), "cores")[1], own.to_string());
+    }
+
+    #[test]
+    fn row_1409_the_phones_speech_library_speaks_the_same_voice_on_as_many_threads_as_small_cores()
+    {
+        let dir = tempfile::tempdir().expect("dir");
+        let voice = VoiceSpec::default_en();
+        install(dir.path(), &voice);
+        let config = r#"{"language": {"name_english": "English"}, "espeak": {"voice": "en-us"}, "num_speakers": 1,
+            "audio": {"sample_rate": 100}, "phoneme_id_map": {"a": [7]},
+            "inference": {"noise_scale": 0.6, "noise_w": 0.8, "length_scale": 1}}"#;
+        std::fs::write(voice.config_path(dir.path()), config).expect("config");
+        // Stand-ins: the pronunciation is the text itself, and the library says one sound for each sentence.
+        let sounds = dir.path().join("runtime/piper/piper_phonemize");
+        std::fs::write(
+            &sounds,
+            "#!/usr/bin/python3\nimport json, sys\n\
+             while line := sys.stdin.readline(): print(json.dumps({'phonemes': list(line.strip())}), flush=True)\n",
+        )
+        .expect("sounds");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&sounds, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let library = dir.path().join("library");
+        std::fs::create_dir(&library).expect("library");
+        std::fs::write(
+            library.join("sherpa_onnx.py"),
+            r#"
+import os, struct, types
+HERE = os.path.dirname(__file__)
+def note(line):
+    with open(HERE + "/notes", "a") as file: file.write(line + "\n")
+class GenerationConfig: pass
+def OfflineTtsVitsModelConfig(**given): return given
+OfflineTtsModelConfig = OfflineTtsConfig = OfflineTtsVitsModelConfig
+class OfflineTts:
+    def __init__(self, given):
+        model = given["model"]
+        with open(model["vits"]["model"], "rb") as file: voice = file.read()
+        with open(model["vits"]["tokens"]) as file: note("tokens " + file.read().strip())
+        note(f"{model['num_threads']} threads, {voice.startswith(b'voice')}, {b'sample_rate' in voice}")
+    def generate(self, text, wanted):
+        note("".join(map(chr, wanted.phoneme_codepoints[0])))
+        return types.SimpleNamespace(samples=[0.25, -0.5])
+def write_wave(name, samples, rate):
+    data = b"".join(struct.pack("<h", int(sample * 32767)) for sample in samples)
+    with open(name, "wb") as file:
+        file.write(b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16))
+        file.write(b"data" + struct.pack("<I", len(data)) + data)
+"#,
+        )
+        .expect("library");
+        let mut engine = PersistentPiperEngine::new();
+        engine.library = Some(library.clone());
+
+        let audio = engine
+            .synthesize(dir.path(), &voice, "Milk?! Yes...\nNo")
+            .expect("sound");
+        let samples: Vec<i16> = audio
+            .pcm
+            .as_chunks()
+            .0
+            .iter()
+            .map(|sample| i16::from_le_bytes(*sample))
+            .collect();
+        // Each of the three sentences with a short pause after it, at full volume.
+        assert_eq!((audio.sample_rate_hz, samples.len()), (100, 3 * (2 + 20)));
+        assert_eq!(samples[1], -i16::MAX);
+        assert!((16_380..=16_390).contains(&samples[0]), "{}", samples[0]);
+        assert_eq!(samples[2..22], [0; 20]);
+        engine
+            .synthesize(dir.path(), &voice, "Again.")
+            .expect("sound");
+        let notes = std::fs::read_to_string(library.join("notes")).expect("notes");
+        assert_eq!(
+            notes.lines().collect::<Vec<_>>(),
+            [
+                "tokens a 7",
+                "4 threads, True, True",
+                "Milk?!",
+                " Yes...",
+                " No",
+                "Again."
+            ],
+            "loaded once, and each sentence spoken by itself"
+        );
+        assert!(
+            lines(dir.path(), "starts").is_empty(),
+            "Piper's own program is not needed"
+        );
     }
 }
