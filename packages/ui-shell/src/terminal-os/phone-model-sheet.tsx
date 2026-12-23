@@ -38,6 +38,7 @@ import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
 import { LiveKernelStatus, useKernelRoster } from "./kernel-status.js"
 import { pickNewRoomOption } from "./new-room-selection.js"
+import { leaveMoving } from "./phone-leave.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { reportUiError } from "./ui-error.js"
@@ -112,7 +113,7 @@ export type PhoneModelSheetProps =
       readonly onClose: () => void
     }
 
-const phoneModelSheetStyles = `
+export const phoneModelSheetStyles = `
 .terminal-os .phone-model-sheet-scrim {
   position: fixed;
   inset: 0;
@@ -138,13 +139,16 @@ const phoneModelSheetStyles = `
 }
 .terminal-os .phone-model-sheet {
   position: relative;
-  width: 100%;
+  flex: none;
+  width: calc(100% + var(--px) * 2);
   max-width: calc(var(--px) * 540);
   max-height: min(84dvh, 92%);
   display: flex;
   flex-direction: column;
   padding: calc(var(--px) * 10) calc(var(--px) * 16) max(calc(var(--px) * 18), env(safe-area-inset-bottom));
-  border-top: var(--rule);
+  /* The same width all around, or each picture of the sheet takes extra drawing passes; the sides stand just outside the screen. */
+  border: var(--rule);
+  border-bottom-color: transparent !important;
   border-radius: calc(var(--px) * 24) calc(var(--px) * 24) 0 0;
   background: var(--paper);
   color: var(--ink);
@@ -172,16 +176,21 @@ const phoneModelSheetStyles = `
   touch-action: none;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .terminal-os .phone-model-sheet { will-change: transform; }
+  .terminal-os .phone-model-sheet { --sheet-way: 100%; will-change: transform, opacity; animation: phone-sheet-comes var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1); }
   .terminal-os .phone-model-sheet:not([data-sheet-dragging]) {
     transition: transform var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1);
-    @starting-style { transform: translate3d(0, 100%, 0); }
   }
   .terminal-os .phone-model-sheet-backdrop { will-change: opacity; }
   .terminal-os .phone-model-sheet-backdrop:not([data-sheet-dragging]) {
     transition: opacity var(--move-duration) ease-out;
     @starting-style { opacity: 0; }
   }
+  @keyframes phone-model-sheet-stays { from, to { opacity: 1; } }
+  @keyframes phone-model-sheet-leaves { to { transform: translate3d(0, 100%, 0); } }
+  @keyframes phone-model-shade-leaves { to { opacity: 0; } }
+  .terminal-os .phone-model-sheet-scrim[data-leaving] { pointer-events: none; animation: phone-model-sheet-stays var(--move-duration) forwards; }
+  .terminal-os .phone-model-sheet-scrim[data-leaving] > .phone-model-sheet { transition: none; animation: phone-model-sheet-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
+  .terminal-os .phone-model-sheet-scrim[data-leaving] > .phone-model-sheet-backdrop { transition: none; animation: phone-model-shade-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
 }
 .terminal-os .phone-model-sheet-close {
   display: grid;
@@ -442,6 +451,17 @@ const SheetBody = memo(function SheetBody({
   useFastTouchTap(sheetRef, Boolean(target), ".phone-model-sheet-row, .phone-model-sheet-close", ".phone-model-sheet-body")
   useLayoutEffect(() => {
     ensureHeadStyle(target?.ownerDocument, "phone-model-sheet", phoneModelSheetStyles)
+  }, [target])
+
+  // Before the fit below lets go of the scrim's size: on its way out the sheet keeps the place it had.
+  useLayoutEffect(() => {
+    const scrim = scrimRef.current, sheet = sheetRef.current
+    if (!scrim || !sheet) return
+    return () => {
+      const place = scrim.getAttribute("style"), body = sheet.querySelector<HTMLElement>(".phone-model-sheet-body")
+      if (sheet.dataset.sheetGone !== undefined) { delete sheet.dataset.sheetGone; return }
+      leaveMoving(scrim, { ...(body ? { scroller: body } : {}), dress: () => { if (place) scrim.setAttribute("style", place); return () => {} } })
+    }
   }, [target])
 
   // Size the fixed scrim directly to the visual viewport so the bottom-aligned sheet (and its workspace path input) stays above

@@ -4,8 +4,10 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import { readdirSync, readFileSync } from "node:fs"
 import test from "node:test"
-import { setBatteryMode } from "./battery-mode.js"
-import { leaveMoving, stopLeaving } from "./phone-leave.js"
+import { batteryModeStyles, setBatteryMode } from "./battery-mode.js"
+import { afterLeaving, leaveMoving, stopLeaving } from "./phone-leave.js"
+import { phoneKeyboardStyles } from "./phone-keyboard/keyboard-styles.js"
+import { phoneModelSheetStyles } from "./phone-model-sheet.js"
 import { phoneQuickStyles } from "./phone-quick-styles.js"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
@@ -23,12 +25,12 @@ function declared(styles: string, element: Element, property: string): string[] 
 }
 
 /** One closed sheet: the owner calls leaveMoving and then takes the layer out, as React does. */
-async function close(mode: "normal" | "saving") {
+async function close(mode: "normal" | "saving", still = false) {
   setBatteryMode(document, mode)
   const host = document.createElement("div"), layer = document.createElement("div"), next = document.createElement("button")
   layer.innerHTML = '<div aria-modal="true" data-phone-sheet></div>'; host.append(layer, next); document.body.append(host)
   const before = window.matchMedia
-  window.matchMedia = ((query: string) => ({ matches: true, media: query })) as typeof window.matchMedia
+  window.matchMedia = ((query: string) => ({ matches: query.includes(": reduce") === still, media: query })) as typeof window.matchMedia
   Object.assign(layer, { animate: () => ({}) })
   leaveMoving(layer); layer.remove()
   await Promise.resolve(); window.matchMedia = before; setBatteryMode(document, "normal")
@@ -51,6 +53,32 @@ test("row 1394: in the battery saving mode a closed phone sheet is just gone", a
   assert.ok(!host.contains(layer)); host.remove()
 })
 
+test("row 1394: where the person wants no movement a closed surface is just gone, and what it shows is free at once", async () => {
+  const { host, layer } = await close("normal", true)
+  assert.ok(!host.contains(layer)); host.remove()
+  const before = window.matchMedia, freed: string[] = []
+  try {
+    window.matchMedia = ((query: string) => ({ matches: query.includes(": reduce"), media: query })) as typeof window.matchMedia
+    afterLeaving(document, () => freed.push("no movement"))
+    window.matchMedia = ((query: string) => ({ matches: false, media: query })) as typeof window.matchMedia
+    setBatteryMode(document, "saving"); afterLeaving(document, () => freed.push("saving")); setBatteryMode(document, "normal")
+    afterLeaving(document, () => freed.push("moves"))()
+  } finally { window.matchMedia = before; setBatteryMode(document, "normal") }
+  assert.deepEqual(freed, ["no movement", "saving"])
+})
+
+test("row 1394: in the saving mode and without movement the keyboard is gone at once, also above a dialog beside the interface", () => {
+  const dialog = document.createElement("dialog"); dialog.innerHTML = '<div class="phone-inapp-kbd" hidden></div>'; document.body.append(dialog)
+  const keyboard = dialog.firstElementChild!
+  try {
+    setBatteryMode(document, "saving")
+    assert.ok(declared(batteryModeStyles, keyboard, "transition").includes("none")); assert.equal(declared(batteryModeStyles, dialog, "--move-duration").length, 1)
+    setBatteryMode(document, "normal")
+    assert.deepEqual(declared(batteryModeStyles, keyboard, "transition"), []); assert.deepEqual(declared(batteryModeStyles, dialog, "--move-duration"), [])
+    assert.match(phoneKeyboardStyles, /@media \(prefers-reduced-motion: reduce\) \{ \.phone-inapp-kbd, \.phone-inapp-kbd\[hidden\] \{ transition: none; \} \}/)
+  } finally { setBatteryMode(document, "normal"); dialog.remove() }
+})
+
 test("row 1394: no style holds or outranks the way out of a phone surface", () => {
   const styles = terminalOsStyles.replace(/\/\*[\s\S]*?\*\//g, "")
   const gone = document.createElement("div"); gone.className = "terminal-os"
@@ -61,9 +89,22 @@ test("row 1394: no style holds or outranks the way out of a phone surface", () =
   assert.match(phoneShellStyles, /\.terminal-os \.shell \.shell-overlay\.phone-switcher-layer\[data-leaving\] \{[^}]*animation: phone-switcher-leaves/, "the window list has its own way out, stronger than that of the sheets")
 })
 
+test("row 1394: no style holds or outranks the way in of a phone sheet", () => {
+  const source = new URL("../../src/", import.meta.url), held: string[] = []
+  for (const file of readdirSync(source, { recursive: true, encoding: "utf8" })) {
+    if (!/\.tsx?$/.test(file) || /\.test\./.test(file)) continue
+    for (const [, selectors, body] of readFileSync(new URL(file, source), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}`;]+)\{([^{}]*)\}/g)) {
+      const animation = /(?:^|;)\s*animation(?:-name)?:\s*([^;]+)/.exec(body!)?.[1]
+      if (!animation || /^phone-sheet-(comes|leaves)\b/.test(animation)) continue
+      for (const selector of selectors!.split(/,(?![^(]*\))/)) if (/\[data-phone-sheet\]|\.shell-overlay\s*>|\S\s+\.ds-modal-inner$/.test(selector.trim().replaceAll(":not([data-phone-sheet])", "")) && !selector.includes(":not([data-phone-sheet])")) held.push(`${file}: ${selector.trim()}`)
+    }
+  }
+  assert.deepEqual(held, [], "a sheet comes in by an animation, so a rule that turns it off or puts another in its place makes the sheet just stand there")
+})
+
 test("row 1394: every phone sheet has the one shade of the design tokens, starts at the screen's edge and leaves together with its shade", () => {
   assert.match(phoneWorkSheetStyles, /\.shell-overlay\[data-has-phone-sheet="true"\] \{ background: var\(--sheet-shade\); \}/)
-  assert.match(phoneWorkSheetStyles, /@starting-style \{ transform: translate3d\(0, 100dvh, 0\); \}/)
+  assert.match(phoneWorkSheetStyles, /@keyframes phone-sheet-comes \{ 0% \{ opacity: 0\.01; transform: none; \} 0\.1% \{ opacity: 1; transform: translate3d\(0, var\(--sheet-way, 100dvh\), 0\); \} \}/, "drawn unseen in its place first, then up from the edge")
   const curve = (name: string) => new RegExp(`animation: ${name} var\\(--move-duration\\) (cubic-bezier\\([^)]*\\))`).exec(phoneWorkSheetStyles)?.[1]
   assert.ok(curve("phone-sheet-leaves")); assert.equal(curve("phone-shade-leaves"), curve("phone-sheet-leaves"))
 })
@@ -103,7 +144,7 @@ test("row 1394: quick settings leave below the phone's status bar, where they we
 
 test("row 1394: a sheet its owner only hides moves out too, and comes back whole when it is opened again on the way", async () => {
   const host = document.createElement("div"), layer = document.createElement("div"); host.append(layer); document.body.append(host)
-  const before = window.matchMedia; window.matchMedia = ((query: string) => ({ matches: true, media: query })) as typeof window.matchMedia
+  const before = window.matchMedia; window.matchMedia = ((query: string) => ({ matches: !query.includes(": reduce"), media: query })) as typeof window.matchMedia
   Object.assign(layer, { animate: () => ({}) }); let dressed = 0
   const hide = async () => { leaveMoving(layer, { dress: () => { dressed += 1; return () => { dressed -= 1 } } }); layer.hidden = true; await Promise.resolve() }
   const clean = () => { assert.ok(host.contains(layer)); assert.equal(layer.inert, false); assert.equal(layer.hasAttribute("aria-hidden"), false); assert.equal(layer.dataset.leaving, undefined); assert.equal(dressed, 0) }
@@ -146,4 +187,29 @@ test("row 1394: every style file that places a rounded phone sheet itself keeps 
     }
   }
   assert.deepEqual(placed.sort(), ["terminal-os/notification-center/notification-center-styles.ts", "terminal-os/phone-work-sheet-styles.ts", "terminal-os/programs/app-view-styles.ts", "terminal-os/uninstall-app-confirm-styles.ts"])
+})
+
+test("row 1394: the Start panel, the model sheet and the screenshot editor's dialog move out with their shade, take no touch and have a line of one width", () => {
+  const page = document.createElement("div"); page.className = "terminal-os"
+  page.innerHTML = '<div class="shell variant-a"><div class="agents-panel-host"><div class="phone-agents-backdrop" data-leaving data-shade></div><aside class="agents-panel" data-phone-start-panel="true" data-leaving data-moves></aside></div>'
+    + '<div class="phone-model-sheet-scrim" data-leaving><div class="phone-model-sheet-backdrop" data-shade></div><div class="phone-model-sheet" data-moves></div></div></div>'
+    + '<dialog class="ds-modal screenshot-editor" data-has-phone-sheet="true" data-leaving><div class="ds-modal-inner" data-phone-sheet data-moves></div></dialog>'
+  document.body.append(page)
+  const styles = phoneShellStyles + phoneWorkSheetStyles + phoneModelSheetStyles, last = (node: Element, property: string) => declared(styles, node, property).at(-1) ?? ""
+  const curve = (animation: string) => /cubic-bezier\([^)]*\)/.exec(animation)?.[0]
+  try {
+    for (const surface of page.querySelectorAll("[data-moves]")) {
+      assert.match(last(surface, "animation"), /^phone-(start|model-sheet|sheet)-leaves /, surface.className)
+      assert.equal(last(surface.closest("[data-leaving]")!, "pointer-events"), "none", surface.className)
+    }
+    const [start, model] = page.querySelectorAll("[data-moves]"), [startShade, modelShade] = page.querySelectorAll("[data-shade]")
+    for (const [surface, shade] of [[start!, startShade!], [model!, modelShade!]] as const) {
+      assert.match(last(shade, "animation"), /-shade-leaves /); assert.equal(curve(last(shade, "animation")), curve(last(surface, "animation")))
+      assert.equal(last(shade, "background"), "var(--sheet-shade)")
+      assert.deepEqual([last(surface, "border"), last(surface, "border-top"), last(surface, "border-bottom-color")], ["var(--rule)", "", "transparent !important"])
+    }
+    const dialog = page.querySelector("dialog")!
+    assert.equal(last(dialog, "display"), "grid", "a closed dialog is seen on its way out"); assert.match(last(dialog, "animation"), /^phone-dialog-stays /)
+    assert.match(phoneWorkSheetStyles, /dialog\.ds-modal\[data-leaving\]::backdrop \{ animation: phone-dialog-shade-leaves/)
+  } finally { page.remove() }
 })

@@ -63,26 +63,40 @@ export const phoneWorkSheetStyles = `
   .terminal-os [data-phone-sheet] .agent-option-choice span { white-space: normal; }
   /* Skip off-screen card layout/paint and drop multi-card shadows in phone overview sheets (Rooms/Workflows/Desks). */
   .terminal-os .overview-sheet[data-phone-sheet] .overview-grid > .window-card { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 280); box-shadow: none !important; }
+  /* A sheet stands unseen in its place for its first picture: what is on it is then drawn before it moves. Below the edge of the screen it would be
+   * drawn while it comes up, and the graphics thread would miss pictures of the movement. Both properties stay announced: a layer that changes its kind
+   * at the end is drawn once more. */
+  @keyframes phone-sheet-comes { 0% { opacity: 0.01; transform: none; } 0.1% { opacity: 1; transform: translate3d(0, var(--sheet-way, 100dvh), 0); } }
   @keyframes phone-sheet-leaves { to { transform: translate3d(0, var(--sheet-way, 100dvh), 0); } }
   @keyframes phone-shade-leaves { to { background-color: transparent; } }
   @keyframes phone-shade-comes { from { background-color: transparent; } }
+  @keyframes phone-dialog-stays { from, to { opacity: 1; } }
+  @keyframes phone-dialog-shade-leaves { to { opacity: 0; } }
   @media (prefers-reduced-motion: no-preference) {
+    /* A dialog can stand outside the shell, where the length of a movement has no name. */
+    dialog.ds-modal > .ds-modal-inner[data-phone-sheet] { will-change: transform, opacity; animation: phone-sheet-comes var(--move-duration, var(--desk-slide-duration)) cubic-bezier(0.22, 1, 0.36, 1); }
+    dialog.ds-modal:not([data-leaving]) > .ds-modal-inner[data-phone-sheet]:not([data-sheet-dragging]) {
+      transition: transform var(--move-duration, var(--desk-slide-duration)) cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    dialog.ds-modal[data-leaving] { display: grid; pointer-events: none; animation: phone-dialog-stays var(--move-duration, var(--desk-slide-duration)) forwards; }
+    dialog.ds-modal[data-leaving]::backdrop { animation: phone-dialog-shade-leaves var(--move-duration, var(--desk-slide-duration)) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
+    dialog.ds-modal[data-leaving] > .ds-modal-inner[data-phone-sheet] { animation: phone-sheet-leaves var(--move-duration, var(--desk-slide-duration)) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
     .terminal-os .shell :is(.shell-overlay > :is(.short-sheet,.phone-machine-detail),.provider-menu[role=menu])[data-phone-sheet] {
       will-change: transform; --sheet-way: 100%;
     }
     .terminal-os .shell :is(.shell-overlay > :is(.short-sheet,.phone-machine-detail),.provider-menu[role=menu])[data-phone-sheet]:not([data-sheet-dragging]) {
       transition: transform var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1);
-      @starting-style { transform: translate3d(0, 100%, 0); }
     }
     /* A full-height sheet comes up from below like a short one, from the edge of the screen even while the keyboard makes it shorter; closed, every
      * sheet goes down again (phone-leave.ts). */
-    .terminal-os .shell :is(.shell-overlay > *, .session-flyout-panel, .provider-menu)[data-phone-sheet] { will-change: transform; }
+    .terminal-os .shell :is(.shell-overlay > *, .session-flyout-panel, .provider-menu)[data-phone-sheet] { will-change: transform, opacity; animation: phone-sheet-comes var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1); }
     .terminal-os .shell :is(.shell-overlay > *, .session-flyout-panel, .provider-menu)[data-phone-sheet]:not([data-sheet-dragging]) {
       transition: transform var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1);
-      @starting-style { transform: translate3d(0, 100dvh, 0); }
     }
     /* The shade behind a sheet comes and goes with it, never in one step. It moves as a colour: faded with its layer, the sheet would be see-through. */
     .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"]:not(.phone-switcher-layer, [data-leaving]) { animation: phone-shade-comes var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+    /* Its own layer: in one with the desktop, each step of the shade would draw the whole desktop again. */
+    .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"] { will-change: opacity; }
     /* Put back for its way out, a sheet must not come in once more. */
     .terminal-os .shell [data-leaving], .terminal-os .shell [data-leaving] > * { transition: none !important; }
     .terminal-os .shell [data-leaving], .terminal-os .shell [data-leaving] > * { pointer-events: none; }

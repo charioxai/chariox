@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const screenshotEditorStyles = `.ds-modal.screenshot-editor[data-size="lg"] { padding: 0; margin: 0; width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; }
-.ds-modal.screenshot-editor[data-size="lg"] .ds-modal-inner { animation: none; width: 100%; max-height: 100%; border-radius: 0; height: 100%; display: flex; flex-direction: column; }
+.ds-modal.screenshot-editor[data-size="lg"] .ds-modal-inner:not([data-phone-sheet]) { animation: none; }
+.ds-modal.screenshot-editor[data-size="lg"] .ds-modal-inner { width: 100%; max-height: 100%; border-radius: 0; height: 100%; display: flex; flex-direction: column; }
 .screenshot-editor .ds-modal-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .screenshot-editor .ds-modal-footer { display: flex; align-items: center; gap: var(--density-gap); }
 .screenshot-editor .ds-modal-footer span { margin-right: auto; color: var(--muted); }

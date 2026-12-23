@@ -11,7 +11,7 @@ import { chromium } from "playwright-core"
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 const origin = "http://127.0.0.1:4173"
 const documents = {
-  "/": '<header style="height:60px">Address</header><main style="position:absolute;inset:60px 0 0;overflow:hidden"><iframe src="/page" style="border:0;width:100%;height:100%;transform-origin:0 0;transform:var(--page-zoom)"></iframe></main>',
+  "/": '<header style="height:60px">Address</header><main style="position:absolute;inset:60px 0 0;overflow:hidden"><div class="kernel-browser-page-inputs" style="position:absolute;inset:0;transform-origin:0 0"><iframe src="/page" style="border:0;width:100%;height:100%"></iframe></div></main>',
   "/page": '<iframe src="/frame" style="position:absolute;left:20px;top:100px;width:370px;height:250px;border:0"></iframe>',
   "/frame": '<button style="position:absolute;top:120px;left:100px;width:150px;height:40px">Press</button><div style="height:1500px"></div>',
 }
@@ -52,7 +52,7 @@ async function openPage(t, viewport = { width: 412, height: 800 }) {
       await touch("touchEnd"); await settled()
     },
     button: () => page.evaluate(() => { let at = { x: 0, y: 0 }; const add = (box, scale) => { at = { x: box.x + at.x * scale, y: box.y + at.y * scale } }; const button = globalThis.frame.document.querySelector("button").getBoundingClientRect(), inner = globalThis.frame.frameElement.getBoundingClientRect(), outer = document.querySelector("iframe").getBoundingClientRect(); at = { x: button.x + button.width / 2, y: button.y + button.height / 2 }; add(inner, 1); add(outer, outer.width / 412); return at }),
-    state: async () => { await settled(); return page.evaluate(() => ({ scale: Number(/scale\((.+)\)/.exec(document.querySelector("main").style.getPropertyValue("--page-zoom"))?.[1] ?? 1), screen: visualViewport.scale, scrolled: globalThis.frame.scrollY, presses: globalThis.presses })) },
+    state: async () => { await settled(); return page.evaluate(() => ({ scale: Number(/scale\((.+)\)/.exec(document.querySelector(".kernel-browser-page-inputs").style.transform)?.[1] ?? 1), screen: visualViewport.scale, scrolled: globalThis.frame.scrollY, presses: globalThis.presses })) },
   }
 }
 

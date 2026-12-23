@@ -131,7 +131,7 @@ test("row 1394: no movement is stepped or cut short outside the battery saving m
   }
   assert.deepEqual(found, [], "a coarser or shorter movement belongs into battery-mode.ts, which alone holds the saving mode")
   for (const [, selector] of batteryModeStyles.matchAll(/([^{}]+)\{[^{}]*(?:steps\(|\* 0\.|transition: none)[^{}]*\}/g)) {
-    for (const one of selector!.replace(/:is\((?:[^()]|\([^()]*\))*\)/g, "").split(",")) assert.match(one, /:root\[data-battery-mode="saving"\] \.terminal-os/, `${one.trim()} also changes the normal mode`)
+    for (const one of selector!.replace(/:is\((?:[^()]|\([^()]*\))*\)/g, "").split(",")) assert.match(one, /:root\[data-battery-mode="saving"\] /, `${one.trim()} also changes the normal mode`)
   }
   assert.equal(batteryMode(document), "normal")
   setBatteryMode(document, "saving"); assert.equal(document.documentElement.dataset.batteryMode, "saving"); assert.equal(batteryMode(document), "saving")

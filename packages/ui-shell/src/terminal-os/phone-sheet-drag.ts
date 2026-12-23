@@ -54,10 +54,10 @@ export function createSheetDrag(getTargets: () => SheetDragTargets, onDismiss: (
   }
 
   /** A sheet without a scrim of its own lies in a layer that is the shade. */
-  const shadeOf = (sheet: HTMLElement) => sheet.parentElement?.matches(".shell-overlay") ? sheet.parentElement : null
+  const shadeOf = (sheet: HTMLElement, scrim: HTMLElement | null) => !scrim && sheet.parentElement?.matches(".shell-overlay") ? sheet.parentElement : null
 
   const clearInline = (sheet: HTMLElement, scrim: HTMLElement | null) => {
-    const shade = shadeOf(sheet)
+    const shade = shadeOf(sheet, scrim)
     shade?.style.removeProperty("transition")
     shade?.style.removeProperty("background-color")
     sheet.style.removeProperty("transition")
@@ -81,6 +81,8 @@ export function createSheetDrag(getTargets: () => SheetDragTargets, onDismiss: (
     drag = { id, startY: event.clientY, lastY: event.clientY, lastT: event.timeStamp, height, sheet, scrim, dy: 0, vy: 0 }
     sheet.dataset.sheetDragging = ""
     sheet.style.transition = "none"
+    // A sheet still on its way in is in its place at once: a running animation is stronger than the finger's own transform.
+    for (const running of sheet.getAnimations?.() ?? []) running.finish()
     if (scrim) {
       scrim.dataset.sheetDragging = ""
       scrim.style.transition = "none"
@@ -143,7 +145,7 @@ export function createSheetDrag(getTargets: () => SheetDragTargets, onDismiss: (
         scrim.style.transition = `opacity ${OUT_MS}ms linear`
         scrim.style.opacity = "0"
       }
-      const shade = shadeOf(sheet)
+      const shade = shadeOf(sheet, scrim)
       if (shade) {
         shade.style.transition = `background-color ${OUT_MS}ms linear`
         shade.style.backgroundColor = "transparent"
