@@ -26,6 +26,7 @@ import { ActionControl } from "./action-control.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { ChoiceRow } from "./choice-row.js"
 import { Icon } from "./icon.js"
+import { SecretKeyInput } from "./secret-key-input.js"
 import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "./ui-actions/settings-commands.js"
 import { reportUiError } from "./ui-error.js"
 import { useSpeechStatus } from "./data/use-speech-status.js"
@@ -283,7 +284,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
       : activeStatus.keyState === "saved" && !replace ? <ActionControl action="dictation.configure"><button type="button" className="inner-list-row nav-row nav-row-primary" data-action="replace-dictation-key" onClick={() => setReplace(true)}>
         <Icon name="vault" /><span>API key · Key in Vault</span><small>Replace</small>
       </button></ActionControl> : <form key={`${activeStatus.service}:${activeStatus.vaultKey}`} onSubmit={save}>
-        <label className="work-editor-field"><span>API key</span><input name="apiKey" type="password" autoComplete="off" spellCheck={false} disabled={busy} data-dictation-key /></label>
+        <label className="work-editor-field"><span>API key</span><SecretKeyInput name="apiKey" autoComplete="off" disabled={busy} stripLineBreaks dataAttributes={{ "data-dictation-key": "" }} /></label>
         <div className="dialog-actions"><ActionControl action="dictation.configure"><button type="submit" className="button-inverted" disabled={busy}>Save to Vault</button></ActionControl></div>
       </form> : null}
     {unlockPopup}
@@ -365,7 +366,7 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, vaults, k
       : activeStatus.keyState === "saved" && !replace ? <button type="button" className="inner-list-row nav-row nav-row-primary" data-action="replace-voice-key" onClick={() => setReplace(true)}>
         <Icon name="vault" /><span>API key · Key in Vault</span><small>Replace</small>
       </button> : <form key={`${activeStatus.service}:${activeStatus.vaultKey}`} onSubmit={save}>
-        <label className="work-editor-field"><span>API key</span><input name="apiKey" type="password" autoComplete="off" spellCheck={false} disabled={busy} data-voice-key /></label>
+        <label className="work-editor-field"><span>API key</span><SecretKeyInput name="apiKey" autoComplete="off" disabled={busy} stripLineBreaks dataAttributes={{ "data-voice-key": "" }} /></label>
         <div className="dialog-actions"><button type="submit" className="button-inverted" disabled={busy}>Save to Vault</button></div>
       </form> : null}
     {unlockPopup}

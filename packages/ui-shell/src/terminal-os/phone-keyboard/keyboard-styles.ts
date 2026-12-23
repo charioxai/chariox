@@ -110,6 +110,28 @@ dialog.ds-modal[data-phone-kbd-open="true"] > .ds-modal-inner[data-phone-sheet] 
   color: var(--ink);
   font-weight: 600;
 }
+.phone-inapp-kbd-paste {
+  flex: none;
+  min-width: calc(var(--px) * 68);
+  height: calc(var(--px) * 30);
+  padding: 0 var(--density-pad-inline);
+  border: var(--rule);
+  border-radius: var(--density-radius);
+  background: var(--panel);
+  color: var(--ink);
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(var(--px) * 4);
+  cursor: var(--cursor-pointer);
+}
+.phone-inapp-kbd-paste .icon {
+  width: calc(var(--px) * 14);
+  height: calc(var(--px) * 14);
+  flex: none;
+}
 .phone-inapp-kbd-dismiss {
   flex: none;
   width: calc(var(--px) * 36);

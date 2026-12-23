@@ -8,6 +8,7 @@ import { reportUiError } from "../ui-error.js"
 import { useVaultReveal } from "./vault-reveal.js"
 import { Overlay } from "../overlay.js"
 import { Icon } from "../icon.js"
+import { SecretKeyInput } from "../secret-key-input.js"
 import { VaultUseEdit } from "./vault-use-edit.js"
 
 let vaultInstantFormat: Intl.DateTimeFormat | null = null
@@ -68,7 +69,7 @@ export const VaultEntryDetail = memo(function VaultEntryDetail({ entry, model, k
     {changingUse ? <VaultUseEdit entry={entry} busy={busy} connected={connected} save={changeUse} cancel={() => setChangingUse(false)} /> : null}
     {(entry.vaultKey || entry.ownerCreated) && !entry.paymentCard && !entry.wifiSsid ? <form className="vault-secret-line" data-vault-replace-form onSubmit={event => void replace(event)}>
       <label htmlFor={fieldId}>Saved value</label>
-      <div className="vault-value-field">{editing ? <input ref={field} id={fieldId} className="ui-input" data-vault-replacement type="password" aria-label="Replacement value" autoComplete="new-password" required autoFocus disabled={busy || !connected} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.value = ""; setEditing(false); setNotice(null) } }} /> : <input ref={reveal.field} id={fieldId} className="ui-input" data-vault-saved-value type={reveal.visible ? "text" : "password"} aria-label="Saved value" readOnly autoComplete="off" placeholder="••••••••••••••••" />}</div>
+      <div className="vault-value-field">{editing ? <SecretKeyInput inputRef={field} id={fieldId} ariaLabel="Replacement value" autoComplete="new-password" required autoFocus disabled={busy || !connected} stripLineBreaks={entry.kind === "API key"} dataAttributes={{ "data-vault-replacement": "" }} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.value = ""; setEditing(false); setNotice(null) } }} /> : <input ref={reveal.field} id={fieldId} className="ui-input" data-vault-saved-value type={reveal.visible ? "text" : "password"} aria-label="Saved value" readOnly autoComplete="off" placeholder="••••••••••••••••" />}</div>
       <button type="button" className="window-action vault-reveal" data-vault-reveal aria-label={reveal.visible ? "Hide saved value" : "Show saved value"} aria-pressed={reveal.visible} data-tooltip={reveal.visible ? "Hide" : "Show"} disabled={busy || !connected || editing} onClick={reveal.toggle}><Icon name={reveal.visible ? "eye" : "eye-closed"} /></button>
       <button type="button" className="button-inverted" data-vault-copy aria-label="Copy saved value" disabled={busy || !connected || editing} onClick={reveal.copy}>{reveal.copied ? "Copied" : "Copy"}</button>
       <button type="button" className="button-inverted" data-vault-activity disabled={busy || !connected || editing} onClick={() => setShowingActivity(true)}>Activity</button>

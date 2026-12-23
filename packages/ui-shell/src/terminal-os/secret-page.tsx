@@ -17,6 +17,7 @@ import { InteractionCards } from "./lazy-surfaces.js"
 import type { InteractionActions } from "./interaction-stripes.js"
 import { Overlay } from "./overlay.js"
 import { createPasskeyHub, type PasskeyHub } from "./passkey-hub.js"
+import { SecretKeyInput } from "./secret-key-input.js"
 import { terminalOsStyles } from "./styles.js"
 import { paintLook } from "./theme-paint.js"
 import { reportUiError } from "./ui-error.js"
@@ -140,7 +141,7 @@ const SecretPage = memo(function SecretPage({ navigator, kernelId, interactionId
         if (value) void answer(prompt.approveChoiceId, value)
         value = undefined
       }}>
-        <label className="work-editor-field"><span>Secret</span><input ref={input} className="ui-input" type="password" autoComplete="off" disabled={sending === "sending"} data-autofocus data-secret-input onChange={event => setOverLimit(exceedsVaultSecretLimit(event.currentTarget.value))} /></label>
+        <label className="work-editor-field"><span>Secret</span><SecretKeyInput inputRef={input} autoComplete="off" disabled={sending === "sending"} dataAttributes={{ "data-autofocus": "", "data-secret-input": "" }} onChange={event => setOverLimit(exceedsVaultSecretLimit(event.currentTarget.value))} /></label>
         <p role="status" className="passkey-popup-meta">{sending === "sending" ? "Waiting for the machine…" : ""}</p>
         <div className="dialog-actions">
           <button type="button" className="button-secondary" disabled={sending === "sending" || !confirmed} data-secret-cancel onClick={() => { void answer(prompt.refuseChoiceId) }}>Cancel</button>

@@ -38,6 +38,18 @@ export const buttonStyles = `
 .terminal-os .ui-input, .terminal-os .ui-select, .terminal-os .ui-textarea { width: 100%; min-width: 0; }
 .terminal-os .ui-input.ui-input.ui-input, .terminal-os .ui-select.ui-select, .terminal-os .ui-textarea.ui-textarea { min-height: calc(var(--px) * 28); padding: calc(var(--px) * 4) calc(var(--px) * 8); border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: var(--density-radius); background: var(--paper); color: var(--ink); font: inherit; line-height: 1.43; }
 .terminal-os :is(.ui-input, .ui-textarea)::placeholder { color: var(--muted); }
+.terminal-os .secret-key-field { display: flex; align-items: center; gap: var(--density-pad-block); width: 100%; min-width: 0; }
+.terminal-os .secret-key-field > .secret-key-input { flex: 1 1 0; min-width: 0; font-family: var(--ap-mono); }
+.terminal-os .secret-key-icon-btn { flex: 0 0 auto; width: calc(var(--px) * 28); height: calc(var(--px) * 28); display: inline-grid; place-items: center; padding: 0; border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); cursor: var(--cursor-pointer); }
+.terminal-os .secret-key-icon-btn:hover:not(:disabled) { background: var(--surface-hover); }
+.terminal-os .secret-key-icon-btn:disabled { opacity: .45; cursor: var(--cursor-default); }
+.terminal-os .secret-key-paste { min-width: calc(var(--px) * 76); }
+@media (max-width: 700px) {
+  .terminal-os .secret-key-field { flex-wrap: nowrap; gap: var(--density-pad-block); }
+  .terminal-os .secret-key-field > .secret-key-input { min-height: var(--touch-target); height: var(--touch-target); }
+  .terminal-os .secret-key-icon-btn { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
+  .terminal-os .secret-key-paste.button-secondary.button-secondary { min-height: var(--touch-target); height: var(--touch-target); min-width: calc(var(--px) * 84); padding-inline: var(--density-pad-inline); }
+}
 .terminal-os .ui-input.ui-input.ui-input.ui-input-compact, .terminal-os .ui-select.ui-select.ui-select-compact { min-height: calc(var(--px) * 24); padding: calc(var(--px) * 2) calc(var(--px) * 7); }
 .terminal-os .ui-textarea.ui-textarea { min-height: calc(var(--px) * 68); resize: vertical; }
 .terminal-os :is(.ui-input.ui-input.ui-input, .ui-select.ui-select, .ui-textarea.ui-textarea):focus-visible { outline: calc(var(--px) * 2) solid var(--pane-focus-border); outline-offset: var(--px); }

@@ -43,9 +43,9 @@ export const vaultStyles = `
 .terminal-os .vault-secret-line > [data-vault-copy] { background: var(--action-fill); border: var(--px) solid var(--action-fill); color: var(--action-label); }
 .terminal-os .vault-entry-detail :is(.vault-change-use, [data-vault-activity], [data-vault-replace]) { background: transparent; border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); color: var(--ink); font-weight: 500; }
 .terminal-os .vault-entry-detail :is(.vault-change-use, [data-vault-activity], [data-vault-replace]):hover:not(:disabled) { background: var(--surface-hover); }
-.terminal-os .vault-value-field { flex: 1 1 calc(var(--px) * 144); min-width: 0; height: var(--density-row-compact); display: flex; align-items: center; }
-.terminal-os .vault-value-field input { width: 100%; height: 100%; }
-.terminal-os .vault-value-field input[readonly] { border: var(--rule); background: var(--panel); padding-inline: var(--density-pad-inline); color: var(--ink); }
+.terminal-os .vault-value-field { flex: 1 1 calc(var(--px) * 144); min-width: 0; min-height: var(--density-row-compact); display: flex; align-items: center; }
+.terminal-os .vault-value-field > input { width: 100%; height: var(--density-row-compact); }
+.terminal-os .vault-value-field input[readonly] { border: var(--rule); background: var(--panel); padding-inline: var(--density-pad-inline); color: var(--ink); font-family: var(--ap-mono); }
 .terminal-os .vault-entry-actions { display: flex; gap: var(--density-gap); align-items: center; margin-top: calc(var(--density-gap) * 1.5); }
 .terminal-os .agent-option-choice.vault-danger { color: var(--danger); }
 .terminal-os .workflow-settings .vault-danger { color: var(--danger); height: var(--density-row-compact); min-height: var(--density-row-compact); border-radius: var(--density-radius); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); font-weight: 500 !important; }
@@ -128,7 +128,8 @@ export const vaultStyles = `
   .terminal-os .vault-phone-detail .vault-new-form { grid-template-columns: minmax(0, 1fr); }
   .terminal-os .vault-phone-detail .vault-new-form > * { grid-column: 1; }
   .terminal-os .vault-phone-detail .vault-secret-line { display: flex; flex-wrap: wrap; }
-  .terminal-os .vault-phone-detail .vault-secret-line input { min-width: 0; flex: 1 1 100%; }
+  .terminal-os .vault-phone-detail .vault-secret-line > .vault-value-field { flex: 1 1 100%; min-height: var(--touch-target); }
+  .terminal-os .vault-phone-detail .vault-secret-line > .vault-value-field > input { min-width: 0; flex: 1 1 100%; height: var(--touch-target); }
   .terminal-os .vault-phone-detail :is(input, select, button), .terminal-os .vault-entry, .terminal-os .vault-secret-line > button:not(.vault-reveal), .terminal-os .vault-new-actions > button { min-height: var(--touch-target); height: auto; }
   .terminal-os .vault-secret-line > .vault-reveal { flex: 0 0 var(--touch-target); width: var(--touch-target); height: var(--touch-target); }
 }

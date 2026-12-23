@@ -251,6 +251,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     repeatCount: number
   } | null>(null)
   const dismissedOnDownRef = useRef<boolean>(false)
+  const pastedOnDownRef = useRef<boolean>(false)
   const lastShiftTapRef = useRef<number>(0)
   const hardwareHiddenRef = useRef<boolean>(false)
   const visibleRef = useRef<boolean>(false)
@@ -813,6 +814,41 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     if (shift === "once") setShift("off")
   }, [shift])
 
+  const pasteFromClipboard = useCallback(async () => {
+    const target = activeTargetRef.current
+    if (!target || !isTargetConnected(target)) return
+    const clipboard = rootRef.current?.ownerDocument?.defaultView?.navigator?.clipboard ?? globalThis.navigator?.clipboard
+    if (!clipboard?.readText) return
+    let raw: string
+    try {
+      raw = await clipboard.readText()
+    } catch {
+      return
+    }
+    if (!raw) return
+    const current = activeTargetRef.current
+    if (!current || !isTargetConnected(current)) return
+    setUndoState(null)
+    wordTapsRef.current = []
+    if (current.kind === "field") {
+      const field = current.field
+      const isSingleLine = field.tagName.toLowerCase() === "input"
+      const text = isSingleLine ? raw.replace(/[\r\n]+/g, "") : raw
+      if (!text) return
+      const { start, end } = getCaretRange(field)
+      const cur = field.value
+      const maxLen = field.maxLength
+      const available = maxLen > 0 ? Math.max(0, maxLen - (cur.length - (end - start))) : text.length
+      const inserted = text.slice(0, available)
+      if (!inserted) return
+      const nextValue = cur.slice(0, start) + inserted + cur.slice(end)
+      setFieldValueSync(field, nextValue, start + inserted.length, "insertFromPaste", inserted)
+      refreshSuggestions(current, lang)
+    } else {
+      current.target.sendText(raw)
+    }
+  }, [lang, refreshSuggestions])
+
   const executeKeyAction = useCallback((key: KeySpec) => {
     const target = activeTargetRef.current
     switch (key.action) {
@@ -1142,6 +1178,32 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
             </button>
           ))}
         </div>
+        <button
+          type="button"
+          className="phone-inapp-kbd-paste"
+          data-action="kbd-paste"
+          aria-label="Paste from clipboard"
+          tabIndex={visible ? undefined : -1}
+          onPointerDown={event => {
+            event.preventDefault()
+            if (event.pointerType === "touch") {
+              pastedOnDownRef.current = true
+              void pasteFromClipboard()
+            } else {
+              pastedOnDownRef.current = false
+            }
+          }}
+          onClick={() => {
+            if (pastedOnDownRef.current) {
+              pastedOnDownRef.current = false
+              return
+            }
+            void pasteFromClipboard()
+          }}
+        >
+          <Icon name="paste" />
+          <span>Paste</span>
+        </button>
         <button
           type="button"
           className="phone-inapp-kbd-dismiss"
