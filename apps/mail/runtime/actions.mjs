@@ -1361,10 +1361,12 @@ export class MailActions {
     const restoredDrafts = this.db.restoreDiscardedDrafts(undoToken);
     for (const draftId of restoredDrafts) this.recordChange('draft_saved', { draftId });
     const ops = this.db.listPendingOpsByUndoToken(undoToken);
-    if (!ops.length) {
-      return restoredDrafts.length > 0 ? { undone: true, restoredDrafts } : { undone: false, reason: 'not_found' };
-    }
+    if (!restoredDrafts.length) return ops.length ? this.#undoOps(ops, undoToken) : { undone: false, reason: 'not_found' };
+    // The drafts are back, whatever became of the messages: the answer says both.
+    return { ...(ops.length ? this.#undoOps(ops, undoToken) : { undone: true }), restoredDrafts };
+  }
 
+  #undoOps(ops, undoToken) {
     let undoneCount = 0;
     let deferred = false;
     for (const snap of ops) {

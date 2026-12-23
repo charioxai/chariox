@@ -1043,7 +1043,7 @@ async function openConversation(msg) {
       msgs.push(...(res.messages ?? []));
     }
     if (msgs.length === 0) return;
-    const unreadIds = msgs.filter((m) => m.unread).map((m) => m.id);
+    const openedIds = msgs.map((m) => m.id);
     for (const m of msgs) m.unread = false;
 
     // Sort oldest -> newest so conversation reads chronologically and newest is selected by default.
@@ -1077,8 +1077,9 @@ async function openConversation(msg) {
     reader.resetOverrides();
     setMobilePane('reader');
     renderAll();
-    for (let i = 0; i < unreadIds.length; i += 200) {
-      await callBackend('mail_flag', { messageIds: unreadIds.slice(i, i + 200), read: true });
+    // Also the ones already read elsewhere: this is what clears their notifications.
+    for (let i = 0; i < openedIds.length; i += 200) {
+      await callBackend('mail_flag', { messageIds: openedIds.slice(i, i + 200), read: true });
     }
     void refreshMessages();
     setStatus('');

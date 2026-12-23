@@ -313,7 +313,7 @@ All actions follow `docs/APPS_V2_CONTRACTS.md` §8 and §9 (and `chariox-app-pac
 | `mail_delete_permanent` | asks first | `{ messageIds }` | `{ deleted }` | Separate gated action for permanent expunge (`confirmationView: "mail_delete_permanent_preview"`). Prompts via `app_view_confirmation` by default; preserves live `/sudo` owner consent. |
 | `mail_unsubscribe` | asks first | `{ messageId }` | `{ unsubscribed, method, status }` | Uses RFC 8058 one-click POST or link fallback. Prompts via `app_view_confirmation` by default. |
 | `mail_setup_discover` | `read` | `{ email }` | `{ provider, imap, smtp, authRoute }` | ISPDB + HTTPS autoconfig + Exchange POX + DNS SRV discovery |
-| `mail_undo` | `write` | `{ undoToken }` | `{ undone, kind }` | Reverses a recoverable `mail_move`, `mail_flag`, `mail_label`, `mail_archive`, `mail_delete`, or `mail_draft` |
+| `mail_undo` | `write` | `{ undoToken }` | `{ undone, kind, restoredDrafts? }` | Reverses a recoverable `mail_move`, `mail_flag`, `mail_label`, `mail_archive`, `mail_delete`, or `mail_draft` |
 | `mail_account_register` | asks first | `{ id, email, vaultAccountLabel, imap, smtp, ... }` | `{ account }` | Registers or updates an account profile pointing to an owner-bound Vault label (`confirmationView: "mail_account_register_preview"`) |
 | `mail_account_remove` | asks first | `{ accountId }` | `{ removed }` | Removes an account and local cache (`confirmationView: "mail_account_remove_preview"`) |
 | `mail_outbox_reconcile` | asks first | `{ resolveOutboxId?, resolution? }` | `{ reconciled }` | Reconciles interrupted/rebound outbox rows (`confirmationView: "mail_outbox_reconcile_preview"`) |

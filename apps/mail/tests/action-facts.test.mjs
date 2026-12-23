@@ -88,12 +88,23 @@ test('one undo brings back the message and the draft of one mail_delete, and onl
   db.upsertFolder({ accountId: 'acc', path: 'Trash', specialUse: 'trash', uidValidity: '1', uidNext: 1 });
   const { moved, discardedDrafts, undoToken } = await run('mail_delete', { messageIds: ['msg', 'draft-own'] });
   assert.deepEqual([moved, discardedDrafts, db.getMessageById('msg').folder], [1, 1, 'Trash']);
-  assert.equal((await run('mail_undo', { undoToken })).undone, true);
+  assert.deepEqual(await run('mail_undo', { undoToken }), { undone: true, restoredDrafts: ['draft-own'] });
   assert.equal(db.getMessageById('msg').folder, 'INBOX');
   assert.equal(db.getDraft('draft-own').textBody, 'Long letter');
   await run('mail_undo', { undoToken: 'draft:draft-own' });
   assert.equal((await run('mail_undo', { undoToken })).undone, false);
   assert.equal(db.getDraft('draft-own'), null);
+});
+
+test('an undo that brings back the draft but not the message says both', async (t) => {
+  const { db, run } = mailbox(t);
+  const trash = db.upsertFolder({ accountId: 'acc', path: 'Trash', specialUse: 'trash', uidValidity: '1', uidNext: 1 });
+  const { undoToken } = await run('mail_delete', { messageIds: ['msg', 'draft-own'] });
+  // The server moved the message but named no new place for it, so Mail cannot find it again.
+  db.db.prepare("UPDATE pending_ops SET status = 'done' WHERE undo_token = ?").run(undoToken);
+  assert.deepEqual(await run('mail_undo', { undoToken }), { undone: false, reason: 'UNDO_UID_UNAVAILABLE', restoredDrafts: ['draft-own'] });
+  assert.equal(db.getMessageById('msg').folderId, trash.id);
+  assert.equal(db.getDraft('draft-own').textBody, 'Long letter');
 });
 
 test('a discarded draft goes for good after 30 days, and at once with its account', async (t) => {
