@@ -32,6 +32,8 @@ export interface AppChromeBridgeCallbacks {
   readonly onSetFooter: (footer: AppFooterState) => void
   readonly onSetAgentPane: (config: AppAgentPaneConfig) => void
   readonly onDictation?: (action: AppDictationAction) => void | Promise<void>
+  /** A Chariox-signed App's link, opened at once; any other App's link stays an offer the machine asks about. */
+  readonly onOpenLink?: (input: unknown) => Promise<unknown>
   readonly onPrepareReady?: (input: unknown) => void | Promise<void>
   readonly onHandoffApplied?: (input: unknown) => void | Promise<void>
   readonly onDraftConflict?: (input: unknown) => void | Promise<void>
@@ -178,6 +180,7 @@ export function createAppChromeBridge(callbacks: AppChromeBridgeCallbacks): AppC
       await callbacks.onDictation(raw)
       return { ok: true }
     }
+    if (method === "host.open_link" && callbacks.onOpenLink) return callbacks.onOpenLink(input)
     if (method === "chariox.view.prepareReady") {
       await callbacks.onPrepareReady?.(input)
       return { ok: true }

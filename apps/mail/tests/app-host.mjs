@@ -34,7 +34,7 @@ export async function startPackedMail(message = {}, { accounts, identitiesByAcco
   );
   const ofScreen = createRequire(join(screen, 'package.json'));
   const bridge = await ofScreen('esbuild').build({
-    stdin: { resolveDir: join(screen, 'src/terminal-os/programs'), contents: "export { createAppChromeBridge } from './app-view-chrome-bridge.ts'" },
+    stdin: { resolveDir: join(screen, 'src/terminal-os/programs'), contents: "export { createAppChromeBridge } from './app-view-chrome-bridge.ts'; export { openAppLink } from './app-view-link.ts'" },
     bundle: true, format: 'esm', write: false, logLevel: 'error',
     plugins: [{
       name: 'sources',

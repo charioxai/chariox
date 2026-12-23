@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // An installed App's view, in a window of its own: the kernel's signed view, verified here and mounted in the trusted static host,
 // flanked by Chariox-owned chrome (declarative footer, isolated Agent Pane, and terminal recovery actions) strictly outside the opaque iframe.
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { heldViewLink, type ClientStorage, type DictationRecorder, type KernelId, type Navigator, type RoomInteraction } from "@chariox/terminal-domain"
 import type { ShellState, WindowTab } from "@chariox/terminal-os-model"
 
@@ -54,12 +54,14 @@ import { emptyAppFooter, type AppFooterActionEvent, type AppFooterState } from "
 import { AppViewFooter } from "./app-view-footer-view.js"
 import { formatRecoveryExport, type AppViewHandoffPhase, type AppViewRecoveryState } from "./app-view-handoff.js"
 import { startAppViewSession, type AppViewFailure, type AppViewSession } from "./app-view-session.js"
+import { openAppLink } from "./app-view-link.js"
 import { ActionControl } from "../action-control.js"
 import { InstalledAppIcon } from "../dock.js"
 import { useScreenBlanked, useScreenLocked } from "../screen-lock-context.js"
 import { useCompact } from "../use-compact.js"
 import { useDictation } from "../use-dictation.js"
 import { reportUiError } from "../ui-error.js"
+import { KioskLinkContext } from "../shell-link.js"
 import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { appViewStyles } from "./app-view-styles.js"
 
@@ -204,6 +206,8 @@ export const AppViewWindow = memo(function AppViewWindow({
   onPushToAppRef.current = onPushToApp
   const onOpenDictationSettingsRef = useRef(onOpenDictationSettings)
   onOpenDictationSettingsRef.current = onOpenDictationSettings
+  const kioskLinkRef = useRef<((href: string) => Promise<boolean>) | null>(null)
+  kioskLinkRef.current = useContext(KioskLinkContext)
   const dictationActionRef = useRef<(action: AppDictationAction) => void>(() => {})
 
   const dispatchTrustedDictation = (payload: Parameters<AppChromeBridge["dispatchDictation"]>[0]) => {
@@ -404,6 +408,7 @@ export const AppViewWindow = memo(function AppViewWindow({
           onDictation: (action: AppDictationAction) => {
             if (isActive()) dictationActionRef.current(action)
           },
+          onOpenLink: (input: unknown) => openAppLink(input, slotContainer(0).ownerDocument, kioskLinkRef.current),
         } : {}),
         onPrepareReady: input => {
           if (isActive()) sessionRef.current?.completePrepare(input)
