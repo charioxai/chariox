@@ -2233,6 +2233,9 @@ export class BrowserMirror2Renderer {
       pressed = hit ? { el: hit.el, box: hit.el.getBoundingClientRect(), interactive: interactiveOf(hit.el) } : null
       const wantsDrag = hit && (e.pointerType === 'touch' ? touchDrags(hit.el) : forwardsDrag(doc, hit.el, e.clientX, e.clientY))
       nativePress = wantsDrag ? pageDragPoint(doc, this.frame, e.clientX, e.clientY) : null
+      // Row 1448: the button is down and a click may follow. The kernel's page gets the pointer's place now, as an ordinary
+      // hover, so the place is looked up and the page's hover is drawn before the release. Nothing is pressed here.
+      if (hit && !nativePress && e.pointerType === 'mouse') this.enqueue({ kind: 'move', node_id: hit.id, ...offset(hit.el, e) })
       if (nativePress) {
         e.preventDefault()
         this.arrestLocalScroll()
@@ -2388,7 +2391,10 @@ export class BrowserMirror2Renderer {
       const at = offset(hit.el, event as MouseEvent, box)
       const checkedEchoIds = this.applyCheckedEcho(hit.el, true, directToggle)
       this.focusLabeledControl(hit.el)
-      clearMousePress(); this.pointerFocus = null; this.pressed = [(event as MouseEvent).clientX, (event as MouseEvent).clientY]; this.handoffScrollToKernel(); this.enqueue({ kind: 'click', node_id: hit.id, ...at }, undefined, undefined, undefined, undefined, checkedEchoIds)
+      clearMousePress(); this.pointerFocus = null; this.pressed = [(event as MouseEvent).clientX, (event as MouseEvent).clientY]; this.handoffScrollToKernel()
+      // A hover that has not left yet would only hold up the click, which names the place itself.
+      if (this.queue.length) this.queue = this.queue.filter(entry => !pointerOnly(entry.action))
+      this.enqueue({ kind: 'click', node_id: hit.id, ...at }, undefined, undefined, undefined, undefined, checkedEchoIds)
     })
     // Protocol 492: focus transitions and committed control state, not inferred from clicks or keys.
     on('focusin', event => {
