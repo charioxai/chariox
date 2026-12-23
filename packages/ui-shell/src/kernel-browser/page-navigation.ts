@@ -385,7 +385,7 @@ export class BrowserNavigationTransition {
  }
  // Over the previous page or a loading screen, text without its pictures is news. Over a picture of the page itself it is a step
  // back: that picture stays until the copy has the images and fonts it shows (nih.gov, 2026-12-23: its large photo went for 3 s).
- private get progressive():boolean{return !this.showing&&!this.showingHistory}
+ private get progressive():boolean{return !this.showingHistory&&!(this.showing&&this.presented?.documentId===this.documentId)}
  // Why a settled page is still on the preview, once per change; public enum tokens only.
  private block(reason:string):void{if(reason!==this.blocked){this.blocked=reason;this.options.diagnostic('handover_block',reason)}}
  private async consider(packet=false):Promise<void>{
