@@ -6,7 +6,7 @@ use crate::app::{
 use crate::error::DaemonError;
 use crate::provider::ProviderRunOperationLanes;
 use crate::runtime::state::KernelRuntimeState;
-use crate::session::{PromptCompletion, PromptQueueItem};
+use crate::session::{PromptCompletion, PromptQueueItem, PromptWriter};
 
 #[derive(Clone)]
 pub(crate) struct AgentPromptCommandService {
@@ -75,6 +75,17 @@ impl AgentPromptCommandService {
         !self.from_an_agent && self.state.is_the_phone_owners_client(attachment_id)
     }
 
+    /// `None`: an agent of the owner.
+    fn writer(&self, attachment_id: &str) -> Option<PromptWriter> {
+        if self.is_the_persons_word(attachment_id) {
+            Some(PromptWriter::Person)
+        } else {
+            self.state
+                .is_a_guests_client(attachment_id)
+                .then_some(PromptWriter::Guest)
+        }
+    }
+
     pub(crate) fn with_external_authority(
         &self,
         grant_id: String,
@@ -104,8 +115,14 @@ impl AgentPromptCommandService {
         &self,
         mut prepared: KernelPreparedPromptSubmission,
     ) -> Result<KernelPromptSubmission, DaemonError> {
-        if !self.is_the_persons_word(prepared.prompt.source_attachment_id()) {
+        let writer = self.writer(prepared.prompt.source_attachment_id());
+        if writer != Some(PromptWriter::Person) {
             prepared.prompt.mark_not_the_persons();
+        }
+        if writer == Some(PromptWriter::Guest) {
+            prepared
+                .prompt
+                .mark_written_by(PromptWriter::Guest, crate::session::unix_epoch_ms());
         }
         let session_id = prepared.session_id.clone();
         let target_agent_id = prepared.prompt.target_agent_id().to_string();
@@ -194,9 +211,9 @@ impl AgentPromptCommandService {
         attachment_id: &str,
         prompt_id: &str,
     ) -> Result<KernelQueuedPromptSteer, DaemonError> {
-        let joined = self
+        let wrote = self
             .state
-            .note_the_person_joins(session_id, target_agent_id, Err(prompt_id));
+            .note_someone_writes(session_id, target_agent_id, Err(prompt_id));
         let steered = self
             .state
             .steer_queued_prompt_with_external_authority(
@@ -212,7 +229,7 @@ impl AgentPromptCommandService {
             .is_err_and(|error| !error.steer_may_have_arrived())
         {
             self.state
-                .note_the_person_did_not_join(session_id, target_agent_id, joined);
+                .note_it_did_not_arrive(session_id, target_agent_id, wrote);
         }
         steered
     }
@@ -222,29 +239,24 @@ impl AgentPromptCommandService {
         request: &crate::local::SteerActivePromptRequest,
     ) -> Result<Option<(String, PromptQueueItem)>, DaemonError> {
         // Before the delivery: the agent may act on the words before the provider confirms them.
-        let joined = self
-            .is_the_persons_word(&request.attachment_id)
-            .then(|| {
-                self.state.note_the_person_joins(
-                    &request.session_id,
-                    &request.target_agent_id,
-                    Ok(request
-                        .require_exact_turn
-                        .then_some(request.expected_active_prompt_id.as_str())),
-                )
-            })
-            .flatten();
+        let turn = request
+            .require_exact_turn
+            .then_some(request.expected_active_prompt_id.as_str());
+        let wrote = self.writer(&request.attachment_id).and_then(|writer| {
+            self.state.note_someone_writes(
+                &request.session_id,
+                &request.target_agent_id,
+                Ok((writer, turn)),
+            )
+        });
         let steered = self
             .state
             .with_external_command_authority(self.request_authority())
             .steer_active_prompt(request)
             .await;
         if !may_have_reached_the_turn(&steered) {
-            self.state.note_the_person_did_not_join(
-                &request.session_id,
-                &request.target_agent_id,
-                joined,
-            );
+            self.state
+                .note_it_did_not_arrive(&request.session_id, &request.target_agent_id, wrote);
         }
         steered
     }
@@ -272,7 +284,7 @@ impl AgentPromptCommandService {
         // Before the edit: these words must not start a turn as the person's in between.
         if !self.is_the_persons_word(attachment_id) {
             self.state
-                .note_another_edits(session_id, target_agent_id, prompt_id);
+                .note_another_edits(session_id, target_agent_id, prompt_id, attachment_id);
         }
         self.state
             .update_queued_prompt(

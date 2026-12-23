@@ -86,28 +86,51 @@ impl CallTexts {
 impl KernelRuntimeState {
     /// When the person last wrote to this agent in the turn it works on now: the message that began it, or one sent
     /// into it. `None`: another agent's message, an event, a schedule, a text message, a workflow or one of the
-    /// kernel's own follow-ups began the turn, and the person has not joined it.
+    /// kernel's own follow-ups began the turn, and the person has not joined it; or a guest wrote in it too.
     pub(crate) fn person_asked_at(
         &self,
         session: &crate::session::RuntimeSession,
         agent_id: &str,
     ) -> Option<u64> {
+        if self.a_guest_wrote_in_the_turn(session, agent_id) {
+            return None;
+        }
         self.owned
             .prompt_state_owner
             .active_prompt_for_agent(session, agent_id)
             .and_then(|prompt| prompt.person_asked_at_ms())
     }
 
-    /// The person writes into the agent's running turn: `Ok` names that turn (`None`: whichever runs), `Err` a
-    /// waiting message sent into it, which counts only when it is the person's.
-    pub(crate) fn note_the_person_joins(
+    /// Decision 221: a turn that a guest of the Room, or an agent of theirs, began or wrote in gets no words of a
+    /// call, also when the person wrote in it: what the agent answers there is for the guest too.
+    pub(crate) fn a_guest_wrote_in_the_turn(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+    ) -> bool {
+        self.owned
+            .prompt_state_owner
+            .active_prompt_for_agent(session, agent_id)
+            .is_some_and(|prompt| {
+                prompt.a_guest_wrote()
+                    || self
+                        .owned
+                        .prompt_source_attribution(&prompt)
+                        .1
+                        .is_some_and(|user| !self.acts_for_kernel_owner(&user))
+            })
+    }
+
+    /// The person or a guest writes into the agent's running turn: `Ok` says who, and names that turn (`None`:
+    /// whichever runs), `Err` a waiting message sent into it, which counts for whoever wrote it.
+    pub(crate) fn note_someone_writes(
         &self,
         session_id: &str,
         agent_id: &str,
-        turn_or_waiting: Result<Option<&str>, &str>,
-    ) -> Option<crate::runtime::prompt_state::PersonJoined> {
+        turn_or_waiting: Result<(crate::session::PromptWriter, Option<&str>), &str>,
+    ) -> Option<crate::runtime::prompt_state::WroteInTurn> {
         let session = self.owned.session_store.get_session(session_id).ok()?;
-        self.owned.prompt_state_owner.mark_person_joins_turn(
+        self.owned.prompt_state_owner.mark_turn_written_by(
             &session,
             agent_id,
             turn_or_waiting,
@@ -115,19 +138,19 @@ impl KernelRuntimeState {
         )
     }
 
-    /// Their message did not arrive in that turn: it opens nothing there.
-    pub(crate) fn note_the_person_did_not_join(
+    /// Their message did not arrive in that turn: it changes nothing there.
+    pub(crate) fn note_it_did_not_arrive(
         &self,
         session_id: &str,
         agent_id: &str,
-        joined: Option<crate::runtime::prompt_state::PersonJoined>,
+        wrote: Option<crate::runtime::prompt_state::WroteInTurn>,
     ) {
-        if let (Some(joined), Ok(session)) =
-            (joined, self.owned.session_store.get_session(session_id))
+        if let (Some(wrote), Ok(session)) =
+            (wrote, self.owned.session_store.get_session(session_id))
         {
             self.owned
                 .prompt_state_owner
-                .take_back_person_joined(&session, agent_id, &joined);
+                .take_back_written_by(&session, agent_id, &wrote);
         }
     }
 
@@ -139,12 +162,29 @@ impl KernelRuntimeState {
             .is_ok_and(|client| self.acts_for_kernel_owner(client.owner_user_id()))
     }
 
+    /// Whether a guest of a Room, or an agent of theirs, writes through this client.
+    pub(crate) fn is_a_guests_client(&self, attachment_id: &str) -> bool {
+        self.owned
+            .attachment_store
+            .get_attachment(attachment_id)
+            .is_ok_and(|client| !self.acts_for_kernel_owner(client.owner_user_id()))
+    }
+
     /// Someone other than the person changes a waiting message: it is no longer the person's own.
-    pub(crate) fn note_another_edits(&self, session_id: &str, agent_id: &str, prompt_id: &str) {
+    pub(crate) fn note_another_edits(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        attachment_id: &str,
+    ) {
+        let guest_at_ms = self
+            .is_a_guests_client(attachment_id)
+            .then(crate::session::unix_epoch_ms);
         if let Ok(session) = self.owned.session_store.get_session(session_id) {
             self.owned
                 .prompt_state_owner
-                .mark_queued_prompt_edited_by_another(&session, agent_id, prompt_id);
+                .mark_queued_prompt_edited_by_another(&session, agent_id, prompt_id, guest_at_ms);
         }
     }
 
