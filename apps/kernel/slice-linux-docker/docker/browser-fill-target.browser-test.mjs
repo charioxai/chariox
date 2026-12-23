@@ -82,6 +82,22 @@ async function setup(dpr, run) {
   }
 }
 for(const dpr of [1,2]) {
+ test(`row 1524 DPR${dpr}: the owner's video runs beside a filled field that stays masked for the agent`,()=>setup(dpr,async({browser,connection,sessionId,targetId,documentId,policy,evaluate,fill,capture})=>{
+  await evaluate(`(()=>{const c=document.createElement('canvas');c.width=320;c.height=180;const p=c.getContext('2d');let n=0;setInterval(()=>{p.fillStyle='hsl('+(n+=11)%360+' 90% 50%)';p.fillRect(0,0,320,180)},33);
+   const v=document.createElement('video');v.muted=true;v.style='position:absolute;left:80px;top:500px;width:320px;height:180px';v.srcObject=c.captureStream(30);document.body.append(v);return v.play()})()`);
+  await fill('#plain');
+  const {RegionScreencast,screencastProtected}=await import('./kernel-browser-screencast-region.mjs'),tab={tab_id:'t',target_id:targetId,document_id:documentId};
+  const pictures=async audience=>{
+   const viewed={...policy,...audience},source=new RegionScreencast({connection,sessionId,tab,width:1280,height:800,policy:viewed,allowed:p=>!screencastProtected({browser},tab,p)});let seen=0;
+   source.subscribe(()=>{seen++;});
+   try{await source.start();const from=performance.now();await new Promise(resolve=>setTimeout(resolve,2000));return seen/(performance.now()-from)*1000;}finally{await source.close();}
+  };
+  const owner=await pictures({display_masked:false});assert(owner>=15,`${owner.toFixed(1)} pictures a second for the owner`);
+  await assert.rejects(pictures({display_masked:true}),/policy fenced/,'a guest gets none of this page');
+  // What an agent is given of the same page at the same time: the filled field is covered, the rest is there.
+  const frame=await capture('row-1524'),at=(x,y)=>{const i=(y*dpr*frame.width+x*dpr)*4;return [...frame.pixels.subarray(i,i+3)];};
+  assert.notDeepEqual(at(290,100),[255,0,255],'the filled field is covered');assert.deepEqual(at(290,170),[0,255,255],'the field beside it is not');
+ }));
  test(`MP-08/MP-11 DPR${dpr}: ordinary fields matching a Vault value stay visible`,()=>setup(dpr,async({fill,evaluate,collect,capture})=>{
    await fill('#password');
    await evaluate("document.querySelector('#plain').value='MP11-disposable-fill-value'");
