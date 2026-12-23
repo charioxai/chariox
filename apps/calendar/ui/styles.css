@@ -42,6 +42,11 @@ textarea {
   border-radius: var(--chariox-button-curve);
   min-width: 0;
 }
+input::placeholder,
+textarea::placeholder {
+  color: var(--chariox-muted);
+  opacity: 1;
+}
 button,
 select {
   cursor: pointer;
