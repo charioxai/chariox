@@ -1470,14 +1470,18 @@ impl KernelRuntimeState {
         }
     }
 
-    /// While an answer runs, a call that may be the same one listed again gets no card. After an answer that failed
-    /// the modem is read once more, so that call is never lost.
-    async fn or_read_calls_again<T>(
+    /// While an answer runs, a call that may be the same one listed again gets no card. Once the answer is over the
+    /// modem is read again if it failed or such a call was held back, so that call is never lost.
+    pub(super) async fn or_read_calls_again<T>(
         &self,
         answered: Result<T, DaemonError>,
     ) -> Result<T, DaemonError> {
         if answered.is_err() {
             self.reconcile_calls(ModemSignal::Calls).await;
+        } else if self.owned.calls.has_held_back() {
+            // The answered call does not wait for this.
+            let state = self.clone();
+            tokio::spawn(async move { state.reconcile_calls(ModemSignal::Calls).await });
         }
         answered
     }
@@ -1717,6 +1721,9 @@ impl KernelRuntimeState {
                     };
                     log_card_closed(&call_id, reason);
                     state.publish_calls(vec![call]).await;
+                    if state.owned.calls.has_held_back() {
+                        state.reconcile_calls(ModemSignal::Calls).await;
+                    }
                 }
                 Err(error) => {
                     let declined_first = matches!(&error, DaemonError::RelayTransport { code, .. }
@@ -1860,8 +1867,8 @@ impl KernelRuntimeState {
                         }
                     }
                 }
-                if !failed.is_empty() {
-                    // The modem may have listed the call again while the agent's answer ran.
+                if !failed.is_empty() || calls.has_held_back() {
+                    // The modem may have listed the call again, or another caller rang, while the agent's answer ran.
                     if let Ok(mut again) = calls.reconcile(minute_of_day_now()).await {
                         changed.append(&mut again);
                     }

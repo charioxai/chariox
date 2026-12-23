@@ -526,11 +526,12 @@ impl KernelRuntimeState {
         let actor = CallActor::Agent {
             agent_id: agent.agent_id.clone(),
         };
-        let (call, _) = self
+        let answered = self
             .owned
             .calls
             .answer_by_agent(&call_id, binding, actor)
-            .await?;
+            .await;
+        let (call, _) = self.or_read_calls_again(answered).await?;
         self.publish_calls(vec![call.clone()]).await;
         Ok(serde_json::json!({ "event": "answered", "call": call }))
     }

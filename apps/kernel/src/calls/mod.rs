@@ -203,6 +203,9 @@ struct CallServiceState {
     modem_ended: BTreeSet<(String, String)>,
     /// Modem calls this kernel tracked and ended. Their ModemManager object is deleted once it reports them ended.
     kernel_ended: BTreeSet<(String, String)>,
+    /// New modem calls that got no card because an answer ran and they might be its call listed again. Looked at once
+    /// more when the answer is over.
+    held_back: BTreeMap<(String, String), ModemCall>,
 }
 
 /// Coordinates person-owned [`CallPolicy`], [`ModemBackend`], and [`CallAudioBridge`].
@@ -541,6 +544,7 @@ impl CallService {
                 calls: BTreeMap::new(),
                 modem_ended: BTreeSet::new(),
                 kernel_ended: BTreeSet::new(),
+                held_back: BTreeMap::new(),
             }),
             changes: Default::default(),
             voice_kit: Arc::new(agent_call::NoCallVoice),

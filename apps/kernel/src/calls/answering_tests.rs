@@ -124,6 +124,36 @@ async fn the_call_listed_again_gets_no_card_of_its_own_while_the_answer_runs() {
 }
 
 #[tokio::test]
+async fn the_same_caller_giving_up_during_a_refused_answer_is_not_listed_twice() {
+    let phone = Phone::new("answer-again-gave-up").await;
+    let (ringing, _) = phone.ring(CALLER).await;
+    // Two entries of one number: neither is taken, both are held back, and both end.
+    phone
+        .modem
+        .refuse_accepts([listed_again_as(&[CALLER, CALLER])]);
+
+    let (answered, ()) = tokio::join!(phone.answer(&ringing), async {
+        while phone.modem.accept_history().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(phone.read().await.is_empty());
+        assert!(phone.service.has_held_back());
+        for held in phone.modem.list_call_ids("0").await.unwrap() {
+            if phone.state_of(&held) == ModemCallState::RingingIn {
+                phone.modem.remote_hangup("0", &held).unwrap();
+            }
+        }
+    });
+
+    answered.unwrap_err();
+    let ended = phone.read().await;
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(ended[0].call_id, ringing.call_id);
+    assert!(!phone.service.has_held_back());
+    assert!(phone.service.open_calls().is_empty());
+}
+
+#[tokio::test]
 async fn a_refused_answer_never_takes_another_callers_call() {
     let phone = Phone::new("answer-again-other").await;
     let (ringing, first) = phone.ring(CALLER).await;

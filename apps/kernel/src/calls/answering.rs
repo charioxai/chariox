@@ -11,7 +11,7 @@ use crate::error::DaemonError;
 use super::book::TrackedCall;
 use super::bridge::{BridgeHandle, CallAudioUse};
 use super::modem::{ModemCall, ModemCallState};
-use super::{refuse, CallService};
+use super::{refuse, CallService, CallServiceState};
 
 /// How long an answer the modem refused looks for the call that still rings.
 const LOOK_FOR: Duration = Duration::from_secs(2);
@@ -102,6 +102,46 @@ impl TrackedCall {
     }
 }
 
+impl CallServiceState {
+    /// The calls held back during an answer that have ended since. Those that still ring are only let go: they are
+    /// new calls now. Nothing is let go while an answer runs.
+    pub(super) fn take_held_back_and_over(&mut self, modem_calls: &[ModemCall]) -> Vec<ModemCall> {
+        if self
+            .calls
+            .values()
+            .any(|tracked| matches!(tracked.answer, AnswerStep::Running { .. }))
+        {
+            return Vec::new();
+        }
+        let is = |call: &ModemCall, held: &ModemCall| {
+            call.modem_id == held.modem_id && call.id == held.id
+        };
+        std::mem::take(&mut self.held_back)
+            .into_values()
+            .filter(|held| {
+                !modem_calls
+                    .iter()
+                    .any(|call| is(call, held) && call.state != ModemCallState::Terminated)
+            })
+            .collect()
+    }
+
+    /// The answer of `call_id` failed. A held-back call of the same number that ended meanwhile was most likely this
+    /// call listed again, so it is not reported as a second one. If it still rings, the next look at the modem finds it.
+    pub(super) fn let_go_of_the_same_caller(&mut self, call_id: &str) {
+        let Some(tracked) = self
+            .calls
+            .get(call_id)
+            .filter(|tracked| matches!(tracked.answer, AnswerStep::Running { .. }))
+        else {
+            return;
+        };
+        let number = tracked.snapshot.number.clone();
+        self.held_back
+            .retain(|_, held| Some(held.number.trim()) != number.as_deref());
+    }
+}
+
 /// A modem that did not reply at all may still act on the first try: it gets no second one.
 fn is_refusal(error: &DaemonError) -> bool {
     !matches!(error, DaemonError::RelayTransport { code, .. } if matches!(
@@ -111,6 +151,11 @@ fn is_refusal(error: &DaemonError) -> bool {
 }
 
 impl CallService {
+    /// Whether a call got no card because an answer ran. Then the modem has to be read again once that answer is over.
+    pub(crate) fn has_held_back(&self) -> bool {
+        !self.lock().held_back.is_empty()
+    }
+
     /// Answers a call taken with `begin_answer`. `tracked` follows the call when ModemManager lists it again.
     pub(super) async fn answer_ringing(
         &self,
@@ -241,6 +286,9 @@ impl CallService {
         };
         let old = open.follow(&call.id);
         state.kernel_ended.insert(old);
+        state
+            .held_back
+            .remove(&(call.modem_id.clone(), call.id.clone()));
         Look::Ringing(call.id.clone())
     }
 

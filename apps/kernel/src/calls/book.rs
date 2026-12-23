@@ -145,6 +145,7 @@ impl CallService {
         // ModemManager numbers its calls from 0 again when it restarts: a remembered id may be a new call now.
         service.modem_ended.clear();
         service.kernel_ended.clear();
+        service.held_back.clear();
         state
     }
 
@@ -263,6 +264,7 @@ impl CallService {
                 let tracked = state.calls.get_mut(&call_id).expect("listed key");
                 if let Some(again) = again {
                     let old = tracked.follow(&again.id);
+                    tracked.answer = AnswerStep::None;
                     state.kernel_ended.insert(old);
                     continue;
                 }
@@ -310,6 +312,25 @@ impl CallService {
                     changed.push(tracked.snapshot.clone());
                 }
             }
+            for call in state.take_held_back_and_over(&modem_calls) {
+                // It rang and ended while another call was being answered: nobody saw it.
+                let mut snapshot = new_snapshot(&call, CallDirection::Incoming, now_ms);
+                end(&mut snapshot, CallEndReason::Missed, None, now_ms);
+                changed.push(snapshot.clone());
+                state.calls.insert(
+                    snapshot.call_id.clone(),
+                    TrackedCall {
+                        modem_id: call.modem_id,
+                        modem_call_id: call.id,
+                        snapshot,
+                        acting: false,
+                        routing: false,
+                        contact_lookup_attempted: false,
+                        screen_drawn: false,
+                        answer: AnswerStep::None,
+                    },
+                );
+            }
             for call in &modem_calls {
                 let known = state.calls.values().any(|tracked| {
                     tracked.modem_id == call.modem_id && tracked.modem_call_id == call.id
@@ -345,7 +366,11 @@ impl CallService {
                         if state
                             .calls
                             .values()
-                            .any(|tracked| tracked.may_be_listed_again_as(call)) => {}
+                            .any(|tracked| tracked.may_be_listed_again_as(call)) =>
+                    {
+                        let key = (call.modem_id.clone(), call.id.clone());
+                        state.held_back.insert(key, call.clone());
+                    }
                     ModemCallDirection::Incoming => new_incoming.push(call.clone()),
                     ModemCallDirection::Outgoing => {
                         // Dialled in the phone shell.
@@ -622,6 +647,9 @@ impl CallService {
         snapshot: Option<CallSnapshot>,
     ) -> Option<CallSnapshot> {
         let mut state = self.lock();
+        if snapshot.is_none() {
+            state.let_go_of_the_same_caller(call_id);
+        }
         let tracked = state.calls.get_mut(call_id)?;
         tracked.acting = false;
         tracked.routing = false;

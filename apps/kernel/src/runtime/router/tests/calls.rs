@@ -581,6 +581,131 @@ fn row_1794_a_call_held_back_during_an_answer_rings_when_the_answer_failed() {
     assert_eq!(modem.accept_history().len(), 1);
 }
 
+/// One more call, without a number, while the answer of the first one still runs. Returns its modem call id.
+fn ring_during_the_answer(harness: &LocalRouterTestHarness) -> String {
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    wait_until(harness, "the refused answer", || {
+        modem.accept_history().len() == 1
+    });
+    let second = modem.simulate_incoming_call("0", "").unwrap();
+    signal(harness, ModemSignal::Calls);
+    assert!(
+        ringing_cards(harness, "phone").is_empty(),
+        "it might be the answered call, listed again before its number is known"
+    );
+    second.id
+}
+
+/// The first call is answered and a second one rings, with no further signal from ModemManager.
+fn assert_the_second_call_rings(harness: &LocalRouterTestHarness, first: &str) {
+    wait_until(harness, "the card of the second call", || {
+        ringing_cards(harness, "phone").len() == 1
+    });
+    let open = open_calls(harness);
+    assert_eq!(open.len(), 2, "{open:?}");
+    for call in open {
+        let state = if call.call_id == first {
+            CallState::Active
+        } else {
+            CallState::RingingIn
+        };
+        assert_eq!(call.state, state, "{call:?}");
+    }
+}
+
+#[test]
+fn row_1794_a_second_call_during_an_answer_from_the_card_rings_once_the_first_is_answered() {
+    let harness = LocalRouterTestHarness::new();
+    signal(&harness, ModemSignal::Modems);
+    let (_, scope, card) = ring(&harness, ANNA);
+    let first = open_calls(&harness).remove(0).call_id;
+    refuse_answers(&harness, 1);
+
+    tap(&harness, &scope, &card, "answer");
+    ring_during_the_answer(&harness);
+
+    assert_the_second_call_rings(&harness, &first);
+}
+
+#[test]
+fn row_1794_a_second_call_during_an_answer_by_command_rings_once_the_first_is_answered() {
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    let (modem, _) = state.calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let (_, _, _) = ring(&harness, ANNA);
+    let first = open_calls(&harness).remove(0).call_id;
+    refuse_answers(&harness, 1);
+
+    // The second call and its signal arrive while the command runs.
+    let second = harness.runtime_state();
+    let ringing = harness.spawn_test_task(async move {
+        while modem.accept_history().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        modem.simulate_incoming_call("0", "").unwrap();
+        second.reconcile_calls(ModemSignal::Calls).await;
+        assert!(second.calls().has_held_back());
+    });
+    call(
+        &harness,
+        "phone",
+        CallCommand::Answer {
+            call_id: first.clone(),
+            handler: CallHandlerChoice::Person,
+        },
+    );
+    harness.block_on_test_task(ringing).unwrap();
+
+    assert_the_second_call_rings(&harness, &first);
+}
+
+#[test]
+fn row_1794_a_second_call_that_ended_during_an_answer_is_listed_as_missed() {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let (_, scope, card) = ring(&harness, ANNA);
+    let first = open_calls(&harness).remove(0).call_id;
+    refuse_answers(&harness, 1);
+
+    tap(&harness, &scope, &card, "answer");
+    let second = ring_during_the_answer(&harness);
+    modem.remote_hangup("0", &second).unwrap();
+    signal(&harness, ModemSignal::Calls);
+
+    let missed = || {
+        let CallResult::History { calls } = call(
+            &harness,
+            "phone",
+            CallCommand::History {
+                before_ms: None,
+                limit: 10,
+            },
+        ) else {
+            panic!("history");
+        };
+        calls
+            .into_iter()
+            .filter(|call| {
+                call.state
+                    == CallState::Ended {
+                        reason: CallEndReason::Missed,
+                    }
+            })
+            .collect::<Vec<_>>()
+    };
+    wait_until(&harness, "the missed call", || missed().len() == 1);
+    assert_ne!(missed()[0].call_id, first);
+    settle(&harness);
+    signal(&harness, ModemSignal::Calls);
+    assert_eq!(missed().len(), 1, "listed once");
+    let open = open_calls(&harness);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].call_id, first);
+    assert_eq!(open[0].state, CallState::Active);
+}
+
 #[test]
 fn ringing_card_info_log_traces_the_winning_choice_and_external_closures_without_contact_data() {
     crate::test_support::isolated_env_test!();
