@@ -356,6 +356,10 @@ impl LeasedTree {
                 crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
             ),
         };
+        self.respond(request_id, response).await;
+    }
+
+    async fn respond(&self, request_id: String, response: RelayPeerResponse) {
         let encrypted = crate::transport::relay_crypto::encrypt_payload_for_peer(
             &self.worker.relay_private_key,
             &self.home_public_key,
@@ -1318,6 +1322,81 @@ impl LeasedTree {
             .remember_peer_public_key(WORKER_ID, self.worker.relay_public_key.clone());
     }
 
+    async fn no_active_prompt(&self, request_id: String) {
+        crate::transport::relay_client::resolve_pending_peer_error_for_test(
+            &self.relay_state,
+            request_id,
+            WORKER_ID.to_string(),
+            chariox_relay::protocol::RelayError {
+                code: "relay_request_failed".to_string(),
+                message: "session `worker-session` has no active prompt".to_string(),
+                retryable: false,
+            },
+        )
+        .await;
+    }
+
+    /// The home asks about a turn it stopped until the worker says that it is over: this worker
+    /// completed `home_prompt_id` before the stop and holds nothing more of it.
+    async fn confirm_stopped_turn_is_over(&mut self, home_prompt_id: &str, worker_run_id: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.runtime.unstopped_worker_runs_for_test() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the home must take the worker's word that the stopped turn is over"
+            );
+            // Its refusal of the stop evicts its cached key once the home has read it.
+            self.worker_back().await;
+            let envelope = tokio::select! {
+                Some(envelope) = self.priority_rx.recv() => envelope,
+                () = tokio::time::sleep(std::time::Duration::from_millis(20)) => continue,
+            };
+            let (request_id, request) = self.read_peer_request(envelope);
+            match request {
+                RelayPeerRequest::Ping { value } => self.answer_ping(request_id, value).await,
+                RelayPeerRequest::CancelLeasedPrompt {
+                    home_prompt_id: asked,
+                    ..
+                } => {
+                    assert_eq!(asked, home_prompt_id);
+                    self.no_active_prompt(request_id).await;
+                }
+                RelayPeerRequest::ReconcileLeasedPromptReceipt {
+                    home_prompt_id: asked,
+                    execution_lease_id,
+                    ..
+                } => {
+                    assert_eq!(asked, home_prompt_id);
+                    let receipt = crate::transport::relay_peer::LeasedPromptReceipt {
+                        home_prompt_id: asked,
+                        worker_provider_run_id: worker_run_id.to_string(),
+                        phase: crate::transport::relay_peer::LeasedPromptReceiptPhase::Completed,
+                        target_home_prompt_id: None,
+                        execution_lease_id: Some(execution_lease_id),
+                    };
+                    self.respond(
+                        request_id,
+                        RelayPeerResponse::LeasedPromptReceiptQueried {
+                            receipt: Some(receipt),
+                        },
+                    )
+                    .await;
+                }
+                RelayPeerRequest::DrainLeasedRuntimeProjection { .. } => {
+                    self.respond(
+                        request_id,
+                        RelayPeerResponse::LeasedRuntimeProjectionDrained {
+                            event: None,
+                            projection_sequence: None,
+                        },
+                    )
+                    .await;
+                }
+                other => panic!("unexpected worker request about a stopped turn: {other:?}"),
+            }
+        }
+    }
+
     fn parent_of(&self, agent: &str) -> Option<String> {
         let agent = self.runtime.owned.agent_store.get_agent(agent).unwrap();
         agent.parent_agent_id().map(str::to_owned)
@@ -1565,17 +1644,7 @@ async fn a_settled_first_stop_during_a_pending_move_keeps_the_handover() {
     assert!(handing_over.handing_over());
 
     // While placement is waiting, the worker answers the first cancellation as already settled.
-    crate::transport::relay_client::resolve_pending_peer_error_for_test(
-        &tree.relay_state,
-        cancel_request_id,
-        WORKER_ID.to_string(),
-        chariox_relay::protocol::RelayError {
-            code: "relay_request_failed".to_string(),
-            message: "session `worker-session` has no active prompt".to_string(),
-            retryable: false,
-        },
-    )
-    .await;
+    tree.no_active_prompt(cancel_request_id).await;
     tokio::time::timeout(std::time::Duration::from_secs(2), cancel)
         .await
         .expect("settled cancellation response should complete promptly")
@@ -1610,6 +1679,9 @@ async fn a_settled_first_stop_during_a_pending_move_keeps_the_handover() {
             .is_some_and(AgentTaskExecution::handing_over),
         "the settled cancellation response must preserve the pending handover"
     );
+
+    tree.confirm_stopped_turn_is_over(old_prompt_id, worker_run_id)
+        .await;
 
     // Let the worker apply the new limits for the moved subtree.
     tree.answer(waiting).await;
