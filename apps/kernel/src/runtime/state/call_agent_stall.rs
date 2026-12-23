@@ -2,6 +2,9 @@
 //! own for minutes and writes nothing, so its turn never ends and the call never reaches the person. While the agent
 //! is on a call, a turn that waits on its provider for [`CALL_AGENT_STALL`], or a provider that reports an API retry,
 //! ends as a lost connection: [`KernelRuntimeState::call_agent_turn_failed`] then hands the call to the person.
+//!
+//! Row 1981: an agent can also end its turn normally while the call goes on. Nothing gives it a new one, so a caller who
+//! then waits for its answer goes to the person too, within about two looks of the watchdog.
 use std::time::Duration;
 
 use super::KernelRuntimeState;
@@ -40,6 +43,8 @@ impl KernelRuntimeState {
     async fn watch_call_agent_turns(&self, session_id: &str, agent_id: &str, call_id: &str) {
         // Waiting on a tool or on nothing is not waiting on the provider: the clock starts again when that ends.
         let mut not_waiting_at_ms = crate::session::unix_epoch_ms();
+        // Row 1981: the agent's turn for this call started, and how often in a row the caller waited without one.
+        let (mut turn_started, mut left_waiting) = (false, 0u8);
         loop {
             tokio::time::sleep(CHECK_EVERY).await;
             if self.owned.calls.open_call(call_id).is_none() {
@@ -58,6 +63,18 @@ impl KernelRuntimeState {
             if conversation.has_agent_failed() {
                 return;
             }
+            if self.call_agent_has_a_turn(session_id, agent_id) {
+                (turn_started, left_waiting) = (true, 0);
+            } else if turn_started && conversation.caller_waits_for_the_agent() {
+                left_waiting += 1;
+                // The second look keeps a turn that is just about to start from being taken for none.
+                if left_waiting >= 2 {
+                    self.call_agent_left_the_call(session_id, agent_id, call_id, conversation);
+                    return;
+                }
+            } else {
+                left_waiting = 0;
+            }
             let Some((run, quiet_since_ms)) = self.call_agent_provider_wait(session_id, agent_id)
             else {
                 not_waiting_at_ms = now_ms;
@@ -71,6 +88,26 @@ impl KernelRuntimeState {
                 return;
             }
         }
+    }
+
+    /// The agent works on something: a turn that runs or waits to start, or one of its tools.
+    fn call_agent_has_a_turn(&self, session_id: &str, agent_id: &str) -> bool {
+        let tool_runs = self
+            .owned
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)
+            .is_some_and(|run| self.owned.runtime_tool_call_activity.active_count(run.id()) > 0);
+        tool_runs
+            || self
+                .owned
+                .session_store
+                .get_session(session_id)
+                .is_ok_and(|session| {
+                    session.active_prompt_for_agent(agent_id).is_some()
+                        || session
+                            .queued_prompts_for_agent(agent_id)
+                            .is_some_and(|queued| !queued.is_empty())
+                })
     }
 
     /// The agent's run and since when its turn has waited on the provider; `None` while it has no turn or runs a tool.

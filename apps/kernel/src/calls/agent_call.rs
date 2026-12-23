@@ -224,6 +224,8 @@ struct ConversationState {
     /// The queued words are waiting for the caller to pause.
     held_for_caller: bool,
     heard: VecDeque<Heard>,
+    /// The caller said something and no words of the agent followed yet (row 1981).
+    unanswered: bool,
     /// The caller talked over the agent since the last utterance.
     barged_in: bool,
     agent_speaking: bool,
@@ -488,6 +490,9 @@ impl AgentConversation {
             if let Some(question) = question {
                 let _ = question.send(text.to_string());
             }
+            if !text.is_empty() && state.live {
+                state.unanswered = false;
+            }
             if state.live {
                 // The voice takes guidance at any time: it says it next, in its own words.
                 if !text.is_empty() && !answered {
@@ -520,6 +525,7 @@ impl AgentConversation {
                     }
                     state.timer.mark(CallVoiceStage::ModelFirstToken, now);
                     state.speech.push_back(text.to_string());
+                    state.unanswered = false;
                     state.reply = ReplyWindow::Playing;
                     self.speech_ready.notify_one();
                     text.chars().count()
@@ -646,6 +652,29 @@ impl AgentConversation {
         true
     }
 
+    /// The caller waits for something only the agent can give (row 1981): an answer to their words, or, while a live
+    /// voice talks with them, the answer to that voice's open question. Without a turn of the agent it never comes.
+    pub fn caller_waits_for_the_agent(&self) -> bool {
+        let state = self.lock();
+        if state.ended.is_some()
+            || state.agent_failed.is_some()
+            || state.retrying_turn
+            || state.farewell
+        {
+            return false;
+        }
+        if state.live {
+            return state
+                .question
+                .as_ref()
+                .is_some_and(|question| !question.is_closed());
+        }
+        state.unanswered
+            && !state.agent_speaking
+            && !state.caller_speaking
+            && state.speech.is_empty()
+    }
+
     /// The kernel's own words while it holds the line for the person, after the agent could not go on.
     pub fn say_for_kernel(&self, text: &str) {
         let mut state = self.lock();
@@ -728,6 +757,7 @@ impl AgentConversation {
             let mut state = self.lock();
             state.caller_speaking = false;
             let barged = std::mem::take(&mut state.barged_in);
+            state.unanswered = true;
             state.heard.push_back(if barged {
                 Heard::Interrupted(text)
             } else {
@@ -853,7 +883,9 @@ impl AgentConversation {
         self.push_line(LineSpeaker::Agent, text);
         let text = crate::secret_redaction::redact_secrets(text.trim()).into_owned();
         if !text.is_empty() {
-            self.lock().voice_lines.push(text);
+            let mut state = self.lock();
+            state.unanswered = false;
+            state.voice_lines.push(text);
         }
     }
 
