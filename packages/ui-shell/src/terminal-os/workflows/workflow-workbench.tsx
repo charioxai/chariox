@@ -715,7 +715,8 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
   const pauseReason = owned.length > 1 ? "Choose a workflow copy before pausing or resuming" : !pauseTarget ? "No active workflow run" : undefined
   const pausePaused = pauseTarget?.status?.toLowerCase() === "paused"
   const stopReason = unfinished.length > 1 ? "Choose a workflow copy before stopping" : !stopTarget ? "No active workflow run" : undefined
-  const status = latestRun?.status?.toLowerCase() === "paused" ? "paused" : latestRun ? "running" : "idle"
+  const starting = state.starting?.has(workflow.id) === true
+  const status = latestRun?.status?.toLowerCase() === "paused" ? "paused" : latestRun || starting ? "running" : "idle"
   const endpoint = workflow.endpoints?.[0]
   const inspectorTitle = inspector?.type === "node_extensions" ? ["Node extensions", `for ${agent?.alias || agent?.id || "Agent"}`] : inspector?.type === "node" ? ["Node", `${node?.public_label || node?.id || ""} (${node?.id || ""})`] : inspector?.type === "workflow" ? ["Workflow", workflow.alias || workflow.id] : inspector?.type === "edge" ? ["Edge", inspector.id] : inspector?.type === "endpoint" ? ["Entry point", inspector.id.slice("endpoint:".length)] : ["Exit", inspector?.id.slice("exit:".length)]
   const workflowReady = surface !== "canvas" || graph.nodes.length === 0 || canvasReady
@@ -730,7 +731,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
       </div>
       {phone && surface === "canvas" && <ActionControl action="workflow.inspect"><button type="button" className="workflow-settings-button" aria-label="Select by name" data-phone-section="pick" onClick={event => { event.currentTarget.focus(); setPicking(true) }}>Select by name</button></ActionControl>}
       <div className="workflow-run-controls"><span className={`workflow-run-status ${status}`}><span />{status === "running" ? "Running" : status === "paused" ? "Paused" : "Idle"}</span>
-        <ActionControl action="workflow.run"><button type="button" aria-label="Run workflow" disabled={!endpoint || unfinished.length > 0 || creating !== null} onClick={() => endpoint && unfinished.length === 0 && !creating && run(() => controller.request(invokeWorkflowEndpointRequest(roomId, workflow.id, endpoint.id)))}><Icon name="play" /></button></ActionControl>
+        <ActionControl action="workflow.run"><button type="button" aria-label="Run workflow" disabled={!endpoint || unfinished.length > 0 || starting || creating !== null} onClick={() => endpoint && unfinished.length === 0 && !creating && run(() => controller.request(invokeWorkflowEndpointRequest(roomId, workflow.id, endpoint.id)))}><Icon name="play" /></button></ActionControl>
         <ActionControl action="workflow.run"><button type="button" aria-label={`${pausePaused ? "Resume" : "Pause"} workflow`} disabled={!pauseTarget} title={pauseReason} onClick={() => pauseTarget && run(() => controller.request(pauseTarget.status?.toLowerCase() === "paused" ? resumeWorkflowRunRequest(roomId, pauseTarget.id) : pauseWorkflowRunRequest(roomId, pauseTarget.id)))}><Icon name={pausePaused ? "play" : "pause"} /></button></ActionControl>
         <ActionControl action="workflow.run"><button type="button" aria-label="Stop workflow" disabled={!stopTarget} title={stopReason} onClick={() => stopTarget && run(() => controller.request(cancelWorkflowRunRequest(roomId, stopTarget.id)))}><Icon name="stop" /></button></ActionControl>
       </div>

@@ -18,6 +18,7 @@ import {
   type WorkflowDesignOp,
 } from "@chariox/terminal-domain"
 import { controlPublicationRuntime } from "./publication-runtime.js"
+import { startingWorkflows, workflowsAfter } from "../data/workflow-changes.js"
 import { kernelEventSessionId, type KernelEvent } from "@chariox/kernel-transport/browser-kernel-events"
 import { terminalRuntimeInteractionsChangedEventProjection } from "../../terminal/runtime-interactions.js"
 import type { WorkflowKernelBridge, WorkflowKernelBridgeDeps } from "../../terminal/workflow-kernel-bridge.js"
@@ -37,7 +38,10 @@ export interface WorkflowState {
   readonly closingWorkflow?: RuntimeWorkflowSummary | null
   /** A workflow the kernel is still creating: its window opens at once and keeps this until the kernel's own copy arrives. */
   readonly creatingWorkflow?: { readonly workflow: RuntimeWorkflowSummary; readonly error: string | null } | null
+  /** With the changes still on their way to the machine; one it refuses goes back. */
   readonly session: RuntimeSessionSummary | null
+  /** The workflows whose start the machine has not answered yet. */
+  readonly starting?: ReadonlySet<string>
   readonly phase: "loading" | "ready" | "failed"
   readonly bridgeLoadFailed?: true
   readonly error: string | null
@@ -50,6 +54,7 @@ export interface WorkflowSession {
   addAgentNode(workflowId: string): Promise<void>
   design(op: WorkflowDesignOp): Promise<void>
   move(workflowId: string, patch: WorkflowCanvasLayoutPatch): Promise<void>
+  /** Changes the Room's workflows: what the change does shows at once and goes back when the machine refuses. Resolves with the machine's answer. */
   request(request: Record<string, unknown>): Promise<Record<string, unknown>>
   query(request: Record<string, unknown>): Promise<Record<string, unknown>>
   /** Starts, stops, restarts or inspects a trigger's runtime; a start is followed by inspections until the kernel reports its address. */
@@ -94,7 +99,15 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
   let connected = link.status().state === "ready"
   const fail = (error: unknown) => { if (!closed && !state.get().bridgeLoadFailed) state.update(current => isKernelAwayMessage(failureText(error)) ? { ...current, phase: "loading", error: null } : { ...current, phase: "failed", error: failureText(error) }) }
   let bridge: WorkflowKernelBridge | undefined
-  const publish = () => { if (!closed) { observations++; state.update(current => ({ ...current, session: store.routeSessions().find(session => session.id === roomId) ?? null, kernelLogs: [...(bridge?.kernelLogs(roomId) ?? [])] })) } }
+  /** The changes the machine has not answered yet, oldest first. */
+  const changes = new Set<Record<string, unknown>>()
+  const answered = () => store.routeSessions().find(session => session.id === roomId) ?? null
+  const show = () => {
+    if (closed) return
+    const session = answered()
+    state.update(current => ({ ...current, session: session && workflowsAfter(session, changes), starting: startingWorkflows(changes), kernelLogs: [...(bridge?.kernelLogs(roomId) ?? [])] }))
+  }
+  const publish = () => { if (!closed) { observations++; show() } }
   const makeClient = (): Awaited<ReturnType<WorkflowKernelBridgeDeps["client"]>> => {
     const epoch = generation
     return {
@@ -192,8 +205,8 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
         }
         state.update(current => ({ ...current, phase: "ready", error: null }))
         publish()
-        const answered = state.get().session
-        if (answered) remembered?.save(answered)
+        const known = answered()
+        if (known) remembered?.save(known)
       } while (again && !closed)
     })().catch(error => {
       fail(error)
@@ -273,7 +286,11 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
   const sendEdit = async (value: Record<string, unknown>) => {
     try { return await sendRebased(value) } catch (error) { if (!(error instanceof WorkflowChangedError)) fail(error); throw error }
   }
-  const request = (value: Record<string, unknown>) => sequenced(() => sendEdit(value))
+  const request = (value: Record<string, unknown>) => {
+    if (closed) return sequenced(() => sendEdit(value))
+    changes.add(value); show()
+    return sequenced(() => sendEdit(value)).finally(() => { changes.delete(value); show() })
+  }
   const later = (delay: number, callback: () => void) => { const timer = setTimeout(() => { timers.delete(timer); if (!closed) callback() }, delay); timers.add(timer) }
   return {
     state, refresh: () => refresh(state.get().phase !== "loading"), request,
