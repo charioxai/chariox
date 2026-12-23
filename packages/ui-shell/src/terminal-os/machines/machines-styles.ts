@@ -42,7 +42,8 @@ export const machinesStyles = inventoryTableStyles + machinesDialogStyles + `
 .terminal-os .machines-menu-slot { display:block; width:23px; height:23px; }
 .terminal-os .machines-status { display:flex; align-items:center; gap:var(--density-gap); }
 .terminal-os .machines-renewing { margin:0 0 0 auto; color:var(--muted); }
-.terminal-os .machines-no-remote { flex:0 0 auto; margin:0; padding:var(--density-gap) calc(var(--density-gap) * 1.5); border-bottom:var(--rule); color:var(--ink); line-height:1.5; }
+/* Below the list, so the list keeps its place when this comes and goes. */
+.terminal-os .machines-no-remote { flex:0 0 auto; margin:0; padding:var(--density-gap) calc(var(--density-gap) * 1.5); color:var(--ink); line-height:1.5; }
 .terminal-os .machines-status .kernel-status-dot { margin-right:0; }
 .terminal-os .machines-status .kernel-status-dot.connecting { color:var(--ink); }
 .terminal-os .machines-step { color:var(--muted); min-width:0; }

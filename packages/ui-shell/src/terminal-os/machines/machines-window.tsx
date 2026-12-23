@@ -110,7 +110,6 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
         </div>
         {machines.phase === "known" && machines.renewing && <p className="machines-status machines-renewing" role="status" data-machines-renewing>Updating the machine list…</p>}
       </div>
-      {relayRefusal && <p className="machines-no-remote" role="status" data-machines-no-remote><strong>This device has no remote connection.</strong> {relayRefusal}</p>}
       <div className="inventory-table-scroll" role="tabpanel">
         <MachineTree
           focus={focus?.sequence === appliedFocus ? null : focus}
@@ -128,6 +127,7 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
         />
         {rows.length === 0 && offline.length === 0 && <div className="placeholder-view"><strong>No machines</strong></div>}
       </div>
+      {relayRefusal && <p className="machines-no-remote" role="status" data-machines-no-remote><strong>This device has no remote connection.</strong> {relayRefusal}</p>}
       <RemovedKernels navigator={navigator} notify={notify} />
       {confirm && (
         <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setConfirm(null)}>
