@@ -41,7 +41,10 @@ export const Toast = memo(function Toast({ message, onDismiss, download }: { rea
   useEffect(() => {
     if (!visible || held || !message) return
     let left = readingTime(message)
-    const timer = setInterval(() => { if (inSight(toastRef.current) && (left -= COUNT_MS) <= 0) dismiss.current() }, COUNT_MS)
+    const timer = setInterval(() => {
+      if (!inSight(toastRef.current) || (left -= COUNT_MS) > 0) return
+      clearInterval(timer); dismiss.current()
+    }, COUNT_MS)
     return () => clearInterval(timer)
   }, [visible, held, message])
   if (!visible) return null
