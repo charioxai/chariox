@@ -82,6 +82,8 @@ enum Service {
     /// Answers the caller's first speech with one turn (as the service's own turn detection does: silence is not a
     /// turn), and every `response.create` with a short reply.
     Talks,
+    /// Says only what the test tells it and never marks the caller's speech, as Gemini Live once its turn is complete.
+    TalksWithoutMarks,
     /// Talks like `Talks` until the caller's first speech, then closes the connection.
     DropsOnFirstSpeech,
     /// An OpenAI account without API credit: OpenAI's error on the first response, then the connection closes.
@@ -142,7 +144,11 @@ impl LoopbackVoice {
                             break;
                         }
                         let replies = match kind.as_str() {
-                            "input_audio_buffer.append" if !heard_audio && speech => {
+                            "input_audio_buffer.append"
+                                if !heard_audio
+                                    && speech
+                                    && service != Service::TalksWithoutMarks =>
+                            {
                                 heard_audio = true;
                                 if service == Service::DropsOnFirstSpeech {
                                     break;
@@ -2224,6 +2230,54 @@ async fn row_1845_a_live_reply_that_starts_while_muted_waits_for_the_unmute() {
         slowest < Some(400),
         "the wait is not the voice's: {timing:?}"
     );
+}
+
+/// Gemini Live's order: it stops nothing when the caller speaks after a finished turn. The answer to what they say now
+/// replaces the one that waits for the unmute; a second part without the caller in between joins it (row 1845).
+#[tokio::test]
+async fn row_1845_the_answer_to_new_words_replaces_a_waiting_one_without_a_stop_from_the_service() {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let (phone, call_id, conversation, ear) =
+        talking_with_an_ear("row1845-live-gemini", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+    let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+    phone.mute(&call_id, true).await;
+    phone.caller_speaks();
+    pause().await;
+    voice.says("Yes, it is hot.", 300);
+    pause().await;
+    phone.caller_speaks();
+    pause().await;
+    voice.says("Yes, with cheese.", 300);
+    pause().await;
+    voice.says("And a drink.", 200);
+    pause().await;
+    assert_eq!(line.total_bytes_written(), sent);
+    assert_eq!(ear.total_bytes_written(), heard);
+
+    phone.mute(&call_id, false).await;
+    until("the caller hears the last answer whole", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(
+        about(line.total_bytes_written() - sent, 500),
+        "only the last answer and its second part: {}",
+        line.total_bytes_written() - sent
+    );
+    assert_eq!(
+        ear.total_bytes_written() - heard,
+        line.total_bytes_written() - sent,
+        "both hear it"
+    );
+    let lines = phone.agent_lines(&call_id);
+    assert!(
+        lines.ends_with(&["Yes, with cheese.".to_owned(), "And a drink.".to_owned()]),
+        "{lines:?}"
+    );
+    assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
 }
 
 /// The service starts its next reply while the one before still plays, as after a look at something: the mute lets the
