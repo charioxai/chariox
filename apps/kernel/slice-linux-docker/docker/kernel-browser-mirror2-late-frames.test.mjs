@@ -23,6 +23,7 @@ const page = answers => {
         if (name === 'hasFrame') return !gone.has(id);
         asked.push(`${name} ${id}`); return null;
       }
+      if (expression.startsWith('C.whenPainted(')) return true;
       asked.push(`${world.frame.id} ${expression.split('.')[1]}`);
       return await answers[world.frame.id].shift();
     },

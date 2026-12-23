@@ -14,6 +14,8 @@ const MAX_FRAMES = 16, MAX_DEPTH = 4, WORLD = 'chariox-mirror-frame';
 const FRAME_PATIENCE_MS = 150;
 // How long a page's first copy counts as incomplete while a frame that shows is missing from it.
 const FIRST_FRAME_HOLD_MS = 3000;
+// A frame joins the page once Chrome would paint it, or after this long.
+const FRAME_PAINT_MS = 8000;
 export const rebaseId = (id, slot) => slot ? `n${slot * FRAME_SLOT + Number(id.slice(1))}` : id;
 export const rebaseKey = (key, slot) => slot ? `r${slot * KEY_SLOT + Number(key.slice(1))}` : key;
 export const slotOf = id => Math.floor(Number(id.slice(1)) / FRAME_SLOT);
@@ -114,6 +116,13 @@ export class MirrorFrames {
     await this.mirror.watchCss(child, frame.id, streamId);
     return child;
   }
+  // Until Chrome would paint the frame. Its box is empty in Chrome too, so the page's first copy does not wait for it.
+  async painted(child, job) {
+    const ask = ms => this.mirror.evaluate(child, `${child.ref}.whenPainted(${ms})`, true, ms + 5000);
+    if (await ask(0) !== false) return;
+    if (job) job.unpainted = true;
+    await ask(FRAME_PAINT_MS);
+  }
   async loaderId(child) {
     const { frameTree } = await child.connection.send('Page.getFrameTree', {}, child.sessionId);
     const find = node => node.frame.id === child.frame.id ? node.frame : (node.childFrames ?? []).map(find).find(Boolean);
@@ -200,14 +209,16 @@ export class MirrorFrames {
     return false;
   }
   holding(stream) {
-    for (const job of this.jobs(stream)) if (job.first && Date.now() - job.startedAt < FIRST_FRAME_HOLD_MS) return true;
+    for (const job of this.jobs(stream)) if (job.first && !job.unpainted && Date.now() - job.startedAt < FIRST_FRAME_HOLD_MS) return true;
     return false;
   }
   // A child document for its owner (an element of `host`, at slot `hostSlot`): its records, ops and resources in viewer ids. The
   // cross-origin frames it hosts are mounted on their own, below it.
   async mount(host, hostSlot, stream, owner, frame, policy, tab, depth, holdBulk = false, slot = ++stream.frameSlot, job = null) {
     const current = () => { if (job?.dropped) throw new Error('MP-11: retired frame copy'); };
-    const child = await this.world(host, frame, stream.id); current();
+    let child = await this.world(host, frame, stream.id); current();
+    try { await this.painted(child, job); } catch { current(); child = await this.world(host, frame, stream.id); } // the frame went to another document
+    current();
     if (job) job.child = child;
     const loaderId = await this.loaderId(child); current();
     const snap = await this.snapshot(child, loaderId, policy, tab, slot, stream, holdBulk); current();

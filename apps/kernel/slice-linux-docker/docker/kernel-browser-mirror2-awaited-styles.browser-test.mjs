@@ -71,3 +71,38 @@ test("an imported stylesheet that fails holds nothing", async t => {
   assert.equal(seen.complete, false, "a picture still loads");
   assert(seen.at - seen.sheetAt < 1500, `complete ${seen.at - seen.sheetAt} ms after the stylesheet failed`);
 });
+
+test("a frame joins the page with its stylesheet, and the page does not wait for it", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "styles-")), apps = await mkdtemp(path.join(tmpdir(), "styles-apps-"));
+  let port, sheetAt = 0;
+  const server = createServer((request, response) => {
+    if (request.url === "/late.css") { setTimeout(() => { sheetAt = Date.now(); response.setHeader("Content-Type", "text/css"); response.end("p{color:rgb(1,2,3)}"); }, SHEET_MS); return; }
+    response.setHeader("Content-Type", "text/html");
+    // Another host name: a frame the page's own copy cannot read, as a site's cookie notice.
+    response.end(request.url === "/frame" ? '<!doctype html><link rel="stylesheet" href="/late.css"><p>notice</p>' : `<!doctype html><h1>page</h1><iframe src="http://localhost:${port}/frame" width="300" height="200"></iframe>`);
+  });
+  await new Promise(resolve => server.listen(0, resolve)); port = server.address().port;
+  const host = new KernelBrowserHost(root, { appStorageRoot: apps });
+  t.after(async () => { await host.stop(); server.closeAllConnections(); server.close(); await rm(root, { recursive: true, force: true }); await rm(apps, { recursive: true, force: true }); });
+
+  const opened = await host.request({ op: "open", url: `http://127.0.0.1:${port}/` });
+  const { subscription_id } = await host.request({ op: "mirror_subscribe", tab_id: opened.tab_id, generation: opened.generation, device_scale_factor: 1, wire: 2, viewport_first: true });
+  let sequence = 0, stream = Buffer.alloc(0), header = {}, pageAt = 0, noticeAt = 0, text = "";
+  for (const end = Date.now() + 15_000; Date.now() < end && !(pageAt && noticeAt);) {
+    let packet = await host.request({ op: "mirror_next", subscription_id, generation: opened.generation, after_sequence: sequence, drift_nodes: [], wait_ms: 1000 });
+    if (packet.sequence === sequence) continue;
+    sequence = packet.sequence;
+    if (packet.reset) stream = Buffer.alloc(0);
+    if (packet.encoding === "deflate") {
+      stream = Buffer.concat([stream, Buffer.from(packet.packet_base64, "base64")]);
+      const bytes = inflateRawSync(stream, { finishFlush: constants.Z_SYNC_FLUSH });
+      packet = JSON.parse(bytes.subarray(bytes.length - packet.packet_bytes));
+    }
+    header = { ...header, ...packet };
+    if (header.snapshot_viewport_complete) pageAt ||= Date.now();
+    if (JSON.stringify(packet).includes("notice")) { noticeAt = Date.now(); text = JSON.stringify(packet); }
+  }
+  assert(sheetAt > 0 && noticeAt >= sheetAt, "the frame joined before its stylesheet");
+  assert.match(text, /1, ?2, ?3/, "the frame joined without its stylesheet");
+  assert(pageAt && pageAt < sheetAt, `the page waited for the frame: complete ${pageAt - sheetAt} ms after its stylesheet`);
+});

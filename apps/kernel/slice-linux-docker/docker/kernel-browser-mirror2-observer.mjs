@@ -2184,6 +2184,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return !styled;
     };
     const viewportComplete = () => viewportFirst && (deferral ? deferral.walked : continuation === null) && document.readyState !== 'loading' && !awaitsStyles();
+    // The same for a frame: until then Chrome leaves its box empty.
+    const paints = () => (document.readyState !== 'loading' || performance.getEntriesByName('first-contentful-paint').length > 0) && !awaitsStyles();
+    const whenPainted = ms => new Promise(resolve => { const until = performance.now() + ms, look = () => { const painted = paints(); if (painted || performance.now() >= until) resolve(painted); else setTimeout(look, 30); }; look(); });
     const header = (skipScrollLayout = false, deferFocusVisible = false) => {
       const { focused, focus_visible, selection, range } = focusState(deferFocusVisible); reported = JSON.stringify([focused, focus_visible, selection, range]);
       reportedComplete = complete(); reportedViewport = viewportComplete(); const font_failures = fontFailures(); reportedFonts = JSON.stringify(font_failures); reportedPlaying = mediaPlaying();
@@ -3892,6 +3895,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return null;
     };
-    return Object.freeze({ hasFrame, resendFrame, sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ hasFrame, resendFrame, whenPainted, sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
   }
 }
