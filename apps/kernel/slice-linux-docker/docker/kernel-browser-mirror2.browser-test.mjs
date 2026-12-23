@@ -1300,6 +1300,21 @@ test("F5-R1a: a script-made face from a data: URL reaches the viewer", () => mir
     assert.match(css, /@font-face ?\{[^}]*Embedded[^}]*src: ?url\([^}]*format\(\\?"woff2\\?"\)/, `F5-R1a: the face made from a data: URL (${css.slice(0, 1500)})`);
   }));
 
+test("Row 1449: an element keeps its style when the pictures written into it make it longer than 64 KB (atlassian.com)", () => mirrored(
+  `<h1 id="big">heading</h1><script>
+    const picture = shade => 'url("data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><desc>' + 'x'.repeat(40000) + '</desc><rect width="9" height="9" fill="' + shade + '"/></svg>') + '")';
+    document.getElementById("big").setAttribute("style", "--align:center;text-align:var(--align);--one:" + picture("#010203") + ";--two:" + picture("#040506") + ";background:var(--two)");
+  </script>`, async ({ next, evaluate }) => {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    const first = await next(), text = JSON.stringify([...first.ops, ...first.nodes]);
+    assert.match(text, /--align: ?center/, "the heading's style arrives");
+    assert(text.length < 20000, `its pictures travel as resources, not in it (${text.length})`);
+    await evaluate(`setTimeout(() => document.getElementById("big").style.setProperty("--align", "right"), 0)`);
+    let later = "";
+    for (let i = 0; i < 6 && !/--align: ?right/.test(later); i++) later = JSON.stringify((await next(1000)).ops);
+    assert.match(later, /--align: ?right/, "and so does a change of it");
+  }));
+
 test("F5-R1b: a script-made face whose descriptors change later reaches the viewer as changed; the setters look native", () => mirrored(
   `<p style="font-family:Renamed">b</p><script>
     window.moving = new FontFace("Moving", "url(/f/m.woff2)", { weight: "700" }); document.fonts.add(window.moving);
