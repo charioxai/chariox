@@ -88,10 +88,12 @@ export const DictationMenu = memo(function DictationMenu({ trigger, label, close
   }, [trigger])
   useLayoutEffect(() => {
     const panel = menu.current, doc = panel?.ownerDocument
-    if (!panel || !doc || doc.activeElement !== doc.body) return
+    const active = doc?.activeElement
+    if (!panel || !doc || active !== doc.body && !(active && panel.contains(active) && active.matches(":disabled"))) return
     if (!shown.current && isPhoneSheetMenu(panel)) return
-    // The keyboard stays in the menu when the pressed line goes.
-    panel.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus()
+    // The keyboard stays in the menu when the pressed line goes or is locked: on the last line, which leaves the menu and is there in every step.
+    const free = panel.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")
+    free[shown.current ? free.length - 1 : 0]?.focus()
   }, [children])
   useLayoutEffect(() => { shown.current = true }, [])
   return createPortal(<div ref={menu} className={`provider-menu agent-row-options-menu${className ? ` ${className}` : ""}`} role="menu" aria-label={label} aria-busy={busy}><PhoneSheet back={close} opener={trigger} deferFocus={compact} />{children}</div>, trigger.closest<HTMLElement>(".shell") ?? trigger.ownerDocument.body)
