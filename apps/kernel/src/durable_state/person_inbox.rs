@@ -234,6 +234,17 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    let has_sealed_body: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('person_inbox_notices') WHERE name = 'sealed_body')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_sealed_body {
+        connection.execute(
+            "ALTER TABLE person_inbox_notices ADD COLUMN sealed_body TEXT",
+            [],
+        )?;
+    }
     Ok(())
 }
 
