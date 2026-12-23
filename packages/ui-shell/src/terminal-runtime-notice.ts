@@ -66,6 +66,11 @@ export function terminalRuntimeNoticeShouldRenderInAgentPane(message: string): b
     && !terminalPaneSuppressedNoticePatterns.some((pattern) => pattern.test(trimmed))
 }
 
+/** The machine names a permission by its stored value; the menus call the two "Full access" and "Ask first". */
+export function terminalRuntimeNoticeText(message: string): string {
+  return message.replace(/\b(permission change[ds] to )(yolo|required)\b/gi, (_, words: string, value: string) => words + (value.toLowerCase() === "yolo" ? "Full access" : "Ask first"))
+}
+
 export function terminalRuntimeNoticeIsTaskStatus(message: string): boolean {
   return terminalTaskStatusNoticePatterns.some((pattern) => pattern.test(message.trim()))
 }

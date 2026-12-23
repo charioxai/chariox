@@ -9,6 +9,7 @@ import {
   terminalRuntimeNoticeIsSteerDelivery,
   terminalRuntimeNoticeIsTaskStatus,
   terminalRuntimeNoticeShouldRenderInAgentPane,
+  terminalRuntimeNoticeText,
 } from "../terminal-runtime-notice.js"
 import type {
   TerminalOutputEntry,
@@ -199,7 +200,7 @@ export function projectTerminalHistoryEntry(
     key,
     outputKind,
     role,
-    text: entryText,
+    text: outputKind === "notice" ? terminalRuntimeNoticeText(entryText) : entryText,
     agentId,
     providerRunId,
     mergeKey,
