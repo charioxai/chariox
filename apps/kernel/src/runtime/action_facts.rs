@@ -7,7 +7,7 @@ use chariox_app_runtime::app_catalog::AppCatalog;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ActionFacts {
     pub(crate) changes: bool,
-    /// Returns mail or messages people wrote to the owner; not the owner's own todos or calendar.
+    /// Returns mail or messages people wrote to the owner. Todos and calendar are not private.
     pub(crate) private: bool,
     pub(crate) reaches_people: bool,
     pub(crate) spends: bool,
@@ -15,11 +15,14 @@ pub(crate) struct ActionFacts {
     pub(crate) security: bool,
     /// `false`: nothing the machine can trust says what it does.
     pub(crate) declared: bool,
+    /// The App signed a way to reach something outside this machine.
+    pub(crate) leaves_the_machine: bool,
 }
 
 /// Row 1409: whether an action the owner asked for on the locked phone waits for the unlock.
 pub(crate) fn waits_while_locked(facts: &ActionFacts) -> bool {
-    !facts.declared
+    // Without a way out an App can neither send nor pay, whatever it leaves unsaid.
+    (!facts.declared && facts.leaves_the_machine)
         || facts.private
         || facts.reaches_people
         || facts.spends
@@ -56,8 +59,8 @@ fn signed_facts(
         private: classes.contains(&StandingClass::SendMessage),
         // An App with a class for shared places signs comments and replies as plain writes.
         reaches_people: asks_the_person || (effect == Some(Write) && !classes.is_empty()),
-        // Without a way out an App can neither send nor pay, whatever it leaves unsaid.
-        declared: effect.is_some() || !leaves_the_machine,
+        declared: effect.is_some(),
+        leaves_the_machine,
         ..ActionFacts::default()
     }
 }
@@ -285,6 +288,7 @@ mod tests {
             ),
         ] {
             let facts = signed_facts(effect, classes, out);
+            assert_eq!(facts.declared, effect.is_some(), "{what}");
             assert_eq!(waits_while_locked(&facts), waits, "{what}: {facts:?}");
         }
     }
