@@ -738,15 +738,27 @@ async fn the_display_panel_hears_the_backlight_change_whoever_set_it() {
     });
     let mut watch = services.follow(Followed::Area(DeviceArea::Display));
 
-    // The phone shell's slider writes the backlight's file.
-    heard_after(&mut watch, || async {
-        std::fs::write(panel.join("brightness"), "200\n").unwrap();
-    })
-    .await;
-
-    std::fs::write(panel.join("brightness"), "900\n").unwrap();
+    // Said once the backlight's files are followed.
     assert!(hears(&mut watch).await);
-    tokio::time::sleep(SETTLED).await;
+
+    // The phone shell's slider writes the backlight's file. A write empties a file before it
+    // fills it, and a panel may hear that as one change or as two: here they are always two.
+    for (value, percent) in [("200\n", 20), ("900\n", 88)] {
+        let mut file = std::fs::File::create(panel.join("brightness")).unwrap();
+        assert!(hears(&mut watch).await);
+        std::io::Write::write_all(&mut file, value.as_bytes()).unwrap();
+        assert!(hears(&mut watch).await);
+        // Whoever reads the area after the last change sees what was written.
+        let DeviceResult::Display { display } = services
+            .handle(DeviceCommand::Display(DisplayCommand::Status))
+            .await
+            .unwrap()
+        else {
+            panic!("the display's status was asked for");
+        };
+        assert_eq!(display.brightness_percent, percent);
+    }
+
     // Reading the file, as every status does, is no change.
     let _ = std::fs::read_to_string(panel.join("brightness")).unwrap();
     quiet(&mut watch).await;

@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A private D-Bus for device tests: the real daemon, a socket in the test's own directory.
+use std::io::BufRead as _;
 use std::os::fd::AsRawFd;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zbus::Connection;
 
 /// A private `dbus-daemon` on a socket in the test's own directory, stopped on drop.
@@ -40,28 +41,35 @@ impl PrivateBus {
             </busconfig>"#,
         )
         .unwrap();
-        let child = Command::new("dbus-daemon")
+        let mut child = Command::new("dbus-daemon")
             .arg(format!("--config-file={}", config.display()))
-            .args(["--nofork", "--nopidfile"])
+            .args(["--nofork", "--nopidfile", "--print-address=1"])
             .arg(format!("--address={address}"))
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("device tests need dbus-daemon (Debian package dbus-daemon)");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !socket.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "dbus-daemon did not open {socket:?}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Self {
+        // The socket's file is there before the daemon listens on it, and a connection made in
+        // between is refused. The daemon says its address once it takes connections.
+        let mut said = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (listening, listens) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let read = said.read_line(&mut line);
+            let _ = listening.send(read.is_ok() && !line.is_empty());
+        });
+        let bus = Self {
             child,
             address,
             _dir: handle,
-        }
+        };
+        assert_eq!(
+            listens.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "dbus-daemon did not open {socket:?}"
+        );
+        bus
     }
 
     /// A machine whose system and session bus are both this bus and which has no device files.
