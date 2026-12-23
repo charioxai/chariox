@@ -243,12 +243,5 @@ pub(crate) fn prompt_output_quiet_after_response(
     quiet_for: Duration,
 ) -> bool {
     app.prompt_activity
-        .read()
-        .get(provider_run_id)
-        .is_some_and(|state| {
-            state.saw_response_content
-                && state
-                    .last_output_at
-                    .is_some_and(|last_output_at| last_output_at.elapsed() >= quiet_for)
-        })
+        .output_quiet_after_response(provider_run_id, quiet_for)
 }
