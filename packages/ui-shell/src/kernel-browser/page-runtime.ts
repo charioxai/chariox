@@ -195,7 +195,7 @@ export function startBrowserPage(options: {
       const commandIdentity={commandId:crypto.randomUUID()}
       return typingRequest(request,{commandIdentity,timeoutMs:2000,retryOnTimeout:false})
     },
-    pin:action=>mirror2?.renderer.pin?.(action),resolve:locator=>mirror2?.renderer.resolve?.(locator)??null,
+    pin:action=>mirror2?.renderer.pin?.(action),resolve:locator=>mirror2?.renderer.resolve?.(locator)??null,isTextEditable:nodeId=>mirror2?.renderer.isTextEditable?.(nodeId)??false,
     frame:()=>mirror2?.renderer.painted!==false?mirror2?.renderer.frame:undefined,
     refused:error=>{diagnostic('typing_refused',error,{detail:error.code??'unknown'});options.onError(browserInputRefused(browserFailureReason(error)))},
     changed:waiting=>{typingWaiting=waiting;if(active&&!parked)options.onError(waiting?"Reconnecting… what you typed is kept and goes out when the page is back":"");if(waiting){if(displayReady?.value!==false)probe.start()}else probe.stop()}})

@@ -15,6 +15,7 @@ function queue(start: string) {
   const played: string[] = []
   const hold = new MirrorTypingHold({
     now: () => 0, maxAgeMs: 60_000, max: 64, retryMs: 5, ready: () => live, page: () => page,
+    isTextEditable: () => true,
     prepare: (action: HeldAction) => async () => { played.push(action.kind === 'text' ? action.text : `${action.kind}${'node_id' in action ? ' ' + action.node_id : ''}`) },
   })
   const at = (action: HeldAction): Pin => () => action

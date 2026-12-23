@@ -23,6 +23,7 @@ test('reconciled in-flight click refused with user_domain_stale_reference re-bin
     now: () => 0, maxAgeMs: 60_000, max: 64, retryMs: 5,
     ready: () => live,
     page: () => page,
+    isTextEditable: nodeId => nodeId === 'n7',
     prepare: (action: HeldAction) => async () => {
       played.push(action.kind === 'text' ? action.text : `${action.kind}${'node_id' in action ? ' ' + action.node_id : ''}`)
     },
@@ -58,6 +59,7 @@ test('reconciled in-flight click refused with user_domain_stale_reference still 
     now: () => 0, maxAgeMs: 60_000, max: 64, retryMs: 5,
     ready: () => live,
     page: () => page,
+    isTextEditable: nodeId => nodeId === 'n7',
     prepare: (action: HeldAction) => async () => {
       played.push(action.kind === 'text' ? action.text : action.kind)
     },
@@ -91,6 +93,7 @@ test('in-flight click returning user_domain_stale_reference while typing is alre
       now: () => 0, maxAgeMs: 60_000, max: 64, retryMs: 5,
       ready: () => live,
       page: () => page,
+      isTextEditable: nodeId => nodeId === 'n7',
       prepare: (action: HeldAction) => async () => {
         played.push(action.kind === 'text' ? action.text : `${action.kind}${'node_id' in action ? ' ' + action.node_id : ''}`)
       },
@@ -121,6 +124,7 @@ test('repeated user_domain_stale_reference on the same page eventually drops dep
     now: () => 0, maxAgeMs: 60_000, max: 64, retryMs: 5,
     ready: () => true,
     page: () => 'r1667-b',
+    isTextEditable: nodeId => nodeId === 'n7',
     prepare: () => async () => {
       attempts++
       throw new BrowserKernelRequestError({ code: 'user_domain_stale_reference', message: 'User-domain request refused' })
@@ -137,4 +141,41 @@ test('repeated user_domain_stale_reference on the same page eventually drops dep
   assert.ok(attempts >= 6 && attempts <= 8, `expected bounded stale retries, got ${attempts}`)
   assert.deepEqual(refusals, ['user_domain_stale_reference'])
   assert.equal(hold.waiting, 0)
+})
+
+test('reconciled cross-document stale click onto a non-editable button drops click and dependent typing', async () => {
+  let page = 'r1667-a'
+  let live = false
+  const played: string[] = []
+  const refusals: string[] = []
+  const buttonClick: HeldAction = { kind: 'click', node_id: 'n-btn', x: 10, y: 10 }
+  const hold = new MirrorTypingHold({
+    now: () => 0, maxAgeMs: 60_000, max: 64, retryMs: 5,
+    ready: () => live,
+    page: () => page,
+    isTextEditable: nodeId => nodeId === 'n7',
+    prepare: (action: HeldAction) => async () => {
+      played.push(action.kind === 'text' ? action.text : `${action.kind}${'node_id' in action ? ' ' + action.node_id : ''}`)
+    },
+    refused: error => refusals.push(error.code ?? ''),
+  })
+
+  let calls = 0
+  const send = Object.assign(async () => {
+    calls++
+    if (calls === 1) throw new BrowserNetworkError('kernel', 'kernel request timed out')
+    throw new BrowserKernelRequestError({ code: 'user_domain_stale_reference', message: 'User-domain request refused' })
+  }, { written: () => true })
+
+  await hold.send(buttonClick, send, 'held', 'r1667-a', () => ({ ...buttonClick }))
+  for (const text of ['m', 'a', 'd', 'e']) hold.hold({ kind: 'text', text }, 'r1667-a')
+
+  page = 'r1667-b'
+  live = true
+  hold.poke()
+  await new Promise(resolve => setTimeout(resolve, 40))
+  hold.close()
+
+  assert.deepEqual(played, [])
+  assert.deepEqual(refusals, ['mirror_focus_refused'])
 })
