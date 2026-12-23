@@ -945,7 +945,7 @@ export function createSettingsController({
     panel.append(row1, row2, row3, row4, row5, toggles);
   }
 
-  // ---- Tab 4: Privacy & Data (hideUserAgent, hideTimezone, blockRemoteImages, allowlist, JSON export/import) ----
+  // ---- Tab 4: Privacy & Data (hideUserAgent, hideTimezone, blockRemoteImages, allowlist, JSON import) ----
   function renderPrivacyTab(panel, state) {
     if (!panel) return;
     panel.replaceChildren();
@@ -1019,19 +1019,13 @@ export function createSettingsController({
       }
     }
 
-    // Settings JSON Export / Import (ACC-12)
+    // Settings from a file (ACC-12). No Export here: an App's page cannot hand the person a file.
     const dataTitle = document.createElement('div');
     dataTitle.className = 'rail-section-title settings-section-title';
-    dataTitle.textContent = 'Settings Export & Import (Non-Secret JSON)';
+    dataTitle.textContent = 'Settings from a file';
 
     const dataRow = document.createElement('div');
     dataRow.className = 'reader-toolbar-group';
-
-    const exportBtn = document.createElement('button');
-    exportBtn.type = 'button';
-    exportBtn.className = 'btn-secondary';
-    exportBtn.textContent = 'Export settings JSON';
-    exportBtn.addEventListener('click', () => callbacks.onExportSettings());
 
     const importLabel = document.createElement('label');
     importLabel.className = 'btn-secondary';
@@ -1053,7 +1047,7 @@ export function createSettingsController({
 
     const dataNote = document.createElement('small');
     dataNote.className = 'settings-hint';
-    dataNote.textContent = 'Passwords and OAuth tokens are never exported; credentials remain in Chariox Vault.';
+    dataNote.textContent = 'The file holds no passwords; those stay in the Vault.';
 
     // Agent Endpoint Access (per-endpoint opt-out; all enabled by default)
     const agentTitle = document.createElement('div');
@@ -1118,7 +1112,7 @@ export function createSettingsController({
       }
     }
 
-    dataRow.append(exportBtn, importLabel);
+    dataRow.append(importLabel);
     panel.append(toggles, agentTitle, agentDesc, agentListWrap, allowTitle, allowListWrap, dataTitle, dataRow, dataNote);
   }
 

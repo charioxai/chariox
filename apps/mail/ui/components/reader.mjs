@@ -7,7 +7,7 @@
  * - Remote-image blocked banner with "Load once" AND "Always allow for <sender>"
  * - RFC 8058 "Unsubscribe" banner
  * - HTML/Plain toggle, fixed-width font toggle, per-message light/dark toggle, zoom
- * - Show Headers / Raw Source (with SPF/DKIM/DMARC badges), Export .eml, Print, Download Full Message
+ * - Show Headers / Raw Source (with SPF/DKIM/DMARC badges), Download Full Message
  * - Attachment chips with size, preview, & download
  * - Reply / Reply All / Forward / Forward as Attachment / Edit as New / Archive / Move / Label / Star / Delete
  */
@@ -110,10 +110,6 @@ export function createReaderView({
     if (action === 'zoom-out') {
       zoomPercent = Math.max(50, zoomPercent - 10);
       callbacks.onRerenderReader();
-      return;
-    }
-    if (action === 'print') {
-      window.print();
       return;
     }
     callbacks.onReaderAction(action);

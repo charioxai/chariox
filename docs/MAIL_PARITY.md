@@ -20,7 +20,7 @@ Every functional feature maps to a Chariox Mail design, target phase (`M1`–`M5
 | ACC-09b | OAuth 2.0 sign-in for Fastmail (`TbOAuthConfigurationFactory.kt:createFastmailConfiguration`) | Explicitly deferred to Post-v1 (Fastmail third-party OAuth requires partner client registration; M1 supports Fastmail via scoped app passwords; see `docs/MAIL.md` §9) | Post-v1 | — |
 | ACC-10 | App password / password sign-in (`feature/account/setup`) | Agent-assisted or direct app-password setup; secret captured via redacted Vault card or kernel browser; stored only in Vault | M1, M2 | `mail/M1-ADD-APPPW`, `mail/M2-GMAIL-APPPW` |
 | ACC-11 | Server certificate validation & custom trust (`feature/account/server/certificate`) | Strict TLS 1.2+/1.3 verification in kernel broker; clear warning card on untrusted/self-signed cert (never silent bypass) | M1 | `mail/M1-AUTOCONFIG` |
-| ACC-12 | Settings export & import (`feature/settings/import`) | Export/import non-secret account/folder/display settings as JSON; credentials stay in Vault (re-auth prompted on import) | M3 | `mail/M3-PARITY` |
+| ACC-12 | Settings export & import (`feature/settings/import`) | Import non-secret account/folder/display settings from JSON; credentials stay in Vault. No export: an App's page cannot hand the person a file, and the card for a file from the App's backend is not shown while the App is open | M3 | `mail/M3-PARITY` |
 | ACC-13 | Remove / reorder accounts (`account_settings_option.xml`) | Reorder accounts in rail/drawer; remove account purges local SQLite cache and revokes Vault binding | M3 | `mail/M3-PARITY` |
 
 ## 2. Folders & Sync
@@ -69,7 +69,7 @@ Every functional feature maps to a Chariox Mail design, target phase (`M1`–`M5
 | RD-06 | One-click / List-Unsubscribe (`message_view_option_menu.xml:unsubscribe`) | Parse RFC 2369 `List-Unsubscribe` and RFC 8058 `List-Unsubscribe-Post`; present safe Unsubscribe action (also exposed as `mail.unsubscribe` agent action) | M3 | `mail/M3-PARITY` |
 | RD-07 | Show all headers / raw message source (`message_view_option_menu.xml:show_headers`) | Modal/drawer displaying full RFC 5322 headers (including `Authentication-Results` SPF/DKIM/DMARC summary) and raw source | M3 | `mail/M3-PARITY` |
 | RD-08 | Export message as `.eml` (`message_view_option_menu.xml:export_eml`, `feature/mail/message/export`) | Download raw RFC 5322 `.eml` file via browser download / `files.export` | M3 | `mail/M3-PARITY` |
-| RD-09 | Print message (`message_view_option_menu.xml:print`) | Clean print stylesheet via `window.print()` on reader frame | M3 | `mail/M3-PARITY` |
+| RD-09 | Print message (`message_view_option_menu.xml:print`) | Not offered: the App sandbox ignores `window.print()`; the print stylesheet serves printing from the browser itself | M3 | `mail/M3-PARITY` |
 | RD-10 | Attachments: list, preview, save/download, share (`AttachmentCard.kt`, `AttachmentViewInfoMapper.kt`) | On-demand attachment download from IMAP, cached locally; inline preview for images/PDF/text, Save via browser download, Share via Web Share API / Chariox file export | M1 (download), M3 (preview/save) | `mail/M1-SEND`, `mail/M3-PARITY` |
 | RD-11 | Mark as read on view + delay (`ReadingMailSettingId.MARKED_AS_READ_ON_VIEW`) | Configurable immediately / after N seconds / manual | M3 | `mail/M3-PARITY` |
 | RD-12 | Post-remove & post-mark-unread navigation (`general_settings.xml:post_remove_navigation`, `post_mark_as_unread_navigation`) | Configurable Next message / Previous message / Return to list | M3 | `mail/M3-PARITY` |

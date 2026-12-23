@@ -1458,7 +1458,7 @@ describe('Row 1158: Apple Mail-style icon toolbar, Chariox menu, UI fonts, and p
     for (const expected of [
       'reply_all', 'forward', 'edit_as_new', 'toggle-read', 'star', 'label',
       'toggle-format', 'toggle-fixed-width', 'toggle-reader-theme',
-      'zoom-out', 'zoom-in', 'raw_headers', 'print', 'delete_permanent',
+      'zoom-out', 'zoom-in', 'raw_headers', 'delete_permanent',
     ]) {
       assert.ok(menuActions.includes(expected), `expected ${expected} inside #reader-more-menu`);
     }
@@ -1593,7 +1593,7 @@ describe('Row 1158: Apple Mail-style icon toolbar, Chariox menu, UI fonts, and p
       const menuEl = makeNode('div', { id: 'more-menu', class: 'chariox-menu hidden' });
       const item1 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'reply_all' } });
       const item2 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'forward' } });
-      const item3 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'print' } });
+      const item3 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'star' } });
       menuEl.children.push(item1, item2, item3);
 
       const picked = [];

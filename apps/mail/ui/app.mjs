@@ -793,25 +793,6 @@ const settings = createSettingsController({
       }
       reader.render(state);
     },
-    onExportSettings() {
-      const payload = {
-        schema: 'chariox.mail.settings.v1',
-        exportedAt: new Date().toISOString(),
-        preferences: state.preferences,
-        uiPrefs: state.uiPrefs,
-        accountAppearance: state.accountAppearance,
-        identitiesByAccount: state.identitiesByAccount,
-        allowedImageSenders: state.remoteImagePolicy.listAllowedSenders(),
-      };
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'chariox-mail-settings.json';
-      a.click();
-      URL.revokeObjectURL(url);
-      showToast('Exported non-secret settings JSON');
-    },
     async onImportSettings(parsed) {
       if (parsed.preferences) await updatePreferences(parsed.preferences);
       if (parsed.uiPrefs) state.uiPrefs = { ...state.uiPrefs, ...parsed.uiPrefs };
