@@ -904,6 +904,12 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
     metadata_server
         .await
         .expect("worker metadata fixture should join");
+    // Each refusal makes the home look the worker's key up again. That lookup is answered once
+    // here, and the home asks about the stopped turn after another refusal.
+    relay_state
+        .write()
+        .await
+        .pin_peer_public_key(WORKER_ID, worker_config.relay_public_key.clone());
     assert_eq!(
         cancellation.cancellation.prompt.id(),
         home_prompt_id,
