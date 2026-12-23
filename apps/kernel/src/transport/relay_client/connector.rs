@@ -1618,7 +1618,7 @@ async fn run_daemon_relay_connector_inner(
                                         {
                                             abort_leased_projection_pump_task(&mut leased_projection_pump_task);
                                             abort_inventory_refresh_task(&mut inventory_refresh_task);
-                                            break Some("relay heartbeat channel closed".to_string());
+                                            break Ok("relay heartbeat channel closed");
                                         }
                                     }
                                 }

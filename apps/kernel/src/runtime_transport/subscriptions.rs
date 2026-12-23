@@ -1307,7 +1307,9 @@ async fn row1625_machine_rename_pushes_relay_status_and_remote_machines_without_
         4,
     ));
     let runtime = Arc::new(KernelTransportRuntime::default());
-    let (outgoing_tx, mut outgoing_rx) = mpsc::channel(64);
+    let (priority_tx, _priority_rx) = mpsc::channel(64);
+    let (event_tx, mut outgoing_rx) = mpsc::channel(64);
+    let outgoing_tx = KernelOutgoingSender::new(priority_tx, event_tx);
     let (close_tx, _close_rx) = mpsc::unbounded_channel();
     let close_requested = Arc::new(AtomicBool::new(false));
     let loop_task = tokio::spawn(run_room_list_subscription_loop(
@@ -1324,14 +1326,10 @@ async fn row1625_machine_rename_pushes_relay_status_and_remote_machines_without_
     // Wait for initial RelayStatusChanged before triggering the rename.
     tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(frame) = outgoing_rx.recv().await {
-            if matches!(
-                frame,
-                KernelOutgoingFrame::Event {
-                    event: KernelEvent::RelayStatusChanged { .. },
-                    ..
+            if let KernelOutgoingFrame::Event { event, .. } = frame {
+                if matches!(*event, KernelEvent::RelayStatusChanged { .. }) {
+                    break;
                 }
-            ) {
-                break;
             }
         }
     })
@@ -1347,13 +1345,11 @@ async fn row1625_machine_rename_pushes_relay_status_and_remote_machines_without_
 
     let renamed = tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(frame) = outgoing_rx.recv().await {
-            if let KernelOutgoingFrame::Event {
-                event: KernelEvent::RelayStatusChanged { status },
-                ..
-            } = frame
-            {
-                if status.machine_alias.as_deref() == Some("Studio Desk") {
-                    return status;
+            if let KernelOutgoingFrame::Event { event, .. } = frame {
+                if let KernelEvent::RelayStatusChanged { status } = *event {
+                    if status.machine_alias.as_deref() == Some("Studio Desk") {
+                        return status;
+                    }
                 }
             }
         }
@@ -1374,13 +1370,11 @@ async fn row1625_machine_rename_pushes_relay_status_and_remote_machines_without_
         .unwrap();
     let renamed_twice = tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(frame) = outgoing_rx.recv().await {
-            if let KernelOutgoingFrame::Event {
-                event: KernelEvent::RelayStatusChanged { status },
-                ..
-            } = frame
-            {
-                if status.machine_alias.as_deref() == Some("Studio Desk 2") {
-                    return status;
+            if let KernelOutgoingFrame::Event { event, .. } = frame {
+                if let KernelEvent::RelayStatusChanged { status } = *event {
+                    if status.machine_alias.as_deref() == Some("Studio Desk 2") {
+                        return status;
+                    }
                 }
             }
         }
