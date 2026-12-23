@@ -14,8 +14,8 @@ import { filesBrowserChunk } from "./files/files-browser-chunk.js"
 
 type Windows = typeof import("./program-windows.js")
 type SettingsEntry = typeof import("./settings-window-entry.js")
-const windows = deferredChunk("windows", () => withWindowDecoders(import("./program-windows.js")))
-const settings = deferredChunk("settings", () => withWindowDecoders(import("./settings-window-entry.js")))
+const windows = deferredChunk("windows", () => import("./program-windows.js"), withWindowDecoders)
+const settings = deferredChunk("settings", () => import("./settings-window-entry.js"), withWindowDecoders)
 export const loadWindows = windows.load
 export const loadSettingsWindow = settings.load
 

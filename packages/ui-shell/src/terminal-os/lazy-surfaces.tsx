@@ -22,8 +22,8 @@ import { loadPhoneModelSheet } from "./phone-model-sheet-lazy.js"
  * failed, its place says so and offers a reload while the workspace around it stays (a lazy() rejection would unmount the shell),
  * and the next open asks again.
  */
-export function openedSurface<M extends object, P extends object>(scope: string, importChunk: () => Promise<M>, draw: (module: M, props: P) => ReactNode, failed: (props: P) => ReactNode, pending: (props: P) => ReactNode = () => null) {
-  const chunk = deferredChunk(scope, importChunk)
+export function openedSurface<M extends object, P extends object>(scope: string, importChunk: () => Promise<M>, draw: (module: M, props: P) => ReactNode, failed: (props: P) => ReactNode, pending: (props: P) => ReactNode = () => null, wrap?: (loading: Promise<M>) => Promise<M>) {
+  const chunk = deferredChunk(scope, importChunk, wrap)
   const Surface = memo(function Surface(props: P) {
     const state = useDeferredChunk(chunk)
     return state === "loading" ? pending(props) : state === "failed" ? failed(props) : draw(state, props)
@@ -156,7 +156,7 @@ const optionChooser = openedSurface("option-chooser.load", () => import("./optio
 const ownerViewIndicator = openedSurface("owner-view-indicator.load", () => import("./owner-view-indicator.js"), (module, props: OwnerViewIndicatorProps) => <module.OwnerViewIndicator {...props} />, () => null)
 
 type IncomingCallSurfaceProps = ComponentProps<typeof import("./programs/phone/incoming-call-surface.js")["IncomingCallSurface"]>
-const incomingCallSurface = openedSurface("incoming-call-surface.load", () => withWindowDecoders(import("./programs/phone/incoming-call-surface.js")), (module, props: IncomingCallSurfaceProps) => <module.IncomingCallSurface {...props} />, () => <ChunkLoadFailed message="The call screen did not load." />)
+const incomingCallSurface = openedSurface("incoming-call-surface.load", () => import("./programs/phone/incoming-call-surface.js"), (module, props: IncomingCallSurfaceProps) => <module.IncomingCallSurface {...props} />, () => <ChunkLoadFailed message="The call screen did not load." />, undefined, withWindowDecoders)
 export const IncomingCallSurface = incomingCallSurface.Surface
 
 type PhoneSimUnlockPromptProps = ComponentProps<typeof import("./sim-unlock-sheet.js")["default"]>

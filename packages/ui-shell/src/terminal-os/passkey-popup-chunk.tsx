@@ -8,7 +8,7 @@ import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import { Overlay } from "./overlay.js"
 import { usePasskeyHub } from "./passkey-context.js"
 
-const popup = deferredChunk("passkey-popup", () => withWindowDecoders(import("./passkey-popup.js")))
+const popup = deferredChunk("passkey-popup", () => import("./passkey-popup.js"), withWindowDecoders)
 export const loadPasskeyPopup = popup.load
 const noInstallFailures = createStore<readonly never[]>([])
 const emptyPasskeyState: PasskeyPopupState = { entries: [], focus: null }
