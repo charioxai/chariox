@@ -88,7 +88,7 @@ export const materialStyles = materialThemes + materialSurfaces + `
 }
 .terminal-os .shell .prompt-bar .prompt-box:focus-within { border-color: var(--accent); }
 .terminal-os .shell .prompt-composer::placeholder { opacity: 1; color: var(--muted); }
-.terminal-os .shell :is(.nav-row.active,.window-tab.active) {
+.terminal-os .shell :is(.nav-row.active,.nav-row[data-pressed],.window-tab.active) {
   background: var(--surface-selected);
   box-shadow: var(--glass-accent-bar) !important;
 }

@@ -13,7 +13,7 @@ import { useRoomNarrow } from "./use-room-narrow.js"
 import { PhoneSheet } from "./phone-sheet.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
-import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import { markPressed, useFastTouchTap } from "./use-fast-touch-tap.js"
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react"
 import { RoomViewRegistryContext } from "./room-view-registry-context.js"
 import { agentsOfRoom, kernelConnectivity, kernelSpeaksRoomBrowserDownloads, plainFailureText, type AgentSummary, type AppWindowMode, type ClientStorage, pendingRoom, paneDecisions, roomsOf, changeWorkflow, type FilesRegistryApi, type KernelId, type RoomChange, type Navigator, type RoomAgent, type RoomBanner, type RoomDecision, type RoomSession } from "@chariox/terminal-domain"
@@ -450,7 +450,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   const apps = useRoomApps(navigator, kernelId, roomId, menu && viewerOwnsRoom)
   useChoiceMenu(menu ? openTrigger.current : null, openMenu, () => setMenu(false), apps)
   const panelRegions = useRef<HTMLDivElement>(null)
-  useFastTouchTap(panelRegions, compact, "[data-room-agent]", ".room-section-items")
+  useFastTouchTap(panelRegions, compact, "[data-room-agent]", ".room-section-items", markPressed)
   useFastTouchTap(openMenu, compact && menu, 'button[role="menuitem"]:not(:disabled)', ".room-view-open-menu")
   const decisions = useKept(useMemo(() => paneDecisions(roomAgents, state.decisions), [roomAgents, state.decisions]))
   // A sub-agent's decision also shows in its own read-only pane; the first answer in either pane closes it.
