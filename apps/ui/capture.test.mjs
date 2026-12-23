@@ -130,7 +130,7 @@ for (const { id } of themes) test(`the still glass looks like the live one (${id
     return { most, visible: 100 * visible / a.length }
   }, [still.toString("base64"), live.toString("base64")])
   t.diagnostic(`${id}: at most ${most} of 255 apart, ${visible.toFixed(3)}% more than 6 apart`)
-  assert.ok(visible < 0.5, `${visible.toFixed(2)}% of the screen differs, by up to ${most} of 255`)
+  assert.ok(visible < 0.1, `${visible.toFixed(3)}% of the screen differs, by up to ${most} of 255`)
 })
 
 test("the glass is live while the window changes its size, and still again after", async t => {

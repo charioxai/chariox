@@ -199,7 +199,8 @@ ${shell} .agent-pane.pane-active {
   ${shell} :is(.agents-panel,.prompt-box,.dock,.window-frame,.person-call-dock-layer),
   .terminal-os[data-look] .person-call-dock-layer { backdrop-filter: var(--frost); }
   /* Only the wallpaper lies behind the pinned panel, the dock and the Prompt bar. A live blur
-     there runs again for every picture of a video beside it, so they show the still copy. */
+     there runs again for every picture of a video beside it, so they show the still copy.
+     The filter changes no colour: like the blur, it keeps the smooth letters and holds fixed menus. */
   ${frosted} .dock:not(.auto-hidden) { --wash: var(--chrome); }
   ${frosted}.agents-panel-beside .agents-panel.pinned:not([data-width="expanded"]),
   ${frosted} .dock:not(.auto-hidden),
@@ -207,6 +208,7 @@ ${shell} .agent-pane.pane-active {
     background: linear-gradient(var(--wash, var(--glass)), var(--wash, var(--glass))), var(--wall-frosted), var(--desktop);
     background-attachment: fixed;
     backdrop-filter: none;
+    filter: opacity(1);
   }
   /* Tiled windows share one stationary copy of the wallpaper so
      scrolling a transcript does not repaint the full blur on every frame. */
