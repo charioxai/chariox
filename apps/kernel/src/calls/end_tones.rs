@@ -34,8 +34,10 @@ mod tests {
     #[test]
     fn row_1803_two_soft_tones_with_a_pause_and_no_click() {
         let samples: Vec<i16> = pcm()
-            .chunks_exact(2)
-            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair))
             .collect();
         assert_eq!(samples.len(), 2 * TONE + PAUSE);
         let (first, rest) = samples.split_at(TONE);

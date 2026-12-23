@@ -127,7 +127,7 @@ async fn row_1803_the_person_hears_two_tones_only_when_the_other_side_ends_the_c
     assert!(matches!(ended[0].state, CallState::Ended { .. }));
     assert!(phone.bridge.is_bridged(&theirs), "the end shows at once");
     phone.service.audio_settled().await;
-    assert_eq!(phone.bridge.end_tones(), [theirs.clone()]);
+    assert_eq!(phone.bridge.end_tones(), std::slice::from_ref(&theirs));
     assert!(!phone.bridge.is_bridged(&theirs), "call audio stopped");
 
     let (own, _) = answer().await;
