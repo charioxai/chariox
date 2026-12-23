@@ -121,7 +121,8 @@ test("the line under a Room is as high without its pane overview as with it", { 
   for (const width of [390, 1440]) {
     const page = await browser.newPage({ viewport: { width, height: 700 } })
     await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}${phoneShellStyles}</style><body style="margin:0"><div class="terminal-os"><div class="shell variant-a">
-      <footer class="app-kernel-footer room-window-footer">${field}${panes}</footer><footer class="app-kernel-footer room-window-footer">${field}</footer></div></div></body></html>`)
+      <main><section><footer class="app-kernel-footer room-window-footer">${field}${panes}</footer></section><section><footer class="app-kernel-footer room-window-footer">${field}</footer></section></main></div></div></body></html>`)
+    // Each line stands in a box of its own, so none is stretched to the height of the other or of the shell's own rows.
     const [shown, hidden] = await page.locator("footer").evaluateAll(lines => lines.map(line => line.getBoundingClientRect().height))
     assert.equal(hidden, shown, `${width} px wide`)
     await page.close()
