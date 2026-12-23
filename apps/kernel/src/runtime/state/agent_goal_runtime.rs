@@ -518,15 +518,12 @@ impl KernelRuntimeState {
                 state.owned.clear_unresponsive_turn_retries(&agent_id);
                 return;
             };
-            if session.status() == crate::session::SessionStatus::Ended
-                || state
-                    .owned
-                    .prompt_state_owner
-                    .active_prompt_for_agent(&session, &agent_id)
-                    .is_some()
-            {
+            if session.status() == crate::session::SessionStatus::Ended {
+                state.owned.clear_unresponsive_turn_retries(&agent_id);
                 return;
             }
+            // Another message may have started a turn meanwhile. The failure notice was held back
+            // for this retry, so it still goes out and waits in the queue behind that turn.
             let retry_result = match mode {
                 UnresponsiveRetryMode::ResendRequest => {
                     state

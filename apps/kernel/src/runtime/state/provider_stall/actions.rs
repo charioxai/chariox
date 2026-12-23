@@ -332,9 +332,10 @@ impl KernelRuntimeState {
                 "Continue from where the previous turn was interrupted. Do not repeat any steps, commands, or actions you already completed.",
                 PromptStatus::Queued,
             )
-            .with_hidden_system_context(
-                "The previous provider process stopped unexpectedly before finishing the reply. Your resumed conversation already contains the original request and any steps executed before the crash; check the current state and finish only the remaining work without repeating already executed steps.",
-            )
+            .with_hidden_system_context(format!(
+                "The previous provider process stopped unexpectedly before finishing the reply. Your resumed conversation already contains the original request and any steps executed before the crash; check the current state and finish only the remaining work without repeating already executed steps.\n\nThe interrupted request was:\n{}",
+                original.prompt(),
+            ))
         } else {
             PromptQueueItem::new(
                 self.owned.session_store.reserve_prompt_id(),

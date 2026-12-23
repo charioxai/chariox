@@ -415,7 +415,12 @@ impl KernelRuntimeState {
                     let (max_retries, retry_mode) = match failure.kind {
                         crate::provider::TurnOutcomeKind::ProviderCrashed => (
                             super::agent_goal_runtime::PROVIDER_CRASHED_TURN_MAX_RETRIES,
-                            super::agent_goal_runtime::UnresponsiveRetryMode::ContinueCrashedTurn,
+                            // A request the provider never received is not in its conversation.
+                            if active_prompt.delivery_pending() {
+                                super::agent_goal_runtime::UnresponsiveRetryMode::ResendRequest
+                            } else {
+                                super::agent_goal_runtime::UnresponsiveRetryMode::ContinueCrashedTurn
+                            },
                         ),
                         _ => (
                             super::agent_goal_runtime::UNRESPONSIVE_TURN_MAX_RETRIES,

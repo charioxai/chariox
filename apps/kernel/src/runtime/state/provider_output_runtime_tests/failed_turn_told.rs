@@ -2,7 +2,7 @@
 //! reason: to the parent through `child_finished`, else to the agents whose messages started the
 //! turn, else to the owner's Inbox. The Room always reads why it stopped. A person's Stop and a
 //! turn that answered tell nobody.
-use super::child_finished::{family, team_with, Team};
+use super::child_finished::{family, team_with, Family, Team};
 use super::*;
 use crate::durable_state::agent_lifecycle::InboxEvent;
 
@@ -465,6 +465,132 @@ async fn row1601_dead_antigravity_provider_crash_continues_once_without_resendin
             .is_none(),
         "provider crash must only auto-continue once, not loop on repeated crashes"
     );
+}
+
+fn mid_turn_crash() -> crate::provider::TurnOutcome {
+    crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::ProviderCrashed,
+        true,
+        "Antigravity stopped unexpectedly before finishing the reply.",
+    )
+}
+
+/// The lead's running turn, on a conversation that Antigravity can resume.
+fn resumable_lead_turn(team: &Family, retry_base_ms: u64) -> crate::session::PromptQueueItem {
+    let owned = &team.runtime.owned;
+    owned
+        .goal_continuation_retry_base_ms
+        .store(retry_base_ms, std::sync::atomic::Ordering::Relaxed);
+    owned
+        .agent_store
+        .set_agent_provider_resume_state(
+            &team.parent,
+            crate::provider::ProviderResumeState::from_antigravity_session_id("ag-r1601-session"),
+        )
+        .unwrap();
+    let session = owned.session_store.get_session(&team.room).unwrap();
+    owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, &team.parent)
+        .expect("the lead's turn runs")
+}
+
+/// Waits up to 3 s for `find` to see the prompt a crash retry sent.
+async fn retried_prompt(
+    find: impl Fn() -> Option<crate::session::PromptQueueItem>,
+) -> crate::session::PromptQueueItem {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Some(prompt) = find() {
+            return prompt;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the interrupted request must not be lost"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// Row 1601: a message that starts a turn before the retry must not swallow the interrupted
+/// request; its continuation waits in the queue and names the request.
+#[tokio::test]
+async fn row1601_crash_continuation_waits_behind_a_message_that_came_first() {
+    let team = family("row1601-crash-then-message", 0, None, true).await;
+    let (runtime, room, lead) = (&team.runtime, team.room.as_str(), team.parent.as_str());
+    let interrupted = resumable_lead_turn(&team, 400);
+    fail_turn(runtime, room, lead, interrupted.id(), mid_turn_crash()).await;
+
+    let agent = runtime.owned.agent_store.get_agent(lead).unwrap();
+    let attachment = runtime
+        .ensure_agent_message_attachment(room, &agent)
+        .unwrap();
+    let mut message = crate::app::KernelPreparedPromptSubmission {
+        session_id: room.into(),
+        prompt: crate::session::PromptQueueItem::new(
+            runtime.owned.session_store.reserve_prompt_id(),
+            attachment,
+            lead,
+            "a message that came first",
+            crate::session::PromptStatus::Queued,
+        ),
+        force_queue: false,
+        refresh_projection: true,
+    };
+    message
+        .prepare_task_prompt_identity(|| runtime.owned.session_store.reserve_prompt_id())
+        .unwrap();
+    runtime.submit_prepared_prompt(message).await.unwrap();
+
+    let queued = retried_prompt(|| {
+        let session = runtime.owned.session_store.get_session(room).unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .peek_next_queued_prompt(&session, lead)
+    })
+    .await;
+    assert!(
+        queued.prompt().contains("Do not repeat"),
+        "{:?}",
+        queued.prompt()
+    );
+    assert!(
+        queued
+            .hidden_system_context()
+            .contains(interrupted.prompt()),
+        "after another turn the continuation must say which request was interrupted"
+    );
+}
+
+/// Row 1601: when the program ends before it received the request, the resumed conversation
+/// does not hold it, so the whole request is sent again.
+#[tokio::test]
+async fn row1601_crash_before_delivery_sends_the_whole_request_again() {
+    let team = family("row1601-crash-before-delivery", 0, None, true).await;
+    let (runtime, room, lead) = (&team.runtime, team.room.as_str(), team.parent.as_str());
+    let undelivered = resumable_lead_turn(&team, 40);
+    let session = runtime.owned.session_store.get_session(room).unwrap();
+    runtime
+        .owned
+        .prompt_state_owner
+        .set_active_prompt_status_for_test(
+            &session,
+            lead,
+            crate::session::PromptStatus::Dispatching,
+        );
+    fail_turn(runtime, room, lead, undelivered.id(), mid_turn_crash()).await;
+
+    let resent = retried_prompt(|| {
+        let session = runtime.owned.session_store.get_session(room).unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, lead)
+            .filter(|prompt| prompt.id() != undelivered.id())
+    })
+    .await;
+    assert_eq!(resent.prompt(), undelivered.prompt());
 }
 
 /// Row 1477 (Miguel 19:02Z): failure/stopped notices go to the agent's parent/coordinator FIRST,
