@@ -7,6 +7,15 @@ import type { NativeSelection, NoteSurface } from "./registry.js"
 
 export type DomNoteTarget = { element: Element; agentId: string | null; native: NativeSelection; surface: NoteSurface }
 const elementFor = (node: Node | null) => node instanceof Element ? node : node?.parentElement ?? null
+/** Sheets, modals and popups never show the floating "Leave a note" button (row 1842). */
+export const sheetOrPopupSelector = '.shell-overlay,dialog,[role="alertdialog"],[aria-modal="true"],[data-phone-sheet],.app-popup,.provider-menu,.session-flyout-panel,.sub-agents-popup,.desk-arrangement-popover,.phone-model-sheet,.phone-room-menu'
+const openModalSelector = '.shell-overlay:not([hidden]):not([inert]) > [aria-modal="true"],dialog[open]:not([data-modeless])'
+export function hasOpenNoteBlockingModal(doc: Document = document): boolean {
+  for (const modal of doc.querySelectorAll(openModalSelector)) {
+    if (!modal.closest('[hidden],[inert]') && !modal.closest(privateOverlaySelector)) return true
+  }
+  return false
+}
 const stableSelector = '[data-vault-panel],[data-extensions-panel],[data-slices-panel],[data-note-surface-id],[data-entry-key],[data-render-key],[data-workflow-node-id],[data-id],[id]'
 function stableId(element: Element): string {
   for (const key of ["data-note-surface-id", "data-entry-key", "data-render-key", "data-workflow-node-id", "data-id", "id"]) {
@@ -21,11 +30,12 @@ function stableId(element: Element): string {
   return path.join("/") || "body"
 }
 export function readDomNoteTarget(sessionId: string | null = null, control?: HTMLInputElement | HTMLTextAreaElement): DomNoteTarget | null {
+  if (hasOpenNoteBlockingModal()) return null
   const active = control ?? document.activeElement
   if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
     const hasControlSelection = active.selectionStart !== null && active.selectionEnd !== null && active.selectionStart !== active.selectionEnd
     if (control || hasControlSelection) {
-      if (!active.isConnected || active.closest(protectedSelector + "," + privateOverlaySelector) || !hasControlSelection) return null
+      if (!active.isConnected || active.closest(protectedSelector + "," + privateOverlaySelector + "," + sheetOrPopupSelector) || !hasControlSelection) return null
       const style = getComputedStyle(active), box = active.getBoundingClientRect()
       if (style.display === "none" || style.visibility === "hidden" || box.width <= 0 || box.height <= 0) return null
       return makeTarget(active, active.value.slice(active.selectionStart!, active.selectionEnd!), null, sessionId, active)
@@ -35,7 +45,8 @@ export function readDomNoteTarget(sessionId: string | null = null, control?: HTM
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null
   const range = selection.getRangeAt(0), start = elementFor(range.startContainer), end = elementFor(range.endContainer)
   if (!start || !end || !start.isConnected || !end.isConnected
-    || start.closest(privateOverlaySelector) || end.closest(privateOverlaySelector)) return null
+    || start.closest(privateOverlaySelector + "," + sheetOrPopupSelector)
+    || end.closest(privateOverlaySelector + "," + sheetOrPopupSelector)) return null
   const pane = start.closest('[data-agent-id].freeform-agent-pane')
   if (pane && !pane.contains(end)) return null
   const element = start.closest(stableSelector) ?? start.closest('section,article,main,dialog,aside') ?? document.body
