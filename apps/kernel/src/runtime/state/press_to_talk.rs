@@ -140,34 +140,38 @@ impl KernelRuntimeState {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(super) async fn run_press_to_talk(&self) {
         self.keep_speech_loaded();
-        tokio::join!(
-            self.listen_to_presses(),
-            self.load_recogniser_while_locked()
-        );
+        tokio::join!(self.listen_to_presses(), self.load_speech_while_locked());
     }
 
-    /// So that the first question does not wait for it either.
+    /// So that the first question does not wait for a model either.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn load_recogniser_while_locked(&self) {
-        let dictation = &self.owned.dictation;
-        if !dictation.uses_parakeet() {
-            return;
-        }
+    async fn load_speech_while_locked(&self) {
         let device = self.device_services();
-        let on_call = || self.owned.calls.call_open();
+        let calls = &self.owned.calls;
+        let on_call = || calls.call_open();
         crate::speech_rest::load_while_locked(
             device.subscribe_lock_changes(),
-            || device.speech_rest(on_call(), true),
+            || device.speech_rest(on_call()),
             || {
-                let dictation = Arc::clone(dictation);
+                // Without a PIN the phone answers everybody, and no voice is checked.
+                let check = calls
+                    .owner_voice()
+                    .filter(|_| device.is_pin_configured())
+                    .and_then(|voice| voice.check_for_microphone(&self.kernel_owner_user_id()));
+                let (state, calls) = (self.device_services_arc(), Arc::downgrade(calls));
+                let loads = self.load_speech(check, move || {
+                    let on_call = calls.upgrade().is_some_and(|calls| calls.call_open());
+                    state.is_locked()
+                        && state.speech_rest(on_call) == crate::speech_rest::Rest::Kept
+                });
                 async {
-                    let _ = tokio::task::spawn_blocking(move || dictation.warm_for_call()).await;
+                    let _ = loads.await;
                 }
             },
             // A call needs it now.
             || {
                 if !on_call() {
-                    dictation.stop_loading();
+                    self.owned.dictation.stop_loading();
                 }
             },
         )
@@ -200,21 +204,21 @@ impl KernelRuntimeState {
         }
     }
 
-    /// Loading takes longer than the question. Who talks to the locked phone finds the recogniser loaded.
+    /// Loading takes longer than the question. Who talks to the locked phone finds the models loaded.
     fn keep_speech_loaded(&self) {
         let owned = &self.owned;
-        let rule = |loads_slowly| {
+        let rule = || {
             // The calls own the models that ask.
             let (device, calls) = (Arc::clone(&owned.device), Arc::downgrade(&owned.calls));
             move || {
                 let on_call = calls.upgrade().is_some_and(|calls| calls.call_open());
-                device.speech_rest(on_call, loads_slowly)
+                device.speech_rest(on_call)
             }
         };
-        owned.dictation.rest().follow(rule(true));
-        owned.voice.rest().follow(rule(false));
+        owned.dictation.rest().follow(rule());
+        owned.voice.rest().follow(rule());
         if let Some(voice) = owned.calls.owner_voice() {
-            voice.rest().follow(rule(false));
+            voice.rest().follow(rule());
         }
     }
 
@@ -337,21 +341,24 @@ impl KernelRuntimeState {
                 dictation,
                 &self.kernel_owner_user_id(),
             ));
-        self.load_for_a_question(voice.clone());
+        // Most often they are loaded already.
+        let locked = self.device_services_arc();
+        self.load_speech(voice.clone(), move || locked.is_locked());
         let show = |talk| device.show_talk(Some(named(talk)));
         named(listen(recorder, transcriber, voice, show).await)
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    fn load_for_a_question(
+    fn load_speech(
         &self,
         check: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
-    ) {
+        wanted: impl Fn() -> bool + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
         let (dictation, voice) = (self.dictation_service(), Arc::clone(&self.owned.voice));
-        let (device, owner) = (self.device_services_arc(), self.kernel_owner_user_id());
+        let owner = self.kernel_owner_user_id();
         tokio::task::spawn_blocking(move || {
             crate::speech_rest::load_in_order(
-                || device.is_locked(),
+                wanted,
                 || {
                     if dictation.uses_parakeet() {
                         dictation.warm_for_call();
@@ -364,7 +371,7 @@ impl KernelRuntimeState {
                 },
                 || voice.prepare_to_speak(&owner),
             );
-        });
+        })
     }
 
     /// Gives the words to the agent as the person's own turn, shows the answer on the lock screen and says it, both

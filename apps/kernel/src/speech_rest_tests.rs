@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 
 const TALKS: Machine = Machine {
     talks_while_locked: true,
-    loads_slowly: true,
     in_use: false,
     memory_short: false,
     battery_low: false,
@@ -34,13 +33,8 @@ async fn is_kept(machine: Machine) -> bool {
 }
 
 #[tokio::test(start_paused = true)]
-async fn row_1409_only_the_recogniser_stays_for_who_talks_to_the_locked_phone() {
+async fn row_1409_the_models_stay_for_who_talks_to_the_locked_phone() {
     assert!(is_kept(TALKS).await);
-    let quicker = Machine {
-        loads_slowly: false,
-        ..TALKS
-    };
-    assert_eq!(stays(quicker, 0, quicker).await, 300);
     let off = Machine {
         talks_while_locked: false,
         ..TALKS
@@ -137,7 +131,7 @@ async fn done(turns: &[(u64, bool)], rest: impl Fn(u64) -> Rest) -> Vec<(&'stati
 }
 
 #[tokio::test(start_paused = true)]
-async fn row_1409_the_recogniser_loads_only_while_nobody_uses_the_phone() {
+async fn row_1409_the_models_load_only_while_nobody_uses_the_phone() {
     let ready = |_| Rest::Kept;
     // Once for each lock.
     let twice = [(10, true), (500, false), (600, true)];
@@ -152,7 +146,7 @@ async fn row_1409_the_recogniser_loads_only_while_nobody_uses_the_phone() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn row_1409_a_warm_phone_loads_the_recogniser_once_it_is_cooler() {
+async fn row_1409_a_warm_phone_loads_the_models_once_it_is_cooler() {
     let cooler_at_100 = |second| {
         if second < 100 {
             Rest::AtOnce

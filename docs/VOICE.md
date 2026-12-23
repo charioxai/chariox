@@ -127,13 +127,13 @@ Chariox separates **where intelligence and policy run** (always the kernel) from
 ### How long models stay loaded
 
 A model leaves memory five minutes after its last use. For a person who has turned on talking to the locked phone, the
-speech recognition model stays without a time limit, because loading it takes longer than a question; it is loaded a few
-seconds after the phone is locked. The local voice and the voice check still go after five minutes. All of them go within
-seconds when less than an eighth of the memory is left, when the phone warns of a low battery, and above 75 °C, but not
-while somebody talks (`speech_rest.rs`).
+speech recognition model, the voice check and the local voice stay without a time limit, because loading them takes longer
+than a question; they are loaded a few seconds after the phone is locked. They go within seconds when less than an eighth
+of the memory is left, when the phone warns of a low battery, and above 75 °C, but not while somebody talks
+(`speech_rest.rs`).
 
 A phone loads one model at a time, on its small cores: first the one for the words, then the voice check, then the voice
-that answers. Unlocking the phone ends a load of the speech recognition model, and nothing more is loaded for the question.
+that answers. Unlocking the phone ends a load of the speech recognition model, and no further model begins to load.
 
 ### Local TTS engine
 

@@ -793,11 +793,7 @@ impl DeviceServices {
     }
 
     /// Whether a model for speech may stay loaded. `on_call`: somebody talks in a call.
-    pub(crate) fn speech_rest(
-        &self,
-        on_call: bool,
-        loads_slowly: bool,
-    ) -> crate::speech_rest::Rest {
+    pub(crate) fn speech_rest(&self, on_call: bool) -> crate::speech_rest::Rest {
         let talks_while_locked = self.talks_while_locked();
         if !talks_while_locked {
             return crate::speech_rest::Rest::Soon;
@@ -811,7 +807,6 @@ impl DeviceServices {
         });
         crate::speech_rest::Machine {
             talks_while_locked,
-            loads_slowly,
             in_use: on_call || talks_now,
             memory_short: crate::speech_rest::memory_is_short(),
             battery_low: self.battery_low.load(std::sync::atomic::Ordering::SeqCst),

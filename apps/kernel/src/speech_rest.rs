@@ -1,5 +1,5 @@
-//! When the speech models give their memory back, and when one is loaded for later. All three together hold about
-//! 1.1 GB. On its small cores a phone needs 17 s for the recogniser, so only that one is kept for the next question.
+//! When the speech models give their memory back, and when they are loaded for later. All three together hold about
+//! 1.1 GB. On its small cores a phone needs half a minute to load them, so they are kept for the next question.
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ pub(crate) const SOON: Duration = Duration::from_secs(5 * 60);
 const QUIET: Duration = Duration::from_secs(10);
 /// How often the machine is looked at while a model stays. Without a loaded model it is not looked at.
 const LOOK: Duration = Duration::from_secs(5);
-/// Somebody who locks the phone only to unlock it again does not need the recogniser.
+/// Somebody who locks the phone only to unlock it again does not need the models.
 #[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
 const SETTLED: Duration = Duration::from_secs(5);
 /// How often a phone that is too warm to load is looked at.
@@ -25,7 +25,7 @@ const MEMORY_SHARE: u64 = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rest {
     Soon,
-    /// The person talks to the locked phone, and the next question must not wait for this model.
+    /// The person talks to the locked phone, and the next question must not wait for a model.
     Kept,
     AtOnce,
     /// Somebody talks right now; it is asked again.
@@ -33,21 +33,21 @@ pub(crate) enum Rest {
 }
 
 /// Loads what a question to the locked phone needs, one after the other in the order it is needed: the words, whose
-/// voice it is, and the voice that answers. Nothing more loads once the phone is in use again.
+/// voice it is, and the voice that answers. Nothing more loads once it is not wanted any more, as after the unlock.
 #[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
 pub(crate) fn load_in_order(
-    locked: impl Fn() -> bool,
+    wanted: impl Fn() -> bool,
     recogniser: impl FnOnce(),
     voice_check: impl FnOnce(),
     speaking_voice: impl FnOnce(),
 ) {
-    if locked() {
+    if wanted() {
         recogniser();
     }
-    if locked() {
+    if wanted() {
         voice_check();
     }
-    if locked() {
+    if wanted() {
         speaking_voice();
     }
 }
@@ -56,8 +56,6 @@ pub(crate) fn load_in_order(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Machine {
     pub talks_while_locked: bool,
-    /// The model is the one that takes longest to load.
-    pub loads_slowly: bool,
     pub in_use: bool,
     pub memory_short: bool,
     pub battery_low: bool,
@@ -77,10 +75,6 @@ impl Machine {
             } => Rest::Soon,
             Self { in_use: true, .. } => Rest::InUse,
             _ if short || hot => Rest::AtOnce,
-            Self {
-                loads_slowly: false,
-                ..
-            } => Rest::Soon,
             _ => Rest::Kept,
         }
     }
@@ -140,8 +134,8 @@ impl ModelRest {
     }
 }
 
-/// Loads the recogniser once the phone was locked for a moment: with a person's programs at work as well, the phone gets
-/// too hot. Unlocked before it was loaded, the load ends. Once for each lock, so that a phone short of memory does not
+/// Loads the models once the phone was locked for a moment: with a person's programs at work as well, the phone gets
+/// too hot. Unlocked before they were loaded, the load ends. Once for each lock, so that a phone short of memory does not
 /// load and drop it again and again.
 #[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
 pub(crate) async fn load_while_locked<Loading: std::future::Future<Output = ()>>(
