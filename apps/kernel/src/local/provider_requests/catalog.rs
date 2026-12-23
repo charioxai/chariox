@@ -1012,10 +1012,10 @@ fn bounded_output(
 }
 
 /// `opencode auth list` under the profile's roots: the official CLI accepts the
-/// stored login files. Returns the resolved executable.
-fn run_opencode_auth_list(
+/// stored login files. Returns the resolved executable and stdout summary.
+fn run_opencode_auth_list_output(
     environment: &BTreeMap<String, String>,
-) -> Result<std::path::PathBuf, DaemonError> {
+) -> Result<(std::path::PathBuf, String), DaemonError> {
     let executable = resolve_opencode_executable()?;
     // MP-08 / MP-10 / MP-11: auth list exits before background model refresh
     // settles, which can strand its native lock ahead of explicit provisioning.
@@ -1042,7 +1042,16 @@ fn run_opencode_auth_list(
             ),
         });
     }
-    Ok(executable)
+    Ok((
+        executable,
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    ))
+}
+
+fn run_opencode_auth_list(
+    environment: &BTreeMap<String, String>,
+) -> Result<std::path::PathBuf, DaemonError> {
+    run_opencode_auth_list_output(environment).map(|(executable, _)| executable)
 }
 
 struct ObservedOpenCodeProfile {
@@ -1501,6 +1510,140 @@ pub(crate) fn opencode_provider_api_key(
         .map(str::trim)
         .filter(|key| valid_opencode_secret(key))
         .map(|key| zeroize::Zeroizing::new(key.to_string()))
+}
+
+/// Non-secret inventory of configured OpenCode services before/after an
+/// interactive `opencode auth logout`, covering both `auth.json` keys and
+/// `opencode auth list` entries (for OpenCode CLI versions that keep logins in
+/// their own database).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OpenCodeServiceSnapshot {
+    pub auth_json_ids: std::collections::BTreeSet<String>,
+    pub cli_entries: Option<Vec<String>>,
+}
+
+impl OpenCodeServiceSnapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.auth_json_ids.is_empty()
+            && self
+                .cli_entries
+                .as_ref()
+                .is_none_or(|entries| entries.is_empty())
+    }
+
+    pub(crate) fn removed_compared_to(&self, after: &Self) -> bool {
+        let auth_removed = !self.auth_json_ids.is_empty()
+            && after.auth_json_ids.len() < self.auth_json_ids.len()
+            && self
+                .auth_json_ids
+                .iter()
+                .any(|service_id| !after.auth_json_ids.contains(service_id));
+        let cli_removed = match (&self.cli_entries, &after.cli_entries) {
+            (Some(before_cli), Some(after_cli)) => {
+                !before_cli.is_empty()
+                    && after_cli.len() < before_cli.len()
+                    && opencode_multiset_has_removal(before_cli, after_cli)
+            }
+            _ => false,
+        };
+        auth_removed || cli_removed
+    }
+}
+
+fn opencode_multiset_has_removal(before: &[String], after: &[String]) -> bool {
+    let mut after_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for entry in after {
+        *after_counts.entry(entry.as_str()).or_default() += 1;
+    }
+    let mut before_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for entry in before {
+        *before_counts.entry(entry.as_str()).or_default() += 1;
+    }
+    before_counts
+        .into_iter()
+        .any(|(entry, count)| after_counts.get(entry).copied().unwrap_or(0) < count)
+}
+
+fn strip_ansi_sequences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_opencode_credential_count_line(normalized: &str) -> bool {
+    let mut parts = normalized.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && first.chars().all(|ch| ch.is_ascii_digit())
+        && matches!(second, "credential" | "credentials")
+}
+
+/// Parses non-secret service summary rows from `opencode auth list` stdout.
+pub(crate) fn parse_opencode_auth_list_entries(stdout: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    for raw_line in stdout.lines() {
+        let plain = strip_ansi_sequences(raw_line);
+        let trimmed = plain.trim_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '┌' | '│' | '└' | '├' | '─' | '●' | '◆' | '◇' | '•')
+        });
+        let normalized = trimmed
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if normalized == "environment" || normalized.starts_with("environment ") {
+            break;
+        }
+        if normalized.is_empty()
+            || normalized.starts_with("credentials")
+            || normalized.starts_with("no credentials")
+            || normalized == "none"
+            || is_opencode_credential_count_line(&normalized)
+        {
+            continue;
+        }
+        entries.push(normalized);
+    }
+    entries.sort();
+    entries
+}
+
+/// Captures configured OpenCode services (both `auth.json` keys and
+/// `opencode auth list` entries) without retaining any credential values.
+pub(crate) fn opencode_service_snapshot(
+    environment: &BTreeMap<String, String>,
+) -> OpenCodeServiceSnapshot {
+    let auth_json_ids = read_opencode_auth_document(environment)
+        .and_then(|document| {
+            document
+                .as_object()
+                .map(|entries| entries.keys().cloned().collect())
+        })
+        .unwrap_or_default();
+    let cli_entries = run_opencode_auth_list_output(environment)
+        .ok()
+        .map(|(_, stdout)| parse_opencode_auth_list_entries(&stdout));
+    OpenCodeServiceSnapshot {
+        auth_json_ids,
+        cli_entries,
+    }
 }
 
 /// Non-reversible SHA-256 fingerprints of stored OpenCode Go and Zen keys so

@@ -301,6 +301,18 @@ async fn start_terminal_provider_auth(
     let opencode_console_before = (provider == "opencode"
         && operation == crate::runtime::state::ProviderAuthProcessOperation::Login)
         .then(|| crate::local::provider_requests::opencode_console_key_fingerprints(&environment));
+    let opencode_services_before = if provider == "opencode"
+        && operation == crate::runtime::state::ProviderAuthProcessOperation::Logout
+    {
+        let snapshot_env = environment.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::local::provider_requests::opencode_service_snapshot(&snapshot_env)
+        })
+        .await
+        .ok()
+    } else {
+        None
+    };
     let cleanup_profile_on_duplicate = operation
         == crate::runtime::state::ProviderAuthProcessOperation::Login
         && profile_eligible_for_duplicate_cleanup(&profile);
@@ -318,6 +330,7 @@ async fn start_terminal_provider_auth(
         login_method: method.clone(),
         cleanup_profile_on_duplicate,
         opencode_console_before,
+        opencode_services_before,
         opencode_companion_synced: false,
         setup_token: setup_login.clone(),
         vault_origin: if operation == crate::runtime::state::ProviderAuthProcessOperation::Login {
@@ -737,6 +750,7 @@ pub(crate) async fn execute_get_provider_login_status_request(
         let profile = record.account_profile.clone();
         let login_method = record.login_method.clone();
         let opencode_console_before = record.opencode_console_before;
+        let opencode_services_before = record.opencode_services_before.clone();
         let config = runtime_state.config_snapshot().await;
         let refresh_result = tokio::task::spawn_blocking(move || {
             // Observe any already-authenticated Antigravity siblings missing their account ID
@@ -763,16 +777,19 @@ pub(crate) async fn execute_get_provider_login_status_request(
             let environment = registry
                 .resolve_environment(&owner, &provider, &profile)
                 .ok();
-            let sync_opencode_companion = !(provider == "opencode"
-                && record.operation == crate::runtime::state::ProviderAuthProcessOperation::Login
-                && matches!(login_method.as_deref(), Some("terminal") | None)
-                && opencode_console_before.is_some_and(|(before_go, before_zen)| {
-                    environment.as_ref().is_some_and(|env| {
-                        let (after_go, after_zen) =
-                            crate::local::provider_requests::opencode_console_key_fingerprints(env);
-                        after_go == before_go && after_zen == before_zen
-                    })
-                }));
+            let sync_opencode_companion = record.operation
+                == crate::runtime::state::ProviderAuthProcessOperation::Login
+                && !(provider == "opencode"
+                    && matches!(login_method.as_deref(), Some("terminal") | None)
+                    && opencode_console_before.is_some_and(|(before_go, before_zen)| {
+                        environment.as_ref().is_some_and(|env| {
+                            let (after_go, after_zen) =
+                                crate::local::provider_requests::opencode_console_key_fingerprints(
+                                    env,
+                                );
+                            after_go == before_go && after_zen == before_zen
+                        })
+                    }));
             let refreshed =
                 crate::local::provider_requests::refresh_provider_account_profile_after_login(
                     &registry,
@@ -787,6 +804,13 @@ pub(crate) async fn execute_get_provider_login_status_request(
                 &provider,
                 login_method.as_deref(),
                 opencode_console_before,
+                environment.as_ref(),
+                &refreshed,
+            );
+            let logout_service_removed = opencode_logout_removed_service(
+                record.operation,
+                &provider,
+                opencode_services_before.as_ref(),
                 environment.as_ref(),
                 &refreshed,
             );
@@ -817,15 +841,27 @@ pub(crate) async fn execute_get_provider_login_status_request(
                     environment.as_ref(),
                     &refreshed,
                 );
-                Ok((refreshed, final_authenticated))
+                Ok((refreshed, final_authenticated, false))
             } else {
-                Ok((refreshed, login_authenticated))
+                Ok((refreshed, login_authenticated, logout_service_removed))
             }
         })
         .await
         .map_err(|error| provider_auth_task_error("refresh provider login", error))?;
-        let (authenticated, refresh_error, duplicate_rejection) = match refresh_result {
-            Ok((_profile, login_authenticated)) => (login_authenticated, None, false),
+        let (
+            authenticated,
+            has_remaining_services,
+            logout_service_removed,
+            refresh_error,
+            duplicate_rejection,
+        ) = match refresh_result {
+            Ok((profile, login_authenticated, logout_service_removed)) => (
+                login_authenticated,
+                !profile.services.is_empty(),
+                logout_service_removed,
+                None,
+                false,
+            ),
             Err(error) => {
                 let duplicate_rejection =
                     matches!(error, DaemonError::DuplicateProviderAccount { .. });
@@ -838,7 +874,13 @@ pub(crate) async fn execute_get_provider_login_status_request(
                         &error,
                     )?;
                 }
-                (false, Some(error.to_string()), duplicate_rejection)
+                (
+                    false,
+                    false,
+                    false,
+                    Some(error.to_string()),
+                    duplicate_rejection,
+                )
             }
         };
         if duplicate_rejection
@@ -865,6 +907,7 @@ pub(crate) async fn execute_get_provider_login_status_request(
             record.operation,
             authenticated,
             refresh_error.is_some(),
+            logout_service_removed,
         );
         let now_ms = crate::session::unix_epoch_ms();
         if succeeded && record.provider == "opencode" {
@@ -873,9 +916,12 @@ pub(crate) async fn execute_get_provider_login_status_request(
                 &record.account_profile,
             );
         }
-        if succeeded
-            && record.operation == crate::runtime::state::ProviderAuthProcessOperation::Logout
-        {
+        if should_mark_provider_profile_logged_out(
+            succeeded,
+            record.operation,
+            authenticated,
+            has_remaining_services,
+        ) {
             let _ = runtime_state
                 .provider_account_profile_registry()
                 .mark_logged_out(owner_user_id, &record.provider, &record.account_profile);
@@ -929,6 +975,18 @@ pub(crate) async fn execute_get_provider_login_status_request(
             .await;
     }
     Ok(LocalDaemonResponse::ProviderLoginStatus { login: status })
+}
+
+fn should_mark_provider_profile_logged_out(
+    succeeded: bool,
+    operation: crate::runtime::state::ProviderAuthProcessOperation,
+    authenticated: bool,
+    has_remaining_services: bool,
+) -> bool {
+    succeeded
+        && operation == crate::runtime::state::ProviderAuthProcessOperation::Logout
+        && !authenticated
+        && !has_remaining_services
 }
 
 fn profile_eligible_for_duplicate_cleanup(
@@ -1030,13 +1088,47 @@ fn provider_login_profile_authenticated(
     profile.auth_state == ProviderAccountAuthState::Authenticated
 }
 
+fn opencode_logout_removed_service(
+    operation: crate::runtime::state::ProviderAuthProcessOperation,
+    provider: &str,
+    services_before: Option<&crate::local::provider_requests::OpenCodeServiceSnapshot>,
+    environment: Option<&std::collections::BTreeMap<String, String>>,
+    profile: &crate::account_profile::ProviderAccountProfile,
+) -> bool {
+    if operation != crate::runtime::state::ProviderAuthProcessOperation::Logout
+        || provider != "opencode"
+    {
+        return false;
+    }
+    let Some(before) = services_before else {
+        return false;
+    };
+    if before.is_empty() {
+        return false;
+    }
+    let after = environment
+        .map(crate::local::provider_requests::opencode_service_snapshot)
+        .unwrap_or_else(
+            || crate::local::provider_requests::OpenCodeServiceSnapshot {
+                auth_json_ids: profile
+                    .services
+                    .iter()
+                    .map(|service| service.service_id.clone())
+                    .collect(),
+                cli_entries: None,
+            },
+        );
+    before.removed_compared_to(&after)
+}
+
 fn provider_auth_process_succeeded(
     operation: crate::runtime::state::ProviderAuthProcessOperation,
     authenticated: bool,
     refresh_failed: bool,
+    logout_service_removed: bool,
 ) -> bool {
     if operation == crate::runtime::state::ProviderAuthProcessOperation::Logout {
-        refresh_failed || !authenticated
+        refresh_failed || !authenticated || logout_service_removed
     } else {
         !refresh_failed && authenticated
     }
@@ -1389,6 +1481,7 @@ pub(super) async fn execute_start_provider_login_with_overwrite(
                     login_method: Some("device_code".to_string()),
                     cleanup_profile_on_duplicate,
                     opencode_console_before: None,
+                    opencode_services_before: None,
                     opencode_companion_synced: false,
                     setup_token: None,
                     vault_origin: None,
@@ -1620,8 +1713,9 @@ pub(super) fn provider_login_error(message: impl Into<String>) -> DaemonError {
 #[cfg(test)]
 mod tests {
     use super::{
-        provider_auth_credential_scope, provider_auth_process_succeeded,
-        provider_auth_refresh_failure_message, refresh_provider_account_family_after_login,
+        opencode_logout_removed_service, provider_auth_credential_scope,
+        provider_auth_process_succeeded, provider_auth_refresh_failure_message,
+        refresh_provider_account_family_after_login, should_mark_provider_profile_logged_out,
         terminal_provider_auth_args,
     };
     use crate::account_profile::{ProviderAccountAuthState, ProviderAccountProfileRegistry};
@@ -1851,11 +1945,13 @@ mod tests {
             ProviderAuthProcessOperation::Logout,
             false,
             true,
+            false,
         ));
         assert!(!provider_auth_process_succeeded(
             ProviderAuthProcessOperation::Login,
             false,
             true,
+            false,
         ));
         let message = provider_auth_refresh_failure_message(
             ProviderAuthProcessOperation::Logout,
@@ -1864,6 +1960,141 @@ mod tests {
         assert!(message
             .starts_with("Provider logout completed; verification is temporarily unavailable:"));
         assert!(!message.contains("validation failed"));
+    }
+
+    #[test]
+    fn opencode_logout_of_one_of_two_services_succeeds_while_the_other_remains_signed_in() {
+        use crate::runtime::state::ProviderAuthProcessOperation;
+
+        let (root, registry) = fixture();
+        let default = registry
+            .list("owner-a", Some("opencode"))
+            .expect("default opencode profile should list")
+            .into_iter()
+            .find(|profile| profile.is_default)
+            .expect("default opencode profile should exist");
+        let environment = registry
+            .resolve_environment("owner-a", "opencode", &default.profile_id)
+            .expect("opencode environment should resolve");
+        let auth_path =
+            std::path::Path::new(&environment["XDG_DATA_HOME"]).join("opencode/auth.json");
+        std::fs::create_dir_all(auth_path.parent().expect("auth parent should exist"))
+            .expect("auth dir should create");
+        std::fs::write(
+            &auth_path,
+            br#"{"groq":{"type":"api","key":"gsk-test-groq-1"},"mistral":{"type":"api","key":"msk-test-mistral-2"}}"#,
+        )
+        .expect("two-service auth.json should write");
+
+        let before = crate::local::provider_requests::opencode_service_snapshot(&environment);
+        assert_eq!(
+            before.auth_json_ids,
+            std::collections::BTreeSet::from(["groq".to_string(), "mistral".to_string()])
+        );
+
+        // If neither service is removed (e.g. user cancelled), logout must still fail while authenticated.
+        let removed_none = opencode_logout_removed_service(
+            ProviderAuthProcessOperation::Logout,
+            "opencode",
+            Some(&before),
+            Some(&environment),
+            &default,
+        );
+        assert!(!removed_none);
+        assert!(!provider_auth_process_succeeded(
+            ProviderAuthProcessOperation::Logout,
+            true,
+            false,
+            removed_none,
+        ));
+
+        // OpenCode removes Groq and leaves Mistral signed in.
+        std::fs::write(
+            &auth_path,
+            br#"{"mistral":{"type":"api","key":"msk-test-mistral-2"}}"#,
+        )
+        .expect("one-service auth.json should write");
+
+        let removed_groq = opencode_logout_removed_service(
+            ProviderAuthProcessOperation::Logout,
+            "opencode",
+            Some(&before),
+            Some(&environment),
+            &default,
+        );
+        assert!(removed_groq);
+        assert!(provider_auth_process_succeeded(
+            ProviderAuthProcessOperation::Logout,
+            true,
+            false,
+            removed_groq,
+        ));
+
+        // OpenCode 2 CLI database path: auth.json may stay unchanged while `opencode auth list`
+        // drops the signed-out entry (including removing one of two credentials on the same service).
+        let cli_before = crate::local::provider_requests::OpenCodeServiceSnapshot {
+            auth_json_ids: std::collections::BTreeSet::from([
+                "groq".to_string(),
+                "mistral".to_string(),
+            ]),
+            cli_entries: Some(
+                crate::local::provider_requests::parse_opencode_auth_list_entries(
+                    "Groq     API key                     stored\nMistral  API key                     stored\n",
+                ),
+            ),
+        };
+        let cli_after_removed = crate::local::provider_requests::OpenCodeServiceSnapshot {
+            auth_json_ids: cli_before.auth_json_ids.clone(),
+            cli_entries: Some(
+                crate::local::provider_requests::parse_opencode_auth_list_entries(
+                    "Mistral  API key                     stored\n",
+                ),
+            ),
+        };
+        let cli_after_unchanged = cli_before.clone();
+        let cli_after_error = crate::local::provider_requests::OpenCodeServiceSnapshot {
+            auth_json_ids: cli_before.auth_json_ids.clone(),
+            cli_entries: None,
+        };
+        assert!(cli_before.removed_compared_to(&cli_after_removed));
+        assert!(!cli_before.removed_compared_to(&cli_after_unchanged));
+        assert!(!cli_before.removed_compared_to(&cli_after_error));
+
+        // Partial logout that leaves a configured service in Unknown/Error state must not wipe
+        // the profile with mark_logged_out; full logout with no remaining services still marks logged out.
+        assert!(!should_mark_provider_profile_logged_out(
+            true,
+            ProviderAuthProcessOperation::Logout,
+            false,
+            true,
+        ));
+        assert!(should_mark_provider_profile_logged_out(
+            true,
+            ProviderAuthProcessOperation::Logout,
+            false,
+            false,
+        ));
+        assert!(!should_mark_provider_profile_logged_out(
+            true,
+            ProviderAuthProcessOperation::Logout,
+            true,
+            true,
+        ));
+
+        // `opencode auth list` Environment section entries must be excluded from stored credentials.
+        let env_only = crate::local::provider_requests::parse_opencode_auth_list_entries(
+            "┌  Credentials ~/.local/share/opencode/auth.json\n│\n└  0 credentials\n\n┌  Environment\n│\n●  OpenAI OPENAI_API_KEY\n│\n└  1 environment variable\n",
+        );
+        assert!(
+            env_only.is_empty(),
+            "Environment section must be ignored: {env_only:?}"
+        );
+        let cred_plus_env = crate::local::provider_requests::parse_opencode_auth_list_entries(
+            "┌  Credentials ~/.local/share/opencode/auth.json\n│\n●  OpenCode api\n│\n└  1 credential\n\n┌  Environment\n│\n●  OpenAI OPENAI_API_KEY\n│\n└  1 environment variable\n",
+        );
+        assert_eq!(cred_plus_env, vec!["opencode api".to_string()]);
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -687,6 +687,7 @@ exit 1
                 login_method: None,
                 cleanup_profile_on_duplicate: false,
                 opencode_console_before: None,
+                opencode_services_before: None,
                 opencode_companion_synced: false,
                 setup_token: None,
                 vault_origin: None,
