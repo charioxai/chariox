@@ -6446,6 +6446,38 @@ async fn row_1936_a_message_sent_from_a_turn_a_guest_wrote_in_counts_as_the_gues
     }
 }
 
+/// The first task of an agent that is started in a turn a guest wrote in is the guest's too.
+#[tokio::test]
+async fn row_1936_an_agent_started_in_a_guests_turn_works_for_the_guest() {
+    for guest in [false, true] {
+        let f = fixture(&format!("started-for-a-guest-{guest}"), true).await;
+        if guest {
+            let guest = crate::session::PromptWriter::Guest;
+            f.runtime
+                .note_someone_writes(&f.room, &f.agent, Ok((guest, None)))
+                .expect("the turn runs");
+        }
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let started = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub")
+            .with_parent_agent_id(f.agent.clone());
+        let started = f
+            .runtime
+            .owned
+            .agent_store
+            .create_agent_for_session(started, &session)
+            .unwrap();
+        f.runtime
+            .start_spawn_prompt(&started, "Ada", "Find out what Mia said.".into())
+            .await
+            .unwrap();
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        assert_eq!(
+            f.runtime.a_guest_wrote_in_the_turn(&session, started.id()),
+            guest
+        );
+    }
+}
+
 #[tokio::test]
 async fn row_1059_nonzero_process_exit_wakes_with_source_completed_and_finished_prompt() {
     for (case, exit_code, expected_kind, expected_header) in [

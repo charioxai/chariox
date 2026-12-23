@@ -113,6 +113,20 @@ impl KernelRuntimeState {
             || self.a_guest_wrote_in_the_turn(session, sender.id())
     }
 
+    /// The same for the first task of an agent that another one starts: what the new agent sends later counts too.
+    pub(super) fn starts_for_a_guest(&self, started: &crate::agent::AgentInstance) -> bool {
+        let Some(parent) = started
+            .parent_agent_id()
+            .and_then(|id| self.owned.agent_store.get_agent(id).ok())
+        else {
+            return false;
+        };
+        self.owned
+            .session_store
+            .get_session(parent.session_id())
+            .is_ok_and(|session| self.sends_for_a_guest(&session, &parent))
+    }
+
     /// Whether this inbox event is a message that an agent sent for a guest: the sending turn may have ended since, so
     /// the event itself says so. A sender on another kernel is always an agent of the owner. One that is gone counts
     /// as a guest's.
