@@ -260,14 +260,13 @@ pub(super) fn open_notices(
     }
 }
 
-/// What stands where the words of a call would.
+/// What stands where the words of a call would, in the registered words (`docs/runtime-card-types.json`).
 pub(crate) fn locked_words(lock: CallTextLock) -> &'static str {
-    match lock {
-        CallTextLock::Vault => "Unlock the Vault to read what was said.",
-        CallTextLock::OtherVault => {
-            "This text was locked with a Vault that is no longer here. It cannot be read."
-        }
-    }
+    let key = match lock {
+        CallTextLock::Vault => "call_text_locked_body",
+        CallTextLock::OtherVault => "call_text_other_vault_body",
+    };
+    crate::session::runtime_card_copy("notify_person_notice_origin_agent", key).unwrap_or_default()
 }
 
 impl DurableKernelStateStore {
@@ -297,13 +296,21 @@ impl DurableKernelStateStore {
 
     /// Writes to this key from now on, and locks what is still readable in the file.
     pub(crate) fn lock_texts_with(&self, public_key: &str) -> Result<(), DaemonError> {
-        if let Ok(mut current) = self.text_lock.public_key.write() {
-            *current = Some(public_key.to_owned());
-        }
+        let write_to = |key: Option<String>| {
+            let mut current = self
+                .text_lock
+                .public_key
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *current, key)
+        };
+        let before = write_to(Some(public_key.to_owned()));
         self.writer
             .execute(DurableWriteOperation::Call(super::calls::CallWrite::Lock {
                 public_key: public_key.to_owned(),
             }))
+            // The next call or unlock tries again; a key that the file does not have would say that all is locked.
+            .inspect_err(|_| drop(write_to(before)))
             .map(|_| ())
     }
 }
@@ -505,6 +512,27 @@ mod tests {
             .into_iter()
             .map(|notice| notice.body)
             .collect()
+    }
+
+    /// The Inbox of a kernel from before the lock works on after the update.
+    #[test]
+    fn row_1802_an_older_inbox_gets_its_place_for_locked_words() {
+        let dir = crate::test_support::TestWorktree::new("inbox-before-the-lock");
+        let path = dir.path().join("state.sqlite3");
+        let store = DurableKernelStateStore::open(path.clone()).unwrap();
+        store
+            .record_person_notice(notice("call_notice_call-old:1"))
+            .unwrap();
+        drop(store);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE person_inbox_notices DROP COLUMN sealed_body;")
+            .unwrap();
+        let store = DurableKernelStateStore::open(path).unwrap();
+        assert_eq!(body(&store), [notice("call_notice_call-old:1").body]);
+        for lock in [CallTextLock::Vault, CallTextLock::OtherVault] {
+            assert!(!locked_words(lock).is_empty(), "{lock:?} has no words");
+        }
     }
 
     #[test]
