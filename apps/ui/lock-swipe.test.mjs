@@ -19,13 +19,15 @@ import DeviceLockScreen from "@chariox/ui-shell/terminal-os/lock-screen"
 const none = { state: "missing" }, holders = []
 const store = { view: () => none, holders: () => holders, subscribe: () => () => {} }
 export const sent = []
-let refuses = false
+let refuses = false, held = null, root = null
 export const refuse = () => { refuses = true }
-const navigator = { watchKernelResource: () => () => {}, requestKernel: async (kernel, request) => { sent.push([kernel, request]); if (refuses) throw new Error("away") } }
+export const hold = () => { let free; held = new Promise(done => { free = done }); return () => { free(); held = null } }
+const navigator = { watchKernelResource: () => () => {}, requestKernel: async (kernel, request) => { sent.push([kernel, request]); await held; if (refuses) throw new Error("away") } }
 export function show(cardCount, sound) {
   const cards = Array.from({ length: cardCount }, (_, index) => ({ card_id: "card-" + index, kind: "message", title: "Messages", created_at_ms: 1_700_000_000_000 }))
   const initialState = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true, cards, ...(sound ? { sound } : {}) }
-  createRoot(document.querySelector(".shell")).render(createElement(DataProvider, { store }, createElement(DeviceLockScreen, { navigator, kernelId: "phone", machineName: "Phone", initialState, idleBlankMs: 600_000 })))
+  root ??= createRoot(document.querySelector(".shell"))
+  root.render(createElement(DataProvider, { store }, createElement(DeviceLockScreen, { navigator, kernelId: "phone", machineName: "Phone", initialState, idleBlankMs: 600_000 })))
 }
 `
 
@@ -128,4 +130,24 @@ test("row 1764: a paused sound goes on with Play", async t => {
   if (!lock) return
   await lock.page.getByRole("button", { name: "Play", exact: true }).tap()
   assert.deepEqual(await lock.page.evaluate(() => globalThis.lock.sent), [["phone", { Device: { command: { op: "lock", action: "resume_sound" } } }]])
+})
+
+test("row 1764: only a refused press says so, and only while the same is shown", async t => {
+  const one = { title: "One", line: "The Tones", playing: true }
+  const lock = await openLockScreen(t, 0, one)
+  if (!lock) return
+  const { page } = lock, bar = page.locator("[data-lock-sound]"), refused = bar.getByText("That did not work. Try again.")
+  await page.evaluate(() => { globalThis.free = globalThis.lock.hold() })
+  await bar.getByRole("button", { name: "Pause", exact: true }).tap()
+  await page.evaluate(sound => globalThis.lock.show(0, sound), { ...one, playing: false })
+  await bar.getByRole("button", { name: "Play", exact: true }).tap()
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+  assert.equal(await refused.count(), 0, "the first press is only on its way")
+  await page.evaluate(() => { globalThis.free(); globalThis.lock.refuse() })
+  await page.waitForTimeout(50)
+  await bar.getByRole("button", { name: "Play", exact: true }).tap()
+  await refused.waitFor()
+  await page.evaluate(sound => globalThis.lock.show(0, sound), { ...one, title: "Two" })
+  await bar.getByText("The Tones").waitFor()
+  assert.equal(await refused.count(), 0, "the next song has its artist again")
 })

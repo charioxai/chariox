@@ -29,8 +29,10 @@ const RETRIES: [Duration; 3] = [
 const STEADY: Duration = Duration::from_secs(30);
 /// Why a sound is paused when the screen it is meant for has no Chariox open.
 const NO_SCREEN: &str = "no_screen";
-/// A locked screen offers to go on with a paused sound for this long.
-const PAUSED_ON_LOCK_SCREEN: Duration = Duration::from_secs(10 * 60);
+/// A locked screen offers to go on with a paused or failed sound for this long.
+const OFFERED_ON_LOCK_SCREEN: Duration = Duration::from_secs(10 * 60);
+/// What a locked screen says of a failed sound. The App knows the exact reason and what else helps.
+const FAILED_ON_LOCK_SCREEN: &str = "This could not be played. Try again.";
 /// The page moves the position with the clock itself; only a larger difference is a change.
 const DRIFT_MS: u64 = 1_500;
 
@@ -269,8 +271,8 @@ impl Session {
 
     /// How much longer a locked screen offers to go on with it.
     fn offered_for(&self, now: Instant) -> Option<Duration> {
-        (self.state == SoundState::Paused)
-            .then(|| PAUSED_ON_LOCK_SCREEN.checked_sub(now.saturating_duration_since(self.at)))
+        matches!(self.state, SoundState::Paused | SoundState::Failed)
+            .then(|| OFFERED_ON_LOCK_SCREEN.checked_sub(now.saturating_duration_since(self.at)))
             .flatten()
             .filter(|left| !left.is_zero())
     }
@@ -472,12 +474,16 @@ impl AppSounds {
             user: user.clone(),
             installation: session.installation.clone(),
             title: item.title.clone(),
-            line: item.line.clone(),
+            line: if session.state == SoundState::Failed {
+                FAILED_ON_LOCK_SCREEN.into()
+            } else {
+                item.line.clone()
+            },
             playing,
         })
     }
 
-    /// How long until a paused sound leaves the locked screens; `None` when none is shown there.
+    /// How long until a paused or failed sound leaves the locked screens; `None` when none is shown there.
     pub(crate) fn lock_screen_changes_in(&self, now: Instant) -> Option<Duration> {
         let inner = self.lock();
         inner

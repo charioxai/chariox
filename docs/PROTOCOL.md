@@ -6139,7 +6139,7 @@ Allocated 1073 (row 1764, relay peer unchanged) adds what an App plays on this d
 `LockState.sound { title, line?, playing }`, sent only to the device's own screen and only while `locked`,
 and the `lock` actions `pause_sound` and `resume_sound`, which that screen may send while locked. From any
 other caller they are refused with `device_screen_only`; an agent uses the App that plays. A paused sound is
-shown for ten minutes, and nothing is shown during a call. The `device_area` snapshot of `lock` follows each
+shown for ten minutes, a failed one too with `playing: false` and a `line` that says so, and nothing is shown during a call. The `device_area` snapshot of `lock` follows each
 change. `device-lock-1073.json` pins the shape (Rust hash test `device_1073_lock_screen_sound_snapshot`).
 
 The same row has the kernel show its owner's Inbox on the machine's own shell, with no protocol

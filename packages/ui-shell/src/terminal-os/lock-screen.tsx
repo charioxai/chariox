@@ -181,12 +181,16 @@ const LockSound = memo(function LockSound({ navigator, kernelId, value }: {
   readonly kernelId: KernelId
   readonly value: unknown
 }) {
-  const [failed, setFailed] = useState(false)
-  const press = useAction("device.lock.sound", async (action: "pause_sound" | "resume_sound") => {
-    await navigator.requestKernel(kernelId, deviceLockRequest({ action }) as unknown as Record<string, unknown>)
+  const [refused, setRefused] = useState<string | null>(null)
+  // A press while another is on its way is no failure: only the request itself says so, and only of what was shown then.
+  const press = useAction("device.lock.sound", async (action: "pause_sound" | "resume_sound", shown: string) => {
+    setRefused(null)
+    try { await navigator.requestKernel(kernelId, deviceLockRequest({ action }) as unknown as Record<string, unknown>) }
+    catch (error) { setRefused(shown); throw error }
   })
   const sound = parseLockScreenSound(value)
   if (!sound) return null
+  const shown = JSON.stringify(sound), failed = refused === shown
   const line = failed ? "That did not work. Try again." : sound.line
   return (
     <section className="device-lock-notif-card device-lock-sound" aria-label="Now playing" data-lock-sound={sound.playing ? "playing" : "paused"}>
@@ -200,7 +204,7 @@ const LockSound = memo(function LockSound({ navigator, kernelId, value }: {
         className="device-lock-shortcut device-lock-sound-button"
         data-action="lock-sound"
         aria-label={sound.playing ? "Pause" : "Play"}
-        onClick={() => { void press.run(sound.playing ? "pause_sound" : "resume_sound").then(done => { setFailed(!done) }) }}
+        onClick={() => { void press.run(sound.playing ? "pause_sound" : "resume_sound", shown) }}
       >
         {sound.playing ? <IconPlayerPauseFilled size={20} aria-hidden="true" /> : <IconPlayerPlayFilled size={20} aria-hidden="true" />}
       </button>

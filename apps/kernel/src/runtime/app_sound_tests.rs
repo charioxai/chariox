@@ -504,7 +504,7 @@ fn a_locked_screen_shows_what_plays_there_and_a_pause_for_a_while() {
     playing(&sounds, run);
     assert_eq!(shown(), Some(true));
     assert_eq!(sounds.on_lock_screen(&on("laptop"), Instant::now()), None);
-    assert_eq!(later(PAUSED_ON_LOCK_SCREEN), Some(true));
+    assert_eq!(later(OFFERED_ON_LOCK_SCREEN), Some(true));
     let changes_in = |wait: Duration| sounds.lock_screen_changes_in(Instant::now() + wait);
     assert_eq!(changes_in(Duration::ZERO), None, "nothing runs out");
 
@@ -515,10 +515,39 @@ fn a_locked_screen_shows_what_plays_there_and_a_pause_for_a_while() {
 
     sounds.pause(ME, APP);
     assert_eq!(shown(), Some(false));
-    assert!(changes_in(Duration::ZERO).unwrap() <= PAUSED_ON_LOCK_SCREEN);
-    assert_eq!(later(PAUSED_ON_LOCK_SCREEN), None, "not for ever");
-    assert_eq!(changes_in(PAUSED_ON_LOCK_SCREEN), None);
+    assert!(changes_in(Duration::ZERO).unwrap() <= OFFERED_ON_LOCK_SCREEN);
+    assert_eq!(later(OFFERED_ON_LOCK_SCREEN), None, "not for ever");
+    assert_eq!(changes_in(OFFERED_ON_LOCK_SCREEN), None);
 
     sounds.resume(ME, APP, on("laptop"));
     assert_eq!(shown(), None, "it is heard elsewhere now");
+}
+
+#[test]
+fn a_locked_screen_says_that_a_sound_failed_and_offers_play() {
+    let sounds = AppSounds::default();
+    let shown = |wait: Duration| {
+        let there = sounds.on_lock_screen(&here(), Instant::now() + wait);
+        there.map(|shown| (shown.playing, shown.line))
+    };
+    let run = sounds
+        .play(ME, APP, here(), list(vec![station("a")]))
+        .unwrap();
+    playing(&sounds, run);
+    let usual = shown(Duration::ZERO).unwrap().1;
+    for wait in RETRIES {
+        let lost = sounds.told(ME, run, HostSound::failed("connection_lost"));
+        assert_eq!(lost, Next::Retry(wait));
+        assert_eq!(shown(Duration::ZERO), Some((true, usual.clone())));
+    }
+    sounds.told(ME, run, HostSound::failed("connection_lost"));
+    let failed = Some((false, FAILED_ON_LOCK_SCREEN.to_owned()));
+    assert_eq!(shown(Duration::ZERO), failed, "it does not just vanish");
+    let left = sounds.lock_screen_changes_in(Instant::now()).unwrap();
+    assert!(left <= OFFERED_ON_LOCK_SCREEN);
+    assert_eq!(shown(OFFERED_ON_LOCK_SCREEN), None, "not for ever");
+
+    let run = sounds.resume(ME, APP, here()).unwrap().unwrap();
+    playing(&sounds, run);
+    assert_eq!(shown(Duration::ZERO), Some((true, usual)));
 }
