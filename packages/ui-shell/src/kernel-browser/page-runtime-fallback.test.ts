@@ -166,7 +166,7 @@ test("MP-08/MP-10 transient byte_budget recovery probes in background, drains vi
           }, 2)
         }
         return {
-          renderer: { frame: { id: `m${index}` }, painted: true },
+          renderer: { frame: { id: `m${index}`, focus() { events.push(`keyboard:m${index}`) } }, painted: true },
           close: async () => {
             events.push(`mirror_close:${index}`)
           },
@@ -225,6 +225,7 @@ test("MP-08/MP-10 transient byte_budget recovery probes in background, drains vi
     await tick()
     assert.ok(events.includes("video_input_start"), "input during background probe goes to live video")
 
+    ;(canvas.ownerDocument as { activeElement: unknown }).activeElement = canvas // the person clicked into the video
     // Now mirror #3 completes: promotion must wait for in-flight video input, then show mirror before closing display.
     handlers[2].packet({ wire: 2, sequence: 2, snapshot_complete: true, css_width: 910, css_height: 460, device_scale_factor: 1 })
     await tick()
@@ -243,6 +244,8 @@ test("MP-08/MP-10 transient byte_budget recovery probes in background, drains vi
     const secondMirrorIdx = events.lastIndexOf("mode:mirror")
     const displayCloseIdx = events.indexOf("display_close")
     assert.ok(inputDoneIdx >= 0 && secondMirrorIdx > inputDoneIdx, `mirror promoted before input drained: ${events}`)
+    assert.deepEqual(events.filter(e => e.startsWith("keyboard:")), ["keyboard:m3"], "the page copy takes the keyboard over from the video")
+    assert.ok(events.indexOf("keyboard:m3") > secondMirrorIdx)
     assert.ok(displayCloseIdx > secondMirrorIdx, `display closed before mirror promoted: ${events}`)
   } finally {
     releaseInput?.()

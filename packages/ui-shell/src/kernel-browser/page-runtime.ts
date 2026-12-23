@@ -23,6 +23,7 @@ import { staysOnSite, type ShownPage } from "../kernel/mirror-input-page.js"
 import { LinkProbe } from "@chariox/kernel-transport/link-probe"
 import { Mirror2RegionConsumer, pageRegionMinimumProtocolVersion, type Mirror2RegionBinding } from '../kernel/browser-mirror2-regions.js'
 import { BrowserMirrorFlow, MirrorAttachmentChanged, MirrorFlowClosed } from "./mirror-transport.js"
+import { browserCanvasInputState } from "./canvas-text-input.js"
 
 const UNWATCHED="unwatched"
 export type BrowserPaintMode = "mirror" | "video" | "recovering" | "unavailable"
@@ -403,6 +404,8 @@ export function startBrowserPage(options: {
             }
             if (displayInputs.size) await Promise.allSettled([...displayInputs])
             if (!active || !current || !bgMode || !own) return
+            const keyboard = browserCanvasInputState(options.canvas)
+            if (keyboard.composing) return // the next packet asks again
             const promotedPacket = pendingBgPacket ?? packet
             bgMode = false
             stopBgProbe = () => {}
@@ -411,6 +414,12 @@ export function startBrowserPage(options: {
             restartMirror = (reason = "link resumed") => settle(new Error(reason))
             applyLayoutVars()
             present(promotedPacket)
+            // Row 1448: the video's keyboard would stay behind it, where every further key is lost.
+            if (keyboard.focused) {
+              options.container.inert = false
+              mirror2.renderer.setInteractive?.(true, true)
+              if (options.canvas.ownerDocument?.activeElement !== mirror2.renderer.frame) mirror2.renderer.frame.focus()
+            }
             background!.onPromoted()
           } catch (error) {
             if (active && current && bgMode) settle(error)
