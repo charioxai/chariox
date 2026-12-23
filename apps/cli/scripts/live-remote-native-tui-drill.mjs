@@ -81,8 +81,6 @@ import {
 } from "./lib/drill-runtime-helpers.mjs"
 import {
   runNativeCodexPrompt,
-  runNativeOpenCodePrompt,
-  runNativeOpenCodePromptDetached,
   sendClaudeRenderedPromptViaKernelInput,
 } from "./lib/native-tui-provider-drivers.mjs"
 import {

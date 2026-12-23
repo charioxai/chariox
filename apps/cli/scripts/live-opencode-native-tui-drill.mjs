@@ -1,11 +1,12 @@
 import { spawn, execFile } from "node:child_process"
 import net from "node:net"
 import path from "node:path"
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, readFile, rm } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { setTimeout as sleep } from "node:timers/promises"
 import { historyOutlineRows } from "./lib/drill-history-outline.mjs"
+import { runOpenCodeMessage } from "./lib/native-tui-opencode-client.mjs"
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from "./lib/drill-artifacts.mjs"
 
 import { LocalIpcClient } from "../dist/ipc.js"
@@ -219,51 +220,6 @@ async function waitForAgentBadgeTone(socketPath, alias, tone, timeoutMs = 90_000
   throw new Error(`timed out waiting for ${alias} badge tone ${tone}; last=${JSON.stringify(last)}`)
 }
 
-async function runNativeOpenCodePrompt(proxyUrl, providerSessionId, worktree, prompt, logFile) {
-  const executable = process.env.CHARIOX_OPENCODE_BIN?.trim() || "opencode"
-  const output = await new Promise((resolve, reject) => {
-    const child = spawn(executable, [
-      "run",
-      "--attach",
-      proxyUrl,
-      "--session",
-      providerSessionId,
-      "--dir",
-      worktree,
-      prompt,
-    ], {
-      cwd: worktree,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    let stdout = ""
-    let stderr = ""
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM")
-      reject(new Error(`opencode run --attach timed out for ${providerSessionId}`))
-    }, 180_000)
-    child.stdout?.on("data", (chunk) => {
-      stdout += chunk.toString("utf8")
-    })
-    child.stderr?.on("data", (chunk) => {
-      stderr += chunk.toString("utf8")
-    })
-    child.once("error", (error) => {
-      clearTimeout(timer)
-      reject(error)
-    })
-    child.once("exit", (code, signal) => {
-      clearTimeout(timer)
-      if (code === 0) {
-        resolve(`${stdout}\n${stderr}`)
-        return
-      }
-      reject(new Error(`opencode run --attach exited with ${signal ?? code}\n${stdout}\n${stderr}`))
-    })
-  })
-  await writeFile(logFile, output)
-}
-
 async function main() {
   const root = path.join(repoRoot, ".artifacts", "live-opencode-native-tui-drill", nowStamp())
   const kernelPort = makePort()
@@ -280,8 +236,6 @@ async function main() {
     a: path.join(root, "opencode-a-screen", "screenlog.0"),
     b: path.join(root, "opencode-b-screen", "screenlog.0"),
     cli: path.join(root, "chariox-cli-screen", "screenlog.0"),
-    nativeA: path.join(root, "opencode-a-native-run.log"),
-    nativeB: path.join(root, "opencode-b-native-run.log"),
     proxyA: path.join(root, "opencode-a.proxy.log"),
     proxyB: path.join(root, "opencode-b.proxy.log"),
   }
@@ -411,8 +365,8 @@ async function main() {
       throw new Error(`observer CLI did not see both agents: ${JSON.stringify(snapshot.session)}`)
     }
 
-    await runNativeOpenCodePrompt(proxyA, providerSessionA, worktree, `Reply with exactly ${markers.nativeA} and nothing else.`, logs.nativeA)
-    await runNativeOpenCodePrompt(proxyB, providerSessionB, worktree, `Reply with exactly ${markers.nativeB} and nothing else.`, logs.nativeB)
+    await runOpenCodeMessage({ proxyUrl: proxyA, providerSessionId: providerSessionA, worktree, prompt: `Reply with exactly ${markers.nativeA} and nothing else.` })
+    await runOpenCodeMessage({ proxyUrl: proxyB, providerSessionId: providerSessionB, worktree, prompt: `Reply with exactly ${markers.nativeB} and nothing else.` })
     await waitForHistoryMarkers(client, sessionId, attachment.id, agents, {
       "oc-a": { prompts: [markers.nativeA], outputs: [markers.nativeA] },
       "oc-b": { prompts: [markers.nativeB], outputs: [markers.nativeB] },
