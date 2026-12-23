@@ -82,7 +82,7 @@ test("handles invalid currency codes, non-finite sizes, and malformed queue posi
   assert.equal(jobs[1]!.rateDetail, "About < 0.01 INVALID_CURRENCY on a VM (1 GB)")
 })
 
-test("queuedJobRate never rounds a rental price down and keeps exact decimals below 1.00 and two decimals from 1.00 up", () => {
+test("queuedJobRate never rounds an amount down and keeps exact decimals below 1.00 and two decimals from 1.00 up", () => {
   const cases: readonly [number, string][] = [
     [6_500, "$0.0065/min"],
     [36_000, "$0.036/min"],
