@@ -90,36 +90,28 @@ async function mountBand(t: TestContext) {
 
   const delivered: KernelBrowserInput[] = []
   let resolveNextFrame: ((painted: boolean) => void) | null = null
-  let resolveDeferredClick: (() => void) | null = null
-  let deferNextClick = false
-  let failNextClick: Error | null = null
+  const accepted: string[] = [] // what the Browser took, in its order, with the Tab it was sent to
+  let answers: ("hold" | Error)[] = [] // for the next inputs, in order; anything else is accepted at once
+  const held: { settle(error?: Error): void }[] = []
 
-  const attachDisplay = (async () => ({
+  const attachDisplay = (async (_client: unknown, target: { tab_id: string }) => ({
     viewport,
     next: () => new Promise<boolean>(resolve => { resolveNextFrame = resolve }),
     input: (input: KernelBrowserInput) => {
       delivered.push(input)
-      if (input.kind === "click" && failNextClick) {
-        const error = failNextClick
-        failNextClick = null
-        return Promise.reject(error)
-      }
-      if (input.kind === "click" && deferNextClick) {
-        deferNextClick = false
-        return new Promise<Record<string, never>>(resolve => {
-          resolveDeferredClick = () => resolve({})
-        })
-      }
-      return Promise.resolve({})
+      const take = () => { accepted.push(`${target.tab_id}:${input.kind === "text" ? input.text : input.kind}`); return {} }
+      const answer = answers.shift()
+      if (answer === "hold") return new Promise((resolve, reject) => { held.push({ settle: error => error ? reject(error) : resolve(take()) }) })
+      return answer ? Promise.reject(answer) : Promise.resolve(take())
     },
     close: async () => {},
   })) as unknown as Parameters<typeof ChromeBand>[0]["attachDisplay"]
 
-  await act(async () => {
+  const show = (tabId: string) => act(async () => {
     root.render(
       <ChromeBand
         client={client}
-        tabId="tab-1"
+        tabId={tabId}
         generation={1}
         deviceScaleFactor={1}
         windowGeneration={1}
@@ -130,6 +122,7 @@ async function mountBand(t: TestContext) {
       />,
     )
   })
+  await show("tab-1")
 
   const canvas = host.querySelector("canvas")!
   const sink = host.querySelector("textarea")!
@@ -147,12 +140,14 @@ async function mountBand(t: TestContext) {
     frame,
     lose: () => act(async () => { eventListener?.({ event: "display_transport_lost" }) }),
     click: () => act(async () => { fireTrusted(canvas, "click", { clientX: 520, clientY: 63 }) }),
-    type: (text: string) => act(async () => { for (const data of text) fireTrusted(sink, "beforeinput", { inputType: "insertText", data }) }),
+    type: (text: string) => act(async () => { for (const data of text) fireTrusted(host.querySelector("textarea")!, "beforeinput", { inputType: "insertText", data }) }),
     wait: (ms: number) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) }),
     got: () => delivered.map(item => item.kind === "text" ? item.text : item.kind),
-    deferClick: () => { deferNextClick = true },
-    answerClick: () => act(async () => { assert.ok(resolveDeferredClick, "deferred click promise must be pending"); resolveDeferredClick(); for (let i = 0; i < 8; i += 1) await Promise.resolve() }),
-    failClick: () => { failNextClick = new Error("transport closed") },
+    accepted,
+    answer: (...next: ("hold" | Error)[]) => { answers = next },
+    /** The oldest held input is accepted, or refused with `error`. */
+    settle: (error?: Error) => act(async () => { assert.ok(held.length, "an input must be waiting for its answer"); held.shift()!.settle(error); for (let i = 0; i < 12; i += 1) await Promise.resolve() }),
+    show,
   }
 }
 
@@ -162,13 +157,13 @@ test("MP-08/MP-10 Row 1549: ChromeBand keeps fresh input behind an in-flight dra
   await band.click()
   await band.type("abc")
   assert.deepEqual(band.got(), [], "input while disconnected waits in the outbox")
-  band.deferClick()
+  band.answer("hold")
   await band.wait(260)
   await band.frame()
   assert.deepEqual(band.got(), ["click"], "only the queued click should be in flight")
   await band.type("d")
   assert.deepEqual(band.got(), ["click"], "fresh key 'd' must wait behind the draining batch")
-  await band.answerClick()
+  await band.settle()
   assert.deepEqual(band.got(), ["click", "a", "b", "c", "d"], "fresh input typed during an in-flight click drain must stay behind the entire drained batch")
 })
 
@@ -194,7 +189,7 @@ test("MP-08/MP-10 Row 1549: keys behind a click that failed never reach the fiel
   await band.lose()
   await band.click()
   await band.type("ab")
-  band.failClick()
+  band.answer(new Error("transport closed"))
   await band.wait(260)
   await band.frame()
   await band.type("c")
@@ -215,4 +210,69 @@ test("MP-08/MP-10 Row 1549: a display that outlives a lost connection takes inpu
   assert.deepEqual(band.got(), [])
   await band.wait(1300)
   assert.deepEqual(band.got(), ["click", "x"])
+})
+
+const refusal = () => new Error("user_domain_stale_epoch")
+
+test("MP-08/MP-10 Row 1549: a refused click and the keys behind it reach the band that re-binds meanwhile, in order", async t => {
+  const band = await mountBand(t)
+  band.answer("hold", refusal())
+  await band.click()
+  await band.settle(refusal())
+  await band.type("abc")
+  await band.wait(400)
+  assert.deepEqual(band.got(), ["click"], "not sent again to the band that just refused it")
+  await band.show("tab-2")
+  await band.frame()
+  await band.wait(300)
+  await band.frame()
+  await band.wait(300)
+  assert.deepEqual(band.accepted, ["tab-2:click", "tab-2:a", "tab-2:b", "tab-2:c"])
+})
+
+test("MP-08/MP-10 Row 1549: a click still unanswered when the band re-binds keeps its place before the keys typed after it", async t => {
+  const band = await mountBand(t)
+  band.answer("hold")
+  await band.click()
+  await band.show("tab-2")
+  await band.frame()
+  await band.type("abc")
+  await band.wait(300)
+  await band.frame()
+  assert.deepEqual(band.accepted, [], "the new band waits for the answer")
+  await band.settle(refusal())
+  await band.wait(300)
+  assert.deepEqual(band.accepted, ["tab-2:click", "tab-2:a", "tab-2:b", "tab-2:c"])
+})
+
+for (const [then, rebind] of [["the same band takes them later", false], ["the band re-binds", true]] as const)
+  test(`MP-08/MP-10 Row 1549: refused letters keep their order when ${then}`, async t => {
+    const band = await mountBand(t)
+    band.answer("hold", "hold")
+    await band.type("ab")
+    await band.settle(refusal())
+    await band.wait(300)
+    await band.settle(refusal())
+    assert.deepEqual(band.got(), ["a", "b"], "nothing is sent again while the refusal is fresh")
+    if (rebind) await band.show("tab-2")
+    await band.type("c")
+    await band.frame()
+    await band.wait(300)
+    const tab = rebind ? "tab-2" : "tab-1"
+    assert.deepEqual(band.accepted, [`${tab}:a`, `${tab}:b`, `${tab}:c`])
+  })
+
+test("MP-08/MP-10 Row 1549: keys behind a click that was sent directly and failed are dropped too", async t => {
+  const band = await mountBand(t)
+  band.answer("hold")
+  await band.click()
+  await band.type("ab")
+  await band.settle(new Error("transport closed"))
+  await band.type("c")
+  await band.wait(300)
+  assert.deepEqual(band.accepted, [])
+  await band.click()
+  await band.type("d")
+  await band.wait(300)
+  assert.deepEqual(band.accepted, ["tab-1:click", "tab-1:d"])
 })
