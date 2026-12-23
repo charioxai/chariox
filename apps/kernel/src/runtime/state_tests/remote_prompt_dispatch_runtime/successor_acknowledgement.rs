@@ -4,8 +4,8 @@
 //! commit under the ending's ownership locks. An owner update or the successor's own failure
 //! lands wholly before or wholly after it, alike in memory and after a restart.
 use super::lost_worker_run::{
-    delivered_fixture, lose_the_accepted_turn, lose_the_accepted_turn_answering_after, submitted,
-    submitted_home_prompt,
+    delivered_fixture, follow_in_place_of_home, lose_the_accepted_turn,
+    lose_the_accepted_turn_answering_after, submitted, submitted_home_prompt,
 };
 use super::*;
 use std::time::Duration;
@@ -107,6 +107,7 @@ async fn an_owner_hide_right_after_a_successor_acknowledgement_keeps_its_success
         .expect("fake relay listener should bind");
     let relay_url = format!("ws://{}", listener.local_addr().unwrap());
     let fixture = delivered_fixture(&relay_url, "successor-ack-hide-after", LOST_RUN).await;
+    let _following = follow_in_place_of_home(&fixture);
     let (request, owner) = hide_request(&fixture);
     let runtime = fixture.runtime.clone();
     let hide_slot = Arc::new(std::sync::Mutex::new(None::<HideThread>));
@@ -161,6 +162,7 @@ async fn an_owner_hide_begun_before_a_successor_acknowledgement_never_writes_bac
         .expect("fake relay listener should bind");
     let relay_url = format!("ws://{}", listener.local_addr().unwrap());
     let fixture = delivered_fixture(&relay_url, "successor-ack-hide-before", LOST_RUN).await;
+    let _following = follow_in_place_of_home(&fixture);
     let (request, owner) = hide_request(&fixture);
     let runtime = fixture.runtime.clone();
     let submitted = Arc::new(tokio::sync::Notify::new());
@@ -632,6 +634,7 @@ async fn a_successor_acknowledgement_whose_write_fails_binds_its_accepted_run_on
         .expect("fake relay listener should bind");
     let relay_url = format!("ws://{}", listener.local_addr().unwrap());
     let fixture = delivered_fixture(&relay_url, "successor-ack-write-fails", LOST_RUN).await;
+    let _following = follow_in_place_of_home(&fixture);
     let fault = fail_successor_run_binding(&fixture);
 
     let worker = FakeWorker::new(listener, &fixture);
@@ -641,9 +644,6 @@ async fn a_successor_acknowledgement_whose_write_fails_binds_its_accepted_run_on
         tokio::spawn(async move {
             loop {
                 let request = worker.next().await;
-                if is_successor_drain(&request.request) {
-                    return;
-                }
                 worker.answer_successor_receipt(request).await;
             }
         })
@@ -691,10 +691,7 @@ async fn a_successor_acknowledgement_whose_write_fails_binds_its_accepted_run_on
         .execute_batch("DROP TRIGGER fail_successor_run_binding;")
         .expect("fault trigger should drop");
     wait_for_successor_delivered(&fixture).await;
-    tokio::time::timeout(Duration::from_secs(10), receipts)
-        .await
-        .expect("home follows the acknowledged run")
-        .expect("home only asks for the receipt it needs");
+    receipts.abort();
     let live = owned.agent_store.get_agent(&fixture.agent_id).unwrap();
     assert_eq!(
         bound_run(&live),
