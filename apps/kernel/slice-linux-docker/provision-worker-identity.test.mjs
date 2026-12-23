@@ -19,11 +19,11 @@ function isolatedEnvironment(root) {
 test("production docker exec forwards canonical ID separately from the friendly alias", async () => {
   const root = await mkdtemp(join(tmpdir(), "chariox-slice-worker-identity-"));
   try {
-    // Mocked overlay copies need no process-group settling. Guard every other command normally.
+    // The guarded step that copies the overlays is mocked. Guard every other command normally.
     await writeFile(join(root, "python3"), `#!/bin/sh
 case "$1" in
   */slice-command-guard.py)
-    if [ "$2" = run ] && [ "$4" = -- ] && [ "$5" = "\${0%/*}/docker" ] && [ "$6" = cp ]; then
+    if [ "$2" = progress ] && [ "$4" = -- ] && [ "$8" = copy-support-files ]; then
       exit 0
     fi
     ;;

@@ -149,6 +149,26 @@ test("recovery fails closed on representative required overlay errors before sta
   }
 });
 
+test("row 1978: all support files are copied under one guard", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chariox-one-guard-"));
+  try {
+    await writeFakeDocker(root);
+    const real = spawnSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).stdout.trim();
+    await writeFile(join(root, "python3"), `#!/bin/sh
+case "$1" in */slice-command-guard.py) printf '%s\\n' "$2" >> '${join(root, "guards")}' ;; esac
+exec '${real}' "$@"
+`, { mode: 0o700 });
+    const result = await recover(root);
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /^done$/m, "the step's own progress lines stay inside");
+    const copies = (await readFile(join(root, "docker-calls"), "utf8")).split("\n").filter(call => call.startsWith("cp\0"));
+    assert.ok(copies.length > 100, `${copies.length} copies`);
+    const guards = (await readFile(join(root, "guards"), "utf8")).trim().split("\n");
+    assert.equal(guards.filter(mode => mode === "progress").length, 1);
+    assert.ok(guards.length < 40, `${guards.length} guards for ${copies.length} copies`);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 // MP-08 / MP-10 / MP-11: a failed native dependency overlay blocks recovery.
 test("native dependency copy failures stop recovery before runtime startup", async () => {
   const root = await mkdtemp(join(tmpdir(), "chariox-native-overlay-"))

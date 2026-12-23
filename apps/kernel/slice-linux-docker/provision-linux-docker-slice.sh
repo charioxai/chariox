@@ -251,6 +251,9 @@ if [[ ! "$SLICE_APPARMOR_PROFILE" =~ ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$ ]]; the
   fail "CHARIOX_SLICE_APPARMOR_PROFILE is invalid"
 fi
 
+# Set only while this script runs again as one guarded step (copy-support-files).
+SLICE_INSIDE_GUARDED_STEP=""
+
 run_guarded_command() {
   local mode="$1"
   shift
@@ -271,7 +274,11 @@ run_guarded_command() {
       command="$(type -P docker)" || return 127
     fi
   fi
-  if [[ "$mode" == run ]]; then
+  if [[ -n "$SLICE_INSIDE_GUARDED_STEP" ]]; then
+    # The guard of the whole step owns this command and counts its limit from this line.
+    "$command" "$@" || return
+    printf 'done\n'
+  elif [[ "$mode" == run ]]; then
     python3 "$SCRIPT_DIR/slice-command-guard.py" run "$seconds" -- "$command" "$@"
   else
     python3 "$SCRIPT_DIR/slice-command-guard.py" unbounded -- "$command" "$@"
@@ -545,6 +552,19 @@ refresh_slice_support_files() {
       /opt/chariox-selkies/bin/python -c '"'"'import Xlib, gi, pyatspi; from PIL import Image'"'"'
     fi
   ' || fail "could not prepare desktop services in the existing slice image"
+  # About 200 copies under one guard: a guard for each reads every process of the machine each time.
+  local status=0
+  CHARIOX_SLICE_NAME="$SLICE_NAME" CHARIOX_SLICE_VIEWER_BACKEND="$SLICE_VIEWER_BACKEND" \
+    python3 "$SCRIPT_DIR/slice-command-guard.py" progress 30 -- "$BASH" -p "${BASH_SOURCE[0]}" copy-support-files \
+    > /dev/null || status=$?
+  case "$status" in
+    0) ;;
+    1) exit 1 ;; # The step named what failed.
+    *) fail "failed to refresh required slice support overlays (status $status)" ;;
+  esac
+}
+
+copy_slice_support_files() {
   copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/owned_process_signals.py" "$SLICE_NAME:/opt/chariox-slice/owned_process_signals.py" "shared process ownership guard"
   copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/runtime-process-owner.py" "$SLICE_NAME:/opt/chariox-slice/runtime-process-owner.py" "runtime process ownership guard"
   copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/start-runtime.sh" "$SLICE_NAME:/opt/chariox-slice/start-runtime.sh" "runtime launcher"
@@ -2117,5 +2137,10 @@ main() {
   esac
 }
 
+if [[ "${1:-}" == copy-support-files ]]; then
+  SLICE_INSIDE_GUARDED_STEP=1
+  copy_slice_support_files
+  exit 0
+fi
 SLICE_RUNTIME_SOURCE_REVISION="$(runtime_source_revision)"
 main "$@"

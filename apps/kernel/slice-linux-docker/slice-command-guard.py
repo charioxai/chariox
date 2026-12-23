@@ -263,6 +263,12 @@ def main(args):
         if not 0 < seconds <= 2147483647:
             raise ValueError("command timeout must be a positive bounded number")
         return run_owned(["_command", *args[3:]], seconds)
+    if args[0] == "progress" and len(args) >= 4 and args[2] == "--":
+        # One guard for a step of many short commands: the limit counts from its last output.
+        seconds = float(args[1])
+        if not 0 < seconds <= 2147483647:
+            raise ValueError("command timeout must be a positive bounded number")
+        return run_owned(["_command", *args[3:]], seconds, progress=True)
     if args[0] == "unbounded" and len(args) >= 3 and args[1] == "--":
         return run_owned(["_command", *args[2:]])
     raise ValueError("invalid slice command guard arguments")
