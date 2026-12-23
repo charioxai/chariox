@@ -16,7 +16,7 @@ import { Icon } from "./icon.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useBrowserH264 } from "./data/use-browser-h264.js"
 import { useBrowserRestart } from "./data/use-browser-restart.js"
-import { useBrowserSignedInSites } from "./data/use-browser-signed-in-sites.js"
+import { useBrowserSignedInSites, type BrowserSitesState } from "./data/use-browser-signed-in-sites.js"
 import { useSettingsCommands } from "./ui-actions/settings-commands.js"
 import type { UninstallAppTarget } from "./uninstall-app-confirm.js"
 
@@ -29,9 +29,14 @@ function appStateLabel(app: AppInstallationRecord, system: boolean): string {
   return `${prefix}${app.admissionPaused ? "Paused" : "Running"}`
 }
 
-function browserStateLabel(state: "restarting" | "restarted" | undefined): string {
+function browserStateLabel(
+  state: "restarting" | "restarted" | undefined,
+  sitesStatus?: BrowserSitesState["status"],
+): string {
   if (state === "restarting") return "Restarting…"
   if (state === "restarted") return "Restarted"
+  if (sitesStatus === "stopped") return "Stopped"
+  if (sitesStatus === "loading") return "Checking…"
   return "Running"
 }
 
@@ -205,7 +210,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                   <span className="settings-app-identity">
                     <span className="settings-kernel-name">Browser</span>
                   </span>
-                  <small className="nav-row-count" data-settings-app-state>{browserStateLabel(state)}</small>
+                  <small className="nav-row-count" data-settings-app-state>{browserStateLabel(state, supportsSites && host ? (sitesState?.status ?? "loading") : sitesState?.status)}</small>
                   <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={state === "restarting"} aria-label="Restart the browser" onClick={() => { void restart(kernel.id).then(() => { if (supportsSites) void refresh(kernel.id) }, () => {}) }}>Restart</button></ActionControl>
                 </div>
                 {supportsSites ? (
