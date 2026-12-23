@@ -70,17 +70,24 @@ export function regionOverlay(deps: CaptureDeps, notice: CaptureNotice) {
       const run=++activeRun
       busy=true
       let timedOut=false
+      let pendingSettled=false
+      const pending=deps.begin?.({width:Math.max(1,Math.round(rect.width)),height:Math.max(1,Math.round(rect.height))},()=>{if(activeRun===run)cancel()})
+      const cancelPending=()=>{if(pendingSettled)return;pendingSettled=true;pending?.cancel()}
       const check=()=>{
         const reason=version!==cancelled||timedOut ? "cancelled" : binding!==deps.binding() ? "target" : client!==deps.client() ? "connection" : null
         if(reason){console.debug("[chariox:browser-diagnostic]",JSON.stringify({event:"capture_invalidated",reason}));throw new Error("Capture cancelled or prompt target changed")}
       }
       // A capture always ends: an image, or an error the person can read. A stuck one is cancelled after a bound.
       const bounded=new Promise<Awaited<ReturnType<typeof captureTerminalRegion>>>((resolve,reject)=>{
-        const timer=setTimeout(()=>{timedOut=true;reject(new Error("The capture took too long."))},30000)
-        const cancelCapture=()=>{clearTimeout(timer);reject(new Error("Capture cancelled or prompt target changed"))}
+        const timer=setTimeout(()=>{timedOut=true;cancelPending();reject(new Error("The capture took too long."))},30000)
+        const cancelCapture=()=>{clearTimeout(timer);cancelPending();reject(new Error("Capture cancelled or prompt target changed"))}
         abortActiveCapture=cancelCapture
         const capture=async()=>{
-          const {captureTerminalRegion}=await captureCode()
+          const loaded=captureCode()
+          // Let the browser paint the cleared overlay and the pending prompt placeholder before synchronous DOM cloning starts.
+          if(pending&&typeof requestAnimationFrame==="function")await new Promise<void>(done=>requestAnimationFrame(()=>done()))
+          check()
+          const {captureTerminalRegion}=await loaded
           try { return await captureTerminalRegion(rect,{client,attachmentId:deps.attachmentId(),check}) }
           catch(error) {
             if(!(error instanceof Error)||error.message!==exactCaptureError)throw error
@@ -96,9 +103,14 @@ export function regionOverlay(deps: CaptureDeps, notice: CaptureNotice) {
       })
       void bounded.then(async capture=>{
         const checkCapture=()=>{check();capture.check()}
-        checkCapture();const attached=await deps.attach(capture.file,capture.sourceUrl,checkCapture);if(attached===false)deps.report("Screenshot could not be attached")
+        checkCapture()
+        let attached: boolean | void
+        if(pending){pendingSettled=true;attached=await pending.finish(capture.file,capture.sourceUrl,checkCapture)}
+        else attached=await deps.attach(capture.file,capture.sourceUrl,checkCapture)
+        if(attached===false)deps.report("Screenshot could not be attached")
         else if(capture.omissions.length)notice.show(document.body,{origin:"user-action",message:"Some parts of the window could not be captured. Try again."},'warning')
       }).catch(error=>{
+        cancelPending()
         const reason=error instanceof Error ? error.message : "Screenshot capture failed"
         console.debug("[chariox:browser-diagnostic]",JSON.stringify({event:"capture_failed",reason}))
         if(version!==cancelled)return

@@ -1088,7 +1088,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     return () => document.removeEventListener("keydown", route)
   }, [])
   const draftKeyNow = (key: string) => { let at = key; while (moved.current.has(at)) at = moved.current.get(at)!; return at }
-  const addFiles = async (files: readonly File[], key = id): Promise<boolean> => {
+  const addFiles = async (files: readonly File[], key = id, onCommitted?: () => void): Promise<boolean> => {
     if (!files.length) return true
     if (key === id) touchRecipient()
     if (loading.current.has(key)) return false
@@ -1098,6 +1098,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       const destination = draftKeyNow(key)
       const draft = drafts.current.get(destination) ?? readPromptDraft(storage, principal, destination)
       put(destination, { ...draft, attachments: [...draft.attachments, ...attachments] })
+      onCommitted?.()
       return true
     } catch (error) { reportUiError("prompt-bar.attachments", error); return false }
     finally {
@@ -1433,11 +1434,35 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }
   sendLatest.current = send
   // The capture overlay outlives renders, so it reads the prompt's current target through this ref.
+  const [pendingCaptures, setPendingCaptures] = useState<readonly { readonly id: string; readonly draftKey: string; readonly width: number; readonly height: number; readonly abort: () => void }[]>([])
+  const pendingCaptureSeq = useRef(0)
   const captureTarget = useRef({ id, addFiles, client: null as UserAppKernelClient | null, attachmentId: null as string | null })
   captureTarget.current.id = id; captureTarget.current.addFiles = addFiles
   const carryControls = useRef(carry); carryControls.current = carry
   useEffect(() => capture?.mount({
     client: () => captureTarget.current.client, attachmentId: () => captureTarget.current.attachmentId, binding: () => captureTarget.current.id,
+    begin: (region, abort) => {
+      const captureKey = `capture-${++pendingCaptureSeq.current}`
+      const targetDraftKey = captureTarget.current.id
+      const removePending = () => setPendingCaptures(prev => prev.some(item => item.id === captureKey) ? prev.filter(item => item.id !== captureKey) : prev)
+      flushSync(() => {
+        setPendingCaptures(prev => [...prev, { id: captureKey, draftKey: targetDraftKey, width: region.width, height: region.height, abort }])
+      })
+      return {
+        finish: async (file, _sourceUrl, check) => {
+          try {
+            check()
+            const attached = await captureTarget.current.addFiles([file], targetDraftKey, removePending)
+            if (!attached) removePending()
+            return attached
+          } catch (error) {
+            removePending()
+            throw error
+          }
+        },
+        cancel: removePending,
+      }
+    },
     attach: async (file, _sourceUrl, check) => { check(); return captureTarget.current.addFiles([file], captureTarget.current.id) },
     report: message => reportUiError("prompt-bar.overlay", message),
   }), [capture])
@@ -1686,7 +1711,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }
   // On phone, opening the + bottom sheet covers the screen, and dictation errors float above the composer without
   // changing its height; expanding the prompt bar for either would resize --phone-prompt-height on .shell and shift controls.
-  const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || current.attachments.length > 0 || skills.chips.length > 0 || storageUnavailable || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle")
+  const visiblePendingCaptures = pendingCaptures.filter(item => draftKeyNow(item.draftKey) === id)
+  const hasAttachments = current.attachments.length > 0 || visiblePendingCaptures.length > 0
+  const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || hasAttachments || skills.chips.length > 0 || storageUnavailable || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle")
   const phoneExpanded = !compact || expanded
   const openNewRoomSettings = useCallback(() => { setSheet(null); setActiveReturnedDraftId(null); setPanel("newRoom") }, [])
   const onNewRoomPickedRef = useRef<(kernel: KernelId, picks: NewRoomPicks, field?: "workspace" | "worktree" | "model" | "account" | "variant" | "access" | "serviceTier") => void>(() => {})
@@ -1735,7 +1762,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       }
     }
   }, [id, current.text, revision, phone.active])
-  useComposerSize(input, displayedText, current.attachments.length > 0, phone.active, expanded, skills.chips.length > 0, storageUnavailable, manualHeight)
+  useComposerSize(input, displayedText, hasAttachments, phone.active, expanded, skills.chips.length > 0, storageUnavailable, manualHeight)
   const onResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 && event.pointerType !== "touch") return
     const element = input.current
@@ -1744,7 +1771,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     event.preventDefault()
     event.stopPropagation()
     const key = promptWindowKeyRef.current()
-    const bounds = measureComposerDragBounds(element, phone.active, current.attachments.length > 0)
+    const bounds = measureComposerDragBounds(element, phone.active, hasAttachments)
     const startHeight = Number.parseFloat(element.style.height) || element.getBoundingClientRect().height || bounds.lineHeight
     const startY = event.clientY
     const handleEl = event.currentTarget
@@ -1774,7 +1801,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const element = input.current
     if (!element) return
     const key = promptWindowKeyRef.current()
-    const bounds = measureComposerDragBounds(element, phone.active, current.attachments.length > 0)
+    const bounds = measureComposerDragBounds(element, phone.active, hasAttachments)
     const currentHeight = manualHeight ?? (Number.parseFloat(element.style.height) || bounds.lineHeight)
     let next: number | null | undefined
     if (event.key === "ArrowUp") next = Math.min(bounds.maxHeight, currentHeight + bounds.lineHeight)
@@ -1830,7 +1857,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       onBlur={event => { flushPersist(); if (!pointerInPromptBox.current && !event.currentTarget.contains(event.relatedTarget as Node | null)) setPromptFocused(false) }}
     >
       {showResizeHandle ? <div role="separator" aria-orientation="horizontal" aria-label="Resize prompt input" aria-controls={composerId} aria-valuemin={1} aria-valuemax={phone.active ? PHONE_AUTO_MAX_ROWS : DESKTOP_AUTO_MAX_ROWS} aria-valuenow={1} aria-valuetext="1 line" tabIndex={0} className="prompt-resize-handle" data-prompt-resize-handle data-dragging={resizingPrompt ? "true" : undefined} onPointerDown={onResizePointerDown} onKeyDown={onResizeKeyDown} onDoubleClick={() => resetPromptHeight()} /> : null}
-      {current.attachments.length > 0 ? <PromptAttachmentTiles attachments={current.attachments} onEdit={capture || notes ? (index, tile) => { void editAttachment(index, tile).catch(error => reportUiError("prompt-bar.edit-attachment", error)) } : undefined} onRemove={index => put(id, { ...current, attachments: current.attachments.filter((_, i) => i !== index) })} /> : null}
+      {hasAttachments ? <PromptAttachmentTiles attachments={current.attachments} pendingCaptures={visiblePendingCaptures} onEdit={capture || notes ? (index, tile) => { void editAttachment(index, tile).catch(error => reportUiError("prompt-bar.edit-attachment", error)) } : undefined} onRemove={index => put(id, { ...current, attachments: current.attachments.filter((_, i) => i !== index) })} onCancelPending={pendingId => { const item = pendingCaptures.find(candidate => candidate.id === pendingId); setPendingCaptures(prev => prev.filter(candidate => candidate.id !== pendingId)); item?.abort() }} /> : null}
       <SkillChips chips={skills.chips} />
       {target.kind === "none" && (heldAssistant?.kind === "removed" || removedRoom) ? <p className="prompt-bar-note" role="status" data-recipient-removed>{target.reason}. Choose another.</p> : null}
       {storageUnavailable ? <p className="prompt-bar-note" role="status" data-prompt-unsaved-note>This browser does not allow saving, so drafts are lost if the page reloads.</p> : null}

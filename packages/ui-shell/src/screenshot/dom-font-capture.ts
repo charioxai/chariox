@@ -47,13 +47,31 @@ export function documentFonts(): EmbeddableFont[] | null {
 export async function loadDeclaredFonts(): Promise<void> {
   const n = domPrimitives!
   const {rules, faces, objects} = readFonts()
-  for (const index of facesToLoad(rules, faces, n.pageOrigin)) await n.pinPromise(n.fontLoad(objects[index]!))
+  const indices = facesToLoad(rules, faces, n.pageOrigin)
+  if (!indices.length) return
+  await n.pinPromise(n.promiseAll(indices.map(index => n.pinPromise(n.fontLoad(objects[index]!)))))
 }
+
+// Same-origin font files stay immutable across captures; cache their encoded bytes to avoid re-fetching on every capture.
+const fontCache = new Map<string, {base64: string, size: number}>()
+const maxCachedFonts = 64
 
 // The faces with their bytes, for the SVG layers and the measurement document; none when the page has no web font.
 export async function embedDocumentFonts(fonts: EmbeddableFont[]): Promise<EmbeddedFont[]> {
   const n = domPrimitives!
-  const embedded = await embedFontFaces(fonts, url => n.fetchBytes(url, maxFontBytes))
+  const embedded = await embedFontFaces(fonts, async url => {
+    const cached = fontCache.get(url)
+    if (cached) return cached
+    const bytes = await n.fetchBytes(url, maxFontBytes)
+    if (bytes) {
+      if (fontCache.size >= maxCachedFonts) {
+        const oldest = fontCache.keys().next().value
+        if (oldest !== undefined) fontCache.delete(oldest)
+      }
+      fontCache.set(url, bytes)
+    }
+    return bytes
+  })
   if (embedded === null) throw new n.Error(exactCaptureError)
   return embedded
 }

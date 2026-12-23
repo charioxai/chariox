@@ -20,8 +20,14 @@ export function startScreenshotCapture(event: Event): boolean {
   return true
 }
 
+export type PendingCaptureRegion = { readonly width: number; readonly height: number }
+export type PendingCaptureHandle = {
+  finish(file: File, sourceUrl: string, check: () => void): Promise<boolean | void>
+  cancel(): void
+}
 export interface CaptureDeps {
   client(): UserAppKernelClient | null; attachmentId(): string | null; binding(): string
+  begin?(region: PendingCaptureRegion, abort: () => void): PendingCaptureHandle
   attach(file: File, sourceUrl: string, check: () => void): Promise<boolean | void>; report(message: string): void
 }
 export type CaptureNotice=ReturnType<typeof createCaptureNotice>

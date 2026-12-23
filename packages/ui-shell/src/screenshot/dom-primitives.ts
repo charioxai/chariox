@@ -46,14 +46,18 @@ const nativeFetch = typeof window === "undefined" ? null : window.fetch.bind(win
 const responseOk = typeof window === "undefined" ? null : accessor(Response.prototype,"ok"), responseBuffer = typeof window === "undefined" ? null : method(Response.prototype.arrayBuffer)
 const blobBuffer = typeof window === "undefined" ? null : method(Blob.prototype.arrayBuffer)
 const bufferSize = typeof window === "undefined" ? null : accessor(ArrayBuffer.prototype,"byteLength")
-const bytesLength = accessor(Object.getPrototypeOf(Uint8Array.prototype),"length"), toBase64 = typeof window === "undefined" ? null : window.btoa.bind(window), charFor = String.fromCharCode
+const bytesLength = accessor(Object.getPrototypeOf(Uint8Array.prototype),"length"), bytesSubarray = method(Uint8Array.prototype.subarray), toBase64 = typeof window === "undefined" ? null : window.btoa.bind(window), charFor = String.fromCharCode, applyChars = Function.prototype.apply.bind(String.fromCharCode)
 type FileBytes = {base64: string, size: number}
 function encodeBytes(buffer: ArrayBuffer, limit: number): FileBytes | null {
   const size = bufferSize!(buffer) as number
   if (size > limit) return null
   const bytes = new Uint8Array(buffer)
+  const n = bytesLength(bytes) as number
   let binary = ""
-  for (let i = 0, n = bytesLength(bytes) as number; i < n; i++) binary += charFor(bytes[i]!)
+  for (let i = 0; i < n; i += 8192) {
+    const end = i + 8192 < n ? i + 8192 : n
+    binary += applyChars(null, bytesSubarray(bytes, i, end))
+  }
   return captureRecord({base64: toBase64!(binary), size})
 }
 async function fetchBytes(url: string, limit: number): Promise<FileBytes | null> {
@@ -132,8 +136,9 @@ export const domPrimitives = typeof window === "undefined" ? null : freezeRecord
   save: method(CanvasRenderingContext2D.prototype.save), restore: method(CanvasRenderingContext2D.prototype.restore), begin: method(CanvasRenderingContext2D.prototype.beginPath), rectPath: method(CanvasRenderingContext2D.prototype.rect), clip: method(CanvasRenderingContext2D.prototype.clip as () => void),
   fillStyle: accessor(CanvasRenderingContext2D.prototype,"fillStyle","set"), fill: method(CanvasRenderingContext2D.prototype.fillRect),
   toDataURL: method(HTMLCanvasElement.prototype.toDataURL), toBlob: method(HTMLCanvasElement.prototype.toBlob),
+  createImageBitmap: typeof window.createImageBitmap === "function" ? window.createImageBitmap.bind(window) : null,
   serialize: method(XMLSerializer.prototype.serializeToString), XMLSerializer,
   Error, WeakMap, mapGet: method(WeakMap.prototype.get), mapSet: method(WeakMap.prototype.set),
-  Promise: nativePromise, pinPromise, then: safeThen, preventExtensions: Object.preventExtensions, setPrototype: Object.setPrototypeOf, define: definePromise, createObject: createRecordObject, record: captureRecord, freeze: freezeRecord,
+  Promise: nativePromise, promiseAll: nativePromise.all.bind(nativePromise), pinPromise, then: safeThen, preventExtensions: Object.preventExtensions, setPrototype: Object.setPrototypeOf, define: definePromise, createObject: createRecordObject, record: captureRecord, freeze: freezeRecord,
   lower: method(String.prototype.toLowerCase), includes: method(String.prototype.includes), parse: Number.parseFloat, encode: encodeURIComponent, finite: Number.isFinite, floor: Math.floor, ceil: Math.ceil,
 }))

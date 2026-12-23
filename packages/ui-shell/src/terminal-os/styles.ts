@@ -377,6 +377,9 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .prompt-file-name { position: absolute; right: 0; bottom: 0; left: 0; overflow: hidden; padding: 1px var(--density-pad-block); background: color-mix(in srgb, var(--panel) 92%, transparent); line-height: 14px; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .prompt-file-tile[data-kind="image"] .prompt-file-name { opacity: 0; }
 .terminal-os .prompt-file-tile[data-kind="image"]:hover .prompt-file-name, .terminal-os .prompt-file-tile[data-kind="image"]:focus-within .prompt-file-name { opacity: 1; }
+.terminal-os .prompt-file-tile[data-kind="capturing"] { background: color-mix(in srgb, var(--ink) 4%, var(--panel)); }
+.terminal-os .prompt-file-capturing { display: grid; width: 100%; height: 100%; padding: calc(var(--density-gap) + var(--px) * 2); place-items: center; }
+.terminal-os .prompt-file-capturing-frame { max-width: 100%; max-height: 100%; min-width: calc(var(--px) * 14); min-height: calc(var(--px) * 10); border: var(--px) dashed color-mix(in srgb, var(--accent) 55%, var(--line)); border-radius: calc(var(--density-radius) / 2); background: color-mix(in srgb, var(--accent) 10%, var(--paper)); }
 .terminal-os .prompt-file-remove { position: absolute; top: 2px; right: 2px; display: grid; width: 16px; height: 16px; padding: 0; place-items: center; border: var(--rule); border-radius: var(--density-pad-block); background: var(--paper); color: var(--muted); cursor: pointer; opacity: 0; }
 .terminal-os .prompt-file-tile:hover .prompt-file-remove, .terminal-os .prompt-file-tile:focus-within .prompt-file-remove { opacity: 1; }
 .terminal-os .prompt-file-remove:hover, .terminal-os .prompt-file-remove:focus-visible { background: var(--surface-selected); color: var(--ink); outline: 0; }

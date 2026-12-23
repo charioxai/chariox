@@ -5,6 +5,7 @@ import { memo } from "react"
 import { noteMime, type PromptAttachment } from "@chariox/terminal-domain"
 
 import { Icon } from "./icon.js"
+import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
 
 /** The row's height in px: the tile and the gap under it. The Prompt area grows by it, so the styles keep these two sizes. */
 export const attachmentRowHeight = 62
@@ -24,7 +25,9 @@ export function middleEllipsis(name: string, limit = 24): string {
   return `${name.slice(0, limit - tail - 1)}…${name.slice(name.length - tail)}`
 }
 
-export const PromptAttachmentTiles = memo(function PromptAttachmentTiles({ attachments, onRemove, onEdit }: { readonly attachments: readonly PromptAttachment[]; readonly onRemove: (index: number) => void; readonly onEdit?: (index: number, tile: DOMRect) => void }) {
+export type PendingPromptCapture = { readonly id: string; readonly width: number; readonly height: number }
+
+export const PromptAttachmentTiles = memo(function PromptAttachmentTiles({ attachments, pendingCaptures = [], onRemove, onEdit, onCancelPending }: { readonly attachments: readonly PromptAttachment[]; readonly pendingCaptures?: readonly PendingPromptCapture[]; readonly onRemove: (index: number) => void; readonly onEdit?: (index: number, tile: DOMRect) => void; readonly onCancelPending?: (id: string) => void }) {
   return (
     <div className="prompt-files" data-prompt-attachments>
       {attachments.map((attachment, index) => {
@@ -42,6 +45,19 @@ export const PromptAttachmentTiles = memo(function PromptAttachmentTiles({ attac
               : content}
             <span className="prompt-file-name">{displayName}</span>
             <button type="button" className="prompt-file-remove" data-action="remove-attachment" aria-label={`Remove ${name}`} title={`Remove ${name}`} onClick={() => onRemove(index)}><Icon name="close" /></button>
+          </span>
+        )
+      })}
+      {pendingCaptures.map(capture => {
+        const w = Math.max(1, Math.round(capture.width))
+        const h = Math.max(1, Math.round(capture.height))
+        const frameStyle = w >= h ? { width: "100%", aspectRatio: `${w} / ${h}` } : { height: "100%", aspectRatio: `${w} / ${h}` }
+        return (
+          <span key={capture.id} ref={node => { if (node) excludeCaptureNode(node) }} className="prompt-file-tile" data-attachment-tile data-kind="capturing" role="status" aria-busy="true" aria-label="Capturing region" title="Capturing region">
+            <span className="prompt-file-capturing" aria-hidden="true">
+              <span className="prompt-file-capturing-frame" style={frameStyle} />
+            </span>
+            {onCancelPending ? <button type="button" className="prompt-file-remove" data-action="cancel-capture" aria-label="Cancel capture" title="Cancel capture" onClick={() => onCancelPending(capture.id)}><Icon name="close" /></button> : null}
           </span>
         )
       })}
