@@ -23,7 +23,7 @@ pub(in crate::durable_state::agent_lifecycle) fn control(
             t.goal.as_mut().unwrap().paused = true;
             blocked(
                 &mut t,
-                "Goal paused by owner; obligations remain supervised",
+                "Paused. Work already running continues until you resume.",
             );
         }
         "resume" => {
