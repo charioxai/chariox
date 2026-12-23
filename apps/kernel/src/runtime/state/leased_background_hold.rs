@@ -3,7 +3,7 @@
 //! the worker for output any more: the home keeps draining the held run until the provider's
 //! own follow-up turn ends on the worker, or the worker's run is gone, and settles the task then.
 use super::*;
-use crate::durable_state::agent_lifecycle::{AgentTaskExecution, ExecutionState};
+use crate::durable_state::agent_lifecycle::AgentTaskExecution;
 
 impl KernelRuntimeState {
     /// The worker run to keep draining for `agent`'s held task, while no prompt of it is active.
@@ -232,27 +232,7 @@ impl KernelRuntimeState {
             .background_holds
             .of_run(session_id, agent_id, run)
         {
-            self.owned.background_holds.release(&task_id);
-            let prompt = crate::session::PromptQueueItem::new(
-                held.prompt,
-                "kernel-supervisor",
-                agent_id,
-                "",
-                crate::session::PromptStatus::Completed,
-            );
-            let still_working = self
-                .owned
-                .durable_state_store
-                .agent_task(&task_id)?
-                .is_some_and(|task| task.state == ExecutionState::Working);
-            if !still_working {
-                continue;
-            }
-            let settlement = self
-                .owned
-                .end_failed_agent_task(session_id, agent_id, &prompt, run, outcome)?;
-            Box::pin(self.finish_failed_agent_task_settlement(settlement, &prompt, Some(outcome)))
-                .await?;
+            self.fail_held_task(&task_id, held, outcome).await?;
         }
         Ok(())
     }

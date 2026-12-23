@@ -1648,7 +1648,8 @@ impl KernelRuntimeState {
         }
     }
     /// Settles a task held for background calls, now that they ended, the notification turn
-    /// passed or the hold ran out. A turn that never answered is left to the ordinary sweep.
+    /// passed or the hold ran out. One that never answered finishes as a silent turn, or fails if
+    /// the provider's program ended first.
     pub(super) async fn release_held_task(
         &self,
         task: &AgentTaskExecution,
@@ -1666,6 +1667,9 @@ impl KernelRuntimeState {
             return Ok(());
         }
         if settlement.is_none() {
+            if let Some((held, outcome)) = self.owned.held_task_of_ended_run(task) {
+                return self.fail_held_task(&task.task_id, held, &outcome).await;
+            }
             // Row 1899: a task is held only after its turn ended in order. One that said nothing
             // finishes like any silent turn; without its hold the sweep takes it for interrupted.
             settlement = self.owned.settle_silent_held_turn(task, &source)?;

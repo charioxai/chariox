@@ -2412,6 +2412,90 @@ async fn row1899_a_silent_held_turn_waits_for_the_turn_that_took_in_its_commands
     assert_eq!(told[0]["outcome"]["kind"], "answered_in_turn", "{told:?}");
 }
 
+/// Row 1899: the turn that took in the command's end leaves a command of its own running. That
+/// holds its own task only: the older silent one is finished.
+#[tokio::test]
+async fn row1899_a_silent_held_turn_does_not_wait_for_another_turns_own_command() {
+    let team = silent_child_with_a_call_running("row1899-second-command").await;
+    let message_prompt = status_message(&team, false).await;
+    wait_for_prompt_delivery(&team, &message_prompt).await;
+    let mut launched = lifecycle("claude_background_launched");
+    launched["id"] = "message-job".into();
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                background_notifications: vec![crate::provider::ProviderBackgroundNotification {
+                    tool_use_id: Some("toolu_bg".into()),
+                    task_id: Some("b1".into()),
+                }],
+                chunks: vec![
+                    ended_at(crate::session::unix_epoch_ms() - 2 * MINUTE_MS),
+                    tool_chunk(&launched),
+                    text_chunk("read it and started the server"),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.runtime
+        .settle_owned_provider_prompt(&team.room, &team.child_run, true, false, true)
+        .await
+        .unwrap();
+    let message_task = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_turn_task(&team.room, &team.child, &message_prompt)
+        .unwrap()
+        .unwrap();
+    assert!(team
+        .runtime
+        .owned
+        .is_held_for_background_calls(&message_task.task_id));
+    for _ in 0..3 {
+        sweep(&team).await;
+    }
+    assert!(!working(&team), "another task's command cannot hold it");
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["success"], true, "{told:?}");
+    assert!(
+        team.runtime
+            .owned
+            .is_held_for_background_calls(&message_task.task_id),
+        "the server still runs"
+    );
+}
+
+/// Row 1899: the provider's program ended with the command still running. The kernel closes the
+/// command's row, but nobody reported a result: the parent hears of a failure, not of a finish.
+#[tokio::test]
+async fn row1899_a_silent_held_turn_whose_program_ended_is_failed_not_finished() {
+    let team = silent_child_with_a_call_running("row1899-program-ended").await;
+    let owned = &team.runtime.owned;
+    let ended = owned
+        .provider_store
+        .terminate_run_provider_only(&team.room, &team.child_run)
+        .unwrap()
+        .into_run();
+    owned.end_background_provider_tools_of_ended_run(&ended);
+    for _ in 0..3 {
+        team.runtime
+            .sweep_agent_lifecycle_at_for_test(crate::session::unix_epoch_ms() + 2 * MINUTE_MS)
+            .await
+            .unwrap();
+    }
+    assert!(!working(&team));
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["success"], false, "{told:?}");
+    assert_eq!(told[0]["outcome"]["kind"], "provider_crashed", "{told:?}");
+}
+
 /// The running turn of `task` waits on a watched program.
 fn wait_on_program(team: &Team, task: &AgentTaskExecution) {
     let store = &team.runtime.owned.durable_state_store;
