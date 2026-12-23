@@ -91,6 +91,7 @@ const fieldDictationStyles = `
   pointer-events: none;
 }
 .terminal-os .phone-field-dictation > * { pointer-events: auto; }
+.terminal-os .phone-field-dictation > .dictation-error { background: var(--panel); box-shadow: var(--window-shadow); }
 .terminal-os .phone-field-dictation-pill {
   align-self: flex-end;
   display: inline-flex;
@@ -279,7 +280,10 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
       const height = view.document.querySelector<HTMLElement>("[data-phone-field-dictation]")?.offsetHeight ?? 0
       const under = target && target.top < free && target.bottom > free - height && target.top - height > viewport.offsetTop
       const bottom = Math.round(under ? target.top : free)
-      setViewportBottom(bottom > 0 ? bottom : null)
+      // The keyboard may have moved the shell up (use-phone-keyboard.ts); the pill lies inside it and would move along.
+      const shell = view.document.querySelector<HTMLElement>(".shell"), place = shell?.parentElement?.getBoundingClientRect()
+      const moved = shell && place ? Math.round(place.top + shell.offsetTop - shell.getBoundingClientRect().top) : 0
+      setViewportBottom(bottom > 0 ? bottom + Math.max(0, moved) : null)
     }
     const schedule = () => {
       if (view.document.hidden) return
