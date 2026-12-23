@@ -20,7 +20,7 @@ const clamp = (value: number, low: number, high: number) => Math.min(high, Math.
 export function bindPageZoom(root: HTMLElement) {
   const owner = root.ownerDocument.defaultView!
   let scale = 1, x = 0, y = 0, frame = 0, glide = 0
-  let pinch: { readonly distance: number; readonly scale: number; readonly at: Point; readonly page: Point; readonly screen: Point } | null = null
+  let pinch: { readonly heard: Window; readonly distance: number; readonly scale: number; readonly at: Point; readonly page: Point; readonly screen: Point } | null = null
   let finger: { readonly id: number; readonly start: Point; readonly target: Element | null; readonly at: number; readonly second: boolean; last: Point; time: number; speed: Point; moved: boolean } | null = null
   let tapped: { readonly at: number; readonly screen: Point } | null = null
   let press: { readonly id: number; readonly target: Element | null } | null = null, claimed = false
@@ -98,9 +98,10 @@ export function bindPageZoom(root: HTMLElement) {
     return true
   }
 
+  const endPinch = () => { pinch = null; delete root.dataset.pageZoomHeld; if (scale < 1.02) show(1, 0, 0) }
   const startPinch = (event: TouchEvent) => {
     const two = pair(event.touches), at = inSurface(event.view as Window, two.client)
-    pinch = { distance: two.distance, scale, at, page: { x: (at.x - x) / scale, y: (at.y - y) / scale }, screen: two.screen }
+    pinch = { heard: event.view as Window, distance: two.distance, scale, at, page: { x: (at.x - x) / scale, y: (at.y - y) / scale }, screen: two.screen }
     finger = null; tapped = null; claim(); root.dataset.pageZoomHeld = ""
   }
   /** The browser tells a gesture to the document of its first finger. A second finger in another document gets no touchstart there: it first
@@ -151,7 +152,7 @@ export function bindPageZoom(root: HTMLElement) {
   }
   const end = (event: TouchEvent) => {
     const held = finger, now = event.timeStamp, touch = event.changedTouches[0]
-    if (pinch && event.touches.length < 2) { pinch = null; delete root.dataset.pageZoomHeld; if (scale < 1.02) show(1, 0, 0) }
+    if (pinch && event.touches.length < 2) endPinch()
     if (event.touches.length > 0) return
     finger = null; tapped = null
     if (event.type === "touchend" && held && touch) {
@@ -199,6 +200,8 @@ export function bindPageZoom(root: HTMLElement) {
     add(root)
     for (const place of seen) if (!places.has(place)) wire(place)
     for (const [place, release] of places) if (!seen.has(place)) { release(); places.delete(place) }
+    // The page was replaced under the fingers: nothing hears them lift.
+    if (pinch && pinch.heard !== owner && !seen.has(pinch.heard)) { endPinch(); listen() }
   }
   const reset = () => { stop(); pinch = null; delete root.dataset.pageZoomHeld; finger = null; if (scale !== 1) { show(1, 0, 0); listen() } }
   const sized = new ResizeObserver(() => { if (scale > 1) show(scale, x, y) }); sized.observe(root)

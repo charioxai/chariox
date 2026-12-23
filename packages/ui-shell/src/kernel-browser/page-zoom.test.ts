@@ -125,3 +125,13 @@ test("row 1394: the zoom is written on the layers it moves, so a picture of it s
   assert.equal(pointer.style.transform, layer.style.transform); assert.equal(note.style.transform, "")
   zoom.reset(); await painted(); assert.equal(pointer.style.transform, "")
 })
+
+test("row 1394: a page replaced under two fingers ends the pinch, for nothing hears them lift", async t => {
+  const { surface, layer, touch, zoom } = phone(t)
+  touch("touchstart", [[150, 400]]); touch("touchstart", [[150, 400], [250, 400]]); touch("touchmove", [[100, 400], [300, 400]])
+  assert.ok("pageZoomHeld" in surface.dataset)
+  zoom.attach()
+  assert.ok("pageZoomHeld" in surface.dataset, "the same page keeps its pinch")
+  layer.replaceChildren(surface.ownerDocument.createElement("iframe")); zoom.attach()
+  assert.ok(!("pageZoomHeld" in surface.dataset))
+})
