@@ -4,6 +4,11 @@ import { materialThemes } from "@chariox/terminal-os-model"
 import { materialSurfaces } from "./material-surface-styles.js"
 
 const shell = ".terminal-os[data-look] .shell.variant-a"
+// With a still copy of the frosted wallpaper ready (landscape.ts).
+const frosted = ":root .terminal-os[data-look][data-frosted] .shell.variant-a"
+/** The wallpaper under its theme's own light, and the same with the frosted copy. */
+const wall = (light: string) => `--wall: ${light}var(--landscape, none) center / cover no-repeat;
+    --wall-frosted: ${light}var(--landscape-frosted, none) center / cover no-repeat;`
 
 export const materialStyles = materialThemes + materialSurfaces + `
 .terminal-os:where([data-look]) {
@@ -39,7 +44,7 @@ export const materialStyles = materialThemes + materialSurfaces + `
   --warm: color-mix(in srgb, var(--pane-ansi-magenta) 40%, var(--glass-warm-base));
   --sky: color-mix(in srgb, var(--pane-ansi-blue) 40%, var(--glass-sky-base));
   --sun: color-mix(in srgb, var(--pane-ansi-yellow) 38%, var(--glass-sun-base));
-  --wall: var(--landscape, none) center / cover no-repeat;
+  ${wall("")}
   --tile-radius: var(--opal-tile-corner, 29%);
   --frost: var(--glass-frost);
   --pane-active-surface: color-mix(in srgb, var(--panel) 46%, transparent);
@@ -182,8 +187,8 @@ ${shell} .agent-pane.pane-active {
 }
 @media (min-width: 701px) {
   /* Preserve the palette’s secondary text colour over darker areas of a light landscape. */
-  :root[data-theme="light"] ${shell} .agents-panel { background: color-mix(in srgb, var(--panel) 22%, var(--glass)); }
-  :root[data-theme="light"] ${shell} .prompt-bar .prompt-box { background: color-mix(in srgb, var(--panel) 58%, var(--glass)); }
+  :root[data-theme="light"] ${shell} .agents-panel { --wash: color-mix(in srgb, var(--panel) 22%, var(--glass)); background: var(--wash); }
+  :root[data-theme="light"] ${shell} .prompt-bar .prompt-box { --wash: color-mix(in srgb, var(--panel) 58%, var(--glass)); background: var(--wash); }
   ${shell} :is(.agents-panel,.window-frame) {
     border: var(--px) solid var(--panel-edge, var(--edge));
     border-radius: var(--frame-curve);
@@ -193,6 +198,16 @@ ${shell} .agent-pane.pane-active {
   ${shell} .inner-panel { margin: var(--density-pad-block); }
   ${shell} :is(.agents-panel,.prompt-box,.dock,.window-frame,.person-call-dock-layer),
   .terminal-os[data-look] .person-call-dock-layer { backdrop-filter: var(--frost); }
+  /* Only the wallpaper lies behind the pinned panel, the dock and the Prompt bar. A live blur
+     there runs again for every picture of a video beside it, so they show the still copy. */
+  ${frosted} .dock:not(.auto-hidden) { --wash: var(--chrome); }
+  ${frosted}.agents-panel-beside .agents-panel.pinned:not([data-width="expanded"]),
+  ${frosted} .dock:not(.auto-hidden),
+  ${frosted} .prompt-bar .prompt-box {
+    background: linear-gradient(var(--wash, var(--glass)), var(--wash, var(--glass))), var(--wall-frosted), var(--desktop);
+    background-attachment: fixed;
+    backdrop-filter: none;
+  }
   /* Tiled windows share one stationary copy of the wallpaper so
      scrolling a transcript does not repaint the full blur on every frame. */
   ${shell} .desktop-home[inert] + .window-layer::before {
@@ -208,13 +223,10 @@ ${shell} .agent-pane.pane-active {
   }
   ${shell} .desktop-home[inert] + .window-layer > .window-frame:not([data-floating]) { backdrop-filter: none; }
   .terminal-os[data-look="original"] .shell {
-    --wall: radial-gradient(ellipse 32% 20% at 40% 34%, color-mix(in srgb, var(--tint) 48%, transparent) 35%, transparent),
-      var(--landscape, none) center / cover no-repeat;
+    ${wall("radial-gradient(ellipse 32% 20% at 40% 34%, color-mix(in srgb, var(--tint) 48%, transparent) 35%, transparent), ")}
   }
   :root[data-theme="dark"] .terminal-os[data-look] .shell {
-    --wall: linear-gradient(var(--glass-wall-dark-top), var(--glass-wall-dark-mid) 20%, transparent 33%),
-      radial-gradient(ellipse 29% 15% at 39% 34%, var(--glass-wall-dark-glow), transparent),
-      var(--landscape, none) center / cover no-repeat;
+    ${wall("linear-gradient(var(--glass-wall-dark-top), var(--glass-wall-dark-mid) 20%, transparent 33%), radial-gradient(ellipse 29% 15% at 39% 34%, var(--glass-wall-dark-glow), transparent), ")}
   }
 }
 `

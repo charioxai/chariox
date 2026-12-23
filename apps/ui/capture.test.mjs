@@ -82,10 +82,7 @@ async function difference(page, screen, area) {
   }, { screen: screen.toString("base64"), area })
 }
 
-// Themes differ in wallpaper, colours and corner shape.
-for (const { id } of themes) test(`a region over the desktop saves the picture on screen (${id})`, async t => {
-  const page = await openTerminal(t)
-  if (!page) return
+async function wear(page, id) {
   if (id !== await page.evaluate(() => document.querySelector("[data-look]").dataset.look)) {
     const wallpaper = page.waitForResponse(response => response.url().endsWith("/" + landscapeAssets(id, false).full))
     await loadModules(page, 'export * from "@chariox/ui-shell/terminal-os/theme-paint"')
@@ -93,12 +90,63 @@ for (const { id } of themes) test(`a region over the desktop saves the picture o
     await (await wallpaper).finished()
     await page.waitForTimeout(1000)
   }
+  await page.waitForSelector("[data-frosted]", { state: "attached" })
+}
+
+/** What blurs live among the glass that lies on nothing but the wallpaper. */
+const liveGlass = page => page.evaluate(() => [".dock", ".agents-panel.pinned", ".prompt-bar .prompt-box"].filter(glass => { const element = document.querySelector(glass); return element && getComputedStyle(element).backdropFilter !== "none" }))
+
+// Themes differ in wallpaper, colours and corner shape.
+for (const { id } of themes) test(`a region over the desktop saves the picture on screen (${id})`, async t => {
+  const page = await openTerminal(t)
+  if (!page) return
+  await wear(page, id)
   const area = { x: 4, y: 4, width: 1270, height: 600 }
   const screen = await page.screenshot({ caret: "initial" })
   assert.deepEqual(await capture(page, area), [])
   // Text keeps its shape but may shift by part of a pixel, so its edges differ.
   const differing = await difference(page, screen, area)
   assert.ok(differing < 2, `${differing.toFixed(2)}% of the saved picture differs from the screen`)
+})
+
+// Row 1812: a live blur runs again for every picture of a video beside it.
+for (const { id } of themes) test(`the still glass looks like the live one (${id})`, async t => {
+  const page = await openTerminal(t)
+  if (!page) return
+  await wear(page, id)
+  assert.deepEqual(await liveGlass(page), [])
+  const still = await page.screenshot()
+  await page.evaluate(() => document.querySelector("[data-frosted]").removeAttribute("data-frosted"))
+  assert.ok((await liveGlass(page)).includes(".dock"))
+  const live = await page.screenshot()
+  const { most, visible } = await page.evaluate(async pictures => {
+    const [a, b] = await Promise.all(pictures.map(async picture => {
+      const image = await createImageBitmap(new Blob([Uint8Array.from(atob(picture), char => char.charCodeAt(0))])), context = new OffscreenCanvas(image.width, image.height).getContext("2d")
+      context.drawImage(image, 0, 0)
+      return context.getImageData(0, 0, image.width, image.height).data
+    }))
+    let most = 0, visible = 0
+    for (let i = 0; i < a.length; i++) { const apart = Math.abs(a[i] - b[i]); most = Math.max(most, apart); if (apart > 6) visible++ }
+    return { most, visible: 100 * visible / a.length }
+  }, [still.toString("base64"), live.toString("base64")])
+  t.diagnostic(`${id}: at most ${most} of 255 apart, ${visible.toFixed(3)}% more than 6 apart`)
+  assert.ok(visible < 0.5, `${visible.toFixed(2)}% of the screen differs, by up to ${most} of 255`)
+})
+
+test("the glass is live while the window changes its size, and still again after", async t => {
+  const page = await openTerminal(t)
+  if (!page) return
+  await page.waitForSelector("[data-frosted]", { state: "attached" })
+  const copy = () => page.evaluate(() => document.querySelector("[data-look]").style.getPropertyValue("--landscape-frosted")), first = await copy()
+  await page.evaluate(() => { globalThis.states = []; new MutationObserver(() => states.push(document.querySelector("[data-look]").hasAttribute("data-frosted"))).observe(document.querySelector("[data-look]"), { attributeFilter: ["data-frosted"] }) })
+  await page.setViewportSize({ width: 1100, height: 700 })
+  await page.waitForFunction(() => states.at(-1) === true)
+  assert.equal(await page.evaluate(() => states[0]), false)
+  assert.notEqual(await copy(), first)
+  // Glass that is no plain blur has no copy.
+  await page.evaluate(() => document.querySelector("[data-look]").style.setProperty("--frost", "blur(4px) saturate(1.2)"))
+  await page.waitForFunction(() => !document.querySelector("[data-look]").hasAttribute("data-frosted"))
+  assert.ok((await liveGlass(page)).includes(".dock"))
 })
 
 test("a failed capture says so above the prompt bar", async t => {
