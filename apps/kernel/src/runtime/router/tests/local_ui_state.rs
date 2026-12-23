@@ -377,25 +377,24 @@ async fn owner_scope_isolates_state_across_restart_and_owner_change() {
             snap,
             LocalDaemonResponse::LocalUiStateSnapshot {
                 revision: 1,
-                state: Some(state),
+                state: Some(state.clone()),
             }
         );
     }
-    // Re-pair to a different owner -> new owner never sees previous owner's Desk/drafts.
-    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+    let signed_in = |user: &str| crate::config::PersistedCloudRelayProfile {
         api_url: "https://cloud.example.test".into(),
-        email: "new-owner@example.test".into(),
-        account_id: "acct-b".into(),
-        user_id: "new-owner-user".into(),
-        account_slug: "acct-b".into(),
-        realm_id: "realm-b".into(),
+        email: format!("{user}@example.test"),
+        account_id: format!("acct-{user}"),
+        user_id: user.into(),
+        account_slug: format!("acct-{user}"),
+        realm_id: format!("realm-{user}"),
         relay_url: "wss://relay.example.test".into(),
         issuer_id: "issuer-b".into(),
         client_id: None,
         client_alias: None,
         machine_id: None,
         machine_credential: None,
-        kernel_id: Some(daemon_id),
+        kernel_id: Some(daemon_id.clone()),
         kernel_credential: None,
         kernel_unlinked: false,
         kernel_removal_pending: false,
@@ -404,7 +403,29 @@ async fn owner_scope_isolates_state_across_restart_and_owner_change() {
         cloud_session_expires_at_ms: None,
         token_expires_at_ms: None,
         direct_lease_public_key: None,
-    });
+    };
+    // Row 1902: the first sign-in is the same person -> their Desk 2 + draft stay theirs.
+    config.cloud_relay = Some(signed_in("first-owner-user"));
+    {
+        let first_owner_router = router(config.clone());
+        let snap = read_as(
+            &first_owner_router,
+            Some("first-owner-user"),
+            KernelCommandSource::LocalIpc,
+            KernelCallerKind::LocalClient,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            snap,
+            LocalDaemonResponse::LocalUiStateSnapshot {
+                revision: 1,
+                state: Some(state),
+            }
+        );
+    }
+    // Re-pair to a different owner -> new owner never sees previous owner's Desk/drafts.
+    config.cloud_relay = Some(signed_in("new-owner-user"));
     let new_owner_router = router(config);
     let snap = read_as(
         &new_owner_router,
