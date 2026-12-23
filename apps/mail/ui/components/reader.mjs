@@ -16,6 +16,7 @@ import {
   blockedImageUrls,
   buildReaderIframeSpec,
   extractLinksFromHtml,
+  splitTextLinks,
   formatAddress,
   formatBytes,
   formatCount,
@@ -328,8 +329,8 @@ export function createReaderView({
       iframe.srcdoc = spec.srcdoc;
       bodyWrap.append(iframe);
 
-      // External links bar: links never navigate the sandboxed iframe; they open via
-      // `chariox.host.openLink` with deceptive-link confirmation (RD-01, docs/MAIL.md §6).
+      // Links bar: links never navigate the sandboxed iframe; Mail opens them from here, and asks
+      // first when a link's text names another address (RD-01, docs/MAIL.md §6).
       const extractedLinks = extractLinksFromHtml(msg.sanitizedHtmlExcerpt);
       if (extractedLinks.length > 0) {
         const linksBar = document.createElement('div');
@@ -343,7 +344,7 @@ export function createReaderView({
         lbl.style.fontSize = '12px';
         lbl.textContent = 'Links:';
         linksBar.append(lbl);
-        for (const link of extractedLinks.slice(0, 12)) {
+        const addLink = (link) => {
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'btn-ghost';
@@ -353,6 +354,20 @@ export function createReaderView({
           btn.title = link.href;
           btn.addEventListener('click', () => callbacks.onOpenExternalLink?.(link));
           linksBar.append(btn);
+        };
+        extractedLinks.slice(0, 12).forEach(addLink);
+        if (extractedLinks.length > 12) {
+          const more = document.createElement('button');
+          more.type = 'button';
+          more.className = 'btn-secondary';
+          more.style.minHeight = '24px';
+          more.style.fontSize = '12px';
+          more.textContent = `Show ${formatCount(extractedLinks.length - 12, 'more link')}`;
+          more.addEventListener('click', () => {
+            more.remove();
+            extractedLinks.slice(12).forEach(addLink);
+          });
+          linksBar.append(more);
         }
         bodyWrap.append(linksBar);
       }
@@ -372,7 +387,23 @@ export function createReaderView({
       const pre = document.createElement('pre');
       pre.className = `reader-plain-body${fixedWidth ? ' fixed-width' : ''}`;
       pre.style.fontSize = `${Math.round((14 * zoomPercent) / 100)}px`;
-      pre.textContent = msg.textBody || '(empty message body)';
+      for (const part of splitTextLinks(msg.textBody || '(empty message body)')) {
+        if (!part.link) {
+          pre.append(part.text);
+          continue;
+        }
+        const link = document.createElement('span');
+        link.className = 'reader-text-link';
+        link.setAttribute('role', 'link');
+        link.tabIndex = 0;
+        link.textContent = part.text;
+        const openLink = () => callbacks.onOpenExternalLink?.(part.link);
+        link.addEventListener('click', openLink);
+        link.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') openLink();
+        });
+        pre.append(link);
+      }
       bodyWrap.append(pre);
     }
 

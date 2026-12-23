@@ -398,26 +398,68 @@ export function extractLinksFromHtml(rawHtml) {
   while ((match = re.exec(html)) !== null) {
     const attrs = match[1] || '';
     const hrefMatch = attrs.match(/\b(?:href|data-external-href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
-    const rawHref = (hrefMatch?.[1] || hrefMatch?.[2] || hrefMatch?.[3] || '').trim();
-    if (!rawHref || !/^https?:\/\//i.test(rawHref)) continue;
-    let parsed;
-    try {
-      parsed = new URL(rawHref);
-    } catch {
-      continue;
-    }
-    const text = String(match[2] || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-    const key = `${parsed.href}|${text}`;
+    const rawHref = decodeHtmlAttrEntities(hrefMatch?.[1] || hrefMatch?.[2] || hrefMatch?.[3] || '').trim();
+    const text = decodeHtmlAttrEntities(String(match[2] || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    const link = readLink(rawHref, text);
+    if (!link) continue;
+    const key = `${link.href}|${text}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    links.push({
-      href: parsed.href,
-      host: parsed.hostname.toLowerCase(),
-      text: text || parsed.hostname,
-      deceptive: isDeceptiveLink(text, parsed.href),
-    });
+    links.push(link);
   }
   return links;
+}
+
+/** A web or mail address from an email as something the person can open, or null for every other scheme. */
+export function readLink(rawHref, text = '') {
+  let parsed;
+  try {
+    parsed = new URL(rawHref);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol === 'mailto:') {
+    const compose = readMailto(parsed);
+    if (!compose) return null;
+    const named = text.match(/[^\s<>@]+@[^\s<>@]+\.[a-z]{2,}/i)?.[0].toLowerCase();
+    const host = compose.to[0];
+    return { href: parsed.href, host, text: text || host, deceptive: Boolean(named && !compose.to.some((to) => to.toLowerCase() === named)), compose };
+  }
+  if (!/^https?:\/\//i.test(rawHref) || parsed.username || parsed.password) return null;
+  return { href: parsed.href, host: parsed.hostname.toLowerCase(), text: text || parsed.hostname, deceptive: isDeceptiveLink(text, parsed.href) };
+}
+
+/** Only what the person sees in the new message is taken from the link: no blind copies, no files. */
+function readMailto(url) {
+  const list = (value) => String(value || '').split(',').map((address) => address.trim()).filter((address) => /^[^\s<>@]+@[^\s<>@]+$/.test(address));
+  const query = new URLSearchParams(url.search.replace(/\+/g, '%2B'));
+  const field = (name) => [...query].filter(([key]) => key.toLowerCase() === name).map(([, value]) => value);
+  let path;
+  try {
+    path = decodeURIComponent(url.pathname);
+  } catch {
+    return null;
+  }
+  const to = [...list(path), ...field('to').flatMap(list)];
+  if (to.length === 0) return null;
+  return { to, cc: field('cc').flatMap(list), subject: (field('subject')[0] ?? '').replace(/\s+/g, ' ').slice(0, 998), textBody: (field('body')[0] ?? '').slice(0, 64 * 1024) };
+}
+
+/** A plain-text body in pieces: text as it is, and each address in it as a link. */
+export function splitTextLinks(body) {
+  const parts = [];
+  let from = 0;
+  for (const match of String(body || '').matchAll(/\b(?:https?:\/\/|mailto:)[^\s<>"]+/gi)) {
+    let address = match[0].replace(/[.,;:!?'*\]]+$/, '');
+    while (address.endsWith(')') && address.split(')').length > address.split('(').length) address = address.slice(0, -1).replace(/[.,;:!?'*\]]+$/, '');
+    const link = readLink(address, address);
+    if (!link) continue;
+    if (match.index > from) parts.push({ text: body.slice(from, match.index) });
+    parts.push({ text: address, link });
+    from = match.index + address.length;
+  }
+  if (from < String(body || '').length) parts.push({ text: body.slice(from) });
+  return parts;
 }
 
 export function isDeceptiveLink(visibleText, href) {
@@ -465,7 +507,7 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/href\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'data-blocked-href="#"')
     // Prevent navigation inside the sandboxed email iframe: links open exclusively via
-    // parent-frame `chariox.host.openLink` from the extracted links bar (RD-01).
+    // Mail's own links bar under the email (RD-01).
     .replace(/(<a\b[^>]*?)\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (_m, prefix, q1, q2, q3) => {
       const val = q1 ?? q2 ?? q3 ?? '';
       return `${prefix} data-external-href="${escapeHtml(val)}"`;

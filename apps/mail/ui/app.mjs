@@ -4,7 +4,7 @@
  * `chariox.view.beforeUpdate`, `chariox.view.onHandoff`, `chariox.onNavigate`),
  * global keyboard shortcuts, offline/account health banners, Undo toast, and view modules.
  */
-import { ask, closeActionModal, isActionModalOpen, openActionModal } from './components/action-modal.mjs';
+import { ask, closeActionModal, isActionModalOpen, openActionModal, tell } from './components/action-modal.mjs';
 import { createComposerController } from './components/composer.mjs';
 import { createPhoneController } from './components/phone-controller.mjs';
 import {
@@ -567,10 +567,13 @@ const reader = createReaderView({
       ) {
         return;
       }
-      if (window.chariox?.host?.openLink) {
-        void window.chariox.host.openLink(link.href);
-      } else {
-        showToast(`External link: ${link.href}`);
+      if (link.compose) {
+        composer.open(state, { restoreDraft: link.compose, title: 'New Message' });
+        return;
+      }
+      const answer = await window.chariox.call('host.open_link', { url: link.href }).catch(() => null);
+      if (answer?.state !== 'opened') {
+        await tell({ title: 'The link was not opened', text: `Copy this address into a browser:\n${link.href}` });
       }
     },
     async onLoadMoreHtml(messageId, nextHtmlOffset) {

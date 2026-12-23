@@ -238,8 +238,8 @@ test('Mail 0.1.4: pack-builtin-mail minifies UI JS, UI CSS, and worker runtime a
   const appJson = JSON.parse(fs.readFileSync(path.join(MAIL_ROOT, 'app.json'), 'utf8'));
   const pkgJson = JSON.parse(fs.readFileSync(path.join(MAIL_ROOT, 'package.json'), 'utf8'));
 
-  assert.equal(appJson.version, '0.1.4', 'apps/mail/app.json version must be 0.1.4');
-  assert.equal(pkgJson.version, '0.1.4', 'apps/mail/package.json version must be 0.1.4');
+  assert.equal(appJson.version, '0.1.5', 'apps/mail/app.json version must be 0.1.5');
+  assert.equal(pkgJson.version, '0.1.5', 'apps/mail/package.json version must be 0.1.5');
   assert.match(
     packSrc,
     /minify:\s*true/,

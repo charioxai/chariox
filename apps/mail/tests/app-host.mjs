@@ -114,7 +114,7 @@ function page(packed, message, accounts = [ALICE], identitiesByAccount = {}) {
 <style>html,body,#mount{margin:0;width:100vw;height:100vh}</style>
 <body><div id="mount"></div><script type="module">
 import { mountAppView } from '/assets/app-view-host/client.mjs';
-import { createAppChromeBridge } from '/bridge.mjs';
+import { createAppChromeBridge, openAppLink } from '/bridge.mjs';
 const packed = ${json(packed)}, message = ${json(shown)};
 const identitiesByAccount = ${json(identitiesByAccount)};
 let accounts = ${json(accounts)};
@@ -137,6 +137,7 @@ window.answers = {
 const bridge = createAppChromeBridge({
   onSetFooter: () => {}, onSetAgentPane: () => {},
   onPrepareReady: (input) => { window.calls.push(['chariox.view.prepareReady', input]); },
+  ...(new URLSearchParams(location.search).has('older') ? {} : { onOpenLink: (input) => openAppLink(input, document, null) }),
 });
 window.shown = mountAppView(document.getElementById('mount'), {
   hostUrl: '/assets/app-view-host/host.html', bundle: packed.bundle, trust: packed.trust, allowedOrigins: [],
