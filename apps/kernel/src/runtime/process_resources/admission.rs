@@ -2164,15 +2164,32 @@ pub(super) fn display(argv: &[String]) -> String {
     let line = match script {
         Some(script) => script
             .split_once("eval '")
-            .and_then(|(_, inner)| inner.split_once('\''))
-            .map_or(script.as_str(), |(inner, _)| inner)
-            .to_string(),
+            .and_then(|(_, inner)| quoted_text(inner))
+            .unwrap_or_else(|| script.clone()),
         None => argv.join(" "),
     };
     let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(160) {
         Some((at, _)) => format!("{}…", &line[..at]),
         None => line,
+    }
+}
+
+/// The text of a single-quoted shell word, read from after its opening quote. A quote inside it is
+/// written `'"'"'` or `'\''`.
+fn quoted_text(mut rest: &str) -> Option<String> {
+    let mut text = String::new();
+    loop {
+        let (part, after) = rest.split_once('\'')?;
+        text.push_str(part);
+        let Some(next) = ["\"'\"'", "\\''"]
+            .iter()
+            .find_map(|quote| after.strip_prefix(quote))
+        else {
+            return Some(text);
+        };
+        text.push('\'');
+        rest = next;
     }
 }
 
@@ -2376,6 +2393,16 @@ mod display_tests {
         ]
         .map(String::from);
         assert_eq!(display(&wrapped), "cargo build --release");
+        // Row 1964: quotes inside the command are part of it.
+        for quote in [r#"'"'"'"#, r"'\''"] {
+            let script = format!(
+                "eval 'rg -n {quote}pear{quote} src | head -3' < /dev/null && pwd -P >| '/tmp/x'"
+            );
+            assert_eq!(
+                display(&["/bin/bash", "-c", &script].map(String::from)),
+                "rg -n 'pear' src | head -3"
+            );
+        }
         assert_eq!(
             display(&["sh", "-c", "pnpm   test"].map(String::from)),
             "pnpm test"
