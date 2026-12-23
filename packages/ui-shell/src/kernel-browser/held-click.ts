@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { pageOfFrame, staysOnSite } from '../kernel/mirror-input-page.js'
+import { pageOfFrame } from '../kernel/mirror-input-page.js'
 
 // while a navigation holds the previous page on screen it is inert (its node ids die with
 // its document), so a click on it reaches nothing. Keep that click as a fingerprint of what the user aimed at
-// and replay it into the new document at handover through the normal mirror click path (node-addressed, kernel
-// revalidated). It is delivered only to an element that matches the fingerprint; a page that changed drops it.
+// and replay it into the new copy at handover through the normal mirror click path (node-addressed, kernel
+// revalidated). It is delivered only on the page it was made for, to an element that matches the fingerprint: the same
+// button on another page can stand for another thing, and in another place Chrome would not press it either.
 const INTERACTIVE = 'a,button,input,select,textarea,summary,label,[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[tabindex]'
 const MAX_AGE_MS = 15_000
 export const WINDOW_CLICK_MAX_AGE_MS = 60_000
@@ -132,7 +133,7 @@ export function liveFrame(layers: HTMLElement): HTMLIFrameElement | undefined {
 // True when the click reached an element of the new document that matches what the user aimed at.
 export function replayHeldClick(frame: HTMLIFrameElement | undefined, held: HeldClick, now: number): boolean {
   const doc = frame?.contentDocument, view = doc?.defaultView
-  if (!doc || !view || now - held.at > (held.point ? WINDOW_CLICK_MAX_AGE_MS : MAX_AGE_MS) || !staysOnSite(held.page, pageOfFrame(frame))) return false
+  if (!doc || !view || now - held.at > (held.point ? WINDOW_CLICK_MAX_AGE_MS : MAX_AGE_MS) || !held.page || held.page !== pageOfFrame(frame)) return false
   if (held.point) {
     const aimed = captureClickOn(frame, { button: 0, clientX: held.x, clientY: held.y, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false } as MouseEvent, now)
     return !!aimed && replayHeldClick(frame, aimed, now)

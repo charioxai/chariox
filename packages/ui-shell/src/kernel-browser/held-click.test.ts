@@ -15,7 +15,7 @@ function rect(left: number, top: number, width: number, height: number): DOMRect
 
 function makeFrame(hostDoc: Document, pageDom: JSDOM, inert: boolean): HTMLIFrameElement {
   const frame = hostDoc.createElement("iframe")
-  notePageFrame(frame, inert ? "old" : "new")
+  notePageFrame(frame, "old") // the same page, copied anew
   frame.inert = inert
   frame.style.visibility = "visible"
   Object.defineProperty(frame, "contentDocument", { configurable: true, get: () => pageDom.window.document })
@@ -131,7 +131,7 @@ test("slotted interactive target resolves shadow button and distinguishes swappe
   }
 })
 
-test("a held click presses the same button on another page of its site and nothing on another site", () => {
+test("a held click presses the same button on its own page only, never on another page of its site or on another site", () => {
   const hostDom = new JSDOM("<!doctype html><html><body><div id='host'></div></body></html>")
   const host = hostDom.window.document.getElementById("host")!
   const buildPage = () => {
@@ -149,11 +149,13 @@ test("a held click presses the same button on another page of its site and nothi
     host.append(makeFrame(hostDom.window.document, buildPage().dom, true))
     const next = buildPage(), frame = makeFrame(hostDom.window.document, next.dom, false)
     for (const held of [captureHeldClick(host, press, 100)!, captureWindowClick(host, press, 100, "old")!, captureWindowClick(host, press, 100, undefined)!]) {
-      notePageFrame(frame, "other")
-      assert.equal(replayHeldClick(frame, held, 150), false)
-      assert.equal(next.clicks(), 0)
+      for (const page of ["new", "other"]) {
+        notePageFrame(frame, page)
+        assert.equal(replayHeldClick(frame, held, 150), false)
+        assert.equal(next.clicks(), 0)
+      }
     }
-    notePageFrame(frame, "new")
+    notePageFrame(frame, "old")
     assert.equal(replayHeldClick(frame, captureHeldClick(host, press, 100)!, 150), true)
     assert.equal(next.clicks(), 1)
     next.dom.window.close()

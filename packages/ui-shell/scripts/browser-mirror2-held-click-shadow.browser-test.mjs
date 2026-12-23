@@ -34,7 +34,7 @@ test('MP-08/MP-10 Row 1449: held-click captures and replays Shadow DOM, slotted,
       const frame = document.createElement('iframe')
       frame.style.cssText = 'position:absolute;left:0;top:0;width:500px;height:400px;border:0;visibility:visible'
       frame.inert = inert
-      HeldMod.notePageFrame(frame, inert ? 'old' : 'new')
+      HeldMod.notePageFrame(frame, 'old') // the same page, copied anew
       layers.appendChild(frame)
       const doc = frame.contentDocument
       doc.open()
@@ -72,7 +72,6 @@ test('MP-08/MP-10 Row 1449: held-click captures and replays Shadow DOM, slotted,
     }
 
     HeldMod.notePageSite('old', 'https://a.example/one')
-    HeldMod.notePageSite('new', 'https://a.example/two')
     const oldPage = mountPage(true, 0)
     const center = el => { const r = el.getBoundingClientRect(); return { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 } }
     const clickEv = pt => new MouseEvent('click', { button: 0, clientX: pt.clientX, clientY: pt.clientY })
