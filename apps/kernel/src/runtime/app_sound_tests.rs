@@ -541,7 +541,7 @@ fn a_locked_screen_says_that_a_sound_failed_and_offers_play() {
         assert_eq!(shown(Duration::ZERO), Some((true, usual.clone())));
     }
     sounds.told(ME, run, HostSound::failed("connection_lost"));
-    let failed = Some((false, FAILED_ON_LOCK_SCREEN.to_owned()));
+    let failed = Some((false, "Stopped: connection lost".to_owned()));
     assert_eq!(shown(Duration::ZERO), failed, "it does not just vanish");
     let left = sounds.lock_screen_changes_in(Instant::now()).unwrap();
     assert!(left <= OFFERED_ON_LOCK_SCREEN);

@@ -51,7 +51,7 @@ async function press(work) {
     if (ownFault) sayAgain();
   } catch (error) {
     ownFault = true;
-    say(error?.message || 'That did not work. Try again.');
+    say(error?.message || 'Music got no answer from this machine.');
   }
 }
 function sayAgain() {
@@ -163,7 +163,7 @@ async function songs(mine, offset = 0) {
     el('more')?.remove();
     el('list').append(...rows);
   } else if (rows.length) show(rows);
-  else if (query && !answer.message) show([], { title: 'No song matches.' });
+  else if (query && !answer.message) show([], { title: `Nothing matches “${query}”.` });
   else {
     show([], {
       title: 'No music yet.',
@@ -186,7 +186,7 @@ async function stations(mine) {
   const answer = query ? await invoke('find_station', { query }) : await invoke('stations');
   if (mine !== request) return;
   show(answer.stations.map(stationRow), {
-    title: query ? 'No station found.' : 'No starred station yet.',
+    title: query ? `Nothing matches “${query}”.` : 'No starred station yet.',
     text: query ? 'Try another word, for example jazz.' : 'Search for a name or a kind of music, for example jazz.',
   });
 }

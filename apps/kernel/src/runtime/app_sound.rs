@@ -31,8 +31,6 @@ const STEADY: Duration = Duration::from_secs(30);
 const NO_SCREEN: &str = "no_screen";
 /// A locked screen offers to go on with a paused or failed sound for this long.
 const OFFERED_ON_LOCK_SCREEN: Duration = Duration::from_secs(10 * 60);
-/// What a locked screen says of a failed sound. The App knows the exact reason and what else helps.
-const FAILED_ON_LOCK_SCREEN: &str = "Did not play. Try again.";
 /// The page moves the position with the clock itself; only a larger difference is a change.
 const DRIFT_MS: u64 = 1_500;
 
@@ -197,6 +195,17 @@ pub(crate) enum Next {
     Finished,
     /// The person or another App did something else meanwhile; a newer task has it.
     Superseded,
+}
+
+/// What a locked screen says of a failed sound: what happened and why, in one short line. The App says what else helps.
+fn why_it_failed(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("connection_lost") => "Stopped: connection lost",
+        Some("file_missing") => "Not played: file is gone",
+        Some("cannot_play") => "Not played: wrong format",
+        Some("browser_stopped") => "Stopped: sound failed",
+        _ => "Not played: no answer",
+    }
 }
 
 /// Where a sound is heard: on this machine's own speaker, or on one screen elsewhere that has Chariox open.
@@ -475,7 +484,7 @@ impl AppSounds {
             installation: session.installation.clone(),
             title: item.title.clone(),
             line: if session.state == SoundState::Failed {
-                FAILED_ON_LOCK_SCREEN.into()
+                why_it_failed(session.reason.as_deref()).into()
             } else {
                 item.line.clone()
             },

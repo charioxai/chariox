@@ -192,7 +192,7 @@ const LockSound = memo(function LockSound({ navigator, kernelId, value }: {
   // What changed since is not refused, also when the same comes back later.
   if (refused !== null && !failed) setRefused(null)
   if (!sound) return null
-  const line = failed ? "Did not work. Try again." : sound.line
+  const line = failed ? (sound.playing ? "Not paused: no answer" : "Not started: no answer") : sound.line
   return (
     <section className="device-lock-notif-card device-lock-sound" aria-label="Now playing" data-lock-sound={sound.playing ? "playing" : "paused"}>
       <span className="device-lock-notif-icon" aria-hidden="true"><IconMusic size={20} stroke={1.8} /></span>

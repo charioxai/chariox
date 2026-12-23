@@ -87,7 +87,7 @@ test('the packed Music page, wide and narrow', { skip: !stage }, async (t) => {
     await page.getByRole('searchbox').fill('dora');
     await page.waitForFunction(() => document.querySelectorAll('.row').length === 1);
     await page.getByRole('searchbox').fill('nobody');
-    await page.getByRole('heading', { name: 'No song matches.' }).waitFor();
+    await page.getByRole('heading', { name: 'Nothing matches “nobody”.', exact: true }).waitFor();
     await picture('no-match');
     await button('Clear search').click();
     await page.getByText('Rain on the roof').first().waitFor();
