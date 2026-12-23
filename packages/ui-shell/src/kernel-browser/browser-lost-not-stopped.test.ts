@@ -55,3 +55,62 @@ for (const stopped of [
     assert.equal(controller.current, null, "the view retires")
   })
 }
+
+test("row 1810: a stopped browser whose start fails reports the missing browser immediately instead of spinning", async () => {
+  let startCalls = 0
+  const client: UserAppKernelClient = {
+    localDaemonProtocolVersion: 572,
+    async send<T>(request: any) {
+      const op = request.KernelBrowser.command.op
+      if (op === "state" || op === "state_wait") {
+        throw new BrowserKernelRequestError({
+          code: "local_transport_error",
+          message: failure("browser_unavailable: MP-11: user browser is stopped or unavailable; explicitly start/open the browser"),
+        })
+      }
+      if (op === "start") {
+        startCalls++
+        throw new BrowserKernelRequestError({
+          code: "local_transport_error",
+          message: failure("browser_executable_missing: no chromium binary found"),
+        })
+      }
+      return { KernelBrowser: { result: { generation: 1, tabs: [] } } } as T
+    },
+  }
+  const controller = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/kernel" })
+  await controller.refreshWindowAccess(true)
+  await controller.openHome()
+  assert.equal(startCalls, 1)
+  assert.equal(controller.homeOpened, true, "openHome must stop spinning after start fails")
+  assert.ok(controller.error, "controller.error must be set immediately when browser start fails")
+  assert.match(controller.error, /no browser is installed on this machine/i)
+})
+
+test("row 1810: missing Node.js runtime on browser start reports missing runtime immediately instead of spinning", async () => {
+  const client: UserAppKernelClient = {
+    localDaemonProtocolVersion: 572,
+    async send<T>(request: any) {
+      const op = request.KernelBrowser.command.op
+      if (op === "state" || op === "state_wait") {
+        throw new BrowserKernelRequestError({
+          code: "local_transport_error",
+          message: failure("browser_unavailable: MP-11: user browser is stopped or unavailable; explicitly start/open the browser"),
+        })
+      }
+      if (op === "start") {
+        throw new BrowserKernelRequestError({
+          code: "local_transport_error",
+          message: "local transport `kernel_browser` failed: could not locate a trusted Node.js executable for the browser controller",
+        })
+      }
+      return { KernelBrowser: { result: { generation: 1, tabs: [] } } } as T
+    },
+  }
+  const controller = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/kernel" })
+  await controller.refreshWindowAccess(true)
+  await controller.openHome()
+  assert.equal(controller.homeOpened, true)
+  assert.ok(controller.error)
+  assert.match(controller.error, /Node\.js/i)
+})

@@ -46,6 +46,8 @@ const causes: ReadonlyMap<string, string> = new Map([
   ["browser_root_user_unsupported", "the machine's browser cannot run as the root user, so the machine must run as a normal user"],
   ["browser_launch_failed", "the browser could not start on this machine"],
   ["browser_executable_missing", "no browser is installed on this machine"],
+  ["browser_runtime_node_missing", "the browser runtime (Node.js) is missing on this machine"],
+  ["browser_controller_missing", "the browser component is not installed on this machine"],
   ["browser_executable_permission_denied", "this machine may not run its browser"],
   ["browser_sandbox_unavailable", "the browser's sandbox is not available on this machine"],
   ["browser_namespace_permission_denied", "the browser's sandbox is not permitted on this machine"],

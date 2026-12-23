@@ -1060,6 +1060,7 @@ export class KernelBrowserController {
     if (this.browserStopped) {
       const restored = await this.startRestoring()
       if (restored === "empty") { await this.open(); return }
+      if (restored === "failed") return
       if (restored === "unsettled" && this.binding === this.deps.bindingKey()) { this.homeOpened = false; this.homeRetry = true }
       this.publish(); return
     }
@@ -1072,13 +1073,19 @@ export class KernelBrowserController {
     if (this.tabs.length) this.homeOpened = true
     else void this.openHome()
   }
-  /** Starts the stopped browser and reads its Tabs. "unsettled": Start or the reads after it failed, or the view
-   * moved to another kernel meanwhile; nothing is known about this browser's Tabs. */
-  private async startRestoring(): Promise<"restored" | "empty" | "unsettled"> {
+  /** Starts the stopped browser and reads its Tabs. "unsettled": the reads after Start did not settle or the view
+   * moved to another kernel meanwhile. "failed": Start itself was refused, so the reason is shown at once. */
+  private async startRestoring(): Promise<"restored" | "empty" | "unsettled" | "failed"> {
     const client = this.deps.client(), binding = this.deps.bindingKey()
     const current = () => binding === this.deps.bindingKey() && client === this.deps.client()
     if (!client) return "unsettled"
-    try { await this.guarded(client, binding).send({ KernelBrowser: { command: { op: "start" } } }) } catch { return "unsettled" }
+    try { await this.guarded(client, binding).send({ KernelBrowser: { command: { op: "start" } } }) }
+    catch (error) {
+      if (!current()) return "unsettled"
+      this.error = this.failureMessage(error, "The browser could not start on this machine.")
+      this.publish()
+      return "failed"
+    }
     const startedAfter = this.accessIssued
     for (let wait = 0; wait < 20 && this.stateApplied <= startedAfter; wait++) {
       if (!current()) return "unsettled"

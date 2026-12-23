@@ -357,7 +357,9 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const restarting = controller.restarting ? browserRestartingNotice(controller.restartReason) : null
   // A shown page whose state reads keep failing has its own plain status with the one action below; the failure sentence is not repeated.
   const pageStopped = controller.pageStopped && !!current && !restarting
-  const notice = restarting ?? (embedded || pageStopped ? null : failure) ?? (current ? paintNotice(paintMode, previewing) : null)
+  const emptyFailed = !current && !opening && !layers.length && (controller.failed || gaveUp || !!controller.error)
+  const emptyFailureText = emptyFailed ? (failure ?? (gaveUp ? "The browser did not open in time." : "The browser could not start on this machine.")) : null
+  const notice = restarting ?? (embedded || pageStopped || emptyFailed ? null : failure) ?? (current ? paintNotice(paintMode, previewing) : null)
   // The Room's Browser view draws no failure sentence; its host logs it, and surfaces each direct user-action failure once.
   useEffect(() => { if (embedded && failure) onFailure?.(failure) }, [embedded, failure, onFailure])
   useEffect(() => {
@@ -552,8 +554,11 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
       </div>
       {opening && !layers.length ? <NewestPicture>{<BrowserPagePlaceholder role="status">Opening the home page…</BrowserPagePlaceholder>}</NewestPicture> : null}
       {!current && !opening && !layers.length ? <BrowserPagePlaceholder className="kernel-browser-empty">
-        {controller.failed || gaveUp || !!controller.error
-          ? <button type="button" className="kernel-browser-new-tab" aria-label="Try again" title="Try again" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); void controller.retry() }}>↻</button>
+        {emptyFailed
+          ? <div className="kernel-browser-empty-failed" role="alert">
+              <p className="kernel-browser-empty-message">{emptyFailureText}</p>
+              <button type="button" className="button-secondary" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); void controller.retry() }}>Try again</button>
+            </div>
           : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy} onClick={() => { void controller.open() }}>+</button>}
       </BrowserPagePlaceholder> : null}
       {pageStopped ? <p className="kernel-browser-notice" role="status">The page view stopped. <button type="button" className="kernel-browser-notice-action" onClick={() => { void controller.retry() }}>Try again</button></p> : null}
