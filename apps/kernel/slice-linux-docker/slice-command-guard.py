@@ -61,7 +61,7 @@ def command_worker(command, progress_fd, parent_pid):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     global anchor_signal_handle
-    anchor_signal_handle = owned_signals.record(os.getpid())
+    anchor_signal_handle = owned_signals.record(os.getpid(), fresh_launch=True)
     stop_orphaned_anchor(parent_pid)
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              preexec_fn=reset_child_signals)
@@ -99,7 +99,7 @@ def command_worker(command, progress_fd, parent_pid):
 
 def digest_worker(path, progress_fd, parent_pid):
     global anchor_signal_handle
-    anchor_signal_handle = owned_signals.record(os.getpid())
+    anchor_signal_handle = owned_signals.record(os.getpid(), fresh_launch=True)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     digest = hashlib.sha256()
@@ -126,7 +126,7 @@ def digest_worker(path, progress_fd, parent_pid):
 
 def source_digest_worker(repository, progress_fd, parent_pid):
     global anchor_signal_handle
-    anchor_signal_handle = owned_signals.record(os.getpid())
+    anchor_signal_handle = owned_signals.record(os.getpid(), fresh_launch=True)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     stop_orphaned_anchor(parent_pid)
