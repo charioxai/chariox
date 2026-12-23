@@ -130,11 +130,10 @@ export class AppSoundPlayer {
     if (!this.busy) return this.status();
     // A song that never ran is dropped, too: Chrome would not load it in this window later.
     const hold = sound.source.kind === "file" && sound.state !== "starting";
-    // Paused before the page ends its start: that answer may come first and is no failure.
-    if (!hold) this.#update(sound, { state: "paused", reason: null });
+    // Paused, and cut off from its element, before the page ends it: what that still tells may come first and counts no more.
+    if (!hold) { this.#update(sound, { state: "paused", reason: null }); sound.page = null; }
     const told = await this.#call(hold ? "pause()" : "stop()");
     if (hold) this.#update(sound, { state: "paused", reason: null, ...position(told) });
-    else sound.page = null;
     return this.status();
   }
 
@@ -314,7 +313,7 @@ export class AppSoundPlayer {
     let told;
     try { told = JSON.parse(params.payload); } catch { return; }
     const sound = this.sound;
-    if (!sound || told?.id !== sound.id || !["playing", "paused", "waiting", "ended", "failed"].includes(told.state)) return;
+    if (!sound || sound.page !== page || told?.id !== sound.id || !["playing", "paused", "waiting", "ended", "failed"].includes(told.state)) return;
     this.#update(sound, { state: told.state, reason: told.reason ?? null, ...position(told) });
   }
 

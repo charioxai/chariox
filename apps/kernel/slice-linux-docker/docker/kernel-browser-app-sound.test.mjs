@@ -168,6 +168,19 @@ test("a song paused while it starts is paused at once, and starts again at its p
   assert.equal(chrome.starts[1].position_ms, 7_000);
 });
 
+test("what the page still tells of a sound that a Pause ends does not start it again", async () => {
+  for (const late of [{ state: "playing" }, { state: "waiting" }, { state: "failed", reason: "connection_lost" }]) {
+    let id;
+    const chrome = browser({ stop: () => { chrome.event(id, late); return { position_ms: 0, duration_ms: null }; } }), sound = player(chrome), states = told(sound);
+    ({ sound_id: id } = await sound.play({ source: station("https://radio.example.test/live") }));
+    const { state, reason } = await sound.pause();
+    assert.deepEqual([state, reason, sound.busy, states], ["paused", null, false, ["starting", "playing", "paused"]]);
+    assert.equal((await sound.resume()).state, "playing", "Play works again");
+    chrome.event(id, { state: "waiting" });
+    assert.equal(sound.status().state, "waiting", "the new stream is heard");
+  }
+});
+
 test("commands that come together each have their turn: the last one counts, nothing stays open", async () => {
   const chrome = slowBrowser(), { open, openFile } = files();
   const sound = player(chrome, { openFile, ready: () => new Promise(resolve => setTimeout(resolve, 5)) });
