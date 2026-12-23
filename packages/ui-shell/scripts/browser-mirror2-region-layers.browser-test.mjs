@@ -26,13 +26,13 @@ const CASES = {
 test('Row 1449: a live region cut from the screen shows a layer of the page once', async t => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE ?? '/opt/brux-r3-chrome/chrome-linux64/chrome', headless: true, args: ['--disable-dev-shm-usage'] })
   t.after(() => browser.close())
-  const run = async (over, after, frame, layered) => {
+  const run = async (over, after, frame, layered, { frames = 12, lateLayer = '' } = {}) => {
     const page = await browser.newPage({ viewport: { width: 500, height: 400 }, deviceScaleFactor: 1 })
     // A secure address: the live track exists only there.
     await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><body style="margin:0"><div style="position:relative;width:320px;height:180px"><video style="position:absolute;inset:0;width:320px;height:180px"></video>${over}</div>${after}` }))
     await page.goto('https://viewer.invalid/')
     await page.addScriptTag({ content: bundle.outputFiles[0].text })
-    const styles = await page.evaluate(async ({ frame, layered }) => {
+    const styles = await page.evaluate(async ({ frame, layered, frames, lateLayer }) => {
       const video = document.querySelector('video'), source = document.createElement('canvas')
       source.width = 320; source.height = 180
       const context = source.getContext('2d'); context.fillStyle = `rgb(${frame.join(',')})`; context.fillRect(0, 0, 320, 180)
@@ -40,9 +40,11 @@ test('Row 1449: a live region cut from the screen shows a layer of the page once
       window.surface = surface
       // The decode worker owns the track where the browser has one; here the test writes its frames.
       const writer = surface.sinkFactory?.().getWriter(), writeFrame = writer && (image => { void writer.write(image) })
-      for (let i = 0; i < 12; i += 1) { surface.present(source, { x: 0, y: 0, width: 320, height: 180, scale: 1, ...(layered ? { layered: true } : {}) }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) }); await new Promise(r => setTimeout(r, 60)) }
+      for (let i = 0; i < frames; i += 1) { surface.present(source, { x: 0, y: 0, width: 320, height: 180, scale: 1, ...(layered ? { layered: true } : {}) }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) }); await new Promise(r => setTimeout(r, 60)) }
+      if (lateLayer) video.insertAdjacentHTML('afterend', lateLayer)
+      if (frames < 12) await new Promise(r => setTimeout(r, 500))
       return { live: video.readyState, filter: video.style.filter }
-    }, { frame, layered })
+    }, { frame, layered, frames, lateLayer })
     const at = await page.evaluate(async shot => { const image = new Image(); image.src = `data:image/png;base64,${shot}`; await image.decode(); const c = document.createElement('canvas'); c.width = 1; c.height = 1; const x = c.getContext('2d'); x.drawImage(image, -160, -90); return [...x.getImageData(0, 0, 1, 1).data].slice(0, 3) },
       (await page.screenshot({ clip: { x: 0, y: 0, width: 320, height: 180 } })).toString('base64'))
     const left = await page.evaluate(() => { window.surface.close(); return document.querySelector('video').style.filter })
@@ -58,6 +60,11 @@ test('Row 1449: a live region cut from the screen shows a layer of the page once
     near(got.at, seen, name)
     assert.equal(got.left, '', `${name}: the filter goes with the live video`)
   }
+  await t.test('the last pictures are enough, also when the layer comes a moment after them', async () => {
+    const seen = [68, 77, 85]
+    near((await run(CASES.dark.over, '', seen, true, { frames: 3 })).at, seen, 'last pictures')
+    near((await run('', '', seen, true, { frames: 3, lateLayer: CASES.dark.over })).at, seen, 'layer after them')
+  })
   await t.test('own pixels of the video, and layers that are not even, stay as they were', async () => {
     const own = await run(CASES.dark.over, '', [136, 153, 170], false)
     assert.equal(own.filter, ''); near(own.at, [68, 77, 85], 'own pixels')

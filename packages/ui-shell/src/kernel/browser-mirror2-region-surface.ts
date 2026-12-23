@@ -288,12 +288,19 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   }
   // Inside the page the mirrored layers above the video are drawn over it again: a picture that already holds them loses their share.
   const previousFilter = originalVideo?.style?.getPropertyValue ? { value: originalVideo.style.getPropertyValue('filter'), priority: originalVideo.style.getPropertyPriority('filter') } : undefined
-  let layersAt = -Infinity, layersFilter: string | null = null
+  let layersAt = -Infinity, layersFilter: string | null = null, layersTimer: ReturnType<typeof setTimeout> | undefined
   const takeLayersOut = (layered: boolean | undefined) => {
-    if (overlay || !originalVideo || !previousFilter || video.readyState < 2 || performance.now() - layersAt < 120) return
+    if (closed || overlay || !originalVideo || !previousFilter) return
+    clearTimeout(layersTimer); layersTimer = undefined
+    // Once more after the last picture: a layer can come or go in the page a moment after it, and one picture alone can come before the video shows it.
+    if (layered) layersTimer = setTimeout(() => { layersAt = -Infinity; applyLayers(true) }, 250)
+    if (video.readyState >= 2 && performance.now() - layersAt >= 120) applyLayers(layered)
+  }
+  const applyLayers = (layered: boolean | undefined) => {
+    if (closed || video.readyState < 2) return
     layersAt = performance.now()
-    const next = layered ? withoutLayersFilter(originalVideo) : null
-    if (next) { if (next !== layersFilter || originalVideo.style.getPropertyValue('filter') === '') originalVideo.style.setProperty('filter', next, 'important') }
+    const next = layered ? withoutLayersFilter(originalVideo!) : null
+    if (next) { if (next !== layersFilter || originalVideo!.style.getPropertyValue('filter') === '') originalVideo!.style.setProperty('filter', next, 'important') }
     else if (layersFilter) putFilterBack()
     layersFilter = next
   }
@@ -504,7 +511,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   }
   const close = (preserveFrame = false) => {
     if (closed) return
-    closed = true; wakeAckWaiters(); off(); placeWatchOff()
+    closed = true; wakeAckWaiters(); off(); placeWatchOff(); clearTimeout(layersTimer)
     if (workerCallback !== undefined) video.cancelVideoFrameCallback?.(workerCallback)
     workerCallback = undefined
     const holdDirectVideo = Boolean(holdVideoStill && originalVideo && stream && element.isConnected)
