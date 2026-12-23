@@ -121,6 +121,35 @@ impl KernelRuntimeState {
             })
     }
 
+    /// Whether this inbox event is a message of an agent that a guest owns: it counts as the guest's own. An agent on
+    /// another kernel is always one of the owner's. A sender that is gone counts as a guest's.
+    pub(super) fn is_from_a_guests_agent(
+        &self,
+        event: &crate::durable_state::agent_lifecycle::InboxEvent,
+    ) -> bool {
+        event.kind == "message"
+            && event.payload["sender_kernel_id"].is_null()
+            && !self
+                .owned
+                .agent_store
+                .get_agent(&event.source_id)
+                .is_ok_and(|sender| self.acts_for_kernel_owner(sender.owner_user_id()))
+    }
+
+    /// The agent reads its inbox in its turn: a guest's agent's message there takes the words of calls from that turn.
+    /// What the turn was given before stays given.
+    pub(super) fn note_events_read<'a>(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        mut events: impl Iterator<Item = &'a crate::durable_state::agent_lifecycle::InboxEvent>,
+    ) {
+        if events.any(|event| self.is_from_a_guests_agent(event)) {
+            let guest = crate::session::PromptWriter::Guest;
+            let _ = self.note_someone_writes(session_id, agent_id, Ok((guest, None)));
+        }
+    }
+
     /// The person or a guest writes into the agent's running turn: `Ok` says who, and names that turn (`None`:
     /// whichever runs), `Err` a waiting message sent into it, which counts for whoever wrote it.
     pub(crate) fn note_someone_writes(
