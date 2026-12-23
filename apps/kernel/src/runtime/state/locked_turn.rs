@@ -31,8 +31,14 @@ const SETS_UP_WORK: &[&str] = &[
 /// Presses anything a person could press on another screen.
 const PRESSES: &[&str] = &["ui_batch", "ui_invoke"];
 
-/// Whether one of Chariox's own tools waits. A tool nobody described waits too.
+/// Whether a tool waits, an App's own actions aside. One of Chariox's own tools that nobody
+/// described waits too. The tools of connectors, other servers and own scripts run, as a browser
+/// and commands do: the agent is told not to send, call, pay or delete for good through them.
 pub(crate) fn tool_waits(tool: &str) -> bool {
+    let own = ["chariox.", "chariox_", "mcp__chariox__"];
+    if !own.iter().any(|prefix| tool.starts_with(prefix)) {
+        return false;
+    }
     let name = plain_tool_name(tool);
     names_tool(SETS_UP_WORK, &name).is_some()
         || names_tool(PRESSES, &name).is_some()
@@ -251,10 +257,13 @@ mod tests {
             "chariox.workflow_registry.add",
             "chariox.ui_invoke",
             "chariox.call.place",
+            "chariox.something_new",
         ] {
             assert!(tool_waits(tool), "{tool}");
         }
         for tool in [
+            "weather_today",
+            "mcp__github__list_issues",
             "chariox.events.timer",
             "chariox.workflow_code.run",
             "chariox.ui_state",
