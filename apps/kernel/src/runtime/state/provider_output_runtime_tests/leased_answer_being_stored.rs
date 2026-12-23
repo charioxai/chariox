@@ -7,8 +7,11 @@ use std::time::Duration;
 
 /// What one drain of the home gets: the answer in it, and whether the turn is over.
 async fn drain(app: &Mutex<DaemonApp>, leased_agent_id: &str, run: &str) -> (String, bool) {
-    let mut app = app.lock().await;
-    match RemoteLeaseRuntime::new(&mut app)
+    drain_locked(&mut *app.lock().await, leased_agent_id, run)
+}
+
+fn drain_locked(app: &mut DaemonApp, leased_agent_id: &str, run: &str) -> (String, bool) {
+    match RemoteLeaseRuntime::new(app)
         .drain_leased_runtime_projection(leased_agent_id, run, true)
         .expect("the worker answers the home")
     {
@@ -30,8 +33,8 @@ async fn drain(app: &Mutex<DaemonApp>, leased_agent_id: &str, run: &str) -> (Str
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn row_1850_a_turn_does_not_end_while_its_answer_is_being_stored() {
+/// A leased turn whose program has answered. Nothing has read the answer yet.
+fn answered_turn() -> (DaemonApp, crate::execution_lease::LeasedAgent, String) {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.accept_remote_leases = true;
     let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap");
@@ -58,6 +61,12 @@ async fn row_1850_a_turn_does_not_end_while_its_answer_is_being_stored() {
     app.pty_mut()
         .write_input(&run, b"the answer\n")
         .expect("the program answers");
+    (app, leased, run)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_1850_a_turn_does_not_end_while_its_answer_is_being_stored() {
+    let (app, leased, run) = answered_turn();
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
 
@@ -132,6 +141,64 @@ async fn row_1850_a_turn_does_not_end_while_its_answer_is_being_stored() {
     assert!(
         answer.contains("the answer"),
         "the home has the answer before the end of its turn: {answer:?}"
+    );
+    let _ = app.lock().await.pty_mut().remove_process_retrying(&run);
+}
+
+/// The worker is held up right after it took the answer from its program, and the home asks
+/// meanwhile. A turn that ended then would leave the answer without a turn, and it would be
+/// thrown away.
+#[tokio::test]
+async fn an_answer_taken_before_the_silence_ends_its_turn_is_not_lost() {
+    let (app, leased, run) = answered_turn();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    // All of the answer is there before the first look.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let asked_meanwhile = Arc::new(std::sync::Mutex::new(None));
+    super::super::provider_output_runtime::AFTER_PTY_OUTPUT_TAKEN.with(|hook| {
+        let (app, leased, run) = (Arc::clone(&app), leased.id.clone(), run.clone());
+        let asked_meanwhile = Arc::clone(&asked_meanwhile);
+        *hook.borrow_mut() = Some(Box::new(move || {
+            // Longer than the silence that ends such a turn.
+            std::thread::sleep(Duration::from_millis(200));
+            let mut app = app
+                .try_lock()
+                .expect("the worker stores output without the app");
+            *asked_meanwhile.lock().unwrap() = Some(drain_locked(&mut app, &leased, &run).1);
+        }));
+    });
+
+    let answer = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut answer = String::new();
+        loop {
+            runtime
+                .pump_owned_provider_output(
+                    &leased.backing_session_id,
+                    &run,
+                    vec![leased.backing_attachment_id.clone()],
+                    false,
+                )
+                .await
+                .expect("the worker reads its program");
+            let Some(over_meanwhile) = *asked_meanwhile.lock().unwrap() else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            };
+            let (text, over) = drain(&app, &leased.id, &run).await;
+            answer.push_str(&text);
+            if over || over_meanwhile {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the turn ends");
+    assert!(
+        answer.contains("the answer"),
+        "the turn is over and its answer is lost: {answer:?}"
     );
     let _ = app.lock().await.pty_mut().remove_process_retrying(&run);
 }

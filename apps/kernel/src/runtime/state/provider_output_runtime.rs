@@ -10,6 +10,13 @@ const PTY_PROMPT_SETTLE_QUIET_FOR: std::time::Duration = std::time::Duration::fr
 /// approval, a question or a long tool call) nothing else wakes the pump.
 const CLAUDE_NATIVE_TURN_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once after a pump took output from its program, before it looks for the turn to store
+    /// it in.
+    pub(super) static AFTER_PTY_OUTPUT_TAKEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
 impl KernelRuntimeState {
     /// The last pump of an ended run. Its actor may have queued closing output while terminating
     /// (a compaction the run was cut off in is settled as failed): that output is applied to
@@ -297,6 +304,12 @@ impl KernelRuntimeState {
             }
             owned
                 .schedule_provider_output_check_after(provider_run_id, PTY_PROMPT_SETTLE_QUIET_FOR);
+            #[cfg(test)]
+            AFTER_PTY_OUTPUT_TAKEN.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
         }
         let pty_output = chunks
             .iter()
