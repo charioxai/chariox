@@ -4,11 +4,12 @@
 // Loaded dynamically ONLY when the page is served from the kernel's loopback UI origin
 // (`http://127.0.0.1:<port>` with `local_ui=1` or `#local_ui_ticket=` / `?local_ui_ticket=`).
 // This device needs no Cloud HTTP request, relay connection or Cloud lease; the machines of an account it is linked to open through the relay.
-import type {
-  Identity,
-  KernelId,
-  RelayAccess,
-  RelayGrant,
+import {
+  linkFinished,
+  type Identity,
+  type KernelId,
+  type RelayAccess,
+  type RelayGrant,
 } from "@chariox/terminal-domain"
 import { cloudRelayStatusRequest } from "@chariox/kernel-client/ipc-relay-control-requests"
 import type { CloudRelayProfile } from "@chariox/kernel-client/kernel-types"
@@ -387,9 +388,14 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
 
   const openKernelLink = (kernelId: KernelId) => {
     if (kernelId !== session.kernelId) return links.open(kernelId)
-    const link = firstLinkTaken ? openOwnLink() : firstLink ??= openOwnLink()
+    if (firstLinkTaken) return machines.useOwnLink(openOwnLink())
     firstLinkTaken = true
-    return machines.useOwnLink(link)
+    // A first connection that failed while the shell loaded never comes back by itself.
+    if (firstLink && linkFinished(firstLink.status())) {
+      void firstLink.close().catch(() => {})
+      firstLink = null
+    }
+    return machines.useOwnLink(firstLink ??= openOwnLink())
   }
 
   const callScreenDrawn = (card: string, agoMs: number) => { void reportCallScreenDrawn(win.location.origin, card, agoMs) }
