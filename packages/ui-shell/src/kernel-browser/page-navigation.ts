@@ -19,6 +19,9 @@ export type NavigationDisplay = {
  readonly tabDisplay?: boolean; park?(parked: boolean): Promise<unknown>
  /** Row 1448: for a short time, the first picture of the kernel's own switch to video may go on the screen ahead of this page. */
  armReveal?(): void
+ /** Row 1448: a picture made after the kernel's own switch to video is on the screen. A parked display also gets single pictures
+  * that only keep it current; those are older than what the person just did. */
+ switched?(): boolean
  /** The presented picture is a blank page (Chrome's white before the document's first paint). */
  blank?(): boolean
 }
@@ -388,7 +391,7 @@ export class BrowserNavigationTransition {
    // false: no paint for a while (the display stays parked until the next commit); keep watching, a task later.
    if(changed===false){setTimeout(()=>{if(!this.closed&&this.display===display&&(!this.active||this.showingHistory)&&!this.running&&!this.pending)this.watch(display)});return}
    if(!doc||this.superseded.has(doc)||(this.showingHistory&&(doc===this.documentId||this.pendingHistoryUrl!==undefined))||doc===this.presented?.documentId||doc===this.options.mirror()?.renderer.documentId){
-    if(doc&&doc===this.options.mirror()?.renderer.documentId&&this.parkedSince>0&&performance.now()-this.parkedSince>120)this.sameDocPaintedAt=performance.now()
+    if(doc&&doc===this.options.mirror()?.renderer.documentId&&this.parkedSince>0&&display.switched?.())this.sameDocPaintedAt=performance.now()
     this.watch(display);return
    }
    this.pending=Promise.resolve(changed) // the run shows this frame at once

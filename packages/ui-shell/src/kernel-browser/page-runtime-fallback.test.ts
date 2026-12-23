@@ -604,6 +604,45 @@ test("Row 1448: closing the page before that frame still takes the page copy apa
   assert.deepEqual(events, ["copy_closed", "copy_removed"])
 })
 
+for (const switched of [false, true]) test(`Row 1448: at the switch a picture ${switched ? "made after the click is shown at once" : "that only kept the parked video current is not shown as the new one"}`, async () => {
+  const { container, canvas } = fakeSurface()
+  let handler: any, shown = false
+  const frames: ((changed: boolean) => void)[] = []
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError: assert.fail, onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        handler = h
+        return { renderer: { frame: { id: "m1" }, painted: true, documentId: "d1" }, close: async () => {} }
+      }) as any,
+      display: async () => ({
+        viewport: { width: 910, height: 460 }, documentId: "d1", tabDisplay: true, switched: () => shown, park: async () => {},
+        next: () => new Promise<boolean>(resolve => { frames.push(resolve) }), input: async () => {}, close: async () => {},
+      }) as any,
+    },
+  )
+  await tick()
+  handler.packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: true, document_id: "d1", css_width: 910, css_height: 460, device_scale_factor: 1 })
+  for (let i = 0; i < 60 && !frames.length; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise(resolve => setTimeout(resolve, 150))
+  shown = switched
+  frames.at(-1)!(true)
+  for (let i = 0; i < 60 && frames.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(frames.length, 2, "the parked display is watched on")
+  assert.equal(canvas.hidden, true)
+  handler.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+  await tick(); await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(canvas.hidden, !switched)
+  frames.at(-1)!(true)
+  await tick(); await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(canvas.hidden, false)
+  await runtime.close()
+})
+
 test("Row 1448: letters typed while a page switches to its parked video are kept, not lost with the copy", async () => {
   const { doc, container, canvas } = fakeSurface()
   const keys: ((event: any) => void)[] = [], notices: string[] = []
