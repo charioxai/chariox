@@ -34,7 +34,7 @@ export function isDictatableField(node: EventTarget | null): node is EditableFie
   const el = node as HTMLElement
   if (el.closest("[data-prompt-bar], [data-phone-field-dictation], .terminal-screen, [data-room-terminal-screen], .xterm")) return false
   if (el.classList?.contains("xterm-helper-textarea")) return false
-  if (el.hasAttribute("data-prompt-input") || el.hasAttribute("data-messages-reply-input") || el.hasAttribute("data-messages-compose-body") || el.hasAttribute("data-dictation-own") || el.hasAttribute("data-voice-key") || el.hasAttribute("data-dictation-key")) {
+  if (el.hasAttribute("data-prompt-input") || el.hasAttribute("data-messages-reply-input") || el.hasAttribute("data-messages-compose-body") || el.hasAttribute("data-dictation-own") || el.hasAttribute("data-voice-key") || el.hasAttribute("data-dictation-key") || el.hasAttribute("data-secret-key-input")) {
     return false
   }
   const tag = el.tagName

@@ -5,13 +5,16 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act, createRef } from "react"
 import { createRoot } from "react-dom/client"
+import { buttonStyles } from "./button-styles.js"
+import { isDictatableField } from "./phone-field-dictation.js"
 import { SecretKeyInput } from "./secret-key-input.js"
 import PhoneKeyboardHost from "./phone-keyboard/keyboard-view.js"
 import { registerBrowserKeyboardTarget } from "../kernel-browser/phone-keyboard-sink.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
-const LONG_SAMPLE_VALUE = "demo-long-value-0123456789-abcdef-0123456789-abcdef-0123456789-end"
+// Realistic 100-character synthetic API key sample (never a real credential).
+const LONG_SAMPLE_VALUE = "sk-demo-0123456789abcdef-0123456789abcdef-0123456789abcdef-0123456789abcdef-0123456789abcdef-end0123"
 
 function withClipboard(readText: () => Promise<string>, fn: () => Promise<void>): Promise<void> {
   const nav = window.navigator as unknown as { clipboard?: { readText?: () => Promise<string> } }
@@ -32,7 +35,8 @@ function withClipboard(readText: () => Promise<string>, fn: () => Promise<void>)
   })
 }
 
-test("SecretKeyInput pastes long values cleanly, toggles visibility, and clears", async () => {
+test("SecretKeyInput pastes 100-char values cleanly, toggles visibility without enabling dictation, and clears", async () => {
+  assert.equal(LONG_SAMPLE_VALUE.length, 100)
   const host = document.createElement("div")
   document.body.append(host)
   const root = createRoot(host)
@@ -40,7 +44,7 @@ test("SecretKeyInput pastes long values cleanly, toggles visibility, and clears"
   const observed: string[] = []
 
   await withClipboard(
-    async () => `  ${LONG_SAMPLE_VALUE.slice(0, 32)}\n${LONG_SAMPLE_VALUE.slice(32)}  \r\n`,
+    async () => `  ${LONG_SAMPLE_VALUE.slice(0, 48)}\n${LONG_SAMPLE_VALUE.slice(48)}  \r\n`,
     async () => {
       await act(async () => {
         root.render(
@@ -60,6 +64,8 @@ test("SecretKeyInput pastes long values cleanly, toggles visibility, and clears"
       assert.equal(input.type, "password")
       assert.equal(input.getAttribute("autocapitalize"), "none")
       assert.equal(input.getAttribute("autocorrect"), "off")
+      assert.equal(input.getAttribute("enterkeyhint"), null, "does not force clipped 'Done' label on narrow phone Enter key")
+      assert.equal(isDictatableField(input), false, "masked SecretKeyInput is excluded from field dictation")
 
       const clearBtn = host.querySelector<HTMLButtonElement>('[data-action="clear-secret"]')
       assert.ok(clearBtn?.disabled, "clear button is disabled while empty")
@@ -71,7 +77,7 @@ test("SecretKeyInput pastes long values cleanly, toggles visibility, and clears"
         await Promise.resolve()
       })
 
-      assert.equal(input.value, LONG_SAMPLE_VALUE, "pastes full value with accidental line breaks stripped")
+      assert.equal(input.value, LONG_SAMPLE_VALUE, "pastes full 100-char value with accidental line breaks stripped")
       assert.equal(observed.at(-1), LONG_SAMPLE_VALUE, "fires React onChange for pasted value")
       assert.equal(clearBtn?.disabled, false, "clear button enables once field has a value")
 
@@ -79,6 +85,7 @@ test("SecretKeyInput pastes long values cleanly, toggles visibility, and clears"
       assert.ok(toggleBtn, "renders Show/Hide button")
       await act(async () => { toggleBtn.click() })
       assert.equal(input.type, "text", "toggles to plaintext to inspect pasted key")
+      assert.equal(isDictatableField(input), false, "revealed SecretKeyInput remains excluded from field dictation")
       await act(async () => { toggleBtn.click() })
       assert.equal(input.type, "password", "toggles back to masked")
 
@@ -92,7 +99,15 @@ test("SecretKeyInput pastes long values cleanly, toggles visibility, and clears"
   host.remove()
 })
 
-test("PhoneKeyboardHost strip Paste button inserts long value into masked Chariox input and browser target", async () => {
+test("SecretKeyInput CSS uses --font-mono, hides duplicate field Paste when keyboard is open, and gives full width on phone", () => {
+  assert.match(buttonStyles, /\.secret-key-field > \.ui-input\.ui-input\.ui-input\.secret-key-input\s*\{[^}]*font-family:\s*var\(--font-mono\)/)
+  assert.match(buttonStyles, /\.shell\[data-inapp-keyboard="true"\] \.secret-key-paste/)
+  assert.match(buttonStyles, /dialog\.ds-modal\[data-phone-kbd-open="true"\] \.secret-key-paste(?:\.button-secondary)*\s*\{\s*display:\s*none;\s*\}/)
+  assert.match(buttonStyles, /@media \(max-width: 700px\)\s*\{[^}]*\.secret-key-field\s*\{\s*flex-wrap:\s*wrap;/)
+  assert.match(buttonStyles, /@media \(max-width: 700px\)\s*\{[\s\S]*\.secret-key-field > \.ui-input\.ui-input\.ui-input\.secret-key-input\s*\{\s*flex:\s*1 0 100%;/)
+})
+
+test("PhoneKeyboardHost strip Paste fires once on touch pointerdown+click and keeps narrow Enter key unclipped", async () => {
   const host = document.createElement("div")
   document.body.append(host)
   const root = createRoot(host)
@@ -100,6 +115,7 @@ test("PhoneKeyboardHost strip Paste button inserts long value into masked Chario
   const input = document.createElement("input")
   input.type = "password"
   input.setAttribute("aria-label", "Secret")
+  input.setAttribute("enterkeyhint", "done")
   document.body.append(input)
 
   const browserSink = document.createElement("textarea")
@@ -112,8 +128,12 @@ test("PhoneKeyboardHost strip Paste button inserts long value into masked Chario
     sendKey: () => {},
   })
 
+  let readCalls = 0
   await withClipboard(
-    async () => `${LONG_SAMPLE_VALUE}\n`,
+    async () => {
+      readCalls++
+      return `${LONG_SAMPLE_VALUE}\n`
+    },
     async () => {
       await act(async () => {
         root.render(<PhoneKeyboardHost enabled />)
@@ -124,15 +144,27 @@ test("PhoneKeyboardHost strip Paste button inserts long value into masked Chario
         input.dispatchEvent(new window.FocusEvent("focusin", { bubbles: true }))
       })
 
+      // Narrow alpha-row Enter key must render an icon instead of clipped "Done" text.
+      const enterKey = document.querySelector<HTMLElement>('[data-phone-keyboard] [data-key-action="enter"]')
+      assert.ok(enterKey, "renders Enter key")
+      assert.equal(enterKey.textContent?.trim(), "", "narrow Enter key renders compact icon instead of overflowing text")
+      assert.ok(enterKey.querySelector("svg"), "narrow Enter key renders check icon for enterkeyhint=done")
+      assert.equal(enterKey.getAttribute("aria-label"), "Done")
+
       const pasteBtn = document.querySelector<HTMLButtonElement>('[data-action="kbd-paste"]')
       assert.ok(pasteBtn, "keyboard strip includes one-tap Paste button")
 
+      // Simulate touch tap: pointerdown (pointerType: "touch") immediately followed by synthetic click.
+      const touchDown = new window.Event("pointerdown", { bubbles: true, cancelable: true })
+      Object.defineProperty(touchDown, "pointerType", { value: "touch" })
       await act(async () => {
+        pasteBtn.dispatchEvent(touchDown)
         pasteBtn.click()
         await Promise.resolve()
       })
 
-      assert.equal(input.value, LONG_SAMPLE_VALUE, "strip Paste inserts full key into single-line masked input")
+      assert.equal(readCalls, 1, "touch pointerdown followed by click invokes clipboard readText only once")
+      assert.equal(input.value, LONG_SAMPLE_VALUE, "strip Paste inserts full 100-char key once into single-line masked input")
 
       await act(async () => {
         browserSink.focus()

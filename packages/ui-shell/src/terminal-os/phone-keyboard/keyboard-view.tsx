@@ -180,12 +180,15 @@ const KeyboardKeyRows = memo(function KeyboardKeyRows({
             const icon = key.action === "shift" ? (shift === "caps" ? "caps-lock" : "shift")
               : key.action === "backspace" ? "backspace" : null
             const label = isEnter ? enterLabel : upperAlpha && key.letter ? key.label.toUpperCase() : key.label
+            // Keep multi-character enter labels (e.g. "Done") inside the narrow 1.1-col alpha Enter key without clipping.
+            const enterCompactIcon = isEnter && label.length > 1 && key.span < 1.3 ? (label === "Done" ? "check" : null) : null
+            const enterDisplayLabel = isEnter && label.length > 1 && key.span < 1.3 ? "↵" : label
             return (
               <div
                 key={key.id}
                 className="phone-inapp-kbd-key"
-                role={icon ? "img" : undefined}
-                aria-label={icon ? keyIconLabels[icon] : undefined}
+                role={icon || enterCompactIcon ? "img" : undefined}
+                aria-label={icon ? keyIconLabels[icon] : isEnter && label.length > 1 ? label : undefined}
                 data-key-id={key.id}
                 data-key-action={key.action}
                 data-key-value={key.value}
@@ -196,12 +199,12 @@ const KeyboardKeyRows = memo(function KeyboardKeyRows({
                   width: `calc(${widthPct}% - 4px)`,
                 }}
               >
-                {icon ? <Icon name={icon} /> : key.action === "dictate" ? (
+                {icon ? <Icon name={icon} /> : enterCompactIcon ? <Icon name={enterCompactIcon} /> : key.action === "dictate" ? (
                   standalone || isBrowserTarget ? "@" : <Icon name="mic" />
-                ) : key.action === "space" || key.action === "lang" || key.action === "mode-symbols" || key.action === "mode-symbols2" || key.action === "mode-alpha" ? (
-                  <small>{label}</small>
+                ) : key.action === "space" || key.action === "lang" || key.action === "mode-symbols" || key.action === "mode-symbols2" || key.action === "mode-alpha" || (isEnter && enterDisplayLabel.length > 1) ? (
+                  <small>{enterDisplayLabel}</small>
                 ) : (
-                  label
+                  enterDisplayLabel
                 )}
               </div>
             )

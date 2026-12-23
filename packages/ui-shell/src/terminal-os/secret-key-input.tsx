@@ -52,9 +52,14 @@ export const SecretKeyInput = memo(function SecretKeyInput({
   const [hasValue, setHasValue] = useState(false)
   const [pasteState, setPasteState] = useState<"idle" | "pasted" | "empty" | "unavailable">("idle")
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const aliveRef = useRef(true)
 
-  useEffect(() => () => {
-    if (timerRef.current !== null) clearTimeout(timerRef.current)
+  useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+      if (timerRef.current !== null) clearTimeout(timerRef.current)
+    }
   }, [])
 
   const setRef = useCallback((node: HTMLInputElement | null) => {
@@ -64,11 +69,12 @@ export const SecretKeyInput = memo(function SecretKeyInput({
   }, [inputRef])
 
   const flashState = useCallback((next: "pasted" | "empty" | "unavailable") => {
+    if (!aliveRef.current) return
     setPasteState(next)
     if (timerRef.current !== null) clearTimeout(timerRef.current)
     timerRef.current = setTimeout(() => {
       timerRef.current = null
-      setPasteState("idle")
+      if (aliveRef.current) setPasteState("idle")
     }, 1600)
   }, [])
 
@@ -90,6 +96,7 @@ export const SecretKeyInput = memo(function SecretKeyInput({
     }
     try {
       const raw = await clipboard.readText()
+      if (!aliveRef.current) return
       const cleaned = stripLineBreaks ? raw.replace(/[\r\n]+/g, "").trim() : raw
       if (!cleaned) {
         flashState("empty")
@@ -98,7 +105,7 @@ export const SecretKeyInput = memo(function SecretKeyInput({
       applyValue(cleaned, "insertFromPaste")
       flashState("pasted")
     } catch {
-      flashState("unavailable")
+      if (aliveRef.current) flashState("unavailable")
     }
   }, [disabled, stripLineBreaks, applyValue, flashState])
 
@@ -128,7 +135,7 @@ export const SecretKeyInput = memo(function SecretKeyInput({
         autoCapitalize="none"
         autoCorrect="off"
         spellCheck={false}
-        enterKeyHint="done"
+        data-secret-key-input=""
         maxLength={maxLength}
         required={required}
         autoFocus={autoFocus}

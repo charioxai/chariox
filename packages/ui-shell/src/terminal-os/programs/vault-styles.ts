@@ -45,7 +45,7 @@ export const vaultStyles = `
 .terminal-os .vault-entry-detail :is(.vault-change-use, [data-vault-activity], [data-vault-replace]):hover:not(:disabled) { background: var(--surface-hover); }
 .terminal-os .vault-value-field { flex: 1 1 calc(var(--px) * 144); min-width: 0; min-height: var(--density-row-compact); display: flex; align-items: center; }
 .terminal-os .vault-value-field > input { width: 100%; height: var(--density-row-compact); }
-.terminal-os .vault-value-field input[readonly] { border: var(--rule); background: var(--panel); padding-inline: var(--density-pad-inline); color: var(--ink); font-family: var(--ap-mono); }
+.terminal-os .vault-value-field input.ui-input.ui-input.ui-input[readonly], .terminal-os .vault-value-field input[readonly] { border: var(--rule); background: var(--panel); padding-inline: var(--density-pad-inline); color: var(--ink); font-family: var(--font-mono); }
 .terminal-os .vault-entry-actions { display: flex; gap: var(--density-gap); align-items: center; margin-top: calc(var(--density-gap) * 1.5); }
 .terminal-os .agent-option-choice.vault-danger { color: var(--danger); }
 .terminal-os .workflow-settings .vault-danger { color: var(--danger); height: var(--density-row-compact); min-height: var(--density-row-compact); border-radius: var(--density-radius); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); font-weight: 500 !important; }
@@ -73,7 +73,7 @@ export const vaultStyles = `
 .terminal-os .vault-change-use { margin-left: var(--density-pad-block); height: calc(var(--density-row-compact) - var(--density-pad-block)); min-height: 0; padding: 0 var(--density-pad-inline); border-radius: var(--density-radius); }
 .terminal-os .vault-phone-meta { display: none; }
 .terminal-os .vault-new-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: calc(var(--density-gap) * 1.75) calc(var(--density-gap) * 1.5); margin: var(--density-gap) 0; padding: calc(var(--density-gap) * 1.75) calc(var(--density-gap) * 2); border: var(--rule); border-radius: var(--density-radius); background: var(--paper); text-align: left; }
-.terminal-os .vault-new-form label { display: grid; align-content: start; gap: var(--density-pad-block); color: var(--muted); font-weight: 500; text-align: left; }
+.terminal-os .vault-new-form label, .terminal-os .vault-new-form .vault-new-field { display: grid; align-content: start; gap: var(--density-pad-block); color: var(--muted); font-weight: 500; text-align: left; }
 .terminal-os .vault-new-value { grid-column: span 2; }
 .terminal-os .vault-new-form .card-note { grid-column: span 2; align-self: end; margin: 0; }
 .terminal-os .vault-new-actions { display: flex; align-items: flex-end; justify-content: flex-end; gap: var(--density-gap); }

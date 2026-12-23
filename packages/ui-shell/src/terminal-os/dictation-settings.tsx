@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Voice is a single Settings section holding both Dictation and Speech output.
 // Its controls reuse the window's existing ChoiceRow and the Work editor's key field.
-import { lazy, memo, Suspense, useEffect, useRef, useState, type FormEvent, type RefObject } from "react"
+import { lazy, memo, Suspense, useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react"
 import {
   type ClientStorage,
   type DictationProvider,
@@ -218,6 +218,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
       revertedTo: languageLabelOf(statusRef.current?.languages ?? ["en"], Boolean(statusRef.current?.autoDetect)),
     }),
   })
+  const dictationKeyId = useId()
   const perform = async (work: () => Promise<DictationStatus>, failureMessage: string) => {
     if (busy) return
     pause()
@@ -284,7 +285,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
       : activeStatus.keyState === "saved" && !replace ? <ActionControl action="dictation.configure"><button type="button" className="inner-list-row nav-row nav-row-primary" data-action="replace-dictation-key" onClick={() => setReplace(true)}>
         <Icon name="vault" /><span>API key · Key in Vault</span><small>Replace</small>
       </button></ActionControl> : <form key={`${activeStatus.service}:${activeStatus.vaultKey}`} onSubmit={save}>
-        <label className="work-editor-field"><span>API key</span><SecretKeyInput name="apiKey" autoComplete="off" disabled={busy} stripLineBreaks dataAttributes={{ "data-dictation-key": "" }} /></label>
+        <div className="work-editor-field"><label htmlFor={dictationKeyId}>API key</label><SecretKeyInput id={dictationKeyId} name="apiKey" autoComplete="off" disabled={busy} stripLineBreaks dataAttributes={{ "data-dictation-key": "" }} /></div>
         <div className="dialog-actions"><ActionControl action="dictation.configure"><button type="submit" className="button-inverted" disabled={busy}>Save to Vault</button></ActionControl></div>
       </form> : null}
     {unlockPopup}
@@ -323,6 +324,7 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, vaults, k
     failureDetails: () => ({ machineName: kernel.name, revertedTo: voiceLabel(statusRef.current) }),
   })
 
+  const voiceKeyId = useId()
   const perform = async (work: () => Promise<VoiceStatus>, failureMessage: string) => {
     if (busy) return
     pause()
@@ -366,7 +368,7 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, vaults, k
       : activeStatus.keyState === "saved" && !replace ? <button type="button" className="inner-list-row nav-row nav-row-primary" data-action="replace-voice-key" onClick={() => setReplace(true)}>
         <Icon name="vault" /><span>API key · Key in Vault</span><small>Replace</small>
       </button> : <form key={`${activeStatus.service}:${activeStatus.vaultKey}`} onSubmit={save}>
-        <label className="work-editor-field"><span>API key</span><SecretKeyInput name="apiKey" autoComplete="off" disabled={busy} stripLineBreaks dataAttributes={{ "data-voice-key": "" }} /></label>
+        <div className="work-editor-field"><label htmlFor={voiceKeyId}>API key</label><SecretKeyInput id={voiceKeyId} name="apiKey" autoComplete="off" disabled={busy} stripLineBreaks dataAttributes={{ "data-voice-key": "" }} /></div>
         <div className="dialog-actions"><button type="submit" className="button-inverted" disabled={busy}>Save to Vault</button></div>
       </form> : null}
     {unlockPopup}
