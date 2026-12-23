@@ -235,6 +235,9 @@ fn handle_mock_opencode_request(
 
     let response = match (request.method.as_str(), path) {
         ("GET", "/api/info") => json!({ "version": "2.6.7", "pid": 1 }),
+        // Asked at the start of a run: no settings and no agents of its own.
+        ("GET", "/api/config") => json!([]),
+        ("GET", "/api/agent") => json!({ "data": [] }),
         ("POST", "/api/session") => {
             let session_id = {
                 let mut state = state.lock().expect("mock state should not be poisoned");
