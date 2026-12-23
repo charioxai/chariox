@@ -509,6 +509,9 @@ async fn the_cameras_switch_holds_for_an_agent_on_another_machine() {
         let said = app.forwarded(grant, take()).await;
         assert_eq!(said.unwrap_err(), "TURNED_OFF", "{grant}");
     }
+    // The switch is about agents; the person's own request goes on to the camera.
+    let theirs = app.forwarded("owner:alice", take()).await;
+    assert_ne!(theirs.err().as_deref(), Some("TURNED_OFF"));
     assert!(cards().is_empty());
 
     app.set("add", AgentSwitch::Ask).await;
@@ -525,11 +528,12 @@ async fn the_cameras_switch_holds_for_an_agent_on_another_machine() {
         };
         app.rig
             .runtime
-            .resolve_runtime_interaction(
+            .resolve_terminal_runtime_interaction(
                 crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE,
                 &card.interaction_id,
                 "deny",
                 None,
+                Some("alice"),
             )
             .await
             .unwrap();
