@@ -45,14 +45,16 @@ impl KernelRuntimeState {
                             }),
                         );
                     }
-                    if let Some(change) = workspace_live_sync_change {
-                        app.fanout_remote_workspace_live_sync_change(
-                            change,
-                            Some(&worker_kernel_id),
-                        );
-                    }
                 })
                 .await;
+                if let Some(change) = workspace_live_sync_change {
+                    self.record_and_fanout_workspace_live_sync_change(
+                        change,
+                        Some(&remote_execution.worker_kernel_id),
+                        Some(&remote_execution.worker_machine_id),
+                    )
+                    .await;
+                }
             }
             Ok(other) => crate::logging::warn_with_fields(
                 "daemon.remote_prompt_dispatch",

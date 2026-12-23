@@ -580,14 +580,104 @@ async fn worker_leased_turn(
     (runtime, session_id, agent_id, prompt_id, run)
 }
 
+/// The home of a leased turn, reachable over the worker's relay connection.
+struct ConnectedHome {
+    relay: std::sync::Arc<tokio::sync::RwLock<crate::transport::relay_client::RelayClientState>>,
+    config: crate::DaemonConfig,
+    sent: tokio::sync::mpsc::Receiver<chariox_relay::protocol::RelayEnvelope>,
+}
+
+impl ConnectedHome {
+    const RELAY: &'static str = "ws://127.0.0.1:1";
+
+    fn reachable(mut config: crate::DaemonConfig) -> crate::DaemonConfig {
+        config.relay_url = Some(Self::RELAY.into());
+        config.relay_token = Some("skill-receipt-fixture".into());
+        config.relay_request_timeout_ms = 3_000;
+        config
+    }
+
+    async fn connect(runtime: &KernelRuntimeState) -> Self {
+        let config = runtime.owned.config_projection.snapshot();
+        let relay = runtime.owned.relay_state.clone();
+        let (sender, sent, _events) =
+            crate::transport::relay_client::RelayOutgoingSender::channel(4);
+        {
+            let mut relay = relay.write().await;
+            relay.test_set_connected_sender(sender, Self::RELAY);
+            relay.remember_peer_public_key(&config.daemon_id, config.relay_public_key.clone());
+        }
+        Self {
+            relay,
+            config,
+            sent,
+        }
+    }
+
+    async fn receipt(&mut self) -> (String, serde_json::Value) {
+        let envelope = tokio::time::timeout(std::time::Duration::from_secs(2), self.sent.recv())
+            .await
+            .expect("the receipt never left the worker")
+            .unwrap();
+        let chariox_relay::protocol::RelayEnvelope::DaemonPeerRequest {
+            request_id,
+            encrypted_request,
+            ..
+        } = envelope
+        else {
+            panic!("expected a peer request");
+        };
+        let request = crate::transport::relay_crypto::decrypt_payload_for_private_key(
+            &self.config.relay_private_key,
+            &encrypted_request,
+        )
+        .unwrap();
+        let RelayPeerRequest::ForwardCapabilityRuntimeTool { arguments, .. } =
+            serde_json::from_slice(&request.plaintext).unwrap()
+        else {
+            panic!("expected a skill receipt");
+        };
+        (request_id, arguments)
+    }
+
+    async fn record(&self, request_id: String) {
+        let response =
+            crate::transport::relay_peer::RelayPeerResponse::CapabilityRuntimeToolHandled {
+                result: crate::transport::runtime_tools::RuntimeToolResult {
+                    ok: true,
+                    payload: serde_json::Value::Null,
+                },
+                remote_extension_manifest: Default::default(),
+            };
+        let encrypted = crate::transport::relay_crypto::encrypt_payload_for_peer(
+            &self.config.relay_private_key,
+            &self.config.relay_public_key,
+            &serde_json::to_vec(&response).unwrap(),
+        )
+        .unwrap();
+        crate::transport::relay_client::resolve_pending_peer_response_for_test(
+            &self.relay,
+            request_id,
+            self.config.daemon_id.clone(),
+            encrypted,
+        )
+        .await;
+    }
+}
+
 // The drill's first failing seam: on the worker, OpenCode's completed `skill` call must
 // reach the home through the lease even though the worker's run is a leased run.
-// Multi-threaded like the kernel: the forward blocks this thread while relay discovery
-// needs a running IO driver to fail.
+// Row 1758: the worker reads its provider's output under its app lock, and the home may be
+// waiting for that lock before it can answer. So the receipts leave without waiting, and the
+// output that follows them waits for the home's answer once the lock is free.
 #[tokio::test(flavor = "multi_thread")]
-async fn worker_forwards_opencode_native_tool_receipt_for_its_leased_run() {
-    let (runtime, _session_id, _agent_id, _prompt_id, run) =
-        worker_leased_turn(crate::DaemonConfig::for_tests(), "opencode").await;
+async fn worker_receipts_reach_the_home_without_holding_up_the_worker() {
+    let (runtime, session_id, agent_id, prompt_id, run) = worker_leased_turn(
+        ConnectedHome::reachable(crate::DaemonConfig::for_tests()),
+        "opencode",
+    )
+    .await;
+    let mut home = ConnectedHome::connect(&runtime).await;
     let batch = crate::provider::ProviderPromptSignalBatch {
         chunks: vec![crate::provider::ProviderPromptChunk {
             kind: crate::terminal::TerminalOutputKind::ProviderTool,
@@ -597,13 +687,40 @@ async fn worker_forwards_opencode_native_tool_receipt_for_its_leased_run() {
         ..Default::default()
     };
     let bridge = super::super::skills_dispatch::bridge(&runtime);
-    // No home peer exists in this fixture: reaching for it is the observable proof
-    // the receipt was forwarded instead of silently dropped.
-    let error = bridge
-        .acknowledge_tools(&run, &batch)
-        .unwrap_err()
-        .to_string();
-    assert!(!error.is_empty());
+    let began = std::time::Instant::now();
+    bridge.acknowledge_tools(&run, &batch).unwrap();
+    bridge
+        .acknowledge_prompt(&run, &session_id, &agent_id, &prompt_id)
+        .unwrap();
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(1),
+        "the worker waited {:?} for the home",
+        began.elapsed()
+    );
+    let (first, receipt) = home.receipt().await;
+    assert_eq!(
+        receipt,
+        serde_json::json!({"delivery":"native_tool","name":"review"})
+    );
+    let receipts = &runtime.owned.skill_receipts;
+    let settled = |wait| tokio::time::timeout(wait, receipts.settled("mp11-leased"));
+    assert!(
+        settled(std::time::Duration::from_millis(500))
+            .await
+            .is_err(),
+        "output that ends the turn waits for the home's answer"
+    );
+    assert!(
+        home.sent.try_recv().is_err(),
+        "the second receipt waits for the answer to the first"
+    );
+    home.record(first).await;
+    let (_, receipt) = home.receipt().await;
+    assert_eq!(receipt, serde_json::json!({"delivery":"prompt"}));
+    // The home never answers this one.
+    settled(std::time::Duration::from_secs(20))
+        .await
+        .expect("a home that never answers holds the output only until the request times out");
 }
 
 // A Chariox skill deduped against an equal OpenCode package is loaded by OpenCode's
@@ -1057,8 +1174,6 @@ async fn second_named_kernel_leased_turn_skips_inventory(text: &str, user_skill_
 
 // A second named worker sharing the home directory owns no catalog, yet it delivers the
 // authenticated home's instructions: its delivery receipt still has to reach the home.
-// Multi-threaded like the kernel: the forward blocks this thread while relay discovery
-// needs a running IO driver to fail.
 #[tokio::test(flavor = "multi_thread")]
 async fn second_named_worker_forwards_prompt_delivery_receipts_to_the_home() {
     let root = std::env::temp_dir().join(format!("skillsk-worker-{:032x}", rand::random::<u128>()));
@@ -1073,15 +1188,16 @@ async fn second_named_worker_forwards_prompt_delivery_receipts_to_the_home() {
     let owner =
         crate::durable_state::DurableKernelStateStore::open_kernel_owned(&config("owner")).unwrap();
     let (runtime, session_id, agent_id, prompt_id, run) =
-        worker_leased_turn(config("other"), "codex").await;
+        worker_leased_turn(ConnectedHome::reachable(config("other")), "codex").await;
     assert!(!runtime.owned.durable_state_store.owns_skill_catalog());
-    let bridge = super::super::skills_dispatch::bridge(&runtime);
-    // No home peer exists in this fixture: reaching for it is the observable proof the
-    // receipt was routed to the home instead of dropped for lack of a local catalog.
-    let result = bridge.acknowledge_prompt(&run, &session_id, &agent_id, &prompt_id);
+    let mut home = ConnectedHome::connect(&runtime).await;
+    super::super::skills_dispatch::bridge(&runtime)
+        .acknowledge_prompt(&run, &session_id, &agent_id, &prompt_id)
+        .unwrap();
+    let (_, receipt) = home.receipt().await;
     drop(owner);
     let _ = std::fs::remove_dir_all(&root);
-    assert!(result.is_err(), "the receipt never left the worker");
+    assert_eq!(receipt, serde_json::json!({"delivery":"prompt"}));
 }
 
 #[tokio::test]

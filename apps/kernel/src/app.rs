@@ -59,7 +59,7 @@ mod provider_tracking;
 mod relay_runtime;
 pub(crate) use relay_runtime::RelayRegistrationSource;
 mod remote_agent_binding;
-pub(crate) use remote_agent_binding::strip_worker_lease_credentials;
+pub(crate) use remote_agent_binding::{strip_worker_lease_credentials, RemoteAgentSpawnPlan};
 mod remote_kernel_selection;
 mod remote_lease;
 mod remote_workspace_live_sync_fanout;

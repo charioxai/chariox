@@ -1525,17 +1525,20 @@ impl KernelRuntimeState {
                 }
             }
         }
-        self.with_app_side_effect(move |app| {
-            let mut runtime = RemoteLeaseRuntime::new(app);
-            runtime.drain_acknowledged_leased_runtime_projection(
-                &leased_agent_id,
-                &provider_run_id,
-                pump_output,
-                replay_settled_completion,
-                acknowledged_projection_sequence,
-            )
-        })
-        .await
+        let drained = self
+            .with_app_side_effect(|app| {
+                let mut runtime = RemoteLeaseRuntime::new(app);
+                runtime.drain_acknowledged_leased_runtime_projection(
+                    &leased_agent_id,
+                    &provider_run_id,
+                    pump_output,
+                    replay_settled_completion,
+                    acknowledged_projection_sequence,
+                )
+            })
+            .await;
+        self.owned.skill_receipts.settled(&leased_agent_id).await;
+        drained
     }
 
     pub(crate) async fn project_relay_remote_runtime_projection(
