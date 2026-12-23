@@ -851,6 +851,8 @@ mod provider_stall;
 mod provider_substitute_runtime;
 mod provider_turn_admission;
 mod relay_peer_runtime_state;
+#[cfg(test)]
+pub(crate) use relay_peer_runtime_state::admission_cut;
 mod remote_binding_refresh;
 mod remote_completion_harvest;
 mod remote_native_provider_launch;

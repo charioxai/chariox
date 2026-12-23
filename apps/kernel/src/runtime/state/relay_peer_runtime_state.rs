@@ -15,6 +15,47 @@ use super::*;
 #[path = "relay_peer_runtime_state/provider_account_tests.rs"]
 mod remote_provider_account_tests;
 
+/// Lets a test replace the worker's program inside the admission of a leased prompt. The cut
+/// admission fails without another durable write, as in a process that is gone.
+#[cfg(test)]
+pub(crate) mod admission_cut {
+    use crate::error::DaemonError;
+    use tokio::sync::oneshot;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        /// The receipt names the provider run; the worker has no prompt of its own yet.
+        RunBound,
+        /// The turn is started; the home has no answer yet.
+        TurnStarted,
+    }
+
+    type Cut = (Point, oneshot::Sender<()>, oneshot::Receiver<()>);
+    static NEXT: std::sync::Mutex<Option<Cut>> = std::sync::Mutex::new(None);
+
+    /// Cuts the next admission at `point`: the receiver tells when it is there, the sender ends
+    /// it.
+    pub(crate) fn next_admission(point: Point) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, is_reached) = oneshot::channel();
+        let (program_gone, is_gone) = oneshot::channel();
+        *NEXT.lock().unwrap() = Some((point, reached, is_gone));
+        (is_reached, program_gone)
+    }
+
+    pub(super) async fn at(point: Point) -> Result<(), DaemonError> {
+        let cut = NEXT.lock().unwrap().take_if(|(next, ..)| *next == point);
+        let Some((_, reached, is_gone)) = cut else {
+            return Ok(());
+        };
+        let _ = reached.send(());
+        let _ = is_gone.await;
+        Err(DaemonError::LocalTransport {
+            operation: "submit remote leased prompt",
+            message: "the worker's program was replaced".to_string(),
+        })
+    }
+}
+
 impl KernelRuntimeState {
     async fn update_relay_leased_prompt_admission_receipt(
         &self,
@@ -1068,6 +1109,8 @@ impl KernelRuntimeState {
             )
             .await?;
         }
+        #[cfg(test)]
+        admission_cut::at(admission_cut::Point::RunBound).await?;
         let finish_leased_agent_id = leased_agent_id.clone();
         let finish_home_prompt_id = home_prompt_id.clone();
         let outcome = self
@@ -1125,6 +1168,8 @@ impl KernelRuntimeState {
                     .map(|_| (run, outcome));
             }
         }
+        #[cfg(test)]
+        admission_cut::at(admission_cut::Point::TurnStarted).await?;
         Ok((run, outcome))
     }
 
