@@ -45,7 +45,8 @@ async function show(t: TestContext, view: React.ReactNode) {
       await new Promise(resolve => setTimeout(resolve, 10))
     }
   }
-  const flush = () => act(async () => { await Promise.resolve() })
+  // A command sets state outside act, so React redraws in a later task. A microtask would still read the old table.
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); await new Promise(resolve => setImmediate(resolve)) })
   return {
     host,
     close,
@@ -67,7 +68,7 @@ test("an agent expands, collapses and toggles a machine by name or id", async t 
   assert.deepEqual(table.shown(), ["node:m-studio", "node:m-a", "node:m-b", "node:m-empty"])
   assert.deepEqual(await table.view({ expand: " studio " }, () => table.shown().includes("p-1"), "Studio expanded"), { ok: true, detail: { expand: "Studio" } })
   assert.deepEqual(table.shown().slice(0, 4), ["node:m-studio", "k-studio", "room-1", "p-1"], "a name shared with its kernel means the machine")
-  await table.view({ expand: "m-studio" }, () => table.shown().includes("k-studio"), "m-studio stays expanded")
+  await table.view({ expand: "m-studio" })
   assert.ok(table.shown().includes("k-studio"), "expanding again keeps it open")
   assert.deepEqual(await table.view({ collapse: "m-studio" }, () => !table.shown().includes("k-studio"), "m-studio collapsed"), { ok: true, detail: { collapse: "Studio" } })
   assert.ok(!table.shown().includes("k-studio"))
