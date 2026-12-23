@@ -1130,24 +1130,29 @@ impl KernelRuntimeState {
                 }
                 // A failed turn holds the queue of an agent on another machine too. The next
                 // message lets it go on; that message is accepted, whatever this finds.
+                // On this machine only the person's own message replaces the stopped turn.
                 if !parked_by_caller
                     && !crate::scheduler::runtime::is_workflow_prompt_attachment(
                         prompt.source_attachment_id(),
                     )
                     && prompt.launch_wait().is_none()
-                    && self
+                    && (self
                         .owned
                         .agent_store
                         .get_agent(agent_id)?
                         .remote_execution()
                         .is_some()
+                        || (prompt.comes_from_person()
+                            && self
+                                .owned
+                                .agent_has_open_blocked_task(session_id, agent_id)?))
                 {
                     if let Err(error) = self.resume_idle_agent_queue(
                         session_id,
                         agent_id,
                         prompt.comes_from_person(),
                     ) {
-                        tracing::warn!(%error, session_id, agent_id, "could not start the waiting messages of an agent on another machine");
+                        tracing::warn!(%error, session_id, agent_id, "could not start the waiting messages behind a stopped turn");
                     }
                 }
                 return Ok(());

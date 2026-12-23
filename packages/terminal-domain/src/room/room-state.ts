@@ -314,9 +314,9 @@ export function readRoomSnapshot(response: unknown, roomId: string): { readonly 
       const waitEvents = readWaitEvents(record(current?.liveness)?.waiting_events)
       const liveness = readLiveness(current?.liveness)
       const interactions = records(session.active_interactions).filter(item => runtimeCardClass(text(item.card_type)) !== undefined).filter(item => (text(item.shown_in_agent_id) || item.agent_id) === id && text(item.id) && Array.isArray(item.choices)).map(readInteraction)
-      // A failed turn on another machine holds the messages behind it. The person's next message starts them, unless the failed work has a goal, open work or a question of its own.
-      const heldByFailure = failed && !usageLimit && record(agent.remote_execution) !== null && record(promptState?.active_prompt) === null
+      // A failed turn on another machine holds the messages behind it, stopped work of an agent on this machine does too. The person's next message starts them, unless that work has a goal, open work or a question of its own.
       const kept = records(session.agent_work).filter(task => task.agent_id === id && task.state === "blocked" && record(task.goal)?.paused !== true)
+      const heldByFailure = !working && !usageLimit && record(promptState?.active_prompt) === null && (record(agent.remote_execution) !== null ? failed : kept.length > 0)
       const heldFor = !heldByFailure ? ""
         : kept.some(task => task.owner_action === "question") ? "Waiting for an answer"
         : kept.some(task => record(task.goal) || records(task.obligations).some(agentObligationRequiresResolution)) ? "Waiting for Resume or Cancel"

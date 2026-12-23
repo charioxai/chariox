@@ -65,7 +65,7 @@ test("a message behind a failed turn on another machine says that it waits for t
   assert.equal(read(remote, failed), "Waiting for your next message")
   assert.equal(read(remote, { status: "idle" }), undefined, "nothing failed")
   assert.equal(read(remote, failed, { active_prompt: { id: "p" } }), undefined, "a turn is active")
-  assert.equal(read({}, failed), undefined, "only an agent on another machine")
+  assert.equal(read({}, failed), undefined, "nothing holds the queue of an agent on this machine")
   assert.equal(read(remote, failed, { queued_prompts: [{ id: "q", prompt: "Next", launch_wait: "Waiting for the other machine" }] }), "Waiting for the other machine")
   // The next message replaces the refused turn, but not work with a goal, open work or a question.
   assert.equal(read(remote, failed, {}, {}), "Waiting for your next message", "a refused turn")
@@ -74,6 +74,20 @@ test("a message behind a failed turn on another machine says that it waits for t
   assert.equal(read(remote, failed, {}, { obligations: [{ status: "open" }] }), "Waiting for Resume or Cancel")
   assert.equal(read(remote, failed, {}, { obligations: [{ status: "settled" }] }), "Waiting for your next message")
   assert.equal(read(remote, failed, {}, { agent_id: "b", owner_action: "question" }), "Waiting for your next message", "another agent's work")
+})
+
+test("a message behind stopped work of an agent on this machine says what it waits for", () => {
+  const read = (work: Record<string, unknown>, activity: Record<string, unknown> = { status: "idle" }, prompts: Record<string, unknown> = {}) => readRoomSnapshot({ SessionState: {
+    session: { id: "room", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: [{ id: "q", prompt: "Next" }], ...prompts } }, agent_work: [{ work_id: "t", agent_id: "a", state: "blocked", ...work }] },
+    agent_activity: { a: activity },
+  } }, "room").agents[0]!.banners[0]!.launchWait
+  assert.equal(read({}), "Waiting for your next message")
+  assert.equal(read({ owner_action: "question" }), "Waiting for an answer")
+  assert.equal(read({ goal: { id: "g", objective: "Ship it" } }), "Waiting for Resume or Cancel")
+  assert.equal(read({ goal: { id: "g", objective: "Ship it", paused: true } }), undefined, "a paused goal holds nothing")
+  assert.equal(read({ state: "working" }), undefined, "nothing is stopped")
+  assert.equal(read({}, { status: "working" }), undefined, "the agent works")
+  assert.equal(read({}, { status: "idle" }, { active_prompt: { id: "p" } }), undefined, "a turn is active")
 })
 
 test("notification stripes follow the target agent and keep the kernel's enabled state", () => {
