@@ -256,6 +256,8 @@ export const exactPatchLimit=bitrate=>Math.floor(Math.min(192_000,Math.max(24_00
 
 const LEASE_GAP_MS = 110, LEASE_STREAK = 12;
 // Row 1448: upkeep of a parked Tab display's copy at the viewer (requestStandby).
+// Row 1448: how long a switch to video waits for the page's change before it sends the unchanged picture after all.
+const STANDBY_SKIPPED_MS = 100;
 const STANDBY_DELAY_MS = 150, STANDBY_INTERVAL_MS = 1000, STANDBY_LIMIT_MS = 1000, STANDBY_ARMED_MS = 400, STANDBY_CATCH_UP = 5, STANDBY_CHANGED = 2;
 // A picture this small only confirms what the viewer has.
 const STANDBY_CURRENT_BYTES = 3000;
@@ -591,8 +593,8 @@ export class DisplayStream {
     // when no encoded frame is discarded (same DPB as the live viewer VideoDecoder).
     if (this.keepsChain && !watch && (!this.producer.holdsVideo || standby)) {
       // A running standby source may already hold what the page changed to: offer it instead of dropping it. An armed one
-      // has offered every sample.
-      if (armed) this.timing?.('standby_ready', timestamp());
+      // has offered every sample but an unchanged one, which waits a little longer: the page's change is on its way.
+      if (armed) { this.timing?.('standby_ready', timestamp()); if (this.standbySkipped) this.offerSkippedLater(); }
       else if (standby) { this.producer.lastSerial = -1; this.producer.offer(this.producer.source.sample()); }
       else this.producer.dropPending();
       this.refiner?.invalidate();
@@ -623,24 +625,44 @@ export class DisplayStream {
   // send nothing: the page copy has the line until the switch, or until this short time is over.
   armForInput() {
     if (!this.viewParked || this.watchParked || !this.keepsChain) return;
-    this.openStandby();
-    this.standbyArmedUntil = this.now() + STANDBY_ARMED_MS;
+    const before = this.standbyOpen;
+    this.openStandby(this.now() + STANDBY_ARMED_MS);
+    if (before) { this.standbySkipped = 0; this.standbyChanged = false; }
     this.standbyUntil = this.standbyArmedUntil + STANDBY_LIMIT_MS;
     this.standbyLeft = STANDBY_CHANGED;
+  }
+  // Row 1448: a click wakes the capture, and its first picture is the page as it was. Encoding that keeps the encoder and a
+  // processor busy just when the page reacts, and it goes out ahead of the change. So right after a click an unchanged
+  // picture is left out. It is made up for if no change follows.
+  standbySkips(sample) {
+    if (!this.standbyArmed()) return false;
+    const unchanged = sample?.raw?.identical === true;
+    if (!unchanged) this.standbyChanged = true;
+    this.standbySkipped = unchanged && !this.standbyChanged ? sample.serial : 0;
+    return unchanged;
+  }
+  offerSkipped() {
+    const skipped = this.standbySkipped, sample = skipped ? this.producer?.source.sample() : null;
+    this.standbySkipped = 0;
+    if (sample?.serial === skipped) this.producer.retry(sample); // anything newer has been encoded by now
+  }
+  offerSkippedLater() {
+    setTimeout(() => { if (!this.parked) this.offerSkipped(); }, STANDBY_SKIPPED_MS).unref?.();
   }
   standbyArmed() { return this.standbyOpen === true && this.now() < this.standbyArmedUntil; }
   // Parked, and no upkeep may send now: nothing leaves, not even for a credit that was already waiting.
   get standbyHeld() { return this.parked && (!this.standbyOpen || this.standbyArmed()); }
   standbyDue(command) {
     if (this.keepsChain && this.standbyArmed()) return false;
+    if (this.standbyOpen) this.offerSkipped();
     if (!this.standbyOpen && (this.standbyDueAt === undefined || this.now() < this.standbyDueAt)) return false;
     if (this.keepsChain && this.viewParked && !this.watchParked && (this.standbyOpen ? this.now() < this.standbyUntil : !command.push?.congested)) return true;
     this.endStandby();
     return false;
   }
-  openStandby() {
-    if (this.standbyOpen) return;
-    this.standbyOpen = true; this.standbyDueAt = undefined; this.standbyArmedUntil = -Infinity; this.standbyUntil = this.now() + STANDBY_LIMIT_MS;
+  openStandby(armedUntil = -Infinity) {
+    if (this.standbyOpen) { if (armedUntil > 0) this.standbyArmedUntil = armedUntil; return; }
+    this.standbyOpen = true; this.standbyDueAt = undefined; this.standbySkipped = 0; this.standbyChanged = false; this.standbyArmedUntil = armedUntil; this.standbyUntil = this.now() + STANDBY_LIMIT_MS;
     this.regionSource?.park?.(false);
   }
   // One picture at a time, so the end of the upkeep never holds an encoded picture (retiring one costs a key).
@@ -656,7 +678,7 @@ export class DisplayStream {
   endStandby() {
     this.standbyDueAt = undefined;
     if (!this.standbyOpen) return;
-    this.standbyOpen = false; this.standbyEndedAt = this.now();
+    this.standbyOpen = false; this.standbySkipped = 0; this.standbyEndedAt = this.now();
     // Nobody gets a picture that is still in hand: it goes, with whatever is being encoded, and the next one is a key.
     if (this.producer?.holdsVideo) { this.invalidate(false, 'standby'); this.producer.invalidate(false, 'standby'); this.keyReason = 'standby'; }
     else this.producer?.dropPending();

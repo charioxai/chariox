@@ -12,7 +12,7 @@ function rig({ sizes = [], masks = '[]' } = {}) {
   const source = {
     closed: false, valid: () => true, rejected() {}, sample: () => sample, subscribe(f) { listeners.add(f); return () => listeners.delete(f); },
     park(parked) { log.push(parked ? 'pause' : 'run'); const was = this.running; this.running = !parked; if (parked) sample = null; else if (!was) this.capture(); },
-    capture() { if (!this.running) return; sample = { serial: ++serial, document_id: 'd', raw: { width: 8, height: 8, nativeEncode: true, damage: [0, 0, 8, 8] } }; for (const f of listeners) f(sample); },
+    capture(identical = false) { if (!this.running) return; sample = { serial: ++serial, document_id: 'd', raw: { width: 8, height: 8, nativeEncode: true, damage: [0, 0, 8, 8], ...(identical || this.unchanged ? { identical: true } : {}) } }; for (const f of listeners) f(sample); },
   };
   const encoder = { liveRateControl: true, discard() {}, async encode(raw, bitrate, key) { keys.push(Boolean(key)); return { data_base64: 'x'.repeat(sizes[encodes++] ?? 100), key }; } };
   const stream = Object.assign(Object.create(DisplayStream.prototype), {
@@ -20,7 +20,7 @@ function rig({ sizes = [], masks = '[]' } = {}) {
     encoder, refiner: { invalidate() {}, active: null }, regionSource: source,
   });
   source.running = true;
-  stream.producer = new MotionEncoder(source, encoder, { bitrate: 1e6, shouldEncode: (_, producer) => !stream.standbyHolds(producer) });
+  stream.producer = new MotionEncoder(source, encoder, { bitrate: 1e6, shouldEncode: (picture, producer) => !stream.standbyHolds(producer) && !stream.standbySkips(picture) });
   stream.producer.key = false; stream.producer.rowMode = false;
   const invalidated = []; const invalidate = DisplayStream.prototype.invalidate;
   stream.invalidate = function (...args) { invalidated.push(args[1]); return invalidate.apply(this, args); };
@@ -145,4 +145,26 @@ test('row 1448 the upkeep and the time after a click never take a patch', () => 
   const r = rig(); r.stream.canPatchNative = () => true; assert.equal(nativePatchable(r.stream, {}), true);
   r.stream.park(true); r.stream.armForInput(); assert.equal(nativePatchable(r.stream, {}, { holdsVideo: false }), false);
   r.stream.park(false); assert.equal(nativePatchable(r.stream, {}, { holdsVideo: false }), true, 'the switch itself allows patches again');
+});
+
+// Row 1448: the picture that a click's wake takes of the still unchanged page.
+test('row 1448 right after a click the unchanged page is not encoded; the first picture is the changed one', async () => {
+  const r = rig({ sizes: [2800] }), turn = () => new Promise(resolve => setImmediate(resolve)); r.stream.park(true); r.after(100);
+  r.source.unchanged = true; r.stream.armForInput(); await turn(); assert.equal(r.keys.length, 0);
+  r.source.unchanged = false; r.source.capture(); await turn(); await turn(); assert.equal(r.keys.length, 1);
+  r.source.capture(true); await turn(); r.stream.park(false);
+  await new Promise(resolve => setTimeout(resolve, 130)); await turn();
+  assert.equal(r.stream.producer.take().encoded.data_base64.length, 2800); assert.equal(r.stream.producer.take(), null); assert.equal(r.keys.length, 1);
+  assert.deepEqual(r.invalidated, []);
+});
+
+test('row 1448 a left out unchanged picture is made up for when no change follows', async () => {
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  const shown = rig({ sizes: [1700] }); shown.stream.park(true); shown.after(100); shown.source.unchanged = true; shown.stream.armForInput(); await turn();
+  shown.stream.park(false); await turn(); assert.equal(shown.keys.length, 0, 'the change may still come');
+  await new Promise(resolve => setTimeout(resolve, 130)); await turn();
+  assert.equal(shown.stream.producer.take().encoded.data_base64.length, 1700); assert.deepEqual(shown.invalidated, []);
+  const late = rig({ sizes: [1700] }); late.stream.park(true); late.after(100); late.source.unchanged = true; late.stream.armForInput(); await turn(); late.after(400);
+  let sent = 0; for (let i = 0; i < 4; i++) if (await late.credit() > 0) sent++;
+  assert.equal(sent, 1); assert.equal(late.log.at(-1), 'pause'); assert.deepEqual(late.invalidated, []);
 });
