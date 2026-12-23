@@ -30,23 +30,33 @@ function safeThen<T>(promise: Promise<T>,resolve?: ((value: T) => unknown)|null,
   definePromise(promise,"constructor",{value:promiseSpecies,configurable:true})
   return nativeThen(promise,resolve,reject)
 }
-const readBounds = typeof window === "undefined" ? null : method(Element.prototype.getBoundingClientRect)
-const rect = typeof window === "undefined" ? null : freezeRecord(captureRecord({x:accessor(DOMRectReadOnly.prototype,"x"),y:accessor(DOMRectReadOnly.prototype,"y"),width:accessor(DOMRectReadOnly.prototype,"width"),height:accessor(DOMRectReadOnly.prototype,"height")}))
-const checkVisible = typeof window === "undefined" ? null : method(Element.prototype.checkVisibility)
+// Full browser DOM primitives exist only in real browsers, not in minimal Node/JSDOM test shims
+// (which expose `window` without `Element`, `DOMRectReadOnly`, `FontFace`, or `CanvasRenderingContext2D`).
+const hasBrowserDom =
+  typeof window !== "undefined" &&
+  typeof Element !== "undefined" &&
+  typeof DOMRectReadOnly !== "undefined" &&
+  typeof FontFace !== "undefined" &&
+  typeof CSSFontFaceRule !== "undefined" &&
+  typeof CSSContainerRule !== "undefined" &&
+  typeof CanvasRenderingContext2D !== "undefined"
+const readBounds = !hasBrowserDom ? null : method(Element.prototype.getBoundingClientRect)
+const rect = !hasBrowserDom ? null : freezeRecord(captureRecord({x:accessor(DOMRectReadOnly.prototype,"x"),y:accessor(DOMRectReadOnly.prototype,"y"),width:accessor(DOMRectReadOnly.prototype,"width"),height:accessor(DOMRectReadOnly.prototype,"height")}))
+const checkVisible = !hasBrowserDom ? null : method(Element.prototype.checkVisibility)
 const visibleOptions=freezeRecord(captureRecord({contentVisibilityAuto:true,visibilityProperty:true,opacityProperty:false,checkOpacity:false,checkVisibilityCSS:true}))
 const boxOptions=freezeRecord(captureRecord({contentVisibilityAuto:true,visibilityProperty:false,opacityProperty:false,checkOpacity:false,checkVisibilityCSS:false}))
 const unitlessLineHeight=(()=>{
-  if(typeof window==='undefined'||typeof CSSUnitValue==='undefined'||typeof StylePropertyMapReadOnly==='undefined'||typeof Element.prototype.computedStyleMap!=='function')return (_element:Element):number|null=>null
+  if(!hasBrowserDom||typeof CSSUnitValue==='undefined'||typeof StylePropertyMapReadOnly==='undefined'||typeof Element.prototype.computedStyleMap!=='function')return (_element:Element):number|null=>null
   const map=method(Element.prototype.computedStyleMap),get=method(StylePropertyMapReadOnly.prototype.get),unit=accessor(CSSUnitValue.prototype,'unit'),value=accessor(CSSUnitValue.prototype,'value'),finite=Number.isFinite
   return (element:Element):number|null=>{try{const height=get(map(element),'line-height'),number=value(height);return unit(height)==='number'&&finite(number)&&number>=0?number:null}catch{return null}}
 })()
 // Same-origin files for the capture's SVG, which cannot fetch. Read through the saved fetch so App code
 // cannot swap them; each is bounded before it is encoded.
-const nativeFetch = typeof window === "undefined" ? null : window.fetch.bind(window)
-const responseOk = typeof window === "undefined" ? null : accessor(Response.prototype,"ok"), responseBuffer = typeof window === "undefined" ? null : method(Response.prototype.arrayBuffer)
-const blobBuffer = typeof window === "undefined" ? null : method(Blob.prototype.arrayBuffer)
-const bufferSize = typeof window === "undefined" ? null : accessor(ArrayBuffer.prototype,"byteLength")
-const bytesLength = accessor(Object.getPrototypeOf(Uint8Array.prototype),"length"), bytesSubarray = method(Uint8Array.prototype.subarray), toBase64 = typeof window === "undefined" ? null : window.btoa.bind(window), charFor = String.fromCharCode, applyChars = Function.prototype.apply.bind(String.fromCharCode)
+const nativeFetch = !hasBrowserDom ? null : window.fetch.bind(window)
+const responseOk = !hasBrowserDom ? null : accessor(Response.prototype,"ok"), responseBuffer = !hasBrowserDom ? null : method(Response.prototype.arrayBuffer)
+const blobBuffer = !hasBrowserDom ? null : method(Blob.prototype.arrayBuffer)
+const bufferSize = !hasBrowserDom ? null : accessor(ArrayBuffer.prototype,"byteLength")
+const bytesLength = accessor(Object.getPrototypeOf(Uint8Array.prototype),"length"), bytesSubarray = method(Uint8Array.prototype.subarray), toBase64 = !hasBrowserDom ? null : window.btoa.bind(window), charFor = String.fromCharCode, applyChars = Function.prototype.apply.bind(String.fromCharCode)
 type FileBytes = {base64: string, size: number}
 function encodeBytes(buffer: ArrayBuffer, limit: number): FileBytes | null {
   const size = bufferSize!(buffer) as number
@@ -68,8 +78,8 @@ const blobBytes = async (blob: Blob, limit: number): Promise<FileBytes | null> =
 // Row 354: Chromium exposes no FontFaceSet global before 131 at least (document.fonts is far older): take the prototype from the
 // document's own font set then, at the same load time, instead of failing the whole startup on a ReferenceError.
 // Without a window the primitives record is not built (domPrimitives is null), so the null here is never read.
-const fontSetPrototype = (typeof window === "undefined" ? null : typeof FontFaceSet === "undefined" ? Object.getPrototypeOf(document.fonts) : FontFaceSet.prototype) as FontFaceSet
-export const domPrimitives = typeof window === "undefined" ? null : freezeRecord(captureRecord({
+const fontSetPrototype = (!hasBrowserDom ? null : typeof FontFaceSet === "undefined" ? Object.getPrototypeOf(document.fonts) : FontFaceSet.prototype) as FontFaceSet
+export const domPrimitives = !hasBrowserDom ? null : freezeRecord(captureRecord({
   clone: method(Node.prototype.cloneNode), append: method(Node.prototype.appendChild),
   removeChild: method(Node.prototype.removeChild), replace: method(Node.prototype.replaceChild), parent: accessor(Node.prototype,"parentElement"),
   nodeType: accessor(Node.prototype,"nodeType"), children: accessor(Node.prototype,"childNodes"),
