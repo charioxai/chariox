@@ -149,6 +149,64 @@ async fn contacts_in_doubt_stay_two_until_the_person_answers() {
     }
 }
 
+/// The contact an id finds, as the person sees it.
+async fn found_by(router: &CommandRouter, id: &Value) -> Value {
+    send(router, json!({ "action": "get", "id": id })).await["contact"].clone()
+}
+
+#[tokio::test]
+async fn the_ids_of_joined_contacts_all_find_the_person_they_became() {
+    let router = router(DaemonConfig::for_tests());
+    let anna = create(&router, person("Anna", &["+99 100 20001"])).await;
+    let example = create(&router, person("Anna Example", &["+99 100 20001"])).await;
+    let bert = create(&router, person("Bert", &["+99 100 20002"])).await;
+    let answer = json!({ "action": "answer_maybe_one", "one": anna["id"], "other": example["id"], "same": true });
+    send(&router, answer).await;
+    let joined = found_by(&router, &anna["id"]).await;
+    assert_eq!(joined["details"]["name"], "Anna");
+    assert_eq!(found_by(&router, &example["id"]).await, joined);
+
+    // Joined once more, and edited after that.
+    let answer = json!({ "action": "answer_maybe_one", "one": bert["id"], "other": example["id"], "same": true });
+    send(&router, answer).await;
+    let mut now = found_by(&router, &example["id"]).await["details"].clone();
+    now["note"] = json!("edited");
+    send(
+        &router,
+        json!({ "action": "update", "id": example["id"], "now": now }),
+    )
+    .await;
+    let list = send(&router, json!({ "action": "list" })).await["contacts"].clone();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    for before in [&anna, &example, &bert] {
+        let found = found_by(&router, &before["id"]).await;
+        assert_eq!(found, list[0]);
+        assert_eq!(found["details"]["note"], "edited");
+    }
+    let delete = json!({ "action": "delete", "id": anna["id"] });
+    send(&router, delete).await;
+    let list = send(&router, json!({ "action": "list" })).await["contacts"].clone();
+    assert!(list.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_edit_of_a_person_shown_from_two_contacts_keeps_both_ids() {
+    let router = router(DaemonConfig::for_tests());
+    let one = create(&router, person("Anna", &["+99 100 20001"])).await;
+    let other = create(&router, person("Anna", &["+99 100 20001", "+99 100 20002"])).await;
+    let mut now = found_by(&router, &one["id"]).await["details"].clone();
+    now["note"] = json!("edited");
+    send(
+        &router,
+        json!({ "action": "update", "id": one["id"], "now": now }),
+    )
+    .await;
+    for before in [&one, &other] {
+        let found = found_by(&router, &before["id"]).await;
+        assert_eq!(found["details"]["note"], "edited");
+    }
+}
+
 #[tokio::test]
 async fn an_edit_of_a_joined_person_leaves_one_contact() {
     let router = router(DaemonConfig::for_tests());

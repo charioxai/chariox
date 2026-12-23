@@ -54,6 +54,14 @@ impl ShownContacts {
             }
             by_id.extend(person.ids.iter().map(|id| (id.clone(), index)));
         }
+        // A contact that is there itself is found first.
+        for (index, person) in people.iter().enumerate() {
+            for item in &person.details.items {
+                if let Item::JoinedId(id) = item {
+                    by_id.entry(id.clone()).or_insert(index);
+                }
+            }
+        }
         Self {
             people,
             maybe_one,
@@ -159,7 +167,7 @@ impl ShownContacts {
                         Item::Email(email) => holds(&email.address),
                         Item::Alias(alias) => holds(alias),
                         Item::Handle(handle) => holds(&handle.value),
-                        Item::CardLine(_) | Item::NotSameAs(_) => false,
+                        Item::CardLine(_) | Item::NotSameAs(_) | Item::JoinedId(_) => false,
                     })
             })
             .collect()
