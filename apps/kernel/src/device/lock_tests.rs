@@ -1752,18 +1752,21 @@ async fn pinless_lock_engages_via_router_and_autolock_and_unlocks_with_empty_pin
 /// A phone whose kiosk session says through its file whether the screen is in use (row 1524). Time moves by hand.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 struct KioskPhone {
-    services: DeviceServices,
+    services: Arc<DeviceServices>,
     _watch: PanelWatch,
     screen_file: std::path::PathBuf,
+    state_file: std::path::PathBuf,
 }
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 impl KioskPhone {
     async fn start(dir: &std::path::Path, auto_lock_secs: u64) -> Self {
-        let services = DeviceServices::new(DeviceEnvironment {
+        let environment = DeviceEnvironment {
             runtime_dir: Some(dir.to_path_buf()),
             ..DeviceEnvironment::without_buses(dir)
-        });
+        };
+        let state_file = environment.lock_state_path.clone();
+        let services = Arc::new(DeviceServices::new(environment));
         services
             .handle(DeviceCommand::Lock(LockCommand::SetAutoLock {
                 seconds: Some(auto_lock_secs),
@@ -1775,6 +1778,7 @@ impl KioskPhone {
             services,
             _watch: watch,
             screen_file: dir.join("chariox-kiosk-screen.json"),
+            state_file,
         }
     }
 
@@ -1814,6 +1818,61 @@ impl KioskPhone {
         self.settle().await;
         assert!(!self.services.is_locked());
     }
+
+    /// Makes the next write of the lock state wait, like a busy disk, until `SlowSave::finish`.
+    fn slow_save(&self) -> SlowSave {
+        let part = self
+            .state_file
+            .with_extension(format!("json.tmp.{}", std::process::id()));
+        let name = std::ffi::CString::new(part.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `name` is a path that ends with a zero byte. Opening a pipe to write waits for a reader.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        SlowSave(part)
+    }
+
+    fn saved_as_locked(&self) -> bool {
+        let saved = std::fs::read(&self.state_file).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&saved).unwrap()["chariox_locked"] == true
+    }
+
+    /// Unlocks while an earlier write still waits; the answer comes once the state is written.
+    async fn unlock_during_a_save(&self) -> tokio::task::JoinHandle<Result<(), DaemonError>> {
+        let services = Arc::clone(&self.services);
+        let unlock = tokio::spawn(async move {
+            let pin = DevicePin::new("");
+            services
+                .handle(DeviceCommand::Lock(LockCommand::Unlock { pin }))
+                .await
+                .map(drop)
+        });
+        self.settle().await;
+        assert!(!self.services.is_locked(), "unlocked before it is saved");
+        unlock
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+struct SlowSave(std::path::PathBuf);
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl SlowSave {
+    async fn finish(self) {
+        let part = self.0.clone();
+        tokio::task::spawn_blocking(move || std::fs::read(part).unwrap())
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl Drop for SlowSave {
+    /// A test that fails while the write waits must end: opened both ways, the pipe has a reader from now on.
+    fn drop(&mut self) {
+        let mut open = std::fs::OpenOptions::new();
+        if let Ok(pipe) = open.read(true).write(true).open(&self.0) {
+            std::mem::forget(pipe);
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -1841,6 +1900,61 @@ async fn row_1524_every_use_of_the_kiosk_screen_starts_the_full_auto_lock_time_a
     phone.pass(40).await;
     assert!(!phone.services.is_locked(), "40 s after the unlock");
     phone.pass(25).await;
+    assert!(phone.services.is_locked(), "65 s after the unlock");
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn an_unlock_while_the_auto_lock_is_still_being_saved_starts_the_full_time() {
+    let temp = TestTempDir::new("device-lock-slow-save");
+    let phone = KioskPhone::start(temp.path(), 60).await;
+    phone.screen_in_use(false, 1).await;
+
+    let save = phone.slow_save();
+    phone.pass(65).await;
+    assert!(phone.services.is_locked(), "65 s without use");
+    let unlock = phone.unlock_during_a_save().await;
+    save.finish().await;
+    phone.settle().await;
+    assert!(!phone.services.is_locked(), "right after the unlock");
+    unlock.await.unwrap().unwrap();
+    assert!(
+        !phone.saved_as_locked(),
+        "the newest state is the saved one"
+    );
+
+    phone.pass(40).await;
+    assert!(!phone.services.is_locked(), "40 s after the unlock");
+    phone.pass(25).await;
+    assert!(phone.services.is_locked(), "65 s after the unlock");
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn a_lock_that_ended_before_the_auto_lock_looked_starts_the_full_time() {
+    let temp = TestTempDir::new("device-lock-unseen");
+    let phone = KioskPhone::start(temp.path(), 60).await;
+    phone.screen_in_use(false, 1).await;
+    phone.pass(40).await;
+
+    // The power button locks and the person unlocks, both before either is saved and told.
+    let save = phone.slow_save();
+    let lock = phone.services.lock.clone();
+    let power = tokio::spawn(async move { lock.lock_from_power_or_sleep().await });
+    phone.settle().await;
+    assert!(phone.services.is_locked(), "the power button locks");
+    let unlock = phone.unlock_during_a_save().await;
+    phone.pass(25).await;
+    assert!(!phone.services.is_locked(), "25 s after the unlock");
+
+    save.finish().await;
+    assert!(power.await.unwrap());
+    unlock.await.unwrap().unwrap();
+    assert!(
+        !phone.saved_as_locked(),
+        "the newest state is the saved one"
+    );
+    phone.pass(40).await;
     assert!(phone.services.is_locked(), "65 s after the unlock");
 }
 

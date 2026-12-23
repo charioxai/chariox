@@ -62,13 +62,28 @@ struct LockRuntime {
     failed_attempts: u32,
     locked_until_ms: Option<u64>,
     locked_since_ms: Option<u64>,
+    /// When the last lock ended. A lock can begin and end while the auto-lock loop looks elsewhere.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    unlocked_at: Option<tokio::time::Instant>,
 }
 
-#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 impl LockRuntime {
+    /// Notes the end of a lock, once neither Chariox nor the shell holds it.
+    fn note_unlocked(&mut self) {
+        if self.persisted.chariox_locked || self.shell_locked {
+            return;
+        }
+        #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+        if self.locked_since_ms.is_some() {
+            self.unlocked_at = Some(tokio::time::Instant::now());
+        }
+        self.locked_since_ms = None;
+    }
+
     /// Whether nobody uses the screen, so the auto-lock time runs. A screen whose use is unknown counts as unused: it
     /// must lock rather than stay open. A machine without a kiosk session counts from its dark screen only; there the
     /// app's own page counts the time without input.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn unused(&self) -> bool {
         !self.call_active
             && (self.screen_blanked
@@ -79,6 +94,8 @@ impl LockRuntime {
 struct LockInner {
     state_path: PathBuf,
     runtime: Mutex<LockRuntime>,
+    /// Held while the state is written, so that the file always ends with the newest state.
+    saving: Mutex<()>,
     policy_changes: tokio::sync::watch::Sender<u64>,
     lock_changes: tokio::sync::watch::Sender<bool>,
 }
@@ -105,7 +122,10 @@ impl LockController {
                 failed_attempts: 0,
                 locked_until_ms: None,
                 locked_since_ms: initially_locked.then(crate::session::unix_epoch_ms),
+                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                unlocked_at: None,
             }),
+            saving: Mutex::new(()),
             policy_changes,
             lock_changes,
         }))
@@ -164,7 +184,7 @@ impl LockController {
         if trimmed.is_empty() {
             return;
         }
-        let to_save = {
+        {
             let mut guard = self.lock_runtime();
             if guard.persisted.screen_thumbprints.contains(trimmed) {
                 return;
@@ -179,15 +199,14 @@ impl LockController {
                 .persisted
                 .screen_thumbprints
                 .insert(trimmed.to_owned());
-            guard.persisted.clone()
-        };
-        let path = self.0.state_path.clone();
+        }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let controller = self.clone();
             handle.spawn_blocking(move || {
-                let _ = save_persisted(&path, &to_save);
+                let _ = controller.save();
             });
         } else {
-            let _ = save_persisted(&path, &to_save);
+            let _ = self.save();
         }
     }
 
@@ -218,9 +237,8 @@ impl LockController {
                 let now_locked = guard.persisted.chariox_locked || guard.shell_locked;
                 if now_locked && !was_locked {
                     guard.locked_since_ms = Some(crate::session::unix_epoch_ms());
-                } else if !now_locked {
-                    guard.locked_since_ms = None;
                 }
+                guard.note_unlocked();
                 changed = true;
             }
         }
@@ -261,7 +279,7 @@ impl LockController {
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) async fn lock_from_auto_timer(&self) -> bool {
-        let to_save = {
+        {
             let mut guard = self.lock_runtime();
             if !guard.unused() || guard.persisted.chariox_locked {
                 return false;
@@ -270,10 +288,8 @@ impl LockController {
             guard
                 .locked_since_ms
                 .get_or_insert_with(crate::session::unix_epoch_ms);
-            guard.persisted.clone()
-        };
-        let path = self.0.state_path.clone();
-        let _ = tokio::task::spawn_blocking(move || save_persisted(&path, &to_save)).await;
+        }
+        let _ = self.persist().await;
         self.notify_state_change();
         true
     }
@@ -283,7 +299,7 @@ impl LockController {
     /// locked.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) async fn lock_from_power_or_sleep(&self) -> bool {
-        let to_save = {
+        {
             let mut guard = self.lock_runtime();
             if guard.persisted.chariox_locked {
                 return false;
@@ -292,10 +308,8 @@ impl LockController {
             guard
                 .locked_since_ms
                 .get_or_insert_with(crate::session::unix_epoch_ms);
-            guard.persisted.clone()
-        };
-        let path = self.0.state_path.clone();
-        let _ = tokio::task::spawn_blocking(move || save_persisted(&path, &to_save)).await;
+        }
+        let _ = self.persist().await;
         self.notify_state_change();
         true
     }
@@ -312,15 +326,14 @@ impl LockController {
         match command {
             LockCommand::Status => Ok(self.snapshot()),
             LockCommand::Lock => {
-                let to_save = {
+                {
                     let mut guard = self.lock_runtime();
                     guard.persisted.chariox_locked = true;
                     guard
                         .locked_since_ms
                         .get_or_insert_with(crate::session::unix_epoch_ms);
-                    guard.persisted.clone()
-                };
-                self.persist(to_save).await?;
+                }
+                self.persist().await?;
                 self.notify_state_change();
                 // Best-effort also lock desktop shell if running, without failing if absent.
                 if lock_shell_fallback.await {
@@ -348,21 +361,18 @@ impl LockController {
                         return Err(self.record_wrong_pin());
                     }
                 }
-                let (to_save, shell_locked, pin_configured) = {
+                let (changed, shell_locked, pin_configured) = {
                     let mut guard = self.lock_runtime();
                     let pin_configured = guard.persisted.pin_configured();
                     let changed = guard.persisted.chariox_locked || pin_configured;
                     guard.persisted.chariox_locked = false;
-                    if !guard.shell_locked {
-                        guard.locked_since_ms = None;
-                    }
+                    guard.note_unlocked();
                     guard.failed_attempts = 0;
                     guard.locked_until_ms = None;
-                    let save = changed.then(|| guard.persisted.clone());
-                    (save, guard.shell_locked, pin_configured)
+                    (changed, guard.shell_locked, pin_configured)
                 };
-                if let Some(to_save) = to_save {
-                    self.persist(to_save).await?;
+                if changed {
+                    self.persist().await?;
                     self.notify_state_change();
                 }
                 if shell_locked && !pin_configured {
@@ -404,16 +414,15 @@ impl LockController {
                 }
                 let new_pin_len = new_pin.expose_secret().len().min(u8::MAX as usize) as u8;
                 let (new_salt_b64, new_hash_b64) = hash_pin_async(new_pin).await?;
-                let to_save = {
+                {
                     let mut guard = self.lock_runtime();
                     guard.persisted.pin_salt_b64 = Some(new_salt_b64);
                     guard.persisted.pin_hash_b64 = Some(new_hash_b64);
                     guard.persisted.pin_length = Some(new_pin_len);
                     guard.failed_attempts = 0;
                     guard.locked_until_ms = None;
-                    guard.persisted.clone()
-                };
-                self.persist(to_save).await?;
+                }
+                self.persist().await?;
                 self.notify_state_change();
                 Ok(self.snapshot())
             }
@@ -433,20 +442,17 @@ impl LockController {
                 if !verify_pin_async(current_pin, salt_b64, hash_b64).await? {
                     return Err(self.record_wrong_pin());
                 }
-                let to_save = {
+                {
                     let mut guard = self.lock_runtime();
                     guard.persisted.pin_salt_b64 = None;
                     guard.persisted.pin_hash_b64 = None;
                     guard.persisted.pin_length = None;
                     guard.persisted.chariox_locked = false;
-                    if !guard.shell_locked {
-                        guard.locked_since_ms = None;
-                    }
+                    guard.note_unlocked();
                     guard.failed_attempts = 0;
                     guard.locked_until_ms = None;
-                    guard.persisted.clone()
-                };
-                self.persist(to_save).await?;
+                }
+                self.persist().await?;
                 self.notify_state_change();
                 Ok(self.snapshot())
             }
@@ -465,12 +471,11 @@ impl LockController {
                         });
                     }
                 };
-                let to_save = {
+                {
                     let mut guard = self.lock_runtime();
                     guard.persisted.auto_lock_secs = normalized;
-                    guard.persisted.clone()
-                };
-                self.persist(to_save).await?;
+                }
+                self.persist().await?;
                 self.notify_state_change();
                 Ok(self.snapshot())
             }
@@ -498,9 +503,16 @@ impl LockController {
         }
     }
 
-    async fn persist(&self, record: PersistedLockRecord) -> Result<(), DaemonError> {
-        let path = self.0.state_path.clone();
-        tokio::task::spawn_blocking(move || save_persisted(&path, &record))
+    /// Writes the state as it is when the write begins, not as it was when it was asked for.
+    fn save(&self) -> Result<(), DaemonError> {
+        let _saving = self.0.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let record = self.lock_runtime().persisted.clone();
+        save_persisted(&self.0.state_path, &record)
+    }
+
+    async fn persist(&self) -> Result<(), DaemonError> {
+        let controller = self.clone();
+        tokio::task::spawn_blocking(move || controller.save())
             .await
             .map_err(|error| DaemonError::MachineRequest {
                 code: "lock_state_failed".into(),
@@ -718,17 +730,22 @@ struct UnusedSince {
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 impl UnusedSince {
     fn follow(&mut self, controller: &LockController) -> Option<tokio::time::Instant> {
-        let (unused, screen_use) = {
+        let (unused, screen_use, unlocked_at) = {
             let guard = controller.lock_runtime();
             let locked = guard.persisted.chariox_locked || guard.shell_locked;
-            (!locked && guard.unused(), guard.screen_use)
+            (
+                !locked && guard.unused(),
+                guard.screen_use,
+                guard.unlocked_at,
+            )
         };
         if !unused || screen_use != self.screen_use {
             self.since = None;
         }
         self.screen_use = screen_use;
         if unused {
-            self.since.get_or_insert_with(tokio::time::Instant::now);
+            let since = self.since.unwrap_or_else(tokio::time::Instant::now);
+            self.since = Some(unlocked_at.map_or(since, |unlocked| since.max(unlocked)));
         }
         self.since
     }
@@ -1363,9 +1380,19 @@ pub(super) mod linux {
                     };
                     tokio::select! {
                         _ = unused_long_enough => {
-                            auto_lock_deadline = None;
-                            if controller.lock_from_auto_timer().await {
-                                tell.changed();
+                            // A lock may have ended since this deadline was set: then the time runs from there.
+                            auto_lock_deadline = super::reconcile_auto_lock_deadline(
+                                unused_since.follow(controller),
+                                controller.is_locked(),
+                                controller.auto_lock_secs(),
+                            );
+                            if auto_lock_deadline
+                                .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
+                            {
+                                auto_lock_deadline = None;
+                                if controller.lock_from_auto_timer().await {
+                                    tell.changed();
+                                }
                             }
                             continue;
                         }
