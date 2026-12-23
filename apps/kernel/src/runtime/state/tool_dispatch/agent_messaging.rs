@@ -569,7 +569,7 @@ impl KernelRuntimeState {
         if let Some((operation_id, fingerprint)) = durable_identity.as_ref() {
             prompt = prompt.with_durable_operation(operation_id, fingerprint);
         }
-        let from_a_guests_agent = !self.acts_for_kernel_owner(sender.owner_user_id());
+        let from_a_guests_agent = self.sends_for_a_guest(session, sender);
         let comes_into_the_turn = || {
             if from_a_guests_agent {
                 let guest = crate::session::PromptWriter::Guest;

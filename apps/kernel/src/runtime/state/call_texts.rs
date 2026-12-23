@@ -110,19 +110,32 @@ impl KernelRuntimeState {
             })
     }
 
-    /// Whether this inbox event is a message of an agent that a guest owns: it counts as the guest's own. An agent on
-    /// another kernel is always one of the owner's. A sender that is gone counts as a guest's.
+    /// Whether what this agent sends now counts as a guest's own words: a guest owns it, or wrote in the turn it works
+    /// on.
+    pub(super) fn sends_for_a_guest(
+        &self,
+        session: &crate::session::RuntimeSession,
+        sender: &crate::agent::AgentInstance,
+    ) -> bool {
+        !self.acts_for_kernel_owner(sender.owner_user_id())
+            || self.a_guest_wrote_in_the_turn(session, sender.id())
+    }
+
+    /// Whether this inbox event is a message that an agent sent for a guest: the sending turn may have ended since, so
+    /// the event itself says so. A sender on another kernel is always an agent of the owner. One that is gone counts
+    /// as a guest's.
     pub(super) fn is_from_a_guests_agent(
         &self,
         event: &crate::durable_state::agent_lifecycle::InboxEvent,
     ) -> bool {
         event.kind == "message"
             && event.payload["sender_kernel_id"].is_null()
-            && !self
-                .owned
-                .agent_store
-                .get_agent(&event.source_id)
-                .is_ok_and(|sender| self.acts_for_kernel_owner(sender.owner_user_id()))
+            && (event.payload["for_a_guest"] == true
+                || !self
+                    .owned
+                    .agent_store
+                    .get_agent(&event.source_id)
+                    .is_ok_and(|sender| self.acts_for_kernel_owner(sender.owner_user_id())))
     }
 
     /// The agent reads its inbox in its turn: a guest's agent's message there takes the words of calls from that turn.
@@ -188,16 +201,16 @@ impl KernelRuntimeState {
             .is_ok_and(|client| !self.acts_for_kernel_owner(client.owner_user_id()))
     }
 
-    /// Someone other than the person changes a waiting message: it is no longer the person's own.
+    /// Someone other than the person, a guest or an agent (`None`), changes a waiting message: it is no longer the
+    /// person's own.
     pub(crate) fn note_another_edits(
         &self,
         session_id: &str,
         agent_id: &str,
         prompt_id: &str,
-        attachment_id: &str,
+        writer: Option<crate::session::PromptWriter>,
     ) {
-        let guest_at_ms = self
-            .is_a_guests_client(attachment_id)
+        let guest_at_ms = (writer == Some(crate::session::PromptWriter::Guest))
             .then(crate::session::unix_epoch_ms);
         if let Ok(session) = self.owned.session_store.get_session(session_id) {
             self.owned
