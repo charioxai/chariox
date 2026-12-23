@@ -176,7 +176,7 @@ impl Worker {
     }
 
     /// Nothing is left that could run the prompt, and the home hears that it ended.
-    async fn assert_ended_and_gone(&self, run_id: &str) {
+    async fn assert_ended_and_gone(&self, run_id: &str, failure: &str) {
         assert!(
             self.queue_is_empty().await,
             "the ended prompt would run in front of the next one"
@@ -209,7 +209,7 @@ impl Worker {
             .unwrap()
             .terminal_diagnostic()
             .unwrap()
-            .contains(FAILURE));
+            .contains(failure));
         let ended: Vec<_> = completions
             .iter()
             .map(|completion| completion.home_prompt_id.as_deref())
@@ -237,7 +237,7 @@ async fn a_leased_prompt_whose_start_failed_does_not_wait_for_the_next_one() {
         let worker = worker();
         let run_id = worker.submit(from_workflow).await;
         worker.fail_start(&run_id).await;
-        worker.assert_ended_and_gone(&run_id).await;
+        worker.assert_ended_and_gone(&run_id, FAILURE).await;
     }
 }
 
@@ -258,7 +258,7 @@ async fn a_leased_prompt_whose_start_failed_while_it_was_queued_is_gone_too() {
             }));
         });
         let run_id = worker.submit(from_workflow).await;
-        worker.assert_ended_and_gone(&run_id).await;
+        worker.assert_ended_and_gone(&run_id, FAILURE).await;
     }
 }
 
@@ -288,7 +288,7 @@ async fn a_leased_prompt_goes_when_the_replacement_of_its_start_fails() {
         );
         worker.fail_start(replacement.id()).await;
         // The home still names the run it was given.
-        worker.assert_ended_and_gone(&run_id).await;
+        worker.assert_ended_and_gone(&run_id, FAILURE).await;
     }
 }
 
@@ -302,6 +302,6 @@ async fn a_leased_prompt_goes_when_the_replacement_of_its_start_never_starts() {
             worker.queue_is_empty().await.then_some(())
         })
         .await;
-        assert!(!worker.workflow_turn_is_open().await);
+        worker.assert_ended_and_gone(&run_id, "no-such-agent").await;
     }
 }

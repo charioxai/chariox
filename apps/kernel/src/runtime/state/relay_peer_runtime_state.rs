@@ -1210,7 +1210,7 @@ impl KernelRuntimeState {
                     )
                 }
                 crate::provider::ProviderRunState::Ended if run.terminal_diagnostic().is_some() => {
-                    self.drop_leased_prompt_of_failed_start(&run).await;
+                    self.drop_leased_prompt_of_failed_start(&run, None).await;
                     Ok(())
                 }
                 // A starting run looks into the queue once it is ready.
@@ -1227,6 +1227,7 @@ impl KernelRuntimeState {
     pub(super) async fn drop_leased_prompt_of_failed_start(
         &self,
         run: &crate::provider::RuntimeProviderRun,
+        relaunch_error: Option<&DaemonError>,
     ) {
         // A stopping worker fails every start; its next program still has the prompt.
         if crate::process_spawn::closed() {
@@ -1234,7 +1235,8 @@ impl KernelRuntimeState {
         }
         let dropped = self
             .with_app_side_effect(|app| {
-                RemoteLeaseRuntime::new(app).drop_prompt_queued_for_failed_start(run)
+                RemoteLeaseRuntime::new(app)
+                    .drop_prompt_queued_for_failed_start(run, relaunch_error)
             })
             .await;
         if let Err(error) = dropped {

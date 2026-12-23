@@ -345,7 +345,8 @@ impl KernelRuntimeState {
                 owned.provider_run_projection.update(outcome.into_run());
             }
             // After the run ended: an admission that queues its prompt only now sees that itself.
-            self.drop_leased_prompt_of_failed_start(&started.run).await;
+            self.drop_leased_prompt_of_failed_start(&started.run, None)
+                .await;
             // Only a launch that still holds the Room's active run hands it back to its
             // predecessor: a later launch in the Room (another agent's recovery) has taken it
             // over and keeps it, with its process.
