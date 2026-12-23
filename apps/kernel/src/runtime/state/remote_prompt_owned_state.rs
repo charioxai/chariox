@@ -3276,6 +3276,10 @@ mod queued_skill_failure_tests;
 mod typed_claude_tests;
 
 #[cfg(test)]
+#[path = "remote_prompt_owned_state/home_wait_tests.rs"]
+mod home_wait_tests;
+
+#[cfg(test)]
 #[path = "remote_prompt_owned_state/composer_review_tests.rs"]
 mod composer_review_tests;
 

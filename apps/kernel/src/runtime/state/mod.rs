@@ -290,6 +290,8 @@ pub(crate) struct KernelRuntimeState {
     provider_history_appends: provider_history_runtime::ProviderHistoryAppends,
     in_flight_reads: Arc<in_flight_reads::InFlightReads>,
     leased_agent_operations: leased_agent_operations::LeasedAgentOperations,
+    /// By home agent id: one renewal of an agent's lease at a time.
+    remote_binding_renewals: leased_agent_operations::LeasedAgentOperations,
     detached_workflow_provider_launches: Arc<std::sync::Mutex<BTreeSet<String>>>,
     assistant_prewarm_claims: Arc<std::sync::Mutex<BTreeSet<String>>>,
     /// Recovery operations this kernel life dispatched. One from an earlier life has no provider
@@ -548,6 +550,7 @@ struct KernelRuntimeOwnedState {
     skill_inventories: Arc<skills_native_inventory::SkillInventories>,
     installed_skill_inventories: Arc<skills_installed_inventory::InstalledSkillInventories>,
     settled_worker_runs: Arc<skills_settled_worker_runs::SettledWorkerRuns>,
+    skill_receipts: Arc<skills_receipt_outbox::SkillReceiptOutbox>,
     owner_view: Arc<owner_view::OwnerView>,
     person_inbox_changes: Arc<RuntimeChangeSignal>,
     person_doc: Arc<person_doc::PersonDocLive>,
@@ -844,6 +847,7 @@ mod provider_stall;
 mod provider_substitute_runtime;
 mod provider_turn_admission;
 mod relay_peer_runtime_state;
+mod remote_binding_refresh;
 mod remote_completion_harvest;
 mod remote_native_provider_launch;
 mod remote_prompt_claim_runtime;
@@ -970,6 +974,7 @@ pub(crate) use voice_runtime::PromptAnswer;
 mod skills_dispatch;
 mod skills_installed_inventory;
 mod skills_native_inventory;
+mod skills_receipt_outbox;
 mod skills_remote;
 mod skills_settled_worker_runs;
 mod skills_subscription;
@@ -1426,6 +1431,7 @@ impl KernelRuntimeState {
             provider_history_appends: Default::default(),
             in_flight_reads: Default::default(),
             leased_agent_operations: leased_agent_operations::LeasedAgentOperations::default(),
+            remote_binding_renewals: leased_agent_operations::LeasedAgentOperations::default(),
             detached_workflow_provider_launches: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             assistant_prewarm_claims: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             restart_recovery_dispatched: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
@@ -1653,6 +1659,7 @@ impl KernelRuntimeState {
                 skill_inventories: Arc::default(),
                 installed_skill_inventories: Arc::default(),
                 settled_worker_runs: Arc::default(),
+                skill_receipts: Arc::default(),
                 owner_view: Arc::new(owner_view::OwnerView::default()),
                 person_inbox_changes,
                 person_doc: Arc::new(person_doc::PersonDocLive::new(

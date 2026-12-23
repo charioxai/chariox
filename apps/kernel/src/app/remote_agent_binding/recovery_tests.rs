@@ -282,7 +282,7 @@ async fn slice_recovery_off_lock_keeps_recorded_worker_when_other_room_is_less_l
         .await
         .unwrap();
     assert_eq!(
-        refresh.remote_execution.worker_kernel_id, fixture.binding.worker_kernel_id,
+        refresh.established.remote_execution.worker_kernel_id, fixture.binding.worker_kernel_id,
         "missing A lease must be recreated on A"
     );
     fixture.assert_foreign_worker_untouched().await;
@@ -826,7 +826,7 @@ async fn slice_recovery_off_lock_ordinary_machine_failover_still_uses_lower_load
         .await
         .unwrap();
     assert_eq!(
-        refresh.remote_execution.worker_kernel_id,
+        refresh.established.remote_execution.worker_kernel_id,
         fixture.presences[1].kernel_id
     );
     let (result, committed) = fixture
@@ -880,7 +880,7 @@ async fn slice_machine_selection_off_lock_cannot_fail_over_into_room_slice() {
         .await
         .unwrap();
     assert_eq!(
-        refresh.remote_execution.worker_kernel_id, fixture.presences[0].kernel_id,
+        refresh.established.remote_execution.worker_kernel_id, fixture.presences[0].kernel_id,
         "ordinary recovery cannot choose the lower-load Room slice"
     );
     fixture.assert_foreign_worker_untouched().await;
@@ -920,7 +920,7 @@ async fn slice_machine_selection_off_lock_excludes_recorded_custom_ssh_worker() 
         .await
         .unwrap();
     assert_eq!(
-        refresh.remote_execution.worker_kernel_id,
+        refresh.established.remote_execution.worker_kernel_id,
         fixture.presences[0].kernel_id
     );
     fixture.assert_foreign_worker_untouched().await;
@@ -1001,16 +1001,22 @@ async fn stale_steer_binding_refresh_commits_dropped_inherited_service_tier_befo
                     .with_service_tier_inherited(true),
             )
             .unwrap();
-        update_remote_binding_materialization_status(
-            &home.provider_account_profile_registry(),
-            owner,
-            &codex_agent,
-            crate::account_profile::ProviderAccountMaterializationTargetKind::Worker,
-            &fixture.presences[0].kernel_id,
-            crate::account_profile::ProviderAccountMaterializationState::Materialized,
-            None,
-        )
-        .unwrap();
+        home.provider_account_profile_registry()
+            .update_materialization_status(
+                owner,
+                codex_agent.provider(),
+                codex_agent.provider_account_profile(),
+                crate::account_profile::ProviderAccountMaterializationStatus {
+                    target_kind:
+                        crate::account_profile::ProviderAccountMaterializationTargetKind::Worker,
+                    target_ref: fixture.presences[0].kernel_id.clone(),
+                    state:
+                        crate::account_profile::ProviderAccountMaterializationState::Materialized,
+                    observed_at_ms: crate::session::unix_epoch_ms(),
+                    last_error: None,
+                },
+            )
+            .unwrap();
         let stale_binding = RemoteAgentBinding {
             worker_kernel_id: fixture.presences[0].kernel_id.clone(),
             worker_machine_id: fixture.presences[0].machine_id.clone(),
@@ -1111,9 +1117,15 @@ async fn stale_steer_binding_refresh_commits_dropped_inherited_service_tier_befo
     let refresh1 = DaemonApp::execute_remote_agent_binding_refresh(plan1)
         .await
         .unwrap();
-    assert_eq!(refresh1.worker_model.as_deref(), Some("worker-model"));
-    assert_eq!(refresh1.worker_effort.as_deref(), Some("high"));
-    assert_eq!(refresh1.worker_service_tier.as_deref(), Some("priority"));
+    assert_eq!(
+        refresh1.established.worker_model.as_deref(),
+        Some("worker-model")
+    );
+    assert_eq!(refresh1.established.worker_effort.as_deref(), Some("high"));
+    assert_eq!(
+        refresh1.established.worker_service_tier.as_deref(),
+        Some("priority")
+    );
     let (rebound1, committed1) = fixture
         .home
         .lock()
@@ -1149,10 +1161,13 @@ async fn stale_steer_binding_refresh_commits_dropped_inherited_service_tier_befo
     let refresh = DaemonApp::execute_remote_agent_binding_refresh(plan)
         .await
         .unwrap();
-    assert_eq!(refresh.worker_model.as_deref(), Some("worker-model"));
-    assert_eq!(refresh.worker_effort.as_deref(), Some("high"));
     assert_eq!(
-        refresh.worker_service_tier, None,
+        refresh.established.worker_model.as_deref(),
+        Some("worker-model")
+    );
+    assert_eq!(refresh.established.worker_effort.as_deref(), Some("high"));
+    assert_eq!(
+        refresh.established.worker_service_tier, None,
         "worker refresh drops an inherited tier that its refreshed catalog no longer offers"
     );
 
@@ -1172,7 +1187,7 @@ async fn stale_steer_binding_refresh_commits_dropped_inherited_service_tier_befo
     let mut lease_runtime = crate::app::RemoteLeaseRuntime::new(&mut worker);
     let prepared = lease_runtime
         .prepare_leased_agent_profile(
-            &refresh.remote_execution.leased_agent_id,
+            &refresh.established.remote_execution.leased_agent_id,
             expected_profile.provider,
             expected_profile.account_profile,
             expected_profile.model,

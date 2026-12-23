@@ -213,23 +213,20 @@ impl KernelRuntimeState {
                     None
                 };
                 let resolution = if let Some((target_daemon_id, context)) = remote_target {
-                    let response = self
-                        .with_app_side_effect(|app| {
-                            app.block_on_relay_future(
-                                crate::transport::relay_client::send_peer_request_via_temporary_connection(
-                                    app.config(),
-                                    ClientTarget {
-                                        daemon_id: Some(target_daemon_id.clone()),
-                                        daemon_alias: None,
-                                    },
-                                    RelayPeerRequest::ForwardNativeTurnInteraction {
-                                        context: context.clone(),
-                                        interaction: interaction.clone(),
-                                    },
-                                ),
-                            )
-                        })
-                        .await?;
+                    let response = Box::pin(
+                        crate::transport::relay_client::send_peer_request_via_temporary_connection(
+                            &self.owned.config_projection.snapshot(),
+                            ClientTarget {
+                                daemon_id: Some(target_daemon_id.clone()),
+                                daemon_alias: None,
+                            },
+                            RelayPeerRequest::ForwardNativeTurnInteraction {
+                                context: context.clone(),
+                                interaction: interaction.clone(),
+                            },
+                        ),
+                    )
+                    .await?;
                     match response {
                         RelayPeerResponse::NativeInteractionResolved { resolution } => resolution,
                         other => {

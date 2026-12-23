@@ -41,5 +41,6 @@ mod lease_hot_reload;
 mod lease_hot_reload_pending;
 #[cfg(unix)]
 mod lease_hot_reload_unclaimed;
+mod lease_without_app_lock;
 mod machine_rebind;
 mod skills_stale_lease;

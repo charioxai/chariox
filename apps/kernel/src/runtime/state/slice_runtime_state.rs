@@ -434,16 +434,8 @@ impl KernelRuntimeState {
                     ),
                 });
             }
-            let agent_id = manifest.agent_id.clone();
-            let worker = worker.clone();
             let rebound = self
-                .with_app_side_effect(move |app| {
-                    app.refresh_remote_agent_binding_to_worker_kernel_with_operation(
-                        &agent_id,
-                        &worker,
-                        Some(operation),
-                    )
-                })
+                .refresh_remote_agent_binding_on_slice(&manifest.agent_id, worker, operation)
                 .await?;
             self.append_agent_durable_event("agent.remote_binding_refreshed", &rebound, None)
                 .await?;
