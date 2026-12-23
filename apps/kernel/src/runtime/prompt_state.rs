@@ -2505,6 +2505,53 @@ impl PromptStateOwner {
         queue.insert(position.min(queue.len()), prompt);
     }
 
+    /// The person writes into the agent's running turn: `Ok` names that turn, `Err` a waiting message sent into it,
+    /// which counts only when it is the person's.
+    pub(crate) fn mark_person_joins_turn(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        turn_or_waiting: Result<&str, &str>,
+        at_ms: u64,
+    ) {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        let theirs = match turn_or_waiting {
+            Ok(turn) => state
+                .active_prompt
+                .as_ref()
+                .is_some_and(|active| active.id() == turn),
+            Err(waiting) => state
+                .queued_prompts
+                .iter()
+                .any(|queued| queued.id() == waiting && queued.is_the_persons_own()),
+        };
+        if let Some(active) = state.active_prompt.as_mut().filter(|_| theirs) {
+            active.mark_person_joined(at_ms);
+        }
+    }
+
+    pub(crate) fn mark_queued_prompt_edited_by_an_agent(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompt_id: &str,
+    ) {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(queued) = owner
+            .ensure_agent_state(session, agent_id)
+            .queued_prompts
+            .iter_mut()
+            .find(|queued| queued.id() == prompt_id)
+        {
+            queued.mark_sent_by_an_agent();
+        }
+    }
+
     pub(crate) fn set_queued_prompt_local_steer_submitted(
         &self,
         session: &RuntimeSession,

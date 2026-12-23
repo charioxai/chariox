@@ -36,6 +36,11 @@ impl AgentRuntimeCommandExecutor {
         }
     }
 
+    pub(super) fn sent_by_an_agent(mut self, from_an_agent: bool) -> Self {
+        self.prompt_commands = self.prompt_commands.sent_by_an_agent(from_an_agent);
+        self
+    }
+
     pub(super) fn with_external_authority(
         &self,
         grant_id: String,

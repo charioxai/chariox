@@ -645,19 +645,33 @@ impl CommandRouter {
                 )
             }
             LocalDaemonRequest::GetPersonInbox(_) => boxed_handler(|| async move {
-                crate::runtime::person_inbox::execute_person_inbox_request(
+                let mut response = crate::runtime::person_inbox::execute_person_inbox_request(
                     &self.runtime_state,
                     &command.caller,
-                )
+                )?;
+                if let LocalDaemonResponse::PersonInbox { cards, .. } = &mut response {
+                    self.runtime_state.redact_calls_in_inbox(
+                        self.runtime_state.call_texts_for(&command),
+                        cards.iter_mut(),
+                    );
+                }
+                Ok(response)
             }),
             LocalDaemonRequest::ListInboxCards(request) => boxed_handler(|| async move {
-                crate::runtime::person_inbox::listing::execute_list_inbox_cards(
+                let mut response = crate::runtime::person_inbox::listing::execute_list_inbox_cards(
                     &self.runtime_state,
                     request,
                     &command.caller,
                     self.local_daemon_id(),
                     self.kernel_gateway.own_name(),
-                )
+                )?;
+                if let LocalDaemonResponse::InboxCards { entries, .. } = &mut response {
+                    self.runtime_state.redact_calls_in_inbox(
+                        self.runtime_state.call_texts_for(&command),
+                        entries.iter_mut().map(|entry| &mut entry.card),
+                    );
+                }
+                Ok(response)
             }),
             LocalDaemonRequest::SyncPersonDoc(request) => {
                 boxed_handler(|| async move { self.sync_person_doc(&command, request) })

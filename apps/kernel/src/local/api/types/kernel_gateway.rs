@@ -20,8 +20,8 @@ pub struct OnBehalfOf {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub assistant: bool,
     /// Local 1075 (row 1936): the origin kernel vouches, from its own record, that the agent works on a message the
-    /// person wrote. Sent with call requests only, to a kernel that says it reads it; without it the phone gives an
-    /// agent of another kernel no words of a call.
+    /// person wrote. Sent with call and Inbox requests only, to a kernel that says it reads it; without it the
+    /// phone gives an agent of another kernel no words of a call.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub person_asked: bool,
 }

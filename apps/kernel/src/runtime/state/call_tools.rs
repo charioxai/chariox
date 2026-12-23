@@ -799,9 +799,9 @@ impl KernelRuntimeState {
             link: None,
             priority: Default::default(),
         };
-        if let Err(error) =
-            crate::runtime::person_inbox::notify_person(self, session, agent_id, &owner, notice)
-        {
+        if let Err(error) = crate::runtime::person_inbox::notify_person_of_call(
+            self, session, agent_id, &owner, notice,
+        ) {
             crate::logging::warn_with_fields(
                 "calls.notice",
                 "the call's summary notice was not stored",

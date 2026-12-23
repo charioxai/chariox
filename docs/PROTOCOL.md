@@ -3214,9 +3214,11 @@ Rules:
   `wifi | call_agent | accounts`. The card changes in place while it rings. `CallAgentState.unavailable` carries the
   same `remedy`, and while a call takes away the phone's internet the agent is `unavailable`, `hand_to_agent` is
   refused with `call_agent_unavailable`, and the person keeps the call.
-  Local 1075: an agent gets the words of a call only when the person's own message started its turn. Otherwise
+  Local 1075: an agent gets the words of a call only when the person's own message started its turn or
+  came into it. Otherwise
   `read` answers `call_text_not_asked` and `history` leaves the words out. While the phone is locked an agent's
-  `read` and `history` answer `call_text_locked`. A forwarded `Call` request says so in the optional
+  `read` and `history` answer `call_text_locked`. The same agent's `person_inbox` says that a call took place, without
+  the summary. A forwarded `Call` or Inbox request says that the person asked in the optional
   `on_behalf_of.person_asked`, sent only to a kernel that advertises `person_asked_v1`; absent means not asked.
   A withheld number, missing contact name or unavailable machine name is `null`.
   The title gives the caller's name, number or “Unknown caller”. A viewer on

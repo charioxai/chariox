@@ -267,6 +267,12 @@ pub(crate) struct DurablePromptPrivateState {
     /// and no longer rewrites the prompt from its occurrences.
     #[serde(default, skip_serializing_if = "is_false_bool")]
     queued_text_edited: bool,
+    /// An agent sent this through a kernel request, not the person from a client of theirs.
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    sent_by_an_agent: bool,
+    /// When the person last wrote into this turn while it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    person_joined_at_ms: Option<u64>,
     /// The goal this queued `/goal` prompt starts when its turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_goal: Option<PendingGoal>,
@@ -303,6 +309,8 @@ struct PromptPrivateMetadata {
     queued_notifications: Vec<QueuedNotification>,
     inbox_wakes: Vec<u64>,
     queued_text_edited: bool,
+    sent_by_an_agent: bool,
+    person_joined_at_ms: Option<u64>,
     pending_goal: Option<PendingGoal>,
 }
 
@@ -386,6 +394,8 @@ impl DurablePromptPrivateState {
             queued_notifications: metadata.queued_notifications,
             inbox_wakes: metadata.inbox_wakes,
             queued_text_edited: metadata.queued_text_edited,
+            sent_by_an_agent: metadata.sent_by_an_agent,
+            person_joined_at_ms: metadata.person_joined_at_ms,
             pending_goal: metadata.pending_goal,
         })
     }
@@ -617,6 +627,8 @@ impl PromptQueueItem {
                     && metadata.recovery_operation_id.is_none()
                     && metadata.source_client_id.is_none()
                     && metadata.source_user_id.is_none()
+                    && !metadata.sent_by_an_agent
+                    && metadata.person_joined_at_ms.is_none()
                 {
                     self.private_metadata = None;
                 }
@@ -1321,6 +1333,8 @@ impl PromptQueueItem {
             && private.remote_steer_uncertainty.is_none()
             && !private.local_steer_submitted
             && !private.question_wait_stopped
+            && !private.sent_by_an_agent
+            && private.person_joined_at_ms.is_none()
             && private.pending_goal.is_none()
         {
             self.private_metadata = None;
@@ -1357,6 +1371,8 @@ impl PromptQueueItem {
             queued_notifications: private.queued_notifications.clone(),
             inbox_wakes: private.inbox_wakes.clone(),
             queued_text_edited: private.queued_text_edited,
+            sent_by_an_agent: private.sent_by_an_agent,
+            person_joined_at_ms: private.person_joined_at_ms,
             pending_goal: private.pending_goal.clone(),
         }));
         self.restore_remote_steer_outcome_uncertainty(private.remote_steer_uncertainty.clone());
@@ -1380,12 +1396,39 @@ impl PromptQueueItem {
     }
 
     /// The person wrote this message themselves. `PromptOrigin::Chariox` alone does not say so: a turn that another
-    /// agent's message or an outside event began, a spawning agent's first prompt and a workflow's step carry it too.
+    /// agent's message or an outside event began, a spawning agent's first prompt, a workflow's step and a prompt an
+    /// agent sent through a kernel request carry it too.
     pub(crate) fn is_the_persons_own(&self) -> bool {
+        let private = self.private_metadata.as_deref();
         self.prompt_origin == PromptOrigin::Chariox
             && self.prompt_author.is_none()
             && self.workflow_run_id.is_none()
             && !super::is_internal_prompt_echo_id(&self.id)
+            && !private.is_some_and(|metadata| metadata.sent_by_an_agent)
+            && !self.source_client_id().is_some_and(|client| {
+                client.starts_with("agent:") || client.starts_with("metaagent:")
+            })
+    }
+
+    /// When the person last spoke in the turn this prompt began: with the prompt itself, or into the running turn.
+    pub(crate) fn person_asked_at_ms(&self) -> Option<u64> {
+        let joined = self
+            .private_metadata
+            .as_deref()
+            .and_then(|metadata| metadata.person_joined_at_ms);
+        joined.max(self.is_the_persons_own().then_some(self.created_at_ms))
+    }
+
+    pub(crate) fn mark_sent_by_an_agent(&mut self) {
+        self.private_metadata
+            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
+            .sent_by_an_agent = true;
+    }
+
+    pub(crate) fn mark_person_joined(&mut self, at_ms: u64) {
+        self.private_metadata
+            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
+            .person_joined_at_ms = Some(at_ms);
     }
 
     pub fn is_external(&self) -> bool {
@@ -1531,6 +1574,15 @@ mod tests {
                 prompt("prompt-2").with_prompt_author("lead"),
             ),
             (
+                "a text message that came in",
+                prompt("prompt-7").with_prompt_author("Messages"),
+            ),
+            ("an agent's kernel request", {
+                let mut sent = prompt("prompt-8");
+                sent.mark_sent_by_an_agent();
+                sent
+            }),
+            (
                 "a workflow's step",
                 prompt("prompt-3").with_workflow_context("run", "node"),
             ),
@@ -1548,6 +1600,24 @@ mod tests {
             ),
         ] {
             assert!(!other.is_the_persons_own(), "{what}");
+            assert_eq!(other.person_asked_at_ms(), None, "{what}");
+            // The person writes into that turn while it runs: from then on they asked. A restart keeps both facts.
+            let mut joined = other.clone();
+            joined.mark_person_joined(77);
+            assert_eq!(joined.person_asked_at_ms(), Some(77), "{what}");
+            for kept in [&other, &joined] {
+                let Some(private) = DurablePromptPrivateState::from_prompt("room", kept) else {
+                    continue;
+                };
+                let mut restored = kept.clone();
+                restored.private_metadata = None;
+                restored.restore_durable_private_state(&private);
+                assert_eq!(
+                    restored.person_asked_at_ms(),
+                    kept.person_asked_at_ms(),
+                    "{what}"
+                );
+            }
         }
     }
 

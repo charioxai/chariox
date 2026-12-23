@@ -3,7 +3,7 @@
 //! Row 1936: who gets the words of a call. The person's own clients do. An agent does only in a turn that the
 //! person's own message began, and no agent does while this phone is locked, from whichever machine it asks.
 use super::*;
-use crate::local::{CallCommand, CallResult};
+use crate::local::{CallCommand, CallResult, PersonInboxCard, PersonInboxCardBody};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallTexts {
@@ -46,8 +46,9 @@ impl CallTexts {
 }
 
 impl KernelRuntimeState {
-    /// When the person sent the message this agent works on now. `None`: the turn began with another agent's
-    /// message, an event, a schedule, a workflow or one of the kernel's own follow-ups.
+    /// When the person last wrote to this agent in the turn it works on now: the message that began it, or one sent
+    /// into it. `None`: another agent's message, an event, a schedule, a text message, a workflow or one of the
+    /// kernel's own follow-ups began the turn, and the person has not joined it.
     pub(crate) fn person_asked_at(
         &self,
         session: &crate::session::RuntimeSession,
@@ -56,8 +57,33 @@ impl KernelRuntimeState {
         self.owned
             .prompt_state_owner
             .active_prompt_for_agent(session, agent_id)
-            .filter(crate::session::PromptQueueItem::is_the_persons_own)
-            .map(|prompt| prompt.created_at_ms())
+            .and_then(|prompt| prompt.person_asked_at_ms())
+    }
+
+    /// The person writes into the agent's running turn: `Ok` names that turn, `Err` a waiting message sent into it,
+    /// which counts only when it is the person's.
+    pub(crate) fn note_the_person_joins(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        turn_or_waiting: Result<&str, &str>,
+    ) {
+        if let Ok(session) = self.owned.session_store.get_session(session_id) {
+            self.owned.prompt_state_owner.mark_person_joins_turn(
+                &session,
+                agent_id,
+                turn_or_waiting,
+                crate::session::unix_epoch_ms(),
+            );
+        }
+    }
+
+    pub(crate) fn note_an_agent_edits(&self, session_id: &str, agent_id: &str, prompt_id: &str) {
+        if let Ok(session) = self.owned.session_store.get_session(session_id) {
+            self.owned
+                .prompt_state_owner
+                .mark_queued_prompt_edited_by_an_agent(&session, agent_id, prompt_id);
+        }
     }
 
     /// The same for a reach caller: what a forwarded request's `OnBehalfOf.person_asked` vouches for.
@@ -69,6 +95,45 @@ impl KernelRuntimeState {
                 self.person_asked_at(&session, &reach.agent_id)
             })
             .is_some()
+    }
+
+    /// The Inbox for an agent the person did not ask, or while the phone is locked: it says that a call took place,
+    /// not what was said on it. All that the call agent writes there is about its calls.
+    pub(crate) fn redact_calls_in_inbox<'a>(
+        &self,
+        texts: CallTexts,
+        cards: impl Iterator<Item = &'a mut PersonInboxCard>,
+    ) {
+        if texts == CallTexts::Open {
+            return;
+        }
+        let call_agent = self.owned.calls.call_agent_ref();
+        for card in cards {
+            let about_a_call = card
+                .card_id
+                .starts_with(crate::runtime::person_inbox::CALL_SUMMARY_NOTICE_PREFIX);
+            match &mut card.body {
+                PersonInboxCardBody::Notice(notice) => {
+                    let by_the_call_agent = call_agent.as_ref().is_some_and(|agent| {
+                        agent.agent_id == notice.agent_id && agent.session_id == card.session_id
+                    });
+                    if !about_a_call && !by_the_call_agent {
+                        continue;
+                    }
+                    // The kernel's own title says with whom and how long; the call agent's own is its words.
+                    if !about_a_call || texts == CallTexts::Locked {
+                        notice.title = "The phone's call agent left a notice about a call.".into();
+                    }
+                    notice.body = None;
+                    notice.link = None;
+                }
+                PersonInboxCardBody::NeedsYou { interaction } => {
+                    if interaction.card_type() == super::call_tools::HAND_OVER_CARD_TYPE {
+                        **interaction = (**interaction).clone().with_message(String::new());
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn call_texts_for(

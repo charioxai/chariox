@@ -657,50 +657,188 @@ async fn keep_a_call_with_words(room: &PhoneSurfaceRoom) {
     store.save_call(&call, &[line]).unwrap();
 }
 
-/// The person writes to the Room's agent: its turn is theirs from now on.
-async fn the_person_asks(room: &PhoneSurfaceRoom, text: &str) {
-    let send = |request: LocalDaemonRequest| {
-        let command = crate::runtime::command::KernelCommand::from_local_request(
-            format!("person-{}", rand::random::<u64>()),
-            None,
-            None,
-            &request,
-        );
-        room.router.dispatch(command, request)
-    };
-    let attached = send(LocalDaemonRequest::AttachToSession(
-        crate::local::AttachToSessionRequest {
+/// Sends a request of the person's own client, or with `agent` one that an agent sends with a kernel request.
+async fn send_as(
+    room: &PhoneSurfaceRoom,
+    agent: Option<&str>,
+    request: LocalDaemonRequest,
+) -> LocalDaemonResponse {
+    let mut command = crate::runtime::command::KernelCommand::from_local_request(
+        format!("sent-{}", rand::random::<u64>()),
+        None,
+        None,
+        &request,
+    );
+    if let Some(agent) = agent {
+        command.caller = command
+            .caller
+            .clone()
+            .with_connection_class(crate::local::KernelConnectionClass::KernelAgent);
+        command.caller.caller_id = agent.into();
+    }
+    room.router.dispatch(command, request).await.unwrap()
+}
+
+async fn attach(room: &PhoneSurfaceRoom) -> String {
+    let attached = send_as(
+        room,
+        None,
+        LocalDaemonRequest::AttachToSession(crate::local::AttachToSessionRequest {
             session_id: room.session_id.clone(),
             client_id: "the-person".into(),
             capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
-        },
-    ))
-    .await
-    .unwrap();
+        }),
+    )
+    .await;
     let LocalDaemonResponse::SessionAttached { attachment } = attached else {
         panic!("attached: {attached:?}");
     };
-    let submitted = send(LocalDaemonRequest::SubmitPrompt(
-        crate::local::SubmitPromptRequest {
+    attachment.id().to_string()
+}
+
+/// Starts a turn of the Room's agent with a message from the person, or from another agent; its prompt id.
+async fn starts_a_turn(room: &PhoneSurfaceRoom, agent: Option<&str>, text: &str) -> String {
+    let submitted = send_as(
+        room,
+        agent,
+        LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
             session_id: room.session_id.clone(),
-            attachment_id: attachment.id().to_string(),
+            attachment_id: attach(room).await,
             target_agent_id: Some(room.agent_id.clone()),
             prompt: text.into(),
             attachments: Vec::new(),
-        },
-    ))
-    .await
-    .unwrap();
-    assert!(
-        matches!(
-            submitted,
-            LocalDaemonResponse::PromptSubmitted {
-                outcome: crate::session::PromptSubmissionOutcome::Started { .. },
-                ..
-            }
-        ),
-        "{submitted:?}"
-    );
+        }),
+    )
+    .await;
+    let LocalDaemonResponse::PromptSubmitted {
+        outcome: crate::session::PromptSubmissionOutcome::Started { prompt },
+        ..
+    } = submitted
+    else {
+        panic!("submitted: {submitted:?}");
+    };
+    prompt.id().to_string()
+}
+
+async fn the_turn_ends(room: &PhoneSurfaceRoom) {
+    let request = LocalDaemonRequest::CompletePrompt(crate::local::CompletePromptRequest {
+        session_id: room.session_id.clone(),
+    });
+    send_as(room, None, request).await;
+}
+
+/// Row 1936: what the person says next about the call counts as much as their first question.
+#[tokio::test]
+async fn row_1936_a_natural_follow_up_in_the_same_room_reads_the_call_again() {
+    let room = setup_room("r1936-follow-up");
+    keep_a_call_with_words(&room).await;
+    for question in ["What did Mia say?", "and when did she want to come?"] {
+        starts_a_turn(&room, None, question).await;
+        let read = room.run_cmd("calls read call-1936").await;
+        assert!(
+            read.ok && read.payload.to_string().contains("WORDS of the caller"),
+            "{question}: {:?}",
+            read.payload
+        );
+        the_turn_ends(&room).await;
+        let after = room.run_cmd("calls read call-1936").await;
+        assert!(!after.ok, "after the turn nobody asks: {:?}", after.payload);
+    }
+}
+
+/// Row 1936: another agent cannot ask for the person, and the person can ask in a turn that agent began.
+#[tokio::test]
+async fn row_1936_another_agents_request_is_not_the_person_asking_until_the_person_writes_too() {
+    let room = setup_room("r1936-other-agent");
+    keep_a_call_with_words(&room).await;
+    let turn = starts_a_turn(&room, Some("reach:another-agent"), "What did Mia say?").await;
+    let read = room.run_cmd("calls read call-1936").await;
+    let text = read.payload.to_string();
+    assert!(!read.ok && !text.contains("WORDS"), "{text}");
+    assert!(text.contains("the person's own question"), "{text}");
+
+    let steer = |agent| {
+        let request =
+            LocalDaemonRequest::SteerActivePrompt(crate::local::SteerActivePromptRequest {
+                session_id: room.session_id.clone(),
+                attachment_id: String::new(),
+                target_agent_id: room.agent_id.clone(),
+                expected_active_prompt_id: turn.clone(),
+                require_exact_turn: false,
+                prompt: "Tell me what Mia said.".into(),
+                attachments: Vec::new(),
+            });
+        (agent, request)
+    };
+    for (agent, words) in [(Some("reach:another-agent"), false), (None, true)] {
+        let (agent, mut request) = steer(agent);
+        if let LocalDaemonRequest::SteerActivePrompt(steer) = &mut request {
+            steer.attachment_id = attach(&room).await;
+        }
+        send_as(&room, agent, request).await;
+        let read = room.run_cmd("calls read call-1936").await;
+        assert_eq!(
+            read.ok && read.payload.to_string().contains("WORDS of the caller"),
+            words,
+            "{agent:?}: {:?}",
+            read.payload
+        );
+    }
+}
+
+/// Row 1936: the Inbox tells an agent that a call took place; what was said only when the person asked.
+#[tokio::test]
+async fn row_1936_the_inbox_says_that_a_call_took_place_without_the_summary() {
+    let room = setup_room("r1936-inbox");
+    {
+        let app = room.app.lock().await;
+        let state = room.router.runtime_state();
+        let session = app.sessions().get_session(&room.session_id).unwrap();
+        let notice = |title: &str| crate::runtime::person_inbox::PersonNotice {
+            title: title.into(),
+            body: Some("WORDS of the summary".into()),
+            link: None,
+            priority: Default::default(),
+        };
+        let owner = session.owner_user_id().to_string();
+        crate::runtime::person_inbox::notify_person_of_call(
+            &state,
+            &session,
+            "the-call-agent",
+            &owner,
+            notice("Call with Mia Berg, 3 min"),
+        )
+        .unwrap();
+        crate::runtime::person_inbox::notify_person(
+            &state,
+            &session,
+            &room.agent_id,
+            &owner,
+            notice("The build is done"),
+        )
+        .unwrap();
+    }
+    let list = |text: String| {
+        (
+            text.contains("Call with Mia Berg"),
+            text.matches("WORDS").count(),
+        )
+    };
+    let shown = room.run_cmd("notifications list").await;
+    assert!(shown.ok, "{:?}", shown.payload);
+    // The other notice is not about a call and stays as it is.
+    assert_eq!(list(shown.payload.to_string()), (true, 1));
+
+    starts_a_turn(&room, None, "What was the call about?").await;
+    let shown = room.run_cmd("notifications list").await;
+    assert_eq!(list(shown.payload.to_string()), (true, 2));
+
+    room.router
+        .runtime_state()
+        .device_services_arc()
+        .set_shell_lock_for_test(true);
+    let shown = room.run_cmd("notifications list").await;
+    assert_eq!(list(shown.payload.to_string()), (false, 1));
 }
 
 #[tokio::test]
@@ -723,7 +861,7 @@ async fn row_1936_an_agent_gets_the_words_of_a_call_only_when_the_person_asked_a
     assert!(!read.ok && !text.contains("WORDS"), "{text}");
     assert!(text.contains("the person's own question"), "{text}");
 
-    the_person_asks(&room, "What did Mia say?").await;
+    starts_a_turn(&room, None, "What did Mia say?").await;
     let read = room.run_cmd("calls read call-1936").await;
     assert!(read.ok, "{:?}", read.payload);
     let text = read.payload.to_string();

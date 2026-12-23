@@ -12,6 +12,8 @@ use crate::session::{PromptCompletion, PromptQueueItem};
 pub(crate) struct AgentPromptCommandService {
     state: KernelRuntimeState,
     external_authority: Option<(String, crate::local::LocalDaemonRequest)>,
+    /// The commands come from an agent: their words are not the person's (row 1936).
+    from_an_agent: bool,
     provider_runtime_lanes: ProviderRunOperationLanes,
 }
 
@@ -57,8 +59,14 @@ impl AgentPromptCommandService {
         Self {
             state,
             external_authority: None,
+            from_an_agent: false,
             provider_runtime_lanes,
         }
+    }
+
+    pub(crate) fn sent_by_an_agent(mut self, from_an_agent: bool) -> Self {
+        self.from_an_agent = from_an_agent;
+        self
     }
 
     pub(crate) fn with_external_authority(
@@ -88,8 +96,11 @@ impl AgentPromptCommandService {
 
     pub(crate) async fn submit_prepared_prompt(
         &self,
-        prepared: KernelPreparedPromptSubmission,
+        mut prepared: KernelPreparedPromptSubmission,
     ) -> Result<KernelPromptSubmission, DaemonError> {
+        if self.from_an_agent {
+            prepared.prompt.mark_sent_by_an_agent();
+        }
         let session_id = prepared.session_id.clone();
         let target_agent_id = prepared.prompt.target_agent_id().to_string();
         let prompt_id = prepared.prompt.id().to_string();
@@ -178,6 +189,8 @@ impl AgentPromptCommandService {
         prompt_id: &str,
     ) -> Result<KernelQueuedPromptSteer, DaemonError> {
         self.state
+            .note_the_person_joins(session_id, target_agent_id, Err(prompt_id));
+        self.state
             .steer_queued_prompt_with_external_authority(
                 session_id,
                 target_agent_id,
@@ -192,6 +205,14 @@ impl AgentPromptCommandService {
         &self,
         request: &crate::local::SteerActivePromptRequest,
     ) -> Result<Option<(String, PromptQueueItem)>, DaemonError> {
+        // Before the delivery: the agent may act on the words before the provider confirms them.
+        if !self.from_an_agent {
+            self.state.note_the_person_joins(
+                &request.session_id,
+                &request.target_agent_id,
+                Ok(&request.expected_active_prompt_id),
+            );
+        }
         self.state
             .with_external_command_authority(self.request_authority())
             .steer_active_prompt(request)
@@ -218,6 +239,11 @@ impl AgentPromptCommandService {
         prompt_id: &str,
         prompt: &str,
     ) -> Result<KernelQueuedPromptUpdate, DaemonError> {
+        // Before the edit: the agent's words must not start a turn as the person's in between.
+        if self.from_an_agent {
+            self.state
+                .note_an_agent_edits(session_id, target_agent_id, prompt_id);
+        }
         self.state
             .update_queued_prompt(
                 session_id,

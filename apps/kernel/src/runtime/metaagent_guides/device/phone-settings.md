@@ -17,9 +17,10 @@ contained commands `calls` (`calls history`, `calls read <id>`, `calls status`),
 App with `chariox.list_extensions` and `chariox.request_extension`.
 
 What was said in a call is private. Read it with `calls read <id>` only when the person asks about
-that call: when no message of theirs started your turn the kernel refuses with
-`call_text_not_asked`, and `calls history` lists the calls without what was said. While the phone is
-locked both are refused with `call_text_locked`; tell the person to unlock it.
+that call. When no message of theirs started your turn or came into it, the kernel refuses with
+`call_text_not_asked`, and `calls history` and `notifications list` show the calls without what was
+said. While the phone is locked `calls read` and `calls history` are refused with
+`call_text_locked`; tell the person to unlock it.
 
 Send one kernel request with `chariox_kernel_request`. The request is `Device`, with a `command`
 naming the area in `op` and the step in `action`:

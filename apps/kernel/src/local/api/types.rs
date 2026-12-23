@@ -930,6 +930,6 @@ pub use workspace::*;
 /// helps: optional `CallCard.agent_unavailable` and `CallAgentState::Unavailable.remedy` (`CallAgentRemedy`).
 /// `HandToAgent` and an agent's `Answer` are refused while the call takes away the phone's internet.
 /// Local 1075 (row 1936, relay peer unchanged): an agent gets the words of a call only when the person asked for them,
-/// and none while the phone is locked. Optional `OnBehalfOf.person_asked`, sent only with a `Call` request to a kernel
-/// that advertises `person_asked_v1`; refusals `call_text_locked` and `call_text_not_asked`.
+/// and none while the phone is locked. Optional `OnBehalfOf.person_asked`, sent only with a `Call` or Inbox request
+/// to a kernel that advertises `person_asked_v1`; refusals `call_text_locked` and `call_text_not_asked`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1075;

@@ -65,6 +65,7 @@ pub(super) struct AgentCommandEnvelope {
     pub(super) command_type: String,
     pub(super) telemetry: LaneCommandTrace,
     pub(super) external_grant_id: Option<String>,
+    pub(super) from_an_agent: bool,
     /// MP-08/MP-11: keep the submitting turn, including a missing binding.
     pub(super) sudo_binding: Option<(String, String)>,
     pub(super) command: AgentCommand,
@@ -126,6 +127,7 @@ impl AgentRuntime {
             command_type: telemetry.command_type().to_string(),
             telemetry: telemetry.clone(),
             external_grant_id,
+            from_an_agent: kernel_command.is_from_an_agent(),
             sudo_binding,
             command,
             start_gate,
@@ -302,7 +304,10 @@ async fn run_agent_command(
                         ),
                         None => executor.clone(),
                     };
-                    executor.execute(envelope.command).await
+                    executor
+                        .sent_by_an_agent(envelope.from_an_agent)
+                        .execute(envelope.command)
+                        .await
                 }
             }
         })
