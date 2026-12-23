@@ -864,6 +864,67 @@ async fn sudo_cannot_pair_invite_or_read_or_replace_relay_identity() {
 }
 
 #[tokio::test]
+async fn row_456_an_external_agent_never_changes_the_cloud_identity() {
+    use crate::runtime::kernel_access::Refusal;
+    let f = fixture();
+    let external = f.state.insert_access_grant_for_test(&f.request.session_id);
+    let reach = f.state.reach_caller_for_run(f.run.id()).unwrap();
+    let from = |grant_id: &str| crate::local::OnBehalfOf {
+        origin_kernel: "origin-kernel".into(),
+        origin_name: None,
+        grant_id: grant_id.into(),
+        harness: "fixture".into(),
+        assistant: false,
+    };
+    for value in [
+        serde_json::json!({"StartCloudRelayLogin":{"api_url":"https://fixture.invalid"}}),
+        serde_json::json!({"PollCloudRelayLogin":{"api_url":"https://fixture.invalid","device_code":"fixture"}}),
+        serde_json::json!({"LogoutCloudRelay":{}}),
+        serde_json::json!({"ConnectCloudRelay":null}),
+    ] {
+        let request: LocalDaemonRequest = serde_json::from_value(value.clone()).unwrap();
+        for (path, verdict) in [
+            (
+                "local socket",
+                f.state.authorize_external_request(&external, &request),
+            ),
+            (
+                "gateway origin",
+                f.state.authorize_gateway_request(&external, &request),
+            ),
+            (
+                "gateway target",
+                f.state
+                    .authorize_on_behalf_of_request(&from(&external), &request),
+            ),
+        ] {
+            let error = verdict.expect_err("an external agent must be refused");
+            assert_eq!(Refusal::of(&error), Refusal::HumanOnly, "{path}: {value}");
+        }
+        for (path, verdict) in [
+            (
+                "local socket",
+                f.state.authorize_external_request(&reach.id, &request),
+            ),
+            (
+                "gateway origin",
+                f.state.authorize_gateway_request(&reach.id, &request),
+            ),
+            (
+                "gateway target",
+                f.state
+                    .authorize_on_behalf_of_request(&from(&reach.id), &request),
+            ),
+        ] {
+            assert!(
+                verdict.is_ok(),
+                "{path}: the owner's agent is refused {value}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn row_456_owners_agent_signs_in_out_deletes_room_and_unlinks_kernel_via_tool_and_cli() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

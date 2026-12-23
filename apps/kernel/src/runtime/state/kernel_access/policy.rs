@@ -52,7 +52,7 @@ impl KernelRuntimeState {
             return Err(Refusal::HumanOnly.error());
         }
         let owner = self.grant_owner(grant_id)?;
-        if restricted_request(request) || is_messages_rule_write(request) {
+        if grant_restricted_request(grant_id, request) || is_messages_rule_write(request) {
             self.audit_human_only_denial(grant_id, &owner);
             return Err(Refusal::HumanOnly.error());
         }
@@ -107,7 +107,7 @@ impl KernelRuntimeState {
         } else {
             self.grant_owner(grant_id)?
         };
-        if restricted_request(request) {
+        if grant_restricted_request(grant_id, request) {
             self.audit_human_only_denial(grant_id, &owner);
             return Err(Refusal::HumanOnly.error());
         }
@@ -288,7 +288,10 @@ impl KernelRuntimeState {
                 super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded
             );
         let subject = format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id);
-        if carries_passkey(request) || restricted_request(request) || kept_from_agents {
+        if carries_passkey(request)
+            || grant_restricted_request(&on_behalf_of.grant_id, request)
+            || kept_from_agents
+        {
             self.audit_human_only_denial(&subject, &on_behalf_of.harness);
             return Err(Refusal::HumanOnly.error());
         }
@@ -516,13 +519,30 @@ pub(crate) fn is_agent_messages_write(request: &LocalDaemonRequest) -> bool {
     )
 }
 
-/// Request shapes a grant holder or agent never sends, locally or through the gateway:
-/// Vault unlock/secrets, passkeys, external-agent admission, pairing/relay-token issuance,
-/// and spend/protected configuration. Cloud device sign-in/out (`StartCloudRelayLogin`,
-/// `PollCloudRelayLogin`, `LogoutCloudRelay`, `ConnectCloudRelay`), Room deletion, and kernel
-/// removal are open to the owner's agents (row #456); Cloud approval stays in the person's
-/// browser session. It reads no state, so the origin, target, reach, and sudo paths share this
-/// single rule.
+/// `restricted_request` for the caller behind `grant_id`. Signing the device in to or out of Cloud
+/// is open to the owner's own agents (`reach:`, `sudo:`) only: an accepted external agent works on
+/// the kernel, it does not change whose account the kernel belongs to.
+fn grant_restricted_request(grant_id: &str, request: &LocalDaemonRequest) -> bool {
+    let owners_agent =
+        grant_id.starts_with(super::reach::REACH_PREFIX) || grant_id.starts_with("sudo:");
+    restricted_request(request) || (!owners_agent && changes_cloud_identity(request))
+}
+
+fn changes_cloud_identity(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::StartCloudRelayLogin(_)
+            | LocalDaemonRequest::PollCloudRelayLogin(_)
+            | LocalDaemonRequest::LogoutCloudRelay(_)
+            | LocalDaemonRequest::ConnectCloudRelay(_)
+    )
+}
+
+/// Request shapes no grant holder or agent sends, locally or through the gateway: Vault
+/// unlock/secrets, passkeys, external-agent admission, pairing/relay-token issuance, and
+/// spend/protected configuration. Signing the device in to or out of Cloud is refused to external
+/// agents on top of this (`grant_restricted_request`); approving a sign-in stays in the person's
+/// browser session. It reads no state, so the origin, target, reach, and sudo paths share it.
 pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
     carries_passkey(request)
         || matches!(

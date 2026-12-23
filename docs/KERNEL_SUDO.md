@@ -102,7 +102,8 @@ Sudo never answers arbitrary interactions: `RespondToInteraction` is refused to
 `chariox.meta.resolve_runtime_interaction` tool is removed. Covered provider tool permission gates consume task consent before registering
 an interaction. Owners answer approvals in their terminal. Sudo also cannot mint access or sudo, answer
 credential-entry prompts, export secret values, change the passkey or
-configure kernel access, pairing, relay or Cloud identity.
+configure kernel access, pairing or relay identity. Like any agent of the owner, it can
+sign the device in to or out of Cloud.
 
 `chariox access list` prints a JSON object with `grants` and `sudo_turns`
 arrays (each sudo entry is a window). `kernel_access.sudo` records requested,

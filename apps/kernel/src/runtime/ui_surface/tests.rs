@@ -188,7 +188,52 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
             "{} stays the person's",
             action.name
         );
+        // Not declared for agents: each needs its own decision before it enters the catalogue.
+        assert!(
+            ![
+                "card.",
+                "sign_out",
+                "interaction.answer",
+                "room.extensions",
+                "room.invite",
+                "room.sudo",
+                "room.archive",
+                "room.restore",
+                "room.agent_delete",
+                "agent.undo_delete",
+                "agent.setting",
+                "agent.usage_limit",
+                "room.remote_jobs",
+                "skills.review",
+                "skills.manage",
+                "kernel.copy",
+                "kernel.restart",
+                "settings.restart_browser",
+                "environment.proposal",
+                "environment.entry",
+                "machine.action",
+                "machine.process",
+                "notifications.start_machine",
+            ]
+            .iter()
+            .any(|prefix| action.name.starts_with(prefix)),
+            "{} is not open to agents",
+            action.name
+        );
     }
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| name.starts_with("account."))
+            .copied()
+            .collect::<Vec<_>>(),
+        [
+            "account.cancel_sign_in",
+            "account.sign_in",
+            "account.sign_out"
+        ],
+        "only Cloud sign-in and sign-out are open"
+    );
     for stays_person_only in [
         "vault.unlock",
         "vault.reveal",
