@@ -12,8 +12,8 @@ import { MachinesWindow } from "./machines-window.js"
 
 const thisDevice = "k1" as KernelId
 const webOlder = {
-  reason: "The web is older than this device",
-  next_step: "Update the web; it then connects by itself",
+  reason: "The web is too old",
+  next_step: "Update the web to connect",
   since_ms: 1,
   next_retry_at_ms: 2,
 }
@@ -53,7 +53,7 @@ async function machines(device: KernelId | null, refused: () => typeof webOlder 
 test("row 1700: Machines on the device says that the web is older and what to do, until the web is updated", async () => {
   let refused: typeof webOlder | undefined = webOlder
   const view = await machines(thisDevice, () => refused)
-  assert.equal(view.words(), "This device has no remote connection. The web is older than this device. Update the web; it then connects by itself.")
+  assert.equal(view.words(), "This device has no remote connection. The web is too old. Update the web to connect.")
   assert.deepEqual(view.asked, [[thisDevice, { RelayStatus: null }]])
   refused = undefined
   await view.draw(false)

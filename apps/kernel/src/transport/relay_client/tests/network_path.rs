@@ -710,16 +710,16 @@ async fn a_web_older_than_the_kernel_is_told_to_the_person_until_it_is_updated()
     );
     assert_eq!(registrations.load(Ordering::SeqCst), 0);
     let (refusal, _) = refusal_and_wait(&state, &relay_url).await;
-    assert_eq!(refusal.reason, "The web is older than this device");
+    assert_eq!(refusal.reason, "The web is too old");
     assert_eq!(
         refusal.next_step,
-        "Update the web; it then connects by itself"
+        "Update the web to connect"
     );
     assert_eq!(
         device_notices(&router),
         [(
             "No remote connection".to_string(),
-            "The web is older than this device. Update the web; it then connects by itself."
+            "The web is too old. Update the web to connect."
                 .to_string(),
         )],
         "one notice, however often the kernel asked"

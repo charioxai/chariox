@@ -39,8 +39,8 @@ const KERNEL_CONNECTION_INVENTORY_REFRESH_TIMEOUT: Duration = Duration::from_sec
 
 /// Why a kernel newer than the web has no relay connection, and what ends it: the older web
 /// issues relay tokens without the relay's address.
-pub(crate) const WEB_OLDER_REASON: &str = "The web is older than this device";
-pub(crate) const WEB_OLDER_NEXT_STEP: &str = "Update the web; it then connects by itself";
+pub(crate) const WEB_OLDER_REASON: &str = "The web is too old";
+pub(crate) const WEB_OLDER_NEXT_STEP: &str = "Update the web to connect";
 
 /// Use only the fresh response from the enrolled account service. A cached grant
 /// or an incoming peer message must never redirect this machine. The destination
