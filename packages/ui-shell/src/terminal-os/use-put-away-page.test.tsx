@@ -17,6 +17,7 @@ test("a phone keeps the page of the window put away last for a minute, and only 
   }
   const host = document.createElement("div"), root = createRoot(host)
   const show = (shown: string | null, playing?: string) => act(async () => root.render(<>{["a", "b", "never"].map(id => <Page key={id} id={id} putAway={id !== shown} plays={id === playing} />)}</>))
+  const painted = () => wait(120) // no frames here: the latest moment counts
   const wait = (ms: number) => act(async () => { t.mock.timers.tick(ms) })
   try {
     await show("a")
@@ -26,8 +27,15 @@ test("a phone keeps the page of the window put away last for a minute, and only 
     await wait(1_000)
     assert.equal(gone.a, true)
     await show("a")
-    assert.equal(gone.a, false)
+    assert.equal(gone.a, true, "the window comes in first: a page is long work")
+    await show(null)
+    await wait(60_000)
+    assert.equal(gone.a, true, "a window put away before its page was built builds none")
+    await show("a")
+    await painted()
+    assert.equal(gone.a, false, "its page follows as soon as the window is on the screen")
     await show("b")
+    await painted()
     assert.deepEqual([gone.a, gone.b], [false, false])
     await show(null)
     assert.deepEqual([gone.a, gone.b], [true, false], "the page put away last takes the one place")
@@ -35,6 +43,7 @@ test("a phone keeps the page of the window put away last for a minute, and only 
     await show(null, "b")
     assert.equal(gone.b, true, "a playing page stops with its window")
     await show("a")
+    await painted()
     await show(null)
     assert.equal(gone.a, false)
     await show(null, "a")
@@ -43,6 +52,7 @@ test("a phone keeps the page of the window put away last for a minute, and only 
     await wait(1_000)
     assert.equal(gone.a, true, "and nothing builds the page again behind the Desk")
     await show("a")
+    await painted()
     assert.equal(gone.a, false)
   } finally {
     await act(async () => { root.unmount() })

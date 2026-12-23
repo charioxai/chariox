@@ -25,7 +25,6 @@ const PhoneWindowSwitcherActiveEffects = memo(function PhoneWindowSwitcherActive
   readonly swallowed: RefObject<boolean>
 }) {
   usePhoneScreenBack(dismiss)
-  useWindowPreviews(track, desk, { defer: true })
   useLayoutEffect(() => {
     const shell = surface.current?.closest<HTMLElement>(".shell")
     if (!shell) return
@@ -57,14 +56,25 @@ const PhoneWindowSwitcherActiveEffects = memo(function PhoneWindowSwitcherActive
   return null
 })
 
+const PhoneWindowSwitcherPreviews = memo(function PhoneWindowSwitcherPreviews({ track, desk, still }: { readonly track: RefObject<HTMLDivElement | null>; readonly desk: Desk; readonly still: RefObject<boolean> }) {
+  useWindowPreviews(track, desk, { defer: true, still })
+  return null
+})
+
 export type PhoneWindowSwitcherProps = {
   desk: Desk; name: string; onDesk: () => void; onChoose: (id: string, tab: string) => void; closeWindow: (id: string) => void
   dismiss: () => void; start: () => void; totals: PersonAgentTotals; status: (tab: WindowTab) => string | undefined; prewarm?: boolean
+  /** A window was chosen: the list lets everything go at once but is taken away later, when that holds no movement up. */
+  leaving?: boolean
 }
 
-export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow, dismiss, start, totals, status, prewarm = false }: PhoneWindowSwitcherProps) {
+export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk: current, name, onDesk, onChoose, closeWindow, dismiss, start, totals, status, prewarm = false, leaving = false }: PhoneWindowSwitcherProps) {
   const surface = useRef<HTMLDivElement>(null)
   const track = useRef<HTMLDivElement>(null)
+  // The leaving list stays as it was: with the chosen window's Desk it would copy every page again.
+  const deskRef = useRef(current)
+  if (!leaving) deskRef.current = current
+  const desk = deskRef.current
   const windows = visibleDeskWindows(desk)
   const initial = useRef(windows.find(win => win.id === desk.focusedWindowId)?.id ?? windows[0]?.id ?? null)
   const [selected, setSelected] = useState<string | null>(initial.current)
@@ -84,6 +94,7 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
   }, [])
   const chooseCard = (winId: string, tabId: string, cardEl: HTMLElement | null) => {
     if (closingRef.current) return
+    closingRef.current = true
     const layer = surface.current?.closest<HTMLElement>(".phone-switcher-layer") ?? null
     const view = layer?.ownerDocument.defaultView
     const motion = Boolean(
@@ -98,7 +109,6 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
       onChoose(winId, tabId)
       return
     }
-    closingRef.current = true
     let done = false
     const finish = () => {
       if (done) return
@@ -180,6 +190,11 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
     const layer = prewarm ? null : surface.current?.closest<HTMLElement>(".phone-switcher-layer")
     return () => { if (layer && !closingRef.current) leaveMoving(layer) }
   }, [prewarm])
+
+  useLayoutEffect(() => {
+    const layer = leaving ? surface.current?.closest<HTMLElement>(".phone-switcher-layer") : null
+    if (layer) Object.assign(layer.style, { opacity: "0", pointerEvents: "none" })
+  }, [leaving])
 
   const swallowed = useRef(false)
 
@@ -287,6 +302,7 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
       {windows.length === 0 ? <p className="phone-switcher-empty">No open windows</p> : null}
       <StartButton totals={totals} open={false} onClick={start} variant="overview" />
     </div>
-    {!prewarm && <PhoneWindowSwitcherActiveEffects surface={surface} track={track} desk={desk} hasOpenPhoneWindow={hasOpenPhoneWindow} dismiss={dismiss} closeWindow={closeWindow} onDeskRef={onDeskRef} swallowed={swallowed} />}
+    {!prewarm && <PhoneWindowSwitcherPreviews track={track} desk={desk} still={closingRef} />}
+    {!prewarm && !leaving && <PhoneWindowSwitcherActiveEffects surface={surface} track={track} desk={desk} hasOpenPhoneWindow={hasOpenPhoneWindow} dismiss={dismiss} closeWindow={closeWindow} onDeskRef={onDeskRef} swallowed={swallowed} />}
   </Overlay>
 })

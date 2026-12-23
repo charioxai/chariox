@@ -11,7 +11,7 @@ const mayHaveScrollOffset = (el: Element) =>
   !nonScrollableTag.test(el.localName) &&
   (el.childElementCount > 0 || el.localName === "textarea" || el.localName === "pre")
 /** Copy only the presented DOM and media. The kernel's admitted mirror remains the sole browser viewer. */
-export function windowPreview(source: HTMLElement, surface: HTMLElement, options?: { readonly onRefresh?: () => void }) {
+export function windowPreview(source: HTMLElement, surface: HTMLElement, options?: { readonly onRefresh?: () => void; /** True: the copy stays as it is, whatever happens to the window. */ readonly still?: { readonly current: boolean } }) {
   const view = source.ownerDocument.defaultView!
   const nodes = new Map<Node, Node>()
   const formNodes = new Map<HTMLElement, HTMLElement>()
@@ -38,7 +38,7 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
     return storeScrollOffset(element, top, left)
   }
   const scroll = (event: Event) => {
-    if (source.closest("[hidden]")) return
+    if (options?.still?.current || source.closest("[hidden]")) return
     const original = event.target as Node
     const element = original.nodeType === 9 ? (original as Document).scrollingElement : original as Element
     const copy = element && nodes.get(element) as Element | undefined
@@ -267,7 +267,7 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
     styles(force)
   }
   function refresh(notify = false) {
-    if (closed) return
+    if (closed || (notify && options?.still?.current)) return
     const seen = new Set<Node>()
     let body = nodes.get(source) as HTMLElement | undefined
     const needsAttach = !body || surface.firstChild !== body

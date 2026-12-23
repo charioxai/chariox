@@ -147,6 +147,8 @@ test("Row 1484: RoomBrowser suspends surfaces when ScreenBlankedContext is true 
     })
   }
 
+  /** The window is on the screen, and its page follows. There are no frames here: the latest moment counts. */
+  const shown = async () => { await renderWithBlanked(false, true); await act(async () => { t.mock.timers.tick(120) }) }
   try {
     await renderWithBlanked(false)
     const winBefore = dom.window.document.querySelector(".kernel-browser-window")
@@ -172,22 +174,22 @@ test("Row 1484: RoomBrowser suspends surfaces when ScreenBlankedContext is true 
     assert.equal(suspended(), null, "each hide has its own minute")
     await act(async () => { t.mock.timers.tick(1_000) })
     assert.equal(suspended(), "true", "a window put away for a minute gives its page up")
-    await renderWithBlanked(false, true)
-    assert.equal(suspended(), null, "it comes back at once when it is shown")
+    await shown()
+    assert.equal(suspended(), null, "it comes back when it is shown, after its window")
     dom.window.document.documentElement.dataset.batteryMode = "saving"
     await renderWithBlanked(false, false)
     await act(async () => { t.mock.timers.tick(1) })
     assert.equal(suspended(), "true", "battery saving gives the page up with the window")
     const saving = async (on: boolean) => { await act(async () => { dom.window.document.documentElement.dataset.batteryMode = on ? "saving" : "normal"; await Promise.resolve() }) }
     await saving(false)
-    await renderWithBlanked(false, true)
+    await shown()
     await renderWithBlanked(false, false)
     assert.equal(suspended(), null)
     await renderWithBlanked(true, false)
     assert.equal(suspended(), "true")
     await renderWithBlanked(false, false)
     assert.equal(suspended(), "true", "a page put away before the screen went dark is not built again behind the Desk")
-    await renderWithBlanked(false, true)
+    await shown()
     await renderWithBlanked(false, false)
     assert.equal(suspended(), null)
     await saving(true)
