@@ -1623,6 +1623,8 @@ impl KernelRuntimeState {
         let state = self.clone();
         let call_id = call.call_id.clone();
         let owner = self.owned.config_projection.local_owner_user_id();
+        // From here on the call is known, so who asks for the ringing calls waits for this card.
+        let raising = self.owned.calls.raise_card();
         tokio::spawn(async move {
             let mut interaction = interaction;
             // An agent that cannot reach its service is not offered; the card says why.
@@ -1660,6 +1662,7 @@ impl KernelRuntimeState {
             );
             // The name may have come while the card opened.
             state.name_ringing_card(&call_id);
+            drop(raising);
             let Ok(resolution) = answer.await else {
                 return log_card_closed(&call_id, "withdrawn");
             };

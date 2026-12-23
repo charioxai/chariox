@@ -202,6 +202,15 @@ struct CallServiceState {
     kernel_ended: BTreeSet<(String, String)>,
 }
 
+/// A ringing call whose card is not up yet, until this is dropped.
+pub(crate) struct RaisingCard(tokio::sync::watch::Sender<usize>);
+
+impl Drop for RaisingCard {
+    fn drop(&mut self) {
+        self.0.send_modify(|raising| *raising -= 1);
+    }
+}
+
 /// Coordinates person-owned [`CallPolicy`], [`ModemBackend`], and [`CallAudioBridge`].
 pub struct CallService {
     dir: PathBuf,
@@ -210,6 +219,8 @@ pub struct CallService {
     state: Mutex<CallServiceState>,
     /// Moves whenever a call changes; the `calls` kernel resource follows it.
     changes: Arc<crate::runtime::state::RuntimeChangeSignal>,
+    /// How many calls ring whose card is still being raised.
+    raising_cards: tokio::sync::watch::Sender<usize>,
     /// The voice an agent talks through on a call.
     voice_kit: Arc<dyn agent_call::CallVoiceKit>,
     /// The live voice models an agent call can talk through instead (row 1053).
@@ -538,6 +549,7 @@ impl CallService {
                 kernel_ended: BTreeSet::new(),
             }),
             changes: Default::default(),
+            raising_cards: tokio::sync::watch::Sender::new(0),
             voice_kit: Arc::new(agent_call::NoCallVoice),
             live_voice: live_voice::LiveVoiceKit {
                 sessions: crate::voice_capabilities::DuplexSessionManager::new(),
@@ -564,6 +576,21 @@ impl CallService {
 
     pub(crate) fn changes(&self) -> &crate::runtime::state::RuntimeChangeSignal {
         &self.changes
+    }
+
+    pub(crate) fn raise_card(&self) -> RaisingCard {
+        self.raising_cards.send_modify(|raising| *raising += 1);
+        RaisingCard(self.raising_cards.clone())
+    }
+
+    /// Returns once every known ringing call has its card. At once when none is being raised.
+    pub(crate) async fn cards_raised(&self) {
+        // The sender lives as long as this service.
+        let _ = self
+            .raising_cards
+            .subscribe()
+            .wait_for(|raising| *raising == 0)
+            .await;
     }
 
     fn lock(&self) -> MutexGuard<'_, CallServiceState> {

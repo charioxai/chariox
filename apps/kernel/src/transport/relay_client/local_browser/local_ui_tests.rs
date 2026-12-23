@@ -1338,6 +1338,7 @@ fn a_starting_page_is_told_of_the_ringing_call_and_of_no_other_card() {
         };
         let first = ring().await;
 
+        // The kernel knows the call, and its card may still be on its way up: the answer waits for it.
         // Reloaded and newly signed in: the same card its Inbox would bring, with the choices of a locked screen.
         let reloaded = get_session_with_cookie(port, &cookie).await;
         assert_eq!(parse_http_status(&reloaded), 200, "{reloaded}");

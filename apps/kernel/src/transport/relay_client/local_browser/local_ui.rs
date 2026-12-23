@@ -50,6 +50,8 @@ const MAX_TICKETS: usize = 16;
 const MAX_SESSIONS: usize = 16;
 const MAX_WS_NONCES: usize = 32;
 const MAX_JSON_BODY_BYTES: usize = 4096;
+/// The longest a page's first answer waits for the card of a call that has just begun to ring.
+const CARDS_RAISED_WAIT: Duration = Duration::from_millis(500);
 const STATIC_ASSET_PREFIXES: [&str; 6] = [
     "/assets/", "/kernel/", "/react/", "/styles/", "/vendor/", "/ui/",
 ];
@@ -367,7 +369,9 @@ pub(super) async fn handle_http(
         (&Method::POST, LOCAL_UI_TICKET_PATH) => handle_mint_ticket(direct, state, &req),
         (&Method::POST, LOCAL_UI_LAUNCH_PATH) => handle_arm_launch(direct, state, &req),
         (&Method::POST, LOCAL_UI_SESSION_PATH) => handle_redeem_session(direct, state, req).await,
-        (&Method::GET, LOCAL_UI_SESSION_PATH) => handle_get_session(direct, state, peer, &req),
+        (&Method::GET, LOCAL_UI_SESSION_PATH) => {
+            handle_get_session(direct, state, peer, &req).await
+        }
         (&Method::POST, LOCAL_UI_WS_NONCE_PATH) => handle_mint_ws_nonce(direct, state, &req),
         (&Method::POST, LOCAL_UI_CALL_SCREEN_PATH) => {
             handle_call_screen_drawn(direct, state, req).await
@@ -692,11 +696,11 @@ async fn handle_redeem_session(
         );
     }
     let session_cookie = state.open_session(now_ms);
-    answer_new_session(direct, state, &session_cookie, now_ms)
+    answer_new_session(direct, state, &session_cookie, now_ms).await
 }
 
 /// Answers a new cookie session with its bootstrap and a first websocket nonce.
-fn answer_new_session(
+async fn answer_new_session(
     direct: &LocalBrowserDirect,
     state: &LocalUiState,
     session_cookie: &str,
@@ -707,12 +711,12 @@ fn answer_new_session(
         format!("{LOCAL_UI_COOKIE_NAME}={session_cookie}; HttpOnly; SameSite=Strict; Path=/");
     json_response(
         StatusCode::OK,
-        first_answer(direct, state, Some(&ws_nonce)),
+        first_answer(direct, state, Some(&ws_nonce)).await,
         Some(&cookie_header),
     )
 }
 
-fn handle_get_session(
+async fn handle_get_session(
     direct: &LocalBrowserDirect,
     state: &LocalUiState,
     peer: std::net::SocketAddr,
@@ -724,14 +728,18 @@ fn handle_get_session(
     if state.validate_session_cookie(req).is_none() {
         let now_ms = crate::session::unix_epoch_ms();
         if let Some(session_cookie) = claim_launch(state, peer, now_ms) {
-            return answer_new_session(direct, state, &session_cookie, now_ms);
+            return answer_new_session(direct, state, &session_cookie, now_ms).await;
         }
         return plain_response(
             StatusCode::UNAUTHORIZED,
             "missing or invalid local ui session",
         );
     }
-    json_response(StatusCode::OK, first_answer(direct, state, None), None)
+    json_response(
+        StatusCode::OK,
+        first_answer(direct, state, None).await,
+        None,
+    )
 }
 
 /// Also from a locked page: it says nothing about the call and changes nothing, and the answer is the same for any card.
@@ -782,11 +790,20 @@ fn handle_mint_ws_nonce(
 
 /// What a page asks for before anything else. Only this answer names a ringing call and says
 /// whether the screen is locked: a page that asks for another nonce is about to hear both.
-fn first_answer(
+async fn first_answer(
     direct: &LocalBrowserDirect,
     state: &LocalUiState,
     ws_nonce: Option<&str>,
 ) -> serde_json::Value {
+    // A call that rings but has no card yet would be missing here. Its card takes a moment, which
+    // is bounded so that nothing about calls can keep a page from starting.
+    let runtime = direct.router.runtime_state();
+    if tokio::time::timeout(CARDS_RAISED_WAIT, runtime.calls().cards_raised())
+        .await
+        .is_err()
+    {
+        tracing::warn!("a page starts without waiting any longer for the card of a ringing call");
+    }
     let mut payload = session_bootstrap_payload(direct, state, ws_nonce);
     let caller = starting_page_caller(direct);
     payload["ringing_calls"] = ringing_calls(direct, &caller);
