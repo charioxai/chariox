@@ -171,8 +171,7 @@ test("the machine's own browser host plays it with no Tab open and none shown", 
   assert.ok(again.position_ms >= position_ms - 300 && again.position_ms < position_ms + 1_500, `it goes on there: ${again.position_ms}`);
   // Paused before it ran: Play still brings it, at its place.
   const starting = ask("host.sound", { action: "play", source: { kind: "file", path: song, type: "audio/wav" }, position_ms: 5_000, volume: 0.15 });
-  assert.equal((await ask("host.sound", { action: "pause" })).state, "paused");
-  assert.equal((await starting).state, "paused");
+  for (const { state, reason } of [await ask("host.sound", { action: "pause" }), await starting]) assert.deepEqual([state, reason], ["paused", null]);
   const late = await ask("host.sound", { action: "resume" });
   assert.equal(late.state, "playing", JSON.stringify(late));
   await runsPast(5_100);

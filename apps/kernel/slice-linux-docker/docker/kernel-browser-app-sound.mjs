@@ -114,9 +114,10 @@ export class AppSoundPlayer {
     const attempt = await this.#turn(async () => {
       await this.ready(signal);
       const file = source.kind === "file" ? await this.#open(source) : null;
-      await this.#close(this.sound);
+      const old = this.sound;
       this.sound = { id: randomUUID(), source, file, page: null, volume, position_ms, duration_ms: null, reason: null, state: "starting", since: null };
       this.signal.notify();
+      await this.#close(old); // only now: a start this ends is no failure of the new sound
       return this.#start(this.sound);
     }, signal);
     return this.#started(attempt, signal);
@@ -129,9 +130,11 @@ export class AppSoundPlayer {
     if (!this.busy) return this.status();
     // A song that never ran is dropped, too: Chrome would not load it in this window later.
     const hold = sound.source.kind === "file" && sound.state !== "starting";
+    // Paused before the page ends its start: that answer may come first and is no failure.
+    if (!hold) this.#update(sound, { state: "paused", reason: null });
     const told = await this.#call(hold ? "pause()" : "stop()");
-    if (!hold) sound.page = null;
-    this.#update(sound, { state: "paused", ...(hold ? position(told) : {}) });
+    if (hold) this.#update(sound, { state: "paused", reason: null, ...position(told) });
+    else sound.page = null;
     return this.status();
   }
 
@@ -254,12 +257,12 @@ export class AppSoundPlayer {
     attempt.done = answer.catch(() => ({ state: "failed", reason: "browser_stopped" })).then(async result => {
       // A newer start needs the window visible; it hides it itself. A paused or replaced sound keeps what it is.
       if (this.attempt !== attempt) return;
-      this.attempt = null;
       if (this.sound === sound && sound.state === "starting") {
         if (result.state === "playing") this.#update(sound, { state: "playing", ...position(result) });
         else this.#update(sound, { state: "failed", reason: result.reason ?? "browser_stopped" });
       }
       await visible(false)?.catch(() => {});
+      if (this.attempt === attempt) this.attempt = null;
     });
     return attempt;
   }

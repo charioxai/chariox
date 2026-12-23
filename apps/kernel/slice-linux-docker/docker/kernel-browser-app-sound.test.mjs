@@ -132,12 +132,18 @@ test("the page gets the bytes of the song that plays and of nothing else", async
   await assert.rejects(sound.play({ source: { kind: "file", path: path.join(root, "gone.wav"), type: "audio/wav" } }), { code: "sound_file_missing" });
 });
 
-/** A page whose starts are answered by the test, and by a stop, as the real one does. */
+/** A page whose starts are answered by the test, and by a stop, as the real one does: the start's answer comes first. */
 function slowBrowser() {
   const open = [];
   const settle = result => { for (const resolve of open.splice(0)) resolve(result); };
-  const chrome = browser({ start: () => new Promise(resolve => open.push(resolve)), stop: () => { settle({ state: "replaced", position_ms: 0, duration_ms: null }); return { position_ms: 0, duration_ms: null }; } });
+  const chrome = browser({ start: () => new Promise(resolve => open.push(resolve)), stop: async () => { settle({ state: "replaced", position_ms: 0, duration_ms: null }); await new Promise(setImmediate); return { position_ms: 0, duration_ms: null }; } });
   return { ...chrome, open, settle, started: async count => { while (chrome.starts.length < count) await new Promise(setImmediate); } };
+}
+/** Every state a waiting reader could have been told. */
+function told(sound) {
+  const states = [], notify = sound.signal.notify.bind(sound.signal);
+  sound.signal.notify = () => { const { state, reason } = sound.status(); states.push(reason ? `${state} ${reason}` : state); notify(); };
+  return states;
 }
 const song = { kind: "file", path: "/songs/one.mp3", type: "audio/mpeg" };
 function files() {
@@ -146,10 +152,12 @@ function files() {
 }
 
 test("a song paused while it starts is paused at once, and starts again at its place", async () => {
-  const chrome = slowBrowser(), sound = player(chrome, files());
+  const chrome = slowBrowser(), sound = player(chrome, files()), states = told(sound);
   const playing = sound.play({ source: song, position_ms: 7_000 });
   await chrome.started(1);
-  assert.equal((await sound.pause()).state, "paused");
+  const paused = await sound.pause();
+  assert.deepEqual([paused.state, paused.reason], ["paused", null]);
+  assert.deepEqual(states, ["starting", "paused"], "nobody is told of a failure");
   const { state, reason, position_ms } = await playing;
   assert.deepEqual([state, reason, position_ms], ["paused", null, 7_000]);
   assert.deepEqual(chrome.shown, [true, false], "the window counts as hidden again");
@@ -172,11 +180,13 @@ test("commands that come together each have their turn: the last one counts, not
   assert.equal(open.size, 0, "every song file is closed");
   assert.equal(chrome.calls.at(-1), "stop", "the page got the Stop last");
   assert.equal(chrome.shown.at(-1), false);
+  const states = told(sound);
   const first = sound.play({ source: song }), second = sound.play({ source: { ...song, path: "/songs/two.mp3" } });
   await chrome.started(4);
   chrome.settle({ state: "playing", position_ms: 0, duration_ms: null });
   await Promise.all([first, second]);
   assert.equal(sound.status().state, "playing");
+  assert.deepEqual(states, ["starting", "starting", "playing"], "the song that made room did not fail");
   assert.deepEqual([...open].map(({ path }) => path), ["/songs/two.mp3"]);
   assert.equal(chrome.shown.at(-1), false);
 });
@@ -191,6 +201,23 @@ test("a Play that is given up does not begin to sound later", async () => {
   assert.deepEqual(chrome.calls, ["start", "stop"]);
   await assert.rejects(sound.play({ source: song }, cancel.signal), { code: "browser_action_cancelled" });
   assert.equal(chrome.starts.length, 1);
+});
+
+test("a Play given up just as it begins to sound is paused, too", async () => {
+  const chrome = slowBrowser(), cancel = new AbortController();
+  const { send } = chrome.connection;
+  chrome.connection.send = async (method, params, ...rest) => {
+    // Given up while the window is being hidden again, the last step of a start.
+    if (method === "Emulation.setFocusEmulationEnabled" && !params.enabled) { cancel.abort(); await new Promise(setImmediate); }
+    return send(method, params, ...rest);
+  };
+  const sound = player(chrome, files());
+  const playing = sound.play({ source: song }, cancel.signal);
+  await chrome.started(1);
+  chrome.settle({ state: "playing", position_ms: 0, duration_ms: null });
+  await assert.rejects(playing, { code: "browser_action_cancelled" });
+  assert.equal(sound.status().state, "paused");
+  assert.equal(chrome.calls.at(-1), "pause");
 });
 
 test("the position goes on between two reports, not in a pause and not past the end, and survives the browser", async () => {
