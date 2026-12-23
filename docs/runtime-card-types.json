@@ -392,7 +392,7 @@
       "device_sim_pin_required_body": "Calls and mobile data stay off until it is unlocked. Enter the PIN in this machine's mobile settings.",
       "device_incoming_calls_failed_title": "Incoming calls may not ring",
       "device_incoming_calls_failed_body": "The mobile connection could not be repaired. Restart this phone to get calls again.",
-      "device_web_older_title": "This device has no remote connection",
+      "device_web_older_title": "No remote connection",
       "device_web_older_body": "The web is older than this device. Update the web; it then connects by itself.",
       "kernel_offline_title": "{name} is offline",
       "kernel_offline_body": "{name} lost its connection, so nothing can reach it. This notice goes when it is back.",

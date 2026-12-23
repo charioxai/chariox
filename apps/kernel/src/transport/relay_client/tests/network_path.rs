@@ -718,7 +718,7 @@ async fn a_web_older_than_the_kernel_is_told_to_the_person_until_it_is_updated()
     assert_eq!(
         device_notices(&router),
         [(
-            "This device has no remote connection".to_string(),
+            "No remote connection".to_string(),
             "The web is older than this device. Update the web; it then connects by itself."
                 .to_string(),
         )],
