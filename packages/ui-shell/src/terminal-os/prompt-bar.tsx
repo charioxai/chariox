@@ -351,6 +351,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const [resizingPrompt, setResizingPrompt] = useState(false)
   const drafts = useRef(new Map<string, PromptDraft>())
   const loading = useRef(new Set<string>())
+  // Follow-ups keep their order within a destination; another kernel or agent never waits for that link.
+  const sends = useRef(new Map<string, Promise<unknown>>())
   const dictationActiveRef = useRef(false)
   const recipientState = useRef<RecipientState>({ ...noRecipient, fixed: false })
   const directoryState = useSyncExternalStore(navigator.directoryPhase.subscribe, () => navigator.directoryPhase.get().state)
@@ -424,6 +426,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const hasPinnedRoomDraft = (pin: PromptTarget): boolean => {
     if (dictationActiveRef.current) return true
     const key = promptDraftId(pin)
+    // A file still being read or a prompt on its way is a draft too: the file, or the refused prompt, comes back into it.
+    if (loading.current.has(key) || sends.current.has(key)) return true
     const draft = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
     return draft.text.trim().length > 0 || draft.attachments.length > 0
   }
@@ -714,8 +718,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     return () => registerCancelMachine?.(null)
   }, [registerCancelMachine, machineRoom.cancelMachineRoom])
   const sendLatest = useRef<() => Promise<void>>(async () => {})
-  // Follow-ups keep their order within a destination; another kernel or agent never waits for that link.
-  const sends = useRef(new Map<string, Promise<unknown>>())
   const draftEdits = useRef(new Map<string, number>())
   // Refused sends already visible in the draft keep a separate copy until a draft write succeeds.
   const restored = useRef(new Map<string, Set<string>>())

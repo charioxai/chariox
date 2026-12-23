@@ -66,3 +66,37 @@ test("Row 1657 / Row 1135: deleting an open Room elsewhere still holds an unsent
   assert.ok(shell.doc.querySelector("[data-recipient-removed]"), "unsent draft must show the removed Room note")
   assert.equal(input.value, "unsent draft words", "unsent draft text must be preserved")
 })
+
+test("Row 1657 / Row 1135: deleting an open Room elsewhere still holds a file that is being read", async t => {
+  const shell = await mount(t)
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: null }) })
+  await settle()
+
+  await shell.openRoom()
+  await settle()
+
+  const RealReader = globalThis.FileReader
+  let finish: (() => void) | null = null
+  class SlowReader {
+    result: string | null = null
+    onload: (() => void) | null = null
+    onerror: (() => void) | null = null
+    readAsDataURL() { finish = () => { this.result = "data:text/plain;base64,aGk="; this.onload?.() } }
+  }
+  globalThis.FileReader = SlowReader as unknown as typeof FileReader
+  t.after(() => { globalThis.FileReader = RealReader })
+
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const picker = shell.doc.querySelector<HTMLInputElement>("[data-prompt-bar] input[type=file]") ?? shell.doc.querySelector<HTMLInputElement>("input[type=file]")!
+  await act(async () => { fireEvent.change(picker, { target: { files: [new File(["hi"], "notes.txt", { type: "text/plain" })] } }) })
+  assert.ok(finish, "the file is being read")
+
+  shell.kernel.ended = true
+  await act(async () => { shell.kernel.emit({ event: "room_list_rows_changed" }) })
+  await settle()
+  await act(async () => { finish!() })
+  await settle()
+
+  assert.equal(bar.dataset.composerRecipient, "room-removed", "the file must stay with the draft it was added to")
+  assert.match(bar.textContent ?? "", /notes\.txt/, "the file must still show in the Prompt bar")
+})

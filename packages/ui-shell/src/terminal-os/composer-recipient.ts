@@ -7,7 +7,8 @@
 // Only the person changes it: navigating (a window, tab, desk, the phone's floating window, Start, the machine chip) or
 // choosing. Everything that happens without them (assistants created or deleted elsewhere, a new default, a Room removed
 // elsewhere and its window closing, inventory rows, reconnects, the New Room dialog opening and closing) can only mark the
-// recipient gone: it keeps its draft and waits for the person to pick another. The one asynchronous step is the person's
+// recipient gone: it keeps its draft and waits for the person to pick another. An empty composer has nothing to keep, so it
+// follows the removed Room's window back to the desk (Row 1657). The one asynchronous step is the person's
 // own: their first prompt's answer turns that very `initialAssistant` request into the assistant it made.
 // On a desk with nothing in front, before the person first touches the composer, the recipient is only proposed and
 // follows the live lists; the first touch (focus, typing, dictation, a file, Send) fixes it.
