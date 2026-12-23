@@ -46,8 +46,10 @@ export type TypingSend<T=unknown> = (()=>Promise<T>) & {written?():boolean}
 /** How long input waits for its node to appear in the replacement mirror before it is dropped. */
 const PLACE_MS = 3000
 
+export type HeldInput = { action: HeldAction; at: number; ticket: number; page?: string; retry?: TypingSend; pin?: Pin; unplacedAt?: number }
+
 export class MirrorTypingHold {
-  private held: { action: HeldAction; at: number; ticket: number; page?: string; retry?: TypingSend; pin?: Pin; unplacedAt?: number }[] = []
+  private held: HeldInput[] = []
   /** Typing is ordered by when it was typed, never by when it failed: tickets are taken in send order. */
   private ticket = 0
   private readonly inflight = new Set<number>()
@@ -179,6 +181,20 @@ export class MirrorTypingHold {
       if (refusal !== undefined) this.dropDependentsOf(ticket, refusal)
       this.poke()
     })
+  }
+
+  /** What still waits when the view ends. The next view of the same tab takes it over with `adopt`, under the same limits. */
+  release(): HeldInput[] {
+    const waiting = this.held
+    this.held = []
+    this.report()
+    return waiting
+  }
+  adopt(waiting: HeldInput[]): void {
+    if (this.closed || !waiting.length) return
+    this.held.unshift(...waiting.map(input => ({ ...input, ticket: ++this.ticket, unplacedAt: undefined })))
+    this.report()
+    this.arm()
   }
 
   /** The view shows a live packet: the link works, try the waiting typing now. */

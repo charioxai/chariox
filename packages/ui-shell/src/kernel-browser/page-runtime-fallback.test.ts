@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
+import { BrowserNetworkError } from "@chariox/kernel-transport/errors"
 import { notePageSite, shownPageOfTab } from "../kernel/mirror-input-page.js"
 import { startBrowserPage } from "./page-runtime.js"
 
@@ -382,6 +383,43 @@ for (const [name, before, arrives] of [["a tab that showed no page yet: its firs
     assert.equal(lost.length, arrives ? 0 : 1)
     assert.equal(shownPage.document_id, "kept-2", "the next view of the tab starts from this page")
   } finally { await runtime.close() }
+})
+
+for (const [name, next, arrives] of [["its own page", "restart-2", true], ["another site", "restart-3", false]] as const) test(`row 1692: what waits for the kernel when the view ends goes on in the tab's next view, on ${name}: ${arrives}`, async () => {
+  notePageSite("restart-1", "https://shop.example/"); notePageSite("restart-2", "https://shop.example/"); notePageSite("restart-3", "https://bank.example/")
+  const tab = `restart-${name}`, typed: string[] = []
+  let away = false
+  const view = async (document_id: string, generation: number) => {
+    const { container, canvas } = fakeSurface()
+    let handlers: any, request: any
+    const runtime = startBrowserPage(
+      {
+        client: { localDaemonProtocolVersion: 1040, send: async (message: any) => {
+          const command = message.KernelBrowser?.command
+          if (away) throw new BrowserNetworkError("kernel", "closed")
+          if (command?.op === "mirror_input") typed.push(`${command.document_id} ${command.action.text}`)
+          return { KernelBrowser: { result: {} } }
+        } } as any,
+        binding: { tab_id: tab, generation, device_scale_factor: 1 }, container, canvas, shownPage: shownPageOfTab(tab), onMode() {}, onError() {}, onMirror() {},
+      },
+      {
+        mirror: async () => assert.fail("v2 required"), display: async () => assert.fail("no video"),
+        mirror2: (async (transport: any, _c: any, _b: any, h: any) => { handlers = h; request = transport.request; return { renderer: { frame: { focus() {} }, painted: true, documentId: document_id, shownDocument: document_id }, close: async () => {}, synchronize: async () => {}, wake() {} } }) as any,
+      },
+    )
+    await tick()
+    const epoch = { tab_id: tab, generation, subscription_id: `s${generation}`, sequence: 1, document_id }
+    handlers.packet({ wire: 2, ...epoch, reset: true, snapshot_complete: true, css_width: 910, css_height: 460, scroll: [0, 0] })
+    return { runtime, type: (text: string) => request({ KernelBrowser: { command: { op: "mirror_input", ...epoch, action: { kind: "text", text } } } }) }
+  }
+  const first = await view("restart-1", 1)
+  await first.type("a"); away = true
+  for (const text of "bc") await first.type(text)
+  await first.runtime.close(); away = false
+  const second = await view(next, 2)
+  for (let i = 0; i < 60 && typed.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 25))
+  assert.deepEqual(typed, ["restart-1 a", ...arrives ? [`${next} b`, `${next} c`] : []])
+  await second.runtime.close()
 })
 
 test("row 1667: the document the person sees is the copy's, and the video's once the video is over it", async () => {

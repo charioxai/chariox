@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { pageRuntimeState } from '@chariox/kernel-transport/page-runtime-state'
-import type { TypingAction } from './mirror-typing-hold.js'
+import type { HeldInput, TypingAction } from './mirror-typing-hold.js'
 
 /** Typing and clicks stay with the page they were made for. Input that had to wait names the document it was made in; before it
  * goes out, that document is compared with the one that would receive it. */
@@ -51,6 +51,8 @@ export interface ShownPage {
   addressed?: AddressedTyping
   /** The tab's view looks again whether what was typed after an address can go to the page on screen. */
   showing?: () => void
+  /** Input that still waited for the kernel when the tab's last view ended. */
+  waiting?: HeldInput[]
 }
 const tabs = pageRuntimeState('browser-shown-pages', () => new Map<string, ShownPage>())
 export function shownPageOfTab(tab_id: string): ShownPage {
