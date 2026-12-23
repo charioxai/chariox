@@ -1846,7 +1846,7 @@ pub(crate) mod job_cover;
 #[cfg(test)]
 mod owner_authority_tests;
 mod policy;
-pub(crate) use policy::{is_agent_messages_write, is_sms_send};
+pub(crate) use policy::{is_agent_messages_write, is_sms_send, restricted_request};
 pub(crate) mod reach;
 #[cfg(test)]
 pub(in crate::runtime) mod test_support;

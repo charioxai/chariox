@@ -34,6 +34,7 @@ use chariox_relay::protocol::ClientTarget;
 
 mod agent_auth;
 mod agent_result;
+pub(crate) mod locked_turn;
 pub(crate) mod service_parity_tools;
 mod workspace_live_sync;
 use workspace_live_sync::*;
