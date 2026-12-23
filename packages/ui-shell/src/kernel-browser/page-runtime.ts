@@ -353,9 +353,11 @@ export function startBrowserPage(options: {
         if (!active || !current) return
         if (!watched.value) { warmed = false; return }
         const free = !transition?.active && displayReady?.value !== false
-        if (free && !ensureTransition().warm()) return
-        if (free) attempts++
-        if (attempts < 5) warmTimer = setTimeout(prepare, free ? 1000 * 2 ** (attempts - 1) : 500)
+        const state = free ? ensureTransition().warm() : "busy"
+        if (state === "done") return
+        // Only an attempt that really began counts: a slow one may still be waiting for its answer.
+        if (state === "started") attempts++
+        if (attempts < 5 || state === "busy") warmTimer = setTimeout(prepare, state === "started" ? 1000 * 2 ** (attempts - 1) : 500)
       }
       warmTimer = setTimeout(prepare, 200)
     }

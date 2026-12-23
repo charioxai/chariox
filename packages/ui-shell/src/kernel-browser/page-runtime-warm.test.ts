@@ -298,6 +298,35 @@ for (const [name, busy, other] of [["failed", false, false], ["found the display
   assert.equal(closes, other ? 1 : 0)
 })
 
+test("row 1448 a preparation that fails only after a long wait still comes again", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { container, canvas } = makeFakeDom()
+  let displayCalls = 0, fail = (_error: Error) => {}
+  const parks: boolean[] = []
+  const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
+  const page = startBrowserPage({
+    client: { localDaemonProtocolVersion: 1100, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-bg", generation: 1, device_scale_factor: 1 }, container, canvas, watched: makeWatched(true), onMode() {}, onError() {}, onMirror() {},
+  }, {
+    mirror: async () => { throw Error("v1 unused") },
+    mirror2: async (_client, _container, _binding, callbacks) => {
+      queueMicrotask(() => callbacks.packet?.(completePacket as never))
+      return { renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } as never
+    },
+    display: async () => {
+      if (++displayCalls === 1) await new Promise((_, reject) => { fail = reject })
+      return { tabDisplay: true, park: async (parked: boolean) => { parks.push(parked) }, next: () => new Promise(() => {}), close: async () => {} } as never
+    },
+  })
+  t.after(async () => { await page.close() })
+  await settle(); t.mock.timers.tick(200); await settle()
+  for (let i = 0; i < 30; i++) { t.mock.timers.tick(1000); await settle() }
+  assert.equal(displayCalls, 1, "one question at a time")
+  fail(Error("no answer in 30 s")); await settle()
+  for (let i = 0; i < 3; i++) { t.mock.timers.tick(1000); await settle() }
+  assert.equal(displayCalls, 2); assert.deepEqual(parks, [true])
+})
+
 test("row 1448 a page that never gets a parked stream is asked three times, not for ever", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const { container, canvas } = makeFakeDom()
