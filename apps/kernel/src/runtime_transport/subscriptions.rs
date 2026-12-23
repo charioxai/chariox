@@ -1297,6 +1297,11 @@ async fn room_list_wait_wakes_for_either_projection_source() {
 #[tokio::test]
 async fn row1625_machine_rename_pushes_relay_status_and_remote_machines_without_heartbeat_wait() {
     crate::test_support::isolated_env_test!();
+    let machine_name_dir = crate::test_temp_dir::TestTempDir::new("row1625-machine-name");
+    std::env::set_var(
+        crate::config::machine_name::TEST_FILE_ENV,
+        machine_name_dir.path().join("machine-name"),
+    );
     let mut config = crate::config::DaemonConfig::for_tests();
     config.machine_name_for_tests = None;
     let app = Arc::new(tokio::sync::Mutex::new(
