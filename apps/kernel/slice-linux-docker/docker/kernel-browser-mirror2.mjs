@@ -702,7 +702,7 @@ export class Mirror2 {
     this.regions.retireStream(stream);
     stream.deflate?.close(); stream.deflate = null; this.css.release(stream.id);
     const drop = `globalThis.__charioxMirror2?.drop(${JSON.stringify(String(stream.id))})`;
-    for (const world of [stream.world, ...[...stream.frames.values()].map(entry => entry.child)]) if (world) world.connection.send('Runtime.evaluate', { expression: drop, ...worldContext(world), returnByValue: true }, world.sessionId).catch(() => {});
+    for (const world of [stream.world, ...[...stream.frames.values(), ...this.frames.jobs(stream)].map(entry => entry.child)]) if (world) world.connection.send('Runtime.evaluate', { expression: drop, ...worldContext(world), returnByValue: true }, world.sessionId).catch(() => {});
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
@@ -1033,7 +1033,7 @@ export class Mirror2 {
         // before touching the observer, including resyncs found during drain.
         // If cancelled, resetAt > issued forces the next credit to rebuild.
         stream.resetAt = stream.issued + 1;
-        stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.frames.clear(); stream.frameSlots.clear(); stream.frameSlot = 0; stream.pageScroll = undefined;
+        stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); this.frames.clear(stream); stream.pageScroll = undefined;
         for (const [key, entry] of stream.resources) if (entry.slot) stream.resources.delete(key); else if (!entry.sent || entry.sentAt > (stream.acked ?? 0)) { entry.sent = false; entry.offset = 0; }
         if (world.snapshotPending?.policy !== policy) await this.protectTargets(world, tab, maskPolicy(stream, policy), '', patience);
         // Row 342 F3: the document's loaded stylesheets start reading now, alongside the snapshot that names them.
@@ -1050,7 +1050,7 @@ export class Mirror2 {
           await this.markClosedHosts(world, snap);
           const framesAt = timestamp();
           // Cross-origin frames: child DOM under the owner, or an opaque region.
-          const frames = await this.frames.attach(world, stream, snap.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab);
+          const frames = await this.frames.first(world, stream, snap.nodes.filter(r => r.foreign), maskPolicy(stream, policy), tab);
           this.host.timing?.('mirror2_frames', framesAt);
           return frames;
         })();
@@ -1066,7 +1066,7 @@ export class Mirror2 {
         if (typeof snap.title === 'string' && stream.title !== undefined && snap.title !== stream.title) this.host.stateSignal?.notify();
         stream.title = snap.title;
         this.opaque(snap.nodes, frames.opaque);
-        return this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...(frames.sheetOps ?? []), ...sheetOps]), resources: [...snap.resources, ...(frames.resources ?? [])] });
+        return this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...frames.sheetOps, ...sheetOps]), resources: [...snap.resources, ...frames.resources] });
       }
       const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
       return processDelta(await this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true));
@@ -1083,7 +1083,7 @@ export class Mirror2 {
       }
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
       const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-      const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
+      const ops = [], opaque = [];
       const scrollKey = JSON.stringify(delta.scroll);
       if (scrollKey !== stream.pageScroll) {
         // The first position after a snapshot is not a scroll: it must not leave below-the-fold tiles pending
@@ -1104,17 +1104,13 @@ export class Mirror2 {
           if (stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue; // this viewer's own scroll
           if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
         }
-        if (op.op === 'children') {
-          const frames = await this.frames.attach(world, stream, op.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab, 0, 1, holdBulk);
-          this.opaque(op.nodes, frames.opaque);
-          ops.push({ ...op, nodes: [...op.nodes, ...frames.records] }, ...frames.ops);
-          if (frames.sheetOps?.length) childSheets.push(...frames.sheetOps);
-          resources.push(...(frames.resources ?? []));
-        } else ops.push(op);
+        if (op.op === 'children') opaque.push(...await this.frames.attach(world, stream, op.nodes.filter(r => r.foreign), maskPolicy(stream, policy), tab, { holdBulk }));
+        ops.push(op);
       }
       const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab, holdBulk);
+      for (const op of ops) if (op.op === 'children') this.opaque(op.nodes, [...opaque, ...children.opaque]);
       const childOps = children.ops.filter(op => !(op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)));
-      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
+      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...(delta.childSheets ?? []), ...(children.sheetOps ?? [])], resources: [...delta.resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
     };
     let resources = [], prunedOnly = false;
     const moveWatch = this.host.browser.whenDocumentMoves?.(tab.target_id, tab.document_id);
@@ -1599,8 +1595,9 @@ export class Mirror2 {
     stream.fontsDirty = ready.length < cut.length; stream.fontsCheckedAt = Date.now();
     const characters = new Map(); let due = false;
     for (const entry of ready) {
-      const world = entry.slot ? stream.frameSlots.get(entry.slot)?.child : main;
+      const frame = entry.slot ? stream.frameSlots.get(entry.slot) : null, world = entry.slot ? frame?.child : main;
       if (!world) continue;
+      if (frame && this.frames.busy(stream, frame)) { stream.fontsDirty = true; continue; }
       if (!characters.has(world)) characters.set(world, this.evaluate(world, `${world.ref}.textCodePoints()`));
       const body = await this.subsetFont(world, entry.whole, () => characters.get(world));
       if (body === entry.shown) continue;
@@ -1655,8 +1652,10 @@ export class Mirror2 {
   // MP-08/MP-10: the drain just taken reports the main document's count; a separate evaluate would wait for a
   // busy page's next task before the long poll re-arms.
   async materialize(main, stream, kind, drained, shownOnly = false) {
-    const worlds = new Map([[0, main], ...[...stream.frameSlots].map(([slot, entry]) => [slot, entry.child])]);
-    let counts = 0; for (const [slot, world] of worlds) counts += !slot && Number.isSafeInteger(drained) ? drained : await this.evaluate(world, `${world.ref}.loadedCount()`).catch(() => 0);
+    // A child frame that does not answer keeps its own resources waiting, never the page's.
+    const worlds = new Map([[0, main], ...[...stream.frameSlots].filter(([, entry]) => !this.frames.busy(stream, entry)).map(([slot, entry]) => [slot, entry.child])]);
+    let counts = Number.isSafeInteger(drained) ? drained : await this.evaluate(main, `${main.ref}.loadedCount()`).catch(() => 0);
+    for (const entry of stream.frameSlots.values()) counts += entry.loaded ?? 0;
     // A waiting resource is retried once per load count, counted when it is actually attempted: a font-only credit, or a
     // packet budget a font filled, leaves images their retry.
     stream.loadedCount = counts;
@@ -2039,7 +2038,7 @@ export class Mirror2 {
     const current=()=>owner?owner.assertCurrent():assertCurrentDocument(world.connection,world.sessionId,tab.target_id,tab.document_id);
     await current();
     await this.protectTargets(world, tab, maskPolicy(stream, this.host.protection));
-    const boxes = [...(await this.evaluate(world, `${world.ref}.regionBoxes()`)).filter(b => !stream.frames.has(b.id)), ...await this.frames.regionBoxes(stream, world, tab, maskPolicy(stream, this.host.protection))];
+    const boxes = [...(await this.evaluate(world, `${world.ref}.regionBoxes()`)).filter(b => !this.frames.has(stream, b.id)), ...await this.frames.regionBoxes(stream, world, tab, maskPolicy(stream, this.host.protection))];
     await current();
     assertNotCancelled(signal); return boxes;
   }
@@ -2070,7 +2069,7 @@ export class Mirror2 {
     assertNotCancelled(signal);
     return result && typeof result === 'object' ? result : { missing: 'shape' };
   }
-  async opaqueBoxes(world, stream) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || !stream.frames.has(b.id)), ...await this.frames.opaqueBoxes(stream, world)]; }
+  async opaqueBoxes(world, stream) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || !this.frames.has(stream, b.id)), ...await this.frames.opaqueBoxes(stream, world)]; }
   async tiles(world, tab, stream, reset, still, none = false, force = false) {
     // No opaque region in the page and no attached frame: nothing to place or capture. A DOM echo does not wait
     // for an evaluation in the page's next task (MP-08 click path, 8-12 ms behind a busy source page).
