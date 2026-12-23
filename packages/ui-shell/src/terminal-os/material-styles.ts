@@ -14,7 +14,7 @@ export const materialStyles = materialThemes + materialSurfaces + `
 /* Set defaults on the same element as paintLook. The active theme, a saved
    customization or an agent's temporary preview can then override them. */
 .terminal-os[data-look] {
-  --sheet-shade: color-mix(in srgb, var(--ink) 24%, transparent);
+  --sheet-shade: var(--glass-sheet-shade);
   --mist: color-mix(in srgb, var(--panel) 72%, transparent);
   --card-glass: color-mix(in srgb, var(--panel) 64%, transparent);
   --body-glass: color-mix(in srgb, var(--paper) 36%, transparent);

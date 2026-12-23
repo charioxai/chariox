@@ -19,7 +19,7 @@ export const phoneQuickStyles = `
     position: fixed; inset: 0 0 auto; margin: 0; padding: 0; color: var(--ink); background: transparent; width: 100%; max-width: none; height: var(--phone-content-height, calc(100dvh - var(--phone-status-height, 0px)));
     border: 0; font: inherit; outline: none; overscroll-behavior: contain; touch-action: none;
   }
-  .terminal-os dialog.phone-quick::backdrop { background: color-mix(in srgb, var(--ink) 24%, transparent); }
+  .terminal-os dialog.phone-quick::backdrop { background: var(--sheet-shade); }
   .terminal-os .quick-panel { background: var(--chrome); border-bottom: var(--rule); border-radius: 0 0 calc(24 * var(--px)) calc(24 * var(--px)); box-shadow: none; contain: layout style paint; will-change: transform; }
   .terminal-os .quick-body { display: grid; padding: calc(14 * var(--px)) calc(16 * var(--px)) 0; gap: calc(12 * var(--px)); }
   .terminal-os .phone-status-bar .phone-battery { width: calc(14 * var(--px)); }
