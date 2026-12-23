@@ -262,8 +262,6 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
       const final = part.kind === "single" && part.item.item.kind === "entry" && part.item.item.entry.key === finalKey
       // The open turn's latest work is still going between its calls: its mark stays the spinner until something follows it.
       const working = turn.lifecycle === "open" && !compacting && part === parts.at(-1)
-      // Once a turn has ended (failed, cancelled, or completed), no step inside it may remain "running" (Row 1509).
-      const endedStatus: "done" | "failed" | null = turn.lifecycle === "open" ? null : turn.lifecycle === "failed" ? "failed" : "done"
       let body: ReactNode
       if (part.kind === "single") {
         const { item } = part.item
@@ -274,8 +272,8 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
         const sources = part.items.map(({ item, index, source }) => ({ item, at: index, source: source! }))
         const segments = partitionActivity(sources, ({ source }) => source.folds === true)
         body = <div className="ap-steps">{segments.map(segment => segment.kind === "single"
-          ? <ActivityItem key={segment.item.at} id={`${agentId}:${turn.turn_id}:${segment.item.at}`} item={segment.item.item} source={segment.item.source} working={working && segment === segments.at(-1)} endedStatus={endedStatus} agentId={agentId} session={session} transcript={transcript} />
-          : <ToolRun key={segment.items[0]!.at} id={`${agentId}:${turn.turn_id}:${segment.items[0]!.at}`} calls={segment.items} working={working && segment === segments.at(-1)} endedStatus={endedStatus} agentId={agentId} session={session} transcript={transcript} suppressLiveWait={suppressLiveWait} />)}</div>
+          ? <ActivityItem key={segment.item.at} id={`${agentId}:${turn.turn_id}:${segment.item.at}`} item={segment.item.item} source={segment.item.source} working={working && segment === segments.at(-1)} agentId={agentId} session={session} transcript={transcript} />
+          : <ToolRun key={segment.items[0]!.at} id={`${agentId}:${turn.turn_id}:${segment.items[0]!.at}`} calls={segment.items} working={working && segment === segments.at(-1)} agentId={agentId} session={session} transcript={transcript} suppressLiveWait={suppressLiveWait} />)}</div>
       }
       // Keyed by place: a live entry that the history later stores as a blob stays the same element.
       return <div key={first} className={`ap-entry${final ? " ap-final" : " ap-work"}`}>
@@ -365,18 +363,18 @@ function thoughtSource(text: string): ActivitySource {
 type Call = { readonly item: FlowItem; readonly at: number; readonly source: ActivitySource }
 
 /** Consecutive tool calls: one call is its own title row; several are one row that says what they did and opens to their titles. */
-const ToolRun = memo(function ToolRun({ id, calls, working, endedStatus, agentId, session, transcript, suppressLiveWait }: { readonly id: string; readonly calls: readonly Call[]; readonly working: boolean; readonly endedStatus: "done" | "failed" | null; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript; readonly suppressLiveWait: boolean }) {
-  const members = calls.map(({ source }) => endedStatus && source.member.status === "running" ? { ...source.member, status: endedStatus } : source.member)
-  const running = endedStatus ? undefined : [...calls].reverse().find(({ source }) => source.member.status === "running")
+const ToolRun = memo(function ToolRun({ id, calls, working, agentId, session, transcript, suppressLiveWait }: { readonly id: string; readonly calls: readonly Call[]; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript; readonly suppressLiveWait: boolean }) {
+  const members = calls.map(({ source }) => source.member)
+  const running = [...calls].reverse().find(({ source }) => source.member.status === "running")
   const status = running || working ? "running" : members.some(member => member.status === "failed") ? "failed" : "done"
   // Every call's run time is noted here, where the run is drawn whether or not it is open.
-  const times = calls.map(({ at, source }) => observeRunTime(session, `${id}:${at}`, !endedStatus && source.member.status === "running", source.timing))
+  const times = calls.map(({ at, source }) => observeRunTime(session, `${id}:${at}`, source.member.status === "running", source.timing))
   // The active line still names the last step between calls, but only a running step has a live clock.
   const now = running ?? (working ? calls.at(-1) : undefined)
   const since = running && times[calls.indexOf(running)]?.since
   const grouped = calls.length > 1 || calls.some(({ source }) => source.housekeeping === true)
   return <CallRun id={`${id}:run`} label={grouped ? runLine(calls, now) : null} status={status} since={since} calls={calls.map(({ at }) => `${id}:${at}`)}>
-    {calls.map(({ item, at, source }, index) => <ToolCall key={at} id={`${id}:${at}`} item={item} source={source} time={times[index]!} working={working && index === calls.length - 1} endedStatus={endedStatus} agentId={agentId} session={session} transcript={transcript} suppressLiveWait={suppressLiveWait} />)}
+    {calls.map(({ item, at, source }, index) => <ToolCall key={at} id={`${id}:${at}`} item={item} source={source} time={times[index]!} working={working && index === calls.length - 1} agentId={agentId} session={session} transcript={transcript} suppressLiveWait={suppressLiveWait} />)}
   </CallRun>
 })
 
@@ -388,13 +386,8 @@ function runLine(calls: readonly Call[], now: Call | undefined): string {
   return lead ? `${stepTense(lead.source.words!, "past")} and ${calls.length - 1} more` : activityRunLabel(calls.map(({ source }) => source.member))
 }
 
-// The open turn's latest call keeps running between calls; an ended turn never keeps a running indicator.
-const callStatus = (source: ActivitySource, working: boolean, endedStatus: "done" | "failed" | null) =>
-  endedStatus && source.member.status === "running"
-    ? endedStatus
-    : working && source.member.status === "done"
-      ? "running"
-      : source.member.status
+// The open turn's latest call keeps running between calls.
+const callStatus = (source: ActivitySource, working: boolean) => working && source.member.status === "done" ? "running" : source.member.status
 
 /** A wait in the transcript. One the person stopped (or a timer of it) ends at once (UI-OPTIMISTIC-01); the session brings it back on a refusal. */
 const StoppableWait = memo(function StoppableWait({ title, hint, status, background, session }: { readonly title: string; readonly hint: ActivitySource["hint"]; readonly status: ReturnType<typeof callStatus>; readonly background: NonNullable<ActivitySource["background"]>; readonly session: RoomSession }) {
@@ -421,11 +414,11 @@ const StoppableWait = memo(function StoppableWait({ title, hint, status, backgro
   return <WaitLine title={title} hint={hint} status={status} goalOwned={goalOwned} events={stoppedWakes ? taskEvents.filter(event => !(event.cancelWakeId !== undefined && stoppedWakes.has(event.cancelWakeId))) : taskEvents} {...stop ? { onRemoveAll: stop } : {}} onRemoveEvent={event => { void session.cancelWake(event.cancelWakeId!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }} />
 })
 
-const ToolCall = memo(function ToolCall({ id, item, source, time, working, endedStatus, agentId, session, transcript, suppressLiveWait }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly time: RunTime; readonly working: boolean; readonly endedStatus: "done" | "failed" | null; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript; readonly suppressLiveWait: boolean }) {
+const ToolCall = memo(function ToolCall({ id, item, source, time, working, agentId, session, transcript, suppressLiveWait }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly time: RunTime; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript; readonly suppressLiveWait: boolean }) {
   const blob = item.kind === "blob" ? item.blob : undefined
   const loaded = blob ? transcript.blobs[blob.blob_id] : undefined
   const load = blob && !loaded ? () => { void session.loadBlob(agentId, blob.blob_id) } : undefined
-  const status = callStatus(source, working, endedStatus)
+  const status = callStatus(source, working)
   // A thought still being written reads "Thinking …", and "Thought …" once the model has moved on.
   const finished = source.background?.finishedAt !== undefined && !source.background.wait
   const title = source.thought !== undefined ? `${status === "running" ? "Thinking" : "Thought"}${source.title ? ` ${source.title}` : ""}` : finished ? `Background command completed ${source.title}` : source.title
@@ -442,7 +435,7 @@ const ToolCall = memo(function ToolCall({ id, item, source, time, working, ended
   </CallRow>
 })
 
-const ActivityItem = memo(function ActivityItem({ id, item, source, working, endedStatus, agentId, session, transcript }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly working: boolean; readonly endedStatus: "done" | "failed" | null; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {
+const ActivityItem = memo(function ActivityItem({ id, item, source, working, agentId, session, transcript }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {
   const blob = item.kind === "blob" ? item.blob : undefined
   const loaded = blob ? transcript.blobs[blob.blob_id] : undefined
   const load = blob && !loaded ? () => { void session.loadBlob(agentId, blob.blob_id) } : undefined
@@ -452,7 +445,7 @@ const ActivityItem = memo(function ActivityItem({ id, item, source, working, end
   useEffect(() => { if (pending) load() }, [pending])
   if (item.kind === "entry" && source.compactionStartedAt !== undefined) {
     const key = item.entry.key
-    const running = !endedStatus && source.member.status === "running"
+    const running = source.member.status === "running"
     const time = observeRunTime(session, key, running, { startedAt: source.compactionStartedAt })
     return <div data-entry-key={key}>{running
       ? <CallRow id={key} title={source.title} status="running" time={time}><p className="ap-compaction-summary">Claude is summarising the conversation to free context.</p></CallRow>
@@ -461,7 +454,7 @@ const ActivityItem = memo(function ActivityItem({ id, item, source, working, end
   }
   if (plan) return <PlanCard plan={plan} />
   if (source.visual) return <div className="ap-visual-call"><HtmlVisual path={source.visual.path} caption="Page" wide={source.visual.wide} /></div>
-  const status = callStatus(source, working, endedStatus)
+  const status = working && source.member.status === "done" ? "running" : source.member.status
   // A pictured call always renders its image in place while keeping raw Input/Output details folded until expanded.
   if (source.pictured && source.toolText !== undefined) {
     if (blob && !loaded) {

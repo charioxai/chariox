@@ -131,6 +131,71 @@ test("row 1509: failed unresponsive turn explains why in plain words with next s
   assert.match(html, /The provider stopped responding\./, "plain headline appears in conversation")
   assert.match(html, /OpenCode stopped responding, so Chariox stopped this reply\./, "provider-specific plain explanation appears")
   assert.match(html, /Send your message again to continue\./, "next step appears in conversation")
-  assert.doesNotMatch(html, /ap-call-running|data-status="running"|class="[^"]*running[^"]*"/, "failed turn must clear every running indicator at once")
+  assert.doesNotMatch(html, /ap-call-running|data-status="running"|class="[^"]*(?:running|\blive\b)[^"]*"/, "failed turn must clear every running indicator at once")
   assert.doesNotMatch(html, /ap-clock-time/, "failed turn must not leave a live elapsed clock ticking")
+})
+
+test("row 1509: settled turn preserves running background commands and jobs while stopping regular running calls", () => {
+  const now = Date.now()
+  const entries = [
+    {
+      entry_index: 2,
+      entry: {
+        kind: "provider_tool",
+        text: JSON.stringify({
+          tool: "run_command",
+          status: "completed",
+          background: true,
+          started_at_ms: now - 25_000,
+          input: { command: "pnpm build" },
+        }),
+        merge_key: "tool:bg-1",
+      },
+    },
+    {
+      entry_index: 3,
+      entry: {
+        kind: "provider_tool",
+        text: JSON.stringify({
+          id: "job:build-42",
+          tool: "chariox.jobs.run",
+          status: "running",
+          started_at_ms: now - 20_000,
+          input: { command: "cargo test" },
+        }),
+        merge_key: "tool:job-42",
+      },
+    },
+  ]
+  const completedTurn = {
+    turn_id: "turn-bg",
+    started_at_ms: now - 30_000,
+    completed_at_ms: now - 1_000,
+    lifecycle: "completed",
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Start build in background" } },
+    entries,
+  } as unknown as SessionHistoryOutlineTurn
+  const html = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      transcript={{ turns: [completedTurn], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.match(html, /class="ap-step ap-run live"/, "group containing still-running background command/job keeps live state")
+  assert.match(html, /ap-clock-time/, "still-running background command/job group keeps live elapsed clock")
+
+  // Single-call turns verify individual ToolCall rows stay live too (background command + chariox.jobs.run job).
+  for (const entry of entries) {
+    const singleTurn = { ...completedTurn, turn_id: `turn-single-${entry.entry_index}`, entries: [entry] } as unknown as SessionHistoryOutlineTurn
+    const singleHtml = renderToStaticMarkup(
+      <RoomTranscript
+        agentId="a1"
+        transcript={{ turns: [singleTurn], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
+        session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+      />,
+    )
+    assert.match(singleHtml, /class="ap-step live"/, `individual settled-turn call ${entry.entry_index} stays live`)
+    assert.match(singleHtml, /ap-clock-time/, `individual settled-turn call ${entry.entry_index} keeps live elapsed clock`)
+  }
 })
