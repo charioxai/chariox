@@ -67,8 +67,8 @@ export const notificationCenterStyles = `
 .terminal-os .center-card-body span { display:inline; color:inherit; white-space:normal; overflow:visible; text-overflow:clip; line-height:inherit; }
 .terminal-os .center-card-body.has-inline-code { line-height:1.7; }
 .terminal-os .center-card-body code { padding:calc(var(--density-pad-block) / 4) var(--tooltip-radius); border:var(--rule); border-radius:calc(var(--density-radius) / 2); background:var(--paper); color:var(--ink); word-break:break-word; }
-.terminal-os .center-card-preview { display:grid; gap:calc(var(--density-pad-block) / 2); margin:0; padding:var(--density-gap); border:var(--rule); border-radius:calc(var(--density-radius) * 0.75); background:var(--paper); color:var(--ink); }
-.terminal-os .center-card-preview > div { display:grid; grid-template-columns:minmax(calc(var(--density-row) * 2), auto) minmax(0, 1fr); gap:var(--density-gap); align-items:baseline; }
+.terminal-os .center-card-preview { display:grid; grid-template-columns:minmax(calc(var(--density-row) * 2), auto) minmax(0, 1fr); gap:calc(var(--density-pad-block) / 2) var(--density-gap); margin:0; padding:var(--density-gap); border:var(--rule); border-radius:calc(var(--density-radius) * 0.75); background:var(--paper); color:var(--ink); }
+.terminal-os .center-card-preview > div { display:grid; grid-column:1 / -1; grid-template-columns:subgrid; align-items:baseline; }
 .terminal-os .center-card-preview dt { color:var(--muted); white-space:nowrap; }
 .terminal-os .center-card-preview dd { margin:0; color:var(--ink); white-space:pre-wrap; overflow-wrap:anywhere; }
 .terminal-os .center-list section[aria-label="For your information"] .center-card.is-read :is(.center-card-body, .center-card-message, .center-card-note) { color:var(--muted); }

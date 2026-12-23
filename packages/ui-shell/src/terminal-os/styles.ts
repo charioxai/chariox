@@ -150,8 +150,8 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .agent-work-item[data-has-inline-reply="true"] .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
 .terminal-os .agent-work-item[data-has-inline-preview="true"] { grid-template-columns: auto minmax(0, 1fr); row-gap: var(--density-gap); align-items: start; }
 .terminal-os .agent-work-item[data-has-inline-preview="true"] .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
-.terminal-os .work-preview-rows { grid-column: 1 / -1; display: grid; gap: calc(var(--density-pad-block) / 2); margin: 0; padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: color-mix(in srgb, var(--desktop) 55%, var(--panel)); color: var(--ink); }
-.terminal-os .work-preview-rows > div { display: grid; grid-template-columns: minmax(calc(var(--density-row) * 2), auto) minmax(0, 1fr); gap: var(--density-gap); align-items: baseline; }
+.terminal-os .work-preview-rows { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(calc(var(--density-row) * 2), auto) minmax(0, 1fr); gap: calc(var(--density-pad-block) / 2) var(--density-gap); margin: 0; padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: color-mix(in srgb, var(--desktop) 55%, var(--panel)); color: var(--ink); }
+.terminal-os .work-preview-rows > div { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: baseline; }
 .terminal-os .work-preview-rows dt { color: var(--muted); white-space: nowrap; }
 .terminal-os .work-preview-rows dd { margin: 0; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
 .terminal-os .work-inline-reply { display: flex; flex: 1 1 200px; min-width: 0; gap: 4px; margin: 0; }
