@@ -1993,11 +1993,18 @@ mod tests {
     }
 
     /// Row 1930: the home, not the worker, sends a leased turn again whose provider stopped
-    /// answering. A turn the person stopped, or one with a message behind it, is not repeated.
+    /// answering. A turn the person stopped, or one with a message behind it, is not repeated; one
+    /// that had started other work is, although that work keeps its task open.
     #[tokio::test]
     async fn the_home_repeats_a_leased_turn_only_when_nobody_stopped_it() {
-        for (stopped, queued) in [(false, false), (true, false), (false, true)] {
-            let (runtime, session, agent, attachment, _) =
+        use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+        for (stopped, queued, other_work) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let (runtime, session, agent, attachment, binding) =
                 mp11_fixture(crate::DaemonConfig::for_tests()).await;
             let mut config = runtime.owned.config_projection.snapshot();
             config.room_agent_tools = true;
@@ -2010,6 +2017,26 @@ mod tests {
             let prompt = mp11_submit(&runtime, &session, &agent, &attachment, "work");
             if queued {
                 mp11_submit(&runtime, &session, &agent, &attachment, "next message");
+            }
+            let store = &runtime.owned.durable_state_store;
+            if other_work {
+                let run = crate::provider::projected_leased_provider_run_id(
+                    &binding.leased_agent_id,
+                    "worker-run-1",
+                );
+                store
+                    .agent_lifecycle(Operation::RegisterObligation {
+                        owner: "owner".into(),
+                        room: session.clone(),
+                        agent: agent.clone(),
+                        prompt: prompt.id().into(),
+                        run: Some(run),
+                        id: "asked-another-agent".into(),
+                        kind: "delegate".into(),
+                        resource: Some("another-agent".into()),
+                        now: crate::session::unix_epoch_ms(),
+                    })
+                    .unwrap();
             }
             let active = || {
                 let session = runtime.owned.session_store.get_session(&session).unwrap();
@@ -2040,8 +2067,22 @@ mod tests {
             assert_eq!(
                 planned,
                 !stopped && !queued,
-                "stopped {stopped}, queued {queued}"
+                "stopped {stopped}, queued {queued}, other work {other_work}"
             );
+            if !stopped {
+                let told = runtime
+                    .owned
+                    .terminal_stream
+                    .notice_records()
+                    .iter()
+                    .filter(|notice| notice.message.contains(" stopped: "))
+                    .count();
+                assert_eq!(
+                    told,
+                    usize::from(queued),
+                    "the person reads once that the turn stopped, and only when it is not repeated"
+                );
+            }
             if queued {
                 let session = runtime.owned.session_store.get_session(&session).unwrap();
                 assert!(
@@ -2056,6 +2097,15 @@ mod tests {
             if !planned {
                 continue;
             }
+            let task = store
+                .agent_turn_task(&session, &agent, prompt.id())
+                .unwrap()
+                .expect("the ended turn has a task");
+            assert_eq!(
+                task.state == ExecutionState::Blocked,
+                other_work,
+                "{task:?}"
+            );
             assert!(active().is_none());
             assert_ne!(
                 runtime.owned.agent_store.get_agent(&agent).unwrap().state(),

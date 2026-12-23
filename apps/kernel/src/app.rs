@@ -181,7 +181,7 @@ pub(crate) use provider_processes::{
 pub(crate) use provider_run_read::ProviderRunReadService;
 pub(crate) use remote_lease::{
     DrainedLeasedProjection, HeldTurnRecovery, LeaseCallerBinding, PreparedLeasedProviderRun,
-    RemoteCompletionHarvest, RemoteLeaseRuntime,
+    RemoteCompletionHarvest, RemoteLeaseRuntime, LEASED_TURN_REPEAT_PREFIX,
 };
 #[cfg(test)]
 pub(crate) use remote_lease::{

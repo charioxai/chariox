@@ -327,6 +327,14 @@ impl KernelRuntimeState {
             crate::session::PromptQueueItem,
             u64,
         )> = None;
+        // Row 1930: a leased turn belongs to its home, which repeats one whose provider stopped
+        // answering or tells the person that it stopped. Its worker reports the failure alone.
+        let home_decides = active_prompt.workflow_run_id().is_none()
+            && owned
+                .provider_run_projection
+                .is_leased_provider_run(provider_run_id)
+            && failure.retryable
+            && failure.kind == crate::provider::TurnOutcomeKind::StreamEnded;
         let mut settlement_guard = None;
         let task_settlement = if !failure.is_error() {
             // A stop the person made (from Health) ends the task as a Stop does.
@@ -400,13 +408,10 @@ impl KernelRuntimeState {
                 }
                 // Row 1477: when a provider stops responding (`StreamEnded`) on a non-goal turn,
                 // retry the same request with backoff before recording a `"stopped, send again"`
-                // failure notice. Row 1930: a leased turn belongs to its home. Repeated here it
-                // would run under a prompt the home does not know, also after the home was told
-                // that the turn is over: the home repeats it.
+                // failure notice. A leased turn repeated here would run under a prompt the home
+                // does not know, also after the home was told that the turn is over.
                 if active_prompt.workflow_run_id().is_none()
-                    && !owned
-                        .provider_run_projection
-                        .is_leased_provider_run(provider_run_id)
+                    && !home_decides
                     && task.goal.is_none()
                     && failure.retryable
                     && failure.kind == crate::provider::TurnOutcomeKind::StreamEnded
@@ -496,6 +501,10 @@ impl KernelRuntimeState {
                 .await;
             self.call_agent_turn_failed(session_id, &agent_id, &failure, &provider_run);
         }
+        if let Some((task, _)) = task_settlement.as_ref().filter(|_| home_decides) {
+            // Counts as told: the home tells it, or repeats the turn.
+            let _ = owned.task_settlement_changed(task);
+        }
         Box::pin(self.finish_failed_agent_task_settlement(
             task_settlement,
             &active_prompt,
@@ -514,7 +523,10 @@ impl KernelRuntimeState {
         }
         // Recorded before any queued prompt or substitute is started, so the
         // agent's next turn carries the note (skip when an accepted yield settled cleanly or a retry is armed).
-        if failure.is_error() && !suppressed_failure {
+        if home_decides && !suppressed_failure {
+            // The home's repeat drops it again (`forget_repeated_request_durably`).
+            owned.remember_failed_request(session_id, &agent_id, &active_prompt, Some(&failure));
+        } else if failure.is_error() && !suppressed_failure {
             owned.record_failed_request(
                 session_id,
                 provider_run_id,

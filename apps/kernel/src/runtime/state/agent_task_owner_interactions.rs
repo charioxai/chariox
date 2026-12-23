@@ -207,12 +207,20 @@ impl KernelRuntimeOwnedState {
 
     /// True while this agent has an open task blocked on its owner (a recovery block or the
     /// agent's own question). Idle-queue resume leaves queued successors behind that hold
-    /// instead of starting them and superseding the blocked task.
+    /// instead of starting them and superseding the blocked task. The home's repeat of a leased
+    /// turn is no successor: it goes on with work that ran beside such a task or left one.
     pub(super) fn agent_has_open_blocked_task(
         &self,
         room: &str,
         agent_id: &str,
     ) -> Result<bool, DaemonError> {
+        if self.session_store.get_session(room).is_ok_and(|session| {
+            self.prompt_state_owner
+                .peek_next_queued_prompt(&session, agent_id)
+                .is_some_and(|next| next.id().starts_with(crate::app::LEASED_TURN_REPEAT_PREFIX))
+        }) {
+            return Ok(false);
+        }
         for task in self
             .durable_state_store
             .agent_unfinished_tasks(room, Some(agent_id))?

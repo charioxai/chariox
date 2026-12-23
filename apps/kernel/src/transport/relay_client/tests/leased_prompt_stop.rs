@@ -1287,63 +1287,122 @@ fn a_home_that_restarts_after_stop_ends_the_turn_without_its_window() {
 fn a_home_that_restarts_before_it_repeats_an_unanswered_turn_sends_it_once() {
     crate::test_support::isolated_env_test!();
     run_async_with_large_test_stack("repeat-home-restart", || async {
-        let _relay_test_guard = relay_client_test_guard().await;
-        let _test_home = RelayTestHome::new();
-        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
-        // Longer than this home lives.
-        world
-            .router
-            .runtime_state()
-            .delay_leased_turn_repeats_for_test(600_000);
-        let first = world.message("work whose provider goes quiet").await;
-        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
-            .await;
-        {
-            let mut worker = world.worker.lock().unwrap();
-            worker.provider_went_quiet = true;
-            worker.first_run_over = true;
-            worker.rest = true;
-        }
-        let repeat = format!("repeat:{first}");
-        let started = Instant::now();
-        loop {
-            let waits = world
-                .app
-                .lock()
-                .await
-                .prompt_owner_peek_next_queued_prompt(&world.session_id, &world.agent_id)
-                .expect("the home's queue should be readable");
-            if waits.is_some_and(|prompt| prompt.id() == repeat) {
-                break;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(10),
-                "the home plans no repeat"
-            );
-            sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(
-            world.worker.lock().unwrap().submitted,
-            std::slice::from_ref(&first),
-            "the repeat waits for its delay"
-        );
-
-        let world = world.restart_home().await;
-        let state = world.router.runtime_state();
-        let _recovery = world
-            .home
-            .run(async move { state.spawn_durable_restart_recovery() })
-            .await;
-        world.waiting_message_runs(&repeat).await;
-        world.sweep().await;
-        {
-            let worker = world.worker.lock().unwrap();
-            assert_eq!(worker.submitted, [first.clone(), repeat.clone()]);
-            assert!(!worker.overlapped);
-        }
-        assert_eq!(world.active().await, Some(repeat));
-        world.end().await;
+        a_home_restarts_before_the_repeat(false).await;
     });
+}
+
+/// The same for a turn that had asked another agent: its task stays open for the person.
+#[test]
+fn a_home_that_restarts_repeats_an_unanswered_turn_that_had_started_other_work() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("repeat-home-restart-work", || async {
+        a_home_restarts_before_the_repeat(true).await;
+    });
+}
+
+async fn a_home_restarts_before_the_repeat(other_work: bool) {
+    let _relay_test_guard = relay_client_test_guard().await;
+    let _test_home = RelayTestHome::new();
+    let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+    // Longer than this home lives.
+    world
+        .router
+        .runtime_state()
+        .delay_leased_turn_repeats_for_test(600_000);
+    let first = world.message("work whose provider goes quiet").await;
+    wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+        .await;
+    if other_work {
+        use crate::durable_state::agent_lifecycle::Operation;
+        let app = world.app.lock().await;
+        let now = crate::session::unix_epoch_ms();
+        for operation in [
+            Operation::RegisterObligation {
+                owner: "owner".into(),
+                room: world.session_id.clone(),
+                agent: world.agent_id.clone(),
+                prompt: first.clone(),
+                run: None,
+                id: "asked-another-agent".into(),
+                kind: "delegate".into(),
+                resource: Some("another-agent".into()),
+                now,
+            },
+            Operation::SourceOutcome {
+                room: world.session_id.clone(),
+                source: "another-agent".into(),
+                occurrence: "finished".into(),
+                success: true,
+                public_answer: Some(serde_json::json!({"kind": "delegate_finished"})),
+                now,
+            },
+        ] {
+            app.durable_state_store()
+                .agent_lifecycle(operation)
+                .unwrap();
+        }
+        for event in app
+            .durable_state_store()
+            .agent_inbox(&world.session_id, &world.agent_id, 0)
+            .unwrap()
+        {
+            app.durable_state_store()
+                .agent_lifecycle(Operation::Ack {
+                    room: world.session_id.clone(),
+                    agent: world.agent_id.clone(),
+                    sequence: event.sequence,
+                    handled: true,
+                    now,
+                    reader: None,
+                })
+                .unwrap();
+        }
+    }
+    {
+        let mut worker = world.worker.lock().unwrap();
+        worker.provider_went_quiet = true;
+        worker.first_run_over = true;
+        worker.rest = true;
+    }
+    let repeat = format!("repeat:{first}");
+    let started = Instant::now();
+    loop {
+        let waits = world
+            .app
+            .lock()
+            .await
+            .prompt_owner_peek_next_queued_prompt(&world.session_id, &world.agent_id)
+            .expect("the home's queue should be readable");
+        if waits.is_some_and(|prompt| prompt.id() == repeat) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the home plans no repeat"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        world.worker.lock().unwrap().submitted,
+        std::slice::from_ref(&first),
+        "the repeat waits for its delay"
+    );
+
+    let world = world.restart_home().await;
+    let state = world.router.runtime_state();
+    let _recovery = world
+        .home
+        .run(async move { state.spawn_durable_restart_recovery() })
+        .await;
+    world.waiting_message_runs(&repeat).await;
+    world.sweep().await;
+    {
+        let worker = world.worker.lock().unwrap();
+        assert_eq!(worker.submitted, [first.clone(), repeat.clone()]);
+        assert!(!worker.overlapped);
+    }
+    assert_eq!(world.active().await, Some(repeat));
+    world.end().await;
 }
 
 /// The worker acknowledges the stop, and its run never ends.

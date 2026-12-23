@@ -1046,6 +1046,25 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 native_skill_selections,
                 skill_context,
             )?;
+        if home_prompt_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(super::LEASED_TURN_REPEAT_PREFIX))
+        {
+            if let Err(error) = self.app.agents.forget_repeated_request_durably(
+                &self.app.durable_state_store(),
+                &leased_agent.backing_agent_id,
+                &prompt,
+            ) {
+                crate::logging::warn_with_fields(
+                    "daemon.prompt_delivery",
+                    "failed to clear the note of a request its home sends again",
+                    serde_json::json!({
+                        "leased_agent_id": leased_agent.id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
         let held_for_capacity = must_wait_for_capacity && dispatch.is_some();
         let dispatch = match dispatch {
             Some(dispatch) if held_for_capacity => {

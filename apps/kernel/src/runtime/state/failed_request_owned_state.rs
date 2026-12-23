@@ -21,6 +21,18 @@ impl KernelRuntimeOwnedState {
             agent_id,
             crate::agent::failed_request_notice(&reason),
         );
+        self.remember_failed_request(session_id, agent_id, failed_prompt, failure);
+    }
+
+    /// The note for the agent's next turn alone; nobody reads it.
+    pub(super) fn remember_failed_request(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        failed_prompt: &crate::session::PromptQueueItem,
+        failure: Option<&crate::provider::TurnOutcome>,
+    ) {
+        let reason = crate::agent::failed_request_reason(failure);
         if let Err(error) = self.agent_store.record_failed_request_durably(
             &self.durable_state_store,
             agent_id,

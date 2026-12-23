@@ -7,8 +7,7 @@
 use super::remote_prompt_worker_submission_runtime::remote_prompt_error_should_refresh_binding;
 use super::*;
 
-/// Names the prompt that repeats a leased turn after that turn.
-const LEASED_TURN_REPEAT_PREFIX: &str = "repeat:";
+use crate::app::LEASED_TURN_REPEAT_PREFIX;
 
 impl KernelRuntimeState {
     pub(super) async fn cancel_remote_agent_prompt_if_remote(

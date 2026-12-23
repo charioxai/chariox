@@ -133,6 +133,23 @@ impl AgentServiceStore {
         )
     }
 
+    /// The home sends the failed request `prompt` again: the note would tell the agent not to act
+    /// on what it is asked to do now.
+    pub(crate) fn forget_repeated_request_durably(
+        &self,
+        durable_state_store: &DurableKernelStateStore,
+        agent_id: &str,
+        prompt: &str,
+    ) -> Result<(), DaemonError> {
+        let excerpt = bounded_single_line(prompt, EXCERPT_CHARS);
+        self.update_failed_requests_durably(
+            durable_state_store,
+            agent_id,
+            "failed_request_repeated",
+            |pending| pending.retain(|pending| pending.excerpt != excerpt),
+        )
+    }
+
     fn update_failed_requests_durably(
         &self,
         durable_state_store: &DurableKernelStateStore,
