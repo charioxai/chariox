@@ -132,6 +132,7 @@ export function useDeviceLock(
 
   const runMutation = useCallback(async (
     op: (api: NonNullable<typeof client>) => Promise<DeviceLockState>,
+    keep = true,
   ): Promise<DeviceLockMutationResult> => {
     if (!client || !kernelId) {
       const refusal: DeviceLockRefusal = { code: "kernel_unavailable", message: "Connect to this device before changing lock settings." }
@@ -140,7 +141,7 @@ export function useDeviceLock(
     try {
       const next = await op(client)
       setError(null)
-      store.put(deviceLockResource, kernelId, undefined, next)
+      if (keep) store.put(deviceLockResource, kernelId, undefined, next)
       return { ok: true, state: next }
     } catch (err) {
       const refusal = deviceLockRefusal(err)
@@ -159,7 +160,8 @@ export function useDeviceLock(
     latestResult.current = await runMutation(api => api.unlock(pin))
   })
   const talkAction = useAction("device.lock.talk", async (on: boolean) => {
-    latestTalk.current = await runMutation(api => api.talk(on))
+    // The feed brings "Listening" within milliseconds. This answer was taken before that: kept, it would hide that the phone records.
+    latestTalk.current = await runMutation(api => api.talk(on), false)
   })
   const talkWhileLockedAction = useAction("device.lock.talk_while_locked", async (on: boolean) => {
     latestResult.current = await runMutation(api => api.setTalkWhileLocked(on))
