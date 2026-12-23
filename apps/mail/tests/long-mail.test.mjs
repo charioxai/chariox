@@ -48,29 +48,46 @@ test('one press shows all of a long email', inChrome, async (t) => {
   assert.match(await mail.locator('.reader-plain-body').textContent(), /Line 30000 of the report$/);
 });
 
+/** The reason stands in the email, right above the button and nothing over it, and not in the floating notice. */
+async function saysWhy(mail) {
+  const why = mail.locator('.reader-rest-error', { hasText: 'The rest of this email was not loaded.' });
+  await why.waitFor({ timeout: 5000 });
+  const more = mail.getByRole('button', { name: /^Show the whole email/ });
+  await more.scrollIntoViewIfNeeded();
+  const [text, button] = [await why.boundingBox(), await more.boundingBox()];
+  assert.ok(text.y + text.height <= button.y && button.y - text.y - text.height < 24, 'the reason stands right above the button');
+  assert.equal(await mail.locator('#toast-bar:not(.hidden)').count(), 0);
+}
+
+/** Once all of it is here, neither the button nor the reason is left. */
+async function allHere(mail) {
+  await mail.getByRole('button', { name: /^Show the whole email/ }).waitFor({ state: 'detached', timeout: 10_000 });
+  assert.equal(await mail.getByText(/was not loaded/).filter({ visible: true }).count(), 0);
+}
+
 test('when the rest does not come, the same button tries again', inChrome, async (t) => {
   const { page, mail } = await openLong(t, lines(30_000));
   const more = mail.getByRole('button', { name: /^Show the whole email/ });
   await more.waitFor({ timeout: 10_000 });
   await page.evaluate(() => { window.refuse = 'mail_read'; });
   await more.click();
-  await mail.locator('#toast-text', { hasText: 'The rest of this email was not loaded.' }).waitFor({ timeout: 5000 });
+  await saysWhy(mail);
   await page.evaluate(() => { window.refuse = null; });
   await more.click({ timeout: 3000 });
-  await more.waitFor({ state: 'detached', timeout: 10_000 });
+  await allHere(mail);
   assert.match(await mail.locator('.reader-plain-body').textContent(), /Line 30000 of the report$/);
 });
 
 for (const [what, broken, html] of [['text', 'bodyOffset', ''], ['page', 'htmlOffset', `<p>${'Report '.repeat(4_000)}</p>`], ['list of people', 'toOffset', '']]) {
   test(`an email opens with what is here when a later part of its ${what} does not come`, inChrome, async (t) => {
     const { page, mail } = await openLong(t, lines(1_500), html, broken);
-    await mail.locator('#toast-text', { hasText: 'The rest of this email was not loaded.' }).waitFor({ timeout: 5000 });
+    await saysWhy(mail);
     if (!html) assert.match(await mail.locator('.reader-plain-body').textContent(), /^Line 1 of the report/);
     const more = mail.getByRole('button', { name: /^Show the whole email/ });
     await more.waitFor({ timeout: 5000 });
     await page.evaluate(() => { window.broken = null; });
     await more.click();
-    await more.waitFor({ state: 'detached', timeout: 10_000 });
+    await allHere(mail);
     if (!html) assert.match(await mail.locator('.reader-plain-body').textContent(), /Line 1500 of the report$/);
   });
 }
@@ -80,9 +97,10 @@ for (const [what, broken] of [['people', 'toOffset'], ['files', 'attachmentOffse
     const { page, mail } = await openLong(t, 'See you at noon.', '', broken);
     const more = mail.getByRole('button', { name: 'Show the whole email', exact: true });
     await more.waitFor({ timeout: 5000 });
+    await saysWhy(mail);
     await page.evaluate(() => { window.broken = null; });
     await more.click();
-    await more.waitFor({ state: 'detached', timeout: 5000 });
+    await allHere(mail);
     assert.equal(await mail.locator('.reader-attachments .att-chip').count(), 25);
     await mail.getByRole('button', { name: 'Details', exact: true }).click();
     await mail.getByText(/person45@example\.net/).first().waitFor({ timeout: 5000 });

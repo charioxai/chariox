@@ -1423,6 +1423,8 @@ input[type="checkbox"]:checked {
 }
 
 .reader-more { margin-top: var(--space-3); }
+.reader-rest-error { margin: var(--space-3) 0 0; overflow-wrap: anywhere; }
+.reader-rest-error + .reader-more { margin-top: var(--space-2); }
 .reader-attachments {
   display: flex;
   flex-wrap: wrap;

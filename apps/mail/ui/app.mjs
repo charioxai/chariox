@@ -633,8 +633,9 @@ const reader = createReaderView({
       setStatus('Loading the whole email…');
       try {
         await fetchRest(callBackend, message, ['to', 'cc', 'files', 'text', 'html']);
+        message.restNotLoaded = null;
       } catch (err) {
-        restNotLoaded(err);
+        message.restNotLoaded = err;
       } finally {
         setStatus('');
         reader.render(state);
@@ -1062,10 +1063,6 @@ async function applyAgentComposeDraft(draftId, draftVersion, { force = false } =
   if (opened) lastAppliedAgentComposeKey = key;
 }
 
-function restNotLoaded(err) {
-  showToast(`The rest of this email was not loaded. ${err?.message || ''}`.trim(), { tone: 'danger' });
-}
-
 let openingTurn = 0;
 
 async function openConversation(msg) {
@@ -1115,7 +1112,7 @@ async function openConversation(msg) {
 
     // Everyone it went to, all its files, and enough of the text that a newsletter is never cut off.
     // When a later piece does not come, the person still gets what is here, and the button for the rest.
-    const missing = await fetchRest(callBackend, selected, ['to', 'cc', 'files'])
+    selected.restNotLoaded = await fetchRest(callBackend, selected, ['to', 'cc', 'files'])
       .then(() => fetchRest(callBackend, selected, [selected.sanitizedHtmlExcerpt ? 'html' : 'text'], 512 * 1024))
       .then(() => null, (err) => err);
 
@@ -1130,7 +1127,6 @@ async function openConversation(msg) {
     renderAll();
     void refreshMessages();
     setStatus('');
-    if (missing) restNotLoaded(missing);
   } catch (err) {
     if (turn !== openingTurn) return;
     setStatus('');

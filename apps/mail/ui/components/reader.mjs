@@ -439,6 +439,13 @@ export function createReaderView({
       ? (msg.nextHtmlOffset != null ? msg.sanitizedHtmlTotalBytes - msg.nextHtmlOffset : 0)
       : (msg.nextBodyOffset != null ? msg.textBodyTotalBytes - msg.nextBodyOffset : 0);
     if (missing > 0 || hasRest(msg, ['to', 'cc', 'files'])) {
+      if (msg.restNotLoaded) {
+        const why = document.createElement('p');
+        why.className = 'field-error reader-rest-error';
+        why.setAttribute('role', 'alert');
+        why.textContent = `The rest of this email was not loaded. ${msg.restNotLoaded.message || ''}`.trim();
+        bodyWrap.append(why);
+      }
       const moreBtn = document.createElement('button');
       moreBtn.type = 'button';
       moreBtn.className = 'btn-secondary reader-more';
@@ -562,6 +569,7 @@ export function createReaderView({
           m.to?.length, m.nextToOffset ?? null,
           m.cc?.length, m.nextCcOffset ?? null,
           m.attachments?.length, m.nextAttachmentOffset ?? null,
+          m.restNotLoaded?.message ?? null,
           state.remoteImagePolicy.isAllowed(
             m.id,
             normalizeSenderEmail(m.from),
