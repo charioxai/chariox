@@ -174,8 +174,10 @@ pub(crate) async fn load_while_locked<Loading: std::future::Future<Output = bool
             unlocked = locked.wait_for(|locked| !locked) => unlocked.is_ok(),
             unlocked = load => unlocked,
         };
-        // Also a load that a press began.
-        stop();
+        // Also a load that a press began. Not turned on, it can only be somebody else's.
+        if rest() != Rest::Soon {
+            stop();
+        }
         if !unlocked {
             return;
         }

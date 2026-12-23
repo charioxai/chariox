@@ -176,7 +176,8 @@ async fn row_1409_a_warm_phone_loads_the_models_once_it_is_cooler() {
     };
     assert_eq!(done(&[(10, true)], cooler_at_100).await, [("load", 105)]);
     assert_eq!(done(&[(10, true)], |_| Rest::InUse).await, []);
-    assert_eq!(done(&[(10, true)], |_| Rest::Soon).await, []);
+    let not_turned_on = done(&[(10, true), (500, false)], |_| Rest::Soon).await;
+    assert_eq!(not_turned_on, []);
 }
 
 #[test]
