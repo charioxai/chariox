@@ -1,13 +1,19 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // One text in a conversation. A long press (phone), a right-click or Enter opens its actions: Copy and Delete.
-import { memo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react"
+import { memo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react"
 import type { SmsMessageRecord } from "@chariox/terminal-domain"
 import { DictationMenu } from "../../dictation-menu.js"
 import { Overlay } from "../../overlay.js"
 import { reportUiError } from "../../ui-error.js"
 import { useCompact } from "../../use-compact.js"
 import { useTileLongPress } from "../../use-tile-long-press.js"
+
+/** The page's selection when it reaches into `bubble`. */
+function selectionIn(bubble: HTMLElement): Selection | null {
+  const selection = bubble.ownerDocument.getSelection()
+  return selection && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(bubble) ? selection : null
+}
 
 export const MessageBubble = memo(function MessageBubble({ message, newest, disabled, remove, children }: {
   readonly message: SmsMessageRecord
@@ -22,10 +28,17 @@ export const MessageBubble = memo(function MessageBubble({ message, newest, disa
   const [panel, setPanel] = useState<"menu" | "confirm" | null>(null)
   const close = () => setPanel(null)
   const press = useTileLongPress(() => setPanel("menu"))
+  // Words the person marked keep the browser's own menu. Safari on a Mac marks the word under the pointer by
+  // itself before the menu event, so what the person marked is what is marked when the button goes down.
+  const marked = useRef(false)
+  const onPointerDown = (event: PointerEvent<HTMLElement>) => {
+    marked.current = selectionIn(event.currentTarget) !== null
+    press.onPointerDown(event)
+  }
   const onContextMenu = (event: MouseEvent<HTMLElement>) => {
-    // Words the person marked keep the browser's own menu.
-    const marked = event.currentTarget.ownerDocument.getSelection()
-    if (marked && !marked.isCollapsed && marked.containsNode(event.currentTarget, true)) return
+    const selection = selectionIn(event.currentTarget)
+    if (selection && marked.current) return
+    selection?.removeAllRanges()
     press.onContextMenu(event)
   }
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -45,7 +58,7 @@ export const MessageBubble = memo(function MessageBubble({ message, newest, disa
   return <div className="messages-bubble-wrap" data-message-id={message.message_id} data-direction={message.direction}
     data-state={message.state} data-sent-by={message.sent_by}>
     <div className="messages-bubble" ref={bubble} role="group" tabIndex={newest ? 0 : -1} data-menu-open={panel === "menu" || undefined}
-      onPointerDown={press.onPointerDown} onPointerMove={press.onPointerMove} onPointerUp={press.onPointerUp}
+      onPointerDown={onPointerDown} onPointerMove={press.onPointerMove} onPointerUp={press.onPointerUp}
       onPointerCancel={press.onPointerCancel} onPointerLeave={press.onPointerLeave} onTouchEnd={press.onTouchEnd}
       onContextMenu={onContextMenu} onKeyDown={onKeyDown}
     >{message.body}</div>

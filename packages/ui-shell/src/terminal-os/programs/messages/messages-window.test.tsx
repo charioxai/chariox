@@ -193,6 +193,39 @@ test("row 1983: a long press on one text deletes that text alone, after a questi
   }
 })
 
+test("row 1983: a right-click opens the menu though the browser marks a word by itself, but not on words the person marked", async () => {
+  const page = await openConversation(["Birnbaum am Zaun", "Kirschkern im Schuh"])
+  const text = page.bubble("Birnbaum am Zaun")
+  const selection = page.doc.getSelection()!
+  const press = () => act(async () => {
+    text.dispatchEvent(Object.assign(new page.dom.window.MouseEvent("pointerdown", { bubbles: true, button: 2 }), { pointerType: "mouse", pointerId: 1 }))
+  })
+  const mark = () => selection.setBaseAndExtent(text.firstChild!, 0, text.firstChild!, 8)
+  // True when the browser may still show its own menu.
+  const menuEvent = async () => {
+    let own = true
+    await act(async () => { own = text.dispatchEvent(new page.dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 })) })
+    return own
+  }
+  const menu = () => page.doc.querySelector('[role="menu"][aria-label="Message actions"]')
+  try {
+    mark()
+    await press()
+    assert.equal(await menuEvent(), true, "marked words keep the browser's menu")
+    assert.ok(!menu())
+    assert.equal(selection.toString(), "Birnbaum")
+
+    selection.removeAllRanges()
+    await press()
+    mark()
+    assert.equal(await menuEvent(), false)
+    assert.ok(menu(), "the word Safari marked is not the person's")
+    assert.equal(selection.isCollapsed, true, "and does not keep the next right-click from the menu")
+  } finally {
+    page.cleanup()
+  }
+})
+
 test("row 1983: the keyboard reaches each text, and the last one closes the conversation without an error", async () => {
   const page = await openConversation(["Birnbaum am Zaun", "Kirschkern im Schuh"])
   const key = (target: HTMLElement, name: string) => act(async () => {
