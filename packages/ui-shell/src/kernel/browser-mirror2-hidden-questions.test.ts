@@ -10,9 +10,9 @@ const packet = (sequence: number, reset: boolean) => reset
   ? { wire: 2, subscription_id: 's', tab_id: 't', generation: 1, document_id: 'd', sequence, base_sequence: null, reset, css_width: 1280, css_height: 800, device_scale_factor: 1, scroll: [0, 0], focused: null, selection: null, root: 'n1', nodes: [[1, 0, 1], [1, 1, 'html']], ops: [], resources: [], tiles: [], snapshot_complete: true }
   : { wire: 2, sequence, ops: [] }
 
-/** A page copy of a page that answers its first question and then hangs. `open` holds what the kernel has not answered. */
-async function hangingCopy() {
-  let shown = true, first = true
+/** A page copy of a page that answers its first question (or not even that) and then hangs. `open` holds what the kernel has not answered. */
+async function hangingCopy(answersFirst = true) {
+  let shown = true, first = answersFirst
   const open: Array<{ command: Command; end(): void }> = []
   const transport = { protocolVersion: 1051, request: async (request: unknown) => {
     const command = (request as { KernelBrowser: { command: Command } }).KernelBrowser.command
@@ -25,7 +25,7 @@ async function hangingCopy() {
   const failures: unknown[] = []
   const mirror = await attachBrowserMirror2(transport as never, {} as HTMLElement, { tab_id: 't', generation: 1, device_scale_factor: 1 } as never, { failure: error => failures.push(error), diagnostic: (stage, error) => failures.push([stage, error]) },
     { waitMs: 200, renderer: renderer as never, liveCredits: () => shown ? Number.POSITIVE_INFINITY : 1 })
-  for (let i = 0; i < 100 && open.length < 8; i++) await pause(5)
+  for (let i = 0; i < 100 && open.length < (answersFirst ? 8 : 1); i++) await pause(5)
   return { mirror, open, failures, hide: () => { shown = false; mirror.rest() }, show: () => { shown = true; mirror.wake() } }
 }
 
@@ -91,5 +91,14 @@ test('row 1905: a page that is seen asks on after a flush, however long it was q
   const after = copy.open.slice(before)
   assert.equal(after[0]!.command.flush, true)
   assert.ok(after.filter(entry => !entry.command.flush).length >= 2, `${after.length} questions`)
+  await copy.mirror.close()
+})
+
+test('row 1905: a page hidden before its first packet is not asked for as a whole a second time', async () => {
+  const copy = await hangingCopy(false)
+  assert.deepEqual(copy.open.map(entry => entry.command.after_sequence), [0], 'the first question asks for the whole page')
+  for (let i = 0; i < 3; i++) { copy.hide(); await pause(10); copy.show(); await pause(10) }
+  copy.hide(); await pause(20)
+  assert.equal(copy.open.length, 1, JSON.stringify(copy.open.map(entry => entry.command)))
   await copy.mirror.close()
 })

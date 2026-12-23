@@ -4379,8 +4379,9 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
       if (outstanding.some(entry => entry.wait > waitMs)) endWaits(this)
       fill()
     },
-    /** Row 1905: the page is hidden. One flush ends the questions of its window and tells the kernel that nobody sees this copy. */
-    rest() { hideUntold = ending; if (!closed) endWaits(this) },
+    /** Row 1905: the page is hidden. One flush ends the questions of its window and tells the kernel that nobody sees this copy.
+     * Before the first packet it would ask for the whole page a second time; the kernel counts such a copy as never seen anyway. */
+    rest() { if (closed || !applied) return; hideUntold = ending; endWaits(this) },
     async close(options?:{preserveFrame?:boolean}) { releasePriority(); releaseRetention(); clearTimeout(firstWait); if (!closed) { closed = true; inflater?.close() } renderer.close(options); await closeRemote() },
     takeover: () => request({ op: 'display_takeover', tab_id: binding.tab_id, generation: binding.generation }),
     release: () => request({ op: 'display_release', tab_id: binding.tab_id, generation: binding.generation }),
