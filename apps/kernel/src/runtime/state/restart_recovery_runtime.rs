@@ -1977,11 +1977,7 @@ impl KernelRuntimeState {
             workflow_rendered_prompt.as_deref(),
             workflow_dispatch_prompt.as_deref(),
         );
-        let adapter_key = crate::provider::adapter_key_for_provider(agent.provider());
-        let keeps_native_session = agent
-            .provider_resume_state()
-            .provider_session_id(adapter_key)
-            .is_some();
+        let keeps_native_session = self.owned.resumes_latest_native_session(agent);
         let request_text = (!keeps_native_session).then(|| prompt.prompt().to_string());
         self.dispatch_prompt_continuation(
             session.id(),

@@ -399,8 +399,10 @@ impl KernelRuntimeOwnedState {
                 let resume = current.provider_resume_state().after_profile_change(
                     current.provider(),
                     &source_account,
+                    current.model(),
                     &pending.provider,
                     &pending.account_profile,
+                    pending.model.as_deref(),
                 );
                 current.set_provider(pending.provider.clone());
                 current.set_account_profile(Some(pending.account_profile.clone()));

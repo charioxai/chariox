@@ -205,8 +205,10 @@ impl RemoteLeaseRuntime<'_> {
         let resume_state = backing_agent.provider_resume_state().after_profile_change(
             backing_agent.provider(),
             &source_account,
+            backing_agent.model(),
             &provider,
             &account_profile,
+            model.as_deref(),
         );
         let mut backing_updated = self
             .app

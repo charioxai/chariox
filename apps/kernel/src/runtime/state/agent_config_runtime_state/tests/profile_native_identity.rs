@@ -285,3 +285,132 @@ async fn a_running_process_output_never_writes_its_account_over_a_mid_turn_accou
         "the old process's output wrote its account back over the change"
     );
 }
+
+/// A -> B -> A while a turn runs: the switch back restores A's own conversation, but the turn
+/// runs in B's. The next process starts A's, so the turn's request is repeated there and B's
+/// conversation is never written over A's link.
+#[tokio::test]
+async fn row_463_a_mid_turn_switch_back_does_not_take_the_restored_link_for_the_running_one() {
+    let root = crate::test_support::TestWorktree::new("profile-mid-turn-switch-back");
+    let (app, runtime, session, agent) = agent_config_runtime_in_worktree(
+        crate::config::DaemonConfig::for_tests(),
+        crate::session::DEFAULT_LOCAL_USER_ID,
+        root.session_request(),
+    )
+    .await;
+    super::seeded_catalog::seed_claude_aliases(&app, "claude-headless").await;
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let first = runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "claude", "default")
+        .unwrap()
+        .profile_id;
+    let second = app
+        .lock()
+        .await
+        .provider_account_profile_registry()
+        .create_managed(owner, "claude", "Second")
+        .unwrap()
+        .profile_id;
+    let run_on = |account: &str, native_session: &str| {
+        let mut request = LaunchProviderRequest::new(
+            &session,
+            "claude",
+            "claude-headless",
+            account,
+            "claude-haiku-5-5",
+        )
+        .with_agent_id(&agent)
+        .with_resume_state(ProviderResumeState::from_claude_session_id(native_session));
+        crate::account_profile::bind_provider_account_authority(
+            &mut request,
+            owner.into(),
+            account.to_string(),
+        );
+        let mut run = RuntimeProviderRun::new(
+            format!("run-of-{native_session}"),
+            &request,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "metadata-only-switch-back".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: vec![],
+                pty_env: Default::default(),
+                pty_env_remove: vec![],
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        run.mark_running();
+        run
+    };
+
+    // The agent left the first account's conversation and runs a turn on the second.
+    let left_first = ProviderResumeState::from_claude_session_id("first-session")
+        .after_profile_change(
+            "claude-headless",
+            &first,
+            Some("haiku"),
+            "claude-headless",
+            &second,
+            Some("haiku"),
+        );
+    runtime
+        .owned
+        .agent_store
+        .set_agent_runtime_profile_with_account_profile(
+            &agent,
+            "claude-headless",
+            Some("haiku".into()),
+            None,
+            Some(second.clone()),
+            ProviderResumeState::from_claude_session_id("second-session")
+                .with_preserved_remembered_sessions(&left_first),
+        )
+        .unwrap();
+    let running = run_on(&second, "second-session");
+    runtime
+        .owned
+        .provider_store
+        .write()
+        .insert_run_for_test(running.clone());
+    sync_active_prompt(&app, &session, &agent).await;
+    let on_second = runtime.owned.agent_store.get_agent(&agent).unwrap();
+    let continues = crate::runtime::state::agent_settings_swap_runtime::continues_native_session;
+    assert!(continues(&on_second, &running), "its own turn goes on");
+
+    let back = runtime
+        .update_agent_profile(
+            &session,
+            &agent,
+            owner,
+            None,
+            Some(first.clone()),
+            None,
+            None,
+        )
+        .await
+        .expect("a running agent accepts an account change");
+
+    assert_eq!(back.provider_account_profile(), first);
+    assert_eq!(
+        back.provider_resume_state().claude_session_id(),
+        Some("first-session"),
+        "the first account's link is restored"
+    );
+    assert_eq!(
+        back.provider_resume_state()
+            .remembered_session_id("claude", &second),
+        Some("second-session")
+    );
+    assert!(
+        !continues(&back, &running),
+        "the restored conversation has not seen the running turn"
+    );
+    assert!(
+        continues(&back, &run_on(&first, "first-session")),
+        "a turn that ran on the first account all along goes on in its conversation"
+    );
+}

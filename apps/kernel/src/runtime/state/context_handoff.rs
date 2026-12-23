@@ -481,6 +481,44 @@ impl super::KernelRuntimeOwnedState {
         })
     }
 
+    /// Whether the native session the agent resumes is the one that gave its latest answer. A
+    /// session restored from an earlier account or provider has missed the turns since. An answer
+    /// recorded without a session id counts as the resumed session's own, and so does one that
+    /// cannot be read.
+    pub(super) fn resumes_latest_native_session(
+        &self,
+        agent: &crate::agent::AgentInstance,
+    ) -> bool {
+        let adapter_key = crate::provider::adapter_key_for_provider(agent.provider());
+        let Some(resumed) = agent
+            .provider_resume_state()
+            .provider_session_id(adapter_key)
+        else {
+            return false;
+        };
+        match self
+            .operational_history_store
+            .load_latest_provider_output_event(agent.session_id(), agent.id())
+        {
+            Ok(latest) => latest
+                .as_ref()
+                .and_then(answered_session)
+                .is_none_or(|latest| latest == resumed),
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.provider_context_handoff",
+                    "failed to read which provider session gave the agent's latest answer",
+                    serde_json::json!({
+                        "session_id": agent.session_id(),
+                        "agent_id": agent.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+                true
+            }
+        }
+    }
+
     /// The handoff a prompt to `target_run` carries: an explicit fork or
     /// substitute handoff, otherwise the agent's conversation whenever the
     /// run's native session does not hold it yet. That covers provider and

@@ -167,7 +167,16 @@ pub struct ProviderResumeState {
     /// Native conversation links remembered per canonical provider family and account profile
     /// when the agent switches away, so switching back resumes the earlier conversation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    remembered_sessions: BTreeMap<String, BTreeMap<String, String>>,
+    remembered_sessions: BTreeMap<String, BTreeMap<String, RememberedSession>>,
+}
+
+/// A native conversation the agent left, with the model it last ran on: a model with a smaller
+/// context window may not be able to resume its transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RememberedSession {
+    session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
 }
 
 impl ProviderResumeState {
@@ -212,10 +221,10 @@ impl ProviderResumeState {
                 .remembered_sessions
                 .entry(provider.clone())
                 .or_default();
-            for (account, session_id) in accounts {
+            for (account, session) in accounts {
                 entry
                     .entry(account.clone())
-                    .or_insert_with(|| session_id.clone());
+                    .or_insert_with(|| session.clone());
             }
         }
         next
@@ -227,10 +236,16 @@ impl ProviderResumeState {
         self.remembered_sessions
             .get(family)
             .and_then(|accounts| accounts.get(&account))
-            .map(String::as_str)
+            .map(|session| session.session_id.as_str())
     }
 
-    fn remember_session(&mut self, provider_family: &str, account_profile: &str, session_id: &str) {
+    fn remember_session(
+        &mut self,
+        provider_family: &str,
+        account_profile: &str,
+        model: Option<&str>,
+        session_id: &str,
+    ) {
         let trimmed = session_id.trim();
         if provider_family.is_empty() || trimmed.is_empty() {
             return;
@@ -240,16 +255,33 @@ impl ProviderResumeState {
             .or_default()
             .insert(
                 Self::normalized_account_key(account_profile),
-                trimmed.to_string(),
+                RememberedSession {
+                    session_id: trimmed.to_string(),
+                    model: model.map(str::to_string),
+                },
             );
     }
 
+    /// The remembered link the target can resume. It stays remembered when the target model's
+    /// window is smaller than that of the model the conversation ran on: the transcript may not
+    /// fit, so the target starts fresh with the kernel's own handoff.
     fn take_remembered_session(
         &mut self,
         provider_family: &str,
         account_profile: &str,
+        model: Option<&str>,
     ) -> Option<String> {
         let account = Self::normalized_account_key(account_profile);
+        let window = |model: Option<&str>| {
+            super::model_context_window_tokens(provider_family, model.unwrap_or("default"))
+        };
+        let remembered = self
+            .remembered_sessions
+            .get(provider_family)?
+            .get(&account)?;
+        if window(model) < window(remembered.model.as_deref()) {
+            return None;
+        }
         let removed = self
             .remembered_sessions
             .get_mut(provider_family)
@@ -261,7 +293,7 @@ impl ProviderResumeState {
         {
             self.remembered_sessions.remove(provider_family);
         }
-        removed
+        removed.map(|session| session.session_id)
     }
 
     pub fn required_native_session(&self) -> Option<&super::RequiredNativeSession> {
@@ -446,8 +478,10 @@ impl ProviderResumeState {
         &self,
         from_provider: &str,
         from_account_profile: &str,
+        from_model: Option<&str>,
         to_provider: &str,
         to_account_profile: &str,
+        to_model: Option<&str>,
     ) -> Self {
         let from_family =
             super::canonical_provider_family(from_provider).unwrap_or_else(|| from_provider.trim());
@@ -465,9 +499,11 @@ impl ProviderResumeState {
             .without_provider_session_id(from_family)
             .without_provider_session_id(to_family);
         if let Some(session_id) = self.provider_session_id(from_family) {
-            next.remember_session(from_family, from_account_profile, session_id);
+            next.remember_session(from_family, from_account_profile, from_model, session_id);
         }
-        if let Some(restored) = next.take_remembered_session(to_family, to_account_profile) {
+        if let Some(restored) =
+            next.take_remembered_session(to_family, to_account_profile, to_model)
+        {
             let _ = next.set_provider_session_id(to_family, restored);
         }
         next
@@ -1462,9 +1498,11 @@ mod tests {
         let mut state = ProviderResumeState::from_codex_thread_id("thread-1");
         state.set_claude_session_id("claude-1");
 
-        let model_change = state.after_profile_change("codex", "work", "codex", "work");
-        let account_change = state.after_profile_change("codex", "work", "codex", "personal");
-        let provider_change = state.after_profile_change("codex", "work", "claude", "work");
+        let model_change = state.after_profile_change("codex", "work", None, "codex", "work", None);
+        let account_change =
+            state.after_profile_change("codex", "work", None, "codex", "personal", None);
+        let provider_change =
+            state.after_profile_change("codex", "work", None, "claude", "work", None);
 
         assert_eq!(model_change.codex_thread_id(), Some("thread-1"));
         assert_eq!(account_change.codex_thread_id(), None);
@@ -1480,7 +1518,7 @@ mod tests {
             for to in ["claude", "claude-p", "claude-headless"] {
                 let mut state = ProviderResumeState::from_claude_session_id("previous-account");
                 state.set_codex_thread_id("unrelated-thread");
-                let changed = state.after_profile_change(from, "work", to, "personal");
+                let changed = state.after_profile_change(from, "work", None, to, "personal", None);
                 assert_eq!(changed.claude_session_id(), None, "{from} -> {to}");
                 assert_eq!(changed.codex_thread_id(), Some("unrelated-thread"));
             }
@@ -1493,7 +1531,7 @@ mod tests {
             let mut state = ProviderResumeState::from_claude_session_id("claude-account");
             state.set_codex_thread_id("codex-account");
             for (from, to) in [("codex", mode), (mode, "codex")] {
-                let changed = state.after_profile_change(from, "work", to, "personal");
+                let changed = state.after_profile_change(from, "work", None, to, "personal", None);
                 assert!(changed.is_empty(), "{from} -> {to}");
             }
         }
@@ -1503,7 +1541,7 @@ mod tests {
     fn provider_resume_state_preserves_same_account_across_claude_modes() {
         let state = ProviderResumeState::from_claude_session_id("same-account");
         assert_eq!(
-            state.after_profile_change("claude-p", "work", "claude-headless", "work"),
+            state.after_profile_change("claude-p", "work", None, "claude-headless", "work", None),
             state
         );
     }
@@ -1514,7 +1552,7 @@ mod tests {
 
         // Accidental tap to another provider and right back without running a turn.
         let switched_to_codex =
-            initial.after_profile_change("claude", "default", "codex", "default");
+            initial.after_profile_change("claude", "default", None, "codex", "default", None);
         assert!(switched_to_codex.is_empty());
         assert!(!switched_to_codex.is_serialization_empty());
         assert_eq!(
@@ -1527,7 +1565,7 @@ mod tests {
         let persisted: ProviderResumeState =
             serde_json::from_slice(&serde_json::to_vec(&switched_to_codex).unwrap()).unwrap();
         let back_to_claude =
-            persisted.after_profile_change("codex", "default", "claude", "default");
+            persisted.after_profile_change("codex", "default", None, "claude", "default", None);
         assert_eq!(back_to_claude.claude_session_id(), Some("claude-default-1"));
         assert_eq!(back_to_claude.codex_thread_id(), None);
         assert!(back_to_claude
@@ -1538,7 +1576,7 @@ mod tests {
         let codex_active = ProviderResumeState::from_codex_thread_id("codex-default-1")
             .with_preserved_remembered_sessions(&switched_to_codex);
         let back_from_codex =
-            codex_active.after_profile_change("codex", "default", "claude", "default");
+            codex_active.after_profile_change("codex", "default", None, "claude", "default", None);
         assert_eq!(
             back_from_codex.claude_session_id(),
             Some("claude-default-1")
@@ -1548,14 +1586,14 @@ mod tests {
             back_from_codex.remembered_session_id("codex", "default"),
             Some("codex-default-1")
         );
-        let back_to_codex =
-            back_from_codex.after_profile_change("claude", "default", "codex", "default");
+        let back_to_codex = back_from_codex
+            .after_profile_change("claude", "default", None, "codex", "default", None);
         assert_eq!(back_to_codex.codex_thread_id(), Some("codex-default-1"));
         assert_eq!(back_to_codex.claude_session_id(), None);
 
         // Switching accounts on the same provider isolates links per account and restores on return.
         let work_claude =
-            back_from_codex.after_profile_change("claude", "default", "claude", "work");
+            back_from_codex.after_profile_change("claude", "default", None, "claude", "work", None);
         assert_eq!(work_claude.claude_session_id(), None);
         assert_eq!(
             work_claude.remembered_session_id("claude", "default"),
@@ -1563,8 +1601,8 @@ mod tests {
         );
         let work_with_session = ProviderResumeState::from_claude_session_id("claude-work-1")
             .with_preserved_remembered_sessions(&work_claude);
-        let back_to_default_claude =
-            work_with_session.after_profile_change("claude", "work", "claude", "default");
+        let back_to_default_claude = work_with_session
+            .after_profile_change("claude", "work", None, "claude", "default", None);
         assert_eq!(
             back_to_default_claude.claude_session_id(),
             Some("claude-default-1")
@@ -1573,6 +1611,58 @@ mod tests {
             back_to_default_claude.remembered_session_id("claude", "work"),
             Some("claude-work-1")
         );
+    }
+
+    #[test]
+    fn row_463_a_smaller_window_never_resumes_a_conversation_of_a_larger_one() {
+        let large = ProviderResumeState::from_claude_session_id("claude-large")
+            .after_profile_change(
+                "claude",
+                "default",
+                Some("sonnet"),
+                "codex",
+                "default",
+                Some("gpt-6"),
+            );
+        let back_on = |state: &ProviderResumeState, model: Option<&str>| {
+            state.after_profile_change(
+                "codex",
+                "default",
+                Some("gpt-6"),
+                "claude",
+                "default",
+                model,
+            )
+        };
+
+        let smaller = back_on(&large, Some("haiku"));
+        assert_eq!(smaller.claude_session_id(), None);
+        assert_eq!(
+            smaller.remembered_session_id("claude", "default"),
+            Some("claude-large"),
+            "a model with the larger window can still return to it"
+        );
+        for model in [Some("sonnet"), Some("opus"), None] {
+            assert_eq!(
+                back_on(&large, model).claude_session_id(),
+                Some("claude-large"),
+                "{model:?}"
+            );
+        }
+
+        // The model survives a restart, and a conversation of the smaller window resumes on both.
+        let persisted: ProviderResumeState =
+            serde_json::from_slice(&serde_json::to_vec(&large).unwrap()).unwrap();
+        assert_eq!(back_on(&persisted, Some("haiku")).claude_session_id(), None);
+        let small = ProviderResumeState::from_claude_session_id("claude-small")
+            .after_profile_change("claude", "default", Some("haiku"), "codex", "default", None);
+        for model in ["haiku", "sonnet"] {
+            assert_eq!(
+                back_on(&small, Some(model)).claude_session_id(),
+                Some("claude-small"),
+                "{model}"
+            );
+        }
     }
 
     #[test]

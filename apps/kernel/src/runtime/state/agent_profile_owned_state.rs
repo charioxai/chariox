@@ -326,8 +326,10 @@ impl KernelRuntimeOwnedState {
             let resume_state = current.provider_resume_state().after_profile_change(
                 current.provider(),
                 &source_account,
+                current.model(),
                 &target_provider,
                 &target_account_profile,
+                target_model.as_deref(),
             );
             let profile_changed =
                 current.provider() != target_provider || source_account != target_account_profile;
@@ -450,8 +452,10 @@ impl KernelRuntimeOwnedState {
         let resume_state = agent.provider_resume_state().after_profile_change(
             agent.provider(),
             &source_account,
+            agent.model(),
             &provider,
             &account_profile,
+            model.as_deref(),
         );
         {
             let mut agents = self.agent_store.write();

@@ -424,8 +424,10 @@ impl AgentServiceStore {
                 let transitioned = previous.provider_resume_state().after_profile_change(
                     previous.provider(),
                     previous.provider_account_profile(),
+                    previous.model(),
                     run.provider(),
                     &account_selection,
+                    model.as_deref(),
                 );
                 let merged_resume = run
                     .resume_state()

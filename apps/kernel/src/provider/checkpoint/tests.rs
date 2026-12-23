@@ -103,8 +103,14 @@ fn required_native_session_survives_storage_and_blocks_all_resume_recovery() {
         None
     );
     assert_eq!(state.codex_thread_id(), Some(SESSION));
-    let changed =
-        state.after_profile_change("codex", "source-account", "codex", "different-account");
+    let changed = state.after_profile_change(
+        "codex",
+        "source-account",
+        None,
+        "codex",
+        "different-account",
+        None,
+    );
     assert!(changed.required_native_session().is_none());
     assert!(changed.codex_thread_id().is_none());
 }
