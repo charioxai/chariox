@@ -73,9 +73,11 @@ pub(crate) fn send_now_key(request: &crate::local::LocalDaemonRequest) -> Option
 }
 /// Serve one request while holding its input turn; the turn ends with the request unless
 /// `release_input_turn` gives it back earlier.
+/// The request comes boxed: it is large, and each layer around it would move it over the
+/// worker's stack.
 pub(crate) async fn serve_holding<F: std::future::Future>(
     turn: Option<Turn>,
-    request: F,
+    request: std::pin::Pin<Box<F>>,
 ) -> F::Output {
     INPUT_TURN
         .scope(std::cell::RefCell::new(turn), request)
@@ -179,18 +181,33 @@ mod tests {
         let mut first = order.reserve("tab".into()).unwrap();
         first.ready().await;
         let mut second = order.reserve("tab".into()).unwrap();
-        serve_holding(Some(first), async {
-            assert!(timeout(Duration::from_millis(5), second.ready())
-                .await
-                .is_err());
-            release_input_turn();
-            timeout(Duration::from_millis(50), second.ready())
-                .await
-                .expect("the next key enters while the first input's follow still runs");
-        })
+        serve_holding(
+            Some(first),
+            Box::pin(async {
+                assert!(timeout(Duration::from_millis(5), second.ready())
+                    .await
+                    .is_err());
+                release_input_turn();
+                timeout(Duration::from_millis(50), second.ready())
+                    .await
+                    .expect("the next key enters while the first input's follow still runs");
+            }),
+        )
         .await;
         drop(second);
         assert_eq!(order.0.lock().unwrap().pending, 0);
+    }
+    #[tokio::test]
+    async fn row_1770_a_large_request_stays_off_the_stack_of_its_connection() {
+        let request = Box::pin(async {
+            let large = [7_u8; 256 * 1024];
+            tokio::task::yield_now().await;
+            large.iter().map(|byte| usize::from(*byte)).sum::<usize>()
+        });
+        let served = serve_holding(None, request);
+        let bytes = std::mem::size_of_val(&served);
+        assert!(bytes <= 1024, "serving takes {bytes} bytes of stack");
+        assert_eq!(served.await, 7 * 256 * 1024);
     }
     #[tokio::test]
     async fn mp08_a_released_read_turn_never_holds_later_input() {

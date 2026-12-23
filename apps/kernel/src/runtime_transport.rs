@@ -2250,7 +2250,6 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 };
                 let response = crate::transport::relay_client::serve_holding(
                     turn,
-                    // Boxed: each layer around this large future moves it over the worker stack.
                     Box::pin(router.dispatch(command, request)),
                 )
                 .await;

@@ -285,23 +285,26 @@ async fn handle_parsed_incoming_envelope_inner(
                     Some(turn) => turn.enter(read).await,
                     None => None,
                 };
-                let mut relay_response = super::browser_input_order::serve_holding(turn, async {
-                    match prepared {
-                        Ok(prepared) => {
-                            handle_prepared_daemon_request(
-                                &router,
-                                &command_sequence,
-                                prepared,
-                                &command_result_cache,
-                                &display_subscriptions,
-                                Some(&local_browser),
-                                false,
-                            )
-                            .await
+                let mut relay_response = super::browser_input_order::serve_holding(
+                    turn,
+                    Box::pin(async {
+                        match prepared {
+                            Ok(prepared) => {
+                                handle_prepared_daemon_request(
+                                    &router,
+                                    &command_sequence,
+                                    prepared,
+                                    &command_result_cache,
+                                    &display_subscriptions,
+                                    Some(&local_browser),
+                                    false,
+                                )
+                                .await
+                            }
+                            Err(outcome) => *outcome,
                         }
-                        Err(outcome) => *outcome,
-                    }
-                })
+                    }),
+                )
                 .await;
                 chariox_relay::transport_timing::record("kernel_request_end", timing_packet);
                 if timing_input {

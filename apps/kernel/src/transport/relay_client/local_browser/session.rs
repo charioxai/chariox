@@ -305,10 +305,9 @@ async fn handle_client_frame(
                     Some(turn) => turn.enter(read).await,
                     None => None,
                 };
-                let mut outcome = super::super::serve_holding(turn, async {
+                let mut outcome = super::super::serve_holding(turn, Box::pin(async {
                     match prepared {
-                        // Boxed: each layer around this large future moves it over the worker stack.
-                        Ok(prepared) => Box::pin(handle_prepared_daemon_request(
+                        Ok(prepared) => handle_prepared_daemon_request(
                             &direct.router,
                             &direct.command_sequence,
                             prepared,
@@ -316,10 +315,10 @@ async fn handle_client_frame(
                             &subscription_tasks,
                             None,
                             same_computer,
-                        )).await,
+                        ).await,
                         Err(outcome) => *outcome,
                     }
-                }).await;
+                })).await;
                 if let Some((display_id, event_id, encrypted_event)) = outcome.display_event {
                     if let Some(subscription_id) = super::super::browser_display::browser_display_delivery_id(
                         &subscription_tasks, &display_id, &sender,
