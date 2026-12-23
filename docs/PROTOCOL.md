@@ -9921,7 +9921,7 @@ when its deadline elapsed. Client minimum version is unchanged: older clients ig
 clients fall back when talking to kernels below 1041. `exec-timeout-phase-1041.json` and `exec_timeout_phase.rs` pin
 the populated wire shape.
 
-### A video below the page on the phone's own screen — local 1059, row 1363
+### A video below the page on the phone's own screen — local 1067, row 1363
 
 A phone that shows its own Browser decodes and paints every picture of a video twice: Chromium in the Browser, then the
 page that mirrors it. With this request the page gives one video region's pictures away: Chariox hands them straight to

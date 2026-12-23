@@ -33,7 +33,7 @@ for(const [capabilities,kind] of [[['display_film_v1'],'region'],[['display_film
  const canvas={ownerDocument:document,width:1,height:1,getContext:()=>({})};
  const target=kind==='region'?{kind,mirror_subscription_id:'m',document_id:'doc',sequence:1,region_id:'r'}:undefined;
  const region={...result,source_kind:'region',binding_id:'b',document_id:'doc',sequence:1,region_offset:{x:0,y:0}};
- const transport={kernelProtocolVersion:1059,kernelCapabilities:capabilities,displayEventEncoding:'CXD1',onEvent:()=>()=>{},subscribeDisplay:async()=>{},unsubscribeDisplay:async()=>{},
+ const transport={kernelProtocolVersion:1067,kernelCapabilities:capabilities,displayEventEncoding:'CXD1',onEvent:()=>()=>{},subscribeDisplay:async()=>{},unsubscribeDisplay:async()=>{},
   request:async({KernelBrowser:{command}})=>{commands.push(command);return {KernelBrowser:{result:command.op==='display_subscribe'?(target?region:result):command.op==='display_film'?{film:Boolean(command.spot),pictures:3}:command.op==='display_ack'?{push:'running'}:{}}}}};
  const stream=await attachBrowserDisplay(canvas,transport,{tab_id:'t',generation:2,...(target?{target}:{})},{codec:'avc1.420033',...(target?{target}:{})});
  try{

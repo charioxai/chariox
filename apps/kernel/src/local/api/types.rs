@@ -926,5 +926,5 @@ pub use workspace::*;
 /// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 /// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
 /// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
-/// - row 1363 (1059, relay peer unchanged): `KernelBrowserCommand::DisplayFilm` puts a page region's video below the page on this device's own screen (capability `display_film_v1`).
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1059;
+/// - row 1363 (1067, relay peer unchanged): `KernelBrowserCommand::DisplayFilm` puts a page region's video below the page on this device's own screen (capability `display_film_v1`).
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1067;
