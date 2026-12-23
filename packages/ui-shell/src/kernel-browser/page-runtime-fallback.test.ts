@@ -494,3 +494,47 @@ for (const answered of [true, false]) test(`Row 1666: a letter whose answer is s
   assert.equal(lost.length, answered ? 0 : 1)
   const closing = runtime.close(); shown(false); await closing
 })
+
+for (const site of ["same", "other"] as const) test(`row 1666: typing that waited for the video ${site === "same" ? "goes out through the page copy when that comes first" : "is reported when the page copy that comes first is another site"}`, async () => {
+  const { container, canvas } = fakeSurface()
+  Object.assign(canvas, { hidden: true, focus() {} })
+  notePageSite("wait-1", "https://shop.example/"); notePageSite("wait-2", "https://bank.example/")
+  const sent: string[] = [], lost: string[] = [], handlers: any[] = []
+  let document: string | undefined = "wait-1", done = false
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>(request: any) => {
+        const command = request?.KernelBrowser?.command
+        if (command?.op === "mirror_input") sent.push(`${command.document_id}:${command.action.text}`)
+        return {} as T
+      } },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, transientFallbackRetryMs: 25,
+      onMode() {}, onError() {}, onMirror() {}, onTypingLost: message => lost.push(message),
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        const id = `m${handlers.push(h)}`
+        return { renderer: { frame: { id, focus() {} }, painted: true }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
+      }) as any,
+      display: (async () => ({
+        viewport: { width: 910, height: 460 }, get documentId() { return document },
+        next: async () => { await new Promise(resolve => setTimeout(resolve, 10)); return !done },
+        input: async () => assert.fail("the video has no page"), close: async () => { done = true },
+      })) as any,
+    },
+  )
+  const until = async (what: () => boolean) => { for (let i = 0; i < 150 && !what(); i++) await new Promise(resolve => setTimeout(resolve, 10)) }
+  const packet = (document_id: string) => ({ wire: 2, tab_id: "t", generation: 1, subscription_id: "s", sequence: 1, document_id, reset: true, snapshot_complete: true, css_width: 910, css_height: 460, device_scale_factor: 1 })
+  try {
+    await tick(); handlers[0].packet(packet("wait-1")); handlers[0].packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+    await until(() => canvas.hidden === false && handlers.length === 2)
+    document = undefined
+    runtime.input({ kind: "text", text: "a" }); runtime.input({ kind: "text", text: "b" })
+    const copy = site === "same" ? "wait-1" : "wait-2"
+    handlers[1].packet(packet(copy))
+    await until(() => sent.length === 2 || lost.length > 1)
+    assert.deepEqual(sent, site === "same" ? ["wait-1:a", "wait-1:b"] : [])
+    assert.equal(lost.length > 0, site === "other")
+  } finally { await runtime.close() }
+})

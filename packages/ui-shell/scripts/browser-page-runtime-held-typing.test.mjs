@@ -252,7 +252,8 @@ test("Row 1449: mirror paint clears stale held canvas typing so 15s video drop e
 
     // 15s later on the healthy mirror page: must NOT flash a bogus "video did not reconnect" error.
     t.mock.timers.tick(16_000)
-    assert.deepEqual(errors, [], "mirror paint must cancel stale heldTyping drop timer")
+    // Row 1666: what was typed before any page showed belongs to none, so it is dropped, and the person is told once.
+    assert.deepEqual(errors, ["Some of what you typed did not reach the page. Check the field and type it again."], "mirror paint must cancel stale heldTyping drop timer")
   } finally {
     await page.close()
   }

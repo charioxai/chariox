@@ -420,6 +420,7 @@ export function startBrowserPage(options: {
             bgMode = false
             stopBgProbe = () => {}
             mirror2 = own
+            epoch = {tab_id:promotedPacket.tab_id,generation:promotedPacket.generation,document_id:promotedPacket.document_id,subscription_id:promotedPacket.subscription_id,sequence:promotedPacket.sequence} // typing that waits need not wait for the page's next change
             stopMirror2 = () => settle("closed")
             restartMirror = (reason = "link resumed") => settle(new Error(reason))
             applyLayoutVars()
@@ -473,7 +474,10 @@ export function startBrowserPage(options: {
       videoPainted=false
       shownPage.document_id=packet.document_id
       typing.keep()
-      if(heldTyping.length)typingLost(TYPING_LOST)
+      // What waited for the video goes out through the copy instead, by the same rule: only to the site it was typed for.
+      const waited=heldTyping.splice(0)
+      for(const {value,page} of waited)if(page!==undefined)typing.hold(value as TypingAction,page)
+      if(waited.some(({page})=>page===undefined))typingLost(TYPING_LOST)
       dropHeldTyping()
       options.onMode("mirror")
       const position = JSON.stringify([packet.scroll, packet.focused, packet.selection, packet.fragment])
