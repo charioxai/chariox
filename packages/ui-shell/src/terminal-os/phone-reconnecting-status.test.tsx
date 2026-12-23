@@ -31,7 +31,7 @@ test("row 1309: phone shows plain Reconnecting… instead of a silent grey dot d
 
   assert.equal(chip().textContent, "mobian")
   assert.equal(chip().getAttribute("data-connectivity-state"), null)
-  assert.ok(statusBar().querySelector("[aria-label='Wi-Fi 89 percent']"), "Wi-Fi icon shown while connected")
+  assert.ok(statusBar().querySelector("[aria-label='Wi-Fi 89 percent, 4 of 4 bars']"), "Wi-Fi icon shown while connected")
 
   // Transient Wi-Fi drop: browser reports network offline -> connectivity transitions to reconnecting.
   await act(async () => {
@@ -63,7 +63,7 @@ test("row 1309: phone shows plain Reconnecting… instead of a silent grey dot d
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
   assert.equal(chip().textContent, "mobian")
   assert.equal(chip().getAttribute("data-connectivity-state"), null)
-  assert.ok(statusBar().querySelector("[aria-label='Wi-Fi 89 percent']"), "Wi-Fi icon restored once connected")
+  assert.ok(statusBar().querySelector("[aria-label='Wi-Fi 89 percent, 4 of 4 bars']"), "Wi-Fi icon restored once connected")
 })
 
 async function settleOffline(t: TestContext, deviceOnline: boolean) {

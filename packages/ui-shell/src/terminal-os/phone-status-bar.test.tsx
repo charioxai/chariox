@@ -32,7 +32,7 @@ test("the kiosk follows its own machine's device feed across windows and hides m
   const bluetooth = (enabled: boolean) => push("bluetooth", { op: "bluetooth", bluetooth: { enabled, devices: [], discovering: false } })
   await bluetooth(true)
   const has = (label: string) => !!bar.querySelector(`[aria-label="${label}"]`)
-  for (const label of ["Battery 76 percent, charging", "Mobile signal 52 percent, 3 of 4 bars", "Mobile data on", "Wi-Fi 89 percent", "Bluetooth on", "Sound muted"]) assert.ok(has(label), label)
+  for (const label of ["Battery 76 percent, charging", "Mobile signal 52 percent, 3 of 4 bars", "Mobile data on", "Wi-Fi 89 percent, 4 of 4 bars", "Bluetooth on", "Sound muted"]) assert.ok(has(label), label)
   await openRoom()
   assert.ok(doc.querySelector(".phone-status-bar") === bar)
   await battery("discharging")
@@ -41,8 +41,29 @@ test("the kiosk follows its own machine's device feed across windows and hides m
   assert.ok(has("Battery 76 percent"))
   assert.ok(!has("Bluetooth on") && !has("Mobile data on"))
   await areas(["network"])
-  assert.ok(!has("Battery 76 percent") && has("Wi-Fi 89 percent"))
+  assert.ok(!has("Battery 76 percent") && has("Wi-Fi 89 percent, 4 of 4 bars"))
   assert.deepEqual(kernel.resourceWatches.filter(w => w.resource === "device_area").map(w => w.params.area).sort(), ["lock", "network"])
+})
+
+test("the Wi-Fi bars follow the link: full from -67 dBm, and no weak bar while the strength is not measured", async t => {
+  const { doc, kernel } = await mount(t, { compact: true, url, entries: [...entries] })
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  const push = async (area: string, result: unknown) => {
+    const data = { result }
+    await act(async () => kernel.emit({ event: "kernel_resource_changed", resource: area ? "device_area" : "device_areas",
+      params: area ? { area } : {}, revision: JSON.stringify(data), body: { snapshot: { data } } } as never))
+  }
+  await push("", { op: "areas", areas: [{ area: "network", availability: { state: "available", service: "test" } }] })
+  const drawn = async (strength: number) => {
+    await push("network", { op: "wifi", wifi: { enabled: true, radio_available: true, networks: [{ ssid: "Home", connected: true, saved: true, security: "password", strength }] } })
+    const icon = doc.querySelector(".phone-status-bar [aria-label^='Wi-Fi']")!
+    return [icon.getAttribute("aria-label"), ...[...icon.querySelectorAll("path")].map(arc => Number(arc.getAttribute("opacity")))]
+  }
+  assert.deepEqual(await drawn(55), ["Wi-Fi 55 percent, 4 of 4 bars", 1, 1, 1])
+  assert.deepEqual(await drawn(54), ["Wi-Fi 54 percent, 3 of 4 bars", 1, 1, .25])
+  assert.deepEqual(await drawn(39), ["Wi-Fi 39 percent, 2 of 4 bars", 1, .25, .25])
+  assert.deepEqual(await drawn(24), ["Wi-Fi 24 percent, 1 of 4 bars", .25, .25, .25])
+  assert.deepEqual(await drawn(0), ["Wi-Fi connected", .6, .6, .6])
 })
 
 for (const [name, compact, address] of [

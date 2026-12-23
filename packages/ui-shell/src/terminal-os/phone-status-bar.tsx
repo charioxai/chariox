@@ -39,12 +39,18 @@ const SimLockedIcon = memo(function SimLockedIcon({ label }: { label: string }) 
   </svg>
 })
 
+/** Percent from which 2, 3 and 4 of the bars are drawn. NetworkManager's percent falls in a straight line from -40 dBm (100)
+ * to -100 dBm (0), so a very good link of -67 dBm is only 55 %: even quarters would show it as half. */
+const WIFI_BARS_FROM = [25, 40, 55]
+
 const Wifi = memo(function Wifi({ strength }: { strength: number }) {
-  const bars = Math.ceil(strength / 25)
-  return <svg role="img" aria-label={`Wi-Fi ${strength} percent`} width="16" height="14" viewBox="0 0 16 14">
+  // A joined network with 0 has no measured strength: NetworkManager names no access point for a while after a move.
+  const known = strength > 0
+  const bars = 1 + WIFI_BARS_FROM.filter(from => strength >= from).length
+  return <svg role="img" aria-label={known ? `Wi-Fi ${strength} percent, ${bars} of 4 bars` : "Wi-Fi connected"} width="16" height="14" viewBox="0 0 16 14">
     <circle cx="8" cy="12" r="1.5" fill="currentColor" />
     {["M5.5 9Q8 7 10.5 9", "M3 6.5Q8 2.8 13 6.5", "M.7 4Q8 -1.6 15.3 4"].map((d, i) =>
-      <path key={d} d={d} opacity={i + 1 < bars ? 1 : .25} />)}
+      <path key={d} d={d} opacity={!known ? .6 : i + 1 < bars ? 1 : .25} />)}
   </svg>
 })
 

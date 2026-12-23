@@ -436,7 +436,7 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
               <div><dt>Network</dt><dd>{detailNetwork.ssid}</dd></div>
               <div><dt>Status</dt><dd>{detailNetwork.connected ? "Connected" : "Saved"}</dd></div>
               <div><dt>Security</dt><dd>{securityLabel(detailNetwork.security)}</dd></div>
-              <div><dt>Signal</dt><dd>{detailNetwork.strength}%</dd></div>
+              <div><dt>Signal</dt><dd>{detailNetwork.strength > 0 ? `${detailNetwork.strength}%` : "Not known"}</dd></div>
             </dl>
             <footer className="dialog-actions">
               {detailNetwork.saved && detailNetwork.security === "password" ? (
