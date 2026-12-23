@@ -477,58 +477,6 @@ pub(crate) struct GoalControlInput<'a> {
 }
 
 impl KernelRuntimeState {
-    pub(super) fn spawn_unresponsive_turn_retry(
-        &self,
-        room_id: String,
-        agent_id: String,
-        original_prompt: crate::session::PromptQueueItem,
-        delay_ms: u64,
-    ) {
-        let state = self.clone();
-        tokio::spawn(async move {
-            if delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            }
-            let Ok(agent) = state.owned.agent_store.get_agent(&agent_id) else {
-                state.owned.clear_unresponsive_turn_retries(&agent_id);
-                return;
-            };
-            if agent.archived() || agent.session_id() != room_id {
-                state.owned.clear_unresponsive_turn_retries(&agent_id);
-                return;
-            }
-            let Ok(session) = state.owned.session_store.get_session(&room_id) else {
-                state.owned.clear_unresponsive_turn_retries(&agent_id);
-                return;
-            };
-            if session.status() == crate::session::SessionStatus::Ended
-                || state
-                    .owned
-                    .prompt_state_owner
-                    .active_prompt_for_agent(&session, &agent_id)
-                    .is_some()
-            {
-                return;
-            }
-            if let Err(error) = state
-                .retry_stalled_prompt(&agent, &original_prompt, None)
-                .await
-            {
-                state.owned.clear_unresponsive_turn_retries(&agent_id);
-                crate::logging::warn_with_fields(
-                    "daemon.provider",
-                    "automatic retry after unresponsive provider failed",
-                    serde_json::json!({
-                        "session_id": room_id,
-                        "agent_id": agent_id,
-                        "prompt_id": original_prompt.id(),
-                        "error": crate::secret_redaction::redact_secrets(&error.to_string()).into_owned(),
-                    }),
-                );
-            }
-        });
-    }
-
     pub(super) fn spawn_goal_continuation_retry(
         &self,
         task: AgentTaskExecution,

@@ -444,6 +444,61 @@ async fn the_repeat_of_an_unanswered_turn_survives_a_restart_and_yields_to_a_wai
     }
 }
 
+/// Row 1960: when the repeat cannot be written down, nothing sends the request again. The turn then
+/// ends as stopped and the person reads it, instead of the request getting lost without a word.
+#[tokio::test]
+async fn an_unanswered_turn_whose_repeat_cannot_be_stored_is_told_as_stopped() {
+    let team = family("unanswered-repeat-refused", 0, None, true).await;
+    let (runtime, room, lead) = (&team.runtime, team.room.as_str(), team.parent.as_str());
+    runtime
+        .owned
+        .goal_continuation_retry_base_ms
+        .store(10, std::sync::atomic::Ordering::Relaxed);
+    let state = || {
+        let session = runtime.owned.session_store.get_session(room).unwrap();
+        runtime.owned.prompt_state_owner.state_parts(&session, lead)
+    };
+    let first = state().0.expect("the lead's turn runs");
+    let repeat_id = format!("repeat:{}", first.id());
+    let fault = rusqlite::Connection::open(runtime.owned.durable_state_store.path()).unwrap();
+    fault
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse_the_repeat BEFORE INSERT ON durable_state_events
+             WHEN NEW.kind = '{}' AND instr(NEW.payload_json, '{repeat_id}') > 0
+             BEGIN SELECT RAISE(FAIL, 'injected repeat write failure'); END;",
+            crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND,
+        ))
+        .unwrap();
+
+    let unanswered = crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::StreamEnded,
+        true,
+        STALL_REASON,
+    );
+    fail_turn(runtime, room, lead, first.id(), unanswered).await;
+
+    let notices = owner_notices(runtime, room);
+    assert_eq!(notices.len(), 1, "the person reads it once: {notices:?}");
+    assert!(notices[0]
+        .body
+        .as_deref()
+        .is_some_and(|body| body.contains(STALL_REASON)));
+    // Also after the write works again: the person was told, so nothing sends it by itself.
+    fault
+        .execute_batch("DROP TRIGGER refuse_the_repeat;")
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let (active, queued) = state();
+    assert!(active.is_none(), "{active:?}");
+    assert!(queued.is_empty(), "{queued:?}");
+    let repeat_task = runtime
+        .owned
+        .durable_state_store
+        .agent_turn_task(room, lead, &repeat_id)
+        .unwrap();
+    assert!(repeat_task.is_none(), "{repeat_task:?}");
+}
+
 /// Row 1477 (Miguel 19:02Z): failure/stopped notices go to the agent's parent/coordinator FIRST,
 /// and escalate to the person's Inbox ONLY if nobody acts within the grace window.
 #[tokio::test]

@@ -321,12 +321,6 @@ impl KernelRuntimeState {
             String,
             u64,
         )> = None;
-        let mut unresponsive_retry_to_spawn: Option<(
-            String,
-            String,
-            crate::session::PromptQueueItem,
-            u64,
-        )> = None;
         let mut stored_repeat_delay_ms = None;
         let home_decides =
             owned.home_decides_failed_turn(provider_run_id, &active_prompt, &failure);
@@ -415,48 +409,43 @@ impl KernelRuntimeState {
                 {
                     if let Some((attempt, delay_ms)) = owned.next_unresponsive_turn_retry(&agent_id)
                     {
-                        crate::logging::info_with_fields(
-                            "daemon.provider",
-                            "retrying unresponsive provider request with backoff before surfacing stopped notice",
-                            serde_json::json!({
-                                "session_id": session_id,
-                                "agent_id": agent_id,
-                                "prompt_id": active_prompt.id(),
-                                "attempt": attempt,
-                                "delay_ms": delay_ms,
-                            }),
-                        );
                         match self.store_repeat_of_unanswered_turn(
                             session_id,
                             &agent_id,
                             &active_prompt,
                         ) {
-                            Ok(()) => stored_repeat_delay_ms = Some(delay_ms),
-                            Err(error) => {
-                                crate::logging::warn_with_fields(
+                            Ok(()) => {
+                                crate::logging::info_with_fields(
                                     "daemon.provider",
-                                    "the repeat of an unanswered request could not wait in the queue; a restart before it starts loses it",
+                                    "retrying unresponsive provider request with backoff before surfacing stopped notice",
                                     serde_json::json!({
                                         "session_id": session_id,
                                         "agent_id": agent_id,
                                         "prompt_id": active_prompt.id(),
-                                        "error": crate::secret_redaction::redact_secrets(&error.to_string()).into_owned(),
+                                        "attempt": attempt,
+                                        "delay_ms": delay_ms,
                                     }),
                                 );
-                                unresponsive_retry_to_spawn = Some((
-                                    session_id.to_string(),
-                                    agent_id.clone(),
-                                    active_prompt.clone(),
-                                    delay_ms,
-                                ));
+                                stored_repeat_delay_ms = Some(delay_ms);
+                                crate::durable_state::agent_lifecycle::end_failed_turn(
+                                    &owned.durable_state_store,
+                                    &task,
+                                    safe_message.clone(),
+                                )?;
+                                return Ok(None);
                             }
+                            // Nothing repeats it, so it ends as stopped below and the person reads it.
+                            Err(error) => crate::logging::warn_with_fields(
+                                "daemon.provider",
+                                "an unanswered request could not be queued again and ends as stopped",
+                                serde_json::json!({
+                                    "session_id": session_id,
+                                    "agent_id": agent_id,
+                                    "prompt_id": active_prompt.id(),
+                                    "error": crate::secret_redaction::redact_secrets(&error.to_string()).into_owned(),
+                                }),
+                            ),
                         }
-                        crate::durable_state::agent_lifecycle::end_failed_turn(
-                            &owned.durable_state_store,
-                            &task,
-                            safe_message.clone(),
-                        )?;
-                        return Ok(None);
                     }
                 }
                 owned.clear_goal_continuation_retries(&task.task_id);
@@ -485,8 +474,7 @@ impl KernelRuntimeState {
             None
         };
         let goal_retrying = goal_retry_to_spawn.is_some();
-        let unresponsive_retrying =
-            unresponsive_retry_to_spawn.is_some() || stored_repeat_delay_ms.is_some();
+        let unresponsive_retrying = stored_repeat_delay_ms.is_some();
         let settled_to_waiting = task_settlement.as_ref().is_some_and(|(task, _)| {
             task.state == crate::durable_state::agent_lifecycle::ExecutionState::Waiting
         });
@@ -532,11 +520,6 @@ impl KernelRuntimeState {
         if let Some((retrying, source_attachment_id, delay_ms)) = goal_retry_to_spawn {
             self.publish_task_change(session_id);
             self.spawn_goal_continuation_retry(retrying, source_attachment_id, delay_ms);
-        }
-        if let Some((retry_room, retry_agent, retry_prompt, delay_ms)) = unresponsive_retry_to_spawn
-        {
-            self.publish_task_change(session_id);
-            self.spawn_unresponsive_turn_retry(retry_room, retry_agent, retry_prompt, delay_ms);
         }
         if let Some(delay_ms) = stored_repeat_delay_ms {
             self.publish_task_change(session_id);
@@ -1263,8 +1246,8 @@ impl KernelRuntimeState {
                 })
             });
         if stored.is_err() {
-            // It may stand in the queue although writing it down failed. The caller repeats the
-            // request in another way, so this copy must not run as well.
+            // It may stand in the queue although writing it down failed. The person reads that the
+            // request stopped, so this copy must not run.
             if let Ok(session) = owned.session_store.get_session(session_id) {
                 owned
                     .prompt_state_owner
