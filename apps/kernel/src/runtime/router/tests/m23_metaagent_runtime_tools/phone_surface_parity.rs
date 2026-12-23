@@ -877,6 +877,38 @@ async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
 
     starts_a_turn(&room, None, "What did Mia say?").await;
     reads("the owner's turn after that", true).await;
+
+    // A waiting message of the owner, changed by the owner or by the guest in the owner's name, starts the next turn.
+    for (who, words) in [(None, true), (Some(GUEST), false)] {
+        starts_a_turn(&room, None, "Good morning.").await;
+        let owners_client = attach(&room, None).await;
+        let submit = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            session_id: room.session_id.clone(),
+            attachment_id: owners_client.clone(),
+            target_agent_id: Some(room.agent_id.clone()),
+            prompt: "And then?".into(),
+            attachments: Vec::new(),
+        });
+        let submitted = send_as(&room, None, submit).await;
+        let LocalDaemonResponse::PromptSubmitted {
+            outcome: crate::session::PromptSubmissionOutcome::Queued { prompt },
+            ..
+        } = submitted
+        else {
+            panic!("it waits: {submitted:?}");
+        };
+        let edit =
+            LocalDaemonRequest::UpdateQueuedPrompt(crate::local::UpdateQueuedPromptRequest {
+                session_id: room.session_id.clone(),
+                attachment_id: owners_client,
+                target_agent_id: room.agent_id.clone(),
+                prompt_id: prompt.id().into(),
+                prompt: "What did Mia say?".into(),
+            });
+        send_as(&room, who, edit).await;
+        the_turn_ends(&room).await;
+        reads(&format!("a waiting message changed by {who:?}"), words).await;
+    }
 }
 
 /// Row 1936: the Inbox tells an agent that a call took place; what was said only when the person asked.
