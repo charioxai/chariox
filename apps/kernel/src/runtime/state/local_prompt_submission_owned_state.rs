@@ -41,6 +41,61 @@ impl KernelRuntimeOwnedState {
         })
     }
 
+    /// The prompt whose agent was stopped before its start was through becomes the agent's turn
+    /// without a provider run, for that Stop to end it (row 1527).
+    pub(super) fn admit_prompt_of_stopped_start(
+        &self,
+        prepared: &crate::app::KernelPreparedPromptSubmission,
+    ) -> Result<crate::app::KernelPromptSubmission, DaemonError> {
+        let session_id = prepared.session_id.as_str();
+        let session = self.session_store.get_session(session_id)?;
+        let mut prompt = prepared.prompt.clone();
+        if !crate::scheduler::runtime::is_workflow_prompt_attachment(prompt.source_attachment_id())
+        {
+            let source =
+                self.ensure_attachment_in_session(session_id, prompt.source_attachment_id())?;
+            prompt = prompt.with_source_attachment(&source);
+        }
+        let prompt = self.with_admitted_prompt_id(prompt);
+        let _admission = self.begin_managed_activity_admission()?;
+        let outcome = self
+            .prompt_state_owner
+            .submit_prepared_prompt_with_queue_policy(&session, prompt, false, false)?;
+        if let crate::session::PromptSubmissionOutcome::Started { prompt } = &outcome {
+            let started_at_ms = crate::session::unix_epoch_ms();
+            let agent_id = prompt.target_agent_id();
+            self.note_started_prompt_sent_at(session_id, agent_id, started_at_ms)?;
+            self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
+            self.append_started_user_prompt_history(
+                session_id,
+                prompt.source_attachment_id(),
+                prompt,
+                started_at_ms,
+            )?;
+        }
+        Ok(crate::app::KernelPromptSubmission {
+            outcome,
+            session: self.session_snapshot(session_id)?,
+            dispatch: None,
+            remote_dispatch: None,
+        })
+    }
+
+    /// Kernel-owned wake and correction turns keep the id their receipts name.
+    fn with_admitted_prompt_id(
+        &self,
+        prompt: crate::session::PromptQueueItem,
+    ) -> crate::session::PromptQueueItem {
+        if self.config_projection.snapshot().room_agent_tools
+            || prompt.prompt_author().is_some()
+            || crate::session::is_internal_prompt_echo_id(prompt.id())
+        {
+            prompt
+        } else {
+            prompt.with_id(self.session_store.reserve_prompt_id())
+        }
+    }
+
     pub(super) fn submit_local_prepared_prompt_for_provider_run(
         &self,
         prepared: &crate::app::KernelPreparedPromptSubmission,
@@ -203,15 +258,10 @@ impl KernelRuntimeOwnedState {
             prepared.prompt.clone()
         };
         prompt.set_launch_wait(launch_wait);
-        // Kernel-owned wake and correction turns keep the id their receipts name.
-        let prompt = if will_queue
-            || self.config_projection.snapshot().room_agent_tools
-            || prompt.prompt_author().is_some()
-            || crate::session::is_internal_prompt_echo_id(prompt.id())
-        {
+        let prompt = if will_queue {
             prompt
         } else {
-            prompt.with_id(self.session_store.reserve_prompt_id())
+            self.with_admitted_prompt_id(prompt)
         };
         let sudo_deferred = self.sudo_work_defers(&session, &target_agent_id, prompt.id());
         let _admission = self.begin_managed_activity_admission()?;

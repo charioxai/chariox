@@ -875,6 +875,32 @@ impl KernelRuntimeOwnedState {
         self.advance_queued_prompt_dispatch_for_head(session_id, agent_id, provider_run_id, None)
     }
 
+    /// The queued prompt whose agent was stopped before its start was through becomes the agent's
+    /// turn without a provider run, for that Stop to end it (row 1527). `None` when the prompt has
+    /// left the head of the queue, or its own cancellation removes it.
+    pub(super) fn activate_queued_prompt_of_stopped_start(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        queue_id: &str,
+    ) -> Result<Option<crate::session::PromptQueueItem>, DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        let Some(prompt) = self
+            .prompt_state_owner
+            .try_activate_next_queued_prompt_for_dispatch(&session, agent_id, queue_id, |_| {
+                Ok(true)
+            })?
+        else {
+            return Ok(None);
+        };
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
+        let source_attachment_id =
+            self.promoted_prompt_source_attachment_id(session_id, prompt.source_attachment_id())?;
+        self.record_started_user_prompt(session_id, &source_attachment_id, &prompt)?;
+        self.workflow_mark_prompt_started(session_id, &prompt)?;
+        Ok(Some(prompt))
+    }
+
     pub(super) fn advance_queued_prompt_dispatch_for_head(
         &self,
         session_id: &str,

@@ -622,6 +622,39 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Who stopped `run_id` while it was still starting, once its start has failed.
+    pub(super) fn start_stopped_by(
+        &self,
+        run_id: &str,
+    ) -> Option<crate::durable_state::agent_lifecycle::CancelInitiator> {
+        self.owned
+            .provider_store
+            .get_run(run_id)
+            .ok()?
+            .start_stopped_by()
+    }
+
+    /// The turn of a prompt whose agent was stopped before its start was through (row 1527) ends
+    /// as any stopped turn. What waits behind it starts by itself and holds back no answer.
+    pub(super) fn end_turn_of_stopped_start(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        stopped_by: crate::durable_state::agent_lifecycle::CancelInitiator,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        let cancellation =
+            self.end_local_turn_without_provider(session_id, agent_id, prompt_id, stopped_by)?;
+        let state = self.clone();
+        let (session, agent) = (session_id.to_string(), agent_id.to_string());
+        tokio::spawn(async move {
+            state
+                .start_queue_head_after_cancellation(&session, &agent, cancellation)
+                .await;
+        });
+        self.owned.session_snapshot(session_id)
+    }
+
     pub(crate) fn starting_run_id_without_active_prompt(
         &self,
         session_id: &str,
@@ -659,8 +692,10 @@ impl KernelRuntimeState {
         &self,
         session_id: &str,
         agent_id: &str,
+        attachment_id: &str,
         expected_run_id: &str,
     ) -> Result<bool, DaemonError> {
+        let stopped_by = self.owned.cancel_initiator(attachment_id);
         let session_id = session_id.to_string();
         let agent_id = agent_id.to_string();
         let expected_run_id = expected_run_id.to_string();
@@ -679,6 +714,8 @@ impl KernelRuntimeState {
             {
                 return Ok(false);
             }
+            app.providers()
+                .note_start_stopped(&expected_run_id, stopped_by)?;
             app.end_agent_provider_run(&session_id, &agent_id)?;
             Ok(true)
         })

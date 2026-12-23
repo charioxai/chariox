@@ -1155,6 +1155,30 @@ impl KernelRuntimeState {
         prompt_id: &str,
         initiator: crate::durable_state::agent_lifecycle::CancelInitiator,
     ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
+        let cancellation = self.end_local_turn_without_provider(
+            session_id,
+            target_agent_id,
+            prompt_id,
+            initiator,
+        )?;
+        let response = cancellation.cancellation.clone();
+        self.start_queue_head_after_cancellation(session_id, target_agent_id, cancellation)
+            .await;
+        Ok(crate::app::KernelPromptCancellation {
+            cancellation: response,
+            session: self.owned.session_snapshot(session_id)?,
+            dispatch: None,
+        })
+    }
+
+    /// Ends the exact turn as cancelled; the caller moves the queue on.
+    pub(super) fn end_local_turn_without_provider(
+        &self,
+        session_id: &str,
+        target_agent_id: &str,
+        prompt_id: &str,
+        initiator: crate::durable_state::agent_lifecycle::CancelInitiator,
+    ) -> Result<OwnedPromptCancellation, DaemonError> {
         let owned = &self.owned;
         // A pending launch or an ended run has no provider to abort.
         // Fence the exact turn before settling it; an old dispatch
@@ -1207,7 +1231,6 @@ impl KernelRuntimeState {
             prompt_id,
             provider_run_id.as_deref(),
         )?;
-        let response = cancellation.cancellation.clone();
         // A workflow cancel stops its prompts here while it holds every run lane in the
         // Room; the task's owned work takes them again, so it is finished outside.
         if let Some(settlement) = settlement {
@@ -1216,12 +1239,6 @@ impl KernelRuntimeState {
                 ..Default::default()
             });
         }
-        self.start_queue_head_after_cancellation(session_id, target_agent_id, cancellation)
-            .await;
-        Ok(crate::app::KernelPromptCancellation {
-            cancellation: response,
-            session: owned.session_snapshot(session_id)?,
-            dispatch: None,
-        })
+        Ok(cancellation)
     }
 }

@@ -379,6 +379,7 @@ impl AgentRuntime {
                         .end_starting_provider_run_for_stop(
                             &request.session_id,
                             &agent_id,
+                            &request.attachment_id,
                             &starting_run_id,
                         )
                         .await?
@@ -748,10 +749,16 @@ impl AgentRuntimeStore {
         &self,
         session_id: &str,
         agent_id: &str,
+        attachment_id: &str,
         expected_run_id: &str,
     ) -> Result<bool, DaemonError> {
         self.state
-            .end_starting_provider_run_for_stop(session_id, agent_id, expected_run_id)
+            .end_starting_provider_run_for_stop(
+                session_id,
+                agent_id,
+                attachment_id,
+                expected_run_id,
+            )
             .await
     }
 

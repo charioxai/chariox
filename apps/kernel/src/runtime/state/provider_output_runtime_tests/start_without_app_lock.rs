@@ -311,13 +311,15 @@ async fn stop_command_during_provider_start(room_agent_tools: bool) {
         .await
         .expect("SubmitPrompt must unblock promptly when its starting run is stopped")
         .unwrap();
-    assert!(
-        matches!(
-            submit_result,
-            Err(DaemonError::InvalidProviderRunState { .. })
-        ),
-        "stopped start must fail its pending SubmitPrompt cleanly: {submit_result:?}"
-    );
+    let Ok(crate::local::LocalDaemonResponse::PromptSubmitted {
+        outcome: PromptSubmissionOutcome::Started { prompt },
+        ..
+    }) = &submit_result
+    else {
+        panic!("a stopped start must read as a stopped turn: {submit_result:?}");
+    };
+    assert_eq!(prompt.target_agent_id(), agent_id);
+    let stopped_prompt_id = prompt.id().to_string();
 
     hold.release();
 
@@ -341,6 +343,124 @@ async fn stop_command_during_provider_start(room_agent_tools: bool) {
         .prompt_state_owner
         .active_prompt_for_agent(&snapshot, &agent_id)
         .is_none());
+    assert_eq!(
+        settled_as(&runtime, &session_id, &agent_id, &stopped_prompt_id).await,
+        "cancelled"
+    );
+    drop(hold);
+
+    // The next message starts the agent again and runs.
+    let next = crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        session_id: session_id.clone(),
+        attachment_id,
+        target_agent_id: Some(agent_id.clone()),
+        prompt: "the next message".into(),
+        attachments: Vec::new(),
+    });
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "row-419-next",
+        None,
+        None,
+        &next,
+    );
+    let answer = tokio::time::timeout(PROMPT_ANSWER, router.dispatch(command, next))
+        .await
+        .expect("the next message is answered")
+        .expect("the next message runs");
+    assert!(
+        matches!(
+            &answer,
+            crate::local::LocalDaemonResponse::PromptSubmitted {
+                outcome: PromptSubmissionOutcome::Started { prompt },
+                ..
+            } if prompt.id() != stopped_prompt_id
+        ),
+        "{answer:?}"
+    );
+}
+
+/// How the stored history says the turn of `prompt_id` ended.
+async fn settled_as(
+    runtime: &KernelRuntimeState,
+    session_id: &str,
+    agent_id: &str,
+    prompt_id: &str,
+) -> String {
+    let load = || {
+        runtime
+            .owned
+            .operational_history_store
+            .load_prompt_settlement_event(session_id, agent_id, prompt_id)
+            .unwrap()
+    };
+    until("the turn's end is in the history", || load().is_some()).await;
+    load().unwrap().metadata[crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A queued message whose agent is stopped while it starts ends as a stopped turn too; the one
+/// behind it runs, and nobody reads the kernel's own words for the ended run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_a_stop_during_a_queued_prompts_start_ends_that_turn_and_the_next_one_runs() {
+    let room = Room::new(1);
+    let agent = room.agents[0].as_str();
+    room.submit(agent, "first", true).await.unwrap().unwrap();
+    room.submit(agent, "second", true).await.unwrap().unwrap();
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let promotion = {
+        let (runtime, session) = (room.runtime.clone(), room.session.clone());
+        let agent = agent.to_string();
+        tokio::spawn(async move {
+            runtime
+                .advance_project_queued_prompt_after_settlement(&session, &agent)
+                .await
+        })
+    };
+    until("the queued prompt's start is held", || hold.holding()).await;
+    let run_id = room
+        .runtime
+        .starting_run_id_without_active_prompt(&room.session, agent)
+        .expect("the held start is Starting");
+    assert!(room
+        .runtime
+        .end_starting_provider_run_for_stop(&room.session, agent, &room.attachment, &run_id)
+        .await
+        .unwrap());
+    hold.release();
+    drop(hold);
+
+    let started = tokio::time::timeout(HOLD_LIMIT, promotion)
+        .await
+        .expect("the queue moves on after the Stop")
+        .unwrap();
+    assert_eq!(
+        started.map(|prompt| prompt.prompt().to_string()).as_deref(),
+        Some("second")
+    );
+    assert_eq!(room.active(agent).as_deref(), Some("second"));
+    assert!(room.queued(agent).is_empty());
+    assert_eq!(
+        room.run_states(agent),
+        [ProviderRunState::Ended, ProviderRunState::Running]
+    );
+    let entries = room
+        .runtime
+        .owned
+        .operational_history_store
+        .load_session_history_entries(&room.session, None)
+        .unwrap();
+    let texts: Vec<_> = entries.into_iter().map(|entry| entry.text).collect();
+    let notices = texts.join("\n");
+    assert!(
+        texts.iter().any(|text| text == "first"),
+        "the stopped message stays in the conversation: {notices}"
+    );
+    assert!(
+        !notices.contains("finish prompt provider start"),
+        "{notices}"
+    );
 }
 
 /// The cleanup of a failed start ends its run too: that is no Stop, and the sender reads the
@@ -411,7 +531,12 @@ async fn row_419_stop_rechecks_starting_run_at_app_lock_after_handshake_complete
     // to the ordinary active-prompt cancellation path.
     let ended_starting = room
         .runtime
-        .end_starting_provider_run_for_stop(&room.session, agent, &observed_run_id)
+        .end_starting_provider_run_for_stop(
+            &room.session,
+            agent,
+            &room.attachment,
+            &observed_run_id,
+        )
         .await
         .expect("rechecking starting run at app-lock boundary must not fail");
     assert!(

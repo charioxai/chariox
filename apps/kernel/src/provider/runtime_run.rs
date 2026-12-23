@@ -129,6 +129,9 @@ pub struct RuntimeProviderRun {
     settings_stale: bool,
     #[serde(skip)]
     metadata_only_discovery: bool,
+    /// Runtime-only: who stopped this run while it was still starting (row 1527).
+    #[serde(skip)]
+    start_stopped_by: Option<crate::durable_state::agent_lifecycle::CancelInitiator>,
     #[serde(skip)]
     utility_system_prompt_file: Option<PathBuf>,
     #[serde(skip)]
@@ -269,6 +272,7 @@ impl RuntimeProviderRun {
                 .map(str::to_string),
             terminal_diagnostic: None,
             unwritten_prompt_to_redispatch: None,
+            start_stopped_by: None,
             started_at_ms: now,
             process_started_at_ms: ProcessStart::default(),
             last_activity_at_ms: now,
@@ -348,6 +352,7 @@ impl RuntimeProviderRun {
             provider_session_id: None,
             terminal_diagnostic: None,
             unwritten_prompt_to_redispatch: None,
+            start_stopped_by: None,
             started_at_ms: now,
             process_started_at_ms: ProcessStart::default(),
             last_activity_at_ms: now,
@@ -975,6 +980,20 @@ impl RuntimeProviderRun {
 
     pub(crate) fn unwritten_prompt_to_redispatch(&self) -> Option<&str> {
         self.unwritten_prompt_to_redispatch.as_deref()
+    }
+
+    /// Who stopped the run before its start was through; `None` when it ended in any other way.
+    pub(crate) fn start_stopped_by(
+        &self,
+    ) -> Option<crate::durable_state::agent_lifecycle::CancelInitiator> {
+        self.start_stopped_by
+    }
+
+    pub(super) fn note_start_stopped(
+        &mut self,
+        by: crate::durable_state::agent_lifecycle::CancelInitiator,
+    ) {
+        self.start_stopped_by = Some(by);
     }
 
     pub(super) fn preserve_unwritten_prompt(&mut self, prompt_id: &str) {

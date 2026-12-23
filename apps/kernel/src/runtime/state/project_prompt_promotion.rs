@@ -136,6 +136,7 @@ impl KernelRuntimeState {
             let mut waiting_for_launch = false;
             let mut activated_head = false;
             let mut vault_refused_head = None;
+            let mut stopped_head = None;
             let result: Result<Option<crate::session::PromptQueueItem>, DaemonError> = async {
                 loop {
                     let mut queue_cancels =
@@ -194,7 +195,18 @@ impl KernelRuntimeState {
                         }
                         Err(error) => return Err(error),
                     };
-                    let mut provider_run_id = self.finish_prompt_provider_start(started).await?;
+                    let starting_run_id = started.provider_run_id().to_string();
+                    let mut provider_run_id = match self.finish_prompt_provider_start(started).await
+                    {
+                        Ok(provider_run_id) => provider_run_id,
+                        Err(error) => {
+                            let Some(by) = self.start_stopped_by(&starting_run_id) else {
+                                return Err(error);
+                            };
+                            stopped_head = Some((queued.id().to_string(), by));
+                            return Ok(None);
+                        }
+                    };
                     if fresh_context {
                         provider_run_id = self
                             .with_app_side_effect(|app| {
@@ -268,6 +280,53 @@ impl KernelRuntimeState {
             // Drop first: later readiness owns the normal path; an already-ready
             // run is retried here under a fresh claim, closing both sides of the race.
             drop(promotion);
+            // A Stop during the start ends this prompt's turn; the prompts behind it still run.
+            if let Some((queue_id, stopped_by)) = stopped_head {
+                let ended = self
+                    .owned
+                    .activate_queued_prompt_of_stopped_start(session_id, agent_id, &queue_id)
+                    .and_then(|prompt| {
+                        let Some(prompt) = prompt else {
+                            return Ok(false);
+                        };
+                        self.end_local_turn_without_provider(
+                            session_id,
+                            agent_id,
+                            prompt.id(),
+                            stopped_by,
+                        )?;
+                        self.owned.session_snapshot(session_id)?;
+                        Ok(true)
+                    });
+                match ended {
+                    Ok(true) => continue,
+                    // It left the queue with its cancelled task; the next one gets its turn.
+                    Ok(false)
+                        if self.owned.session_store.get_session(session_id).is_ok_and(
+                            |session| {
+                                self.owned
+                                    .prompt_state_owner
+                                    .peek_next_queued_prompt(&session, agent_id)
+                                    .is_some_and(|head| head.id() != queue_id)
+                            },
+                        ) =>
+                    {
+                        continue
+                    }
+                    Ok(false) => return None,
+                    Err(error) => {
+                        self.owned.record_notice(
+                            session_id,
+                            None,
+                            self.owned
+                                .attachment_store
+                                .list_session_attachment_ids(session_id),
+                            format!("The stopped prompt could not be ended: {error}"),
+                        );
+                        return None;
+                    }
+                }
+            }
             // Cancellation can settle the activated turn while dispatch awaits and
             // lose its wake against this claim. Hand its idle successor off now.
             if activated_head

@@ -1039,7 +1039,31 @@ impl KernelRuntimeState {
                                 return self.queue_prompt_for_vault_unlock(&prepared).await;
                             }
                             started => {
-                                self.finish_prompt_provider_start(started?).await?;
+                                let started = started?;
+                                let run_id = started.provider_run_id().to_string();
+                                if let Err(error) =
+                                    self.finish_prompt_provider_start(started).await
+                                {
+                                    let Some(stopped_by) = self.start_stopped_by(&run_id) else {
+                                        return Err(error);
+                                    };
+                                    authorize()?;
+                                    let mut submission =
+                                        owned.admit_prompt_of_stopped_start(&prepared)?;
+                                    if let crate::session::PromptSubmissionOutcome::Started {
+                                        prompt,
+                                    } = &submission.outcome
+                                    {
+                                        submission.session = self
+                                            .end_turn_of_stopped_start(
+                                                &session_id,
+                                                &target_agent_id,
+                                                prompt.id(),
+                                                stopped_by,
+                                            )?;
+                                    }
+                                    return Ok(submission);
+                                }
                             }
                         }
                     };
@@ -1075,8 +1099,7 @@ impl KernelRuntimeState {
             .await;
             // A02: a rejected submission must not leave a task that later
             // blocks on the owner for work that never started.
-            // One that a Stop cancelled during the start stays cancelled, and the sender reads why
-            // its start ended.
+            // One that a Stop cancelled during the start stays cancelled.
             if submission.is_err() && admitted {
                 let stopped = self
                     .owned

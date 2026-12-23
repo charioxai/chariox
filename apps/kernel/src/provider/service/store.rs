@@ -566,6 +566,16 @@ impl ProviderProcessServiceStore {
         Ok(outcome)
     }
 
+    /// The person or an agent stops the starting run; its prompt then ends as a stopped turn.
+    pub(crate) fn note_start_stopped(
+        &self,
+        run_id: &str,
+        by: crate::durable_state::agent_lifecycle::CancelInitiator,
+    ) -> Result<(), DaemonError> {
+        self.write().get_run_mut(run_id)?.note_start_stopped(by);
+        Ok(())
+    }
+
     pub(crate) fn retire_run_before_prompt_write(
         &self,
         session_id: &str,
