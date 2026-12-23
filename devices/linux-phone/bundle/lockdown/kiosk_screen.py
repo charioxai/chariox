@@ -32,6 +32,8 @@ NEUTRAL_AFTER_SECS = 1.0
 # From the page's word that a frame is out until the compositor has it on the glass.
 GLASS_SETTLE_SECS = 0.05
 LOCK_POWER_WAKE_COOLDOWN_SECS = 0.25
+# A second press of the power key within this time after the first one was let go asks the phone to listen.
+TALK_SECOND_PRESS_SECS = 0.35
 TOUCH_ACTIVITY_COALESCE_SECS = 0.25
 
 MM = "org.freedesktop.ModemManager1"
@@ -402,12 +404,14 @@ def parse_lock_state_file(path):
     return chariox_locked, pin_configured
 
 
-def write_screen_state_file(path, blanked, pid=None, use=None):
+def write_screen_state_file(path, blanked, pid=None, use=None, talk_pressed_ms=None):
     """Atomically write kiosk screen state JSON for the kernel to observe."""
     target = Path(path)
     payload = {"screen_blanked": bool(blanked), **(use or {})}
     if pid is not None:
         payload["pid"] = int(pid)
+    if talk_pressed_ms is not None:
+        payload["talk_pressed_ms"] = int(talk_pressed_ms)
     data = (json.dumps(payload) + "\n").encode("utf-8")
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -436,6 +440,7 @@ class ScreenController:
         schedule_cover_release,
         cancel_cover_release,
         show_neutral=lambda ringing: None,
+        talk=lambda: None,
         idle_secs=LOCK_IDLE_OFF_SECS,
         short_press_max_secs=SHORT_PRESS_MAX_SECS,
         wake_absorb_secs=WAKE_ABSORB_SECS,
@@ -451,6 +456,7 @@ class ScreenController:
         self._schedule_cover_release = schedule_cover_release
         self._cancel_cover_release = cancel_cover_release
         self._show_neutral = show_neutral
+        self._talk = talk
         self.idle_secs = float(idle_secs)
         self.short_press_max_secs = float(short_press_max_secs)
         self.wake_absorb_secs = float(wake_absorb_secs)
@@ -478,6 +484,7 @@ class ScreenController:
         self._lock_paint_confirmed = False
         self._power_down_at = None
         self._power_down_screen_off = None
+        self._short_press_ended_at = None
         self._blanked_by_lock_at = None
         self._idle_deadline = None
         self._cover_release_deadline = None
@@ -735,6 +742,12 @@ class ScreenController:
 
     def on_power_key(self, value, now):
         if value == 1:
+            first_ended_at, self._short_press_ended_at = self._short_press_ended_at, None
+            if first_ended_at is not None and now - first_ended_at <= TALK_SECOND_PRESS_SECS and self._may_talk():
+                self._power_down_at = None
+                self._power_down_screen_off = None
+                self._start_talk(now)
+                return "talk"
             self._power_down_at = now
             self._power_down_screen_off = self.screen_off
             return None
@@ -748,6 +761,7 @@ class ScreenController:
             return None
         if (now - down_at) >= self.short_press_max_secs:
             return "long_press_ignored"
+        self._short_press_ended_at = now
         if not started_off:
             # Press began while awake: even if the kernel persisted device-lock.json and
             # on_lock_changed already started blanking before this release reached kiosk,
@@ -772,6 +786,25 @@ class ScreenController:
             self._wake(now, absorb_touch=True)
             return "wake"
         return "already_awake"
+
+    def _may_talk(self):
+        """During a call the power key keeps its one meaning."""
+        return not self.ringing_in and not self.page_call
+
+    def _start_talk(self, now):
+        """The second press: the phone listens, with the screen lit, whatever the first press did to it."""
+        self._talk()
+        locks_now = self.pin_configured and not self.locked and not self._lock_pending
+        if locks_now:
+            # The first press woke an unlocked phone. The machine locks it when this press ends; the unlocked screen
+            # goes under the cover until the lock screen is drawn.
+            self._lock_pending = True
+            self._locked_at = now
+            self._lock_paint_confirmed = False
+        if self.screen_off or locks_now:
+            self._wake(now, absorb_touch=True)
+        else:
+            self._arm_idle(now)
 
     def on_touch(self, is_down, now):
         if self.screen_off:
@@ -917,6 +950,7 @@ class ScreenGuard:
     _page = None
     _page_source = None
     _neutral = None
+    _talk_pressed_ms = None
 
     def __init__(self, *, lock_state_path=None, screen_state_path=None):
         from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer
@@ -954,6 +988,7 @@ class ScreenGuard:
             schedule_cover_release=self._schedule_cover_release,
             cancel_cover_release=self._cancel_cover_release,
             show_neutral=self._show_neutral,
+            talk=self._talk,
         )
         self.use = ScreenUse(self._write_state)
         self._write_state()
@@ -995,7 +1030,13 @@ class ScreenGuard:
         if blanked is not None:
             self._blanked = blanked
         use = self.use.state() if self.use else None
-        write_screen_state_file(self.screen_state_path, self._blanked, pid=os.getpid(), use=use)
+        write_screen_state_file(
+            self.screen_state_path, self._blanked, pid=os.getpid(), use=use, talk_pressed_ms=self._talk_pressed_ms
+        )
+
+    def _talk(self):
+        self._talk_pressed_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+        self._write_state()
 
     def _make_cover(self):
         Gtk = self._Gtk

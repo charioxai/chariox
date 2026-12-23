@@ -221,9 +221,14 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
 - **On-screen keyboard sentinel**: while the app's own keyboard is active, the document title carries U+2060 WORD
   JOINER; `kiosk-osk-gate` stops squeekboard while the active Wayland toplevel's title carries it.
 - **Screen state file**: `$XDG_RUNTIME_DIR/chariox-kiosk-screen.json`,
-  `{"screen_blanked": bool, "pid": u32, "in_use": bool, "uses": u64}`, written by the kiosk's screen controller
+  `{"screen_blanked": bool, "pid": u32, "in_use": bool, "uses": u64, "talk_pressed_ms": u64}`, written by the kiosk's screen controller
   (`kiosk_screen.py`). It counts only while process `pid` lives. `screen_blanked` is the generic `lock` service; a pack
   that serves `lock` replaces it.
+- **Double press of the power key**: a second press within 0.35 s after a short first one asks the phone to listen. The
+  screen controller acts when the second press begins: it writes that moment as `talk_pressed_ms` (`CLOCK_BOOTTIME` in
+  milliseconds; absent before the first double press) and leaves the screen lit, whatever the first press did. An
+  unlocked phone with a PIN ends locked. A single press never waits for a second one, and during a call there is no
+  double press.
 - **Ring program socket**: `$XDG_RUNTIME_DIR/chariox-ring.sock`, a datagram socket of the pack's ring program, which asks
   the modem itself and plays the ring tone. When the page has drawn the ringing screen of a call, the kernel sends the
   ModemManager call id (`3`), once for each call and without waiting, so that sound and screen come together. The ring
