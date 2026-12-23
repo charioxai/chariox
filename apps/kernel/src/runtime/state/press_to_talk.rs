@@ -25,7 +25,16 @@ fn since_boot_ms() -> Option<u64> {
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 fn is_fresh(pressed_ms: u64) -> bool {
-    since_boot_ms().is_some_and(|now| now.saturating_sub(pressed_ms) <= FRESH_MS)
+    let age_ms = since_boot_ms().map(|now| now.saturating_sub(pressed_ms));
+    let fresh = age_ms.is_some_and(|age| age <= FRESH_MS);
+    if fresh {
+        crate::logging::info_with_fields(
+            "voice.press_to_talk",
+            "the power key was pressed twice",
+            serde_json::json!({ "seen_after_ms": age_ms }),
+        );
+    }
+    fresh
 }
 
 impl KernelRuntimeState {

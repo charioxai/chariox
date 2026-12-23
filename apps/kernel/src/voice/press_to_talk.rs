@@ -112,6 +112,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     let (mut voiced_until, mut decoded, mut microphone_works) = (0, 0, false);
     let mut words = String::new();
     let mut decode: Option<Decode> = None;
+    let (mut first_sound, mut voiced_at) = (None, started);
     show(talk(Listening, ""));
     let spoke = loop {
         let Some(microphone) = recorder.as_mut() else {
@@ -138,6 +139,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         }
         let sound = &chunk[..read];
         microphone_works |= sound.iter().any(|byte| *byte != 0);
+        first_sound.get_or_insert_with(|| started.elapsed());
         heard.extend_from_slice(sound);
         for event in detector.feed_pcm_events(sound) {
             // A cough or a knock is no sentence.
@@ -164,6 +166,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         }
         if detector.voiced_frame() {
             voiced_until = heard.len();
+            voiced_at = Instant::now();
         }
         let paused = voiced_until > decoded
             && detector.ready_for_early_decode(CALL_MIN_UTTERANCE_SPEECH_FRAMES);
@@ -176,7 +179,22 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         }
     };
     drop(recorder);
+    let end_noticed = voiced_at.elapsed();
+    let measured = |words_ready: Option<Duration>| {
+        let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        // Times only: never the words.
+        crate::logging::info_with_fields(
+            "voice.press_to_talk",
+            "the locked phone listened",
+            serde_json::json!({
+                "first_sound_ms": first_sound.map(ms),
+                "end_noticed_ms": spoke.then(|| ms(end_noticed)),
+                "words_ready_ms": words_ready.map(ms),
+            }),
+        );
+    };
     if !spoke {
+        measured(None);
         return talk(
             if microphone_works {
                 NothingHeard
@@ -201,6 +219,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
             }
         }
     }
+    measured(Some(voiced_at.elapsed()));
     if words.is_empty() {
         talk(NothingHeard, "")
     } else {

@@ -111,6 +111,19 @@ async fn the_screen_says_listening_at_once_and_shows_the_words_as_they_come() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_log_has_the_times_and_never_the_words() {
+    let log = crate::logging::capture::start();
+    let (last, _, _) = hear(&[(ROOM, 500), (VOICE, 2000), (ROOM, 5000)], Arc::new(Words)).await;
+    assert!(last.words.contains("word"));
+    let lines = log.records().join("\n");
+    assert!(
+        lines.contains("end_noticed_ms") && lines.contains("words_ready_ms"),
+        "{lines}"
+    );
+    assert!(!lines.contains(&last.words), "{lines}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_press_in_a_pocket_turns_the_microphone_off_again() {
     let (last, _, took) = hear(&[(ROOM, 60_000)], Arc::new(Words)).await;
     assert_eq!(last.state, LockTalkState::NothingHeard);
