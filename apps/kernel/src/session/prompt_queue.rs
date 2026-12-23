@@ -1397,7 +1397,8 @@ impl PromptQueueItem {
 
     /// The person wrote this message themselves. `PromptOrigin::Chariox` alone does not say so: a turn that another
     /// agent's message or an outside event began, a spawning agent's first prompt, a workflow's step and a prompt an
-    /// agent sent through a kernel request carry it too.
+    /// agent sent through a kernel request carry it too, and so do the turns the kernel starts for a phone call or
+    /// an App (`KERNEL_PROMPT_CLIENT_PREFIX`).
     pub(crate) fn is_the_persons_own(&self) -> bool {
         let private = self.private_metadata.as_deref();
         self.prompt_origin == PromptOrigin::Chariox
@@ -1406,7 +1407,9 @@ impl PromptQueueItem {
             && !super::is_internal_prompt_echo_id(&self.id)
             && !private.is_some_and(|metadata| metadata.sent_by_an_agent)
             && !self.source_client_id().is_some_and(|client| {
-                client.starts_with("agent:") || client.starts_with("metaagent:")
+                client.starts_with("agent:")
+                    || client.starts_with("metaagent:")
+                    || client.starts_with(KERNEL_PROMPT_CLIENT_PREFIX)
             })
     }
 
@@ -1504,6 +1507,9 @@ impl PromptQueueItem {
     }
 }
 
+/// The client a Room's kernel-made prompts come from: schedules, phone calls and Apps. No person's client has it.
+pub(crate) const KERNEL_PROMPT_CLIENT_PREFIX: &str = "agent-schedules:";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptSubmissionOutcome<T = PromptQueueItem> {
     Started { prompt: T },
@@ -1582,6 +1588,13 @@ mod tests {
                 sent.mark_sent_by_an_agent();
                 sent
             }),
+            (
+                "the turn for a phone call",
+                prompt("prompt-9").with_source_attribution(
+                    format!("{KERNEL_PROMPT_CLIENT_PREFIX}room"),
+                    "person",
+                ),
+            ),
             (
                 "a workflow's step",
                 prompt("prompt-3").with_workflow_context("run", "node"),

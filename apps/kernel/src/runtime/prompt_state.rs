@@ -2505,13 +2505,13 @@ impl PromptStateOwner {
         queue.insert(position.min(queue.len()), prompt);
     }
 
-    /// The person writes into the agent's running turn: `Ok` names that turn, `Err` a waiting message sent into it,
-    /// which counts only when it is the person's.
+    /// The person writes into the agent's running turn: `Ok` names that turn (`None`: whichever runs), `Err` a waiting
+    /// message sent into it, which counts only when it is the person's.
     pub(crate) fn mark_person_joins_turn(
         &self,
         session: &RuntimeSession,
         agent_id: &str,
-        turn_or_waiting: Result<&str, &str>,
+        turn_or_waiting: Result<Option<&str>, &str>,
         at_ms: u64,
     ) {
         let mut owner =
@@ -2522,7 +2522,7 @@ impl PromptStateOwner {
             Ok(turn) => state
                 .active_prompt
                 .as_ref()
-                .is_some_and(|active| active.id() == turn),
+                .is_some_and(|active| turn.is_none_or(|turn| active.id() == turn)),
             Err(waiting) => state
                 .queued_prompts
                 .iter()

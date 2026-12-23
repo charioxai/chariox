@@ -60,13 +60,13 @@ impl KernelRuntimeState {
             .and_then(|prompt| prompt.person_asked_at_ms())
     }
 
-    /// The person writes into the agent's running turn: `Ok` names that turn, `Err` a waiting message sent into it,
-    /// which counts only when it is the person's.
+    /// The person writes into the agent's running turn: `Ok` names that turn (`None`: whichever runs), `Err` a
+    /// waiting message sent into it, which counts only when it is the person's.
     pub(crate) fn note_the_person_joins(
         &self,
         session_id: &str,
         agent_id: &str,
-        turn_or_waiting: Result<&str, &str>,
+        turn_or_waiting: Result<Option<&str>, &str>,
     ) {
         if let Ok(session) = self.owned.session_store.get_session(session_id) {
             self.owned.prompt_state_owner.mark_person_joins_turn(

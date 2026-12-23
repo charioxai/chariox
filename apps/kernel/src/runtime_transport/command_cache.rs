@@ -240,7 +240,9 @@ pub(crate) enum CommandReservation {
 pub(crate) fn request_is_cacheable(request: &LocalDaemonRequest) -> bool {
     // A read is answered again on replay; keeping its result only holds memory.
     // File contents and heartbeats are reads too, so they never enter the cache.
-    if crate::runtime::kernel_gateway::ledger::is_repeatable(request) {
+    if crate::runtime::kernel_gateway::ledger::is_repeatable(request)
+        || crate::runtime::kernel_gateway::ledger::reads_calls(request)
+    {
         return false;
     }
     // Exec byte pages and stdin acknowledgements are owned by the bounded

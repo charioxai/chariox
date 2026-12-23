@@ -4,7 +4,7 @@ use super::request_errors::map_relay_error;
 #[cfg(test)]
 mod app_tests;
 #[cfg(test)]
-pub(crate) use app_tests::forwarded_answer;
+pub(crate) use app_tests::{forwarded_answer, forwarded_answer_asked};
 #[cfg(test)]
 mod call_tests;
 #[cfg(test)]
@@ -1068,7 +1068,9 @@ async fn dispatch_on_behalf_of(
     on_behalf_of: &crate::local::OnBehalfOf,
     gateway_public_key: &str,
 ) -> RelayDispatchOutcome {
-    use crate::runtime::kernel_gateway::ledger::{self, is_repeatable, Failure, Settled};
+    use crate::runtime::kernel_gateway::ledger::{
+        self, is_repeatable, reads_calls, Failure, Settled,
+    };
     // A decision answered through the paired gateway is the external agent's, not a person's.
     // So is any of the person's own frontend channels (their views, browser, notes, App views)
     // or Messages requests that an agent forwards: only the person's own gateway grant sends those
@@ -1191,8 +1193,10 @@ async fn dispatch_on_behalf_of(
         );
         return remote_assistant_outcome(router, &command, &request, on_behalf_of).await;
     }
-    if is_repeatable(&request) {
-        let mut outcome = dispatch_relay_client_request(
+    // Row 1936: what an agent of another machine asks for stays an agent's request on this kernel.
+    let forwarded_for_agent = (!from_the_person).then_some(on_behalf_of.person_asked);
+    if is_repeatable(&request) || reads_calls(&request) {
+        let mut outcome = dispatch_forwarded_request(
             router,
             command_sequence,
             caller,
@@ -1200,6 +1204,7 @@ async fn dispatch_on_behalf_of(
             command_id,
             command_result_cache,
             false,
+            forwarded_for_agent,
         )
         .await;
         if let RelayDispatchOutcome::Response(ref mut value) = outcome {
@@ -1222,7 +1227,7 @@ async fn dispatch_on_behalf_of(
         None,
         &request,
     );
-    command.forwarded_for_agent = (!from_the_person).then_some(on_behalf_of.person_asked);
+    command.forwarded_for_agent = forwarded_for_agent;
     let fingerprint = CommandFingerprint::for_app_control(&command, &request)
         .with_gateway_grant(&on_behalf_of.grant_id);
     let key = ledger::key(gateway_public_key, &command_id);
@@ -1242,7 +1247,7 @@ async fn dispatch_on_behalf_of(
             } else if !from_the_person && crate::runtime::state::is_sms_send(&request) {
                 approved_agent_text_outcome(router, &command, request).await
             } else {
-                dispatch_relay_client_request(
+                dispatch_forwarded_request(
                     router,
                     command_sequence,
                     caller,
@@ -1250,6 +1255,7 @@ async fn dispatch_on_behalf_of(
                     Some(command_id.clone()),
                     command_result_cache,
                     false,
+                    forwarded_for_agent,
                 )
                 .await
             };
@@ -1372,6 +1378,34 @@ async fn dispatch_relay_client_request(
     command_result_cache: &CommandResultCache,
     same_computer: bool,
 ) -> RelayDispatchOutcome {
+    dispatch_forwarded_request(
+        router,
+        command_sequence,
+        caller,
+        request,
+        command_id,
+        command_result_cache,
+        same_computer,
+        None,
+    )
+    .await
+}
+
+/// `forwarded_for_agent`: an agent of another machine sent this, and whether its kernel says that the person asked it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "One dispatch seam shared with ordinary requests"
+)]
+async fn dispatch_forwarded_request(
+    router: &CommandRouter,
+    command_sequence: &AtomicU64,
+    caller: KernelCaller,
+    request: LocalDaemonRequest,
+    command_id: Option<String>,
+    command_result_cache: &CommandResultCache,
+    same_computer: bool,
+    forwarded_for_agent: Option<bool>,
+) -> RelayDispatchOutcome {
     let sequence = command_sequence.fetch_add(1, Ordering::Relaxed);
     let command_id = command_id.unwrap_or_else(|| {
         format!(
@@ -1388,6 +1422,7 @@ async fn dispatch_relay_client_request(
         &request,
     );
     command.same_computer = same_computer;
+    command.forwarded_for_agent = forwarded_for_agent;
     // MD-3: replay must not bypass current terminal admission. Caller identity
     // comes from relay authentication, never the request or command ID.
     if (matches!(

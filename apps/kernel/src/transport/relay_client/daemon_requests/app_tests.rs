@@ -203,6 +203,18 @@ pub(crate) async fn forwarded_answer(
     command_id: &str,
     request: LocalDaemonRequest,
 ) -> Result<serde_json::Value, String> {
+    forwarded_answer_asked(router, owner, grant_id, command_id, false, request).await
+}
+
+/// The same, with the origin's word whether the person asked the agent there.
+pub(crate) async fn forwarded_answer_asked(
+    router: &CommandRouter,
+    owner: &str,
+    grant_id: &str,
+    command_id: &str,
+    person_asked: bool,
+    request: LocalDaemonRequest,
+) -> Result<serde_json::Value, String> {
     let outcome = dispatch_on_behalf_of(
         router,
         &AtomicU64::new(1),
@@ -217,7 +229,7 @@ pub(crate) async fn forwarded_answer(
             grant_id: grant_id.into(),
             harness: "claude".into(),
             assistant: false,
-            person_asked: false,
+            person_asked,
         },
         "paired-gateway-key",
     )

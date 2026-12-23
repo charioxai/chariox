@@ -888,43 +888,128 @@ async fn row_1936_an_agent_gets_the_words_of_a_call_only_when_the_person_asked_a
     }
 }
 
+/// Row 1936, through the same door that another machine's request takes: an agent there gets the words only with its
+/// own kernel's word that the person asked, never while this phone is locked, and never as the person.
 #[tokio::test]
-async fn row_1936_an_agent_of_another_kernel_needs_its_kernels_word_that_the_person_asked() {
+async fn row_1936_an_agent_of_another_machine_needs_its_kernels_word_that_the_person_asked() {
+    use crate::transport::relay_client::forwarded_answer_asked;
     let room = setup_room("r1936-forwarded");
     keep_a_call_with_words(&room).await;
-    let device = room.router.runtime_state().device_services_arc();
-    let read = |forwarded_for_agent: Option<bool>| {
-        let request = LocalDaemonRequest::Call(CallRequest {
-            command: CallCommand::Read {
-                call_id: "call-1936".into(),
-                after_seq: 0,
+    let owner = {
+        let app = room.app.lock().await;
+        let session = app.sessions().get_session(&room.session_id).unwrap();
+        let owner = session.owner_user_id().to_string();
+        crate::runtime::person_inbox::notify_person_of_call(
+            &room.router.runtime_state(),
+            &session,
+            "the-call-agent",
+            &owner,
+            crate::runtime::person_inbox::PersonNotice {
+                title: "Call with Mia Berg, 3 min".into(),
+                body: Some("WORDS of the summary".into()),
+                link: None,
+                priority: Default::default(),
             },
-        });
-        let mut command = crate::runtime::command::KernelCommand::from_local_request(
-            format!("forwarded-{}", rand::random::<u64>()),
-            None,
-            None,
-            &request,
-        );
-        command.forwarded_for_agent = forwarded_for_agent;
-        let answered = room.router.dispatch(command, request);
+        )
+        .unwrap();
+        owner
+    };
+    let call = |command| LocalDaemonRequest::Call(CallRequest { command });
+    let read = || {
+        call(CallCommand::Read {
+            call_id: "call-1936".into(),
+            after_seq: 0,
+        })
+    };
+    let history = || {
+        call(CallCommand::History {
+            before_ms: None,
+            limit: 5,
+        })
+    };
+    let inbox = || LocalDaemonRequest::GetPersonInbox(crate::local::GetPersonInboxRequest);
+    let cards = || LocalDaemonRequest::ListInboxCards(Default::default());
+    let send = |grant: &'static str, command_id: &'static str, asked: bool, request| {
+        let (router, owner) = (&room.router, owner.as_str());
         async move {
-            answered
+            forwarded_answer_asked(router, owner, grant, command_id, asked, request)
                 .await
-                .map(|answer| serde_json::to_string(&answer).unwrap())
-                .map_err(|error| error.to_string())
+                .map(|answer| answer.to_string())
         }
     };
-    assert!(read(Some(true))
+    let agent = "reach:run-there";
+    for (id, request) in [
+        ("asked-1", read()),
+        ("asked-2", history()),
+        ("asked-3", inbox()),
+        ("asked-4", cards()),
+    ] {
+        let text = send(agent, id, true, request).await.unwrap();
+        assert!(text.contains("WORDS"), "{id}: {text}");
+    }
+    assert_eq!(
+        send(agent, "unasked-1", false, read()).await.unwrap_err(),
+        "call_text_not_asked"
+    );
+    for (id, request) in [
+        ("unasked-2", history()),
+        ("unasked-3", inbox()),
+        ("unasked-4", cards()),
+    ] {
+        let text = send(agent, id, false, request).await.unwrap();
+        assert!(
+            text.contains("Mia Berg") && !text.contains("WORDS"),
+            "{id}: {text}"
+        );
+    }
+    // The person's own request, which their other machine passes on, needs no reason.
+    let own = format!(
+        "{}{owner}",
+        crate::runtime::state::reach::OWNER_GRANT_PREFIX
+    );
+    let text = forwarded_answer_asked(&room.router, &owner, &own, "own-1", false, read())
         .await
         .unwrap()
-        .contains("WORDS of the caller"));
-    let refused = read(Some(false)).await.unwrap_err();
-    assert!(refused.contains("the person's own question"), "{refused}");
-    // The person's own client is not asked for a reason.
-    assert!(read(None).await.unwrap().contains("WORDS of the caller"));
+        .to_string();
+    assert!(text.contains("WORDS of the caller"), "{text}");
 
-    device.set_shell_lock_for_test(true);
-    let refused = read(Some(true)).await.unwrap_err();
-    assert!(refused.contains("The phone is locked"), "{refused}");
+    // A prompt that the agent there sends to the agent here is not the person's question.
+    let prompt = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        session_id: room.session_id.clone(),
+        attachment_id: attach(&room).await,
+        target_agent_id: Some(room.agent_id.clone()),
+        prompt: "What did Mia say?".into(),
+        attachments: Vec::new(),
+    });
+    send(agent, "prompt-1", true, prompt).await.unwrap();
+    let here = room.run_cmd("calls read call-1936").await;
+    let text = here.payload.to_string();
+    assert!(
+        !here.ok && text.contains("the person's own question"),
+        "{text}"
+    );
+
+    room.router
+        .runtime_state()
+        .device_services_arc()
+        .set_shell_lock_for_test(true);
+    for (id, request) in [("locked-1", read()), ("locked-2", history())] {
+        assert_eq!(
+            send(agent, id, true, request).await.unwrap_err(),
+            "call_text_locked",
+            "{id}"
+        );
+    }
+    // The answer from before the lock is not given again for the same command.
+    assert_eq!(
+        send(agent, "asked-1", true, read()).await.unwrap_err(),
+        "call_text_locked"
+    );
+    for (id, request) in [("locked-3", inbox()), ("locked-4", cards())] {
+        let text = send(agent, id, true, request).await.unwrap();
+        assert!(
+            !text.contains("Mia Berg") && !text.contains("WORDS"),
+            "{id}: {text}"
+        );
+    }
 }

@@ -1656,6 +1656,8 @@ fn call_agent_prompt_dispatch_failure_hands_over_the_call_instead_of_going_silen
             .expect("active call prompt");
         (run_id, prompt)
     });
+    // Row 1936: the kernel began this turn for the caller. It opens no other call's words.
+    assert_eq!(prompt.person_asked_at_ms(), None);
     let dispatch = crate::app::KernelPromptDispatch {
         session_id: rig.session_id.clone(),
         provider_run_id: run_id.clone(),

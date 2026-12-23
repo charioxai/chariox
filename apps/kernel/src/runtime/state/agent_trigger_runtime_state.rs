@@ -924,7 +924,10 @@ impl KernelRuntimeOwnedState {
     ) -> Result<String, DaemonError> {
         // Firings of different agents share this attachment. Keep lookup and
         // creation atomic so a concurrent attach cannot detach a firing's input.
-        let client_id = format!("agent-schedules:{session_id}");
+        let client_id = format!(
+            "{}{session_id}",
+            crate::session::KERNEL_PROMPT_CLIENT_PREFIX
+        );
         let mut sessions = self.session_store.write();
         let mut attachments = self.attachment_store.write();
         if let Some(attachment) = attachments

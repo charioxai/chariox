@@ -210,7 +210,9 @@ impl AgentPromptCommandService {
             self.state.note_the_person_joins(
                 &request.session_id,
                 &request.target_agent_id,
-                Ok(&request.expected_active_prompt_id),
+                Ok(request
+                    .require_exact_turn
+                    .then_some(request.expected_active_prompt_id.as_str())),
             );
         }
         self.state
