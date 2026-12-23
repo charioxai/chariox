@@ -7,6 +7,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import type { DataStore, KernelId, Navigator } from "@chariox/terminal-domain"
 
+import { readyWorkflowWorkbench } from "../use-room-desk-views.js"
 import { usePreparedWindowData } from "./prepare-window-data.js"
 
 test("a pointer on the tile of the Vault or Files asks the machine once, before the press; other tiles ask nothing", async t => {
@@ -50,4 +51,21 @@ test("each machine is asked once while the browser is idle, so a quick tap finds
   assert.deepEqual(asked, ["vault k-1 true", "files k-1 true"])
   host.querySelector("button")!.dispatchEvent(new window.Event("pointerdown", { bubbles: true })); await idle()
   assert.equal(asked.length, 2, "an answer this fresh is not asked for again")
+})
+
+test("the pointer near a Room's Workflows button fetches the Workflow view's code before the press", async t => {
+  const navigator = {} as Navigator, data = {} as DataStore, read = async () => {}
+  function Room() {
+    usePreparedWindowData(navigator, data, "k-1" as KernelId, false, read)
+    return <div>{["agents", "workflows"].map(name => <button key={name} type="button" data-room-panel={name}><span>{name}</span></button>)}</div>
+  }
+  const host = document.body.appendChild(document.createElement("div")), root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  await act(async () => root.render(<Room/>))
+  const over = (name: string) => host.querySelector(`[data-room-panel=${name}] span`)!.dispatchEvent(new window.Event("pointerover", { bubbles: true }))
+  over("agents"); await new Promise(done => setTimeout(done, 50))
+  assert.ok(readyWorkflowWorkbench() === null, "another view fetches nothing")
+  over("workflows")
+  for (let turn = 0; turn < 200 && readyWorkflowWorkbench() === null; turn++) await new Promise(done => setTimeout(done, 25))
+  assert.ok(readyWorkflowWorkbench() !== null)
 })

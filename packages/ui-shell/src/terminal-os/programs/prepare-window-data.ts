@@ -5,9 +5,11 @@ import type { DataStore, KernelId, Navigator } from "@chariox/terminal-domain"
 
 import { loadWindows } from "./program-windows-chunk.js"
 import { pathChain } from "./files/files-paths.js"
+import { loadWorkflowWorkbench } from "../use-room-desk-views.js"
 
 const again = 10_000
 const tile = "[data-dock-item], [data-desktop-builtin], [data-launcher-builtin]"
+const workflowView = "[data-room-panel='workflows'], [data-room-workflow]"
 
 /** What a window shows first, read from the machine. The data layer keeps the answer, so the window finds it there. */
 async function readFirst(feature: "vault" | "files", navigator: Navigator, data: DataStore, kernel: KernelId, phone: boolean): Promise<void> {
@@ -23,6 +25,9 @@ async function readFirst(feature: "vault" | "files", navigator: Navigator, data:
  * The Vault and Files ask their machine for their first content once they are open, and stand empty until it answers. So each machine is asked once
  * while the browser is idle: a quick tap leaves no time for an answer. The pointer or the finger on the tile asks again for what is new since then, at
  * most once in ten seconds. A failed read is said by the window itself, when it asks again.
+ *
+ * A Room's Workflow view is by far the largest piece of code. Fetched on the press, it narrowed the Room and moved everything beside it a while after
+ * the press; the pointer near its button fetches it first.
  */
 export function usePreparedWindowData(navigator: Navigator, data: DataStore, kernel: KernelId | null, phone: boolean, read = readFirst): void {
   const asked = useRef(new Map<string, number>())
@@ -35,6 +40,7 @@ export function usePreparedWindowData(navigator: Navigator, data: DataStore, ker
       read(feature, navigator, data, kernel, phone).catch(() => asked.current.delete(key))
     }
     const prepare = (event: Event) => {
+      if ((event.target as Element | null)?.closest?.(workflowView)) loadWorkflowWorkbench().catch(() => {})
       const at = (event.target as Element | null)?.closest?.<HTMLElement>(tile)
       const feature = at?.dataset.dockItem ?? at?.dataset.desktopBuiltin ?? at?.dataset.launcherBuiltin
       if (feature === "vault" || feature === "files") ask(feature)
