@@ -837,6 +837,29 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
         relay.test_set_connected_sender(outgoing_tx, relay_url.clone());
         relay.remember_peer_public_key(WORKER_ID, worker_config.relay_public_key.clone());
     }
+    // A leased Codex worker holds its copy of the account since the agent's first message there.
+    let account_owner = runtime.provider_account_authority_owner_user_id(agent.owner_user_id());
+    let account = runtime
+        .owned
+        .provider_account_profiles
+        .get(&account_owner, "codex", agent.provider_account_profile())
+        .expect("the agent's account should be known");
+    runtime
+        .owned
+        .provider_account_profiles
+        .update_materialization_status(
+            &account_owner,
+            "codex",
+            &account.profile_id,
+            crate::account_profile::ProviderAccountMaterializationStatus {
+                target_kind: crate::account_profile::ProviderAccountMaterializationTargetKind::Copy,
+                target_ref: WORKER_ID.to_string(),
+                state: crate::account_profile::ProviderAccountMaterializationState::Materialized,
+                observed_at_ms: crate::session::unix_epoch_ms(),
+                last_error: None,
+            },
+        )
+        .expect("the worker's account copy should be recorded");
 
     let cancel_runtime = runtime.clone();
     let cancel_session_id = session_id.clone();
@@ -904,8 +927,8 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
     metadata_server
         .await
         .expect("worker metadata fixture should join");
-    // Each refusal makes the home look the worker's key up again. That lookup is answered once
-    // here, and the home asks about the stopped turn after another refusal.
+    // The fixture answers one lookup. The worker refuses the stop once more below, and a refusal
+    // makes the home forget a key it has not pinned.
     relay_state
         .write()
         .await
