@@ -595,6 +595,11 @@ export class BrowserMirror2Renderer {
   seenDocument?: () => string | undefined
   /** A click kept on the previous page goes to the new copy first: the keys typed after it wait until it is replayed or dropped. */
   typeAheadGate?: () => boolean
+  /** Typing for this document from before it was on screen: goes to its focus ahead of what is typed on it. */
+  typeFor(document_id: string, action: Mirror2Action): void {
+    this.typeAhead.push({ action, at: performance.now(), page: document_id })
+    this.flushTypeAhead()
+  }
   releaseTypeAhead(): void { if (this.typeAhead.length) this.flushTypeAhead() }
   private flushTypeAhead(): void {
     const now = performance.now()
@@ -4081,7 +4086,7 @@ function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
   const key = action.key === 'k' ? 'Ctrl+K' : action.key === 'Enter' ? 'Ctrl+Enter' : action.modifiers & 8 ? 'Ctrl+Shift+Z' : 'Ctrl+Z'
   return { kind: 'key', key }
 }
-type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'holdPendingTyping' | 'pin' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
+type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'holdPendingTyping' | 'pin' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'typeFor' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
 // A failure streak that outlives this with no packet is terminal (the runtime then
 // shows protected video and retries later); shorter streaks back off.
 const FAILING_MS = 15_000

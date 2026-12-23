@@ -11,6 +11,7 @@ import { paintNotice, type BrowserPaintMode } from "./page-runtime.js"
 import { KernelBrowserController, type BrowserView, type ChromeWindow } from "./controller.js"
 import { WindowRebindHold, WINDOW_REBIND_HOLD_MS, BAND_OFFER_WAIT_MS, bandLayoutSettled } from "./window-rebind-hold.js"
 import { addressArrived, addressText, submittedAddress, type SubmittedAddress } from "./address-box.js"
+import { typeAfterAddress } from "./address-typing.js"
 import { browserHistoryEvent, historyShortcut } from "./history-shortcut.js"
 import { omniboxUrl } from "./omnibox.js"
 import { ChromeBand } from "./ChromeBand.js"
@@ -378,6 +379,21 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     setSubmitted(pending)
     return controller.navigate(omniboxUrl(value)).finally(() => setSubmitted(latest => latest === pending ? { ...pending, settled: true } : latest))
   }
+  const addressTyping = useRef<(() => void) | null>(null)
+  useEffect(() => () => addressTyping.current?.(), [])
+  // Enter gives the focus to the Browser window: what is typed there next is for the page this address opens.
+  const enterAddress = (field: HTMLInputElement) => {
+    const before = controller.current?.tab, browser = field.closest<HTMLElement>("[data-room-browser]")
+    const opened = submitAddress(field.value).then(() => {
+      const tab = controller.current?.tab
+      // A download, a refused address or another tab: this address opened no page here.
+      if (!tab || before && (tab.tab_id !== before.tab_id || tab.document_id === before.document_id && tab.url === before.url)) return undefined
+      return { tab_id: tab.tab_id, ...(before || tab.url !== "about:blank" ? { document_id: tab.document_id } : {}) }
+    })
+    field.blur()
+    addressTyping.current?.()
+    if (browser) { addressTyping.current = typeAfterAddress(browser, opened); browser.focus() }
+  }
   const startHeaderNavigation = (action: () => Promise<void>) => {
     const token = headerNavigation.begin()
     void action().then(
@@ -517,7 +533,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
         // Like Chrome's omnibox, Enter hands focus back to the page: a focused field would keep its selected address (a
         // Notes selection) and hold focus away from the page's own focused element. W0-T2: the Browser window takes it, as a
         // window whose focus is on its own chrome: the navigation's new page receives it (page-navigation.ts), not the body.
-        onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); const field = event.currentTarget; submitAddress(field.value); field.blur(); field.closest<HTMLElement>("[data-room-browser]")?.focus() } }}
+        onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); enterAddress(event.currentTarget) } }}
         value={url}
         onMouseDown={event => { keepFocusSelection.current = event.currentTarget !== document.activeElement }}
         onMouseUp={event => { if (!keepFocusSelection.current) return; keepFocusSelection.current = false; const field = event.currentTarget; if (field.value && field.selectionStart === 0 && field.selectionEnd === field.value.length) event.preventDefault() }}

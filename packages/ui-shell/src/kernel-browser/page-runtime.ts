@@ -25,6 +25,7 @@ import { Mirror2RegionConsumer, pageRegionMinimumProtocolVersion, type Mirror2Re
 import { BrowserMirrorFlow, MirrorAttachmentChanged, MirrorFlowClosed } from "./mirror-transport.js"
 
 const UNWATCHED="unwatched"
+const OTHER_PAGE="Another page opened, so what you typed was dropped. Type it again."
 export type BrowserPaintMode = "mirror" | "video" | "recovering" | "unavailable"
 // A navigation preview is native video by design until the mirror takes over; only a page the
 // mirror cannot show is a fallback (r47 BBC: every navigation read "Video fallback" for ~5 s).
@@ -254,6 +255,17 @@ export function startBrowserPage(options: {
   const shownPage=options.shownPage??{}
   let heldTimer:ReturnType<typeof setTimeout>|undefined
   const dropHeldTyping=()=>{heldTyping.length=0;clearTimeout(heldTimer);heldTimer=undefined}
+  // What was typed after an address goes to the page it opened, on the copy or on the video that shows it.
+  const nowShown=(document:string|undefined)=>{
+    shownPage.document_id=document
+    const addressed=shownPage.addressed,reach=document&&addressed?.reach(document)
+    if(!document||!addressed||!reach||reach==="waits")return
+    addressed.end()
+    if(reach==="other_page"){if(addressed.typed.length)options.onError(OTHER_PAGE)}
+    else if(options.canvas.hidden===false){for(const value of addressed.typed)heldTyping.push({value,page:document});flushHeldTyping()}
+    else for(const action of addressed.typed)mirror2?.renderer.typeFor?.(document,action)
+  }
+  shownPage.showing=()=>{if(active)nowShown(shownPage.document_id)}
   const teardownMs=options.teardownMs??3000
   let captureOff:RecoveryCapture|undefined
   // The document the person sees, which is not always the live copy's: the video or a held copy can be over it, and a page
@@ -270,7 +282,8 @@ export function startBrowserPage(options: {
     const chrome=browserChromeFocus(options.canvas,true,includeBand)
     if(!chrome)return
     const renderer=mirror2?.renderer
-    if(renderer?.acceptsInput===true&&!typingPaused&&epoch&&!renderer.frame.inert) {
+    // While the video is over it, a copy that is ready takes no focus yet.
+    if(!transition?.showing&&renderer?.acceptsInput===true&&!typingPaused&&epoch&&!renderer.frame.inert) {
       chrome.blur();renderer.frame.focus({preventScroll:true});renderer.setInteractive?.(true,true)
     } else if(heldMirror&&captureOff) {
       chrome.blur();captureOff.focus()
@@ -441,8 +454,8 @@ export function startBrowserPage(options: {
       mirrorPixels={width:mirrorViewport.width*packet.device_scale_factor,height:mirrorViewport.height*packet.device_scale_factor}
       if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.hidden=true
       videoPainted=false
-      shownPage.document_id=packet.document_id
       dropHeldTyping()
+      nowShown(packet.document_id)
       options.onMode("mirror")
       const position = JSON.stringify([packet.scroll, packet.focused, packet.selection, packet.fragment])
       if (packet.reset || packet.nodes?.length || packet.ops?.length || packet.resources?.length || packet.tiles?.length || Object.keys(packet.sheets ?? {}).length || position !== previewPosition) options.onChanged?.()
@@ -451,7 +464,7 @@ export function startBrowserPage(options: {
     }
     const ensureTransition=()=>transition??=new BrowserNavigationTransition({container:options.container,canvas:options.canvas,
       attach:()=>adapters.display(options.client,options.binding,options.canvas,undefined,{tabDisplay:true,watched}),mirror:()=>mirror2,
-      video:document=>{if(active&&current){videoPainted=true;options.onMode('video',document);flushHeldTyping()}},mirrorPaint:present,
+      video:document=>{if(active&&current){videoPainted=true;options.onMode('video',document);flushHeldTyping();restoreChromeFocus()}},mirrorPaint:present,
       committed:document=>{if(active&&current)options.onNavigation?.("committed",document)},
       parked:async()=>(await options.client.send<{KernelBrowser?:{result?:{parked_input?:number}}}>({KernelBrowser:{command:{op:'state'}}},{timeoutMs:8000,retryOnTimeout:false}))?.KernelBrowser?.result?.parked_input??0,
       diagnostic:(stage,error)=>{if(active&&current)diagnostic(stage,error,{wire:2})}})
@@ -766,6 +779,7 @@ export function startBrowserPage(options: {
             videoPainted=true
             options.onMode("video")
             flushHeldTyping()
+            restoreChromeFocus()
           }
           delay=125
           if (probeFallbackKind===null && Date.now()>=mirrorRetryAt) return false
@@ -843,8 +857,8 @@ export function startBrowserPage(options: {
       const {value,page}=heldTyping.shift()!
       if(!page||!videoReportsDocuments()||staysOnSite(page,videoDocument()))sendDisplayInput(value);else lost=true
     }
-    if(lost)options.onError("Another page opened, so what you typed was dropped. Type it again.")
-    shownPage.document_id=videoDocument()??shownPage.document_id
+    if(lost)options.onError(OTHER_PAGE)
+    nowShown(videoDocument()??shownPage.document_id)
     if(!heldTyping.length){clearTimeout(heldTimer);heldTimer=undefined}
   }
   const done=run().finally(async()=>{releaseHeld();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{})})

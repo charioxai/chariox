@@ -1,0 +1,121 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+import { JSDOM } from "jsdom"
+import { notePageSite, shownPageOfTab } from "../kernel/mirror-input-page.js"
+import { typeAfterAddress, type OpenedPage } from "./address-typing.js"
+import { BrowserNavigationTransition } from "./page-navigation.js"
+import { startBrowserPage } from "./page-runtime.js"
+
+const settle = () => new Promise<void>(resolve => setTimeout(resolve, 5))
+for (const [id, url] of [["old", "https://shop.example/"], ["new", "https://bank.example/in"], ["new-next", "https://bank.example/home"], ["third", "https://third.example/"], ["old-next", "https://shop.example/b"]] as const) notePageSite(id, url)
+notePageSite("blank", "about:blank")
+
+/** The Browser window with one tab in it, and the view of that tab as the runtime makes it: a copy, or video. */
+async function browser(name: string, kind: "copy" | "video", first: string | undefined) {
+  const dom = new JSDOM("<!doctype html><section data-room-browser tabindex='-1'><div></div><canvas tabindex='0'></canvas></section><input>", { pretendToBeVisual: true })
+  const { document } = dom.window, section = document.querySelector("section")!, container = document.querySelector("div")!, canvas = document.querySelector("canvas")!
+  canvas.hidden = true
+  const tab_id = `address-${name}`, got: string[] = [], lost: string[] = [], frames: ((changed: boolean) => void)[] = []
+  let sequence = 0, handlers: any, video: string | undefined
+  const note = (page: string | undefined, action: { text?: string; key?: string }) => { got.push(`${page} ${action.text ?? action.key}`) }
+  const renderer = { frame: document.createElement("iframe"), painted: true, documentId: first, typeFor: note }
+  const runtime = startBrowserPage(
+    { client: { localDaemonProtocolVersion: kind === "copy" ? 1040 : 432, send: async <T>() => ({} as T) }, binding: { tab_id, generation: 1, device_scale_factor: 1 }, container, canvas, videoFallback: kind === "video" || undefined, shownPage: shownPageOfTab(tab_id), onMode() {}, onError: message => { if (message) lost.push(message) }, onMirror() {} },
+    {
+      mirror: async () => assert.fail("not used"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => { handlers ??= h; return { renderer, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } }) as any,
+      display: (async () => ({ tabDisplay: true, viewport: { width: 910, height: 460 }, get documentId() { return video }, park: async () => {}, next: () => new Promise<boolean>(resolve => { frames.push(resolve) }), input: async (action: object) => { note(video, action) }, close: async () => {} })) as any,
+    },
+  )
+  await settle()
+  const show = async (page: string) => {
+    if (kind === "copy") handlers.packet({ wire: 2, sequence: ++sequence, document_id: page, reset: true, snapshot_complete: true, css_width: 910, css_height: 460, scroll: [0, 0] })
+    // The view asks for the next frame when it is ready for one: two of them prove it took the page.
+    else { video = page; for (let frame = 0; frame < 2; frame++) { while (!frames.length) await settle(); for (const resolve of frames.splice(0)) resolve(true) } }
+    await settle()
+  }
+  if (first) await show(first)
+  section.focus()
+  let answer = (_page: OpenedPage | undefined) => {}
+  const end = typeAfterAddress(section, new Promise<OpenedPage | undefined>(resolve => { answer = resolve }))
+  return {
+    got, lost, show, end, tab_id, document,
+    type: (text: string, target: Element = section) => { for (const key of text) target.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })) },
+    answer: async (document_id: string | undefined) => { answer(document_id ? { tab_id, document_id } : undefined); await settle() },
+    answerNewTab: async () => { answer({ tab_id }); await settle() },
+    close: async () => { end(); const closing = runtime.close(); for (const resolve of frames) resolve(false); await closing; dom.window.close() },
+  }
+}
+
+for (const kind of ["copy", "video"] as const) {
+  test(`row 1698, page shown as ${kind}: letters typed after an address reach the page it opens, in order, once it shows`, async () => {
+    const b = await browser(`${kind}-order`, kind, "old")
+    try {
+      b.type("ab"); await b.show("old"); b.type("c"); await b.answer("new"); b.type("d"); await b.show("old"); b.type("e")
+      assert.deepEqual(b.got, [], "the old page gets none of them")
+      await b.show("new")
+      assert.deepEqual(b.got, ["new a", "new b", "new c", "new d", "new e"]); assert.deepEqual(b.lost, [])
+    } finally { await b.close() }
+  })
+  test(`row 1698, page shown as ${kind}: the page may show before the address is answered`, async () => {
+    const b = await browser(`${kind}-early`, kind, "old")
+    try {
+      b.type("ab"); await b.show("new"); b.type("c"); assert.deepEqual(b.got, [])
+      await b.answer("new"); assert.deepEqual(b.got, ["new a", "new b", "new c"])
+    } finally { await b.close() }
+  })
+  test(`row 1698, page shown as ${kind}: a page of a third site gets nothing, and the person is told`, async () => {
+    const b = await browser(`${kind}-third`, kind, "old")
+    try {
+      b.type("ab"); await b.answer("new"); await b.show("third"); await b.show("new")
+      assert.deepEqual(b.got, []); assert.equal(b.lost.length, 1)
+    } finally { await b.close() }
+  })
+  test(`row 1698, page shown as ${kind}: the page may send itself on within its site`, async () => {
+    const b = await browser(`${kind}-on`, kind, "old")
+    try { b.type("ab"); await b.answer("new"); await b.show("new-next"); assert.deepEqual(b.got, ["new-next a", "new-next b"]) } finally { await b.close() }
+  })
+  test(`row 1698, page shown as ${kind}: an address inside the old page's site still leaves the old page alone`, async () => {
+    const b = await browser(`${kind}-inside`, kind, "old")
+    try { b.type("ab"); await b.answer("old-next"); await b.show("old"); assert.deepEqual(b.got, []); await b.show("old-next"); assert.deepEqual(b.got, ["old-next a", "old-next b"]) } finally { await b.close() }
+  })
+}
+
+test("row 1698: a new tab's blank page gets nothing, its first page gets the letters", async () => {
+  const b = await browser("new-tab", "copy", undefined)
+  try { b.type("ab"); await b.answerNewTab(); await b.show("blank"); assert.deepEqual(b.got, []); await b.show("new"); assert.deepEqual(b.got, ["new a", "new b"]) } finally { await b.close() }
+})
+
+test("row 1698: an address that opens no page, Escape and the next address drop what was typed for it", async () => {
+  const none = await browser("none", "copy", "old"), left = await browser("escape", "copy", "old"), next = await browser("next", "copy", "old")
+  try {
+    none.type("ab"); await none.answer(undefined); await none.show("new"); assert.deepEqual(none.got, [])
+    left.type("ab"); left.document.querySelector("section")!.dispatchEvent(new left.document.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await left.answer("new"); await left.show("new"); assert.deepEqual(left.got, [])
+    next.type("ab"); next.end(); await next.answer("new"); await next.show("new"); assert.deepEqual(next.got, [])
+  } finally { await none.close(); await left.close(); await next.close() }
+})
+
+test("row 1698: keys typed anywhere else are not taken", async () => {
+  const b = await browser("elsewhere", "copy", "old")
+  try { const field = b.document.querySelector("input")!; let seen = 0; field.addEventListener("keydown", event => { if (!event.defaultPrevented) seen++ }); b.type("ab", field); await b.answer("new"); await b.show("new"); assert.equal(seen, 2); assert.deepEqual(b.got, []) } finally { await b.close() }
+})
+
+for (const [what, holder] of [["the Browser window", "section"], ["the video", "canvas"]] as const) test(`row 1698: a page without a field of its own takes the keys from ${what} when the video hands over to its copy`, async () => {
+  const dom = new JSDOM("<!doctype html><section data-room-browser tabindex='-1'><div><iframe></iframe></div><canvas tabindex='0'></canvas></section>")
+  const { document } = dom.window, canvas = document.querySelector("canvas")!, frame = document.querySelector("iframe")!
+  const packet = { wire: 2, document_id: "new", sequence: 2, reset: true, snapshot_complete: true, css_width: 910, css_height: 460, resources: [], tiles: [] } as any
+  let next = (_changed: boolean) => {}, handed = false
+  const transition = new BrowserNavigationTransition({
+    canvas, container: document.querySelector("div")!, mirror: () => ({ renderer: { documentId: "new", frame, readyForHandover: async () => true, handover() { handed = true } }, synchronize: async () => packet }),
+    attach: async () => ({ documentId: "new", viewport: { width: 910, height: 460 }, next: () => new Promise<boolean>(resolve => { next = resolve }), input: async () => {}, close: async () => { next(false) } }) as any,
+    video() {}, mirrorPaint() {}, diagnostic() {},
+  })
+  try {
+    transition.begin(packet); await settle(); next(true); await settle(); assert.ok(transition.showing)
+    document.querySelector<HTMLElement>(holder)!.focus()
+    transition.packet(packet); for (let i = 0; i < 100 && !handed; i++) await settle()
+    assert.ok(handed); assert.ok(document.activeElement === frame)
+  } finally { await transition.close(); dom.window.close() }
+})

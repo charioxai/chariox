@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { pageRuntimeState } from '@chariox/kernel-transport/page-runtime-state'
+import type { TypingAction } from './mirror-typing-hold.js'
 
 /** Typing and clicks stay with the page they were made for. Input that had to wait names the document it was made in; before it
  * goes out, that document is compared with the one that would receive it. */
@@ -21,6 +22,9 @@ export function notePageSite(document_id: string, url: string | undefined): void
 export function notePageFrame(frame: HTMLIFrameElement, document_id: string): void { shown.set(frame, document_id) }
 export const pageOfFrame = (frame: HTMLIFrameElement | undefined): string | undefined => frame && shown.get(frame)
 
+/** A page that is known to have no address of its own, such as the blank one a new tab starts with. */
+export const isBlankPage = (document_id: string): boolean => sites.get(document_id) === null
+
 /** True when input made for document `from` may go to document `to`: the same document, or another page of the same known site. */
 export function staysOnSite(from: string | undefined, to: string | undefined): boolean {
   if (!from || !to) return false
@@ -29,8 +33,21 @@ export function staysOnSite(from: string | undefined, to: string | undefined): b
   return !!site && site === sites.get(to)
 }
 
+/** What was typed after an address, until the tab shows the page that address opened. */
+export interface AddressedTyping {
+  readonly typed: Exclude<TypingAction, { kind: 'selection' }>[]
+  /** Whether the document the tab shows now is that page, still the one before it, or another one that took its place. */
+  reach(shown: string): 'arrived' | 'waits' | 'other_page'
+  end(): void
+}
+
 /** The page a tab last had on screen. It outlives the view, which starts anew for the same tab after a reconnect, a retry or a return to it. */
-export interface ShownPage { document_id?: string }
+export interface ShownPage {
+  document_id?: string
+  addressed?: AddressedTyping
+  /** The tab's view looks again whether what was typed after an address can go to the page on screen. */
+  showing?: () => void
+}
 const tabs = pageRuntimeState('browser-shown-pages', () => new Map<string, ShownPage>())
 export function shownPageOfTab(tab_id: string): ShownPage {
   const page = tabs.get(tab_id) ?? {}
