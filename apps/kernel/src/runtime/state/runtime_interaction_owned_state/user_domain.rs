@@ -84,6 +84,7 @@ impl KernelRuntimeOwnedState {
             self.passkey_prompts.record_change();
         }
         self.app_control.user_views().record_change(owner);
+        self.person_inbox_changes.record_change();
         Ok(())
     }
 
@@ -194,6 +195,7 @@ impl KernelRuntimeOwnedState {
         if let Some(owner) = &pending.kernel_operation_owner {
             self.app_control.user_views().record_change(owner);
         }
+        self.person_inbox_changes.record_change();
         if let Some(sender) = pending
             .responder
             .lock()

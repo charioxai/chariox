@@ -38,7 +38,8 @@ import { useCancelCreatingMachine } from "./creating-machine-context.js"
 import { MachineContributionsContext } from "./machine-contributions.js"
 import type { InteractionActions } from "./interaction-stripes.js"
 import { InteractionCards } from "./lazy-surfaces.js"
-import type { OfferNotice, OfferTab } from "./app-offers.js"
+import type { OfferNotice } from "./app-offers.js"
+import { keepNotice, offerActions } from "./offer-actions.js"
 import { OfferNotices, UsageLimitStripe } from "./lazy-surfaces.js"
 import type { PasskeyPopupState } from "@chariox/terminal-domain"
 import { unreachableNotice } from "./kernel-unreachable.js"
@@ -208,39 +209,15 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
       if (decisions.some(decision => decision.id === interaction.id) || room.operationStatuses?.some(status => status.id === interaction.id)) { await session.respondToInteraction(interaction.id, interaction.customChoice?.id === choiceId ? { choiceId, reply: reply ?? "" } : { choiceId }); return }
       const result = await session.answerInteraction(interaction.id, choiceId, reply); if (!result.answered && !result.closed) throw new Error(result.reason)
     },
-    grantFiles: async (interaction, files) => {
-      const operationId = interaction.filePick?.operationId
-      if (!operationId) throw new Error("This request is not for files. Refresh the Room before trying again.")
-      await session.grantAppFile(operationId, files)
-    },
-    acceptHostAction: async interaction => {
-      const operationId = interaction.hostAction?.operationId
-      if (!operationId) throw new Error("This offer is not an App action. Refresh the Room before trying again.")
-      // A link opens in a tab the click itself reserves (this runs before any await), so the browser still counts the gesture.
-      const reserved = !kioskLink && interaction.message.includes("Exact URL:") ? window.open("", "_blank") as unknown as OfferTab | null : null
-      let offer, offers
-      // The chunk that carries the offer out loads first: the kernel's offer is taken once, so a chunk that fails to load leaves it to accept again.
-      try { offers = await import("./app-offers.js"); offer = await session.acceptAppHostAction(operationId) } catch (error) { reserved?.close(); throw error }
-      // `navigator` here is the Room navigator service: the browser's own is on `window`.
-      const notice = await offers.carryOutHostOffer(operationId, offer, { kioskLink, clipboard: window.navigator.clipboard, open: url => window.open(url, "_blank") as unknown as OfferTab | null }, reserved)
-      if (notice) setOfferNotices(current => [...current.filter(item => item.id !== notice.id), notice])
-      await session.refresh()
-    },
+    ...offerActions({
+      kioskLink,
+      grant: (operationId, files) => session.grantAppFile(operationId, files),
+      take: operationId => session.acceptAppHostAction(operationId),
+      takeFile: operationId => session.saveAppFileExport(operationId),
+      keep: notice => setOfferNotices(keepNotice(notice)),
+      done: async () => { await session.refresh() },
+    }),
     inspectConfirmationInput: interaction => session.inspectAppConfirmationInput(interaction.id),
-    saveFile: async interaction => {
-      const operationId = interaction.fileExport?.operationId
-      if (!operationId) throw new Error("This offer is not a file. Refresh the Room before trying again.")
-      const file = await session.saveAppFileExport(operationId)
-      try {
-        const bytes = Uint8Array.from(atob(file.contentsBase64), char => char.charCodeAt(0))
-        const link = document.createElement("a")
-        link.href = URL.createObjectURL(new Blob([bytes]))
-        link.download = file.name
-        link.click()
-        URL.revokeObjectURL(link.href)
-      } catch { setOfferNotices(current => [...current.filter(item => item.id !== operationId), { id: operationId, kind: "file", name: file.name, contentsBase64: file.contentsBase64 }]) }
-      await session.refresh()
-    },
     sudo: async (entryId, action) => { const result = await session.controlSudo(entryId, action); if (!result.done) throw new Error(result.reason) },
     passkey: (sessionId, interactionId) => hub?.show(sessionId, interactionId, kernelId) ?? false,
     ...(showPage ? { showPage } : {}),

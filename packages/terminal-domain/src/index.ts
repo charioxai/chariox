@@ -110,6 +110,7 @@ export {
 } from "./navigator/agents-store.js"
 
 export * from "./room/agent-peek.js"
+export * from "./room/app-offers.js"
 export * from "@chariox/kernel-transport/session-history-requests"
 export * from "./room/history.js"
 export * from "./room/history-page-sequences.js"

@@ -84,9 +84,9 @@ export interface RoomDecision {
   /** An App asks the owner to grant a kernel-local folder; the kernel owns the card and names the operation. */
   readonly folderPick?: { readonly operationId: string; readonly installationId?: string; readonly requestedMode?: "read_only" | "read_write" }
   /** An App offers the owner a clipboard text or a link (`host_action:<operation>`): Accept takes it in this browser. */
-  readonly hostAction?: { readonly operationId: string }
+  readonly hostAction?: { readonly operationId: string; readonly installationId?: string }
   /** An App offers the owner a copy of one of its files (`file_export:<operation>`): Save takes it in this browser. */
-  readonly fileExport?: { readonly operationId: string }
+  readonly fileExport?: { readonly operationId: string; readonly installationId?: string }
   /** A typed reply the kernel accepts under its own choice id; `secret` replies stay masked. */
   readonly custom?: RoomInteractionReply
 }
@@ -182,9 +182,9 @@ export interface RoomInteraction {
   /** An App's request for a kernel-local folder grant: rendered from the kernel's own interaction card. */
   readonly folderPick?: { readonly operationId: string; readonly installationId?: string; readonly requestedMode?: "read_only" | "read_write" }
   /** An App's clipboard or link offer: Accept sends the dedicated request and does the action here. */
-  readonly hostAction?: { readonly operationId: string }
+  readonly hostAction?: { readonly operationId: string; readonly installationId?: string }
   /** An App's file offer: Save takes the copy and downloads it here. */
-  readonly fileExport?: { readonly operationId: string }
+  readonly fileExport?: { readonly operationId: string; readonly installationId?: string }
   /** Structured sudo presentation carried by the kernel on `sudo_task_approval` cards. */
   readonly sudoRequest?: SudoRequestPresentation
 }
@@ -364,9 +364,10 @@ export function decisionAsRequest(decision: RoomDecision, shownInAgentId: string
   }
 }
 
-function readInteraction(item: Record<string, unknown>): RoomDecision {
-  const custom = record(item.custom_choice), sudo = record(item.sudo_request), sudoRequest = sudoPresentation(item.sudo_request), folderReq = record(item.folder_request)
-  const length = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null
+/** What an App asks of its owner, read from the operation a card stands for: files, a folder, a link or text it offers, a file to save. */
+function readAppRequest(item: Record<string, unknown>): Pick<RoomInteraction, "filePick" | "folderPick" | "hostAction" | "fileExport"> {
+  const folderReq = record(item.folder_request)
+  const installationId = text(item.installation_id ?? item.app_installation_id), ofApp = installationId ? { installationId } : {}
   const filePick = /^file_pick:(.+)$/.exec(text(item.kernel_operation_id))?.[1]
   const folderPickOp = text(folderReq?.operation_id) || (/^folder_grant:(.+)$/.exec(text(item.kernel_operation_id))?.[1] ?? "")
   const folderPickInstall = text(folderReq?.installation_id ?? item.installation_id ?? item.app_installation_id)
@@ -374,6 +375,17 @@ function readInteraction(item: Record<string, unknown>): RoomDecision {
   const folderPickMode = folderPickModeRaw === "read_only" || folderPickModeRaw === "read_write" ? folderPickModeRaw : undefined
   const hostAction = /^host_action:(.+)$/.exec(text(item.kernel_operation_id))?.[1]
   const fileExport = /^file_export:(.+)$/.exec(text(item.kernel_operation_id))?.[1]
+  return {
+    ...(filePick ? { filePick: { operationId: filePick, ...ofApp } } : {}),
+    ...(folderPickOp ? { folderPick: { operationId: folderPickOp, ...(folderPickInstall ? { installationId: folderPickInstall } : {}), ...(folderPickMode ? { requestedMode: folderPickMode } : {}) } } : {}),
+    ...(hostAction ? { hostAction: { operationId: hostAction, ...ofApp } } : {}),
+    ...(fileExport ? { fileExport: { operationId: fileExport, ...ofApp } } : {}),
+  }
+}
+
+function readInteraction(item: Record<string, unknown>): RoomDecision {
+  const custom = record(item.custom_choice), sudo = record(item.sudo_request), sudoRequest = sudoPresentation(item.sudo_request)
+  const length = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null
   return {
     ...(text(item.related_agent_id) ? { agentId: text(item.related_agent_id) } : {}),
     ...(text(item.shown_in_agent_id) ? { shownInAgentId: text(item.shown_in_agent_id) } : {}),
@@ -386,10 +398,7 @@ function readInteraction(item: Record<string, unknown>): RoomDecision {
     }),
     ...(text(sudo?.agent_name) ? { agentName: text(sudo!.agent_name) } : {}),
     ...(sudoRequest ? { sudoRequest } : {}),
-    ...(filePick ? { filePick: { operationId: filePick, ...(text(item.installation_id ?? item.app_installation_id) ? { installationId: text(item.installation_id ?? item.app_installation_id) } : {}) } } : {}),
-    ...(folderPickOp ? { folderPick: { operationId: folderPickOp, ...(folderPickInstall ? { installationId: folderPickInstall } : {}), ...(folderPickMode ? { requestedMode: folderPickMode } : {}) } } : {}),
-    ...(hostAction ? { hostAction: { operationId: hostAction } } : {}),
-    ...(fileExport ? { fileExport: { operationId: fileExport } } : {}),
+    ...readAppRequest(item),
     ...(readBrowserTabId(item) ? { browserTabId: readBrowserTabId(item) } : {}),
     ...(readRoomBrowserRegion(item.view) ? { browserRegion: readRoomBrowserRegion(item.view)!, ...(readRoomBrowserBinding(item.view) ? { browserRoom: readRoomBrowserBinding(item.view)! } : {}) } : {}),
     // The kernel's defaults: at least one character, no upper bound.
@@ -569,7 +578,7 @@ function readInteractionPresentation(raw: Record<string, unknown>): RoomInteract
   const payment = isPaymentCardInteraction(id) ? readPaymentApproval(raw.payment) : undefined
   const appConfirmation = isAppConfirmationInteraction(id) ? readAppConfirmation(raw.app_confirmation) : undefined
   const sudoRequest = sudoPresentation(raw.sudo_request)
-  return { cardType: text(raw.card_type), id, agentId, shownInAgentId: text(raw.shown_in_agent_id) || agentId || text(raw.related_agent_id) || null, askerName: text(raw.asker_name) || null, kind: raw.kind === "permission" ? "permission" as const : "choice" as const, level, title: text(raw.title), message, requestedAtMs: typeof raw.requested_at_ms === "number" ? raw.requested_at_ms : 0, choices, customChoice, ...(call ? { call } : {}), ...(requester ? { requester } : {}), ...(browserRegion ? { browserRegion, ...(readRoomBrowserBinding(raw.view) ? { browserRoom: readRoomBrowserBinding(raw.view)! } : {}) } : {}), ...(browserTabId ? { browserTabId } : {}), ...(payment ? { payment } : {}), ...(appConfirmation ? { appConfirmation } : {}), ...(sudoRequest ? { sudoRequest } : {}) }
+  return { cardType: text(raw.card_type), id, agentId, shownInAgentId: text(raw.shown_in_agent_id) || agentId || text(raw.related_agent_id) || null, askerName: text(raw.asker_name) || null, kind: raw.kind === "permission" ? "permission" as const : "choice" as const, level, title: text(raw.title), message, requestedAtMs: typeof raw.requested_at_ms === "number" ? raw.requested_at_ms : 0, choices, customChoice, ...(call ? { call } : {}), ...(requester ? { requester } : {}), ...(browserRegion ? { browserRegion, ...(readRoomBrowserBinding(raw.view) ? { browserRoom: readRoomBrowserBinding(raw.view)! } : {}) } : {}), ...(browserTabId ? { browserTabId } : {}), ...(payment ? { payment } : {}), ...(appConfirmation ? { appConfirmation } : {}), ...(sudoRequest ? { sudoRequest } : {}), ...readAppRequest(raw) }
 }
 
 /** The live sudo windows of one Room from the kernel's access-grant list; a malformed entry is left out. */

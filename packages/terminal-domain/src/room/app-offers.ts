@@ -1,0 +1,26 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// The owner's dedicated answers to an App's requests. `roomId` is empty for one raised while the person has an App open.
+type Send = (request: Record<string, unknown>) => Promise<unknown>
+
+const record = (value: unknown): Record<string, unknown> | null => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
+
+export async function grantAppFiles(send: Send, roomId: string, operationId: string, files: readonly { readonly name: string; readonly contentsBase64: string }[]): Promise<void> {
+  const reply = record(await send({ GrantAppFile: { session_id: roomId, operation_id: operationId, files: files.map(file => ({ name: file.name, contents_base64: file.contentsBase64 })) } }))
+  if (record(reply?.AppFileGranted)?.operation_id !== operationId) throw new Error("The machine did not take the files. Choose them again.")
+}
+
+export async function takeAppHostAction(send: Send, roomId: string, operationId: string): Promise<{ readonly kind: "clipboard_write"; readonly text: string } | { readonly kind: "open_link"; readonly url: string }> {
+  const accepted = record(record(await send({ AcceptAppHostAction: { session_id: roomId, operation_id: operationId } }))?.AppHostActionAccepted)
+  const action = record(accepted?.action)
+  if (accepted?.operation_id !== operationId || !action) throw new Error("The machine did not take the offer. It may have expired.")
+  if (action.kind === "clipboard_write" && typeof action.text === "string") return { kind: "clipboard_write", text: action.text }
+  if (action.kind === "open_link" && typeof action.url === "string") return { kind: "open_link", url: action.url }
+  throw new Error("The machine offered an action this client does not know.")
+}
+
+export async function takeAppFile(send: Send, roomId: string, operationId: string): Promise<{ readonly name: string; readonly contentsBase64: string }> {
+  const file = record(record(await send({ SaveAppFileExport: { session_id: roomId, operation_id: operationId } }))?.AppFileExport)
+  if (file?.operation_id !== operationId || typeof file.name !== "string" || typeof file.contents_base64 !== "string") throw new Error("The machine did not give the file. It may have expired.")
+  return { name: file.name, contentsBase64: file.contents_base64 }
+}

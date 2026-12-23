@@ -73,6 +73,11 @@ function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
       return
     }
   }
+  // An App's request outside any Room is answered on its card, and only the center has that card: the App's own window does not show it.
+  if (entry.card.kind === "needs_you" && entry.card.roomId === "" && entry.card.origin.itemTarget?.kind === "open_app") {
+    targets.openNotifications()
+    return
+  }
   const itemTarget = entry.card.origin.itemTarget
   if (itemTarget) {
     if (itemTarget.kind === "open_app" && targets.openApp) {

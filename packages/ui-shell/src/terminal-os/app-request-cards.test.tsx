@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test, { type TestContext } from "node:test"
+import { act, type ReactNode } from "react"
+import { createRoot } from "react-dom/client"
+import { createDataStore, personInboxResource, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { DataProvider } from "./data/data-context.js"
+import type { InboxEntry } from "./data/use-person-inbox.js"
+import { NotificationBanners } from "./notification-banner.js"
+import { NotificationCenterWindow } from "./notification-center/notification-center-window.js"
+import { AppRequestCards } from "./programs/app-request-cards.js"
+
+const kernel = { id: "k1", name: "Desk", machineName: "Desk", shared: false, availability: { listed: true, state: "ready" }, connectivity: { state: "connected", protocol: 1053 }, projects: [] } as unknown as OutlineKernel
+const offered = { "host_action:op-link": { kind: "open_link", url: "https://example.org/a" }, "host_action:op-copy": { kind: "clipboard_write", text: "copied words" } } as const
+
+/** An App's request as the machine lists it while the person has the App open: it belongs to no Room. */
+function entry(operation: string, cardType: string, message: string, choice: string, installation = "docs"): InboxEntry {
+  const inbox = personInboxResource.sanitize({ mutes: [], cards: [{
+    card_id: `card-${operation}`, session_id: "", snoozed_until_ms: null, delivery: "banner_and_sound",
+    origin: { kind: "app", label: "Docs", app_id: "com.example.docs", app_name: "Docs", item_target: { kind: "open_app", kernel_id: "k1", app_id: "com.example.docs" } },
+    body: { needs_you: { interaction: {
+      surface: "card", card_type: cardType, id: `card-${operation}`, kind: "permission", level: "info", title: "From an App", message, requested_at_ms: 2_000,
+      kernel_operation_id: operation, installation_id: installation,
+      choices: [{ id: choice, label: "Accept", reply: choice, style: "primary" }, { id: "decline", label: "Decline", reply: "deny" }],
+    } } },
+  }] })
+  const card = inbox?.cards[0]
+  assert.ok(card, "the screen reads the machine's card")
+  return { key: `k1:${card.cardId}`, kernel, card, roomTitle: null, reconnecting: false, answerable: true, muted: false }
+}
+const link = () => entry("host_action:op-link", "app_open_link", "Exact URL: https://example.org/a", "accept_host_action")
+const copy = () => entry("host_action:op-copy", "app_clipboard_write", "Text (12 UTF-8 bytes)", "accept_host_action")
+const file = () => entry("file_export:op-file", "app_file_export", "File: notes.md", "save_file")
+
+function machine() {
+  const sent: Record<string, any>[] = []
+  const navigator = {
+    data: { subscribe: () => () => {}, view: () => undefined, invalidate() {}, command: async () => ({ ok: true }) },
+    forKernel: () => undefined,
+    requestKernel: async (_kernel: string, request: Record<string, any>) => {
+      sent.push(request)
+      if (request.AcceptAppHostAction) { const operation_id = request.AcceptAppHostAction.operation_id as string; return { AppHostActionAccepted: { operation_id, action: offered[`host_action:${operation_id}` as keyof typeof offered] } } }
+      if (request.SaveAppFileExport) return { AppFileExport: { operation_id: request.SaveAppFileExport.operation_id, name: "notes.md", contents_base64: "aGk=" } }
+      if (request.RespondToInteraction) return { InteractionResponded: request.RespondToInteraction }
+      throw new Error(`unexpected ${Object.keys(request)[0]}`)
+    },
+  } as unknown as Navigator
+  return { navigator, sent }
+}
+
+async function show(t: TestContext, node: ReactNode) {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  await act(async () => root.render(<DataProvider store={createDataStore({ principal: "person-1", persistence: null })}>{node}</DataProvider>))
+  return { host, press: async (selector: string) => {
+    const button = host.querySelector<HTMLButtonElement>(selector)
+    assert.ok(button, `no ${selector} in: ${host.textContent}`)
+    await act(async () => { button.click(); await new Promise(done => setTimeout(done, 20)) })
+  } }
+}
+
+function tabs(t: TestContext) {
+  const opened: { location: { href: string }; opener: unknown; close(): void }[] = [], before = window.open
+  window.open = (() => { const tab = { location: { href: "" }, opener: window as unknown, close() {} }; opened.push(tab); return tab }) as unknown as typeof window.open
+  t.after(() => { window.open = before })
+  return opened
+}
+
+const center = (navigator: Navigator, entries: readonly InboxEntry[]) => <NotificationCenterWindow navigator={navigator} kernels={[kernel]} machines={undefined} entries={entries} openRoom={() => {}} openPage={() => {}} openTurn={() => {}} roomBrowser={undefined} notify={() => {}} active />
+const window_ = (navigator: Navigator, entries: readonly InboxEntry[]) => <AppRequestCards navigator={navigator} inbox={entries} kernelId={kernel.id} installationId="docs" roomId={null} />
+
+for (const [place, view] of [["the notification center", center], ["the App's own window", window_]] as const) {
+  test(`a link an App offers opens from ${place}`, async t => {
+    const opened = tabs(t), { navigator, sent } = machine()
+    const { press } = await show(t, view(navigator, [link()]))
+    await press('[data-choice-id="accept_host_action"]')
+    assert.deepEqual(sent, [{ AcceptAppHostAction: { session_id: "", operation_id: "op-link" } }])
+    assert.deepEqual(opened.map(tab => [tab.location.href, tab.opener]), [["https://example.org/a", null]])
+  })
+
+  test(`a text the browser did not copy stays to copy again in ${place}`, async t => {
+    const { navigator } = machine()
+    const { host, press } = await show(t, view(navigator, [copy()]))
+    await press('[data-choice-id="accept_host_action"]')
+    assert.match(host.querySelector('[data-offer-notice="clipboard_write"]')?.textContent ?? "", /copied words/)
+  })
+
+  test(`a file an App offers is taken from ${place}, and Decline is an answer`, async t => {
+    const { navigator, sent } = machine()
+    const { press } = await show(t, view(navigator, [file()]))
+    await press('[data-choice-id="save_file"]')
+    assert.deepEqual(sent, [{ SaveAppFileExport: { session_id: "", operation_id: "op-file" } }])
+    const other = machine(), second = await show(t, view(other.navigator, [link()]))
+    await second.press('[data-choice-id="decline"]')
+    assert.equal(other.sent[0]?.RespondToInteraction.choice_id, "decline")
+  })
+}
+
+test("an App's window shows only its own requests", async t => {
+  const { navigator } = machine()
+  const { host } = await show(t, window_(navigator, [entry("host_action:op-link", "app_open_link", "Exact URL: https://example.org/a", "accept_host_action", "other-app")]))
+  assert.equal(host.textContent, "")
+})
+
+test("a banner for such a request opens the center, where it can be answered", async t => {
+  const went: string[] = []
+  const targets = { openNotifications: () => went.push("center"), openApp: () => { went.push("app") }, openRoom: async () => { went.push("room") }, openAccounts() {}, openMessages() {} } as unknown as Parameters<typeof NotificationBanners>[0]["targets"]
+  const loadedKernels = new Set([kernel.id]), quiet = { doNotDisturb: false, quietKernels: new Set<OutlineKernel["id"]>() }
+  const { press } = await show(t, <NotificationBanners waiting={[{ entries: [], loadedKernels, ...quiet }]} entries={[link()]} loadedKernels={loadedKernels} {...quiet} hidden={false} compact={false} targets={targets} />)
+  await press(".notification-banner-body")
+  assert.deepEqual(went, ["center"])
+})

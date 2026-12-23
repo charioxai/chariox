@@ -329,6 +329,57 @@ fn detached_view(router: &CommandRouter) {
         .unwrap();
 }
 
+async fn inbox_cards(router: &CommandRouter, user: &str) -> Vec<crate::local::PersonInboxCard> {
+    let request = LocalDaemonRequest::GetPersonInbox(crate::local::GetPersonInboxRequest);
+    let mut command = KernelCommand::from_local_request("read-inbox", None, None, &request);
+    command.source = KernelCommandSource::LocalIpc;
+    command.caller.caller_kind = KernelCallerKind::LocalClient;
+    command.caller.user_id = Some(user.into());
+    match router.dispatch(command, request).await.unwrap() {
+        LocalDaemonResponse::PersonInbox { cards, .. } => cards,
+        other => panic!("expected the Inbox, got {other:?}"),
+    }
+}
+
+/// While the person has an App open, its offers belong to no Room. Their Inbox is where every screen shows them.
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+#[tokio::test]
+async fn an_offer_raised_while_an_app_is_open_shows_in_its_owners_inbox_until_answered() {
+    let (router, _, store) = setup();
+    detached_view(&router);
+    offer(&store, "seen", crate::session::unix_epoch_ms() + OFFER_MS);
+    let before = router.runtime_state.person_inbox_change_sequence();
+    router
+        .runtime_state
+        .app_host_action_pass(crate::session::unix_epoch_ms())
+        .await;
+    let raised = router.runtime_state.person_inbox_change_sequence();
+    assert!(raised > before, "screens hear of the new card");
+    let cards = inbox_cards(&router, "alice").await;
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0].card_id, "app_host_seen");
+    assert_eq!(cards[0].session_id, "", "the card belongs to no Room");
+    assert_eq!(
+        cards[0].delivery,
+        crate::local::PersonInboxDelivery::BannerAndSound
+    );
+    assert!(inbox_cards(&router, "bob").await.is_empty());
+    assert!(matches!(
+        accept(
+            &router,
+            "",
+            "seen",
+            "alice",
+            KernelCommandSource::LocalIpc,
+            KernelCallerKind::LocalClient
+        )
+        .await,
+        LocalDaemonResponse::AppHostActionAccepted { .. }
+    ));
+    assert!(router.runtime_state.person_inbox_change_sequence() > raised);
+    assert!(inbox_cards(&router, "alice").await.is_empty());
+}
+
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[tokio::test]
 async fn detached_host_offers_accept_clipboard_and_link_once_without_generic_answer_authority() {

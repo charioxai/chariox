@@ -357,7 +357,7 @@ function fallbackInteractionOrigin(roomId: string, interaction: RoomInteraction)
  *  Inbox shows it again when the kernel does. */
 function readCard(value: unknown): PersonInboxCard | null {
   if (!isRecord(value)) return null
-  // A kernel or App notice belongs to no Room: its session_id is empty.
+  // A kernel or App notice belongs to no Room, nor does an App's request while the person has an App open: its session_id is empty.
   const cardId = text(value.card_id) ?? text(value.cardId), roomId = text(value.session_id) ?? text(value.roomId) ?? (value.session_id === "" || value.roomId === "" ? "" : null)
   if (!cardId || roomId === null) return null
   const snoozedUntilMs = count(value.snoozed_until_ms ?? value.snoozedUntilMs)
@@ -371,7 +371,6 @@ function readCard(value: unknown): PersonInboxCard | null {
     const delivery = parsedDelivery ?? (snoozedUntilMs === null && !notice.read && notice.priority !== "low" ? "banner_and_sound" : "center_only")
     return { cardId, roomId, snoozedUntilMs, origin, delivery, kind: "notice", notice }
   }
-  if (roomId === "") return null
   if (body.workflow || body.flag) return null
   const interaction = isRecord(body.needs_you) && isRecord(body.needs_you.interaction) ? readRoomInteraction(body.needs_you.interaction) : null
   if (!interaction) return null

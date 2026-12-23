@@ -27,6 +27,8 @@ test("NC-01 a kernel's Inbox reads as the Room's own interactions, and a card no
     { card_id: "p1", snoozed_until_ms: null, body: { needs_you: { interaction: permission } } },
   ], mutes: [] })
   assert.deepEqual(inbox?.cards.map(card => card.kind === "needs_you" ? [card.roomId, card.cardId, card.interaction.agentId, card.interaction.requestedAtMs] : null), [["room-1", "p1", "agent-1", 2_000]])
+  const ofApp = personInboxResource.sanitize({ cards: [{ card_id: "p1", session_id: "", snoozed_until_ms: null, body: { needs_you: { interaction: permission } } }], mutes: [] })
+  assert.deepEqual(ofApp?.cards.map(card => [card.kind, card.roomId]), [["needs_you", ""]], "an App's request outside any Room is a card too")
   assert.deepEqual(personInboxResource.sanitize(inbox)?.cards, [], "a remembered question is live authority: it waits for the kernel")
   assert.equal(personInboxResource.sanitize({ nothing: true }), undefined)
 })

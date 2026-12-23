@@ -534,6 +534,8 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// The open cards outside any Room: this machine's own, and the App requests raised while the person has
+    /// an App open. No Room pane shows either, so the Inbox is where every screen finds them.
     pub(in crate::runtime::state) fn open_kernel_wide_inbox_interactions(
         &self,
         caller_user: &str,
@@ -544,7 +546,9 @@ impl KernelRuntimeOwnedState {
             .write()
             .iter()
             .filter(|(_, pending)| {
-                pending.kernel_wide_interaction.is_some() && pending.belongs_to(&self.session_store)
+                (pending.kernel_wide_interaction.is_some()
+                    || pending.user_domain_interaction.is_some())
+                    && pending.belongs_to(&self.session_store)
             })
             .map(|(id, pending)| (id.clone(), pending.clone()))
             .collect::<Vec<_>>();

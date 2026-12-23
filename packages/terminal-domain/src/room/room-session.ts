@@ -5,6 +5,7 @@ import { roomSudoBanners } from "./room-sudo.js"
 import type { SkillCatalogEvent } from "../requests/skills-v2-requests.js"
 import { roomEnded } from "./room-ended.js"
 import { readRoomImage, readRoomVisual, type RoomImage, type RoomVisual } from "./room-file.js"
+import { grantAppFiles, takeAppFile, takeAppHostAction } from "./app-offers.js"
 import { customReplyProblem, readSudoWindows, type RoomAnswer, type RoomDecision, type RoomInteraction, type RoomSudoWindow } from "./room-state.js"
 import { PASSKEY_REQUIRED_TEXT, passkeyRefusal } from "./passkey-refusal.js"
 import { respondToInteractionRequest } from "@chariox/kernel-transport/interaction"
@@ -1397,24 +1398,19 @@ export function startRoomSession(deps: {
     },
     async grantAppFile(operationId, files) {
       if (!link || state.get().phase !== "ready") throw new Error("Reconnect this Room before choosing files.")
-      const reply = record(await link.send<Record<string, unknown>>({ GrantAppFile: { session_id: deps.roomId, operation_id: operationId, files: files.map(file => ({ name: file.name, contents_base64: file.contentsBase64 })) } }))
-      if (record(reply?.AppFileGranted)?.operation_id !== operationId) throw new Error("The machine did not take the files. Choose them again.")
+      const kernel = link
+      await grantAppFiles(request => kernel.send(request), deps.roomId, operationId, files)
       await refresh()
     },
     async acceptAppHostAction(operationId) {
       if (!link || state.get().phase !== "ready") throw new Error("Reconnect this Room before accepting.")
-      const accepted = record(record(await link.send<Record<string, unknown>>({ AcceptAppHostAction: { session_id: deps.roomId, operation_id: operationId } }))?.AppHostActionAccepted)
-      const action = record(accepted?.action)
-      if (accepted?.operation_id !== operationId || !action) throw new Error("The machine did not take the offer. It may have expired.")
-      if (action.kind === "clipboard_write" && typeof action.text === "string") return { kind: "clipboard_write", text: action.text }
-      if (action.kind === "open_link" && typeof action.url === "string") return { kind: "open_link", url: action.url }
-      throw new Error("The machine offered an action this client does not know.")
+      const kernel = link
+      return takeAppHostAction(request => kernel.send(request), deps.roomId, operationId)
     },
     async saveAppFileExport(operationId) {
       if (!link || state.get().phase !== "ready") throw new Error("Reconnect this Room before saving.")
-      const file = record(record(await link.send<Record<string, unknown>>({ SaveAppFileExport: { session_id: deps.roomId, operation_id: operationId } }))?.AppFileExport)
-      if (file?.operation_id !== operationId || typeof file.name !== "string" || typeof file.contents_base64 !== "string") throw new Error("The machine did not give the file. It may have expired.")
-      return { name: file.name, contentsBase64: file.contents_base64 }
+      const kernel = link
+      return takeAppFile(request => kernel.send(request), deps.roomId, operationId)
     },
     async inspectAppConfirmationInput(interactionId) {
       if (!link || state.get().phase !== "ready") throw new Error("Reconnect this Room before inspecting.")

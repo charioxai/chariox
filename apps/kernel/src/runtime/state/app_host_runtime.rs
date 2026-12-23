@@ -169,6 +169,7 @@ fn host_interaction(offer: &HostOffer) -> RuntimeInteraction {
             RuntimeInteractionChoice::new("decline", "Decline", "deny", None),
         ],
     )
+    .with_installation_id(offer.installation.clone())
 }
 
 fn visible_text(text: &str) -> String {

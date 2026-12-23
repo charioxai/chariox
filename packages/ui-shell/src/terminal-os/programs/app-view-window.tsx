@@ -28,8 +28,6 @@ import {
   type OpenWithDelivery,
 } from "../data/use-app-file-handoff.js"
 import type { InboxEntry } from "../data/use-person-inbox.js"
-import { InteractionCards } from "../interaction-cards.js"
-import type { InteractionActions } from "../interaction-stripes.js"
 import { AppDevModePanel, type RemoteDevFolderWatchHandle } from "./app-dev-mode-panel.js"
 import { AppConnectCard } from "./app-connect-card.js"
 import { AppFolderGrantsPanel } from "./app-folder-grants-panel.js"
@@ -70,6 +68,7 @@ const appViewPhoneStyles = `@media (max-width: 700px) {
 }`
 warmHeadStyle("app-view", appViewStyles)
 warmHeadStyle("app-view-phone", appViewPhoneStyles)
+import { AppRequestCards } from "./app-request-cards.js"
 import { CAMERA_APP_ID } from "./open-camera.js"
 import { PlaceholderView } from "./program-window.js"
 
@@ -168,7 +167,6 @@ export const AppViewWindow = memo(function AppViewWindow({
   readonly onOpenDictationSettings?: ((kernelId: KernelId | null) => void) | undefined
 }) {
   const effectiveRoomId = roomId ?? null
-  const pendingFilePickerInteraction = resolvePendingFilePickerInteraction(inbox, kernelId, effectiveRoomId, installationId)
   const surface = useRef<HTMLElement>(null)
   const phone = useCompact()
   const phoneRef = useRef(phone)
@@ -796,22 +794,6 @@ export const AppViewWindow = memo(function AppViewWindow({
     return true
   }, [fileHandoff])
 
-  // Registered Needs You card actions for this App installation's pending `app_file_pick` interaction (Grant + Decline).
-  const filePickerCardActions = useMemo<InteractionActions>(() => ({
-    passkey: () => false,
-    sudo: async () => {},
-    answer: async (interaction, choiceId, reply) => {
-      await fileHandoff.answerPickerInteraction(interaction.id, choiceId, reply)
-    },
-    grantFiles: async (interaction, files) => {
-      const operationId = interaction.filePick?.operationId
-      if (!operationId) return
-      const targetBridge = activeBridgeRef.current
-      const isMountLive = () => mountedRef.current && targetBridge !== null && activeBridgeRef.current === targetBridge
-      await fileHandoff.grantPickerFiles(operationId, files, isMountLive)
-    },
-  }), [fileHandoff])
-
   const submitFileGestureRef = useRef(submitFileGesture)
   submitFileGestureRef.current = submitFileGesture
   const onAckOpenWithRef = useRef(onAckOpenWith)
@@ -1080,18 +1062,7 @@ export const AppViewWindow = memo(function AppViewWindow({
           </div>
         </div>
       ) : null}
-      {pendingFilePickerInteraction && effectiveRoomId ? (
-        <div
-          className="app-view-file-picker"
-          data-app-pending-file-picker={pendingFilePickerInteraction.filePick?.operationId}
-        >
-          <InteractionCards
-            roomId={effectiveRoomId}
-            interactions={[pendingFilePickerInteraction]}
-            actions={filePickerCardActions}
-          />
-        </div>
-      ) : null}
+      <AppRequestCards navigator={navigator} inbox={inbox} kernelId={kernelId} installationId={installationId} roomId={effectiveRoomId} />
       {recovery ? (
         <div className="app-view-recovery" role="region" aria-label="Draft recovery" data-app-view-recovery={recovery.reason}>
           <span className="app-view-recovery-text">{recovery.message}</span>
@@ -1269,24 +1240,6 @@ export const AppViewWindow = memo(function AppViewWindow({
     </section>
   )
 })
-
-function resolvePendingFilePickerInteraction(
-  inbox: readonly InboxEntry[] | undefined,
-  kernelId: KernelId,
-  roomId: string | null,
-  installationId: string,
-): RoomInteraction | null {
-  if (!inbox || !roomId) return null
-  const match = inbox.find(
-    entry =>
-      entry.answerable
-      && entry.kernel.id === kernelId
-      && entry.card.kind === "needs_you"
-      && entry.card.roomId === roomId
-      && entry.card.interaction.filePick?.installationId === installationId,
-  )
-  return match?.card.kind === "needs_you" ? match.card.interaction : null
-}
 
 function resolvePendingFolderInteractions(
   inbox: readonly InboxEntry[] | undefined,

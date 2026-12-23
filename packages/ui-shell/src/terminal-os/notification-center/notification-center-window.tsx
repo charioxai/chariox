@@ -5,7 +5,7 @@
 // open (24h seen / 7d unseen), Clear per dismissible group + individual Dismiss, and per-App delivery settings.
 import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
 import type { RoomBrowserPage } from "@chariox/terminal-os-model"
-import { navigatorOutline, personInboxResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
+import { grantAppFiles, navigatorOutline, personInboxResource, takeAppFile, takeAppHostAction, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 import { useNotificationPreferences } from "../data/use-notification-preferences.js"
 
 import { useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
@@ -28,6 +28,10 @@ import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { resolveAccessCardCopy } from "../access-card-copy.js"
 import { InteractionCards } from "../interaction-cards.js"
 import type { InteractionActions } from "../interaction-stripes.js"
+import type { OfferNotice } from "../app-offers.js"
+import { keepNotice, offerActions } from "../offer-actions.js"
+import { OfferNotices } from "../offer-notices.js"
+import { KioskLinkContext } from "../shell-link.js"
 import { machinesStyles } from "../machines/machines-styles.js"
 import { MachineRowMenu } from "../machines/row-menu.js"
 import { usePasskeyHub } from "../passkey-context.js"
@@ -98,6 +102,7 @@ interface NotificationCenterCardActions {
   readonly openRoom: (entry: InboxEntry) => void
   readonly openPage: (entry: InboxEntry, page: RoomBrowserPage) => void
   readonly openTargetAndMarkRead: (entry: InboxEntry) => void
+  readonly offers: (entry: InboxEntry) => ReturnType<typeof offerActions>
 }
 
 /** Memoized per-card wrapper so active toggles and progressive batch flushes skip already-mounted cards (Row 1394). */
@@ -160,6 +165,7 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
   }
   const actions: InteractionActions = {
     answer: async (_interaction, choiceId, reply) => { if (!(await actionsRef.current.answer.run(entry, choiceId, reply))) throw new Error("The machine did not take your answer. Try again.") },
+    ...actionsRef.current.offers(entry),
     sudo: async () => undefined,
     passkey: (sessionId, interactionId) => actionsRef.current.passkeys?.show(sessionId, interactionId, entry.kernel.id) ?? false,
     // Every Inbox card is the person's own, so the live page it asks about is theirs to see; the full tab is in its Room.
@@ -176,7 +182,7 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
     ...overflowActions,
     ...(overflowActions.length ? [() => <hr key="overflow-sep" className="center-menu-divider" />] : []),
     ...snooze,
-    ...(entry.card.roomId === "kernel-access" ? [] : [openOrigin]),
+    ...(entry.card.roomId === "kernel-access" || entry.card.roomId === "" ? [] : [openOrigin]),
   ])
   const roomName = grouped ? undefined : (entry.roomTitle ?? undefined)
   const machineName = grouped ? undefined : entry.kernel.name
@@ -292,6 +298,8 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   const openMessages = useContext(OpenMessagesContext)
   const openPhone = useContext(OpenPhoneContext)
   const openApp = useContext(OpenAppContext)
+  const kioskLink = useContext(KioskLinkContext)
+  const [offerNotices, setOfferNotices] = useState<readonly OfferNotice[]>([])
   const openAssistant = useContext(OpenAssistantContext)
 
   const listedMachines = useMemo(() => kernels.filter(kernel => kernel.availability.listed), [kernels])
@@ -401,7 +409,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     }
   }, [active, progressivePending, phoneRenderLimit, totalSectionCards])
 
-  const hasInboxList = tab === "inbox" && (visibleEntries.length > 0 || Boolean(extraCards) || unconfirmed.length > 0)
+  const hasInboxList = tab === "inbox" && (visibleEntries.length > 0 || offerNotices.length > 0 || Boolean(extraCards) || unconfirmed.length > 0)
   // Track the real enclosing .window-body scroll container so deep scroll positions are never trimmed
   // while hidden (even if content-visibility:hidden reports 0) and scrolling immediately flushes cards.
   useEffect(() => {
@@ -525,8 +533,18 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
       void change.run([entry], { read: true })
     }
   }
-  const cardActionsRef = useRef<NotificationCenterCardActions>({ change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead })
-  cardActionsRef.current = { change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead }
+  const offers = (entry: InboxEntry) => {
+    const send = (request: Record<string, unknown>) => navigator.requestKernel(entry.kernel.id, request as Parameters<typeof navigator.requestKernel>[1])
+    return offerActions({
+      kioskLink,
+      grant: (operationId, files) => grantAppFiles(send, entry.card.roomId, operationId, files),
+      take: operationId => takeAppHostAction(send, entry.card.roomId, operationId),
+      takeFile: operationId => takeAppFile(send, entry.card.roomId, operationId),
+      keep: notice => setOfferNotices(keepNotice(notice)),
+    })
+  }
+  const cardActionsRef = useRef<NotificationCenterCardActions>({ change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, offers })
+  cardActionsRef.current = { change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, offers }
   const hasOpenAssistant = Boolean(openAssistant)
 
   const card = (entry: InboxEntry) => (
@@ -658,7 +676,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     </div>
     {tab === "sources" ? <NotificationSourcesTab navigator={navigator} kernels={kernels} notify={notify} view={sources} show={setSources} />
       : tab === "subscriptions" ? <NotificationSubscriptionsTab navigator={navigator} kernels={kernels} selected={selected} select={setSelected} openTurn={openTurn} />
-      : visibleEntries.length === 0 && !extraCards && !unconfirmed.length ? <PlaceholderView icon="bell" title="Nothing needs you" line="Cards from every Room, App, and machine show up here." role="tabpanel" />
+      : visibleEntries.length === 0 && !offerNotices.length && !extraCards && !unconfirmed.length ? <PlaceholderView icon="bell" title="Nothing needs you" line="Cards from every Room, App, and machine show up here." role="tabpanel" />
       : <div ref={listRef} className="center-list" role="tabpanel"
           onScroll={progressivePending ? () => setPhoneRenderLimit(Number.POSITIVE_INFINITY) : undefined}
           onTouchStart={progressivePending ? () => setPhoneRenderLimit(Number.POSITIVE_INFINITY) : undefined}>
@@ -748,6 +766,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
         {hasActiveFilter && filtered.length === 0
           ? <p className="workflow-settings-muted" data-empty-filter>No notifications match these filters.</p>
           : <>
+            {offerNotices.length ? <OfferNotices notices={offerNotices} onDismiss={id => setOfferNotices(current => current.filter(item => item.id !== id))} copy={text => { void window.navigator.clipboard?.writeText(text) }} /> : null}
             {shownNeedsYou.length ? <section className="workflow-settings-section" aria-label="Needs you"><header><span>Needs you</span></header>{list(shownNeedsYou, false)}</section>
               : needsYou.length ? null : unconfirmed.length ? <p className="workflow-settings-muted" data-inbox-unconfirmed>{waitingFor(unconfirmed)}</p> : <p className="workflow-settings-muted">Nothing needs you.</p>}
             {shownAppCards.length ? <section className="workflow-settings-section" aria-label="Apps"><header><span>Apps</span><div className="center-section-actions"><button type="button" className="button-secondary" data-action="clear-apps" disabled={clearableEntries(appCards).length === 0} onClick={() => void change.run(clearableEntries(appCards), { dismiss: true })}>Clear</button></div></header>{list(shownAppCards, true)}</section> : null}
