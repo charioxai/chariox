@@ -807,8 +807,13 @@ async fn first_answer(
     let mut payload = session_bootstrap_payload(direct, state, ws_nonce);
     let caller = starting_page_caller(direct);
     payload["ringing_calls"] = ringing_calls(direct, &caller);
-    // A page of this server is always on this computer.
-    payload["screen_locked"] = direct.router.is_device_screen_locked(&caller, true).into();
+    // A page of this server is always on this computer. A locked one starts with its lock screen, not
+    // with the desk; what waits behind the lock comes with the live state on its connection.
+    if direct.router.is_device_screen_locked(&caller, true) {
+        let mut lock = runtime.device_services().lock_snapshot();
+        lock.enforced_for_client = true;
+        payload["screen_lock"] = serde_json::json!(lock);
+    }
     payload
 }
 

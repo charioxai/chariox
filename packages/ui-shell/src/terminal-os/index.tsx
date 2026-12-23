@@ -19,7 +19,7 @@ import { Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, use
 import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 
-import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { cloudSignedOut, createStore, deviceLockResource, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
 import {
   deskName, activeDesk, activeTabForFrame, bringTabForward, forgetRoomPlaces, savePanePlace, tabsForFrame, addDesk, favoriteRoomKey, arrangeRoomViewTiles, arrangeWindowTabs, closeRoomViewTile, closeRoomWindows, moveRoomView, removeRoomView, resizeRoomViews, selectRoomView, selectRoomSubAgent, setRoomSubAgents, toggleRoomViewsFullScreen, closeWindowTab, detachWindowTab, focusWindow, minimizeWindow, moveWindowTab, mostRecentlyFocused, openOrRevealRoomWindow, openRoomView, openWindow, removeDesk, retitleWindowTab, resizeSplit, setFloatRect, revealWindow, selectRoomWorkflow, setWorkflowSurface, takeRoomBrowserPage, takeRoomRevealHit, showWorkflowRun, selectWindowPromptTarget, selectWindowTab, shellPromptContext, switchDesk, switchShellMachine, isFrameVisibleOnDesk, isTabPutAway,
   loadHeadersHidden, saveHeadersHidden, loadTopBarAutoHide, saveTopBarAutoHide, type Desk, type ShellState, type WindowFrame, type WindowTab,
@@ -147,7 +147,7 @@ import { NonSmsKernels, SmsKernels, useMessagesUnread } from "./data/use-message
 import { MachineServicesContext, useMachineServices } from "./data/use-machine-services.js"
 import { useActiveAgentCalls } from "./data/use-active-agent-calls.js"
 import { useInboxAnswer } from "./data/use-inbox-answer.js"
-import { useStartingCalls, useStartingLock } from "./data/use-starting-calls.js"
+import { useStartingCalls } from "./data/use-starting-calls.js"
 import { PersonNoticesContext, usePersonNotices } from "./data/person-notices.js"
 import { ScreenBlankedContext, ScreenLockedContext } from "./screen-lock-context.js"
 import { setPageScreenBlanked } from "./page-screen-blank.js"
@@ -200,8 +200,8 @@ export type TerminalOsOptions = {
   readonly callScreenDrawn?: CallScreenDrawn
   /** The calls that rang when the page asked its machine for the first time, as Inbox cards; absent on every page another machine serves. */
   readonly ringingCalls?: unknown
-  /** Whether this device's screen was locked in the page's first answer. */
-  readonly startsLocked?: boolean | undefined
+  /** The lock of this device's screen in the page's first answer: the page draws the lock screen from its first frame. */
+  readonly screenLock?: unknown
   /** Optional assistants controller override (used until Row 1134's kernel resource lands). */
   readonly assistants?: AssistantsController
 }
@@ -226,6 +226,9 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   app.append(root)
   let revealed = false
   const reveal = () => { if (disposed || revealed) return; revealed = true; app.replaceChildren(root); root.style.removeProperty("visibility"); app.inert = false; app.removeAttribute("aria-hidden"); document.documentElement.dataset.terminalBoot = "ready"; document.querySelector("[data-terminal-boot-placeholder]")?.remove(); document.querySelector("[data-terminal-loading-delay]")?.remove() }
+  // A locked phone starts locked: the live state, not the end of a wait, opens it.
+  const lock = options.localKernelId && options.screenLock ? deviceLockResource.sanitize(options.screenLock) : undefined
+  if (lock?.locked) options.data.put(deviceLockResource, options.localKernelId!, undefined, lock)
   const reactRoot = createRoot(root)
   let disposed = false
   // Owned here, not by a render: the first render opens the remembered Rooms, and React may start that render over, which must reuse them.
@@ -244,7 +247,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   }
 }
 
-function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringingCalls, startsLocked, assistants: providedAssistants, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
+function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringingCalls, assistants: providedAssistants, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
   useEffect(() => { prefetchLazySurfaces() }, [])
   useCloseShellRegistries(navigator)
   const filesRegistry = useShellFilesRegistry(navigator, data)
@@ -294,8 +297,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     () => cards.filter(entry => !entry.reconnecting && entry.card.kind === "needs_you" && entry.card.interaction.cardType === "incoming_call"),
     [cards],
   )
-  // Drawn over the lock from its first frame: its buttons must not move under a finger when the live lock arrives.
-  const startingLock = useStartingLock(startsLocked === true, local ?? null)
   const startingCalls = useStartingCalls(ringingCalls, local ?? null, outline, inboxCalls)
   const incomingCalls = startingCalls.entries.length > 0 ? startingCalls.entries : inboxCalls
   const { capable, nonSms, total: messagesUnread } = useMessagesUnread(navigator, kernelChoicesOutline)
@@ -1086,8 +1087,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     if (choiceId !== "decline") announce("The call was not answered. It ended or the connection was not ready in time.")
     return false
   }
-  const callLock = enforcedLock?.kernel.id ?? startingLock
-  const callOverLock = screenLocked || (startingLock !== null && !popouts.child)
+  const callLock = enforcedLock?.kernel.id ?? null
   const incomingCallSurface = (callLock
         ? (incomingCalls.some(entry => entry.kernel.id === callLock) || activeAgentCalls.answered.some(entry => entry.kernel.id === callLock))
         : (incomingCalls.length > 0 || activeAgentCalls.entries.length > 0 || activeAgentCalls.answered.length > 0 || claimedRemoteCall !== null)
@@ -1400,7 +1400,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       {uiSurface}
       <AgentPresenceLayer presence={uiPresence} />
       <ShellPasskeyPopup machineName={machineNameOf} />
-      {!callOverLock ? incomingCallSurface : null}
+      {!screenLocked ? incomingCallSurface : null}
       {banners ? (
         <banners.Host
           waiting={banners.waiting}
@@ -1426,7 +1426,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       />
     </div>
     {screenLocked && enforcedLock ? (
-      <Suspense fallback={null}>
+      <Suspense fallback={<div className="device-lock-wait" aria-hidden="true" />}>
         <LazyDeviceLockScreen
           navigator={navigator}
           kernelId={enforcedLock.kernel.id}
@@ -1450,7 +1450,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
         />
       </Suspense>
     ) : null}
-    {callOverLock ? incomingCallSurface : null}
+    {screenLocked ? incomingCallSurface : null}
     </CarryProvider>
     </DownloadAnnouncementContext.Provider>
     </OpenMachinesRowContext.Provider></NonSmsKernels.Provider></SmsKernels.Provider></StoreAvailable.Provider></OpenMessagesContext.Provider></OpenContactsContext.Provider></OpenPhoneContext.Provider></OpenAssistantContext.Provider></OpenAccountsContext.Provider>

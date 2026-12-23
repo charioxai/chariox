@@ -198,6 +198,8 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .passkey-popup-details summary:hover { color: var(--ink); }
 .terminal-os .passkey-popup-details[open] .passkey-popup-meta { margin-top: calc(var(--density-pad-block) / 2); }
 .terminal-os .workspace-surface[hidden] { display: none; }
+/* Covers the desk while the lock screen's own code and styles load. */
+.terminal-os > .device-lock-wait { position: fixed; inset: 0; z-index: calc(var(--z-toast) * 9); background: var(--wall), var(--paper); }
 .terminal-os .desktop { position: relative; grid-area: desktop; min-width: 0; min-height: 0; }
 .terminal-os .desktop[data-desk-active] { z-index: 0; }
 .terminal-os .desktop[data-desk-active="true"] { z-index: 1; }

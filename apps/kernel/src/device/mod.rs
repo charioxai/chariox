@@ -741,6 +741,10 @@ impl DeviceServices {
         self.lock.locked_since_ms()
     }
 
+    pub(crate) fn lock_snapshot(&self) -> crate::local::LockState {
+        self.lock.snapshot()
+    }
+
     pub(crate) fn subscribe_lock_changes(&self) -> tokio::sync::watch::Receiver<bool> {
         self.lock.subscribe_lock_changes()
     }

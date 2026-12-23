@@ -43,7 +43,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   }
   .terminal-os[data-phone-status-bar="true"] dialog:modal::backdrop { top: var(--phone-status-height); }
   .terminal-os[data-phone-status-bar="true"] .center-view:popover-open { margin-top: var(--phone-status-height); }
-  .terminal-os[data-phone-status-bar="true"] > :is(.phone-model-sheet-scrim, .device-lock-screen) { top: var(--phone-status-height); }
+  .terminal-os[data-phone-status-bar="true"] > :is(.phone-model-sheet-scrim, .device-lock-screen, .device-lock-wait) { top: var(--phone-status-height); }
   .terminal-os .shell.variant-a { --phone-dock-height: 4rem; --dock-column: 0px; --dock-room: 0px; --top-h: calc(var(--touch-target) + env(safe-area-inset-top)); --system-row-h: var(--top-h); }
   .terminal-os .shell.variant-a, .terminal-os .shell.variant-a[data-has-toast="true"] {
     grid-template: "system" 0px "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);

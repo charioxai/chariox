@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // A page that starts while a call rings: the first answer of its own machine names the call, seconds before the Inbox is there.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { deviceLockResource, personInboxResource, type KernelId, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
+import { personInboxResource, type KernelId, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 
 import { inboxEntries, type InboxEntry } from "./use-person-inbox.js"
-import { useOptionalHolders, useOptionalResource } from "./use-resource.js"
+import { useOptionalResource } from "./use-resource.js"
 
 /** How long a call is shown on the first answer alone. After that nobody knows whether it still rings. */
 export const startingCallMs = 10_000
@@ -17,19 +17,6 @@ export interface StartingCalls {
   readonly entries: readonly InboxEntry[]
   /** The same call in the Inbox, once that is there; null when the call is over or the Inbox does not come in time. */
   confirmed(entry: InboxEntry): Promise<InboxEntry | null>
-}
-
-/** The machine whose first answer said that this screen is locked, until its live lock is there or cannot be expected any more. */
-export function useStartingLock(locked: boolean, kernelId: KernelId | null): KernelId | null {
-  const heard = useOptionalHolders(deviceLockResource).some(holder => holder.kernel === kernelId)
-  const [late, setLate] = useState(false)
-  const starting = locked && !heard && !late
-  useEffect(() => {
-    if (!starting) return
-    const timer = setTimeout(() => setLate(true), startingCallMs)
-    return () => clearTimeout(timer)
-  }, [starting])
-  return starting ? kernelId : null
 }
 
 /** `named`: the Inbox cards of the first answer, as the machine sent them. `ringing`: the calls of the Inbox. */

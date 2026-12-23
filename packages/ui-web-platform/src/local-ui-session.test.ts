@@ -358,9 +358,9 @@ test("the calls and the lock of the page's first answer go to the shell, and an 
     t.mock.method(globalThis, "fetch", async () => Response.json({ ...answer, ringing_calls: named }))
     assert.deepEqual((await connectLocalUi(document, openLink)).ringingCalls, named)
   }
-  for (const locked of [true, false, undefined, "yes"]) {
-    t.mock.method(globalThis, "fetch", async () => Response.json({ ...answer, screen_locked: locked }))
-    assert.equal((await connectLocalUi(document, openLink)).screenLocked, locked === true)
+  for (const lock of [{ locked: true }, undefined]) {
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ...answer, screen_lock: lock }))
+    assert.deepEqual((await connectLocalUi(document, openLink)).screenLock, lock)
   }
 })
 

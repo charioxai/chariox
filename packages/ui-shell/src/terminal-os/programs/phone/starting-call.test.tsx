@@ -9,7 +9,7 @@ import { act, cleanup, render } from "@testing-library/react"
 
 import { DataProvider } from "../../data/data-context.js"
 import { inboxEntries, type InboxEntry } from "../../data/use-person-inbox.js"
-import { startingCallMs, useStartingCalls, useStartingLock, type StartingCalls } from "../../data/use-starting-calls.js"
+import { startingCallMs, useStartingCalls, type StartingCalls } from "../../data/use-starting-calls.js"
 import { FakeKernel, id, mount, reloadedData } from "../../shell-test-support.js"
 
 test.afterEach(cleanup)
@@ -47,7 +47,7 @@ const lockState = (locked: boolean) => ({
 async function startingPage(t: TestContext, ringingCalls: unknown, callScreenDrawn?: (card: string, agoMs: number) => void, startsLocked = false, data?: DataStore) {
   const kernel = new FakeKernel(phone)
   const entries: KernelEntry[] = [{ kernelId: phone, displayName: "Phone", machineId: "phone", machineName: "phone", issuer: "kernel", presence: "online" }]
-  const shell = await mount(t, { kernels: [kernel], entries, compact: true, localKernelId: phone, ringingCalls, startsLocked, ...(callScreenDrawn ? { callScreenDrawn } : {}), ...(data ? { data } : {}) })
+  const shell = await mount(t, { kernels: [kernel], entries, compact: true, localKernelId: phone, ringingCalls, ...(startsLocked ? { screenLock: lockState(true) } : {}), ...(callScreenDrawn ? { callScreenDrawn } : {}), ...(data ? { data } : {}) })
   await settle()
   return {
     kernel, shell,
@@ -173,10 +173,8 @@ test("a call nobody confirms goes after ten seconds and its tap is given up, als
   const data = createDataStore({ principal: "person-1", persistence: null })
   const named = [card()], kernels = [kernel]
   let calls!: StartingCalls
-  let lock: string | null = null
   function Calls({ ringing }: { readonly ringing: readonly InboxEntry[] }) {
     calls = useStartingCalls(named, phone, kernels, ringing)
-    lock = useStartingLock(true, phone)
     return null
   }
   const none: readonly InboxEntry[] = []
@@ -189,11 +187,9 @@ test("a call nobody confirms goes after ten seconds and its tap is given up, als
   await act(async () => { t.mock.timers.tick(startingCallMs - 1) })
   assert.equal(calls.entries.length, 1)
   assert.equal(outcome, "waiting")
-  assert.equal(lock, phone)
   await act(async () => { t.mock.timers.tick(1) })
   assert.equal(calls.entries.length, 0)
   assert.equal(outcome, null)
-  assert.equal(lock, null, "a lock nobody confirms does not stay either")
 
   const inbox = personInboxResource.sanitize({ cards: named })!
   await act(async () => { data.put(personInboxResource, phone, undefined, inbox) })

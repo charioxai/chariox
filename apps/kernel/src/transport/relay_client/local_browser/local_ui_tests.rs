@@ -1326,7 +1326,7 @@ fn a_starting_page_is_told_of_the_ringing_call_and_of_no_other_card() {
         let (cookie, quiet) =
             redeem_ticket(port, &mint_ticket(port, handle.owner_secret()).await).await;
         assert_eq!(quiet["ringing_calls"], serde_json::json!([]));
-        assert_eq!(quiet["screen_locked"], false);
+        assert!(quiet.get("screen_lock").is_none(), "{quiet}");
 
         let runtime = kernel.direct.router.runtime_state();
         runtime.reconcile_calls(ModemSignal::Modems).await;
@@ -1371,9 +1371,9 @@ fn a_starting_page_is_told_of_the_ringing_call_and_of_no_other_card() {
         .await;
         assert_eq!(parse_http_status(&nonce), 200, "{nonce}");
         assert!(!nonce.contains("ringing_calls"), "{nonce}");
-        assert!(!nonce.contains("screen_locked"), "{nonce}");
+        assert!(!nonce.contains("screen_lock"), "{nonce}");
 
-        // Locked: the page is told so with the call, before it draws the call's buttons.
+        // Locked: the page gets its lock with the call, before it draws anything.
         for lock in [
             crate::local::LockCommand::SetPin {
                 current_pin: None,
@@ -1401,7 +1401,18 @@ fn a_starting_page_is_told_of_the_ringing_call_and_of_no_other_card() {
         }
         let locked = get_session_with_cookie(port, &cookie).await;
         let locked: serde_json::Value = serde_json::from_str(parse_http_body(&locked)).unwrap();
-        assert_eq!(locked["screen_locked"], true, "{locked}");
+        let lock = &locked["screen_lock"];
+        for held in [
+            "locked",
+            "chariox_locked",
+            "pin_configured",
+            "enforced_for_client",
+        ] {
+            assert_eq!(lock[held], true, "{held}: {locked}");
+        }
+        // What waits behind the lock comes only with the live state.
+        assert!(lock.get("cards").is_none(), "{locked}");
+        assert!(lock.get("notifications").is_none(), "{locked}");
         assert_eq!(cards(&locked), cards(&reloaded));
 
         // The caller gives up: a missed call waits in the Inbox, and a starting page hears of no call.
