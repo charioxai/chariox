@@ -389,6 +389,8 @@ struct KernelTransportRuntime {
     event_log: EventLog<KernelEvent>,
     command_result_cache: CommandResultCache,
     transport_health: TransportHealthStore,
+    /// Row 1770: "send now" presses reach the agent's line in the order they came in.
+    send_order: crate::transport::relay_client::BrowserInputOrder,
 }
 
 impl Default for KernelTransportRuntime {
@@ -403,6 +405,7 @@ impl KernelTransportRuntime {
             event_log: EventLog::new(RECENT_EVENT_LIMIT),
             command_result_cache: CommandResultCache::default(),
             transport_health,
+            send_order: Default::default(),
         }
     }
 
@@ -430,6 +433,7 @@ impl KernelTransportRuntime {
                 message: error.to_string(),
             })?,
             transport_health,
+            send_order: Default::default(),
         })
     }
 }
@@ -2234,11 +2238,21 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
             let outgoing_tx = outgoing_tx.clone();
             let close_tx = close_tx.clone();
             let close_requested = Arc::clone(close_requested);
+            let turn = crate::transport::relay_client::send_now_key(&request)
+                .map(|key| runtime.send_order.reserve_payload(key));
             tokio::spawn(async move {
                 let _permit = permit;
                 let session_id = command.session_id.clone();
                 let attachment_id = command.attachment_id.clone();
-                let response = router.dispatch(command, request).await;
+                let turn = match turn {
+                    Some(turn) => turn.enter(false).await,
+                    None => None,
+                };
+                let response = crate::transport::relay_client::serve_holding(
+                    turn,
+                    router.dispatch(command, request),
+                )
+                .await;
                 let outgoing = match response {
                     Ok(response) => {
                         let mut response = serde_json::to_value(response).unwrap_or(Value::Null);

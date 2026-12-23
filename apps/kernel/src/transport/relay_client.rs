@@ -75,7 +75,9 @@ pub mod rtc_dial;
 mod sender_identity;
 mod subscriptions;
 mod turn_client;
-pub(crate) use browser_input_order::release_input_turn;
+pub(crate) use browser_input_order::{
+    release_input_turn, send_now_key, serve_holding, BrowserInputOrder,
+};
 use cloud_presence::CloudPresencePublisher;
 #[cfg(test)]
 pub(crate) use connected_relays::ConnectedWorkerRig;

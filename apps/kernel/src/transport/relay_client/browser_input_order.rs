@@ -1,12 +1,13 @@
 //! MP-08/MP-10/MP-11: reserve browser input order before concurrent task polling.
 //! This is scheduling only; the normal kernel caller/document admission remains.
+//! Row 1770: "send now" of waiting messages keeps its order the same way, up to the agent's line.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
 const LIMIT: usize = 128;
 #[derive(Default)]
-pub(super) struct BrowserInputOrder(Arc<Mutex<State>>);
+pub(crate) struct BrowserInputOrder(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     tails: HashMap<String, (u64, oneshot::Receiver<()>)>,
@@ -18,7 +19,7 @@ impl std::fmt::Debug for BrowserInputOrder {
         f.debug_struct("BrowserInputOrder").finish_non_exhaustive()
     }
 }
-pub(super) struct Turn {
+pub(crate) struct Turn {
     order: Arc<Mutex<State>>,
     key: String,
     id: u64,
@@ -32,7 +33,7 @@ impl BrowserInputOrder {
 
     // The connector already caps pending payloads. The handler applies the
     // separate browser input limit when it admits the request.
-    pub(super) fn reserve_payload(&self, key: String) -> Turn {
+    pub(crate) fn reserve_payload(&self, key: String) -> Turn {
         self.reserve_with_limit(key, usize::MAX)
             .expect("payload dispatch has no input limit")
     }
@@ -60,12 +61,19 @@ impl BrowserInputOrder {
     }
 }
 tokio::task_local! {
-    /// The relay input turn of the browser input this task serves (none on other transports).
+    /// The turn of the browser input or "send now" this task serves.
     static INPUT_TURN: std::cell::RefCell<Option<Turn>>;
+}
+/// Row 1770: the order key of a "send now": one line per agent, whoever presses.
+pub(crate) fn send_now_key(request: &crate::local::LocalDaemonRequest) -> Option<String> {
+    let crate::local::LocalDaemonRequest::SteerQueuedPrompt(request) = request else {
+        return None;
+    };
+    Some(format!("send-now:{}", request.target_agent_id))
 }
 /// Serve one request while holding its input turn; the turn ends with the request unless
 /// `release_input_turn` gives it back earlier.
-pub(super) async fn serve_holding<F: std::future::Future>(
+pub(crate) async fn serve_holding<F: std::future::Future>(
     turn: Option<Turn>,
     request: F,
 ) -> F::Output {
@@ -75,13 +83,14 @@ pub(super) async fn serve_holding<F: std::future::Future>(
 }
 /// PERF_AUDIT 4.2.2: what is left of this browser input only reads (its Chrome window follow), so
 /// later input on its lane may start; a typed burst no longer waits one window read per key.
+/// A "send now" gives its turn back once it stands in the agent's line.
 pub(crate) fn release_input_turn() {
     let _ = INPUT_TURN.try_with(|turn| drop(turn.borrow_mut().take()));
 }
 impl Turn {
     /// Wait for earlier input on this key. A mirror read then gives its turn back
     /// before it runs, so later input never waits for it (protocol 516).
-    pub(super) async fn enter(mut self, read: bool) -> Option<Self> {
+    pub(crate) async fn enter(mut self, read: bool) -> Option<Self> {
         self.ready().await;
         (!read).then_some(self)
     }

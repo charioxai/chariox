@@ -27,10 +27,20 @@ impl PreparedDaemonRequest {
         super::super::reply_notes::ReplyOrigin::new(request_kind, &self.client_public_key)
     }
 
+    /// The order key of a request that must not be overtaken on its way in (`true`: a mirror read).
+    pub(in crate::transport::relay_client) fn order_key(&self) -> Option<(String, bool)> {
+        if let ParsedRelayClientMessage::Request(request) = &self.message {
+            if let Some(key) = super::super::send_now_key(&request.request) {
+                return Some((key, false));
+            }
+        }
+        self.browser_input_key()
+    }
+
     /// MP-08/MP-10/MP-11: the order key of a viewer's browser input. `true` marks a
     /// mirror read: it observes after that viewer's earlier input and holds none of
     /// its later input, so a read sent right behind a key carries that key's echo.
-    pub(in crate::transport::relay_client) fn browser_input_key(&self) -> Option<(String, bool)> {
+    fn browser_input_key(&self) -> Option<(String, bool)> {
         use crate::local::{KernelBrowserCommand as C, KernelBrowserRequest};
         let ParsedRelayClientMessage::Request(request) = &self.message else {
             return None;
@@ -241,6 +251,33 @@ mod tests {
                 public_key_thumbprint: None,
             }),
         }
+    }
+    #[test]
+    fn row_1770_send_now_keeps_one_order_per_agent() {
+        let key = |agent: &str, prompt: &str, terminal: &str| {
+            let mut request = prepared(crate::local::KernelBrowserCommand::State);
+            request.client_public_key = terminal.into();
+            request.message = ParsedRelayClientMessage::Request(ParsedRelayClientRequest {
+                command_id: None,
+                request: LocalDaemonRequest::SteerQueuedPrompt(
+                    crate::local::SteerQueuedPromptRequest {
+                        session_id: "room".into(),
+                        attachment_id: "attachment".into(),
+                        target_agent_id: agent.into(),
+                        prompt_id: prompt.into(),
+                    },
+                ),
+                on_behalf_of: None,
+            });
+            request.order_key().expect("send now has a place")
+        };
+        let first = key("agent-1", "message-1", "page");
+        assert!(
+            !first.1,
+            "a send now is no read: it holds the ones behind it"
+        );
+        assert_eq!(key("agent-1", "message-2", "other-page"), first);
+        assert_ne!(key("agent-2", "message-1", "page"), first);
     }
     #[test]
     fn mp08_ephemeral_sender_changes_do_not_split_browser_input_order() {

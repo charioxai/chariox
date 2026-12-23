@@ -252,9 +252,7 @@ async fn handle_parsed_incoming_envelope_inner(
             let display_sender = encrypted_request.sender_public_key.clone();
             let mut prepared = prepare_daemon_request(&router, caller_identity, encrypted_request);
             let (mut turn, mut read) = (None, false);
-            if let Some((key, mirror_read)) =
-                prepared.as_ref().ok().and_then(|p| p.browser_input_key())
-            {
+            if let Some((key, mirror_read)) = prepared.as_ref().ok().and_then(|p| p.order_key()) {
                 read = mirror_read;
                 turn = reconnect_gate.input_order.reserve(key);
                 if turn.is_none() {
@@ -263,7 +261,7 @@ async fn handle_parsed_incoming_envelope_inner(
                         encrypted_response: None,
                         error: Some(super::request_errors::relay_error(
                             "request_busy",
-                            "MP-08: browser input queue full",
+                            "MP-08: input queue full",
                             false,
                         )),
                     }));

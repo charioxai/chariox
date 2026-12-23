@@ -151,6 +151,7 @@ impl AgentRuntime {
             result_tx,
         }) {
             Ok(()) => {
+                crate::transport::relay_client::release_input_turn();
                 let queue_depth_after = self.queue_limit.saturating_sub(lane.capacity());
                 log_lane_enqueued(
                     &telemetry,
