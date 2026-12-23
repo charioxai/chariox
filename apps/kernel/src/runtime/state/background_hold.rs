@@ -260,6 +260,52 @@ impl KernelRuntimeOwnedState {
         Ok(held.into_iter().next().map(|(_, task)| task.prompt))
     }
 
+    /// Whether another turn took in the end of a call of the held `task` and has not ended itself.
+    pub(super) fn held_turn_answered_elsewhere(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<bool, DaemonError> {
+        let Some(answer) = self.durable_state_store.answer_turn(&task.task_id)? else {
+            return Ok(false);
+        };
+        Ok(self.is_held_for_background_calls(&task.task_id)
+            && self
+                .durable_state_store
+                .agent_task(&answer.turn.task_id)?
+                .is_some_and(|target| {
+                    !matches!(
+                        target.state,
+                        ExecutionState::Done | ExecutionState::Cancelled
+                    )
+                }))
+    }
+
+    /// Settles a held task whose turn ended without a text of its own.
+    pub(super) fn settle_silent_held_turn(
+        &self,
+        task: &AgentTaskExecution,
+        source: &crate::session::PromptQueueItem,
+    ) -> Result<Option<(AgentTaskExecution, bool)>, DaemonError> {
+        let Some(run) = task.provider_run_id.as_deref().filter(|_| {
+            task.state == ExecutionState::Working
+                && self.is_held_for_background_calls(&task.task_id)
+        }) else {
+            return Ok(None);
+        };
+        let answer_run =
+            super::agent_task_projection::task_answer_history_run(Some(run)).unwrap_or(run);
+        Ok(self
+            .settle_agent_task_answered_by(
+                &task.room_id,
+                &task.agent_id,
+                source,
+                run,
+                answer_run,
+                false,
+            )?
+            .filter(|(settled, _)| settled.revision != task.revision))
+    }
+
     pub(super) fn is_held_for_background_calls(&self, task_id: &str) -> bool {
         self.background_holds.get(task_id).is_some()
     }

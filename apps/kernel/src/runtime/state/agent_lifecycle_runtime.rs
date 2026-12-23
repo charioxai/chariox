@@ -1660,8 +1660,15 @@ impl KernelRuntimeState {
             "",
             crate::session::PromptStatus::Completed,
         );
-        let settlement = self.owned.settle_answered_unsettled_turn(task)?;
+        let mut settlement = self.owned.settle_answered_unsettled_turn(task)?;
+        if settlement.is_none() && self.owned.held_turn_answered_elsewhere(task)? {
+            // The turn that took in the call's end still runs: its own end finishes this task.
+            return Ok(());
+        }
         if settlement.is_none() {
+            // Row 1899: a task is held only after its turn ended in order. One that said nothing
+            // finishes like any silent turn; without its hold the sweep takes it for interrupted.
+            settlement = self.owned.settle_silent_held_turn(task, &source)?;
             self.owned.background_holds.release(&task.task_id);
         }
         self.finish_agent_task_settlement(settlement, &source).await

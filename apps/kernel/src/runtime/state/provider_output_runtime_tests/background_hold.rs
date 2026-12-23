@@ -2302,3 +2302,110 @@ async fn a_request_read_in_the_older_held_tasks_notification_turn_settles_at_its
         })]
     );
 }
+
+/// A child whose turn started a background command and ended without saying anything.
+async fn silent_child_with_a_call_running(label: &str) -> Team {
+    let team = team_with(label, None, false).await;
+    apply(
+        &team,
+        vec![tool_chunk(&lifecycle("claude_background_launched"))],
+    )
+    .await;
+    team.runtime
+        .owned
+        .complete_local_prompt_without_advance(&team.room, &team.child, Some(&team.child_run))
+        .unwrap();
+    let settlement = team
+        .runtime
+        .owned
+        .settle_agent_task(
+            &team.room,
+            &team.child,
+            &team.child_prompt,
+            &team.child_run,
+            false,
+        )
+        .unwrap();
+    assert!(settlement.is_none() && working(&team), "{settlement:?}");
+    team
+}
+
+fn finishes_of_held_task(team: &Team) -> Vec<serde_json::Value> {
+    child_finished(team)
+        .into_iter()
+        .filter(|event| event.payload["child_task_id"] == team.task.task_id)
+        .map(|event| event.payload)
+        .collect()
+}
+
+/// Row 1899: nobody stopped this turn. Its parent hears of a finish, not of a cancellation.
+#[tokio::test]
+async fn row1899_a_silent_held_turn_is_finished_not_interrupted_once_its_command_ended() {
+    let team = silent_child_with_a_call_running("row1899-silent").await;
+    sweep(&team).await;
+    assert!(working(&team), "the command still runs");
+    apply(
+        &team,
+        vec![ended_at(crate::session::unix_epoch_ms() - 2 * MINUTE_MS)],
+    )
+    .await;
+    for _ in 0..3 {
+        sweep(&team).await;
+    }
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["success"], true, "{told:?}");
+    assert_eq!(told[0]["outcome"]["kind"], "completed", "{told:?}");
+}
+
+/// Row 1899: the command's end was taken in by a later turn that still runs. The held task waits
+/// for that turn and finishes with it.
+#[tokio::test]
+async fn row1899_a_silent_held_turn_waits_for_the_turn_that_took_in_its_commands_end() {
+    let team = silent_child_with_a_call_running("row1899-merged").await;
+    let message_prompt = status_message(&team, false).await;
+    wait_for_prompt_delivery(&team, &message_prompt).await;
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                background_notifications: vec![crate::provider::ProviderBackgroundNotification {
+                    tool_use_id: Some("toolu_bg".into()),
+                    task_id: Some("b1".into()),
+                }],
+                chunks: vec![
+                    ended_at(crate::session::unix_epoch_ms()),
+                    text_chunk("the one combined answer"),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.runtime
+        .release_tasks_held_for_notification(&team.room, &team.child, &team.child_run)
+        .await
+        .unwrap();
+    assert!(working(&team), "the turn with the result still runs");
+    assert!(team
+        .runtime
+        .owned
+        .is_held_for_background_calls(&team.task.task_id));
+    apply_own_turn(&team, ProviderOwnTurnSignal::None, true, Vec::new()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    team.runtime
+        .settle_owned_provider_prompt(&team.room, &team.child_run, false, false, true)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        team.runtime
+            .sweep_agent_lifecycle_at_for_test(crate::session::unix_epoch_ms() + 2 * MINUTE_MS)
+            .await
+            .unwrap();
+    }
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["outcome"]["kind"], "answered_in_turn", "{told:?}");
+}
