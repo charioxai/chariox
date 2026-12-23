@@ -133,7 +133,9 @@ impl KernelRuntimeState {
                 agent_id,
                 crate::app::ProviderToolEnding::Cancelled,
             )?;
-            self.end_lost_leased_provider_run(session_id, &projected)?;
+            // The run itself may live on and take the next message: only its worker says that it
+            // ended, and an ended run stays ended here.
+            self.owned.clear_prompt_activity(&projected);
         }
         // Output of the stopped run belongs to no turn from here on.
         self.owned
@@ -390,12 +392,24 @@ impl KernelRuntimeState {
                     projection_sequence,
                 })) => {
                     let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+                        provider_run,
                         output_chunks,
                         notices,
                         prompts,
                         completions,
                         ..
                     } = event;
+                    if provider_run
+                        .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
+                    {
+                        self.end_lost_leased_provider_run(
+                            &run.room_id,
+                            &crate::provider::projected_leased_provider_run_id(
+                                &run.binding.leased_agent_id,
+                                &worker_provider_run_id,
+                            ),
+                        )?;
+                    }
                     if completions.iter().any(|completion| {
                         completion.home_prompt_id.as_deref() == Some(&run.home_prompt_id)
                     }) {

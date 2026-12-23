@@ -66,6 +66,33 @@ struct Worker {
     home: (String, String),
     /// A later prompt arrived while the first one's run still worked or its rest was still there.
     overlapped: bool,
+    /// The worker keeps this one run for every prompt.
+    one_run: Option<crate::provider::RuntimeProviderRun>,
+    /// The first turn ended just before the stop arrives.
+    ends_before_stop: bool,
+    /// What the one run has said, one projection each.
+    said: Vec<Said>,
+    /// How many of them the home acknowledged.
+    acknowledged: u64,
+    /// The questions for output answered with nothing new.
+    asked_in_vain: usize,
+}
+
+type Said = (
+    Vec<crate::transport::relay_peer::RelayProjectedOutputChunk>,
+    crate::transport::relay_peer::RelayProjectedCompletion,
+);
+
+fn completion_of(home_prompt_id: &str) -> crate::transport::relay_peer::RelayProjectedCompletion {
+    crate::transport::relay_peer::RelayProjectedCompletion {
+        model_usage: Vec::new(),
+        background_notifications: Vec::new(),
+        failure: None,
+        message_id: format!("completion-of-{home_prompt_id}"),
+        completed_at_ms: crate::session::unix_epoch_ms(),
+        home_prompt_id: Some(home_prompt_id.to_string()),
+        provider_termination: None,
+    }
 }
 
 fn run_of(home_prompt_id: &str) -> String {
@@ -128,6 +155,71 @@ fn worker_item(
 }
 
 impl Worker {
+    fn run_name(&self, home_prompt_id: &str) -> String {
+        self.one_run
+            .as_ref()
+            .map_or_else(|| run_of(home_prompt_id), |run| run.id().to_string())
+    }
+
+    /// The one run ends its first turn and lives on.
+    fn end_first_turn_of_one_run(&mut self) {
+        self.first_run_over = true;
+        self.said.push((
+            vec![crate::transport::relay_peer::RelayProjectedOutputChunk {
+                kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                merge_key: None,
+                bytes: b"late answer of the stopped turn".to_vec(),
+            }],
+            completion_of(&self.submitted[0]),
+        ));
+    }
+
+    /// The one run ends the turn of `home_prompt_id` while a command it started still works.
+    fn end_turn_with_a_background_command(&mut self, home_prompt_id: &str) {
+        let shapes: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../local/api/tests/protocol_shapes/provider-tool-background-lifecycle.json"
+        ))
+        .unwrap();
+        let launched = &shapes["claude_background_launched"];
+        self.said.push((
+            vec![crate::transport::relay_peer::RelayProjectedOutputChunk {
+                kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                merge_key: launched["id"].as_str().map(str::to_string),
+                bytes: serde_json::to_vec(launched).unwrap(),
+            }],
+            completion_of(home_prompt_id),
+        ));
+        self.asked_in_vain = 0;
+    }
+
+    /// What the one run said after `acknowledged`; with nothing new, its state alone.
+    fn drain_one_run(
+        &mut self,
+        run: crate::provider::RuntimeProviderRun,
+        acknowledged: u64,
+    ) -> RelayPeerResponse {
+        self.acknowledged = self.acknowledged.max(acknowledged);
+        let said = self.said.get(self.acknowledged as usize).cloned();
+        self.asked_in_vain += usize::from(said.is_none());
+        let projection_sequence = said.is_some().then_some(self.acknowledged + 1);
+        let (output_chunks, completion) = said.unzip();
+        RelayPeerResponse::LeasedRuntimeProjectionDrained {
+            event: Some(
+                crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+                    home_session_id: self.home.0.clone(),
+                    home_agent_id: self.home.1.clone(),
+                    provider_run_id: run.id().to_string(),
+                    provider_run: Some(run),
+                    prompts: Vec::new(),
+                    output_chunks: output_chunks.unwrap_or_default(),
+                    notices: Vec::new(),
+                    completions: completion.into_iter().collect(),
+                },
+            ),
+            projection_sequence,
+        }
+    }
+
     /// The worker's answer; `None` leaves the home without one.
     fn answer(
         &mut self,
@@ -159,13 +251,16 @@ impl Worker {
                     }));
                 }
                 let first = self.submitted.is_empty();
-                self.overlapped |= !first && (!self.first_run_over || self.rest);
+                self.overlapped |= !first
+                    && (!self.first_run_over
+                        || self.rest
+                        || self.acknowledged < self.said.len() as u64);
                 self.submitted.push(home_prompt_id.clone());
                 if first && self.first_submit == Answer::Never {
                     return None;
                 }
                 Ok(RelayPeerResponse::LeasedPromptSubmitted {
-                    provider_run_id: run_of(&home_prompt_id),
+                    provider_run_id: self.run_name(&home_prompt_id),
                     outcome: PromptSubmissionOutcome::Started {
                         prompt: worker_item(&prompt, crate::session::PromptStatus::Running),
                     },
@@ -204,7 +299,7 @@ impl Worker {
                 }
                 Ok(RelayPeerResponse::LeasedPromptReceiptQueried {
                     receipt: Some(LeasedPromptReceipt {
-                        worker_provider_run_id: run_of(&home_prompt_id),
+                        worker_provider_run_id: self.run_name(&home_prompt_id),
                         home_prompt_id,
                         phase: if first
                             && self.first_run_over
@@ -247,6 +342,9 @@ impl Worker {
                 if self.cancel == Answer::Never {
                     return None;
                 }
+                if self.ends_before_stop && !self.first_run_over {
+                    self.end_first_turn_of_one_run();
+                }
                 if self.ends_at_stop && !self.first_run_over {
                     self.first_run_over = true;
                     self.rest = true;
@@ -269,6 +367,9 @@ impl Worker {
                 provider_run_id,
                 ..
             } if !self.away => {
+                if let Some(run) = self.one_run.clone() {
+                    return Some(Ok(self.drain_one_run(run, acknowledged_projection_sequence)));
+                }
                 self.rest &= acknowledged_projection_sequence == 0;
                 if self.first_run_over && provider_run_id == run_of(&self.submitted[0]) {
                     return Some(Ok(rest_of_first_turn(
@@ -398,6 +499,11 @@ impl StopWorld {
             receipt_asked: false,
             home: Default::default(),
             overlapped: false,
+            one_run: None,
+            ends_before_stop: false,
+            said: Vec::new(),
+            acknowledged: 0,
+            asked_in_vain: 0,
         }));
         let (stop_worker_tx, mut stop_worker_rx) = oneshot::channel::<()>();
         let worker_task = tokio::spawn({
@@ -761,7 +867,10 @@ fn a_turn_its_worker_restores_after_the_stop_is_stopped_as_well() {
 
         world.stop_turn(&first).await;
         sleep(Duration::from_secs(1)).await;
-        assert_eq!(world.worker.lock().unwrap().submitted, [first.clone()]);
+        assert_eq!(
+            world.worker.lock().unwrap().submitted,
+            std::slice::from_ref(&first)
+        );
         {
             let mut worker = world.worker.lock().unwrap();
             worker.ends_at_stop = true;
@@ -858,7 +967,7 @@ fn stop_ends_a_turn_whose_submission_the_worker_never_answers() {
         sleep(Duration::from_secs(1)).await;
         assert_eq!(
             world.worker.lock().unwrap().submitted,
-            [first.clone()],
+            std::slice::from_ref(&first),
             "nobody knows yet whether the stopped turn runs"
         );
 
@@ -1009,7 +1118,10 @@ fn after_stop_the_waiting_message_never_overlaps_the_stopped_run() {
                 worker.away = false;
             }
             sleep(Duration::from_millis(1_500)).await;
-            assert_eq!(world.worker.lock().unwrap().submitted, [first.clone()]);
+            assert_eq!(
+                world.worker.lock().unwrap().submitted,
+                std::slice::from_ref(&first)
+            );
         }
         world.worker.lock().unwrap().restoring = None;
         world
@@ -1021,7 +1133,10 @@ fn after_stop_the_waiting_message_never_overlaps_the_stopped_run() {
             .await;
         world.sweep().await;
         sleep(Duration::from_secs(1)).await;
-        assert_eq!(world.worker.lock().unwrap().submitted, [first.clone()]);
+        assert_eq!(
+            world.worker.lock().unwrap().submitted,
+            std::slice::from_ref(&first)
+        );
 
         {
             let mut worker = world.worker.lock().unwrap();
@@ -1164,5 +1279,130 @@ fn after_stop_the_waiting_message_ends_when_its_worker_never_comes_back() {
         world.nothing_is_open_within(Duration::from_secs(45)).await;
         assert_eq!(world.owed_stops(), 1, "the worker still has to be told");
         world.end().await;
+    });
+}
+
+/// The worker's run outlives the stopped turn, takes the next message and holds a background
+/// command: the command's task goes on, as the run does (review of #3928).
+async fn the_run_that_outlives_a_stop_holds_a_later_background_command(ends_before_stop: bool) {
+    const ONE_RUN: &str = "the-one-run";
+    let _relay_test_guard = relay_client_test_guard().await;
+    let _test_home = RelayTestHome::new();
+    let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+    let state = world.router.runtime_state();
+    {
+        let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            ONE_RUN,
+            "worker-session".to_string(),
+            Some(LEASED_AGENT.to_string()),
+            "managed-dev-stub".to_string(),
+        );
+        run.mark_running();
+        world.worker.lock().unwrap().one_run = Some(run);
+    }
+    // Only a child's task waits for its background commands.
+    {
+        let parent = state
+            .spawn_agent_for_test(crate::agent::CreateAgentRequest::new(
+                &world.session_id,
+                "managed-dev-stub",
+            ))
+            .expect("the parent should be created");
+        world
+            .app
+            .lock()
+            .await
+            .agents_mut()
+            .set_parent_agent(
+                &world.agent_id,
+                Some(crate::agent::AgentRef::local(parent.id())),
+            )
+            .expect("the agent should be a child");
+    }
+    let projected = crate::provider::projected_leased_provider_run_id(LEASED_AGENT, ONE_RUN);
+    let running = Some(crate::provider::ProviderRunState::Running);
+
+    let first = world.message(STOPPED).await;
+    wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+        .await;
+    // The home has the worker's run from the turn's first projection.
+    let start = Instant::now();
+    while state.projected_run_state_for_test(&projected) != running {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the run never showed at home"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    let waiting = world.message(WAITING).await;
+    world.worker.lock().unwrap().ends_before_stop = ends_before_stop;
+    world.stop_turn(&first).await;
+    if !ends_before_stop {
+        // The run settles only after the home has ended the turn.
+        world.worker.lock().unwrap().end_first_turn_of_one_run();
+    }
+    world.waiting_message_runs(&waiting).await;
+    assert!(!world.worker.lock().unwrap().overlapped);
+
+    world
+        .worker
+        .lock()
+        .unwrap()
+        .end_turn_with_a_background_command(&waiting);
+    world.nothing_is_open_within(Duration::from_secs(10)).await;
+    // The home asks the held run on, and each answer says that the run works.
+    let task = || state.turn_task_state_for_test(&world.session_id, &world.agent_id, &waiting);
+    let working = Some(crate::durable_state::agent_lifecycle::ExecutionState::Working);
+    let start = Instant::now();
+    while task() == working && world.worker.lock().unwrap().asked_in_vain < 3 {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the home stopped asking the held run"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(task(), working, "the run and its command are alive");
+    assert_eq!(state.projected_run_state_for_test(&projected), running);
+    assert_eq!(
+        world.worker.lock().unwrap().submitted,
+        [first, waiting],
+        "each message went out once"
+    );
+
+    // The worker itself says that the run ended: now the task ends with it.
+    world
+        .worker
+        .lock()
+        .unwrap()
+        .one_run
+        .as_mut()
+        .unwrap()
+        .mark_ended();
+    let start = Instant::now();
+    while task() == working {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the ended run still holds its task"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    world.end().await;
+}
+
+/// The turn ended just before the stop arrived: the worker has no active prompt.
+#[test]
+fn a_run_whose_turn_ended_before_the_stop_holds_a_later_background_command() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-one-run-ended-before", || {
+        the_run_that_outlives_a_stop_holds_a_later_background_command(true)
+    });
+}
+
+/// The worker takes the stop and needs longer for it than the home waits.
+#[test]
+fn a_run_that_settles_its_stop_late_holds_a_later_background_command() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-one-run-late", || {
+        the_run_that_outlives_a_stop_holds_a_later_background_command(false)
     });
 }

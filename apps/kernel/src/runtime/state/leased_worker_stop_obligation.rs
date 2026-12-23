@@ -286,4 +286,28 @@ impl KernelRuntimeState {
             .unwrap()
             .len()
     }
+
+    /// The state of the task that `prompt_id` of a leased agent works on.
+    pub(crate) fn turn_task_state_for_test(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Option<crate::durable_state::agent_lifecycle::ExecutionState> {
+        self.owned
+            .durable_state_store
+            .agent_turn_task(room_id, agent_id, prompt_id)
+            .unwrap()
+            .map(|task| task.state)
+    }
+
+    pub(crate) fn projected_run_state_for_test(
+        &self,
+        projected_run_id: &str,
+    ) -> Option<crate::provider::ProviderRunState> {
+        self.owned
+            .provider_run_projection
+            .get(projected_run_id)
+            .map(|run| run.state())
+    }
 }
