@@ -31,6 +31,7 @@ function harness(shared = false) {
   const expectedSubmits: ((message: string, code?: string | null) => boolean)[] = []
   const timeouts: (number | undefined)[] = []
   let reply: unknown = { PromptSubmitted: { session_id: "r", outcome: { Started: { prompt: { id: "p" } } } } }
+  let outline: Record<string, unknown> = {}
   let held: Record<string, unknown> | null = null
   let skillsRuntime = true
   // What the kernel answers a Move request or its cancellation with: the agent, as the kernel holds it.
@@ -49,6 +50,7 @@ function harness(shared = false) {
       if ("DetachFromSession" in request) lifecycle.push(`detach:${(request.DetachFromSession as { attachment_id: string }).attachment_id}`)
       if ("GetAgentUsageSnapshot" in request) return reply as T
       if ("GetSessionState" in request) { if (stateFailures > 0) { stateFailures--; throw new Error("The machine did not answer in time.") } const answered = snapshot; if (hold.state) await hold.state; return { SessionState: answered } as T }
+      if ("GetSessionHistoryOutline" in request) return outline as T
       if ("ListWorkflows" in request) return listedWorkflows as T
       if ("AttachSessionView" in request) return { SessionViewAttached: { attachment: { id: ++attachmentCount === 1 ? "view" : `view-${attachmentCount}`, session_id: "r" } } } as T
       if ("MoveAgentToRemote" in request || "MoveAgentToLocal" in request) {
@@ -71,7 +73,7 @@ function harness(shared = false) {
     },
   }
   const open = shared ? shareKernelLinks(() => link) : () => link
-  return { open, skillsRuntime: (value: boolean) => { skillsRuntime = value }, answerMove: (answer: typeof moveAnswer) => { moveAnswer = answer }, answerAbort: (answer: typeof abortAnswer) => { abortAnswer = answer }, held: (value: Record<string, unknown> | null) => { held = value }, refuseCancel: (error: Error) => { cancelError = error }, timeouts, passkeyFeed: () => { passkeyFeed = true; for (const listener of eventListeners) listener({ event: "passkey_prompts_changed" }) }, emitEvent: (event: KernelEventRecord, source?: KernelEventSource) => { for (const listener of eventListeners) listener(event, source) }, service: startPromptService(open, { held: () => held ? { state: held, attachmentId: "view-attachment", stateReadOrder: 0 } : null, onChange: listener => { roomListeners.add(listener); return () => { roomListeners.delete(listener) } } }), expectedSubmits, requests, lifecycle, hold, roomChanged: (value: Record<string, unknown>) => { held = value; for (const listener of roomListeners) listener("k" as KernelId, "r") }, failNextQueue: (error: Error) => queueErrors.push(error), emitStatus: (status: KernelLinkStatus) => { currentStatus = status; for (const listener of statusListeners) listener(status) }, closed: () => closed, refuse: () => { reply = {} }, failNextSubmit: (error: Error) => submitErrors.push(error), answer: (value: unknown) => { reply = value }, snapshot: (value: unknown) => { snapshot = value }, workflows: (items: unknown[]) => { listedWorkflows = { WorkflowsListed: { workflows: items } } }, workflowsReply: (value: unknown) => { listedWorkflows = value }, failStateReads: (count: number) => { stateFailures = count } }
+  return { open, skillsRuntime: (value: boolean) => { skillsRuntime = value }, answerMove: (answer: typeof moveAnswer) => { moveAnswer = answer }, answerAbort: (answer: typeof abortAnswer) => { abortAnswer = answer }, held: (value: Record<string, unknown> | null) => { held = value }, refuseCancel: (error: Error) => { cancelError = error }, timeouts, passkeyFeed: () => { passkeyFeed = true; for (const listener of eventListeners) listener({ event: "passkey_prompts_changed" }) }, emitEvent: (event: KernelEventRecord, source?: KernelEventSource) => { for (const listener of eventListeners) listener(event, source) }, service: startPromptService(open, { held: () => held ? { state: held, attachmentId: "view-attachment", stateReadOrder: 0 } : null, onChange: listener => { roomListeners.add(listener); return () => { roomListeners.delete(listener) } } }), expectedSubmits, requests, lifecycle, hold, roomChanged: (value: Record<string, unknown>) => { held = value; for (const listener of roomListeners) listener("k" as KernelId, "r") }, failNextQueue: (error: Error) => queueErrors.push(error), emitStatus: (status: KernelLinkStatus) => { currentStatus = status; for (const listener of statusListeners) listener(status) }, closed: () => closed, refuse: () => { reply = {} }, failNextSubmit: (error: Error) => submitErrors.push(error), answer: (value: unknown) => { reply = value }, snapshot: (value: unknown) => { snapshot = value }, outline: (value: Record<string, unknown>) => { outline = value }, workflows: (items: unknown[]) => { listedWorkflows = { WorkflowsListed: { workflows: items } } }, workflowsReply: (value: unknown) => { listedWorkflows = value }, failStateReads: (count: number) => { stateFailures = count } }
 }
 const agent = { kernelId: "k" as KernelId, sessionId: "r", agentId: "a" }
 
@@ -109,6 +111,29 @@ for (const after of ["the message is already the next turn", "the message is abo
   assert.equal(h.service.settingRefusals.get().length, 0, "neither a warning nor a promise about a step that is over")
   assert.equal(h.service.queueChanges.get().length, 0, "no row is left as being sent")
   assert.equal(h.requests.filter(request => "SteerQueuedPrompt" in request).length, 1, "no duplicate delivery attempt")
+  await h.service.close()
+})
+
+// Row 1832: pressed as the turn ends, the machine has already started the message and answers that it is no longer in the queue.
+for (const now of ["running", "already answered"]) test(`Send now reports nothing when the machine no longer has the message in its queue because it is ${now}`, async () => {
+  const h = harness()
+  h.snapshot({ session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { active_prompt: now === "running" ? { id: "q" } : null, queued_prompts: [] } } } })
+  if (now === "already answered") h.outline({ SessionHistoryOutline: { agents: [{ agent_id: "a", turns: [{ prompt_id: "q" }] }] } })
+  h.failNextQueue(Object.assign(new Error("local transport `steer queued prompt` failed: queued prompt `q` was not found for agent `a`"), { code: "local_transport_error" }))
+  await h.service.sendQueued(agent, "q")
+  assert.equal(h.service.settingRefusals.get().length, 0, "the agent has the message: there is nothing to check")
+  assert.equal(h.service.queueChanges.get().length, 0, "no row is left as being sent")
+  assert.equal(h.requests.filter(request => "SteerQueuedPrompt" in request).length, 1, "no duplicate delivery attempt")
+  await h.service.close()
+})
+
+for (const held of ["still queued", "nowhere"]) test(`Send now stays unconfirmed when the outcome is uncertain and the message is ${held}`, async () => {
+  const h = harness()
+  h.snapshot({ session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { active_prompt: { id: "running-now" }, queued_prompts: held === "still queued" ? [{ id: "q", prompt: "hello" }] : [] } } } })
+  h.outline({ SessionHistoryOutline: { agents: [{ agent_id: "a", turns: [{ prompt_id: "running-now" }] }] } })
+  h.failNextQueue(Object.assign(new Error("queued prompt has an uncertain steer outcome"), { code: "local_transport_error" }))
+  await assert.rejects(h.service.sendQueued(agent, "q"), /uncertain steer outcome/)
+  assert.deepEqual(h.service.settingRefusals.get().map(row => row.stays), ["steer"])
   await h.service.close()
 })
 

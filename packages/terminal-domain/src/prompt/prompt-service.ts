@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { getSessionHistoryOutlineRequest } from "@chariox/kernel-transport/session-history-requests"
 import { currentRoomStateReadOrder } from "../room/room-state-read-order.js"
 import type { AgentRef, PromptTarget, RoomRef } from "../prompt-target.js"
 import type { NewRoomOptions } from "../launch/new-room-form.js"
@@ -648,16 +649,20 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
       try {
         reply = await link.send<Record<string, unknown>>({ [command]: { session_id: agent.sessionId, attachment_id: attachmentId, target_agent_id: agent.agentId, prompt_id: promptId, ...(prompt === undefined ? {} : { prompt }) } })
       } catch (error) {
-        const code = (error as { readonly code?: unknown } | null)?.code
-        if (command !== "SteerQueuedPrompt" || attachmentMissing(error) || !refusedByKernel(error)
-          || !["prompt_steer_rejected", "no_active_prompt", "no_active_provider_run"].includes(typeof code === "string" ? code : "")) throw error
-        // A definitive refusal cannot have delivered it. Confirm the exact row is
-        // still held by the kernel before promising delivery from the queue.
-        const state = await session(link, agent.sessionId)
+        if (command !== "SteerQueuedPrompt" || attachmentMissing(error)) throw error
+        // Pressed as the turn ends, the message has already left the queue as the next turn, and the kernel's refusal reads like a
+        // lost answer. The machine itself knows: a message that runs, or that the conversation has as a turn, reached the agent.
+        const state = await session(link, agent.sessionId).catch(() => { throw error })
         const prompts = record(record(state.prompt_states)?.[agent.agentId])
-        // The turn ended behind it: the message is the next turn, or about to be, and there is nothing to report.
         if (record(prompts?.active_prompt)?.id === promptId) return "next" as const
-        if (!records(prompts?.queued_prompts).some(item => item.id === promptId)) throw error
+        if (!records(prompts?.queued_prompts).some(item => item.id === promptId)) {
+          const history = await link.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(agent.sessionId, [agent.agentId], 2, null, false)).catch(() => { throw error })
+          if (records(record(history.SessionHistoryOutline)?.agents).some(row => row.agent_id === agent.agentId && records(row.turns).some(turn => turn.prompt_id === promptId))) return "next" as const
+          throw error
+        }
+        // Still in the queue: that alone proves nothing. Only a definitive refusal cannot have delivered it, so only then is delivery from the queue promised.
+        const code = (error as { readonly code?: unknown } | null)?.code
+        if (!refusedByKernel(error) || !["prompt_steer_rejected", "no_active_prompt", "no_active_provider_run"].includes(typeof code === "string" ? code : "")) throw error
         return prompts?.active_prompt ? "queued" as const : "next" as const
       }
       const expected = command === "SteerQueuedPrompt" ? "QueuedPromptSteered" : command === "CancelQueuedPrompt" ? "QueuedPromptCancelled" : "QueuedPromptUpdated"

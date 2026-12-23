@@ -54,7 +54,7 @@ for (const code of ["transport_error", "steer_unconfirmed", "prompt_steer_event_
     } else {
       await assert.rejects(sending, error)
       assert.deepEqual(service.settingRefusals.get().map(row => row.stays), ["steer"])
-      assert.equal(confirmations, 0, "a held row cannot prove an uncertain delivery is queued")
+      assert.equal(confirmations, 1, "the machine is asked once, and a row it still holds cannot prove an uncertain delivery is queued")
     }
     assert.equal(attempts, 1, "the queue action is never resent")
   } finally { await service.close() }
