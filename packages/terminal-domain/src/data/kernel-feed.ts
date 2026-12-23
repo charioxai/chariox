@@ -44,6 +44,11 @@ interface ResourceChanged {
 }
 
 const retryDelaysMs = [1_000, 2_000, 5_000, 10_000]
+// A refused watch is asked for again with growing gaps for as long as the page stays open.
+const refusedDelaysMs = [...retryDelaysMs, 20_000]
+// The kernel could not read the resource just now. Every other refusal (no right to it, unknown, ended) stays the same when asked
+// again, and a locked device's watches are sent again when its link resumes.
+const passingRefusals: ReadonlySet<string> = new Set(["local_transport_error", "storage_full", "too_many_open_files"])
 
 const hasOwn = Object.prototype.hasOwnProperty
 
@@ -70,20 +75,31 @@ export function startKernelResourceFeed(options: {
   const watched = new Map<string, Watched>()
   let link: KernelLink | null = null
   let stopLink: (() => void) | null = null
-  let sending = false, again = false, queued = false, failures = 0
+  let sending = false, again = false, queued = false, failures = 0, refusals = 0, refusalRetryFired = false
   let cancelRetry: (() => void) | null = null
+  const resendAfter = (delayMs: number, isRefusalRetry = false) => {
+    cancelRetry?.()
+    cancelRetry = schedule(() => {
+      cancelRetry = null
+      if (isRefusalRetry) refusalRetryFired = true
+      resend()
+    }, delayMs)
+  }
 
   const send = async () => {
     const current = link
     if (!current || current.status().state !== "ready") return
     if (sending) { again = true; return }
     sending = true
+    const isRefusalRetry = refusalRetryFired
+    refusalRetryFired = false
     cancelRetry?.(); cancelRetry = null
     const watches: KernelResourceWatch[] = []
     for (const entry of watched.values()) watches.push({ resource: entry.resource, params: entry.params, known_revision: entry.needsSnapshot ? null : entry.revision })
     try {
       const refused = await current.watchResources(watches)
       failures = 0
+      let passing = false
       for (const refusal of refused) {
         report(`the machine refused to watch ${refusal.resource}: ${refusal.code} ${refusal.message}`)
         const params = refusal.params && typeof refusal.params === "object" && !Array.isArray(refusal.params)
@@ -91,14 +107,20 @@ export function startKernelResourceFeed(options: {
           : {}
         const entry = watched.get(feedKey(refusal.resource, params))
         if (!entry) continue
+        if (passingRefusals.has(refusal.code)) passing = true
         for (const watcher of [...entry.watchers]) {
           watcher.refused?.({ code: refusal.code, message: refusal.message })
         }
       }
+      if (!passing) refusals = 0
+      else if (link === current) {
+        if (isRefusalRetry) refusals = Math.min(refusals + 1, refusedDelaysMs.length - 1)
+        resendAfter(refusedDelaysMs[refusals]!, true)
+      }
     } catch (error) {
       // The views keep what they show; the set is sent again after a pause, or at once when the link comes back.
       report("the watch set was not accepted", error)
-      if (link === current) cancelRetry = schedule(() => { cancelRetry = null; resend() }, retryDelaysMs[Math.min(failures++, retryDelaysMs.length - 1)]!)
+      if (link === current) resendAfter(retryDelaysMs[Math.min(failures++, retryDelaysMs.length - 1)]!)
     } finally {
       sending = false
       if (again) { again = false; resend() }
@@ -111,7 +133,12 @@ export function startKernelResourceFeed(options: {
   }
 
   const hear = (event: KernelEventRecord) => {
-    if (event.event === "transport_resumed" && (event as { readonly session_id?: unknown }).session_id === kernelResourcesSentinel) { resend(); return }
+    if (event.event === "transport_resumed" && (event as { readonly session_id?: unknown }).session_id === kernelResourcesSentinel) { refusals = 0; resend(); return }
+    // The transport gave the feed's subscription up: sending the set opens a new one.
+    if (event.event === "transport_subscription_dropped" && (event as { readonly session_id?: unknown }).session_id === kernelResourcesSentinel) {
+      if (watched.size > 0 && link) resendAfter(refusedDelaysMs[Math.min(failures++, refusedDelaysMs.length - 1)]!)
+      return
+    }
     if (event.event !== "kernel_resource_changed") return
     const change = event as unknown as ResourceChanged
     const entry = watched.get(feedKey(change.resource, change.params ?? {}))
@@ -174,16 +201,22 @@ export function startKernelResourceFeed(options: {
     },
     attach(next) {
       stopLink?.()
+      cancelRetry?.(); cancelRetry = null
       link = next
       failures = 0
+      refusals = 0
+      refusalRetryFired = false
       const stopEvents = next.onEvent(hear)
-      const stopStatus = next.onStatus(status => { if (status.state === "ready") resend() })
+      const stopStatus = next.onStatus(status => { if (status.state === "ready") { refusals = 0; resend() } })
       stopLink = () => { stopEvents(); stopStatus() }
       resend()
     },
     detach() {
       stopLink?.(); stopLink = null
       cancelRetry?.(); cancelRetry = null
+      failures = 0
+      refusals = 0
+      refusalRetryFired = false
       link = null
     },
   }

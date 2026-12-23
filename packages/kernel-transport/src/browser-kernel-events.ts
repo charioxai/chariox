@@ -80,6 +80,8 @@ export type KernelEvent =
   }
   /** Browser-local boundary for a completed relay rebind; never sent on the wire. */
   | { readonly event: "transport_reconnect_completed"; readonly session_id: string }
+  /** Browser-local: the kernel refused for good to resume this kernel-wide subscription; its reader opens a new one. Never sent on the wire. */
+  | { readonly event: "transport_subscription_dropped"; readonly session_id: string; readonly message: string }
   | { readonly event: "replay_gap"; readonly session_id: string; readonly message: string; readonly [key: string]: unknown }
   /** Browser-local: the control socket carrying display delivery closed (no session event lane is
    * involved, so session consumers must not treat it as a transport loss); never sent on the wire. */
