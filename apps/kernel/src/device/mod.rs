@@ -107,6 +107,10 @@ pub struct DeviceEnvironment {
     pub session_bus: BusAddress,
     /// `/sys/class/backlight` on Linux.
     pub backlight_dir: PathBuf,
+    /// `/sys/class/input` on Linux: which input devices have a power key.
+    pub input_class_dir: PathBuf,
+    /// `/dev/input` on Linux.
+    pub input_dir: PathBuf,
     /// `/sys/class/power_supply` on Linux.
     pub power_supply_dir: PathBuf,
     /// The kernel user's `XDG_RUNTIME_DIR`, where PipeWire's socket lives.
@@ -187,6 +191,8 @@ impl DeviceEnvironment {
             system_bus: BusAddress::Default,
             session_bus: BusAddress::Default,
             backlight_dir: PathBuf::from("/sys/class/backlight"),
+            input_class_dir: PathBuf::from("/sys/class/input"),
+            input_dir: PathBuf::from("/dev/input"),
             power_supply_dir: PathBuf::from("/sys/class/power_supply"),
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
             tool_path: std::env::var_os("PATH"),
@@ -215,6 +221,8 @@ impl DeviceEnvironment {
             system_bus: absent("no-system-bus"),
             session_bus: absent("no-session-bus"),
             backlight_dir: dir.join("no-backlight"),
+            input_class_dir: dir.join("no-input-class"),
+            input_dir: dir.join("no-input"),
             power_supply_dir: dir.join("no-power-supply"),
             runtime_dir: None,
             tool_path: None,
@@ -735,6 +743,10 @@ impl DeviceServices {
 
     pub(crate) fn is_locked(&self) -> bool {
         self.lock.is_locked()
+    }
+
+    pub(crate) fn locked_message(&self) -> &'static str {
+        self.lock.locked_message()
     }
 
     pub(crate) fn locked_since_ms(&self) -> Option<u64> {

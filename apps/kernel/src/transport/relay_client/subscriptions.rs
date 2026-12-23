@@ -233,7 +233,7 @@ pub(super) async fn handle_relay_subscribe_with_locality(
                 encrypted_response: None,
                 error: Some(relay_error(
                     "device_locked",
-                    "This device is locked. Enter your PIN to unlock.",
+                    router.runtime_state().device_services().locked_message(),
                     false,
                 )),
             },

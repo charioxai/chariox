@@ -279,6 +279,7 @@ mod linux_dbus {
     }
 
     struct MockLoginSession {
+        session_type: Arc<std::sync::Mutex<&'static str>>,
         locked_hint: Arc<AtomicBool>,
         lock_calls: Arc<AtomicU32>,
     }
@@ -293,6 +294,11 @@ mod linux_dbus {
         #[zbus(property)]
         fn class(&self) -> String {
             "user".into()
+        }
+
+        #[zbus(property, name = "Type")]
+        fn session_type(&self) -> String {
+            (*self.session_type.lock().unwrap()).into()
         }
 
         #[zbus(property)]
@@ -349,6 +355,7 @@ mod linux_dbus {
             .at(
                 "/org/freedesktop/login1/session/_3121",
                 MockLoginSession {
+                    session_type: Arc::new(std::sync::Mutex::new("wayland")),
                     locked_hint: Arc::clone(&locked_hint),
                     lock_calls: Arc::clone(&login_lock_calls),
                 },
@@ -462,6 +469,329 @@ mod linux_dbus {
         assert!(lock.shell_locked);
         assert_eq!(screensaver_lock_calls.load(Ordering::SeqCst), 1);
     }
+
+    const SESSION: &str = "/org/freedesktop/login1/session/_3121";
+
+    /// A whole kernel on a machine with a power button and a login on its first seat.
+    struct Machine {
+        harness: LockRouterHarness,
+        logind: zbus::Connection,
+        session_type: Arc<std::sync::Mutex<&'static str>>,
+        power_button: std::fs::File,
+        root: std::path::PathBuf,
+        events: tokio::task::JoinHandle<()>,
+        _bus: PrivateBus,
+        _temp: TestTempDir,
+    }
+
+    impl Machine {
+        /// `prepare` puts what the machine has in its directory before the kernel starts.
+        async fn start(session_type: &'static str, prepare: impl FnOnce(&std::path::Path)) -> Self {
+            use std::os::unix::ffi::OsStrExt as _;
+            let temp = TestTempDir::new("device-lock-machine");
+            let root = temp.path().to_path_buf();
+            let bus = PrivateBus::start(&root, "system");
+
+            let button = root.join("input-class/event3/device");
+            std::fs::create_dir_all(button.join("capabilities")).unwrap();
+            std::fs::write(button.join("name"), "Power Button\n").unwrap();
+            std::fs::write(
+                button.join("capabilities/key"),
+                format!("{:x} 0\n", 1u64 << (116 - 64)),
+            )
+            .unwrap();
+            std::fs::create_dir_all(root.join("input")).unwrap();
+            std::fs::create_dir_all(root.join("runtime")).unwrap();
+            let device = root.join("input/event3");
+            let name = std::ffi::CString::new(device.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `name` is a valid C string for the whole call.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            // Open both ways, so that opening does not wait and the kernel never reads an end.
+            let power_button = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&device)
+                .unwrap();
+
+            let session_type = Arc::new(std::sync::Mutex::new(session_type));
+            let logind = bus.serve("org.freedesktop.login1").await;
+            let uid = unsafe { libc::geteuid() };
+            let server = logind.object_server();
+            server
+                .at("/org/freedesktop/login1", MockLoginManager { uid })
+                .await
+                .unwrap();
+            server
+                .at(
+                    SESSION,
+                    MockLoginSession {
+                        session_type: Arc::clone(&session_type),
+                        locked_hint: Arc::default(),
+                        lock_calls: Arc::default(),
+                    },
+                )
+                .await
+                .unwrap();
+
+            prepare(&root);
+            let harness = LockRouterHarness::on(DeviceEnvironment {
+                system_bus: BusAddress::At(bus.address.clone()),
+                backlight_dir: root.join("backlight"),
+                input_class_dir: root.join("input-class"),
+                input_dir: root.join("input"),
+                runtime_dir: Some(root.join("runtime")),
+                ..DeviceEnvironment::without_buses(&root)
+            });
+            let state = harness.router.runtime_state();
+            let events = tokio::spawn(async move { state.run_device_events().await });
+            Self {
+                harness,
+                logind,
+                session_type,
+                power_button,
+                root,
+                events,
+                _bus: bus,
+                _temp: temp,
+            }
+        }
+
+        fn is_locked(&self) -> bool {
+            self.harness
+                .router
+                .runtime_state()
+                .device_services()
+                .is_locked()
+        }
+
+        fn saved_lock(&self) -> bool {
+            let saved = std::fs::read(self.root.join("device-lock.json")).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+            saved["chariox_locked"].as_bool().unwrap()
+        }
+
+        /// A request of the machine itself, as its own command line sends it.
+        async fn own_request(&self) -> Result<LocalDaemonResponse, DaemonError> {
+            self.request(LocalDaemonRequest::ListSessions(ListSessionsRequest))
+                .await
+        }
+
+        async fn request(
+            &self,
+            request: LocalDaemonRequest,
+        ) -> Result<LocalDaemonResponse, DaemonError> {
+            let caller = self
+                .harness
+                .router
+                .local_terminal_caller(KernelCommandSource::LocalCli, "machine-itself")
+                .await;
+            self.harness
+                .dispatch(KernelCommandSource::LocalCli, caller, true, request)
+                .await
+        }
+
+        async fn lock_command(&self, command: LockCommand) {
+            self.request(LocalDaemonRequest::Device(DeviceRequest {
+                command: DeviceCommand::Lock(command),
+            }))
+            .await
+            .unwrap();
+        }
+
+        async fn unlock(&self) {
+            let pin = DevicePin::new("");
+            self.lock_command(LockCommand::Unlock { pin }).await;
+            assert!(!self.is_locked());
+        }
+
+        async fn lock_with_pin(&self) {
+            self.lock_command(LockCommand::SetPin {
+                current_pin: None,
+                new_pin: DevicePin::new("2580"),
+            })
+            .await;
+            self.lock_command(LockCommand::Lock).await;
+        }
+
+        fn press_power(&self) {
+            use std::io::Write as _;
+            for value in [1i32, 0] {
+                let mut event = vec![0u8; std::mem::size_of::<libc::timeval>()];
+                event.extend(1u16.to_ne_bytes());
+                event.extend(116u16.to_ne_bytes());
+                event.extend(value.to_ne_bytes());
+                (&self.power_button).write_all(&event).unwrap();
+            }
+        }
+
+        async fn go_to_sleep(&self) {
+            self.logind
+                .emit_signal(
+                    None::<&str>,
+                    "/org/freedesktop/login1",
+                    "org.freedesktop.login1.Manager",
+                    "PrepareForSleep",
+                    &true,
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn trigger(&self, by: &str) {
+            match by {
+                "power button" => self.press_power(),
+                _ => self.go_to_sleep().await,
+            }
+        }
+
+        /// Triggers until the machine locks: the kernel may still be starting to listen.
+        async fn assert_locks(&self, what: &str, by: &str) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !self.is_locked() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{what}: not locked by {by}"
+                );
+                self.trigger(by).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            self.events.abort();
+        }
+    }
+
+    fn give_panel(root: &std::path::Path) {
+        let panel = root.join("backlight/ae94000.dsi.0");
+        std::fs::create_dir_all(&panel).unwrap();
+        std::fs::write(panel.join("max_brightness"), "1023\n").unwrap();
+        std::fs::write(panel.join("brightness"), "120\n").unwrap();
+        std::fs::write(panel.join("bl_power"), "0\n").unwrap();
+    }
+
+    fn give_kiosk(root: &std::path::Path) {
+        std::fs::write(
+            root.join("runtime/chariox-kiosk-screen.json"),
+            serde_json::json!({
+                "screen_blanked": false, "pid": std::process::id(), "in_use": true, "uses": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn save_lock(root: &std::path::Path) {
+        std::fs::write(
+            root.join("device-lock.json"),
+            r#"{"chariox_locked":true,"screen_thumbprints":[]}"#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row_1702_a_machine_without_a_screen_is_not_locked_by_its_power_button_or_sleep() {
+        let server = Machine::start("tty", |_| {}).await;
+        for by in ["power button", "sleep"] {
+            for _ in 0..15 {
+                server.trigger(by).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(!server.is_locked(), "a server was locked by {by}");
+            }
+        }
+        server.own_request().await.unwrap();
+
+        // The same machine once a person logs in to a desktop on it.
+        *server.session_type.lock().unwrap() = "wayland";
+        properties_changed(
+            &server.logind,
+            SESSION,
+            "org.freedesktop.login1.Session",
+            vec![("Type", Value::from("wayland"))],
+        )
+        .await;
+        for by in ["power button", "sleep"] {
+            server.assert_locks("a desktop login", by).await;
+            assert_eq!(
+                err_code(&server.own_request().await.unwrap_err()),
+                "device_locked"
+            );
+            server.unlock().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row_1702_a_panel_or_a_kiosk_session_still_locks_by_power_button_and_sleep() {
+        for (what, give) in [
+            ("a panel", give_panel as fn(&std::path::Path)),
+            ("a kiosk session", give_kiosk),
+        ] {
+            let phone = Machine::start("tty", give).await;
+            for by in ["power button", "sleep"] {
+                phone.assert_locks(what, by).await;
+                phone.unlock().await;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row_1702_a_saved_lock_nobody_can_open_is_released_at_the_start() {
+        let server = Machine::start("tty", save_lock).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while server.is_locked() || server.saved_lock() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the server stayed locked"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        server.own_request().await.unwrap();
+        drop(server);
+
+        let phone = Machine::start("tty", |root| {
+            give_panel(root);
+            save_lock(root);
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(phone.is_locked() && phone.saved_lock(), "a phone's lock");
+        phone.unlock().await;
+        phone.lock_with_pin().await;
+        let locked = std::fs::read(phone.root.join("device-lock.json")).unwrap();
+        drop(phone);
+
+        // A PIN opens the lock from anywhere, so taking the screen away must not open it.
+        let server = Machine::start("tty", |root| {
+            std::fs::write(root.join("device-lock.json"), locked).unwrap();
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(server.is_locked() && server.saved_lock(), "a PIN's lock");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row_1704_the_refusal_names_the_pin_only_when_one_is_set() {
+        let phone = Machine::start("tty", give_panel).await;
+        let refusal = || async {
+            match phone.own_request().await.unwrap_err() {
+                DaemonError::MachineRequest { code, message } if code == "device_locked" => message,
+                other => panic!("{other:?}"),
+            }
+        };
+        phone.lock_command(LockCommand::Lock).await;
+        assert_eq!(
+            refusal().await,
+            "This device is locked. Swipe up on its screen to unlock."
+        );
+        phone.unlock().await;
+        phone.lock_with_pin().await;
+        assert_eq!(
+            refusal().await,
+            "This device is locked. Enter your PIN to unlock."
+        );
+    }
 }
 
 struct LockRouterHarness {
@@ -473,11 +803,23 @@ struct LockRouterHarness {
 
 impl LockRouterHarness {
     fn new() -> Self {
+        Self::build(None)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn on(machine: DeviceEnvironment) -> Self {
+        Self::build(Some(DeviceServices::new(machine)))
+    }
+
+    fn build(device: Option<DeviceServices>) -> Self {
         let env_guard = crate::env_lock::lock();
         let temp = TestTempDir::new("device-lock-router");
         let previous_home = std::env::var_os("CHARIOX_HOME");
         std::env::set_var("CHARIOX_HOME", temp.path().join("home"));
-        let app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+        let mut app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+        if let Some(device) = device {
+            app.device = Arc::new(device);
+        }
         let router = Arc::new(CommandRouter::with_interactive_capacity(
             Arc::new(Mutex::new(app)),
             8,
@@ -1005,6 +1347,7 @@ async fn power_key_short_press_tracking_and_kiosk_screen_state_file() {
         Some(&runtime_dir)
     ));
 
+    controller.set_own_screen(Some(true)).await;
     // Without PIN, power/sleep lock still locks immediately (swipe-to-unlock), notifies
     // subscribers, is idempotent while locked, and unlocks on empty PIN.
     let mut lock_rx = controller.subscribe_lock_changes();

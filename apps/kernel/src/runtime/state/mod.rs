@@ -1541,7 +1541,7 @@ impl KernelRuntimeState {
                 // Conversations talk on the same live voice engine as calls.
                 voice_conversations: crate::voice::conversation::VoiceConversations::new(
                     Arc::clone(calls.live_voice_sessions()),
-                    device.subscribe_lock_changes(),
+                    Arc::clone(&device),
                 ),
                 device,
                 calls,

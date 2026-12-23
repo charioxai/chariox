@@ -116,6 +116,10 @@ impl DeviceServices {
         self.lock.is_locked()
     }
 
+    pub(crate) fn locked_message(&self) -> &'static str {
+        self.lock.locked_message()
+    }
+
     pub(crate) fn locked_since_ms(&self) -> Option<u64> {
         self.lock.locked_since_ms()
     }

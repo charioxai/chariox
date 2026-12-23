@@ -335,6 +335,13 @@ async fn device_changed(following: &mut BTreeMap<FeedResource, PanelWatch>) -> F
 }
 
 impl Feed {
+    fn locked_message(&self) -> &'static str {
+        self.router
+            .runtime_state()
+            .device_services()
+            .locked_message()
+    }
+
     fn is_locked_screen(&self) -> bool {
         self.caller.as_ref().is_some_and(|caller| {
             self.router
@@ -789,7 +796,7 @@ impl Feed {
                     if self.is_locked_screen() {
                         return Err(DaemonError::MachineRequest {
                             code: "device_locked".into(),
-                            message: "This device is locked. Enter your PIN to unlock.".into(),
+                            message: self.locked_message().into(),
                         });
                     }
                     Ok(serde_json::json!({
@@ -1162,7 +1169,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                         refused.push(refusal(
                             watch,
                             "device_locked".into(),
-                            "This device is locked. Enter your PIN to unlock.".into(),
+                            feed.locked_message().into(),
                         ));
                     } else {
                         match files::start(Arc::clone(&feed.router), feed.source.clone(), update.caller.clone(), &watch, file_events.clone()).await {
@@ -1176,7 +1183,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                     refused.extend(call_audio_watches.into_iter().map(|watch| refusal(watch, "call_audio_watch_limit".into(), "watch one call_audio stream per client".into())));
                 } else if feed.router.is_device_screen_locked(&update.caller, update.same_computer) {
                     call_audio_watch = None;
-                    refused.extend(call_audio_watches.into_iter().map(|watch| refusal(watch, "device_locked".into(), "This device is locked. Enter your PIN to unlock.".into())));
+                    refused.extend(call_audio_watches.into_iter().map(|watch| refusal(watch, "device_locked".into(), feed.locked_message().into())));
                 } else if let Some(watch) = call_audio_watches.into_iter().next() {
                     let keep_existing = call_audio_watch
                         .as_ref()
@@ -1193,7 +1200,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 }
                 if feed.router.is_device_screen_locked(&update.caller, update.same_computer) {
                     voice_conversation_watch = None;
-                    refused.extend(voice_conversation_watches.into_iter().map(|watch| refusal(watch, "device_locked".into(), "This device is locked. Enter your PIN to unlock.".into())));
+                    refused.extend(voice_conversation_watches.into_iter().map(|watch| refusal(watch, "device_locked".into(), feed.locked_message().into())));
                 } else if voice_conversation_watches.len() > 1 {
                     voice_conversation_watch = None;
                     refused.extend(voice_conversation_watches.into_iter().map(|watch| refusal(watch, "voice_conversation_watch_limit".into(), "watch one voice conversation per client".into())));
@@ -1217,7 +1224,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                     refused.extend(browser_audio_watches.into_iter().map(|watch| refusal(watch, "browser_audio_watch_limit".into(), "watch one browser_audio stream per client".into())));
                 } else if feed.router.is_device_screen_locked(&update.caller, update.same_computer) {
                     browser_audio_watch = None;
-                    refused.extend(browser_audio_watches.into_iter().map(|watch| refusal(watch, "device_locked".into(), "This device is locked. Enter your PIN to unlock.".into())));
+                    refused.extend(browser_audio_watches.into_iter().map(|watch| refusal(watch, "device_locked".into(), feed.locked_message().into())));
                 } else if let Some(watch) = browser_audio_watches.into_iter().next() {
                     let keep_existing = browser_audio_watch
                         .as_ref()

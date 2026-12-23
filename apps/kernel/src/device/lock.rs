@@ -59,6 +59,9 @@ struct LockRuntime {
     screen_use: ScreenUse,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     call_active: bool,
+    /// Whether the machine has a panel, a device pack's screen or a desktop login. `None` until the kernel has looked.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    own_screen: Option<bool>,
     failed_attempts: u32,
     locked_until_ms: Option<u64>,
     locked_since_ms: Option<u64>,
@@ -73,6 +76,12 @@ impl LockRuntime {
         !self.call_active
             && (self.screen_blanked
                 || matches!(self.screen_use, ScreenUse::Idle { .. } | ScreenUse::Unknown))
+    }
+
+    /// Whether this machine has a screen on which a person can open the lock again. A server has none, and a lock
+    /// there would only refuse the machine's own requests.
+    fn has_screen(&self) -> bool {
+        self.own_screen == Some(true) || self.screen_use != ScreenUse::NoKiosk
     }
 }
 
@@ -102,6 +111,8 @@ impl LockController {
                 screen_use: ScreenUse::default(),
                 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
                 call_active: false,
+                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                own_screen: None,
                 failed_attempts: 0,
                 locked_until_ms: None,
                 locked_since_ms: initially_locked.then(crate::session::unix_epoch_ms),
@@ -147,6 +158,15 @@ impl LockController {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn is_pin_configured(&self) -> bool {
         self.lock_runtime().persisted.pin_configured()
+    }
+
+    /// What a refused request of the locked screen says.
+    pub(crate) fn locked_message(&self) -> &'static str {
+        if self.lock_runtime().persisted.pin_configured() {
+            "This device is locked. Enter your PIN to unlock."
+        } else {
+            "This device is locked. Swipe up on its screen to unlock."
+        }
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -247,6 +267,34 @@ impl LockController {
         };
     }
 
+    /// Takes in whether the machine has a screen; `None` when logind could not say, which keeps the last answer.
+    /// A lock saved on a machine that turns out to have no screen is released at the first look, as nobody could
+    /// swipe it open there. One with a PIN stays: the PIN opens it from anywhere. Returns whether it released a lock.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) async fn set_own_screen(&self, seen: Option<bool>) -> bool {
+        let to_save = {
+            let mut guard = self.lock_runtime();
+            let first_look = guard.own_screen.is_none();
+            guard.own_screen = Some(seen.or(guard.own_screen).unwrap_or(false));
+            if !first_look
+                || guard.has_screen()
+                || guard.persisted.pin_configured()
+                || !guard.persisted.chariox_locked
+            {
+                return false;
+            }
+            guard.persisted.chariox_locked = false;
+            if !guard.shell_locked {
+                guard.locked_since_ms = None;
+            }
+            guard.persisted.clone()
+        };
+        let path = self.0.state_path.clone();
+        let _ = tokio::task::spawn_blocking(move || save_persisted(&path, &to_save)).await;
+        self.notify_state_change();
+        true
+    }
+
     /// An open phone call keeps the device from locking itself, however long it takes.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn set_call_active(&self, active: bool) {
@@ -280,12 +328,12 @@ impl LockController {
 
     /// Engages Chariox's screen lock immediately on a hardware power-button short press or logind
     /// `PrepareForSleep(true)` transition, whether or not a PIN is configured. No-op when already
-    /// locked.
+    /// locked, and on a machine without a screen.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) async fn lock_from_power_or_sleep(&self) -> bool {
         let to_save = {
             let mut guard = self.lock_runtime();
-            if guard.persisted.chariox_locked {
+            if guard.persisted.chariox_locked || !guard.has_screen() {
                 return false;
             }
             guard.persisted.chariox_locked = true;
@@ -751,7 +799,10 @@ pub(super) mod linux {
     pub(super) static LOGIND_WATCHED: [signals::Watched; 1] = [signals::Watched {
         service: (LOGIND, "logind"),
         objects: signals::Place::Under("/org/freedesktop/login1"),
-        properties: &[("org.freedesktop.login1.Session", &["LockedHint", "Active"])],
+        properties: &[(
+            "org.freedesktop.login1.Session",
+            &["LockedHint", "Active", "Type"],
+        )],
         levels: &[],
         signals: &[
             ("org.freedesktop.login1.Session", "Lock"),
@@ -795,6 +846,8 @@ pub(super) mod linux {
         fn active(&self) -> zbus::Result<bool>;
         #[zbus(property)]
         fn class(&self) -> zbus::Result<String>;
+        #[zbus(property, name = "Type")]
+        fn session_type(&self) -> zbus::Result<String>;
         #[zbus(property)]
         fn locked_hint(&self) -> zbus::Result<bool>;
         fn lock(&self) -> zbus::Result<()>;
@@ -848,6 +901,43 @@ pub(super) mod linux {
             }
         }
         own_fallback.or(seat_active)
+    }
+
+    /// Whether a person is logged in to a desktop on a seat of this machine; a text login has no lock screen.
+    /// `None` when logind cannot say.
+    async fn has_desktop_login(system: &Connection) -> Option<bool> {
+        let manager = uncached(LoginManagerProxy::builder(system)).await.ok()?;
+        for (_, _, _, seat, path) in manager.list_sessions().await.ok()? {
+            if seat.is_empty() {
+                continue;
+            }
+            let Ok(builder) = LoginSessionProxy::builder(system).path(path) else {
+                continue;
+            };
+            let Ok(session) = uncached(builder).await else {
+                continue;
+            };
+            let session_type = session.session_type().await.unwrap_or_default();
+            if matches!(session_type.as_str(), "x11" | "wayland" | "mir")
+                && session.class().await.is_ok_and(|class| class == "user")
+            {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// Whether this machine has a screen besides a kiosk session's: `None` when that cannot be told.
+    async fn has_own_screen(
+        system: Option<&Connection>,
+        environment: &DeviceEnvironment,
+    ) -> Option<bool> {
+        if environment.screen_state().events().is_some()
+            || display::Panel::find(&environment.backlight_dir).is_some()
+        {
+            return Some(true);
+        }
+        has_desktop_login(system?).await
     }
 
     /// The kiosk session's screen state file (the generic [`crate::device_interface::Lock`] implementation).
@@ -1039,10 +1129,6 @@ pub(super) mod linux {
         paths
     }
 
-    fn discover_power_key_devices() -> Vec<std::path::PathBuf> {
-        discover_power_key_devices_in(Path::new("/sys/class/input"), Path::new("/dev/input"))
-    }
-
     async fn watch_power_key_device(
         path: std::path::PathBuf,
         controller: LockController,
@@ -1132,6 +1218,7 @@ pub(super) mod linux {
     }
 
     async fn watch_power_key(
+        environment: &DeviceEnvironment,
         controller: &LockController,
         tell: Tell,
         mut retry_rx: tokio::sync::watch::Receiver<u64>,
@@ -1140,9 +1227,13 @@ pub(super) mod linux {
         const MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
         let mut retry_delay = INITIAL_RETRY;
         let devices = loop {
-            let found = tokio::task::spawn_blocking(discover_power_key_devices)
-                .await
-                .unwrap_or_default();
+            let classes = environment.input_class_dir.clone();
+            let devices = environment.input_dir.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                discover_power_key_devices_in(&classes, &devices)
+            })
+            .await
+            .unwrap_or_default();
             if !found.is_empty() {
                 break found;
             }
@@ -1340,7 +1431,7 @@ pub(super) mod linux {
             )
             .await;
         };
-        let power_key_watch = watch_power_key(controller, power_tell, power_retry_rx);
+        let power_key_watch = watch_power_key(environment, controller, power_tell, power_retry_rx);
         let sleep_watch = watch_prepare_for_sleep(environment, buses, controller, sleep_tell);
 
         let react = async move {
@@ -1423,6 +1514,14 @@ pub(super) mod linux {
                         ScreenUse::InUse { .. } if kiosk_in_use.is_none() => ScreenUse::Unknown,
                         known => known,
                     });
+                    let own_screen = has_own_screen(system.as_ref(), environment).await;
+                    if controller.set_own_screen(own_screen).await {
+                        log_info(
+                            "saved device lock released: this machine has no screen to open it on",
+                            serde_json::json!({}),
+                        );
+                        tell.changed();
+                    }
                 }
                 auto_lock_deadline = super::reconcile_auto_lock_deadline(
                     unused_since.follow(controller),
