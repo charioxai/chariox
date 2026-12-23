@@ -33,18 +33,26 @@ impl KernelRuntimeState {
             conversation.agent_id.clone(),
             call_id.to_string(),
         );
+        // An agent that places a call does it in a turn it already has, which can end before the first look.
+        let turn_started = self.call_agent_has_a_turn(&session_id, &agent_id);
         tokio::spawn(async move {
             state
-                .watch_call_agent_turns(&session_id, &agent_id, &call_id)
+                .watch_call_agent_turns(&session_id, &agent_id, &call_id, turn_started)
                 .await;
         });
     }
 
-    async fn watch_call_agent_turns(&self, session_id: &str, agent_id: &str, call_id: &str) {
+    async fn watch_call_agent_turns(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        call_id: &str,
+        mut turn_started: bool,
+    ) {
         // Waiting on a tool or on nothing is not waiting on the provider: the clock starts again when that ends.
         let mut not_waiting_at_ms = crate::session::unix_epoch_ms();
-        // Row 1981: the agent's turn for this call started, and how often in a row the caller waited without one.
-        let (mut turn_started, mut left_waiting) = (false, 0u8);
+        // Row 1981: how often in a row the caller waited while the agent, whose turn had started, had none.
+        let mut left_waiting = 0u8;
         loop {
             tokio::time::sleep(CHECK_EVERY).await;
             if self.owned.calls.open_call(call_id).is_none() {
