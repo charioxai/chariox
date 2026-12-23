@@ -319,7 +319,7 @@ fn a_workflow_turn_that_starts_and_a_skill_delivery_do_not_wait_for_each_other()
             )
             .unwrap();
         drop(sessions);
-        app.prompt_owner_submit_prepared_prompt(
+        let submitted = app.prompt_owner_submit_prepared_prompt(
             session_id,
             crate::session::PromptQueueItem::new(
                 "queued-workflow-turn",
@@ -330,8 +330,11 @@ fn a_workflow_turn_that_starts_and_a_skill_delivery_do_not_wait_for_each_other()
             )
             .with_workflow_context(workflow_run.id(), &node_run_id),
             true,
-        )
-        .unwrap();
+        );
+        let Ok(crate::session::PromptSubmissionOutcome::Queued { prompt: queued }) = submitted
+        else {
+            panic!("the workflow turn waits in the queue");
+        };
         drop(app);
         let _cleanup = InertPtyCleanup {
             app: agent.app.clone(),
@@ -358,7 +361,7 @@ fn a_workflow_turn_that_starts_and_a_skill_delivery_do_not_wait_for_each_other()
             .advance_next_queued_prompt_dispatch(session_id, agent_id, &agent.run_id)
             .unwrap()
             .expect("the workflow turn starts");
-        assert_eq!(started.prompt_id, "queued-workflow-turn");
+        assert_eq!(started.prompt_id, queued.id());
         assert_eq!(
             deliveries.recv().unwrap().recv_timeout(LIMIT),
             Ok(true),
