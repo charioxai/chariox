@@ -4,9 +4,11 @@
 // Its controls reuse the window's existing ChoiceRow and the Work editor's key field.
 import { lazy, memo, Suspense, useEffect, useRef, useState, type FormEvent, type RefObject } from "react"
 import {
+  DictationServiceError,
   type ClientStorage,
   type DictationProvider,
   type DictationRecorder,
+  type DictationServiceFailure,
   type DictationStatus,
   type KernelDictation,
   type KernelId,
@@ -24,6 +26,7 @@ import {
 } from "@chariox/terminal-domain/voice"
 
 import { ActionControl } from "./action-control.js"
+import { BetterDictationModel } from "./better-dictation-model.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { ChoiceRow } from "./choice-row.js"
 import { Icon } from "./icon.js"
@@ -220,13 +223,19 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
       revertedTo: languageLabelOf(statusRef.current?.languages ?? ["en"], Boolean(statusRef.current?.autoDetect)),
     }),
   })
-  const perform = async (work: () => Promise<DictationStatus>, failureMessage: string) => {
-    if (busy) return
+  /** Resolves with true when it failed with `asks`: that is a question to the person and not a failure. */
+  const perform = async (work: () => Promise<DictationStatus>, failureMessage: string, asks?: DictationServiceFailure): Promise<boolean> => {
+    if (busy) return false
     pause()
     setBusy(true)
     try { const next = await work(); if (alive.current) { setStatus(next); setReplace(false) } }
-    catch (error) { reportUiError("dictation.setup", error); notifyFailure?.(formatRollbackReason(failureMessage, error, { machineName: kernel.name })) }
+    catch (error) {
+      if (asks && error instanceof DictationServiceError && error.failure === asks) return true
+      reportUiError("dictation.setup", error)
+      notifyFailure?.(formatRollbackReason(failureMessage, error, { machineName: kernel.name }))
+    }
     finally { if (alive.current) { setBusy(false); refresh() } }
+    return false
   }
   useEffect(() => {
     const host = root.current
@@ -236,7 +245,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
       if (envelope.command.kind !== "dictation" || envelope.command.kernelId !== kernelId) return
       envelope.handled = true
       const cmd = envelope.command
-      envelope.pending = perform(() => cmd.action === "download_model" ? dictation.downloadModel(kernelId) : dictation.setService(kernelId, cmd.service ?? null), "Couldn’t update dictation settings")
+      envelope.pending = perform(() => cmd.action === "download_model" ? dictation.downloadModel(kernelId) : dictation.setService(kernelId, cmd.service ?? null), "Couldn’t update dictation settings").then(() => {})
       envelope.detail = { kernel: kernelId, ...(cmd.action === "set_service" ? { service: cmd.service ?? "none" } : { downloading: true }) }
     }
     host.addEventListener(SETTINGS_COMMAND_EVENT, listener)
@@ -281,6 +290,9 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
       {activeStatus.model.state === "ready" ? <div className="status-row" role="status"><Icon name="mic" /><span>Speech model downloaded ({formatSize(activeStatus.modelSizeBytes)})</span></div>
         : activeStatus.model.state === "downloading" ? <div className="status-row" role="status"><Icon name="mic" /><span>Downloading ({formatSize(activeStatus.modelSizeBytes)}) — {Math.min(100, Math.floor(activeStatus.model.receivedBytes * 100 / Math.max(1, activeStatus.model.totalBytes)))}%</span></div>
           : <ActionControl action="dictation.configure"><button type="button" className="nav-row nav-row-primary" data-action="download-dictation-model" disabled={busy} onClick={() => { void perform(() => dictation.downloadModel(kernelId), "Couldn’t download speech model") }}><Icon name="mic" /><span>Download ({formatSize(activeStatus.modelSizeBytes)})</span></button></ActionControl>}
+      {activeStatus.better ? <BetterDictationModel better={activeStatus.better} busy={busy}
+        download={mobileData => perform(() => dictation.downloadBetterModel(kernelId, mobileData), "Couldn’t download the better speech model", "mobileData")}
+        use={on => { void perform(() => dictation.useBetterModel(kernelId, on), "Couldn’t change the speech model") }} /> : null}
     </> : null}
     {activeStatus?.configured && activeStatus.service !== "local" && !predictedService ? activeStatus.keyState === "locked" ? <ActionControl action="dictation.configure"><button type="button" className="inner-list-row nav-row nav-row-primary" data-action="unlock-vault" onClick={askUnlock}><Icon name="vault" /><span>Vault locked</span></button></ActionControl>
       : activeStatus.keyState === "saved" && !replace ? <ActionControl action="dictation.configure"><button type="button" className="inner-list-row nav-row nav-row-primary" data-action="replace-dictation-key" onClick={() => setReplace(true)}>

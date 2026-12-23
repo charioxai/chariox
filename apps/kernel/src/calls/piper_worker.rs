@@ -278,7 +278,7 @@ impl Default for PersistentPiperEngine {
     fn default() -> Self {
         Self {
             worker: Mutex::default(),
-            library: crate::dictation::phone_runtime(),
+            library: crate::dictation::given_runtime(),
             cores: SpeechCores::default(),
         }
     }

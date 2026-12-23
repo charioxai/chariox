@@ -55,6 +55,26 @@ pub(super) fn install(archive: &Path, model: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Unpacks the checked packages beside `library`, tries them, and only then gives them that name.
+pub(super) fn install_library(wheels: &[PathBuf], library: &Path) -> Result<(), String> {
+    let new = library.with_file_name("speech-library.new");
+    let mut unpack = command("library");
+    unpack.arg(&new).args(wheels);
+    let mut check = command("check");
+    check
+        .arg(&new)
+        .env("LD_LIBRARY_PATH", new.join("sherpa_onnx/lib"));
+    for step in [&mut unpack, &mut check] {
+        let done = step
+            .output_with_deadline(Duration::from_secs(300))
+            .is_ok_and(|output| output.status.success());
+        if !done {
+            return Err("The speech library does not work on this phone. The small speech model stays in use.".into());
+        }
+    }
+    std::fs::rename(&new, library).map_err(|e| format!("Cannot install the speech library: {e}"))
+}
+
 pub(super) struct Parakeet {
     runtime: PathBuf,
     cores: SpeechCores,

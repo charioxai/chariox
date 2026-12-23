@@ -31,6 +31,28 @@ def install(archive, directory):
         staging.rename(directory)
 
 
+def library(directory, *wheels):
+    import shutil
+    import zipfile
+
+    # Left by an installation that was interrupted.
+    shutil.rmtree(directory, ignore_errors=True)
+    for wheel in wheels:
+        with zipfile.ZipFile(wheel) as package:
+            package.extractall(directory)
+
+
+def check(directory):
+    sys.path.insert(0, str(directory))
+    import numpy
+    import sherpa_onnx
+
+    # Taken from the folder itself and not from anywhere else on the machine.
+    for part in (numpy, sherpa_onnx):
+        Path(part.__file__).relative_to(directory)
+    sherpa_onnx.OfflineRecognizer.from_transducer
+
+
 def serve(directory, runtime, threads):
     sys.path.insert(0, str(runtime))
     import numpy as np
@@ -62,5 +84,5 @@ def serve(directory, runtime, threads):
 
 
 if __name__ == "__main__":
-    signal.alarm(540 if sys.argv[1] == "install" else 120)
-    {"install": install, "serve": serve}[sys.argv[1]](*map(Path, sys.argv[2:]))
+    signal.alarm({"install": 540, "library": 240}.get(sys.argv[1], 120))
+    {"install": install, "library": library, "check": check, "serve": serve}[sys.argv[1]](*map(Path, sys.argv[2:]))

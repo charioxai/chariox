@@ -35,8 +35,8 @@ pub const DISCLOSURE_INCOMING: &str =
 pub const DISCLOSURE_OUTGOING: &str =
     "Hello, this is an automated assistant, calling for the person I work for.";
 /// The services a cascade call uses on the phone itself.
-pub fn local_voice_services() -> [&'static str; 2] {
-    let recognizer = if crate::dictation::phone_runtime().is_some() {
+pub fn local_voice_services(better_model: bool) -> [&'static str; 2] {
+    let recognizer = if better_model {
         "Parakeet (on this phone)"
     } else {
         "whisper (on this phone)"

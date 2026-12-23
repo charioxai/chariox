@@ -16,6 +16,15 @@ pub enum DictationCommand {
     Status,
     /// Starts or resumes the pinned model download after the person agreed.
     DownloadModel,
+    /// Fetches the better model a phone offers (`DictationStatus::better`) after the person agreed; it is used once it is
+    /// complete, and the small one works until then (row 1974, local 1082). Refused with `dictation_mobile_data` while
+    /// this machine is not on Wi-Fi, unless `mobile_data` says that the person agrees to that as well.
+    DownloadBetterModel {
+        #[serde(default)]
+        mobile_data: bool,
+    },
+    /// Changes between the better model and the small one; both stay where they are.
+    UseBetterModel { on: bool },
     /// Selects the speech service for this kernel; secrets use the existing Vault flow.
     SetService { service: DictationProvider },
     /// Stops offering dictation until the person selects a service again.
@@ -68,6 +77,8 @@ impl DictationRequest {
             self.command,
             DictationCommand::Status
                 | DictationCommand::DownloadModel
+                // Not the better model's download: only the person agrees to its size.
+                | DictationCommand::UseBetterModel { .. }
                 | DictationCommand::SetService { .. }
                 | DictationCommand::ClearService
                 | DictationCommand::SetLanguages { .. }
@@ -107,6 +118,24 @@ pub enum DictationKeyState {
     Saved,
 }
 
+/// A speech model that hears better than the small one, with everything it needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DictationBetterModel {
+    pub model_id: String,
+    /// The whole download: the model and the speech library it needs.
+    pub size_bytes: u64,
+    /// Free space it needs before it is fetched.
+    pub free_bytes_needed: u64,
+    /// Memory it holds while it is loaded.
+    pub memory_bytes: u64,
+    pub model: DictationModelState,
+    /// Speech is recognized with this one now.
+    pub in_use: bool,
+    /// The small model is there, so the person can go back to it.
+    pub small_model_ready: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DictationStatus {
@@ -119,6 +148,9 @@ pub struct DictationStatus {
     pub model_id: String,
     pub model_size_bytes: u64,
     pub model: DictationModelState,
+    /// The better model a phone can use in place of the small one; absent where this machine has only one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub better: Option<DictationBetterModel>,
     /// The person's recognition languages; the phone's language until they choose.
     pub languages: Vec<String>,
     /// Any language is recognized; `languages` stays what the person listed.

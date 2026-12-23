@@ -419,10 +419,10 @@ pub use api::{
     LockScreenCardKind, LockState, LockTalk, LockTalkAgent, LockTalkState,
 };
 pub use api::{
-    DictationCommand, DictationContext, DictationKeyState, DictationModelState, DictationProvider,
-    DictationRequest, DictationResult, DictationStatus, VoiceCapabilityProvider, VoiceCommand,
-    VoiceContext, VoiceRequest, VoiceResult, DICTATION_MAX_AUDIO_BYTES, DICTATION_MAX_CHUNK_BYTES,
-    DICTATION_SAMPLE_RATE_HZ,
+    DictationBetterModel, DictationCommand, DictationContext, DictationKeyState,
+    DictationModelState, DictationProvider, DictationRequest, DictationResult, DictationStatus,
+    VoiceCapabilityProvider, VoiceCommand, VoiceContext, VoiceRequest, VoiceResult,
+    DICTATION_MAX_AUDIO_BYTES, DICTATION_MAX_CHUNK_BYTES, DICTATION_SAMPLE_RATE_HZ,
 };
 pub use api::{
     GetKernelResourceTelemetryRequest, KernelResourceTelemetryDisk, KernelResourceTelemetryLogs,

@@ -333,6 +333,7 @@ pub struct DeviceServices {
 type TestContacts = tokio::sync::watch::Receiver<Option<Vec<crate::local::ContactSummary>>>;
 
 /// How long a ringing call waits to learn whether it cut this machine's mobile data.
+const MOBILE_DATA_WAIT: Duration = Duration::from_secs(3);
 const DATA_CUT_WAIT: Duration = Duration::from_millis(150);
 
 /// The system service behind each bus-backed area: its bus name and the name a person knows.
@@ -954,6 +955,18 @@ impl DeviceServices {
     /// for the contacts in a feed, which carries none of them.
     pub(crate) fn contacts_mark(&self) -> String {
         self.panels.mark(Followed::Area(DeviceArea::Contacts))
+    }
+
+    /// Whether a large download would cost mobile data now. `None` where the machine does not say.
+    pub(crate) async fn over_mobile_data(&self) -> Option<bool> {
+        let asked = async {
+            let system = self.system(self.environment.waits.call).await.ok()?;
+            mobile::counts_bytes(&system).await
+        };
+        tokio::time::timeout(MOBILE_DATA_WAIT, asked)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Whether the network has taken away the mobile data this machine reaches the internet over. Asked while a call

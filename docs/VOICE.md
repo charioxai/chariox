@@ -254,7 +254,7 @@ after the endpoint):**
 | Parakeet TDT 0.6B v3 int8 | 3.2% | 5.8% | 2.6 / 3.1 s (0.31 x audio) |
 | Canary-180M-Flash int8 | 7.3% | 4.6% | 3.6 / 4.1 s |
 
-The phone uses [Parakeet](DICTATION.md) for both local dictation and cascade
+Once the person has [fetched it](DICTATION.md#the-better-model-of-a-phone), the phone uses Parakeet for both local dictation and cascade
 recognition. It recognizes its 25 supported languages jointly. It cannot force
 a decoder language or identify the language of a result. The phone checks the
 selected languages for support and leaves the transcript language tag empty.

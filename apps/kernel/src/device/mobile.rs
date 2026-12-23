@@ -451,6 +451,24 @@ pub(super) enum DefaultData {
     WaitingForNetworkDevice,
 }
 
+/// Whether this machine reaches the internet over mobile data, or over another connection that counts every byte, such as
+/// the hotspot of another phone. `None`: NetworkManager does not say.
+pub(super) async fn counts_bytes(bus: &Connection) -> Option<bool> {
+    let manager =
+        OwnedObjectPath::from(ObjectPath::from_static_str_unchecked(NETWORK_MANAGER_PATH));
+    let route = super::properties(bus, NETWORK_MANAGER, &manager, NETWORK_MANAGER)
+        .await
+        .ok()?;
+    let kind = route.get("PrimaryConnectionType")?;
+    let mobile = matches!(kind.downcast_ref::<&str>().ok()?, "gsm" | "cdma");
+    // NetworkManager's own words: 1 is yes, 3 is "probably".
+    let counted = route
+        .get("Metered")
+        .and_then(|metered| metered.downcast_ref::<u32>().ok())
+        .is_some_and(|metered| matches!(metered, 1 | 3));
+    Some(mobile || counted)
+}
+
 /// Whether mobile data is this machine's way to the internet and the network has taken it away, as many networks do
 /// from just before a call rings until it ends. A phone that keeps its data during calls stays attached. `false`
 /// while either service does not say.

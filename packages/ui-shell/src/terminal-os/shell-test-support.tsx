@@ -231,6 +231,8 @@ export class FakeKernel implements KernelLink {
   emptyRoom: { readonly id: string; readonly alias: string } | null = null
   /** Kernel dictation: the model state, what a transcription answers and the audio the kernel received, and a gate that holds transcriptions until it resolves. */
   dictation: { configured: boolean; keyState: "not_required" | "locked" | "missing" | "saved"; service: "local" | "openai" | "elevenlabs"; failure: string | null; partialFailure: string | null; partialTexts: string[]; partialCalls: number; model: "not_downloaded" | "downloading" | "ready" | "failed"; receivedBytes: number; reason: string; text: string; audioBytes: number; transcribeGate: Promise<void> | null; statusGate: Promise<void> | null } = { configured: true, keyState: "missing", service: "local", failure: null, partialFailure: null, partialTexts: [], partialCalls: 0, model: "ready", receivedBytes: 0, reason: "", text: "", audioBytes: 0, transcribeGate: null, statusGate: null }
+  /** The better speech model a phone offers (row 1974); null on a machine with one model. */
+  betterDictation: { state: "not_downloaded" | "downloading" | "ready" | "failed"; inUse: boolean; smallReady: boolean; onWifi: boolean } | null = null
   /** Kernel voice (P1 Speak): model state, spoken audio bytes, chunk size, and gates for testing mute/cancel. */
   voice: { configured: boolean; keyState: "not_required" | "locked" | "missing" | "saved"; service: "local" | "openai" | "elevenlabs"; localSupported: boolean; failure: string | null; model: "not_downloaded" | "downloading" | "ready" | "failed"; receivedBytes: number; modelSizeBytes: number; reason: string; voice: string | null; language: string | null; sampleRateHz: number; spokenText: string; pcm: Uint8Array; chunkSize: number; speakGate: Promise<void> | null; chunkGate: Promise<void> | null; statusGate: Promise<void> | null; nextUtteranceSeq: number } = { configured: false, keyState: "missing", service: "local", localSupported: true, failure: null, model: "not_downloaded", receivedBytes: 0, modelSizeBytes: 90_177_536, reason: "", voice: "en_US-ljspeech-medium", language: "en", sampleRateHz: 22050, spokenText: "Done.", pcm: new Uint8Array([1, 0, 2, 0, 3, 0, 4, 0]), chunkSize: 128 * 1024, speakGate: null, chunkGate: null, statusGate: null, nextUtteranceSeq: 0 }
   voiceCapabilities: readonly { readonly id: string; readonly display_name: string; readonly capabilities: readonly string[]; readonly configured?: boolean }[] = [
@@ -763,11 +765,16 @@ export class FakeKernel implements KernelLink {
     }
   }
   private async answerDictation(command: Record<string, unknown>) {
-    const state = this.dictation
-    const status = () => ({ Dictation: { result: { event: "status", status: { configured: state.configured, key_state: state.service === "local" ? "not_required" : state.keyState, service: state.service, vault_key: state.service === "local" ? null : `dictation-user-${state.service}`, model_id: "whisper-base-q5_1", model_size_bytes: 59_707_625, languages: ["en"], auto_detect: false, languages_chosen: false, model: state.model === "downloading" ? { state: "downloading", received_bytes: state.receivedBytes, total_bytes: 59_707_625 } : state.model === "failed" ? { state: "failed", reason: state.reason } : { state: state.model } } } } })
+    const state = this.dictation, better = this.betterDictation
+    const status = () => ({ Dictation: { result: { event: "status", status: { configured: state.configured, key_state: state.service === "local" ? "not_required" : state.keyState, service: state.service, vault_key: state.service === "local" ? null : `dictation-user-${state.service}`, model_id: "whisper-base-q5_1", model_size_bytes: 59_707_625, languages: ["en"], auto_detect: false, languages_chosen: false, model: state.model === "downloading" ? { state: "downloading", received_bytes: state.receivedBytes, total_bytes: 59_707_625 } : state.model === "failed" ? { state: "failed", reason: state.reason } : { state: state.model }, ...(better ? { better: { model_id: "parakeet-tdt-0.6b-v3-int8", size_bytes: 522_887_288, free_bytes_needed: 2_460_000_000, memory_bytes: 1_140_000_000, in_use: better.inUse, small_model_ready: better.smallReady, model: better.state === "downloading" ? { state: "downloading", received_bytes: 130_721_822, total_bytes: 522_887_288 } : better.state === "failed" ? { state: "failed", reason: "The download stopped for a call. Start it again to go on." } : { state: better.state } } } : {}) } } } })
     switch (command.op) {
       case "set_service": state.configured = true; state.service = command.service as typeof state.service; return status()
       case "clear_service": state.configured = false; state.service = "local"; return status()
+      case "download_better_model":
+        if (!better!.onWifi && command.mobile_data !== true) throw new KernelRefusal("This phone is not on Wi-Fi. (code=dictation_mobile_data)")
+        better!.state = "downloading"
+        return status()
+      case "use_better_model": better!.inUse = command.on === true; return status()
       case "download_model": if (state.model === "not_downloaded" || state.model === "failed") state.model = "downloading"; return status()
       case "append_audio": state.audioBytes += atob(command.pcm_base64 as string).length; return { Dictation: { result: { event: "audio_accepted", upload_id: command.upload_id, received_bytes: state.audioBytes } } }
       case "transcribe_partial": {

@@ -105,7 +105,7 @@ pub struct OwnerVoice {
 impl OwnerVoice {
     /// `state_root` is the kernel's private state. `None` without the phone's speech runtime.
     pub fn for_phone(state_root: &Path) -> Option<Arc<Self>> {
-        let runtime = crate::dictation::phone_runtime()?;
+        let runtime = crate::dictation::phone_runtime(state_root)?;
         Some(Self::with_model(
             state_root,
             Arc::new(LocalModel {

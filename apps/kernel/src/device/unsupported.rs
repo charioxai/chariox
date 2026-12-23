@@ -77,6 +77,10 @@ impl DeviceServices {
         }
     }
 
+    pub(crate) async fn over_mobile_data(&self) -> Option<bool> {
+        None
+    }
+
     pub(crate) async fn mobile_data_cut(&self) -> bool {
         false
     }

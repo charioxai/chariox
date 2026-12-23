@@ -9,9 +9,7 @@ use crate::local::{
     CallTranscriptLine, CallVoiceMode,
 };
 
-use super::agent_call::{
-    local_voice_services, start_voice, AgentConversation, CallVoiceEngine, ConversationEnd,
-};
+use super::agent_call::{start_voice, AgentConversation, CallVoiceEngine, ConversationEnd};
 use super::agent_loop::{CallAgentConfig, CallAudioDebugConfig};
 use super::book::{PlaceOutcome, TrackedCall};
 use super::bridge::CallAudioUse;
@@ -94,13 +92,10 @@ struct VoiceAudit {
 }
 
 impl VoiceAudit {
-    fn cascade(fallback: Option<String>) -> Self {
+    fn cascade(services: Vec<String>, fallback: Option<String>) -> Self {
         Self {
             mode: CallVoiceMode::Cascade,
-            services: local_voice_services()
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            services,
             fallback,
         }
     }
@@ -197,7 +192,10 @@ impl CallService {
     ) -> (CallVoiceEngine, VoiceAudit) {
         let (provider_id, voice) = match plan {
             LiveVoicePick::StepByStep { reason } => {
-                return (CallVoiceEngine::Cascade, VoiceAudit::cascade(reason))
+                return (
+                    CallVoiceEngine::Cascade,
+                    VoiceAudit::cascade(self.local_voice_services(), reason),
+                )
             }
             LiveVoicePick::Live { provider_id, voice } => (provider_id, voice),
         };
@@ -285,7 +283,10 @@ impl CallService {
                 // An outgoing call's agent was briefed for the live voice when it dialed; an incoming call's agent
                 // is briefed after this, for the voice the call really has.
                 conversation.live_voice_failed(&note, direction == CallDirection::Outgoing);
-                (CallVoiceEngine::Cascade, VoiceAudit::cascade(Some(note)))
+                (
+                    CallVoiceEngine::Cascade,
+                    VoiceAudit::cascade(self.local_voice_services(), Some(note)),
+                )
             }
         }
     }
@@ -384,9 +385,10 @@ impl CallService {
 
     /// The live voice failed during the call and the cascade took over: the record says so, with the reason.
     fn live_voice_stopped(&self, call_id: &str, reason: String) {
+        let local = self.local_voice_services();
         if let Some(open) = self.lock().calls.get_mut(call_id) {
             let mut services = open.snapshot.audit.voice_services.clone();
-            services.extend(local_voice_services().iter().map(|s| s.to_string()));
+            services.extend(local);
             VoiceAudit {
                 mode: CallVoiceMode::Cascade,
                 services,
@@ -597,7 +599,8 @@ impl CallService {
                     reason: fallback_reason,
                 } = &plan
                 {
-                    VoiceAudit::cascade(fallback_reason.clone()).apply(s);
+                    VoiceAudit::cascade(self.local_voice_services(), fallback_reason.clone())
+                        .apply(s);
                 }
             });
         let handle = match self

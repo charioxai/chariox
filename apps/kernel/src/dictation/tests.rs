@@ -12,16 +12,28 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::local::DictationModelState;
 
-const OWNER: &str = "user-a";
+pub(super) const OWNER: &str = "user-a";
 const FAILING: &str = "fail";
 const MODEL_BYTES: &[u8] = b"pretend this is a speech model, long enough to resume in the middle";
 
-struct ScriptedEngine {
+pub(super) struct ScriptedEngine {
     heard: Mutex<Vec<(usize, Option<String>)>>,
     choices: Mutex<Vec<crate::dictation::languages::RecognitionLanguages>>,
     text: String,
     fail: bool,
-    released: AtomicUsize,
+    pub(super) released: AtomicUsize,
+}
+
+impl ScriptedEngine {
+    pub(super) fn saying(text: &str) -> Self {
+        Self {
+            heard: Mutex::new(Vec::new()),
+            choices: Mutex::new(Vec::new()),
+            text: text.to_string(),
+            fail: text == FAILING,
+            released: AtomicUsize::new(0),
+        }
+    }
 }
 
 impl SpeechEngine for ScriptedEngine {
@@ -51,13 +63,13 @@ impl SpeechEngine for ScriptedEngine {
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
+pub(super) fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("chariox-dictation-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -75,7 +87,7 @@ fn spec_for(url: String, body: &[u8]) -> ModelSpec {
 }
 
 /// Serves `body`, honouring `Range` only when `ranges` is set. Returns the URL and the Range headers seen.
-fn serve(
+pub(super) fn serve(
     body: &'static [u8],
     ranges: bool,
     requests: usize,
@@ -121,20 +133,14 @@ fn service(
     spec: ModelSpec,
     text: &str,
 ) -> (Arc<DictationService>, Arc<ScriptedEngine>) {
-    let engine = Arc::new(ScriptedEngine {
-        heard: Mutex::new(Vec::new()),
-        choices: Mutex::new(Vec::new()),
-        text: text.to_string(),
-        fail: text == FAILING,
-        released: AtomicUsize::new(0),
-    });
+    let engine = Arc::new(ScriptedEngine::saying(text));
     (
         DictationService::with_parts(dir.to_path_buf(), spec, engine.clone()),
         engine,
     )
 }
 
-async fn settle(service: &Arc<DictationService>) -> DictationStatus {
+pub(super) async fn settle(service: &Arc<DictationService>) -> DictationStatus {
     for _ in 0..200 {
         let status = service.status(OWNER);
         if !matches!(status.model, DictationModelState::Downloading { .. })
@@ -151,7 +157,7 @@ fn pcm_base64(samples: usize) -> String {
     base64::engine::general_purpose::STANDARD.encode(vec![1_u8; samples * 2])
 }
 
-fn code(error: DaemonError) -> String {
+pub(super) fn code(error: DaemonError) -> String {
     match error {
         DaemonError::RelayTransport { code, .. } => code,
         other => panic!("unexpected error {other}"),

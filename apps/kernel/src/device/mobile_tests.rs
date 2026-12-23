@@ -87,6 +87,8 @@ struct World {
     packet_service: u32,
     /// How NetworkManager reaches the internet.
     primary: &'static str,
+    /// NetworkManager's "Metered": 1 yes, 2 no, 3 probably, 4 probably not, 0 not known.
+    metered: u32,
     /// ModemManager does not answer in time.
     modem_busy: bool,
 }
@@ -275,6 +277,11 @@ impl Manager {
     #[zbus(property)]
     fn primary_connection_type(&self) -> String {
         self.0.get().primary.into()
+    }
+
+    #[zbus(property)]
+    fn metered(&self) -> u32 {
+        self.0.get().metered
     }
     #[zbus(property)]
     fn wwan_enabled(&self) -> bool {
@@ -520,6 +527,7 @@ async fn phone(setup: Setup) -> Phone {
         disconnects: 0,
         packet_service: 2,
         primary: "gsm",
+        metered: 0,
         modem_busy: false,
     })));
 
@@ -1204,6 +1212,7 @@ async fn modem_selection_prefers_a_modem_with_a_sim_over_a_stale_sim_missing_mod
         disconnects: 0,
         packet_service: 2,
         primary: "gsm",
+        metered: 0,
         modem_busy: false,
     })));
     phone
@@ -1305,4 +1314,31 @@ async fn row_1568_a_machine_that_does_not_say_or_not_in_time_has_no_data_cut() {
     })
     .await;
     assert!(!no_modem.services.mobile_data_cut().await);
+}
+
+#[tokio::test]
+async fn row_1974_a_large_download_knows_when_it_would_cost_mobile_data() {
+    let phone = phone(Setup::default()).await;
+    // (how it reaches the internet, what NetworkManager says about it, costs mobile data)
+    for (primary, metered, costs) in [
+        ("gsm", 3, true),
+        ("gsm", 0, true),
+        ("802-11-wireless", 4, false),
+        ("802-11-wireless", 0, false),
+        ("802-11-wireless", 1, true), // the person marked it
+        ("802-11-wireless", 3, true), // the hotspot of another phone
+        ("wireguard", 3, true),       // a tunnel over one of these
+        ("802-3-ethernet", 4, false),
+    ] {
+        {
+            let mut world = phone.world();
+            world.primary = primary;
+            world.metered = metered;
+        }
+        assert_eq!(
+            phone.services.over_mobile_data().await,
+            Some(costs),
+            "{primary:?}, metered {metered}"
+        );
+    }
 }

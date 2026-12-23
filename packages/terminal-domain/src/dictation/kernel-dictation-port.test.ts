@@ -15,7 +15,7 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 0))
 function harness(options: { model?: "ready" | "notDownloaded"; text?: string; pcm?: Uint8Array; begin?: () => Promise<never>; statusGate?: Promise<void> } = {}) {
   const calls: string[] = []
   const dictation: Pick<KernelDictation, "status" | "downloadModel" | "transcribe" | "close"> = {
-    async status() { calls.push("status"); await options.statusGate; return { configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", languages: ["en"], autoDetect: false, languagesChosen: false, modelSizeBytes: 5, model: { state: options.model ?? "ready" } } },
+    async status() { calls.push("status"); await options.statusGate; return { configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", languages: ["en"], autoDetect: false, languagesChosen: false, modelSizeBytes: 5, better: null, model: { state: options.model ?? "ready" } } },
     async downloadModel() { throw new Error("never without consent") },
     async transcribe(_, pcm) { calls.push(`transcribe:${pcm.length}`); return options.text ?? "hello there" },
     async close() {},
@@ -90,7 +90,7 @@ test("the selected service and Vault failures are independent of the local model
     const events: string[] = []
     let recorded = false
     const port = createKernelDictationPort({ kernelId, recorder: { async begin() { recorded = true; return { stop: async () => speech, abort() {} } } }, dictation: {
-      async status() { return { configured: true, keyState: "saved", service, vaultKey: "only-a-handle", modelId: "m", modelSizeBytes: 10, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "notDownloaded" } } },
+      async status() { return { configured: true, keyState: "saved", service, vaultKey: "only-a-handle", modelId: "m", modelSizeBytes: 10, better: null, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "notDownloaded" } } },
       async transcribe() { throw new (await import("./kernel-dictation.js")).DictationServiceError("badKey", "The API key was rejected") },
     } })
     const prepared = port.createCapture({ onWords: words => events.push(words), onError: error => events.push(error), onEnd() {} })
@@ -108,7 +108,7 @@ test("a missing speech key opens recovery before requesting the microphone", asy
     let begins = 0
     const errors: string[] = []
     const port = createKernelDictationPort({ kernelId, recorder: { async begin() { begins++; return { async stop() { return speech }, abort() {} } } }, dictation: {
-      async status() { return { configured: true, keyState, service: "openai", vaultKey: "owner-handle", modelId: "m", modelSizeBytes: 10, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "notDownloaded" } } },
+      async status() { return { configured: true, keyState, service: "openai", vaultKey: "owner-handle", modelId: "m", modelSizeBytes: 10, better: null, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "notDownloaded" } } },
       async transcribe() { throw new Error("must not send audio") },
     } })
     const prepared = port.createCapture({ onWords() {}, onError: error => errors.push(error), onEnd() {} })
@@ -129,7 +129,7 @@ test("a locked speech Vault reaches the kernel unlock interaction and resumes th
   const port = createKernelDictationPort({ kernelId, context, recorder: {
     async begin() { begins++; return { async stop() { return speech }, abort() {} } },
   }, dictation: {
-    async status() { return { configured: true, keyState: "locked", service: "openai", vaultKey: "owner-handle", modelId: "m", modelSizeBytes: 10, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "notDownloaded" } } },
+    async status() { return { configured: true, keyState: "locked", service: "openai", vaultKey: "owner-handle", modelId: "m", modelSizeBytes: 10, better: null, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "notDownloaded" } } },
     async transcribe(target, pcm, receivedContext) {
       transcribes++
       assert.equal(target, kernelId)
@@ -153,7 +153,7 @@ test("a locked Vault without a Room asks for one before touching the microphone"
   let begins = 0
   const errors: string[] = []
   const port = createKernelDictationPort({ kernelId, recorder: { async begin() { begins++; return { async stop() { return speech }, abort() {} } } }, dictation: {
-    async status() { return { configured: true, keyState: "locked", service: "openai", vaultKey: "owner-handle", modelId: "m", modelSizeBytes: 10, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "notDownloaded" } } },
+    async status() { return { configured: true, keyState: "locked", service: "openai", vaultKey: "owner-handle", modelId: "m", modelSizeBytes: 10, better: null, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "notDownloaded" } } },
     async transcribe() { throw new Error("no unlock context") },
   } })
   const prepared = port.createCapture({ onWords() {}, onEnd() {}, onError: error => errors.push(error) })
@@ -169,7 +169,7 @@ test("a device_locked refusal aborts active capture quietly without surfacing an
   const port = createKernelDictationPort({ kernelId, recorder: {
     async begin() { return { async stop() { return speech }, abort() { aborts++ } } },
   }, dictation: {
-    async status() { return { configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", modelSizeBytes: 10, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "ready" } } },
+    async status() { return { configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", modelSizeBytes: 10, better: null, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "ready" } } },
     async transcribe() { throw Object.assign(new Error("This device is locked. Enter your PIN to unlock."), { code: "device_locked" }) },
   } })
   const prepared = port.createCapture({ onWords() {}, onEnd() {}, onError: error => errors.push(error) })
@@ -195,7 +195,7 @@ test("row 1422: non-streaming port auto-stops at maxDurationMs, clamps to maxAud
     },
     dictation: {
       async status() {
-        return { configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", modelSizeBytes: 10, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "ready" } }
+        return { configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", modelSizeBytes: 10, better: null, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "ready" } }
       },
       async transcribe(_id, pcm) {
         transcribedBytes = pcm.byteLength
