@@ -67,9 +67,11 @@ export const phoneBrowserStyles = `
     padding: 0 0 0 calc(var(--px) * 14); box-sizing: border-box; overflow: hidden; border: var(--rule); border-radius: var(--button-curve, calc(var(--px) * 22)); corner-shape: var(--cut, round); color: var(--ink);
   }
   .terminal-os[data-look] .shell .phone-controls > .phone-browser-url-edit.phone-browser-url-edit,
-  .terminal-os .phone-browser-inline-header > .phone-browser-url-edit { background: var(--panel); box-shadow: none !important; }
+  .terminal-os .phone-browser-inline-header > .phone-browser-url-edit { background: var(--panel); }
   .terminal-os .phone-browser-inline-header > .phone-browser-url-edit { inset: var(--density-radius) var(--density-gap); }
   .terminal-os :is(.phone-controls, .phone-browser-inline-header) > .phone-browser-url-edit.phone-browser-url-edit:not([data-editing]) { opacity: 0; pointer-events: none; }
+  /* Under the open field the row is not drawn: its corners and shadows would show around the field's own. */
+  .terminal-os :is(.phone-controls, .phone-browser-inline-header):has(> .phone-browser-url-edit[data-editing]) > :not(.phone-browser-url-edit) { opacity: 0; }
   .terminal-os .phone-browser-history { flex: none; display: flex; align-items: center; padding: 0; overflow: hidden; }
   .terminal-os .phone-browser-history button {
     display: grid; place-items: center; width: var(--touch-target); height: var(--touch-target); padding: 0;
