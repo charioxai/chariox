@@ -120,8 +120,9 @@ async fn a_full_list_refuses_before_running_and_still_runs_a_known_change_once()
         1,
         "the refused change must not have run"
     );
-    let read = peers.send(&peers.seal(&RelayPeerRequest::Ping { value: "r".into() }));
-    assert!(read.await.is_ok(), "a full list must still answer reads");
+    let read = peers.seal(&RelayPeerRequest::Ping { value: "r".into() });
+    let answer = peers.send(&read).await;
+    assert!(answer.is_ok(), "a full list must still answer reads");
 }
 
 /// The answer to the first question is lost on its way; the same question comes again and more
