@@ -792,11 +792,11 @@ export function startBrowserPage(options: {
           if (!active) return false
           if(changed!==false && display.viewport!==null) {
             resizeRetries=0
-            releaseHeld(true)
             clearInterruptionNotice()
             if(recovering||warned){recovering=false;warned=false;options.onError("")}
             options.canvas.hidden=false
             if(!videoPainted&&probeFallbackKind!==null)void keyboardToVideo() // before the copy turns inert and loses the keyboard
+            releaseHeld(true)
             if(options.container.style)options.container.style.opacity="0"
             options.container.inert=true
             videoPainted=true
