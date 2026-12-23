@@ -176,6 +176,89 @@ pub(super) fn worker_lease() -> (DaemonApp, LeasedAgent) {
     (app, leased)
 }
 
+/// Stores one piece of an answer and returns the sequence of its row. The live record of the
+/// row follows on its own: `send_live`.
+fn store_answer(app: &DaemonApp, leased: &LeasedAgent, text: &str) -> u64 {
+    app.operational_history_store()
+        .append_transcript(
+            &crate::history::SessionHistoryEntry::provider_output(
+                &leased.backing_session_id,
+                "run",
+                Some(&leased.backing_agent_id),
+                TerminalOutputKind::ProviderOutput,
+                None,
+                text.to_string(),
+            ),
+            crate::history::HistoryEventTurnContext::default(),
+        )
+        .unwrap()
+        .sequence
+}
+
+fn send_live(app: &mut DaemonApp, leased: &LeasedAgent, sequence: u64, text: &str) {
+    app.terminal_mut()
+        .fan_out_outputs(vec![crate::terminal::TerminalOutputAppend {
+            session_id: leased.backing_session_id.clone(),
+            provider_run_id: "run".into(),
+            agent_id: Some(leased.backing_agent_id.clone()),
+            prompt_id: None,
+            prompt_origin: None,
+            source_attachment_id: None,
+            kind: TerminalOutputKind::ProviderOutput,
+            merge_key: None,
+            sequence: Some(sequence),
+            recipient_attachment_ids: vec![leased.backing_attachment_id.clone()].into(),
+            bytes: text.as_bytes().to_vec(),
+            replaces: false,
+            continues_replacement: false,
+        }]);
+}
+
+fn answer_sent_home(app: &mut DaemonApp, leased: &LeasedAgent) -> String {
+    RemoteLeaseRuntime::new(app)
+        .drain_leased_runtime_projection(&leased.id, "run", false)
+        .unwrap()
+        .map(|(_, event)| {
+            let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = event;
+            output_chunks
+                .iter()
+                .map(|chunk| String::from_utf8_lossy(&chunk.bytes).into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn row_1850_an_answer_sent_from_history_is_not_sent_again_live() {
+    let (mut app, leased) = worker_lease();
+    // The home asks between the two: the row is stored, its live record is not out yet.
+    let row = store_answer(&app, &leased, "the answer");
+    assert_eq!(answer_sent_home(&mut app, &leased), "the answer");
+    send_live(&mut app, &leased, row, "the answer");
+    assert_eq!(answer_sent_home(&mut app, &leased), "");
+    // The same words again are a new row, and new text.
+    let row = store_answer(&app, &leased, "the answer");
+    send_live(&mut app, &leased, row, "the answer");
+    assert_eq!(answer_sent_home(&mut app, &leased), "the answer");
+    assert_eq!(answer_sent_home(&mut app, &leased), "");
+}
+
+#[test]
+fn row_1850_a_live_record_of_several_rows_loses_only_the_row_sent_from_history() {
+    let (mut app, leased) = worker_lease();
+    let first = store_answer(&app, &leased, "ha");
+    assert_eq!(answer_sent_home(&mut app, &leased), "ha");
+    let second = store_answer(&app, &leased, "ha");
+    let third = store_answer(&app, &leased, "!");
+    assert_eq!(second, first + 1);
+    // Rows in succession go out as one live record.
+    send_live(&mut app, &leased, first, "ha");
+    send_live(&mut app, &leased, second, "ha");
+    send_live(&mut app, &leased, third, "!");
+    assert_eq!(answer_sent_home(&mut app, &leased), "ha!");
+    assert_eq!(answer_sent_home(&mut app, &leased), "");
+}
+
 #[test]
 fn leased_projection_separates_json_tool_identities_without_merge_keys() {
     let (mut app, leased) = worker_lease();
