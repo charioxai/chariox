@@ -580,7 +580,7 @@ The client merges every listed owned machine into one Inbox regardless of which 
 | --- | --- | --- |
 | Needs-you (`RuntimeInteraction`) | answered, expired (its own timeout, if it has one) or withdrawn by its asker (`chariox.events.cancel_wake` on it, or the asker removed) | Leaves every client; the answer reaches the asker as an inbox event and wakes it (section 17.3) |
 | App notification (`origin_kind: app`) | handled in its App on any machine (the App or kernel service reports the item handled) or cleared / dismissed | Leaves every client; the App's icon count drops |
-| Notice (`room_agent`, `assistant`, `chariox`) | `seen_at_ms + 24 h`, unseen `created_at_ms + 7 days`, or cleared / dismissed | Opening the Notification center sends `InboxCardChange::Seen` for visible unseen notices, recording `seen_at_ms` once durably in the kernel without dismissing them on the spot |
+| Notice (`room_agent`, `assistant`, `chariox`) | `seen_at_ms + 24 h`, unseen `created_at_ms + 7 days`, or cleared / dismissed. An account's sign-in notice has no clock: it leaves when the account needs nothing more, and a dismissed one is remembered until then | Opening the Notification center sends `InboxCardChange::Seen` for visible unseen notices, recording `seen_at_ms` once durably in the kernel without dismissing them on the spot |
 
 Clear acts on one group (batch `SetInboxCardState` `Dismiss` on all dismissible cards in that group; Needs you is never cleared); individual dismiss stays on every card. Both are kernel state (`SetInboxCardState`), so they follow the person to every client.
 

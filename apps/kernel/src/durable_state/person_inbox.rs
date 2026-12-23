@@ -421,8 +421,8 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
 }
 
 /// Drops expired and excess notices. Seen notices expire after 24 hours; unseen notices expire
-/// after 7 days (row 1225). Refused workflow starts, device alerts, and App notifications leave
-/// by explicit resolution instead of the notice clock.
+/// after 7 days (row 1225). Refused workflow starts, device alerts, App notifications and
+/// account sign-in notices leave by explicit resolution instead of the notice clock.
 fn prune(tx: &Transaction<'_>, owner_user_id: &str, now_ms: u64) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM person_inbox_notices
