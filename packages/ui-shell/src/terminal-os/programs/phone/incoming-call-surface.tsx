@@ -834,12 +834,13 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   return (
     <>
       {answeredHere && dictationNavigator && !activeFullIncoming && !activeFullAgent ?
-        <CallScreen aria-label="Phone call">
+        <CallScreen aria-label="Phone call" data-over-lock={locked ? "true" : undefined}>
           <PhoneWindow
             navigator={dictationNavigator}
             initial={answeredHere.kernel.id}
             kernels={[answeredHere.kernel]}
             liveCallId={answeredHere.callId}
+            locked={locked}
             onOpenVoiceSettings={onOpenDictationSettings ? kernelId => {
               setMinimizedPersonCallId(answeredHere.callId)
               onOpenDictationSettings(kernelId)

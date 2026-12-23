@@ -45,33 +45,41 @@ export const CallerHeading = memo(function CallerHeading({ name, number }: { rea
 })
 
 const shell = ".terminal-os[data-look] .shell"
+const lockedCall = ".terminal-os[data-look] > dialog.call-layer"
 export const conversationMaterial = `
+${lockedCall} :is(.phone-incall-primary,.incoming-call-screen-actions):not(.phone-conversation-actions) > button,
 ${shell} :is(.phone-incall-primary,.incoming-call-screen-actions):not(.phone-conversation-actions) > button {
   min-height: calc(56 * var(--px));
   height: auto;
   justify-content: center;
 }
+${lockedCall} .button-success[data-solid=true],
 ${shell} :is(.phone-window,.call-layer) .button-success[data-solid=true] {
   background: var(--call-accept-fill);
   color: var(--call-action-label);
 }
 /* A full-screen conversation interrupts any other activity. Put the opaque
    wallpaper behind the frost so that activity never shows through. */
+${lockedCall}[open]::backdrop,
 ${shell} dialog.call-layer[open]::backdrop { background: var(--wall), var(--desktop); }
+${lockedCall}[open],
 ${shell} dialog.call-layer[open] {
   background: var(--glass);
   border-radius: 0;
   box-shadow: none !important;
 }
+${lockedCall},
 ${shell} .call-layer { --muted: var(--glass-secondary); }
 `
 
 const conversationStyles = `
 ${contactAvatarStyles}
 .terminal-os .phone-incall > .contacts-avatar { justify-self: center; }
+.terminal-os dialog.call-layer :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions,
 .terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions {
   display: flex; align-items: center; justify-content: center; gap: calc(var(--px) * 24);
 }
+.terminal-os dialog.call-layer :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-danger[data-solid=true],
 .terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-danger[data-solid=true] {
   flex: none; width: calc(68 * var(--px)); height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding: 0;
   display: grid; place-items: center; border-radius: 50%; corner-shape: round;
@@ -79,6 +87,7 @@ ${contactAvatarStyles}
 .terminal-os .phone-conversation-actions .icon-phone {
   transform: rotate(135deg); width: calc(30 * var(--px)); height: calc(30 * var(--px));
 }
+.terminal-os dialog.call-layer :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-inverted,
 .terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-inverted {
   flex: none; width: auto; height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding-inline: calc(24 * var(--px)); border-radius: calc(999 * var(--px)); corner-shape: round;
 }

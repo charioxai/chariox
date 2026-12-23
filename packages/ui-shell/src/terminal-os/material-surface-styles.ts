@@ -4,6 +4,7 @@
 // each scrollable row. Menus and sheets need a stronger wash over text.
 const host = ".terminal-os[data-look]"
 const shell = ".terminal-os[data-look] .shell"
+const lockedCall = ".terminal-os[data-look] > dialog.call-layer"
 const overlays = ':is(dialog,[role="dialog"],[role="menu"],[role="listbox"],[role="tooltip"],.toast,.provider-menu,.app-popup,.sub-agents-popup,.desk-arrangement-popover,.phone-model-sheet,.phone-room-menu,.incoming-call-banner-wrap > :where(.center-card))'
 const cards = ':is(.theme-card,.desk-card,.desk-card-preview,.phone-card-preview,.phone-model-sheet-card,.window-card,.phone-card,.app-view-agent-turn,.room-history-card,.files-viewer-card,.app-folder-grant-card,.agent-work-item,.settings-account-output,.settings-notif-card,.work-choice:not(:where(.primary)),.messages-rule-card,.messages-contact-list,.phone-transcript,.center-card,.center-talk,.center-preview,.center-example,.store-card,.store-detail-section)'
 const controls = ':is(.ui-input,.ui-select,.ui-textarea,.window-action,.window-tab-action,.app-view-footer-btn,.phone-sheet-controls,button.secondary-button,button.primary-button,.button-secondary,.button-danger,.button-success,.button-inverted,.work-choice:where(.primary),.button-ghost,.view-tab,.center-filter-pill,.kernel-browser-tab,.kernel-browser-omnibox,.kernel-browser-tool,.phone-switch-desk,.phone-switcher-start,.phone-key,.phone-control-btn,.phone-tab,.phone-search,.messages-input,.messages-btn,.person-call-control,.person-call-banner-collapse,.incoming-call-audio-btn,.store-machine-trigger)'
@@ -14,6 +15,7 @@ ${shell} .notification-banner,
 ${shell} .center-view.incoming-call-banners > :is(.live-call-panel,.person-call-banner),
 ${host} .center-view.incoming-call-banners > :is(.live-call-panel,.person-call-banner),
 ${host} .center-view.incoming-call-banners > .incoming-call-banner-wrap > .center-card,
+${lockedCall}.incoming-call-screen[open],
 ${shell} dialog.call-layer.incoming-call-screen[open],
 ${shell} .shell-overlay > [data-phone-sheet],
 ${shell} :is(.provider-menu,.session-flyout-panel)[data-phone-sheet] {
@@ -35,8 +37,11 @@ ${shell} :is(.provider-menu,.session-flyout-panel)[data-has-list]:not([data-phon
   corner-shape: inherit;
   backdrop-filter: var(--frost);
 }
+${lockedCall}.incoming-call-screen[open],
 ${shell} dialog.call-layer.incoming-call-screen[open] { border-radius: 0; border: 0; box-shadow: none !important; }
+${lockedCall}.incoming-call-screen::backdrop,
 ${shell} dialog.call-layer.incoming-call-screen::backdrop { background: transparent; }
+${lockedCall} :is(.incoming-call-screen-badge,.incoming-call-audio-btn,.button-secondary):not(:hover,:focus,[aria-pressed=true]),
 ${shell} :is(.ui-input,.ui-select,.ui-textarea,.agents-search,.command-search,.store-search,.store-machine-trigger,.store-filter-chip,.center-filter-pill,.center-card-label,.center-card-preview,.center-card-details-task,.center-card-reply input,.center-card-body code,.notification-banner-icon,.incoming-call-screen-badge,.incoming-call-audio-btn,.call-banner-guidance,.person-call-control,.person-call-banner-collapse,.env-script,.phone-switch-desk,.phone-switcher-start,.button-secondary,.kernel-browser-omnibox):not(:hover,:focus,[aria-pressed=true]) {
   background: var(--mist);
   border-color: var(--edge);
@@ -67,15 +72,18 @@ ${shell} .app-view-agent-prompt-input {
 }
 ${shell} .app-view-agent-prompt-input::placeholder { opacity: 1; color: var(--muted); }
 ${shell} .window-frame :is(.workflow-stage,.workflow-workbench) { background-color: var(--body-glass); }
+${lockedCall} :is(.phone-transcript,.center-card),
 ${shell} ${cards} {
   border-radius: var(--pane-curve);
   corner-shape: var(--cut, round);
   border-color: var(--edge);
   box-shadow: var(--glass-card-shadow) !important;
 }
+${lockedCall} :is(.phone-transcript,.center-card):not(:hover,.active,.selected,[aria-checked="true"]),
 ${shell} ${cards}:not(:hover,.active,.selected,[aria-checked="true"]) {
   background: var(--card-glass);
 }
+${lockedCall} :is(.button-secondary,.button-danger,.button-success,.button-inverted,.phone-key,.phone-control-btn,.incoming-call-audio-btn),
 ${shell} ${controls} {
   border-radius: var(--button-curve);
   corner-shape: var(--cut, round);
@@ -86,6 +94,7 @@ ${shell} :is(.files-switch,.workspace-related-header,.phone-sheet-controls,.view
   border-color: var(--edge);
   box-shadow: var(--glass-shine-top) !important;
 }
+${lockedCall} .button-danger[data-solid=true],
 ${shell} :is(.phone-window,.call-layer,[data-phone-sheet]) .button-danger[data-solid=true] {
   background: var(--call-decline-fill);
   color: var(--call-action-label);

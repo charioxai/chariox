@@ -2,9 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import "../../test-dom.js"
 import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
+
+import { stylesheet } from "../../../styles.js"
+import { terminalOsStyles } from "../../styles.js"
+import { phoneTypeStyles } from "../../phone-type-styles.js"
 
 import { float32ToPcm16LeBase64 } from "@chariox/terminal-domain/phone/call-audio-pcm"
 import { createDataStore, phoneStatusResource, type CallSnapshot, type FeedWatcher, type KernelEntry, type KernelRequest, type Navigator, type OutlineKernel, type PhoneStatus } from "@chariox/terminal-domain"
@@ -2954,4 +2959,297 @@ test("Row 1364: taking over a voice-fallback agent call and tapping Fix in Setti
   const expandHead = dockedBar.querySelector<HTMLButtonElement>('[data-action="expand-call-banner"]')!
   await act(async () => { expandHead.click() })
   assert.ok(host.querySelector('dialog.call-layer[aria-label="Phone call"]'), "tapping docked bar restores full-screen person call")
+})
+
+test("Row 1811: active call over locked phone screen hides the DTMF keypad and closes it if the screen locks mid-call", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(() => {
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  const phoneId = id("phone-1811")
+  const phoneKernel = {
+    id: phoneId,
+    name: "mobian",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1051 },
+    availability: { listed: true },
+  } as unknown as OutlineKernel
+  const activeCall: CallSnapshot = {
+    call_id: "call-locked-1811",
+    direction: "inbound",
+    state: "active",
+    number: "+491705550181",
+    contact_name: "Ada",
+    handler: { kind: "person" },
+    audio_owner: { kind: "phone" },
+    voice_mode: "cascade",
+    muted: false,
+    speaker: false,
+    missed: false,
+    started_at_ms: 1000,
+    answered_at_ms: 2000,
+  }
+  const store = createDataStore({ principal: "person", persistence: null })
+  store.put(phoneStatusResource, phoneId, undefined, { voice_capable: true, open_calls: [activeCall], missed_count: 0 })
+  const navigator = {
+    dictation: {} as Navigator["dictation"],
+    openViewLink: (() => ({
+      send: async (request: Record<string, unknown>) => {
+        if ("Call" in request) {
+          const op = (request.Call as { command: { op: string } }).command.op
+          if (op === "status") {
+            return { Call: { result: { event: "status", status: { voice_capable: true, open_calls: [{ call: activeCall, lines: [] }], missed_count: 0 } } } }
+          }
+          if (op === "read") {
+            return { Call: { result: { event: "call", call: activeCall, lines: [], next_seq: 0 } } }
+          }
+          if (op === "history") {
+            return { Call: { result: { event: "history", calls: [] } } }
+          }
+        }
+        return {}
+      },
+      subscribe: () => () => {},
+      status: () => ({ state: "ready", protocol: 1051 }),
+      onStatus: () => () => {},
+      close: () => {},
+    })) as unknown as Navigator["openViewLink"],
+  }
+  const renderCall = async (locked: boolean) => {
+    await act(async () => {
+      root.render(
+        <DataProvider store={store}>
+          <IncomingCallSurface
+            entries={[]}
+            agentCalls={[]}
+            answered={[{ kernel: phoneKernel, callId: activeCall.call_id, call: activeCall }]}
+            device="phone"
+            compact
+            locked={locked}
+            localKernelId={phoneId}
+            pendingKeys={new Set()}
+            navigator={navigator}
+            onAnswer={() => {}}
+          />
+        </DataProvider>,
+      )
+    })
+    for (let i = 0; i < 15 && !host.querySelector('[data-phone-incall="call-locked-1811"]'); i++) await settle()
+  }
+
+  // 1. Locked screen: active call shows Mute, Speaker, and Hang up, but no Keypad button or DTMF pad.
+  await renderCall(true)
+  const lockedModal = host.querySelector<HTMLDialogElement>('dialog.call-layer[aria-label="Phone call"]')!
+  assert.ok(lockedModal, "active call renders full-screen over lock screen")
+  assert.equal(lockedModal.getAttribute("data-over-lock"), "true")
+  const lockedInCall = lockedModal.querySelector<HTMLElement>('[data-phone-incall="call-locked-1811"]')!
+  assert.equal(lockedInCall.getAttribute("data-locked"), "true")
+  assert.ok(lockedInCall.querySelector('[data-action="phone-mute"]'), "Mute stays available while locked")
+  assert.ok(lockedInCall.querySelector('[data-action="phone-speaker"]'), "Speaker stays available while locked")
+  assert.ok(lockedInCall.querySelector('[data-action="phone-hangup"]'), "Hang up stays available while locked")
+  assert.equal(lockedInCall.querySelector('[data-action="phone-keypad"]'), null, "DTMF keypad toggle must be hidden while locked")
+  assert.equal(lockedInCall.querySelector('[data-incall-keypad]'), null, "DTMF keypad must not render while locked")
+
+  // 2. Unlocked screen: Keypad button appears and opens the DTMF keypad normally.
+  await renderCall(false)
+  const unlockedInCall = host.querySelector<HTMLElement>('[data-phone-incall="call-locked-1811"]')!
+  assert.equal(unlockedInCall.getAttribute("data-locked"), null)
+  const keypadBtn = unlockedInCall.querySelector<HTMLButtonElement>('[data-action="phone-keypad"]')!
+  assert.ok(keypadBtn, "Keypad button is available once unlocked")
+  await act(async () => { keypadBtn.click() })
+  assert.ok(unlockedInCall.querySelector('[data-incall-keypad]'), "DTMF keypad opens when unlocked")
+
+  // 3. Locking mid-call immediately closes and hides the open DTMF keypad, and unlocking later keeps it closed.
+  await renderCall(true)
+  assert.equal(host.querySelector('[data-action="phone-keypad"]'), null, "Keypad button disappears on lock")
+  assert.equal(host.querySelector('[data-incall-keypad]'), null, "Open DTMF keypad closes immediately on lock")
+
+  await renderCall(false)
+  assert.ok(host.querySelector('[data-action="phone-keypad"]'), "Keypad button returns on unlock")
+  assert.equal(host.querySelector('[data-incall-keypad]'), null, "DTMF keypad stays closed after re-unlocking")
+
+  // 4. Over-lock dialog.call-layer (rendered outside .shell while .shell is inert) keeps identical typography, circular control buttons, and 68px round Hang up.
+  const css = [...document.querySelectorAll("style")].map(el => el.textContent ?? "").join("\n")
+  assert.match(
+    css,
+    /\.terminal-os dialog\.call-layer \.phone-incall \.phone-incall-controls \.phone-control-btn[\s\S]*?border-radius:\s*50%;/,
+    "over-lock dialog.call-layer keeps circular Mute/Speaker buttons outside .shell",
+  )
+  assert.match(
+    css,
+    /\.terminal-os dialog\.call-layer :is\(\.phone-incall,\s*\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-danger\[data-solid=true\][\s\S]*?width:\s*calc\(68 \* var\(--px\)\);[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*border-radius:\s*50%;/,
+    "over-lock dialog.call-layer keeps circular 68px red Hang up button outside .shell",
+  )
+
+  const chromePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium"]
+    .find((candidate): candidate is string => Boolean(candidate && existsSync(candidate)))
+  if (!chromePath) {
+    if (process.env.REQUIRE_BROWSER_TESTS === "1" || process.env.CI === "true") {
+      assert.fail("Chrome/Chromium binary is required when REQUIRE_BROWSER_TESTS=1 or CI=true")
+    }
+    return
+  }
+
+  // Capture rendered markup for active call (unlocked vs locked) and ringing call (unlocked vs locked)
+  await renderCall(false)
+  const unlockedCallMarkup = host.innerHTML
+  await renderCall(true)
+  const lockedCallMarkup = host.innerHTML
+
+  const incomingEntry = {
+    key: "k-ring-1811",
+    kernel: phoneKernel,
+    card: {
+      cardId: "call-ring-1811",
+      roomId: "kernel-access",
+      snoozedUntilMs: null,
+      origin: { kind: "app" as const, label: "Phone", appId: "builtin:phone", appName: "Phone", agentId: null, agentName: null, roomTitle: null, itemTarget: null },
+      delivery: "banner_and_sound" as const,
+      kind: "needs_you" as const,
+      interaction: {
+        id: "call-ring-1811",
+        cardType: "incoming_call",
+        agentId: null,
+        shownInAgentId: null,
+        askerName: null,
+        kind: "choice" as const,
+        level: "info" as const,
+        title: "+44 770 0900050",
+        message: "Incoming call",
+        call: { number: "+447700900050", contactName: null, machineId: "oneplus", machineName: null },
+        requestedAtMs: 1,
+        choices: [
+          { id: "answer", label: "Answer", style: "primary" as const, description: undefined, unlock: null, requiresPasskey: false },
+          { id: "decline", label: "Decline", style: "danger" as const, description: undefined, unlock: null, requiresPasskey: false },
+        ],
+        customChoice: null,
+      },
+    },
+    roomTitle: null,
+    answerable: true,
+    reconnecting: false,
+    muted: false,
+  }
+  const renderRinging = async (locked: boolean) => {
+    await act(async () => {
+      root.render(
+        <DataProvider store={store}>
+          <IncomingCallSurface
+            entries={[incomingEntry]}
+            agentCalls={[]}
+            answered={[]}
+            device="phone"
+            compact={true}
+            locked={locked}
+            localKernelId={phoneId}
+            pendingKeys={new Set()}
+            navigator={navigator}
+            onAnswer={() => {}}
+          />
+        </DataProvider>,
+      )
+    })
+    await settle()
+  }
+  await renderRinging(false)
+  const unlockedRingMarkup = host.innerHTML
+  await renderRinging(true)
+  const lockedRingMarkup = host.innerHTML
+
+  const headStyles = [...document.head.querySelectorAll("style")].map(style => style.outerHTML).join("")
+  const wrapPage = (markup: string, insideShell: boolean) => `<!doctype html><html data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${stylesheet}\n${terminalOsStyles}\n${phoneTypeStyles}</style>${headStyles}</head><body style="margin:0"><div class="terminal-os" data-look="opal-light" data-density="comfortable">${insideShell ? `<div class="shell variant-a">${markup}</div>` : `<div class="shell variant-a" data-shell-locked="true" inert></div>${markup}`}</div></body></html>`
+
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+  try {
+    const measureActive = async (html: string) => {
+      const tab = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+      await tab.setContent(html)
+      const out = await tab.evaluate(() => {
+        const dialog = document.querySelector<HTMLDialogElement>("dialog.call-layer")!
+        if (!dialog.open) dialog.setAttribute("open", "")
+        const metrics = (sel: string) => {
+          const el = document.querySelector<HTMLElement>(sel)!
+          const r = el.getBoundingClientRect()
+          const cs = getComputedStyle(el)
+          return {
+            left: Math.round(r.left),
+            top: Math.round(r.top),
+            width: Math.round(r.width),
+            height: Math.round(r.height),
+            fontSize: cs.fontSize,
+            lineHeight: cs.lineHeight,
+            fontWeight: cs.fontWeight,
+            borderRadius: cs.borderRadius,
+            bg: cs.backgroundColor,
+            color: cs.color,
+          }
+        }
+        return {
+          avatar: metrics(".phone-incall > .contacts-avatar"),
+          caller: metrics("h2.incoming-call-screen-caller"),
+          status: metrics("[data-call-status-line]"),
+          mute: metrics('[data-action="phone-mute"]'),
+          muteLabel: metrics('[data-action="phone-mute"] > span'),
+          speaker: metrics('[data-action="phone-speaker"]'),
+          hangup: metrics('[data-action="phone-hangup"]'),
+        }
+      })
+      await tab.close()
+      return out
+    }
+    const unlockedMetrics = await measureActive(wrapPage(unlockedCallMarkup, true))
+    const lockedMetrics = await measureActive(wrapPage(lockedCallMarkup, false))
+    assert.deepEqual(lockedMetrics.caller, unlockedMetrics.caller, "caller number/name must keep exact computed size and position over lock")
+    assert.deepEqual(lockedMetrics.avatar, unlockedMetrics.avatar, "caller avatar must keep exact computed size and position over lock")
+    assert.deepEqual(lockedMetrics.status, unlockedMetrics.status, "call status line must keep exact computed size and position over lock")
+    assert.deepEqual(lockedMetrics.mute, unlockedMetrics.mute, "Mute button must keep exact round size and vertical position over lock")
+    assert.deepEqual(lockedMetrics.muteLabel, unlockedMetrics.muteLabel, "Mute label must keep exact font size over lock")
+    assert.deepEqual(lockedMetrics.speaker, unlockedMetrics.speaker, "Speaker button must keep exact round size and vertical position over lock")
+    assert.deepEqual(lockedMetrics.hangup, unlockedMetrics.hangup, "Hang up button must keep exact 68px round size, color, and position over lock")
+
+    const measureRinging = async (html: string) => {
+      const tab = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+      await tab.setContent(html)
+      const out = await tab.evaluate(() => {
+        const dialog = document.querySelector<HTMLDialogElement>("dialog.call-layer")!
+        if (!dialog.open) dialog.setAttribute("open", "")
+        const metrics = (sel: string) => {
+          const el = document.querySelector<HTMLElement>(sel)!
+          const r = el.getBoundingClientRect()
+          const cs = getComputedStyle(el)
+          return {
+            height: Math.round(r.height),
+            fontSize: cs.fontSize,
+            lineHeight: cs.lineHeight,
+            borderRadius: cs.borderRadius,
+            bg: cs.backgroundColor,
+            color: cs.color,
+          }
+        }
+        return {
+          caller: metrics("h2.incoming-call-screen-caller"),
+          kicker: metrics("[data-incoming-call-kicker]"),
+          badge: metrics(".incoming-call-screen-badge"),
+          decline: metrics('[data-choice-id="decline"]'),
+          answer: metrics('[data-choice-id="answer"]'),
+        }
+      })
+      await tab.close()
+      return out
+    }
+    const unlockedRing = await measureRinging(wrapPage(unlockedRingMarkup, true))
+    const lockedRing = await measureRinging(wrapPage(lockedRingMarkup, false))
+    assert.deepEqual(lockedRing.caller, unlockedRing.caller, "ringing caller heading must keep exact computed size over lock")
+    assert.deepEqual(lockedRing.kicker, unlockedRing.kicker, "ringing kicker must keep exact computed size over lock")
+    assert.deepEqual(lockedRing.badge, unlockedRing.badge, "ringing badge must keep exact styling over lock")
+    assert.deepEqual(lockedRing.decline, unlockedRing.decline, "ringing Decline button must keep exact height and colors over lock")
+    assert.deepEqual(lockedRing.answer, unlockedRing.answer, "ringing Answer button must keep exact height and colors over lock")
+  } finally {
+    await browser.close()
+  }
 })

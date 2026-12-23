@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { CallTranscript } from "./call-transcript.js"
-import { memo, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { type CallSnapshot, type CallTranscriptLine } from "@chariox/terminal-domain"
 import { formatCallDuration } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
@@ -28,6 +28,7 @@ export const PhoneInCall = memo(function PhoneInCall({
   lines,
   nowMs,
   busy,
+  locked = false,
   onToggleMute,
   onToggleSpeaker,
   onSendDtmf,
@@ -45,6 +46,7 @@ export const PhoneInCall = memo(function PhoneInCall({
   readonly lines: readonly CallTranscriptLine[]
   readonly nowMs: number
   readonly busy: boolean
+  readonly locked?: boolean
   readonly onToggleMute: () => void
   readonly onToggleSpeaker: () => void
   readonly onSendDtmf: (tone: string) => void
@@ -60,13 +62,18 @@ export const PhoneInCall = memo(function PhoneInCall({
   useFastTouchTap(containerRef, true, "button:not(:disabled):not(.phone-key)")
   const [keypadOpen, setKeypadOpen] = useState(false)
   const [sentTones, setSentTones] = useState("")
+  useEffect(() => {
+    if (locked) setKeypadOpen(false)
+  }, [locked])
   const name = call.contact_name?.trim() || contactName
   const displayName = displayParty(name, call.number)
   const isRingingIn = call.state === "ringing_in"
+  const allowKeypad = !locked && !isRingingIn
+  const showKeypad = allowKeypad && keypadOpen
   const isAgentHandled = call.handler.kind === "agent" || call.handler.kind === "message_taker"
 
   return (
-    <div ref={containerRef} className="phone-incall" data-phone-incall={call.call_id} data-call-state={call.state} data-has-keypad={keypadOpen && !isRingingIn ? "true" : undefined}>
+    <div ref={containerRef} className="phone-incall" data-phone-incall={call.call_id} data-call-state={call.state} data-locked={locked ? "true" : undefined} data-has-keypad={showKeypad ? "true" : undefined}>
       <CallerAvatar name={name} photo={photo} />
       <div className="phone-incall-head">
         <CallerHeading name={displayName} number={call.number} />
@@ -75,7 +82,7 @@ export const PhoneInCall = memo(function PhoneInCall({
 
       <CallVoiceFallbackBanner voiceFallback={call.voice_fallback} onOpenVoiceSettings={onOpenVoiceSettings} />
 
-      {!keypadOpen && <CallTranscript lines={lines} />}
+      {!showKeypad && <CallTranscript lines={lines} />}
 
       {!isRingingIn ? (
         <div className="phone-incall-controls" role="group" aria-label="In-call controls">
@@ -90,16 +97,18 @@ export const PhoneInCall = memo(function PhoneInCall({
             <Icon name={call.muted ? "mic-off" : "mic"} />
             <span>{call.muted ? "Muted" : "Mute"}</span>
           </button>
-          <button
-            type="button"
-            className="phone-control-btn"
-            data-action="phone-keypad"
-            aria-pressed={keypadOpen}
-            onClick={() => setKeypadOpen(open => !open)}
-          >
-            <Icon name="grid" />
-            <span>Keypad</span>
-          </button>
+          {allowKeypad ? (
+            <button
+              type="button"
+              className="phone-control-btn"
+              data-action="phone-keypad"
+              aria-pressed={showKeypad}
+              onClick={() => setKeypadOpen(open => !open)}
+            >
+              <Icon name="grid" />
+              <span>Keypad</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className="phone-control-btn"
@@ -114,7 +123,7 @@ export const PhoneInCall = memo(function PhoneInCall({
         </div>
       ) : null}
 
-      {keypadOpen && !isRingingIn ? (
+      {showKeypad ? (
         <div data-incall-keypad>
           <div className="phone-dtmf-log" data-dtmf-sent>{sentTones}</div>
           <PhoneKeypad mode="dtmf" press={digit => {

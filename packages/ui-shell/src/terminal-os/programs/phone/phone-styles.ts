@@ -174,11 +174,13 @@ ${callVoiceFallbackStyles}
 .terminal-os .phone-incall-head { display: grid; min-width: 0; gap: var(--density-gap); text-align: center; padding-bottom: calc(var(--px) * 12); }
 .terminal-os .phone-incall-state { color: var(--muted); font-variant-numeric: tabular-nums; }
 .terminal-os .phone-incall-controls { display: grid; justify-items: center; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: calc(var(--px) * 10); }
+.terminal-os .phone-incall[data-locked="true"] .phone-incall-controls > [data-action="phone-speaker"] { grid-column: 3; }
 .terminal-os .phone-control-btn {
   position: relative; display: grid; place-items: center;
   width: min(100%, calc(var(--px) * 76)); aspect-ratio: 1; padding: 0; margin-bottom: calc(1.5em + var(--density-gap));
   border: var(--rule); background: var(--panel); color: var(--ink); font: inherit; cursor: var(--cursor-pointer);
 }
+.terminal-os dialog.call-layer .phone-incall .phone-incall-controls .phone-control-btn,
 .terminal-os .shell .phone-incall .phone-incall-controls .phone-control-btn { border-radius: 50%; corner-shape: round; }
 .terminal-os .phone-control-btn > span {
   position: absolute; top: calc(100% + var(--density-gap)); left: 50%; transform: translateX(-50%);

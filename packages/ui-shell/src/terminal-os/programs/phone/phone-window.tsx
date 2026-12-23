@@ -61,6 +61,7 @@ export interface PhoneWindowProps {
   readonly initialDialNumber?: string | null
   readonly kernels: readonly OutlineKernel[]
   readonly liveCallId?: string
+  readonly locked?: boolean
   readonly initialTab?: PhoneTab
   readonly tabRequest?: PhoneTabRequest | null
   readonly onClaimRemoteCall?: (claim: RemoteCallClaim) => void
@@ -90,6 +91,7 @@ export const PhoneWindow = memo(function PhoneWindow({
   initialDialNumber,
   kernels,
   liveCallId,
+  locked = false,
   initialTab = "keypad",
   tabRequest = null,
   onClaimRemoteCall,
@@ -448,6 +450,7 @@ export const PhoneWindow = memo(function PhoneWindow({
             lines={transcript}
             nowMs={clockMs}
             busy={busy}
+            locked={locked}
             onToggleMute={() => void runAction(() => client.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker))}
             onToggleSpeaker={() => void runAction(() => client.setAudioRoute(activeCall.call_id, activeCall.muted, !activeCall.speaker))}
             onSendDtmf={tone => void runAction(() => client.sendDtmf(activeCall.call_id, tone))}
