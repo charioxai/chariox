@@ -10,6 +10,13 @@ const PTY_PROMPT_SETTLE_QUIET_FOR: std::time::Duration = std::time::Duration::fr
 /// approval, a question or a long tool call) nothing else wakes the pump.
 const CLAUDE_NATIVE_TURN_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once after a pump took output from its program, before it looks for the turn to store
+    /// it in.
+    pub(super) static AFTER_PTY_OUTPUT_TAKEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
 impl KernelRuntimeState {
     /// The last pump of an ended run. Its actor may have queued closing output while terminating
     /// (a compaction the run was cut off in is settled as failed): that output is applied to
@@ -219,11 +226,16 @@ impl KernelRuntimeState {
                 .await;
         }
 
-        let mut chunks = match self
-            .with_app_side_effect(|app| app.drain_provider_pty_output_for_runtime(provider_run_id))
+        let (mut chunks, being_stored) = match self
+            .with_app_side_effect(|app| {
+                let chunks = app.drain_provider_pty_output_for_runtime(provider_run_id)?;
+                let being_stored = (!chunks.is_empty())
+                    .then(|| owned.prompt_activity.store_output(provider_run_id));
+                Ok((chunks, being_stored))
+            })
             .await
         {
-            Ok(chunks) => chunks,
+            Ok(taken) => taken,
             Err(error) => {
                 if provider_run.state() == crate::provider::ProviderRunState::Starting
                     && matches!(error, DaemonError::PtyProcessNotFound { .. })
@@ -292,6 +304,12 @@ impl KernelRuntimeState {
             }
             owned
                 .schedule_provider_output_check_after(provider_run_id, PTY_PROMPT_SETTLE_QUIET_FOR);
+            #[cfg(test)]
+            AFTER_PTY_OUTPUT_TAKEN.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
         }
         let pty_output = chunks
             .iter()
@@ -370,6 +388,7 @@ impl KernelRuntimeState {
                 .collect::<Vec<_>>();
             owned.append_history_and_fan_out(session_id, None, terminal_outputs)
         };
+        drop(being_stored);
         if let Some(message) = terminal_failure {
             let run = owned
                 .provider_store

@@ -59,6 +59,21 @@ impl KernelRuntimeState {
                 "source_attachment_id": dispatch.source_attachment_id,
             }),
         );
+        let ready = tokio::select! {
+            ready = self.stop_earlier_runs_on_worker(&dispatch) => ready,
+            // Stopped before it was sent: nothing of it is at the worker.
+            () = self.remote_prompt_ended(
+                &dispatch.session_id,
+                &dispatch.agent_id,
+                &dispatch.prompt_id,
+            ) => return None,
+        };
+        if let Err(error) = ready {
+            let _ = self
+                .finish_remote_prompt_dispatch(dispatch, Err(error))
+                .await;
+            return None;
+        }
         if let Err(error) = self.owned.mark_active_prompt_delivery(
             &dispatch.session_id,
             &dispatch.agent_id,
@@ -118,13 +133,22 @@ impl KernelRuntimeState {
         record_remote_prompt_dispatch_test_stage(&dispatch.prompt_id, "attachments_serialized");
         #[cfg(test)]
         record_remote_prompt_dispatch_test_stage(&dispatch.prompt_id, "worker_submission_started");
-        let result = submit_remote_prompt_to_worker_with_binding_refresh(
-            self,
-            &mut dispatch,
-            prompt,
-            attachments,
-        )
-        .await;
+        let (session_id, agent_id, prompt_id) = (
+            dispatch.session_id.clone(),
+            dispatch.agent_id.clone(),
+            dispatch.prompt_id.clone(),
+        );
+        let result = tokio::select! {
+            result = submit_remote_prompt_to_worker_with_binding_refresh(
+                self,
+                &mut dispatch,
+                prompt,
+                attachments,
+            ) => result,
+            // Stopped meanwhile: the home has ended the turn and owes the worker a stop for
+            // whatever this submission still starts there.
+            () = self.remote_prompt_ended(&session_id, &agent_id, &prompt_id) => return None,
+        };
         #[cfg(test)]
         record_remote_prompt_dispatch_test_stage(&dispatch.prompt_id, "worker_submission_returned");
         let result = match result {

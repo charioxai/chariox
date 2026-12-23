@@ -13,10 +13,34 @@ pub(super) struct RemotePromptRecoveryClaimEntry {
     generation: u64,
     active_prompt_id: Option<String>,
     pending_dispatches: std::collections::VecDeque<crate::app::KernelRemotePromptDispatch>,
+    /// Rung when the home ends the claimed turn itself, so the claim's owner stops waiting for it.
+    ended: Arc<tokio::sync::Notify>,
 }
 
 pub(super) type RemotePromptRecoveryClaimStore =
     Arc<std::sync::Mutex<BTreeMap<(String, String), RemotePromptRecoveryClaimEntry>>>;
+
+pub(super) fn remote_prompt_ended_signal(
+    claims: &RemotePromptRecoveryClaimStore,
+    session_id: &str,
+    agent_id: &str,
+) -> Option<Arc<tokio::sync::Notify>> {
+    claims
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(session_id.to_string(), agent_id.to_string()))
+        .map(|entry| Arc::clone(&entry.ended))
+}
+
+pub(super) fn note_remote_prompt_ended(
+    claims: &RemotePromptRecoveryClaimStore,
+    session_id: &str,
+    agent_id: &str,
+) {
+    if let Some(ended) = remote_prompt_ended_signal(claims, session_id, agent_id) {
+        ended.notify_one();
+    }
+}
 
 // Projection drains retain their generation-only domain; recovery claims also own dispatch intent.
 pub(super) type RemotePromptProjectionDrainClaimStore =
@@ -549,24 +573,12 @@ impl KernelRuntimeState {
                 )
                 .await;
         }
-        let refresh_agent_id = agent_id.to_string();
-        let stale_leased_agent_id = stale_binding.leased_agent_id.clone();
-        let refresh_stale_provider_run_id = stale_provider_run_id.to_string();
         let rebound = self
-            .with_app_side_effect_blocking(move |app| {
-                let agent = app.agents().get_agent(&refresh_agent_id)?;
-                let Some(current_binding) = agent.remote_execution() else {
-                    return Ok(None);
-                };
-                if current_binding.leased_agent_id != stale_leased_agent_id
-                    || current_binding.active_worker_provider_run_id.as_deref()
-                        != Some(refresh_stale_provider_run_id.as_str())
-                {
-                    return Ok(None);
-                }
-                app.refresh_remote_agent_binding_authorized(&refresh_agent_id, &|| Ok(()))
-                    .map(Some)
-            })
+            .refresh_stale_remote_agent_binding(
+                agent_id,
+                &stale_binding.leased_agent_id,
+                stale_provider_run_id,
+            )
             .await?;
         let Some(rebound) = rebound else {
             return Ok(());
@@ -1346,8 +1358,22 @@ impl KernelRuntimeState {
         let mut attempt = 0_u32;
         loop {
             attempt = attempt.saturating_add(1);
-            tokio::time::sleep(remote_prompt_recovery_delay(attempt)).await;
-            match self.reconcile_remote_prompt_worker_receipt(dispatch).await {
+            let ask = async {
+                tokio::time::sleep(remote_prompt_recovery_delay(attempt)).await;
+                self.reconcile_remote_prompt_worker_receipt(dispatch).await
+            };
+            // Stop ends the turn at home; the next message must not wait for this answer.
+            let receipt = tokio::select! {
+                receipt = ask => receipt,
+                () = self.remote_prompt_ended(
+                    &dispatch.session_id,
+                    &dispatch.agent_id,
+                    &dispatch.prompt_id,
+                ) => Err(DaemonError::NoActivePrompt {
+                    session_id: dispatch.session_id.clone(),
+                }),
+            };
+            match receipt {
                 Ok(provider_run_id) => {
                     match self
                         .finish_remote_prompt_dispatch(dispatch.clone(), Ok(provider_run_id))

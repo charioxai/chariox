@@ -5,8 +5,16 @@
 //! its own lease ceiling, and an ordinary kernel enforces none, so neither
 //! elapsed time nor the removal of the agent or its Room ends the obligation.
 //! It belongs to the exact lease and run, not to the Room, and is swept without it.
+use super::remote_prompt_lifecycle_runtime::remote_prompt_cancellation_should_treat_as_settled;
+use super::remote_prompt_stop_runtime::{AskedWorker, WorkerStopAnswer};
+use super::remote_prompt_worker_submission_runtime::remote_prompt_error_should_retry_transport;
 use super::*;
 use crate::durable_state::agent_lifecycle::{Operation, UnstoppedWorkerRun, WorkerStopMutation};
+use crate::transport::relay_peer::LeasedPromptReceiptPhase;
+
+/// No worker names a run like this: a stop with it only finds out whether the worker still holds
+/// the leased agent.
+const NO_RUN: &str = "no-run";
 
 /// Longest wait between two attempts to reach a worker that does not answer.
 const MAX_RETRY_DELAY_MS: u64 = 10 * 60 * 1_000;
@@ -39,9 +47,10 @@ impl KernelRuntimeState {
     }
 
     /// Asks each worker to cancel the run the home gave up on. An obligation ends
-    /// only when the worker acknowledges the cancellation or answers that it no
-    /// longer holds the run or its leased agent. Any other answer, including
-    /// none, keeps it for a later sweep, spaced further apart after each failure.
+    /// only when the worker answers: it took the stop, or no longer holds the run or
+    /// its leased agent. Until a run whose stop was taken is over, the agent's next
+    /// message still waits for it. Any other answer, including none, keeps the
+    /// obligation, spaced further apart after each failure.
     pub(super) async fn discharge_worker_stop_obligations(
         &self,
         now: u64,
@@ -54,31 +63,36 @@ impl KernelRuntimeState {
             .filter(|run| run.next_attempt_ms <= now && self.home_turn_is_settled(run))
             .collect();
         let attempts = futures_util::future::join_all(due.into_iter().map(|run| async move {
-            let stopped = match self
-                .peer_request_to_worker(
-                    run.binding.clone(),
-                    RelayPeerRequest::CancelLeasedPrompt {
-                        leased_agent_id: run.binding.leased_agent_id.clone(),
-                        home_prompt_id: run.home_prompt_id.clone(),
-                        worker_provider_run_id: run.worker_provider_run_id.clone(),
-                    },
-                )
+            let asked = self.ask_worker_to_stop(&run).await;
+            let answer = self
+                .take_rest_of_stopped_run(&run, asked, None)
                 .await
-            {
-                Ok(Ok(RelayPeerResponse::LeasedPromptCancelled { .. })) => true,
-                Ok(Err(error)) => super::remote_prompt_lifecycle_runtime::remote_prompt_cancellation_should_treat_as_settled(&error),
-                _ => false,
-            };
-            (run, stopped)
+                .unwrap_or(WorkerStopAnswer::Unknown);
+            (run, answer)
         }))
         .await;
-        for (run, stopped) in attempts {
-            let mutation = if stopped {
+        for (run, answer) in attempts {
+            // An unknown turn is asked for once more: a worker that has just come back may still
+            // restore it.
+            let over = match answer {
+                WorkerStopAnswer::Stopped => true,
+                WorkerStopAnswer::Stopping => {
+                    self.remember_taken_worker_stop(&run);
+                    true
+                }
+                WorkerStopAnswer::Absent => run.attempts > 0,
+                _ => false,
+            };
+            let mutation = if over {
                 WorkerStopMutation::Discharge(run)
             } else {
-                let delay = crate::durable_state::agent_lifecycle::SWEEP_MS
-                    .saturating_mul(1 << run.attempts.min(10))
-                    .min(MAX_RETRY_DELAY_MS);
+                let sweep = crate::durable_state::agent_lifecycle::SWEEP_MS;
+                let delay = match answer {
+                    WorkerStopAnswer::Absent => sweep,
+                    _ => sweep
+                        .saturating_mul(1 << run.attempts.min(10))
+                        .min(MAX_RETRY_DELAY_MS),
+                };
                 WorkerStopMutation::Retry {
                     run,
                     next_attempt_ms: now.saturating_add(delay),
@@ -89,6 +103,143 @@ impl KernelRuntimeState {
                 .agent_lifecycle(Operation::WorkerStop(mutation))?;
         }
         Ok(())
+    }
+
+    /// Tells the worker to stop one run.
+    pub(super) async fn ask_worker_to_stop(&self, run: &UnstoppedWorkerRun) -> AskedWorker {
+        let mut worker_provider_run_id =
+            Some(run.worker_provider_run_id.clone()).filter(|run| !run.is_empty());
+        let named = worker_provider_run_id.is_some();
+        let answer = self
+            .stop_answer(run, named, &mut worker_provider_run_id)
+            .await;
+        AskedWorker {
+            answer,
+            worker_provider_run_id,
+        }
+    }
+
+    async fn stop_answer(
+        &self,
+        run: &UnstoppedWorkerRun,
+        named: bool,
+        worker_provider_run_id: &mut Option<String>,
+    ) -> WorkerStopAnswer {
+        if !named {
+            match self
+                .stopped_prompt_receipt(run, worker_provider_run_id)
+                .await
+            {
+                // A worker that lost the agent with everything it stored refuses the question.
+                WorkerStopAnswer::Stopping | WorkerStopAnswer::Unknown => {}
+                settled => return settled,
+            }
+        }
+        let cancelled_run = worker_provider_run_id
+            .clone()
+            .unwrap_or_else(|| NO_RUN.to_string());
+        match self
+            .peer_request_to_worker(
+                run.binding.clone(),
+                RelayPeerRequest::CancelLeasedPrompt {
+                    leased_agent_id: run.binding.leased_agent_id.clone(),
+                    home_prompt_id: run.home_prompt_id.clone(),
+                    worker_provider_run_id: cancelled_run,
+                },
+            )
+            .await
+        {
+            Ok(Ok(RelayPeerResponse::LeasedPromptCancelled { .. })) => WorkerStopAnswer::Stopping,
+            Ok(Err(error))
+                if remote_prompt_cancellation_should_treat_as_settled(&error)
+                    && !error.is_no_active_prompt() =>
+            {
+                WorkerStopAnswer::Stopped
+            }
+            // A worker that does not run this prompt refuses the stop; its receipt says whether
+            // the prompt is over there or never reached it (a lease renewed since).
+            Ok(Err(error)) if !remote_prompt_error_should_retry_transport(&error) => {
+                let receipt = if named {
+                    self.stopped_prompt_receipt(run, worker_provider_run_id)
+                        .await
+                } else {
+                    // Read just now.
+                    WorkerStopAnswer::Stopping
+                };
+                match receipt {
+                    WorkerStopAnswer::Stopped | WorkerStopAnswer::Silent => receipt,
+                    _ if error.is_no_active_prompt() => WorkerStopAnswer::Absent,
+                    _ => WorkerStopAnswer::Unknown,
+                }
+            }
+            other => worker_did_not_settle(&other),
+        }
+    }
+
+    /// What the worker's receipt says about a stopped prompt, and the run it names. `Stopping`:
+    /// accepted and not over. Asking also keeps a prompt the worker never got from being admitted
+    /// there later.
+    async fn stopped_prompt_receipt(
+        &self,
+        run: &UnstoppedWorkerRun,
+        worker_provider_run_id: &mut Option<String>,
+    ) -> WorkerStopAnswer {
+        let receipt = match self
+            .peer_request_to_worker(
+                run.binding.clone(),
+                RelayPeerRequest::ReconcileLeasedPromptReceipt {
+                    leased_agent_id: run.binding.leased_agent_id.clone(),
+                    home_prompt_id: run.home_prompt_id.clone(),
+                    execution_lease_id: run.binding.execution_lease_id.clone(),
+                },
+            )
+            .await
+        {
+            Ok(Ok(RelayPeerResponse::LeasedPromptReceiptQueried {
+                receipt: Some(receipt),
+            })) if receipt.home_prompt_id == run.home_prompt_id => receipt,
+            Ok(Err(error)) if remote_prompt_cancellation_should_treat_as_settled(&error) => {
+                return WorkerStopAnswer::Stopped;
+            }
+            other => return worker_did_not_settle(&other),
+        };
+        if !receipt.worker_provider_run_id.is_empty() {
+            *worker_provider_run_id = Some(receipt.worker_provider_run_id);
+        }
+        match receipt.phase {
+            LeasedPromptReceiptPhase::Completed
+            | LeasedPromptReceiptPhase::AdmissionRejected(_)
+            | LeasedPromptReceiptPhase::WaitingForMemory => WorkerStopAnswer::Stopped,
+            _ if worker_provider_run_id.is_none() => WorkerStopAnswer::Unknown,
+            _ => WorkerStopAnswer::Stopping,
+        }
+    }
+
+    /// The next message of an agent that is gone never comes, so its run is not remembered.
+    fn remember_taken_worker_stop(&self, run: &UnstoppedWorkerRun) {
+        let mut taken = self.taken_worker_stops();
+        taken.retain(|other| {
+            !same_stop(other, run) && self.owned.agent_store.get_agent(&other.agent_id).is_ok()
+        });
+        if self.owned.agent_store.get_agent(&run.agent_id).is_ok() {
+            taken.push(run.clone());
+        }
+    }
+
+    pub(super) fn taken_worker_stops(&self) -> std::sync::MutexGuard<'_, Vec<UnstoppedWorkerRun>> {
+        self.owned
+            .taken_worker_stops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn discharge_worker_stop(&self, run: UnstoppedWorkerRun) -> Result<(), DaemonError> {
+        self.taken_worker_stops()
+            .retain(|other| !same_stop(other, &run));
+        self.owned
+            .durable_state_store
+            .agent_lifecycle(Operation::WorkerStop(WorkerStopMutation::Discharge(run)))
+            .map(|_| ())
     }
 
     /// The home turn the worker run belonged to is no longer active: the
@@ -102,6 +253,27 @@ impl KernelRuntimeState {
             .prompt_state_owner
             .active_prompt_for_agent(&session, &run.agent_id)
             .is_none_or(|prompt| prompt.id() != run.home_prompt_id)
+    }
+}
+
+pub(super) fn same_stop(left: &UnstoppedWorkerRun, right: &UnstoppedWorkerRun) -> bool {
+    left.binding.execution_lease_id == right.binding.execution_lease_id
+        && left.home_prompt_id == right.home_prompt_id
+        && left.worker_provider_run_id == right.worker_provider_run_id
+}
+
+/// Whether a worker that did not settle the stop was out of reach or said something else.
+pub(super) fn worker_did_not_settle(
+    answer: &Result<Result<RelayPeerResponse, DaemonError>, tokio::time::error::Elapsed>,
+) -> WorkerStopAnswer {
+    match answer {
+        Err(_) => WorkerStopAnswer::Silent,
+        Ok(Err(error))
+            if error.is_peer_answer_lost() || remote_prompt_error_should_retry_transport(error) =>
+        {
+            WorkerStopAnswer::Silent
+        }
+        Ok(_) => WorkerStopAnswer::Unknown,
     }
 }
 

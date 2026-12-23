@@ -22,9 +22,10 @@ struct Worker {
 }
 
 /// The worker kernel as `run` starts it: handed-over clients first, then restart recovery and
-/// the relay connector on one router.
-fn start_worker(config: &DaemonConfig) -> Worker {
-    let app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+/// the relay connector on one router. In this test both programs share one process, so the next
+/// one waits for the background tasks of the stopped one to let go of the durable state.
+async fn start_worker(config: &DaemonConfig) -> Worker {
+    let app = crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await;
     app.adopt_handed_over_clients();
     let app = Arc::new(Mutex::new(app));
     let router = Arc::new(
@@ -167,7 +168,7 @@ async fn worker_hot_reload_keeps_lease_async() {
     worker_config.relay_token = Some("lease-hot-reload".into());
     worker_config.relay_heartbeat_ms = 50;
     worker_config.accept_remote_leases = true;
-    let worker = start_worker(&worker_config);
+    let worker = start_worker(&worker_config).await;
     wait_for_daemon_registration(registry.clone(), &worker_config.daemon_id).await;
 
     let mut home_config = DaemonConfig::for_tests();
@@ -254,7 +255,7 @@ async fn worker_hot_reload_keeps_lease_async() {
     drop(worker.app);
     drop(worker._recovery);
     crate::hot_reload::pass_prepared_to_next_program_for_tests(prepared);
-    let worker = start_worker(&worker_config);
+    let worker = start_worker(&worker_config).await;
     {
         let app = worker.app.lock().await;
         let backing = app

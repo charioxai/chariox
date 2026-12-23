@@ -129,8 +129,13 @@ enum Start {
     NextProgram,
 }
 
+/// Whether the kernel has begun to stop, for its end or for a hot reload.
+pub(crate) fn closed() -> bool {
+    CLOSED.load(Ordering::Acquire)
+}
+
 fn refused(start: Start) -> bool {
-    start == Start::Spawn && CLOSED.load(Ordering::Acquire)
+    start == Start::Spawn && closed()
 }
 
 // Keep shell/native entry policies aligned with the standard pre-exec hook.

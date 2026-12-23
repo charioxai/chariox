@@ -4,8 +4,8 @@ use crate::agent_move::peer::{
     AgentMoveChunk, AgentMovePeerRequest as Request, AgentMovePeerResponse as Response,
 };
 use crate::agent_move::{
-    error as move_error, AgentMoveArtifactKind, AgentMoveCapture, AgentMoveMaterialization,
-    HomeMoveOperation, MOVE_CHUNK_BYTES,
+    error as move_error, AgentMoveArtifactKind, AgentMoveCapture, AgentMoveIdentity,
+    AgentMoveMaterialization, HomeMoveOperation, MOVE_CHUNK_BYTES,
 };
 impl KernelRuntimeState {
     pub(super) async fn materialize_agent_move(
@@ -174,6 +174,30 @@ impl KernelRuntimeState {
         Ok(true)
     }
 
+    /// The target may be waiting for this kernel, so the app lock is free while it answers.
+    pub(super) async fn bind_moved_agent(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        identity: &AgentMoveIdentity,
+        primary: &std::path::Path,
+    ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        let mut plan = self
+            .with_authorized_app_side_effect(|app| {
+                app.prepare_agent_move_binding(agent, identity, primary)
+            })
+            .await?;
+        let authorizer = self.clone();
+        plan.authorizer = Arc::new(move || authorizer.authorize_current_external_command());
+        let placed = Box::pin(plan.execute()).await?;
+        let moved = self
+            .with_authorized_app_side_effect(|app| app.commit_agent_move_binding(&placed))
+            .await;
+        if moved.is_err() {
+            Box::pin(placed.release()).await;
+        }
+        moved
+    }
+
     pub(super) async fn move_peer_target(
         &self,
         operation: &HomeMoveOperation,
@@ -183,12 +207,12 @@ impl KernelRuntimeState {
             return Err(move_error("Move target is local"));
         }
         let (target, relay) = self
-            .with_app_side_effect(|app| {
-                app.resolve_agent_move_kernel(
-                    &operation.original_agent,
-                    &operation.identity.target_kernel_id,
-                )
-            })
+            .with_app_side_effect(|app| app.remote_worker_route())
+            .await
+            .resolve_agent_move_kernel(
+                &operation.original_agent,
+                &operation.identity.target_kernel_id,
+            )
             .await?;
         if target.kernel_id != operation.identity.target_kernel_id
             || crate::runtime::terminal_pairings::public_key_thumbprint(&target.public_key)

@@ -11,6 +11,7 @@ mod fanout_after_renewal;
 mod idle_traffic;
 mod kernel_protocol;
 mod leased_prompt_run_change;
+mod leased_prompt_stop;
 mod network_path;
 mod old_worker_terminals;
 mod ordinary_lease_caller;
@@ -37,8 +38,11 @@ mod lease_fresh_dir_after_restart;
 #[cfg(unix)]
 mod lease_hot_reload;
 #[cfg(unix)]
+mod lease_hot_reload_admission;
+#[cfg(unix)]
 mod lease_hot_reload_pending;
 #[cfg(unix)]
 mod lease_hot_reload_unclaimed;
+mod lease_without_app_lock;
 mod machine_rebind;
 mod skills_stale_lease;

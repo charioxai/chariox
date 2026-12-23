@@ -928,6 +928,7 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
     let successor_prompt_id = active_successor.id().to_string();
 
     let mut submit_count = 0;
+    let mut stopped_turn_confirmed = false;
     loop {
         let (request_id, target_id, request) = next_successor_peer_request(
             &mut peer_requests,
@@ -951,6 +952,67 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
                     &home_public_key,
                     RelayPeerResponse::LeasedAgentRemoteExtensionManifestUpdated {
                         leased_agent_id: LEASED_AGENT_ID.to_string(),
+                    },
+                )
+                .await;
+            }
+            // "No active prompt" may also come from a worker that has not restored the turn yet,
+            // so the home asks once more what became of it before it hands over the successor.
+            RelayPeerRequest::CancelLeasedPrompt {
+                home_prompt_id: request_prompt_id,
+                ..
+            } => {
+                assert_eq!(request_prompt_id, home_prompt_id);
+                assert_eq!(submit_count, 0);
+                crate::transport::relay_client::resolve_pending_peer_error_for_test(
+                    &relay_state,
+                    request_id,
+                    WORKER_ID.to_string(),
+                    chariox_relay::protocol::RelayError {
+                        code: "relay_request_failed".to_string(),
+                        message: "session `worker-session` has no active prompt".to_string(),
+                        retryable: false,
+                    },
+                )
+                .await;
+            }
+            RelayPeerRequest::ReconcileLeasedPromptReceipt {
+                home_prompt_id: request_prompt_id,
+                ..
+            } => {
+                assert_eq!(request_prompt_id, home_prompt_id);
+                assert_eq!(submit_count, 0);
+                stopped_turn_confirmed = true;
+                acknowledge_peer_request(
+                    &relay_state,
+                    request_id,
+                    &worker_private_key,
+                    &home_public_key,
+                    RelayPeerResponse::LeasedPromptReceiptQueried {
+                        receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
+                            home_prompt_id: home_prompt_id.clone(),
+                            worker_provider_run_id: WORKER_RUN_ID.to_string(),
+                            phase:
+                                crate::transport::relay_peer::LeasedPromptReceiptPhase::Completed,
+                            target_home_prompt_id: None,
+                            execution_lease_id: None,
+                        }),
+                    },
+                )
+                .await;
+            }
+            RelayPeerRequest::DrainLeasedRuntimeProjection {
+                provider_run_id, ..
+            } if provider_run_id == WORKER_RUN_ID => {
+                assert_eq!(submit_count, 0);
+                acknowledge_peer_request(
+                    &relay_state,
+                    request_id,
+                    &worker_private_key,
+                    &home_public_key,
+                    RelayPeerResponse::LeasedRuntimeProjectionDrained {
+                        event: None,
+                        projection_sequence: None,
                     },
                 )
                 .await;
@@ -986,6 +1048,10 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
                     git_context.source_attachment_id.as_deref(),
                     Some(attachment_id.as_str()),
                     "the request context should retain the originating home attachment"
+                );
+                assert!(
+                    stopped_turn_confirmed,
+                    "the successor waits until the worker says that the stopped turn is over"
                 );
                 submit_count += 1;
                 assert_eq!(submit_count, 1, "successor dispatch must be claimed once");
@@ -1168,7 +1234,7 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
 }
 
 #[tokio::test]
-async fn dispatching_cancellation_waits_for_exact_receipt_without_replay() {
+async fn dispatching_cancellation_ends_at_home_and_stops_the_exact_receipts_run_without_replay() {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.relay_url = Some(RELAY_URL.to_string());
     config.relay_token = Some("cancel-ack-test-token".to_string());
@@ -1469,12 +1535,33 @@ async fn dispatching_cancellation_waits_for_exact_receipt_without_replay() {
         "an unrelated receipt must not bind a provider run"
     );
 
-    // The mismatched receipt above scheduled the production read-only retry under its
-    // per-agent claim. Consume that retry instead of starting a competing recovery call.
+    // The worker gives no word that ends the turn, so the home does and owes the worker a stop.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .expect("home session should remain available");
+            if runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the home should end the stopped turn without the worker");
+    assert_eq!(runtime.unstopped_worker_runs_for_test(), 1);
+
     let (receipt_request_id, target_id, request) = next_peer_request(
         &mut peer_requests,
         &worker_private_key,
-        "scheduled read-only receipt retry",
+        "receipt question of the owed stop",
     )
     .await;
     assert_eq!(target_id, WORKER_ID);
@@ -1522,18 +1609,6 @@ async fn dispatching_cancellation_waits_for_exact_receipt_without_replay() {
     assert_eq!(leased_agent_id, LEASED_AGENT_ID);
     assert_eq!(home_prompt_id, prompt_id);
     assert_eq!(worker_provider_run_id, WORKER_RUN_ID);
-    let binding = runtime
-        .owned
-        .agent_store
-        .get_agent(&agent_id)
-        .expect("home agent should remain available");
-    assert_eq!(
-        binding
-            .remote_execution()
-            .and_then(|remote| remote.active_worker_provider_run_id.as_deref()),
-        Some(WORKER_RUN_ID),
-        "the cancellation is routed while the ACKed worker run owns the lease"
-    );
     acknowledge_peer_request(
         &relay_state,
         cancel_request_id,
@@ -1548,77 +1623,15 @@ async fn dispatching_cancellation_waits_for_exact_receipt_without_replay() {
     )
     .await;
 
-    let (drain_request_id, target_id, request) = next_peer_request(
-        &mut peer_requests,
-        &worker_private_key,
-        "authoritative cancellation projection drain",
-    )
-    .await;
-    assert_eq!(target_id, WORKER_ID);
-    assert!(matches!(
-        request,
-        RelayPeerRequest::DrainLeasedRuntimeProjection {
-            leased_agent_id,
-            provider_run_id,
-            pump_output: true,
-            ..
-        } if leased_agent_id == LEASED_AGENT_ID && provider_run_id == WORKER_RUN_ID
-    ));
-    acknowledge_peer_request(
-        &relay_state,
-        drain_request_id,
-        &worker_private_key,
-        &home_public_key,
-        RelayPeerResponse::LeasedRuntimeProjectionDrained {
-            projection_sequence: None,
-            event: Some(
-                crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
-                    home_session_id: session_id.clone(),
-                    home_agent_id: agent_id.clone(),
-                    provider_run_id: WORKER_RUN_ID.to_string(),
-                    provider_run: None,
-                    prompts: Vec::new(),
-                    output_chunks: Vec::new(),
-                    notices: Vec::new(),
-                    completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
-                        model_usage: Vec::new(),
-                        background_notifications: Vec::new(),
-                        failure: None,
-                        message_id: "cancel-ack-completion".to_string(),
-                        completed_at_ms: 1,
-                        home_prompt_id: Some(prompt_id.clone()),
-                        provider_termination: None,
-                    }],
-                },
-            ),
-        },
-    )
-    .await;
+    assert_eq!(
+        runtime.unstopped_worker_runs_for_test(),
+        1,
+        "the worker took the stop, and its run is not over yet"
+    );
     assert!(
         peer_requests.try_recv().is_err(),
-        "the home kernel must forward one cancellation request and drain without replay"
+        "the home kernel must forward one cancellation request without replay"
     );
-
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            let session = runtime
-                .owned
-                .session_store
-                .get_session(&session_id)
-                .expect("home session should remain available");
-            if runtime
-                .owned
-                .prompt_state_owner
-                .active_prompt_for_agent(&session, &agent_id)
-                .is_none()
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the exact terminal projection should settle the cancelled prompt");
 }
 
 #[tokio::test]

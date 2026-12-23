@@ -387,6 +387,12 @@ pub struct AgentInstance {
 }
 
 impl AgentInstance {
+    /// The worker already knows the agent by the draft's id.
+    pub(super) fn take_identity(&mut self, draft: &Self) {
+        self.id.clone_from(&draft.id);
+        self.agent_ref.clone_from(&draft.agent_ref);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: impl Into<String>,

@@ -7498,29 +7498,45 @@ mod dispatch_settlement {
             .finish_remote_prompt_dispatch(dispatch, Ok("worker-run-cancelling".to_string()))
             .await
             .unwrap();
-        let session = runtime
+        // Nobody answers the stop, so the home ends the turn and keeps the exact run it owes the
+        // worker a stop for: the acknowledgement was recorded under the cancellation.
+        let active = || {
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap();
+            runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(prompt) = active() {
+                assert_eq!(prompt.id(), prompt_id);
+                assert_eq!(prompt.status(), crate::session::PromptStatus::Cancelling);
+                assert_eq!(
+                    prompt.durable_delivery_provider_run_id(),
+                    Some("worker-run-cancelling")
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a stop nobody answers ends the turn at home");
+        let owed = runtime
             .owned
-            .session_store
-            .get_session(&session_id)
+            .durable_state_store
+            .unstopped_worker_runs()
             .unwrap();
-        let prompt = runtime
-            .owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, &agent_id)
-            .unwrap();
-        assert_eq!(prompt.id(), prompt_id);
-        assert_eq!(prompt.status(), crate::session::PromptStatus::Cancelling);
         assert_eq!(
-            prompt.durable_delivery_phase(),
-            Some(crate::session::DurablePromptDeliveryPhase::Delivered)
-        );
-        assert_eq!(
-            prompt.durable_delivery_provider_run_id(),
-            Some("worker-run-cancelling")
-        );
-        assert_eq!(
-            session.active_prompt_for_agent(&agent_id).unwrap().status(),
-            crate::session::PromptStatus::Cancelling
+            owed.iter()
+                .map(|run| (
+                    run.home_prompt_id.as_str(),
+                    run.worker_provider_run_id.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [(prompt_id.as_str(), "worker-run-cancelling")]
         );
     }
 
