@@ -910,7 +910,20 @@ impl KernelRuntimeState {
                 })
                 .unwrap_or_else(|| failure.notice())
         });
-        project_terminal_failure_chunk(&mut poll_result, failure_notice.as_deref());
+        if active_prompt
+            .as_ref()
+            .zip(failure.as_ref())
+            .is_some_and(|(prompt, failure)| {
+                owned.home_decides_failed_turn(provider_run_id, prompt, failure)
+            })
+        {
+            // No line tells the person to send a request again that the home may repeat.
+            poll_result
+                .chunks
+                .retain(|chunk| chunk.kind != crate::terminal::TerminalOutputKind::ProviderError);
+        } else {
+            project_terminal_failure_chunk(&mut poll_result, failure_notice.as_deref());
+        }
         let mut recorded_notice_messages = std::collections::HashSet::new();
         recorded_notice_messages.extend(terminal_failure.iter().cloned());
         recorded_notice_messages.extend(

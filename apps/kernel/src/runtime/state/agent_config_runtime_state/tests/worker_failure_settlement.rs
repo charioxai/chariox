@@ -669,24 +669,28 @@ async fn a_leased_turn_whose_provider_goes_quiet(next_home_prompt: &str) {
             .prompt_state_owner
             .active_prompt_for_agent(&session, agent_id)
     };
-    let prompt = active().expect("the leased turn runs");
+    assert!(active().is_some(), "the leased turn runs");
     let outcome = crate::provider::TurnOutcome::new(
         crate::provider::TurnOutcomeKind::StreamEnded,
         true,
         "The provider stopped responding, so this request was stopped.",
     );
-    assert!(runtime
-        .fail_owned_provider_prompt_with_termination_if_matches(
+    // As the provider's adapter reports it.
+    runtime
+        .apply_owned_structured_output_batch(
             session_id,
             &run_id,
-            &outcome.reason.clone(),
-            false,
-            Some(prompt.id()),
-            None,
-            Some(outcome.clone()),
+            vec![leased.backing_attachment_id.clone()],
+            crate::provider::ProviderPromptSignalBatch {
+                terminal_failure: Some(outcome.reason.clone()),
+                turn_outcome: Some(outcome.clone()),
+                prompt_completed: true,
+                ..Default::default()
+            },
         )
         .await
-        .unwrap());
+        .unwrap();
+    assert!(active().is_none(), "the leased turn has ended");
 
     assert!(
         !runtime

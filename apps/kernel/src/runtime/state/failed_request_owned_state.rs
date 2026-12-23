@@ -5,6 +5,22 @@
 use super::*;
 
 impl KernelRuntimeOwnedState {
+    /// Row 1930: a leased turn belongs to its home, which repeats one whose provider stopped
+    /// answering or tells the person that it stopped. Its worker reports the failure alone.
+    pub(super) fn home_decides_failed_turn(
+        &self,
+        provider_run_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+        failure: &crate::provider::TurnOutcome,
+    ) -> bool {
+        prompt.workflow_run_id().is_none()
+            && self
+                .provider_run_projection
+                .is_leased_provider_run(provider_run_id)
+            && failure.retryable
+            && failure.kind == crate::provider::TurnOutcomeKind::StreamEnded
+    }
+
     pub(super) fn record_failed_request(
         &self,
         session_id: &str,

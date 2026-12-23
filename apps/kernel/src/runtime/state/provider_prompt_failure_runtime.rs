@@ -327,14 +327,8 @@ impl KernelRuntimeState {
             crate::session::PromptQueueItem,
             u64,
         )> = None;
-        // Row 1930: a leased turn belongs to its home, which repeats one whose provider stopped
-        // answering or tells the person that it stopped. Its worker reports the failure alone.
-        let home_decides = active_prompt.workflow_run_id().is_none()
-            && owned
-                .provider_run_projection
-                .is_leased_provider_run(provider_run_id)
-            && failure.retryable
-            && failure.kind == crate::provider::TurnOutcomeKind::StreamEnded;
+        let home_decides =
+            owned.home_decides_failed_turn(provider_run_id, &active_prompt, &failure);
         let mut settlement_guard = None;
         let task_settlement = if !failure.is_error() {
             // A stop the person made (from Health) ends the task as a Stop does.
