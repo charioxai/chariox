@@ -39,7 +39,7 @@ impl KernelBrowserHost {
         let Some(user_id) = user_id.map(str::trim).filter(|id| !id.is_empty()) else {
             return Ok(());
         };
-        let (current, next, profile_changed) = {
+        let (current, next, old_key, profile_changed) = {
             let state = self
                 .inner
                 .lock()
@@ -50,7 +50,8 @@ impl KernelBrowserHost {
                 account_owner::profile_user_key(crate::session::DEFAULT_LOCAL_USER_ID, &current);
             let new_key =
                 account_owner::profile_user_key(crate::session::DEFAULT_LOCAL_USER_ID, &next);
-            (current, next, old_key != new_key)
+            let changed = old_key != new_key;
+            (current, next, old_key, changed)
         };
         if !profile_changed && current == next {
             return Ok(());
@@ -87,6 +88,28 @@ impl KernelBrowserHost {
                 }
             }
         }
+        let effective_key =
+            account_owner::profile_user_key(crate::session::DEFAULT_LOCAL_USER_ID, &effective_next);
+        let fallback_changed = !profile_changed && old_key != effective_key;
+        let _fallback_fence = if fallback_changed {
+            let (fallback_browsers, fallback_gates, _roots) =
+                self.take_active_controllers_under_fence(false)?;
+            let fence = PurgeFence(&self.inner);
+            for gate in fallback_gates {
+                drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+            for (_, browser) in fallback_browsers {
+                let mut backend = browser
+                    .lock()
+                    .map_err(|_| "MD-2: browser operation lock poisoned")?;
+                if let Err(error) = backend.retire() {
+                    errors.push(error);
+                }
+            }
+            Some(fence)
+        } else {
+            None
+        };
         {
             let mut state = self
                 .inner
@@ -779,23 +802,67 @@ done
             "Account B must get its isolated profile even when owner-record persistence fails"
         );
 
-        // Likewise, if the initial owner claim on a fresh machine fails to persist, fail closed to
-        // an account-scoped profile instead of polluting unclaimed "local".
+        // Likewise, if the initial owner claim on a fresh machine with a live Browser fails to
+        // persist, fail closed AND retire the live pre-link controller so subsequent Browser ops
+        // actually run on the isolated account profile instead of the cached "local" controller.
+        crate::test_support::isolated_env_test!();
         let fresh_dir = TestTempDir::new("row1547-initial-claim-write-failure");
         let fresh_root = fresh_dir.join("state");
         std::fs::create_dir_all(&fresh_root).unwrap();
+        let controller = fresh_dir.join("controller.sh");
+        std::fs::write(&controller, CONTROLLER).unwrap();
+        let script = fresh_dir.join("host.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "mkdir -p \"$2\"\nexec /bin/sh '{}' \"$2\"\n",
+                controller.display()
+            ),
+        )
+        .unwrap();
+        std::env::set_var("CHARIOX_KERNEL_BROWSER_SCRIPT", &script);
+        std::env::set_var("CHARIOX_BROWSER_CONTROLLER_NODE", "/bin/sh");
         let fresh_host = KernelBrowserHost::new(fresh_root.clone());
+        let start_local = |host: &KernelBrowserHost| {
+            host.protected_request(
+                "local",
+                None,
+                "host.browser",
+                serde_json::json!({"op": "start"}),
+                serde_json::json!({"values":[],"targets":[],"unknown":false}),
+            )
+        };
+        start_local(&fresh_host).unwrap();
         let pre_link_local = fresh_host.profile_root("local");
+        assert!(
+            pre_link_local.join("boots").exists(),
+            "pre-link controller must boot on local profile"
+        );
         std::fs::create_dir_all(account_owner::owner_file_path(&fresh_host.root)).unwrap();
         let err = fresh_host.sync_cloud_owner(Some("user-a")).unwrap_err();
         assert!(
             err.contains("failed to persist browser account owner"),
             "{err}"
         );
+        let isolated_profile = fresh_host.profile_root("local");
         assert_ne!(
-            fresh_host.profile_root("local"),
-            pre_link_local,
+            isolated_profile, pre_link_local,
             "initial Cloud link must fail closed when owner record cannot be persisted"
         );
+        assert!(
+            !fresh_host
+                .inner
+                .lock()
+                .unwrap()
+                .browsers
+                .contains_key("local"),
+            "failed initial claim must retire the live pre-link controller"
+        );
+        start_local(&fresh_host).unwrap();
+        assert!(
+            isolated_profile.join("boots").exists(),
+            "post-failure Browser operation must boot on the isolated profile, not the cached pre-link controller"
+        );
+        fresh_host.shutdown().unwrap();
     }
 }
