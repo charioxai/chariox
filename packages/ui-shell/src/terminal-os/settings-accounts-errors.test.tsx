@@ -143,10 +143,11 @@ test("row 1809: RemoveDialog shows plain-word refusal naming the Room when an ac
   const row = host.querySelector('[data-settings-account="acct-work"]')!
   await act(async () => { row.querySelector<HTMLButtonElement>('[data-action="account-options"]')!.click() })
   let removeOption: HTMLButtonElement | undefined
-  while (!removeOption) {
+  while (!removeOption && !t.signal.aborted) {
     await settle()
     removeOption = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find(button => /Remove/i.test(button.textContent ?? ""))
   }
+  assert.ok(removeOption, "the menu offers to remove the account")
   await act(async () => { removeOption!.click() })
   await settle()
 
