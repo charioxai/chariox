@@ -740,7 +740,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (const [node, name] of valueStale) if (mirrored(node)) { if (!dirty.attrs.has(node)) dirty.attrs.set(node, new Set()); dirty.attrs.get(node).add(name); }
       valueStale = [];
     };
-    const sheetText = (sheet, base, depth = 0, clean = null, keep = null, rejectLossy = false) => {
+    const sheetText = (sheet, base, depth = 0, clean = null, keep = null, { rejectLossy = false, shown = null } = {}) => {
       let out = '', chunk = '';
       const flush = () => { out += clean && chunk ? clean(chunk, base) : chunk; chunk = ''; };
       for (const rule of sheet.cssRules) {
@@ -756,8 +756,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           continue;
         }
         const serialized = keep ? pruned(rule, keep) : rule.cssText + '\n';
-        if (rejectLossy && LOSSY.test(serialized)) throw new Error('lossy CSSOM serialization');
-        chunk += serialized;
+        const lossy = (rejectLossy || shown) && LOSSY.test(serialized);
+        if (lossy && rejectLossy) throw new Error('lossy CSSOM serialization');
+        if (lossy) shownSheets.add(sheet);
+        chunk += lossy ? withShownValues(rule, shown, serialized) : serialized;
       }
       flush();
       return out;
@@ -914,7 +916,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // Only the top document's own sheets: the kernel asks the top world for full sheets, and a shadow
       // root's :host rules cannot be checked by a query.
       if (text.length < FIRST_PAINT_SHEET || window !== window.top || document.readyState === 'loading' || root?.nodeType !== 9 || viewerRetains(text)) return text;
-      const used = sheetText(sheet, base, 0, (chunk, at) => sheetCss(chunk, at, node.ownerDocument), usedBy(root));
+      const used = sheetText(sheet, base, 0, (chunk, at) => sheetCss(chunk, at, node.ownerDocument), usedBy(root), { shown: sheet.href || inlineSource(sheet) ? null : root });
       return used.length < text.length ? used : text;
     };
     // Chrome serializes a var() shorthand that a later declaration partly overrides as empty longhands; such
@@ -926,15 +928,42 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       let own = 0; for (const rule of sheet.cssRules) if (rule.type !== 3 && rule.type !== 10) own++;
       const copy = new CSSStyleSheet(); copy.replaceSync(text); return copy.cssRules.length >= own;
     };
+    // A rule a script adds (styled-components, Emotion) has no source text anywhere: a declaration Chrome leaves empty in it
+    // takes the value the elements under that rule show now, the most common one when a stronger rule sets some of them.
+    const shownSheets = new WeakSet();
+    const EMPTY = /(?<=^|;\s*)(-?[a-z][a-z-]*):\s*;/g;
+    const PSEUDO_ELEMENT = /::?(?:before|after|marker|placeholder|first-line|first-letter|backdrop|file-selector-button)\s*$/;
+    const shownStyles = (selector, root) => {
+      const view = (root.ownerDocument ?? root).defaultView, styles = [];
+      for (const member of split(selector, c => c === ',')) {
+        const pseudo = PSEUDO_ELEMENT.exec(member)?.[0].trim() ?? null;
+        let elements = []; try { elements = root.querySelectorAll((pseudo ? member.replace(PSEUDO_ELEMENT, '') : member).trim() || '*'); } catch {}
+        for (let i = 0; i < elements.length && styles.length < 8; i++) styles.push(view.getComputedStyle(elements[i], pseudo));
+      }
+      return styles;
+    };
+    const mostCommon = values => { const count = new Map(); let best = ''; for (const value of values) { count.set(value, (count.get(value) ?? 0) + 1); if (count.get(value) > (count.get(best) ?? 0)) best = value; } return best; };
+    const withShownValues = (rule, root, text, parent = null) => {
+      const view = (root.ownerDocument ?? root).defaultView;
+      if (!view || 'containerQuery' in rule || rule.media && !view.matchMedia(rule.media.mediaText).matches) return text; // the page shows other values now
+      const selector = rule.selectorText && (parent ? resolveNestedSelector(parent, rule.selectorText) : rule.selectorText), own = selector && rule.style?.cssText;
+      if (own && LOSSY.test(`;${own}`)) {
+        const styles = shownStyles(selector, root), head = `${rule.selectorText} { ${own}`;
+        if (styles.length) text = text.replace(head, () => `${rule.selectorText} { ${own.replace(EMPTY, (_, name) => `${name}: ${mostCommon(styles.map(style => style.getPropertyValue(name)))};`)}`);
+      }
+      for (const child of rule.cssRules ?? []) if (LOSSY.test(child.cssText)) text = withShownValues(child, root, text, selector || parent);
+      return text;
+    };
     // The root (document or shadow root) a sheet belongs to: an imported sheet's is its importer's.
     const sheetScope = sheet => { while (sheet.parentStyleSheet) sheet = sheet.parentStyleSheet; return sheet.ownerNode?.getRootNode?.() ?? sheet.ownerNode?.ownerDocument ?? document; };
+    const inlineSource = sheet => sheet.ownerNode?.localName === 'style' && !sheet.ownerNode.sheet?.media?.length ? sheet.ownerNode.textContent : null;
     const css = (sheet, base) => {
       const scope = sheetScope(sheet), doc = scope.nodeType === 9 ? scope : scope.ownerDocument ?? document;
-      const text = sheetText(sheet, base, 0, (chunk, at) => sheetCss(chunk, at, doc, scope), null, Boolean(sheet.href));
+      const text = sheetText(sheet, base, 0, (chunk, at) => sheetCss(chunk, at, doc, scope), null, { rejectLossy: Boolean(sheet.href), shown: sheet.href || inlineSource(sheet) ? null : scope });
       if (!LOSSY.test(text) && (viewerRetains(text) || wholeCopy(sheet, text))) return text;
       if (sheet.href) throw new Error('incomplete CSSOM serialization');
       // An inline <style>: its own source text is not lossy.
-      const source = sheet.ownerNode?.localName === 'style' && !sheet.ownerNode.sheet?.media?.length ? sheet.ownerNode.textContent : null;
+      const source = inlineSource(sheet);
       return source ? sheetCss(source, base, doc, scope) : text;
     };
     const inlineStyle = (element, base) => { const live = element.style.cssText; return loadViewerOptions(sanitizeMirrorCss(LOSSY.test(live) ? element.getAttribute('style') ?? live : live, base, cssResource), element.ownerDocument); };
@@ -996,7 +1025,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
+    const dispose = () => { continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(shownTimer); shownTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -1695,6 +1724,17 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const sheetSignature = sheet => `${ruleCount(sheet)}:${sheet.disabled}:${sheet.media.mediaText}`;
     // @import rules lead, after any @layer statements (`@layer a; @import ...`).
     const imports = sheet => { try { const LayerRule = sheet?.ownerNode?.ownerDocument?.defaultView?.CSSLayerStatementRule ?? CSSLayerStatementRule; for (const rule of sheet?.cssRules ?? []) { if (rule.type === 3) return true; if (!(rule instanceof LayerRule)) return false; } } catch {} return false; };
+    // Values read from the page's elements (see withShownValues) follow a new element, a theme or a new width: read again after
+    // such a change, at most five times a second.
+    let shownStale = false, shownAt = 0, shownWidth = window.innerWidth, shownTimer = 0;
+    const shownValuesDue = () => {
+      if (dirty.attrs.size || dirty.children.size || dirty.replace.size || dirty.cssom.size || shownWidth !== window.innerWidth) shownStale = true;
+      const wait = shownAt + 200 - performance.now();
+      if (!shownStale || ![...styleNodes.values()].some(entry => shownSheets.has(entry.node.sheet))) return false;
+      if (wait > 0) { shownTimer ||= setTimeout(() => { shownTimer = 0; wake(); }, wait); return false; }
+      shownStale = false; shownAt = performance.now(); shownWidth = window.innerWidth;
+      return true;
+    };
     const styleRecord = (node, record) => {
       record.tag = 'style'; record.attrs = {};
       const sheet = node.sheet, media = sheet ? sheet.media.mediaText : node.getAttribute('media'); record.css = '';
@@ -2190,7 +2230,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const snapshot = (known = [], options = {}) => {
       retained = new Set(known); viewportFirst = options.viewport_first === true; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
       observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
-      clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
+      clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(shownTimer); shownTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // The producer fences the old epoch before calling snapshot. Reclaim the
@@ -2451,9 +2491,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (const node of dirty.scroll) { const id = node && mirrored(node); if (!id || node === document.documentElement) continue; if (node.nodeType === 9 && node !== document && node.defaultView) ops.push({ op: 'scroll', id, scroll: [node.defaultView.scrollX, node.defaultView.scrollY] }); else if (kindOf.get(id) === 'element') { const scroll = node === node.ownerDocument?.documentElement && node.ownerDocument.defaultView ? [node.ownerDocument.defaultView.scrollX, node.ownerDocument.defaultView.scrollY] : [node.scrollLeft, node.scrollTop]; if (scroll[0] || scroll[1]) scrolledIds.add(id); else scrolledIds.delete(id); ops.push({ op: 'scroll', id, scroll }); } }
       // CSSOM edits (insertRule/replaceSync, rule.style writes) produce no mutation record: CDP reports
       // them (sheetChanged); the cheap signature (rule count, disabled) still runs every drain.
+      const shownDue = shownValuesDue();
       for (const [id, entry] of styleNodes) {
         const sheet = entry.node.sheet, signature = sheet ? sheetSignature(sheet) : '';
-        if (dirty.sheets.has(entry.node) || dirty.cssom.has(entry.node) || signature !== entry.signature) {
+        if (dirty.sheets.has(entry.node) || dirty.cssom.has(entry.node) || signature !== entry.signature || shownDue && shownSheets.has(sheet)) {
           let text = '', media = sheet ? sheet.media.mediaText : entry.node.getAttribute('media'); if (media && media.length > 4096) media = null;
           // An unreadable sheet is re-read through CDP when it (re)loaded or its URL changed, not when CDP first reports it
           // or only its disabled state changed. One that is disabled is read when it is turned on.
