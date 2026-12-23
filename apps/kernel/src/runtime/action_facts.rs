@@ -1,8 +1,7 @@
 //! What is known about an action before an agent runs it, in general words: does it change
 //! something, reach other people, spend, delete for good, touch security, or return private
 //! messages. A device decides from these facts, never from an App's name.
-use chariox_app_package::v2::{StandingClass, UiActionEffect};
-use chariox_app_runtime::app_catalog::AppCatalog;
+use chariox_app_package::v2::{StandingClass, UiActionDeclaration, UiActionEffect};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ActionFacts {
@@ -31,8 +30,12 @@ pub(crate) fn waits_while_locked(facts: &ActionFacts) -> bool {
 }
 
 /// The one place that reads what an App signed about its action `action` (its local name).
-pub(crate) fn app_action_facts(app: &AppCatalog, action: &str) -> ActionFacts {
-    let actions = app.ui_actions();
+/// `actions` are all the App declares; `leaves_the_machine` is its signed way out.
+pub(crate) fn app_action_facts(
+    actions: &[UiActionDeclaration],
+    leaves_the_machine: bool,
+    action: &str,
+) -> ActionFacts {
     let classes: Vec<_> = actions
         .iter()
         .filter_map(|action| action.standing.as_ref())
@@ -42,7 +45,7 @@ pub(crate) fn app_action_facts(app: &AppCatalog, action: &str) -> ActionFacts {
         .iter()
         .find(|declared| declared.name == action)
         .map(|declared| declared.effect);
-    signed_facts(effect, &classes, app.leaves_the_machine())
+    signed_facts(effect, &classes, leaves_the_machine)
 }
 
 /// `classes` are those of every action of the App.

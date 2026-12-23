@@ -1248,6 +1248,8 @@ pub enum LockTalkState {
     /// The person stopped; the last words are being worked out. The microphone is off, as in every later state.
     Understanding,
     Heard,
+    /// The agent wants to do something that waits for the unlock.
+    WaitsForUnlock,
     NothingHeard,
     NoMicrophone,
     /// The speech recognition model is not on this device.

@@ -3,6 +3,7 @@
 //! about one action: work set up for later, another screen, and the same acts asked for as a
 //! request (a general tool, a room command, the `chariox` command line).
 use super::kernel_access::{is_agent_messages_write, restricted_request};
+use crate::error::DaemonError;
 use crate::local::{
     CallCommand, CameraCommand, ContactsCommand, DeviceCommand, DeviceRequest, LocalDaemonRequest,
     LocationCommand, MobileCommand, StoreRequest, VoiceCommand, VoiceRequest, WatcherRequest,
@@ -10,6 +11,149 @@ use crate::local::{
 use crate::runtime::action_facts::{
     names_tool, own_tool_facts, plain_tool_name, waits_while_locked,
 };
+
+/// An agent's program gives up on a call that waits much longer.
+const HOLD: std::time::Duration = std::time::Duration::from_secs(8 * 60);
+
+fn still_locked() -> DaemonError {
+    DaemonError::LocalTransport {
+        operation: "locked_phone",
+        message: "The phone is locked, and this waits for the unlock. Tell the person to unlock \
+                  the phone; it has not been done. Then call it again."
+            .into(),
+    }
+}
+
+impl super::KernelRuntimeState {
+    /// The running turn of `agent_id`, when it was spoken on this phone while locked and the
+    /// phone still is.
+    fn locked_turn(&self, session_id: &str, agent_id: &str) -> Option<String> {
+        if !self.device_services().is_locked() {
+            return None;
+        }
+        let session = self.owned.session_store.get_session(session_id).ok()?;
+        self.owned
+            .prompt_state_owner
+            .active_prompt_for_agent_snapshot(&session, agent_id)
+            .filter(|prompt| prompt.spoken_while_locked())
+            .map(|prompt| prompt.id().to_owned())
+    }
+
+    pub(crate) fn turn_waits_for_unlock(&self, session_id: &str, agent_id: &str) -> bool {
+        self.locked_turn(session_id, agent_id).is_some()
+    }
+
+    /// Returns at once in every other turn. In a spoken one it waits for the unlock and then lets
+    /// the same call go on; it ends with an error when the turn ends or the wait gets too long.
+    pub(crate) async fn hold_until_unlocked(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        let Some(turn) = self.locked_turn(session_id, agent_id) else {
+            return Ok(());
+        };
+        let device = self.device_services();
+        let shown = device.talk();
+        device.show_talk(Some(crate::local::LockTalk {
+            state: crate::local::LockTalkState::WaitsForUnlock,
+            words: shown
+                .as_ref()
+                .map(|talk| talk.words.clone())
+                .unwrap_or_default(),
+            levels: Vec::new(),
+        }));
+        let mut locked = device.subscribe_lock_changes();
+        let turn_ended = async {
+            while self.locked_turn(session_id, agent_id).as_deref() == Some(turn.as_str()) {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            // An unlock ends this loop too; the select below sees it first.
+        };
+        let unlocked = tokio::select! {
+            biased;
+            changed = locked.wait_for(|locked| !locked) => changed.is_ok(),
+            () = turn_ended => !device.is_locked(),
+            () = tokio::time::sleep(HOLD) => false,
+        };
+        if unlocked {
+            return Ok(());
+        }
+        device.show_talk(shown);
+        Err(still_locked())
+    }
+
+    /// The door for every tool but an App's own.
+    pub(crate) async fn hold_tool_until_unlocked(
+        &self,
+        auth_token: &str,
+        tool: &str,
+    ) -> Result<(), DaemonError> {
+        if !self.device_services().is_locked() || !tool_waits(tool) {
+            return Ok(());
+        }
+        for run in self
+            .owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token)
+        {
+            if let Some(agent) = run.agent_instance_id() {
+                self.hold_until_unlocked(run.session_id(), agent).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The door for what a general tool or a room command asks of the machine.
+    pub(crate) async fn hold_request_until_unlocked(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        if !self.device_services().is_locked() || !request_waits(request) {
+            return Ok(());
+        }
+        self.hold_until_unlocked(session_id, agent_id).await
+    }
+
+    /// The same door where nothing can wait (the `chariox` command line): it refuses.
+    pub(crate) fn refuse_request_while_locked(
+        &self,
+        agent_id: &str,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        if !self.device_services().is_locked() || !request_waits(request) {
+            return Ok(());
+        }
+        let session = self
+            .owned
+            .agent_store
+            .get_agent(agent_id)?
+            .session_id()
+            .to_owned();
+        match self.locked_turn(&session, agent_id) {
+            Some(_) => Err(still_locked()),
+            None => Ok(()),
+        }
+    }
+
+    /// An input that names an agent or an Assistant, at any depth.
+    pub(crate) fn input_names_an_agent(&self, input: &serde_json::Value) -> bool {
+        match input {
+            serde_json::Value::String(text) => {
+                self.owned.agent_store.get_agent(text).is_ok() || self.assistant_room(text).is_ok()
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().any(|item| self.input_names_an_agent(item))
+            }
+            serde_json::Value::Object(fields) => fields
+                .values()
+                .any(|field| self.input_names_an_agent(field)),
+            _ => false,
+        }
+    }
+}
 
 /// Sets up work that later runs without the owner. A timer or a reminder is not among them: it
 /// wakes the same agent, and its turn keeps the mark.

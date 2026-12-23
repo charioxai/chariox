@@ -93,6 +93,11 @@ fn empty_input() -> Value {
     json!({})
 }
 
+/// A view of an App that holds mail or messages (row 1409).
+fn shows_messages(context: &ViewContext) -> bool {
+    crate::runtime::action_facts::app_action_facts(&context.declared, false, "").private
+}
+
 fn failure(code: &str, message: impl Into<String>) -> ViewError {
     ViewError {
         code: code.into(),
@@ -285,7 +290,15 @@ impl KernelRuntimeState {
     async fn view_catalog(&self, agent: &crate::agent::AgentInstance) -> Value {
         let mut views = Vec::new();
         for installation in agent.granted_extension_names(ExtensionKind::App) {
-            let entry = match self.view_context(agent, &installation).await {
+            let entry = match self.find_view(agent, &installation).await {
+                // Listing the views never waits: the other Apps work on the locked phone.
+                Ok(context)
+                    if shows_messages(&context)
+                        && self.turn_waits_for_unlock(agent.session_id(), agent.id()) =>
+                {
+                    json!({"view": installation, "app": installation, "actions": context.declared,
+                        "unavailable": failure("phone_locked", "The phone is locked. Calling this view waits for the unlock.")})
+                }
                 Ok(context) => {
                     let state = self.view_call(&context, BackendCall::State).await;
                     json!({"view": installation, "app": installation, "generation": context.binding.generation,
@@ -358,6 +371,13 @@ impl KernelRuntimeState {
         let action =
             declared_actions::find_declared(&context.declared, name).map_err(action_error)?;
         declared_actions::check_input(action, &input).map_err(action_error)?;
+        let facts = crate::runtime::action_facts::app_action_facts(&context.declared, true, name);
+        if self.device_services().is_locked()
+            && (crate::runtime::action_facts::waits_while_locked(&facts)
+                || self.input_names_an_agent(&input))
+        {
+            self.hold_view_until_unlocked(agent, context).await?;
+        }
         let input = self.pin_standing_account(context, action, input).await;
         let standing = self.standing_covers(context, action, &input).await?;
         if action.effect == UiActionEffect::Approval && !standing {
@@ -589,7 +609,31 @@ impl KernelRuntimeState {
 
     /// The backend-served view (or open tabless Desktop `UserAppView`), the agent's grant on its
     /// App, and the signed declarations of the active release.
+    async fn hold_view_until_unlocked(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        context: &ViewContext,
+    ) -> Result<(), ViewError> {
+        tokio::select! {
+            held = self.hold_until_unlocked(agent.session_id(), agent.id()) => held
+                .map_err(|error| failure("phone_locked", error.to_string())),
+            never = self.keep_bound_view_leased(context) => match never {},
+        }
+    }
+
     async fn view_context(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        requested: &str,
+    ) -> Result<ViewContext, ViewError> {
+        let context = self.find_view(agent, requested).await?;
+        if shows_messages(&context) && self.turn_waits_for_unlock(agent.session_id(), agent.id()) {
+            self.hold_view_until_unlocked(agent, &context).await?;
+        }
+        Ok(context)
+    }
+
+    async fn find_view(
         &self,
         agent: &crate::agent::AgentInstance,
         requested: &str,

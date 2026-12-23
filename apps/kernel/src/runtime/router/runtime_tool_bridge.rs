@@ -113,6 +113,9 @@ impl CommandRouter {
         arguments: serde_json::Value,
     ) -> AuthenticatedRuntimeToolFuture<'a> {
         Box::pin(async move {
+            self.runtime_state
+                .hold_tool_until_unlocked(auth_token, tool_name)
+                .await?;
             // A tool that does not declare a `kernel` would run here while the agent believes it ran
             // there, so another kernel is only reached through the peer room commands.
             if arguments.get("kernel").is_some() {
@@ -253,6 +256,7 @@ impl CommandRouter {
         let reach = self.runtime_state.reach_caller_for_run(run_id)?;
         let request = parse_kernel_request(&arguments)?;
         let target = parse_kernel_target(&arguments)?;
+        self.hold_owner_agent_request(&reach, &request).await?;
         let response = match target {
             Some(target) => {
                 self.runtime_state
@@ -348,11 +352,27 @@ impl CommandRouter {
     }
 
     /// One request on this kernel as the owner's agent `reach`, with the owner's authority.
+    pub(super) async fn hold_owner_agent_request(
+        &self,
+        reach: &crate::runtime::state::reach::ReachCaller,
+        request: &crate::local::LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        match self.runtime_state.reach_agent_session_id(&reach.agent_id) {
+            Some(session_id) => {
+                self.runtime_state
+                    .hold_request_until_unlocked(&session_id, &reach.agent_id, request)
+                    .await
+            }
+            None => Ok(()),
+        }
+    }
+
     pub(super) async fn dispatch_as_owner_agent(
         &self,
         reach: &crate::runtime::state::reach::ReachCaller,
         request: crate::local::LocalDaemonRequest,
     ) -> Result<serde_json::Value, DaemonError> {
+        self.hold_owner_agent_request(reach, &request).await?;
         self.runtime_state
             .authorize_reach_request(&reach.id, &request)?;
         let mut command = crate::runtime::command::KernelCommand::from_local_request(

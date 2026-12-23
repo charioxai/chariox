@@ -194,6 +194,24 @@ impl KernelRuntimeState {
                 action, &tool.name,
             )));
         }
+        let catalog = lease.catalog().app_catalog();
+        let facts = catalog.tool(&tool.tool_name).map(|spec| {
+            crate::runtime::action_facts::app_action_facts(
+                catalog.ui_actions(),
+                catalog.leaves_the_machine(),
+                &spec.local_name,
+            )
+        });
+        if self.device_services().is_locked()
+            && (facts.is_none_or(|facts| crate::runtime::action_facts::waits_while_locked(&facts))
+                || self.input_names_an_agent(&input))
+        {
+            tokio::select! {
+                biased;
+                _ = authority_lost() => return Err(unavailable()),
+                held = self.hold_until_unlocked(agent.session_id(), agent.id()) => held?,
+            }
+        }
         let slot = lease
             .reserve_call(Duration::from_secs(30))
             .map_err(|error| coded(app_call_errors::busy_error(&error)))?;

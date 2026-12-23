@@ -132,6 +132,7 @@ impl KernelRuntimeState {
                 return Err(Refusal::HumanOnly.error());
             }
         }
+        self.refuse_request_while_locked(&caller.agent_id, request)?;
         if self.answers_a_person_only_card(request) {
             self.audit_human_only_denial(id, &caller.owner_user_id);
             return Err(Refusal::PersonCard.error());
