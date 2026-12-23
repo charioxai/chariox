@@ -135,3 +135,143 @@ test("Row 1662: plain text and Markdown wrap at the edge while code keeps horizo
   assert.match(fileViewerStyles, /\.files-viewer-text\[data-files-wrap="true"\]\s+code\s*\{[^}]*white-space:\s*pre-wrap/)
   assert.match(fileViewerStyles, /\.files-viewer-text\[data-files-wrap="true"\]\s+code\s*\{[^}]*width:\s*100%/)
 })
+
+test("Row 1662: wrapped Markdown and plain-text line references scroll to the line's rendered offset after uneven wrapping", () => {
+  const longParagraph = "This is a long Markdown paragraph that wraps across twenty visual lines on a narrow viewport. ".repeat(12)
+  const lines = [
+    longParagraph,
+    "short line 2",
+    "short line 3",
+    "target line 4",
+    "short line 5",
+    "short line 6",
+    "short line 7",
+    "short line 8",
+    "short line 9",
+    "short line 10",
+  ]
+  const text = `${lines.join("\n")}\n`
+  const info = { path: "/var/tmp/notes.md", kind: "file" as const, size: text.length, modifiedMs: 1_700_000_000_000, revision: "1", mode: 0o644 }
+  const paged = {
+    state: "ready" as const,
+    pages: [{ index: 0, pages: 1, startOffset: 0, endOffset: text.length, text }],
+    total: 1,
+    error: null,
+    startOf: () => ({ lineEnds: 0, continued: false }),
+    previous: () => false,
+    next: () => false,
+    first: () => {},
+    last: () => {},
+    clearError: () => {},
+  }
+
+  // Simulated wrapped geometry: line 1 wraps to 400 px (20 visual rows), lines 2..10 are 20 px each (180 px), total 580 px.
+  // Uniform line math would place line 4 at 3 * (580 / 10) = 174 px (still inside line 1!),
+  // whereas line 4 actually renders at 400 + 2 * 20 = 440 px below the top of the page block.
+  const lineTops = [0, 400, 420, 440, 460, 480, 500, 520, 540, 560]
+  const blockViewportTop = 100
+  const blockOffsetTop = 12
+  const scrollerClientHeight = 180
+
+  const lineIndexForRange = (range: Range): number => {
+    const startNode = range.startContainer
+    const startOffset = range.startOffset
+    const block = (startNode.nodeType === 3 ? startNode.parentElement : startNode as Element)?.closest("[data-files-text-page]")
+    if (!block) return 0
+    let seen = 0
+    let done = false
+    const walk = (parent: Node) => {
+      for (let child = parent.firstChild; child !== null && !done; child = child.nextSibling) {
+        if (child === startNode) {
+          const prefix = (child as Text).data.slice(0, startOffset)
+          for (let i = 0; i < prefix.length; i++) if (prefix[i] === "\n") seen += 1
+          done = true
+          return
+        }
+        if (child.nodeType === 3) {
+          const data = (child as Text).data
+          for (let i = 0; i < data.length; i++) if (data[i] === "\n") seen += 1
+        } else if (child.firstChild !== null) {
+          walk(child)
+        }
+      }
+    }
+    walk(block)
+    return seen
+  }
+
+  const RangeProto = document.createRange().constructor.prototype as Range
+  const origGetClientRects = RangeProto.getClientRects
+  const origGetBoundingClientRect = RangeProto.getBoundingClientRect
+  const makeRect = (top: number, height: number): DOMRect => ({
+    top,
+    bottom: top + height,
+    left: 0,
+    right: 100,
+    width: 100,
+    height,
+    x: 0,
+    y: top,
+    toJSON: () => ({}),
+  })
+  RangeProto.getClientRects = function getClientRects() {
+    const idx = lineIndexForRange(this)
+    const rect = makeRect(blockViewportTop + (lineTops[idx] ?? 0), 20)
+    return [rect] as unknown as DOMRectList
+  }
+  RangeProto.getBoundingClientRect = function getBoundingClientRect() {
+    const idx = lineIndexForRange(this)
+    return makeRect(blockViewportTop + (lineTops[idx] ?? 0), 20)
+  }
+
+  try {
+    const { container, rerender } = render(<TextPane paged={paged} info={info} name="notes.md" language="markdown" line={null} />)
+    const scroller = container.querySelector<HTMLElement>("[data-files-text]")!
+    const block = container.querySelector<HTMLElement>("[data-files-text-page='0']")!
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: scrollerClientHeight })
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: blockOffsetTop + 580 })
+    Object.defineProperty(block, "offsetTop", { configurable: true, value: blockOffsetTop })
+    Object.defineProperty(block, "offsetHeight", { configurable: true, value: 580 })
+    block.getBoundingClientRect = () => makeRect(blockViewportTop, 580)
+
+    // Jump to line 4 in wrapped Markdown source: expected scrollTop = blockOffsetTop (12) + line4Top (440) - clientHeight/3 (60) = 392.
+    rerender(<TextPane paged={paged} info={info} name="notes.md" language="markdown" line={{ number: 4, request: 1 }} />)
+    assert.equal(scroller.scrollTop, 392, "wrapped Markdown line reference must scroll to the rendered offset of line 4, not the uniform-line estimate")
+
+    // Jump to line 4 in highlighted Markdown (split across multiple <span> children inside <code>).
+    const code = block.querySelector("code")!
+    code.innerHTML = lines.map((entry, idx) => `<span style="--hl:#111">${entry}</span>${idx < lines.length - 1 ? "\n" : "\n"}`).join("")
+    scroller.scrollTop = 0
+    rerender(<TextPane paged={paged} info={info} name="notes.md" language="markdown" line={{ number: 4, request: 2 }} />)
+    assert.equal(scroller.scrollTop, 392, "wrapped highlighted Markdown line reference must find line 4 across token spans")
+
+    // Plain text (language={null}) also wraps and scrolls to the rendered offset of the target line.
+    cleanup()
+    const plainView = render(<TextPane paged={paged} info={{ ...info, path: "/var/tmp/notes.txt" }} name="notes.txt" language={null} line={null} />)
+    const plainScroller = plainView.container.querySelector<HTMLElement>("[data-files-text]")!
+    const plainBlock = plainView.container.querySelector<HTMLElement>("[data-files-text-page='0']")!
+    Object.defineProperty(plainScroller, "clientHeight", { configurable: true, value: scrollerClientHeight })
+    Object.defineProperty(plainScroller, "scrollHeight", { configurable: true, value: blockOffsetTop + 580 })
+    Object.defineProperty(plainBlock, "offsetTop", { configurable: true, value: blockOffsetTop })
+    Object.defineProperty(plainBlock, "offsetHeight", { configurable: true, value: 580 })
+    plainBlock.getBoundingClientRect = () => makeRect(blockViewportTop, 580)
+    plainView.rerender(<TextPane paged={paged} info={{ ...info, path: "/var/tmp/notes.txt" }} name="notes.txt" language={null} line={{ number: 4, request: 3 }} />)
+    assert.equal(plainScroller.scrollTop, 392, "wrapped plain-text line reference must scroll to the rendered offset of line 4")
+
+    // Unwrapped code keeps uniform line height math (blockOffsetTop 12 + 3 * (580 / 10) - 60 = 126).
+    cleanup()
+    const codeView = render(<TextPane paged={paged} info={{ ...info, path: "/var/tmp/app.ts" }} name="app.ts" language="typescript" line={null} />)
+    const codeScroller = codeView.container.querySelector<HTMLElement>("[data-files-text]")!
+    const codeBlock = codeView.container.querySelector<HTMLElement>("[data-files-text-page='0']")!
+    Object.defineProperty(codeScroller, "clientHeight", { configurable: true, value: scrollerClientHeight })
+    Object.defineProperty(codeScroller, "scrollHeight", { configurable: true, value: blockOffsetTop + 580 })
+    Object.defineProperty(codeBlock, "offsetTop", { configurable: true, value: blockOffsetTop })
+    Object.defineProperty(codeBlock, "offsetHeight", { configurable: true, value: 580 })
+    codeBlock.getBoundingClientRect = () => makeRect(blockViewportTop, 580)
+    codeView.rerender(<TextPane paged={paged} info={{ ...info, path: "/var/tmp/app.ts" }} name="app.ts" language="typescript" line={{ number: 4, request: 4 }} />)
+    assert.equal(codeScroller.scrollTop, 126, "unwrapped code continues to use uniform line height positioning")
+  } finally {
+    RangeProto.getClientRects = origGetClientRects
+    RangeProto.getBoundingClientRect = origGetBoundingClientRect
+  }
+})
