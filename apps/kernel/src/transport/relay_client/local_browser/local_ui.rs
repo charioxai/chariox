@@ -11,7 +11,8 @@
 //! A launcher that starts a browser never puts a secret on its command line
 //! (`/proc/<pid>/cmdline` is world-readable): it arms one single-use 30 s launch with the owner
 //! secret instead, and the page's first cookie-less `GET /v1/local-ui/session` from a loopback
-//! socket owned by the kernel's own OS user claims it (Linux).
+//! socket owned by the kernel's own OS user claims it (Linux). The launch is used up once that
+//! session comes back with a request; until then a page whose answer was lost may ask again.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -76,6 +77,13 @@ struct RedeemTicketRequest {
     ticket: String,
 }
 
+/// One armed browser launch.
+struct ArmedLaunch {
+    expires_at_ms: u64,
+    /// The session this launch opened while no request has carried it yet: its answer may be lost.
+    unconfirmed_session: Option<String>,
+}
+
 pub(super) struct LocalUiState {
     phone_timing: bool,
     ui_root: PathBuf,
@@ -83,8 +91,9 @@ pub(super) struct LocalUiState {
     endpoint_epoch: String,
     owner_secret: String,
     tickets: Mutex<BTreeMap<String, u64>>,
-    /// Expiry of the one armed browser launch (single-use, replaced by a newer launch).
-    launch: Mutex<Option<u64>>,
+    /// The one armed browser launch (one live session, replaced by a newer launch).
+    /// Locked before `sessions` wherever both are needed.
+    launch: Mutex<Option<ArmedLaunch>>,
     sessions: Mutex<BTreeMap<String, u64>>,
     ws_nonces: Mutex<BTreeMap<String, (String, u64)>>,
 }
@@ -149,8 +158,44 @@ impl LocalUiState {
 
     pub(super) fn validate_session_cookie(&self, req: &Request<Incoming>) -> Option<String> {
         let cookie = extract_local_ui_cookie(req)?;
-        let sessions = self.sessions.lock().expect("local ui sessions poisoned");
-        sessions.contains_key(&cookie).then_some(cookie)
+        self.accept_session(&cookie).then_some(cookie)
+    }
+
+    /// Whether the session is live. Its first request proves that the page has it: the launch that
+    /// opened it is used up.
+    fn accept_session(&self, cookie: &str) -> bool {
+        let mut launch = self.launch.lock().expect("local ui launch poisoned");
+        let live = self
+            .sessions
+            .lock()
+            .expect("local ui sessions poisoned")
+            .contains_key(cookie);
+        if live
+            && launch
+                .as_ref()
+                .is_some_and(|armed| armed.unconfirmed_session.as_deref() == Some(cookie))
+        {
+            *launch = None;
+        }
+        live
+    }
+
+    fn open_session(&self, now_ms: u64) -> String {
+        let session_cookie = random_token();
+        let mut sessions = self.sessions.lock().expect("local ui sessions poisoned");
+        while sessions.len() >= MAX_SESSIONS {
+            if let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, created)| *created)
+                .map(|(k, _)| k.clone())
+            {
+                sessions.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        sessions.insert(session_cookie.clone(), now_ms);
+        session_cookie
     }
 
     /// Single-use redemption of a Mode A WebSocket nonce bound to the authenticated session cookie.
@@ -462,8 +507,10 @@ fn handle_arm_launch(
         );
     }
     let now_ms = crate::session::unix_epoch_ms();
-    *state.launch.lock().expect("local ui launch poisoned") =
-        Some(now_ms.saturating_add(TICKET_TTL_MS));
+    *state.launch.lock().expect("local ui launch poisoned") = Some(ArmedLaunch {
+        expires_at_ms: now_ms.saturating_add(TICKET_TTL_MS),
+        unconfirmed_session: None,
+    });
     let config = direct.router.relay_config_snapshot();
     json_response(
         StatusCode::OK,
@@ -477,20 +524,44 @@ fn handle_arm_launch(
     )
 }
 
-/// Consumes the armed launch for a loopback peer socket owned by the kernel's own OS user.
+/// Opens the armed launch's session for a loopback peer socket owned by the kernel's own OS user.
 /// A peer of another user neither claims nor spends it.
-fn claim_launch(state: &LocalUiState, peer: std::net::SocketAddr, now_ms: u64) -> bool {
-    let mut launch = state.launch.lock().expect("local ui launch poisoned");
-    if launch.is_none_or(|exp| exp <= now_ms) {
-        *launch = None;
-        return false;
-    }
+fn claim_launch(state: &LocalUiState, peer: std::net::SocketAddr, now_ms: u64) -> Option<String> {
     let local = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, state.port));
-    if loopback_peer_uid(peer, local) != Some(kernel_uid()) {
-        return false;
+    claim_launch_as(state, now_ms, || {
+        loopback_peer_uid(peer, local) == Some(kernel_uid())
+    })
+}
+
+/// A claim before the launch's session was used takes that session's place, so that one launch
+/// never has two live sessions. The launch's time runs on unchanged.
+fn claim_launch_as(
+    state: &LocalUiState,
+    now_ms: u64,
+    own_user: impl FnOnce() -> bool,
+) -> Option<String> {
+    let mut launch = state.launch.lock().expect("local ui launch poisoned");
+    if launch
+        .as_ref()
+        .is_none_or(|armed| armed.expires_at_ms <= now_ms)
+    {
+        *launch = None;
+        return None;
     }
-    *launch = None;
-    true
+    if !own_user() {
+        return None;
+    }
+    let armed = launch.as_mut()?;
+    if let Some(unanswered) = armed.unconfirmed_session.take() {
+        state
+            .sessions
+            .lock()
+            .expect("local ui sessions poisoned")
+            .remove(&unanswered);
+    }
+    let session_cookie = state.open_session(now_ms);
+    armed.unconfirmed_session = Some(session_cookie.clone());
+    Some(session_cookie)
 }
 
 #[cfg(unix)]
@@ -599,32 +670,18 @@ async fn handle_redeem_session(
             "local ui boot ticket is invalid or expired",
         );
     }
-    start_session(direct, state, now_ms)
+    let session_cookie = state.open_session(now_ms);
+    answer_new_session(direct, state, &session_cookie, now_ms)
 }
 
-/// Opens a cookie session and answers its bootstrap with a first websocket nonce.
-fn start_session(
+/// Answers a new cookie session with its bootstrap and a first websocket nonce.
+fn answer_new_session(
     direct: &LocalBrowserDirect,
     state: &LocalUiState,
+    session_cookie: &str,
     now_ms: u64,
 ) -> Response<Full<Bytes>> {
-    let session_cookie = random_token();
-    {
-        let mut sessions = state.sessions.lock().expect("local ui sessions poisoned");
-        while sessions.len() >= MAX_SESSIONS {
-            if let Some(oldest) = sessions
-                .iter()
-                .min_by_key(|(_, created)| *created)
-                .map(|(k, _)| k.clone())
-            {
-                sessions.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-        sessions.insert(session_cookie.clone(), now_ms);
-    }
-    let ws_nonce = mint_ws_nonce(state, &session_cookie, now_ms);
+    let ws_nonce = mint_ws_nonce(state, session_cookie, now_ms);
     let cookie_header =
         format!("{LOCAL_UI_COOKIE_NAME}={session_cookie}; HttpOnly; SameSite=Strict; Path=/");
     json_response(
@@ -645,8 +702,8 @@ fn handle_get_session(
     }
     if state.validate_session_cookie(req).is_none() {
         let now_ms = crate::session::unix_epoch_ms();
-        if claim_launch(state, peer, now_ms) {
-            return start_session(direct, state, now_ms);
+        if let Some(session_cookie) = claim_launch(state, peer, now_ms) {
+            return answer_new_session(direct, state, &session_cookie, now_ms);
         }
         return plain_response(
             StatusCode::UNAUTHORIZED,
