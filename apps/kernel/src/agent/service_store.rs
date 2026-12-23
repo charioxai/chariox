@@ -71,6 +71,29 @@ impl AgentServiceStore {
         self.write().create_agent(request, sessions)
     }
 
+    pub(crate) fn draft_agent(
+        &self,
+        request: CreateAgentRequest,
+        sessions: &SessionService,
+    ) -> Result<AgentInstance, DaemonError> {
+        self.write().draft_agent(request, sessions)
+    }
+
+    pub(crate) fn create_placed_agent(
+        &self,
+        request: CreateAgentRequest,
+        draft: &AgentInstance,
+        binding: RemoteAgentBinding,
+        sessions: &mut SessionService,
+    ) -> Result<AgentInstance, DaemonError> {
+        let _membership = self
+            .membership_changes
+            .lock()
+            .expect("membership mutex poisoned");
+        self.write()
+            .create_placed_agent(request, draft, binding, sessions)
+    }
+
     pub fn create_agents(
         &self,
         requests: Vec<CreateAgentRequest>,

@@ -7,11 +7,6 @@
 use super::remote_prompt_worker_submission_runtime::remote_prompt_error_should_refresh_binding;
 use super::*;
 
-/// How long a cancelled leased turn waits for a worker that does not answer
-/// before home ends it; the same bound as an unconfirmed inbox delivery.
-pub(super) const REMOTE_CANCEL_WORKER_ANSWER_DEADLINE: std::time::Duration =
-    std::time::Duration::from_secs(120);
-
 impl KernelRuntimeState {
     pub(super) async fn cancel_remote_agent_prompt_if_remote(
         &self,
@@ -172,6 +167,11 @@ impl KernelRuntimeState {
             let Some(intent) = begin_cancellation(active_prompt.id())? else {
                 return Ok(None);
             };
+            self.end_stopped_remote_prompt_after_grace(
+                session_id,
+                target_agent_id,
+                active_prompt.id(),
+            );
             let current_session = owned.session_store.get_session(session_id)?;
             let current_prompt = owned
                 .prompt_state_owner
@@ -212,31 +212,43 @@ impl KernelRuntimeState {
             || delivered_run_id.is_none()
             || remote_execution.active_worker_provider_run_id.as_deref() != delivered_run_id
         {
-            return Err(DaemonError::LocalTransport {
-                operation: "cancel remote prompt",
-                message: "remote prompt submission acknowledgement did not bind its worker run"
-                    .to_string(),
-            });
+            // The agent's lease does not name the turn's run (renewed after its worker lost it),
+            // so no worker answer can end this turn.
+            if begin_cancellation(active_prompt.id())?.is_none() {
+                return Ok(None);
+            }
+            return self.end_stopped_remote_prompt(session_id, target_agent_id, active_prompt.id());
         }
         let Some(cancellation_intent) = begin_cancellation(active_prompt.id())? else {
             return Ok(None);
         };
+        self.end_stopped_remote_prompt_after_grace(session_id, target_agent_id, active_prompt.id());
         let Some(mut cancellation_claim) =
             self.try_claim_remote_prompt_cancellation_send(session_id, target_agent_id)
         else {
             return Ok(Some(cancellation_intent));
         };
         cancellation_claim.mark_active_prompt(active_prompt.id());
-        let cancellation = self
-            .send_remote_agent_prompt_cancellation_with_claim(
+        let stopped_here = cancellation_intent.clone();
+        let sent = tokio::time::timeout(
+            super::remote_prompt_stop_runtime::STOP_WORKER_ANSWER_GRACE,
+            self.send_remote_agent_prompt_cancellation_with_claim(
                 session_id,
                 target_agent_id,
                 attachment_id,
                 &active_prompt,
                 cancellation_intent,
                 &mut cancellation_claim,
-            )
-            .await;
+            ),
+        )
+        .await;
+        // Without the worker's word the home ends the turn; if it ended meanwhile, that counts.
+        let cancellation = match sent {
+            Ok(Ok(cancellation)) => Ok(cancellation),
+            Ok(Err(_)) | Err(_) => self
+                .end_stopped_remote_prompt(session_id, target_agent_id, active_prompt.id())
+                .map(|ended| ended.or(Some(stopped_here))),
+        };
         if cancellation_claim.release_or_restart() {
             let state = self.clone();
             let session_id = session_id.to_string();
@@ -290,12 +302,15 @@ impl KernelRuntimeState {
         else {
             return Ok(false);
         };
+        // Also a stop an earlier program of this kernel left waiting for its worker.
+        self.end_stopped_remote_prompt_after_grace(session_id, target_agent_id, active_prompt.id());
         match active_prompt.durable_delivery_phase() {
             Some(crate::session::DurablePromptDeliveryPhase::Accepted) => {
-                self.finalize_remote_prompt_cancellation_and_advance(
+                self.finalize_expected_remote_prompt_cancellation_and_advance(
                     session_id,
                     target_agent_id,
                     active_prompt.source_attachment_id(),
+                    Some(active_prompt.id()),
                 )?;
             }
             Some(crate::session::DurablePromptDeliveryPhase::Delivered) => {
@@ -468,6 +483,11 @@ impl KernelRuntimeState {
                 operation: "cancel remote prompt",
                 message: format!("unexpected remote prompt cancellation response: {other:?}"),
             }),
+            // Over there, or not restored yet after its program was replaced: the turn ends here,
+            // and the worker is asked until one of the two is certain.
+            Err(error) if error.is_no_active_prompt() => Ok(self
+                .end_stopped_remote_prompt(session_id, target_agent_id, &prompt_id)?
+                .or(Some(cancellation_intent))),
             Err(error) if remote_prompt_cancellation_should_treat_as_settled(&error) => {
                 crate::logging::warn_with_fields(
                     "daemon.remote_prompt_dispatch",
@@ -488,11 +508,14 @@ impl KernelRuntimeState {
                     &remote_execution.leased_agent_id,
                     &delivered_run_id,
                 )?;
-                Ok(Some(self.finalize_remote_prompt_cancellation_and_advance(
-                    session_id,
-                    target_agent_id,
-                    attachment_id,
-                )?))
+                Ok(Some(
+                    self.finalize_expected_remote_prompt_cancellation_and_advance(
+                        session_id,
+                        target_agent_id,
+                        attachment_id,
+                        Some(&prompt_id),
+                    )?,
+                ))
             }
             Err(error) => Err(error),
         }
@@ -556,78 +579,6 @@ impl KernelRuntimeState {
         Ok(Some(submission))
     }
 
-    /// Ctrl+C on a leased turn whose worker no longer answers. The cancel cannot
-    /// reach the worker, so after [`REMOTE_CANCEL_WORKER_ANSWER_DEADLINE`] of silence
-    /// the home ends the turn as Cancelled and says why, rather than waiting forever.
-    pub(super) fn end_remote_cancellation_the_worker_never_answered(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-    ) -> Result<bool, DaemonError> {
-        let session = self.owned.session_store.get_session(session_id)?;
-        let Some(prompt) = self
-            .owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, agent_id)
-            .filter(|prompt| prompt.status() == crate::session::PromptStatus::Cancelling)
-        else {
-            return Ok(false);
-        };
-        let Some(binding) = self
-            .owned
-            .agent_store
-            .get_agent(agent_id)?
-            .remote_execution()
-            .cloned()
-        else {
-            return Ok(false);
-        };
-        let message = format!(
-            "{}: Worker kernel `{}` did not answer for {} s, so the cancel could not reach it. \
-             Chariox cancelled this turn here; anything the worker still does for it is not shown.",
-            self.agent_notice_name(agent_id),
-            binding.worker_kernel_id,
-            REMOTE_CANCEL_WORKER_ANSWER_DEADLINE.as_secs(),
-        );
-        crate::logging::warn_with_fields(
-            "daemon.remote_prompt_dispatch",
-            "worker never answered a remote prompt cancellation; cancelled at home",
-            serde_json::json!({
-                "session_id": session_id,
-                "agent_id": agent_id,
-                "worker_kernel_id": binding.worker_kernel_id,
-                "leased_agent_id": binding.leased_agent_id,
-                "prompt_id": prompt.id(),
-            }),
-        );
-        if let Some(run) = prompt.durable_delivery_provider_run_id() {
-            let projected =
-                crate::provider::projected_leased_provider_run_id(&binding.leased_agent_id, run);
-            self.owned.end_open_provider_tools(
-                session_id,
-                &projected,
-                agent_id,
-                crate::app::ProviderToolEnding::Cancelled,
-            )?;
-            self.end_lost_leased_provider_run(session_id, &projected)?;
-        }
-        self.owned.record_notice_for_agent(
-            session_id,
-            None,
-            Some(agent_id),
-            self.owned
-                .attachment_store
-                .list_session_attachment_ids(session_id),
-            message,
-        );
-        self.finalize_remote_prompt_cancellation_and_advance(
-            session_id,
-            agent_id,
-            prompt.source_attachment_id(),
-        )?;
-        Ok(true)
-    }
-
     /// The leased send boundary withdrew this prompt (`relay_send_boundary`): its timers'
     /// cancels retired every fire it carried before the home relayed it, so the worker never got
     /// it. The prompt ends here: the task its admission opened is withdrawn, the prompt ends
@@ -664,10 +615,11 @@ impl KernelRuntimeState {
             }
             owned.mirror_prompt_owner_agent_state(room, agent)?;
         }
-        self.finalize_remote_prompt_cancellation_and_advance(
+        self.finalize_expected_remote_prompt_cancellation_and_advance(
             room,
             agent,
             prompt.source_attachment_id(),
+            Some(prompt.id()),
         )?;
         Ok(())
     }
@@ -717,20 +669,6 @@ impl KernelRuntimeState {
             self.spawn_stopped_task_settlement((task, false), prompt.clone(), settlement_guard);
         }
         Ok(cancellation)
-    }
-
-    pub(super) fn finalize_remote_prompt_cancellation_and_advance(
-        &self,
-        session_id: &str,
-        target_agent_id: &str,
-        attachment_id: &str,
-    ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
-        self.finalize_expected_remote_prompt_cancellation_and_advance(
-            session_id,
-            target_agent_id,
-            attachment_id,
-            None,
-        )
     }
 
     pub(super) fn finalize_expected_remote_prompt_cancellation_and_advance(
@@ -1298,8 +1236,8 @@ impl KernelRuntimeState {
             }
             // The successor already ended or was cancelled; that path carries it.
             RemotePromptDispatchSettlement::Superseded
-            | RemotePromptDispatchSettlement::Rejected(_)
-            | RemotePromptDispatchSettlement::Stopped(_) => {}
+            | RemotePromptDispatchSettlement::Stopping
+            | RemotePromptDispatchSettlement::Rejected(_) => {}
         }
         Ok(())
     }

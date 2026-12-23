@@ -257,11 +257,19 @@ process.stdin.resume()
     assert!(message.contains("did not respond within 1 seconds"));
     assert!(elapsed >= Duration::from_millis(900));
     assert!(elapsed < Duration::from_secs(2));
+    // The kernel kills and reaps the isolation wrapper; the child inside dies
+    // from its parent-death signal a moment later, so wait for it to be gone.
     #[cfg(unix)]
-    assert!(
-        !crate::runtime::process_health::process_running(child_pid),
-        "timed-out stdio MCP child must be killed and reaped"
-    );
+    {
+        let gone_deadline = Instant::now() + Duration::from_secs(5);
+        while crate::runtime::process_health::process_running(child_pid) {
+            assert!(
+                Instant::now() < gone_deadline,
+                "timed-out stdio MCP child must be killed and reaped"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     drop(process);
     supervisor.stop_all();
     let _ = std::fs::remove_file(pid_file);

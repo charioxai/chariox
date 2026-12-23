@@ -42,10 +42,11 @@ impl KernelRuntimeState {
                 RemotePromptDispatchSettlement::Settled(prompt)
                     if prompt.status() == crate::session::PromptStatus::Cancelling =>
                 {
-                    self.finalize_remote_prompt_cancellation_and_advance(
+                    self.finalize_expected_remote_prompt_cancellation_and_advance(
                         &dispatch.session_id,
                         &dispatch.agent_id,
                         prompt.source_attachment_id(),
+                        Some(prompt.id()),
                     )?;
                 }
                 RemotePromptDispatchSettlement::Settled(_) => {
@@ -58,8 +59,8 @@ impl KernelRuntimeState {
                     let _ = self.owned.session_snapshot(&dispatch.session_id)?;
                 }
                 RemotePromptDispatchSettlement::Superseded
-                | RemotePromptDispatchSettlement::Rejected(_)
-                | RemotePromptDispatchSettlement::Stopped(_) => {}
+                | RemotePromptDispatchSettlement::Stopping
+                | RemotePromptDispatchSettlement::Rejected(_) => {}
                 RemotePromptDispatchSettlement::BindingChanged(_) => {
                     return Err(DaemonError::LocalTransport {
                         operation: "wait for provider memory",
@@ -121,7 +122,7 @@ impl KernelRuntimeState {
             }
             // The person's Stop came first: the turn ends stopped, and what waits goes on. A card
             // about the failed start would hold the queue for an answer already given.
-            (RemotePromptDispatchSettlement::Stopped(prompt), result) => {
+            (RemotePromptDispatchSettlement::Stopping, result) => {
                 self.record_leased_event_receipt(&dispatch, None, "rejected");
                 if let Err(error) = &result {
                     self.owned
@@ -134,19 +135,12 @@ impl KernelRuntimeState {
                         ),
                     );
                 }
-                // Another path may have ended it since: its successor is not what was stopped.
-                if self.remote_prompt_receipt_prompt_is_current(&dispatch)? {
-                    match self.finalize_expected_remote_prompt_cancellation_and_advance(
-                        &dispatch.session_id,
-                        &dispatch.agent_id,
-                        prompt.source_attachment_id(),
-                        Some(&dispatch.prompt_id),
-                    ) {
-                        Ok(_) | Err(DaemonError::NoActivePrompt { .. }) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                return Ok(());
+                self.end_stopped_remote_prompt(
+                    &dispatch.session_id,
+                    &dispatch.agent_id,
+                    &dispatch.prompt_id,
+                )?;
+                return result.map(|_| ());
             }
             (RemotePromptDispatchSettlement::Settled(_), Err(error)) => return Err(error),
             (RemotePromptDispatchSettlement::Superseded, _) => return Ok(()),
@@ -360,6 +354,12 @@ pub(super) fn remote_dispatch_failure_outcome(
                 true,
                 "The other machine could not be reached in time, so the message was not sent. Send it again.",
             );
+        }
+        DaemonError::LocalTransport { operation, message }
+            if *operation
+                == super::remote_prompt_stop_runtime::EARLIER_RUN_NOT_STOPPED_OPERATION =>
+        {
+            return crate::provider::TurnOutcome::new(TurnOutcomeKind::Network, true, message);
         }
         DaemonError::RemotePromptRejected { reason } => *reason,
         DaemonError::RelayTransport { code, .. } => match code.as_str() {

@@ -45,12 +45,16 @@ impl KernelRuntimeState {
             external_provider: dispatch.external_provider.clone(),
             external_provider_session_id: dispatch.external_provider_session_id.clone(),
             external_provider_turn_id: dispatch.external_provider_turn_id.clone(),
-            started_at_ms: self
-                .owned
-                .active_turns
-                .snapshot()
-                .get(provider_run.id())
-                .map(|turn| turn.started_at_ms),
+            // Turns are ordered by their start. A dispatch that a restart resumed
+            // has no active turn yet, so its picture starts now: without a start
+            // it would count from its end and hide the turn that followed it.
+            started_at_ms: Some(
+                self.owned
+                    .active_turns
+                    .get(provider_run.id())
+                    .filter(|turn| turn.prompt_id == dispatch.prompt_id)
+                    .map_or_else(crate::session::unix_epoch_ms, |turn| turn.started_at_ms),
+            ),
             worktree_path,
             workspace_live_sync_tracked: provider_run.tracks_workspace_live_sync(),
             machine_id: None,

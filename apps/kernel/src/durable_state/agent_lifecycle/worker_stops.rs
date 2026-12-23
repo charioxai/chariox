@@ -14,6 +14,10 @@ pub(crate) struct UnstoppedWorkerRun {
     /// Failed attempts to tell the worker to stop it.
     pub attempts: u32,
     pub next_attempt_ms: u64,
+    /// The worker took the stop and may still be ending the run. It need not be told again; the
+    /// agent's next message still waits for that end.
+    #[serde(default)]
+    pub taken: bool,
 }
 
 impl UnstoppedWorkerRun {
@@ -35,6 +39,7 @@ pub(crate) enum WorkerStopMutation {
         run: UnstoppedWorkerRun,
         next_attempt_ms: u64,
     },
+    Take(UnstoppedWorkerRun),
     Discharge(UnstoppedWorkerRun),
 }
 
@@ -63,11 +68,11 @@ pub(super) fn apply(
         } => {
             run.attempts += 1;
             run.next_attempt_ms = next_attempt_ms;
-            tx.execute(
-                "UPDATE agent_worker_stop_obligations SET payload=?4 WHERE lease_id=?1 AND run_id=?2 AND prompt_id=?3",
-                params![run.key().0, run.key().1, run.key().2, encode(&run)?],
-            )
-            .map_err(sql)?;
+            update(tx, &run)?;
+        }
+        WorkerStopMutation::Take(mut run) => {
+            run.taken = true;
+            update(tx, &run)?;
         }
         WorkerStopMutation::Discharge(run) => {
             tx.execute(
@@ -78,6 +83,16 @@ pub(super) fn apply(
         }
     }
     Ok(Outcome::Saved)
+}
+
+/// An obligation discharged meanwhile stays gone.
+fn update(tx: &Transaction<'_>, run: &UnstoppedWorkerRun) -> Result<(), DaemonError> {
+    tx.execute(
+        "UPDATE agent_worker_stop_obligations SET payload=?4 WHERE lease_id=?1 AND run_id=?2 AND prompt_id=?3",
+        params![run.key().0, run.key().1, run.key().2, encode(run)?],
+    )
+    .map_err(sql)?;
+    Ok(())
 }
 
 impl DurableKernelStateStore {
@@ -115,6 +130,7 @@ mod tests {
             worker_provider_run_id: "run".into(),
             attempts: 0,
             next_attempt_ms: 0,
+            taken: false,
         }
     }
 
@@ -141,7 +157,10 @@ mod tests {
             [(1, 90_000)],
             "{stored:?}"
         );
+        apply(WorkerStopMutation::Take(run()));
+        assert!(f.store.unstopped_worker_runs().unwrap()[0].taken);
         apply(WorkerStopMutation::Discharge(run()));
+        apply(WorkerStopMutation::Take(run()));
         assert!(f.store.unstopped_worker_runs().unwrap().is_empty());
     }
 

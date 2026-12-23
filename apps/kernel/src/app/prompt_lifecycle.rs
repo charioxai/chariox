@@ -397,6 +397,7 @@ pub(crate) struct KernelRemotePromptDispatchIntent {
     pub(crate) dispatch: KernelRemotePromptDispatch,
 }
 
+#[derive(Clone)]
 pub(crate) struct KernelPromptCancellation {
     pub(crate) cancellation: PromptCancellation,
     pub(crate) session: crate::session::RuntimeSession,

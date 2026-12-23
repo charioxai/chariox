@@ -164,9 +164,11 @@ impl<'a> KernelAgentService<'a> {
         agent_id: &str,
         provider_run_id: Option<&str>,
     ) -> Result<PromptCancellation, DaemonError> {
-        let prompt = self
-            .app
-            .prompt_owner_finalize_active_prompt_cancellation(session_id, agent_id)?;
+        let prompt = self.app.prompt_owner_finalize_cancellation_of_run(
+            session_id,
+            agent_id,
+            provider_run_id,
+        )?;
         let workflow_settlement = crate::app::workflow_runtime::cancel_workflow_prompt_from_runtime(
             self.app, session_id, &prompt,
         );

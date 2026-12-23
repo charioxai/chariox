@@ -4,7 +4,10 @@
 //! home (a relay writer closing at reconnect, a home timeout) would lose that output.
 //! The drained projection therefore stays here, numbered, until the home's next drain
 //! acknowledges its number; until then every drain answers with the same projection.
+use std::collections::BTreeSet;
+
 use crate::error::DaemonError;
+use crate::terminal::TerminalOutputRecord;
 use crate::transport::relay_peer::RelayPeerEvent;
 
 use super::RemoteLeaseRuntime;
@@ -14,6 +17,37 @@ use super::RemoteLeaseRuntime;
 pub(crate) struct LeasedProjectionDelivery {
     last_sequence: u64,
     unacknowledged: Option<RetainedProjection>,
+    /// History sequences of answer rows sent home from history before their live record came.
+    /// A row is stored first and goes out live after that, so a drain can fall between the two.
+    #[serde(default)]
+    rows_sent_from_history: BTreeSet<u64>,
+}
+
+impl LeasedProjectionDelivery {
+    pub(super) fn row_sent_from_history(&mut self, sequence: u64) {
+        self.rows_sent_from_history.insert(sequence);
+    }
+
+    /// Takes the rows already sent from history out of a live record. False when nothing is left.
+    pub(super) fn keep_unsent_rows(&mut self, record: &mut TerminalOutputRecord) -> bool {
+        let Some(first) = record.sequence else {
+            return true;
+        };
+        if record.sequence_byte_lengths.is_empty() {
+            return !self.rows_sent_from_history.remove(&first);
+        }
+        let mut unsent = Vec::with_capacity(record.bytes.len());
+        let mut start = 0;
+        for (sequence, length) in (first..).zip(&record.sequence_byte_lengths) {
+            let end = start + length;
+            if !self.rows_sent_from_history.remove(&sequence) {
+                unsent.extend_from_slice(&record.bytes[start..end]);
+            }
+            start = end;
+        }
+        record.bytes = unsent;
+        !record.bytes.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -31,17 +65,23 @@ pub(crate) struct DrainedLeasedProjection {
 }
 
 impl RemoteLeaseRuntime<'_> {
+    pub(super) fn projection_delivery(
+        &mut self,
+        leased_agent_id: &str,
+    ) -> &mut LeasedProjectionDelivery {
+        self.app
+            .leased_projection_deliveries
+            .entry(leased_agent_id.to_string())
+            .or_default()
+    }
+
     /// Reuse the ordinary delivery acknowledgement without consuming another batch.
     pub(crate) fn acknowledge_leased_runtime_projection(
         &mut self,
         leased_agent_id: &str,
         acknowledged: u64,
     ) {
-        let delivery = self
-            .app
-            .leased_projection_deliveries
-            .entry(leased_agent_id.to_string())
-            .or_default();
+        let delivery = self.projection_delivery(leased_agent_id);
         delivery.last_sequence = delivery.last_sequence.max(acknowledged);
         if delivery
             .unacknowledged
@@ -88,11 +128,7 @@ impl RemoteLeaseRuntime<'_> {
         else {
             return Ok(None);
         };
-        let delivery = self
-            .app
-            .leased_projection_deliveries
-            .entry(leased_agent_id.to_string())
-            .or_default();
+        let delivery = self.projection_delivery(leased_agent_id);
         delivery.last_sequence += 1;
         let sequence = delivery.last_sequence;
         delivery.unacknowledged = Some(RetainedProjection {
