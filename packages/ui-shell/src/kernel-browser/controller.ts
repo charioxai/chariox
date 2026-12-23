@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { isTypingLinkFailure } from "../kernel/mirror-typing-hold.js"
 import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure } from "@chariox/kernel-transport/browser-kernel-errors"
 import { claimForeground } from "./foreground-claim.js"
 import type { KernelBrowserAgentActivity, KernelBrowserDialog } from "@chariox/kernel-client/kernel-browser"
@@ -1119,6 +1120,8 @@ export class KernelBrowserController {
     return !this.error
   }
   async navigate(url: string): Promise<void> { await this.run("navigate", url) }
+  /** The last address got no answer in time. Its page may still open: a slow server answers after the machine's own limit. */
+  addressUnanswered = false
   async reload(): Promise<void> { if (this.current) await this.run("navigate", this.current.tab.url) }
   /** Row 1264: Tabs Chromium currently reports as outputting unmuted sound. */
   get audibleTabs(): Tab[] {
@@ -1239,7 +1242,7 @@ export class KernelBrowserController {
     const navigation = op === "navigate" ? ++this.navigations : this.navigations
     const current = () => revision === this.revision && navigation === this.navigations
     ++this.mutations
-    this.binding = binding; this.client = client; this.error = null; this.actionError = null
+    this.binding = binding; this.client = client; this.error = null; this.actionError = null; this.addressUnanswered = false
     if (op === "open" || op === "close") { this.accessWait?.abort(); this.stateRevision = ""; this.lastState = null }
     const busy = op !== "navigate" ? ++this.busyToken : 0
     let idle = () => {}
@@ -1337,7 +1340,10 @@ export class KernelBrowserController {
         }
       }
     } catch (error) {
-      if (current()) this.failAction(this.failureMessage(error, "The browser action failed. Try again, or close and reopen Browser."))
+      if (current()) {
+        this.addressUnanswered = op === "navigate" && (isTypingLinkFailure(error) || (error as { code?: unknown } | null)?.code === "local_transport_error")
+        this.failAction(this.failureMessage(error, "The browser action failed. Try again, or close and reopen Browser."))
+      }
     } finally {
       // Whoever set busy clears it, even when a newer view superseded this action.
       if (busy && busy === this.busyToken) this.busy = false

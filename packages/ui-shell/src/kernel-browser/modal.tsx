@@ -384,11 +384,17 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   // Enter gives the focus to the Browser window: what is typed there next is for the page this address opens.
   const enterAddress = (field: HTMLInputElement) => {
     const before = controller.current?.tab, browser = field.closest<HTMLElement>("[data-room-browser]")
-    const opened = submitAddress(field.value).then(() => {
+    const value = field.value, opened = submitAddress(value).then(() => {
       const tab = controller.current?.tab
       // A download, a refused address or another tab: this address opened no page here.
-      if (!tab || before && (tab.tab_id !== before.tab_id || tab.document_id === before.document_id && tab.url === before.url)) return undefined
-      return { tab_id: tab.tab_id, ...(before || tab.url !== "about:blank" ? { document_id: tab.document_id, url: tab.url } : {}) }
+      if (!tab || before && tab.tab_id !== before.tab_id) return undefined
+      if (!before) return { tab_id: tab.tab_id, ...(tab.url !== "about:blank" ? { document_id: tab.document_id, url: tab.url } : {}) }
+      if (tab.document_id !== before.document_id) return { tab_id: tab.tab_id, document_id: tab.document_id, url: tab.url, left: before.document_id }
+      // Still the page before it. Another place on that page is that page; any other address is still on its way, or opened nothing.
+      const place = (url: string) => url.split("#", 1)[0]
+      if (tab.url !== before.url && place(tab.url) === place(before.url)) return { tab_id: tab.tab_id, document_id: tab.document_id, url: tab.url }
+      if (tab.url === before.url && !controller.addressUnanswered) return undefined
+      return { tab_id: tab.tab_id, url: tab.url === before.url ? omniboxUrl(value) : tab.url, left: before.document_id }
     })
     field.blur()
     addressTyping.current?.()

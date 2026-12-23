@@ -46,7 +46,7 @@ async function browser(name: string, kind: "copy" | "video", first: string | und
     got, lost, show, end, tab_id, document,
     type: (text: string, target: Element = section) => { for (const key of text) target.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })) },
     answer: async (document_id: string | undefined) => { answer(document_id ? { tab_id, document_id } : undefined); await settle() },
-    answerNewTab: async (document_id?: string, url?: string) => { answer({ tab_id, document_id, url }); await settle() },
+    answerNewTab: async (document_id?: string, url?: string, left?: string) => { answer({ tab_id, document_id, url, left }); await settle() },
     /** A navigation shows its page as video first; the copy takes over with the next packet. */
     preview: async (page: string) => {
       renderer.documentId = page; copy = { wire: 2, sequence: ++sequence, document_id: page, reset: true, css_width: 910, css_height: 460, scroll: [0, 0], resources: [], tiles: [] }
@@ -131,6 +131,23 @@ for (const [name, then, arrives] of [["the same page gets it again, in order", "
     b.refuse(false); await new Promise(resolve => setTimeout(resolve, 250))
     assert.deepEqual(b.got, arrives ? ["new a", "new b", "new c", "new d"] : ["new a"]); assert.equal(b.lost.length, arrives ? 0 : 1)
   } finally { await b.close() }
+})
+
+for (const [then, arrives] of [["new", true], ["third", false]] as const) test(`row 1698: an address without an answer in time: its letters ${arrives ? "reach its page once that opens" : "do not reach another site"}`, async () => {
+  const b = await browser(`late-${then}`, "copy", "old")
+  try {
+    b.type("a"); await b.answerNewTab(undefined, "https://bank.example/in", "old"); b.type("b"); await b.show("old"); assert.deepEqual(b.got, [])
+    await b.show(then); assert.deepEqual(b.got, arrives ? ["new a", "new b"] : []); assert.equal(b.lost.length, arrives ? 0 : 1)
+  } finally { await b.close() }
+})
+
+test("row 1698: the page an unanswered address opened may be on screen before the answer; the page before it, of the same site, gets nothing", async () => {
+  const early = await browser("late-early", "copy", "old"), same = await browser("late-same", "copy", "old")
+  try {
+    early.type("a"); await early.show("new"); await early.answerNewTab(undefined, "https://bank.example/in", "old"); assert.deepEqual(early.got, ["new a"])
+    same.type("a"); await same.answerNewTab(undefined, "https://shop.example/b", "old"); await same.show("old"); assert.deepEqual(same.got, [])
+    await same.show("old-next"); assert.deepEqual(same.got, ["old-next a"])
+  } finally { await early.close(); await same.close() }
 })
 
 for (const copied of [true, false]) test(`row 1698: a preview passes the letters on to ${copied ? "the page's copy" : "nobody else when it stays: it takes them itself"}`, async () => {
