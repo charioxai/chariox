@@ -539,7 +539,13 @@ fn the_task_of_a_message_whose_hold_ends_after_its_turn_ends_too() {
         let _test_home = RelayTestHome::new();
         unsafe { std::env::set_var("CHARIOX_ROOM_AGENT_TOOLS", "1") };
         for confirmed in [true, false] {
-            let mut fixture = RemoteQueueFixture::start("held-task").await;
+            // Each round is a new worker with a key of its own, so it needs a name of its own.
+            let name = if confirmed {
+                "held-task-told"
+            } else {
+                "held-task-lost"
+            };
+            let mut fixture = RemoteQueueFixture::start(name).await;
             let held = fixture.hold_a_message(confirmed).await;
             if confirmed {
                 RemoteLeaseRuntime::new(&mut *fixture.app_worker.lock().await)
