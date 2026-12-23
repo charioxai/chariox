@@ -123,6 +123,11 @@ pub(crate) enum TriggerVisitorWrite {
         prompt_id: String,
         sent_at_ms: u64,
     },
+    /// The agent never got this request.
+    NotSent {
+        session_id: String,
+        prompt_id: String,
+    },
 }
 
 pub(super) fn apply(
@@ -208,6 +213,13 @@ pub(super) fn apply(
                 prompt_id,
                 *sent_at_ms as i64
             ],
+        )?,
+        TriggerVisitorWrite::NotSent {
+            session_id,
+            prompt_id,
+        } => transaction.execute(
+            "DELETE FROM durable_visitor_requests WHERE session_id = ?1 AND prompt_id = ?2",
+            params![session_id, prompt_id],
         )?,
     };
     Ok(changed as u64)
@@ -489,6 +501,18 @@ impl DurableKernelStateStore {
             original_prompt_id: original_prompt_id.into(),
             prompt_id: prompt_id.into(),
             sent_at_ms,
+        })
+    }
+
+    /// Takes back a recorded request whose prompt the agent's queue refused.
+    pub(crate) fn forget_unsent_visitor_request(
+        &self,
+        session_id: &str,
+        prompt_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.write_trigger_visitor(TriggerVisitorWrite::NotSent {
+            session_id: session_id.into(),
+            prompt_id: prompt_id.into(),
         })
     }
 
