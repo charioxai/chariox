@@ -2184,6 +2184,7 @@ impl KernelRuntimeState {
         if self.owned.agent_store.get_agent(&task.agent_id)?.archived() {
             return Ok(());
         }
+        self.owned.spoken_turns.hand_on(&task.task_id, &id);
         let workflow = self.owned.agent_workflow_task_context(task)?;
         let workflow_attachment = workflow
             .as_ref()

@@ -35,6 +35,8 @@ use chariox_relay::protocol::ClientTarget;
 mod agent_auth;
 mod agent_result;
 pub(crate) mod locked_turn;
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
+mod locked_turn_hold_tests;
 pub(crate) mod service_parity_tools;
 mod workspace_live_sync;
 use workspace_live_sync::*;
@@ -453,6 +455,8 @@ struct KernelRuntimeOwnedState {
     messages_changes: Arc<RuntimeChangeSignal>,
     voice: Arc<crate::voice::VoiceService>,
     voice_conversations: Arc<crate::voice::conversation::VoiceConversations>,
+    /// Row 1409: the turns spoken on the locked phone, and the turns and agents they gave work to.
+    spoken_turns: locked_turn::SpokenTurns,
     leased_computer_changes: Arc<std::sync::Mutex<()>>,
     leased_computer_grants: Arc<
         std::sync::Mutex<BTreeMap<String, crate::transport::relay_peer::LeasedComputerGrant>>,
@@ -1541,6 +1545,7 @@ impl KernelRuntimeState {
                 kernel_browser_host,
                 dictation,
                 // Conversations talk on the same live voice engine as calls.
+                spoken_turns: Default::default(),
                 voice_conversations: crate::voice::conversation::VoiceConversations::new(
                     Arc::clone(calls.live_voice_sessions()),
                     device.subscribe_lock_changes(),

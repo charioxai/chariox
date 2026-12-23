@@ -259,11 +259,40 @@ async fn stopping_ends_the_recorder_and_leaves_no_sound_behind() {
         "the recorder still runs"
     );
     // The recorder writes to its output only, and nothing here keeps what it said.
-    assert!(std::fs::read_to_string(&arguments)
-        .unwrap()
-        .trim()
-        .ends_with(" -"));
+    assert!(
+        std::fs::read_to_string(&arguments)
+            .unwrap()
+            .trim()
+            .ends_with(" -")
+    );
     let mut after = BTreeSet::new();
     files(temp.path(), &mut after);
     assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn the_answer_is_said_piece_by_piece_and_the_player_is_waited_for() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = crate::test_support::TestTempDir::new("press-to-talk-speaker");
+    let (player, heard) = (temp.path().join("pw-play"), temp.path().join("heard"));
+    std::fs::write(
+        &player,
+        format!(
+            "#!/bin/sh\nprintf '%s ' \"$@\" > '{0}.args'\ncat > '{0}.part'\nmv '{0}.part' '{0}'\n",
+            heard.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut speaker = Speaker::start(&player, temp.path(), 22_050).unwrap();
+    speaker.say(&[1, 2]).await.unwrap();
+    speaker.say(&[3, 4]).await.unwrap();
+    assert!(!heard.exists(), "it still waits for more");
+    speaker.finish().await;
+    assert_eq!(std::fs::read(&heard).unwrap(), [1, 2, 3, 4]);
+    let args = std::fs::read_to_string(temp.path().join("heard.args")).unwrap();
+    assert!(
+        args.contains("--raw --rate 22050 --channels 1 --format s16"),
+        "{args}"
+    );
 }

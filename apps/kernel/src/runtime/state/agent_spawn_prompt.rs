@@ -35,6 +35,13 @@ impl KernelRuntimeState {
         {
             return Ok(());
         }
+        // What a spoken turn gives a new agent to do was spoken as well.
+        if agent
+            .parent_agent_id()
+            .is_some_and(|parent| self.turn_waits_for_unlock(room, parent))
+        {
+            self.owned.spoken_turns.add(agent.id());
+        }
         let attachment = self.ensure_agent_message_attachment(room, agent)?;
         let prompt = PromptQueueItem::new(
             prompt_id.clone(),

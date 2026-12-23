@@ -570,6 +570,11 @@ impl KernelRuntimeState {
             prompt = prompt.with_durable_operation(operation_id, fingerprint);
         }
         let prepared = self.prepare_local_active_prompt_steer_dispatch(session.id(), &prompt)?;
+        let told = prepared
+            .as_ref()
+            .and_then(|dispatch| dispatch.target_active_prompt_id.as_deref())
+            .unwrap_or(&prompt_id);
+        self.owned.spoken_turns.hand_on(sender_prompt_id, told);
         if let Some(dispatch) = prepared {
             let _permit = self
                 .provider_runtime_lanes

@@ -510,6 +510,18 @@ impl KernelRuntimeState {
                 crate::scheduler::runtime::workflow_prompt_source_attachment_id(run)
             });
             let prompt_id = event.transport_prompt_id(leased);
+            let spoken = &self.owned.spoken_turns;
+            if work.as_deref().is_some_and(|work| spoken.has(work))
+                || std::iter::once(&event)
+                    .chain(&batch)
+                    .any(|row| spoken.sent(&row.payload))
+            {
+                spoken.add(&prompt_id);
+                if let Some(active) = active.as_ref() {
+                    // It is told in the middle of its running turn.
+                    spoken.add(active.id());
+                }
+            }
             let attachments = std::iter::once(&event)
                 .chain(&batch)
                 .map(|row| {

@@ -153,9 +153,8 @@ async fn the_level_of_a_voice_reaches_the_lock_screen_without_the_pause_between_
     let mut watch = services.follow(Followed::Area(DeviceArea::Lock));
     for level in 1..=8 {
         services.show_talk(Some(crate::local::LockTalk {
-            state: crate::local::LockTalkState::Listening,
-            words: String::new(),
             levels: vec![level],
+            ..crate::local::LockTalk::new(crate::local::LockTalkState::Listening)
         }));
         assert!(
             tokio::time::timeout(Duration::from_millis(100), watch.changed())

@@ -137,6 +137,21 @@ impl KernelRuntimeState {
     /// An answer is still said to its end after the unlock.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(super) async fn run_press_to_talk(&self) {
+        tokio::join!(self.follow_presses(), self.forget_spoken_turns());
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn forget_spoken_turns(&self) {
+        let mut locked = self.device_services().subscribe_lock_changes();
+        while locked.changed().await.is_ok() {
+            if !*locked.borrow_and_update() {
+                self.owned.spoken_turns.clear();
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn follow_presses(&self) {
         let device = self.device_services();
         let mut presses = device.subscribe_talk_press();
         loop {
@@ -330,6 +345,9 @@ impl KernelRuntimeState {
         // A phone that anyone can open with a swipe protects nothing: there nothing waits.
         let device = self.device_services();
         let guarded = device.is_locked() && device.is_pin_configured();
+        if guarded {
+            self.owned.spoken_turns.add(&prompt_id);
+        }
         let prompt = crate::session::PromptQueueItem::new(
             prompt_id,
             attachment_id,

@@ -1847,6 +1847,31 @@ async fn row_1409_a_double_press_reaches_the_machine_and_is_taken_back() {
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test]
+async fn row_1409_talking_while_locked_is_off_until_the_person_says_yes() {
+    let temp = TestTempDir::new("device-lock-talk-setting");
+    let path = temp.path().join("lock.json");
+    let set = async |lock: &LockController, on: bool| {
+        lock.run_command(LockCommand::SetTalkWhileLocked { on }, None, async { false })
+            .await
+            .unwrap()
+    };
+    let lock = LockController::new(path.clone());
+    assert!(!lock.talks_while_locked());
+    assert_eq!(lock.snapshot().talk_while_locked, None, "not asked yet");
+    assert_eq!(set(&lock, true).await.talk_while_locked, Some(true));
+    let restarted = LockController::new(path.clone());
+    assert!(restarted.talks_while_locked(), "it is kept");
+    set(&restarted, false).await;
+    assert!(!restarted.talks_while_locked());
+    assert_eq!(
+        LockController::new(path).snapshot().talk_while_locked,
+        Some(false),
+        "asked, and answered with no"
+    );
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
 async fn row_1409_a_tap_makes_the_phone_listen_and_a_tap_or_a_dark_screen_ends_it() {
     let temp = TestTempDir::new("device-lock-talk-tap");
     let phone = KioskPhone::start(temp.path(), 60).await;

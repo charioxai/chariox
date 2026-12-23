@@ -24,6 +24,56 @@ fn still_locked() -> DaemonError {
     }
 }
 
+/// Work that a spoken turn gives to another agent, or to its own later turn, was spoken on the locked phone as well.
+/// Kept in memory: after a restart of the machine's Chariox only the turn itself is still known.
+#[derive(Default)]
+pub(super) struct SpokenTurns(std::sync::Mutex<std::collections::HashSet<String>>);
+
+impl SpokenTurns {
+    fn known(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// `id` is a turn or an agent.
+    pub(super) fn add(&self, id: &str) {
+        self.known().insert(id.to_owned());
+    }
+
+    pub(super) fn has(&self, id: &str) -> bool {
+        self.known().contains(id)
+    }
+
+    /// `to` goes on with what `from` began.
+    pub(super) fn hand_on(&self, from: &str, to: &str) {
+        let mut known = self.known();
+        if known.contains(from) {
+            known.insert(to.to_owned());
+        }
+    }
+
+    /// Whether a message or a wake comes from a spoken turn.
+    pub(super) fn sent(&self, payload: &serde_json::Value) -> bool {
+        let known = self.known();
+        !known.is_empty()
+            && ["sender_prompt_id", "task_id", "work_id"]
+                .iter()
+                .any(|key| {
+                    [
+                        payload.get(key),
+                        payload.pointer(&format!("/public_answer/{key}")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| id.as_str().is_some_and(|id| known.contains(id)))
+                })
+    }
+
+    /// The owner opened the phone: what was asked before is theirs.
+    pub(super) fn clear(&self) {
+        self.known().clear();
+    }
+}
+
 impl super::KernelRuntimeState {
     /// The running turn of `agent_id`, when it was spoken on this phone while locked and the
     /// phone still is.
@@ -35,7 +85,10 @@ impl super::KernelRuntimeState {
         self.owned
             .prompt_state_owner
             .active_prompt_for_agent_snapshot(&session, agent_id)
-            .filter(|prompt| prompt.spoken_while_locked())
+            .filter(|prompt| {
+                let known = &self.owned.spoken_turns;
+                prompt.spoken_while_locked() || known.has(prompt.id()) || known.has(agent_id)
+            })
             .map(|prompt| prompt.id().to_owned())
     }
 
@@ -208,6 +261,8 @@ pub(crate) fn request_waits(request: &LocalDaemonRequest) -> bool {
         ),
         // Answers a question that was put to the person.
         R::RespondToInteraction(_) | R::RespondToHandoff(_) | R::AcceptAppHostAction(_) => true,
+        // Gives other agents work past the tools that hand the mark on.
+        R::SubmitPrompt(_) | R::SubmitPrompts(_) | R::SpawnAgent(_) | R::SpawnAgents(_) => true,
         // An App's own window: its buttons are the person's.
         R::CallUserAppView(_) => true,
         R::Watcher(watcher) => matches!(

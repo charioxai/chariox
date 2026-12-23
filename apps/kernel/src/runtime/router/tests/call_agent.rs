@@ -3159,9 +3159,10 @@ fn locked_device_screen_answers_incoming_call_by_agent_with_default_instruction_
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     {
         let talk = crate::local::LockTalk {
-            state: crate::local::LockTalkState::Listening,
             words: "what is on today".into(),
             levels: vec![0, 40],
+            agent: "Sol".into(),
+            ..crate::local::LockTalk::new(crate::local::LockTalkState::Listening)
         };
         let state = rig.harness.runtime_state();
         let devices = state.device_services();
@@ -3192,6 +3193,21 @@ fn locked_device_screen_answers_incoming_call_by_agent_with_default_instruction_
             assert_eq!(lock.talk, sees);
         }
         devices.show_talk(None);
+
+        // Which agent it talks to, and whether it does at all, cannot be changed while it is locked.
+        for command in [
+            crate::local::LockCommand::TalkTo { agent: None },
+            crate::local::LockCommand::SetTalkWhileLocked { on: true },
+        ] {
+            rig.harness
+                .dispatch_with_caller(
+                    LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                        command: crate::local::DeviceCommand::Lock(command),
+                    }),
+                    phone_screen.clone(),
+                )
+                .expect_err("the phone is locked");
+        }
 
         // Its own locked screen can start and stop the listening; another screen of the same person cannot.
         for (caller, allowed) in [(phone_screen.clone(), true), (another_screen, false)] {

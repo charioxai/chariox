@@ -231,6 +231,12 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
   kernel records only while the value is there, at most 30 s and 6 s without speech. An
   unlocked phone ends locked. A single press never waits for a second one, and during a call there is no
   double press.
+- **Talking to the locked phone**: with `talk_while_locked` on, the words go as a turn of its own to the agent the
+  phone's screen reported last with `talk_to`, or to the default Assistant, and the answer is shown and said sentence by
+  sentence. With a PIN the turn is marked as spoken on the locked phone. A step of such a turn that reaches other people,
+  spends money, deletes for good or touches security or private messages waits for the unlock and then goes on by
+  itself; everything else runs. The mark goes along with messages to other agents, with new agents and with the agent's
+  own later turns. The person says yes to this once, on the unlocked phone; no agent can.
 - **Ring program socket**: `$XDG_RUNTIME_DIR/chariox-ring.sock`, a datagram socket of the pack's ring program, which asks
   the modem itself and plays the ring tone. When the page has drawn the ringing screen of a call, the kernel sends the
   ModemManager call id (`3`), once for each call and without waiting, so that sound and screen come together. The ring
