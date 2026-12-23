@@ -6133,7 +6133,10 @@ kernel refuses agent inference and data requests (and non-lock resource watches/
 the device's own screen — matched both by local transport (`same_computer`) and by persisted
 `public_key_thumbprint` of browsers that previously connected over local loopback so reloading the
 phone UI cannot bypass the lock — returning `device_locked`, while leaving remote owner clients
-unaffected. `device-lock-1040.json` pins the shape (Rust hash test `device_1040_lock_snapshot`).
+unaffected. Refused resource watches are not kept, and the ones already running end when the
+device locks: a client on that screen sends its watch set and its refused reads again once
+`device_area { area: "lock" }` says `locked: false`.
+`device-lock-1040.json` pins the shape (Rust hash test `device_1040_lock_snapshot`).
 
 The same row has the kernel show its owner's Inbox on the machine's own shell, with no protocol
 shape: where the session bus has a notification service (`org.freedesktop.Notifications`, on the

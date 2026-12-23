@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import type { KernelEventRecord, KernelId, KernelLink } from "../platform/kernel-link.js"
+import { FilesRegistry } from "../files/registry.js"
 import { agentsOfRoom } from "./agents-store.js"
 import { connectivityLabel, kernelConnectivity, listedKernelIds } from "./kernels-store.js"
 import { inventoryReadGapMs } from "./kernel-inventory-store.js"
@@ -1783,6 +1784,50 @@ test("a link that comes back reads the Room list and the launch data at once, wh
   } finally { await navigator.close() }
 })
 
+
+test("row 1881: an open Files window follows its folder again after the device was locked and unlocked, also once the shared link was replaced", async () => {
+  const { navigator, latest, timers } = setup([entry("k1")])
+  await settle()
+  const lock = (locked: boolean, own = true) => ({
+    event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: "r",
+    body: { snapshot: { data: { result: { op: "lock", lock: { locked, enforced_for_client: own } } } } },
+  }) as unknown as KernelEventRecord
+  const shared = latest("k1")!
+  ready(shared)
+  await settle()
+  const registry = new FilesRegistry(navigator)
+  const stop = registry.forKernel(kernelId("k1")).watchFolder("/home/me")
+  await settle()
+  const files = latest("k1")!
+  assert.notEqual(files, shared, "Files watches on its own link")
+  const watch = [{ resource: "file_changes", params: { paths: ["/home/me"] }, known_revision: null }]
+  assert.deepEqual(files.resourceWatches, [watch])
+
+  // The kernel drops the file watch at the lock and says nothing about it on that link.
+  shared.emit(lock(true)); await settle()
+  assert.equal(files.resourceWatches.length, 1, "a locked device is not asked")
+  shared.emit(lock(false)); await settle()
+  assert.deepEqual(files.resourceWatches, [watch, watch], "the unlock sends the watch set once more")
+
+  shared.emit(lock(true, false)); shared.emit(lock(false, false)); await settle()
+  assert.equal(files.resourceWatches.length, 2, "a viewer on another machine lost nothing")
+
+  shared.setStatus({ state: "unreachable", reason: "gone" }); await settle()
+  timers.fire(); await settle()
+  const next = latest("k1")!
+  assert.ok(next !== shared && next !== files, "the shared link was replaced")
+  ready(next); await settle()
+  const before = files.resourceWatches.length
+  next.emit(lock(true)); next.emit(lock(false)); await settle()
+  assert.equal(files.resourceWatches.length, before + 1, "the unlock is heard on the new link too")
+
+  stop(); await settle()
+  const after = files.resourceWatches.length
+  next.emit(lock(true)); next.emit(lock(false)); await settle()
+  assert.equal(files.resourceWatches.length, after, "nothing is watched, so nothing is sent")
+  registry.close()
+  await navigator.close()
+})
 
 test("FILES-WATCH each watch set owns a raw link and never replaces another view's subscriptions", async () => {
   const { navigator, latest } = setup([entry("k1")])

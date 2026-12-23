@@ -15,7 +15,11 @@
 // missed heartbeats) is asked a cheap question, and one that does not answer within `answerMs`
 // is reconnecting, from the last time it was heard until the first frame that arrives again.
 // A hidden page asks nothing and checks the moment it is shown again.
-import { announcesMissedEvents } from "./kernel-link.js"
+//
+// While a device's own screen is locked, its kernel refuses most questions of the page on it and stops most of
+// its subscriptions. The unlock is therefore announced to every holder like the end of a gap in the events: each
+// reader asks again on the one route it already has (`announcesMissedEvents`), and none keeps a second one.
+import { announcesMissedEvents, deviceLockedIn, kernelResourcesSentinel, withheldByDeviceLock, type KernelEventRecord } from "./kernel-link.js"
 import { holdRoomAttachment, type RoomAttachment } from "./room-attachment.js"
 import { connectionOfflineMs } from "./kernel-health-policy.js"
 import { refusedByKernel, type KernelId, type KernelLink, type KernelLinkStatus, type KernelRequest, type KernelSendOptions } from "./kernel-link.js"
@@ -111,6 +115,9 @@ interface Shared {
   /** The link's status, with silence counted as reconnecting. */
   readonly status: () => KernelLinkStatus
   readonly send: KernelLink["send"]
+  readonly watchResources: KernelLink["watchResources"]
+  /** The holders' own event handlers, for what the link itself has to say to all of them. */
+  readonly eventHandlers: Set<(event: KernelEventRecord) => void>
   readonly listeners: Set<(status: KernelLinkStatus) => void>
   readonly stop: () => void
   readonly retire: () => void
@@ -165,6 +172,31 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
       announce()
       arm()
     }
+    const eventHandlers = new Set<(event: KernelEventRecord) => void>()
+    // Something was refused or stopped because this device's screen is locked, and nobody asked for it again yet.
+    let withheld = false
+    let unlocks = 0
+    let announcing = false
+    const announceUnlock = () => {
+      withheld = false
+      if (announcing) return
+      announcing = true
+      // After the handlers have heard the lock itself.
+      queueMicrotask(() => {
+        announcing = false
+        for (const handler of [...eventHandlers]) handler({ event: "transport_resumed", session_id: kernelResourcesSentinel, resumed_from_event_id: null, source: "device_unlocked" } as KernelEventRecord)
+      })
+    }
+    const hearLock = (locked: boolean) => {
+      if (locked) { withheld = true; return }
+      unlocks++
+      if (withheld) announceUnlock()
+    }
+    // The unlock can overtake the refusal of a question sent before it.
+    const refusedWhileLocked = (unlocksWhenAsked: number) => {
+      if (unlocks === unlocksWhenAsked) withheld = true
+      else announceUnlock()
+    }
     const sent = sharedSend(link, new Map())
     const stopEvents = link.onEvent((event, source) => {
       // A Room stream can drop while control stays ready. Its next real reply must wake the waiting views too.
@@ -173,6 +205,8 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
       if (!event.event.startsWith("transport_") && event.event !== "display_transport_lost") hear()
       // The kernel's own heartbeat is the presence evidence Cloud itself counts: whoever remembers presence refreshes it here.
       if (event.event === "heartbeat") heartbeat?.(kernelId)
+      const locked = deviceLockedIn(event)
+      if (locked !== null) hearLock(locked)
     })
     const stopStatus = link.onStatus(changed => {
       if (retiredStatus) return
@@ -234,13 +268,29 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
       else disarm()
     })
     const entry: Shared = {
-      link, status, listeners, terminals: new Map(), silentSince: null, leases: 0,
+      link, status, listeners, eventHandlers, terminals: new Map(), silentSince: null, leases: 0,
       send: (async (request: KernelRequest, options?: KernelSendOptions) => {
+        const asked = unlocks
         let answer: unknown
-        try { answer = await sent(request, options) } catch (error) { if (refusedByKernel(error)) hear(); throw error }
+        try { answer = await sent(request, options) } catch (error) {
+          if (refusedByKernel(error)) hear()
+          if (withheldByDeviceLock(error)) refusedWhileLocked(asked)
+          throw error
+        }
         hear()
         return answer
       }) as KernelLink["send"],
+      watchResources: async watches => {
+        const asked = unlocks
+        try {
+          const refused = await link.watchResources(watches)
+          if (refused.some(withheldByDeviceLock)) refusedWhileLocked(asked)
+          return refused
+        } catch (error) {
+          if (withheldByDeviceLock(error)) refusedWhileLocked(asked)
+          throw error
+        }
+      },
       stop: () => {
         retiredStatus = status(); stopEvents(); stopStatus(); stopTicking(); stopWatchingPage?.()
         for (const terminal of entry.terminals.values()) void terminal.attachment.release()
@@ -301,6 +351,8 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
       send: async (request, options) => { live(); return await entry.send(request, options) },
       onEvent: handler => {
         leaseHandlers.add(handler)
+        const tell = (event: KernelEventRecord) => handler(event)
+        entry.eventHandlers.add(tell)
         const stop = own(entry.link.onEvent((event, source) => {
           if (source) {
             for (const [roomId, terminal] of entry.terminals) if (terminal.attachment.attachmentId === source.attachmentId) {
@@ -317,10 +369,11 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
           }
           if (!source || watched.has(source.attachmentId)) handler(event, source)
         }))
-        return () => { leaseHandlers.delete(handler); stop() }
+        const stopTelling = own(() => { entry.eventHandlers.delete(tell) })
+        return () => { leaseHandlers.delete(handler); stop(); stopTelling() }
       },
       watchRoomList: async () => await live().watchRoomList(),
-      watchResources: async watches => await live().watchResources(watches),
+      watchResources: async watches => { live(); return await entry.watchResources(watches) },
       async watchSession(roomId, attachmentId, options) {
         const link = live()
         watched.set(attachmentId, roomId)

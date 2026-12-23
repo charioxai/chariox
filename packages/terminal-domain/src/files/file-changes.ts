@@ -116,6 +116,11 @@ export class FileChanges {
     }
   }
 
+  /** The kernel dropped the watch set: it goes out again at once, and its first event has every window read what changed meanwhile. */
+  renew(): void {
+    if (!this.closed && this.paths.size) this.send()
+  }
+
   /** The watch set changed: it goes out now, unless an attempt is waiting out its pause, which sends the set as it is by then. */
   private changed(): void {
     if (this.retry === undefined) this.send()

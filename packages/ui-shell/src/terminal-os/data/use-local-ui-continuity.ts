@@ -32,6 +32,7 @@ import {
 } from "@chariox/terminal-domain"
 import { applyLocalUiDesks, type ShellState } from "@chariox/terminal-os-model"
 
+import { askAgainWhenMissed } from "./ask-again-when-missed.js"
 import { useStore } from "../use-store.js"
 import type { ShellSession } from "../use-shell-state.js"
 import { emitHydratedPromptDrafts, subscribePromptDraftChanges, type DraftChangeListener } from "./prompt-draft-events.js"
@@ -104,7 +105,7 @@ const emptyKernelsStore = {
 export interface LocalUiContinuityOptions {
   readonly kernelId: KernelId | null
   readonly identity: Pick<Identity, "principal"> & Partial<Pick<Identity, "generation">>
-  readonly navigator: Pick<Navigator, "requestKernel"> & Partial<Pick<Navigator, "kernels">>
+  readonly navigator: Pick<Navigator, "requestKernel" | "onMissedEvents"> & Partial<Pick<Navigator, "kernels">>
   readonly storage: ClientStorage
   readonly session: ShellSession
   readonly debounceMs?: number
@@ -312,59 +313,58 @@ export function useLocalUiContinuity({
     hostDocument?.addEventListener("visibilitychange", onVisibilityChange)
 
     const hydrate = async () => {
-      try {
-        const response = await navigator.requestKernel(kernelId, readLocalUiStateRequest())
-        if (!validSession()) return
-        const snapshot = decodeLocalUiStateSnapshot(response)
-        if (!snapshot) return
-        revisionRef.current = snapshot.revision
-        if (snapshot.state) {
-          lastSyncedJsonRef.current = JSON.stringify(snapshot.state)
-          if (!restoredRef.current && !userEditedDesksRef.current && changeRef.current) {
-            const targetSig = `${snapshot.state.desks.map(d => d.id).join(",")}|${snapshot.state.active_desk_id}`
-            hydratedDeskSigRef.current = targetSig
-            lastObservedDeskSigRef.current = targetSig
-            const remoteDesks = snapshot.state.desks
-            const remoteActive = snapshot.state.active_desk_id
-            changeRef.current(current => applyLocalUiDesks(current, remoteDesks, remoteActive))
-          }
-          const importedDraftIds: string[] = []
-          for (const draft of snapshot.state.drafts) {
-            if (!draftIdBelongsToKernel(draft.draft_id, kernelId)) continue
-            trackedDraftIdsRef.current.add(draft.draft_id)
-            if (clearedDraftIdsRef.current.has(draft.draft_id)) {
-              dirtyBeforeHydrateRef.current = true
-              continue
-            }
-            const localDraft = readPromptDraft(storage, principal, draft.draft_id)
-            if (isEmptyDraft(localDraft)) {
-              const saved = savePromptDraft(storage, principal, draft.draft_id, {
-                text: draft.text,
-                attachments: draft.attachments.map(fromWireAttachment),
-              })
-              if (saved.saved) importedDraftIds.push(draft.draft_id)
-            }
-          }
-          emitHydratedPromptDrafts(principal, importedDraftIds)
+      const response = await navigator.requestKernel(kernelId, readLocalUiStateRequest())
+      if (!validSession()) return
+      const snapshot = decodeLocalUiStateSnapshot(response)
+      if (!snapshot) return
+      revisionRef.current = snapshot.revision
+      if (snapshot.state) {
+        lastSyncedJsonRef.current = JSON.stringify(snapshot.state)
+        if (!restoredRef.current && !userEditedDesksRef.current && changeRef.current) {
+          const targetSig = `${snapshot.state.desks.map(d => d.id).join(",")}|${snapshot.state.active_desk_id}`
+          hydratedDeskSigRef.current = targetSig
+          lastObservedDeskSigRef.current = targetSig
+          const remoteDesks = snapshot.state.desks
+          const remoteActive = snapshot.state.active_desk_id
+          changeRef.current(current => applyLocalUiDesks(current, remoteDesks, remoteActive))
         }
-        hydratedRef.current = true
-        const currentState = stateRef.current
-        const shouldSeedExisting = snapshot.state === null
-          && restoredRef.current
-          && currentState !== null
-          && (currentState.desks.length > 1 || currentState.activeDeskId !== "desk-1")
-        if (dirtyBeforeHydrateRef.current || shouldSeedExisting) {
-          dirtyBeforeHydrateRef.current = false
-          scheduleFlush(true)
+        const importedDraftIds: string[] = []
+        for (const draft of snapshot.state.drafts) {
+          if (!draftIdBelongsToKernel(draft.draft_id, kernelId)) continue
+          trackedDraftIdsRef.current.add(draft.draft_id)
+          if (clearedDraftIdsRef.current.has(draft.draft_id)) {
+            dirtyBeforeHydrateRef.current = true
+            continue
+          }
+          const localDraft = readPromptDraft(storage, principal, draft.draft_id)
+          if (isEmptyDraft(localDraft)) {
+            const saved = savePromptDraft(storage, principal, draft.draft_id, {
+              text: draft.text,
+              attachments: draft.attachments.map(fromWireAttachment),
+            })
+            if (saved.saved) importedDraftIds.push(draft.draft_id)
+          }
         }
-      } catch {
-        // Silent background failure (UI Rule 1): retry naturally once kernelOnline transitions.
+        emitHydratedPromptDrafts(principal, importedDraftIds)
+      }
+      hydratedRef.current = true
+      const currentState = stateRef.current
+      const shouldSeedExisting = snapshot.state === null
+        && restoredRef.current
+        && currentState !== null
+        && (currentState.desks.length > 1 || currentState.activeDeskId !== "desk-1")
+      if (dirtyBeforeHydrateRef.current || shouldSeedExisting) {
+        dirtyBeforeHydrateRef.current = false
+        scheduleFlush(true)
       }
     }
-    if (kernelOnline) void hydrate()
+    // Silent background failure (UI Rule 1): read again once kernelOnline transitions, or once the link says that a gap ended
+    // (the kernel withholds the saved desks and drafts while the device's screen is locked).
+    const stopHydrating = kernelOnline ? askAgainWhenMissed(navigator, kernelId, hydrate, run => { run().catch(() => {}); return () => {} }) : null
 
     return () => {
       active = false
+      stopHydrating?.()
       clearTimer()
       stopDraftChanges()
       hostWindow?.removeEventListener("pagehide", onPageHide)

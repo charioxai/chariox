@@ -3,7 +3,7 @@
 import type { Navigator } from "../navigator/navigator.js"
 import { filesFolderSyncsResource } from "../data/files-resources.js"
 import { createStore, type Store } from "../store.js"
-import type { KernelId, KernelRequest } from "../platform/kernel-link.js"
+import { announcesUnlock, type KernelId, type KernelRequest } from "../platform/kernel-link.js"
 import type { ClipboardItem, FileConflict, FilesClipboard, FilesRegistryApi, FileTransfer, PasteClash } from "./api.js"
 import { KernelFilesModel, type FilesModelOptions } from "./kernel-files.js"
 import { FileChanges } from "./file-changes.js"
@@ -19,7 +19,7 @@ export class FilesRegistry implements FilesRegistryApi {
   private readonly waiting = new Set<() => void>()
   private readonly resourceWatches: (() => void)[] = []
 
-  constructor(private readonly source: Pick<Navigator, "kernels" | "requestKernel"> & Partial<Pick<Navigator, "openFileWatchLink" | "watchKernelResource">>, private readonly options: FilesModelOptions = {}) {}
+  constructor(private readonly source: Pick<Navigator, "kernels" | "requestKernel"> & Partial<Pick<Navigator, "openFileWatchLink" | "onMissedEvents" | "watchKernelResource">>, private readonly options: FilesModelOptions = {}) {}
 
   forKernel(kernelId: KernelId): KernelFilesModel {
     const known = this.models.get(kernelId)
@@ -29,7 +29,10 @@ export class FilesRegistry implements FilesRegistryApi {
       if (!feed) {
         if (!this.source.openFileWatchLink) throw Error("The navigator has no Files event link.")
         const open = this.source.openFileWatchLink
-        feed = new FileChanges(() => open(kernelId))
+        const created = feed = new FileChanges(() => open(kernelId))
+        // The kernel ended this watch when the device locked, and the dedicated link does not hear of the unlock.
+        const stop = this.source.onMissedEvents?.(kernelId, event => { if (announcesUnlock(event)) created.renew() })
+        if (stop) this.resourceWatches.push(stop)
         this.changes.set(kernelId, feed)
       }
       return feed.watch(path, changed)

@@ -3,6 +3,7 @@
 import { createContext, useEffect, useRef, useState } from "react"
 import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { pollWhileVisible } from "../visible-poll.js"
+import { askAgainWhenMissed } from "./ask-again-when-missed.js"
 
 const EMPTY_STORES: readonly OutlineKernel[] = []
 
@@ -10,7 +11,7 @@ export const StoreAvailable = createContext(false)
 
 // The machine checks signatures, expiry and its own registry settings. A remembered
 // catalog can keep a window open but does not prove a registry is still reachable.
-export function useReachableStores(navigator: Pick<Navigator, "requestKernel">, machines: readonly OutlineKernel[]) {
+export function useReachableStores(navigator: Pick<Navigator, "requestKernel" | "onMissedEvents">, machines: readonly OutlineKernel[]) {
   const eligible = machines.filter(machine => !machine.shared && machine.connectivity.state === "connected")
     .map(machine => machine.id).join("\n")
   const [available, setAvailable] = useState<ReadonlySet<KernelId>>(new Set())
@@ -22,7 +23,7 @@ export function useReachableStores(navigator: Pick<Navigator, "requestKernel">, 
       const filtered = [...previous].filter(id => ids.includes(id))
       return filtered.length === previous.size ? previous : new Set(filtered)
     })
-    const stops = ids.map(id => pollWhileVisible(async () => {
+    const stops = ids.map(id => askAgainWhenMissed(navigator, id, async () => {
       let reachable = false
       try {
         const { listStoreApps } = await import("@chariox/terminal-domain/app-store")
@@ -38,7 +39,7 @@ export function useReachableStores(navigator: Pick<Navigator, "requestKernel">, 
           return next
         })
       }
-    }, { intervalMs: 60_000 }))
+    }, run => pollWhileVisible(run, { intervalMs: 60_000 })))
     return () => { closed = true; for (const stop of stops) stop() }
   }, [navigator, eligible])
   const storesRef = useRef<readonly OutlineKernel[]>(EMPTY_STORES)
