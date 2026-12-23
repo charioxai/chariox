@@ -113,7 +113,7 @@ export const notificationCenterStyles = `
   .terminal-os .center-split { flex-direction:column; gap:calc(var(--density-gap) * 1.5); }
   .terminal-os .center-split[data-has-inspector="true"] > .inventory-table-scroll { flex:0 1 auto; max-height:44%; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr { flex-wrap:wrap; align-items:center; gap:var(--density-pad-block) var(--density-gap); padding:var(--density-gap) var(--density-pad-inline); border-radius:var(--density-radius); }
-  .terminal-os .center-view [data-inventory-table] > tbody > tr > :is(th, td:first-child) { display:block; flex:1 1 calc(100% - var(--density-row) - var(--density-gap)); order:0; min-width:0; padding:0; border:0; color:var(--ink); font-weight:500; }
+  .terminal-os .center-view [data-inventory-table] > tbody > tr > :is(th, td:first-child) { display:block; flex:1 1 0; order:0; min-width:0; padding:0; border:0; color:var(--ink); font-weight:500; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr[aria-selected="true"] > :is(th, td:first-child) { font-weight:600; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > td:last-child { display:flex; align-items:center; flex:0 0 auto; order:1; margin-left:auto; padding:0; border:0; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > td:nth-child(2):not(:last-child) { display:block; flex:1 0 100%; order:2; padding:0; border:0; color:var(--muted); }
