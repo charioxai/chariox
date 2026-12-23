@@ -421,6 +421,12 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (listed.rooms.some(room => room.id === pin.agent.sessionId)) { seenRooms.current.add(key); return false }
     return seenRooms.current.has(key) && listed.phase.state === "ready"
   }
+  const hasPinnedRoomDraft = (pin: PromptTarget): boolean => {
+    if (dictationActiveRef.current) return true
+    const key = promptDraftId(pin)
+    const draft = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
+    return draft.text.trim().length > 0 || draft.attachments.length > 0
+  }
   const inFront = `${recipientFocus.kind === "assistant" ? recipientFocus.key : recipientFocus.unfocusedDesk ? `desk:${deskMachine}` : promptDraftId(resolvedTarget)}/${pending?.id}`
   const lastInFront = useRef<string | null>(null), holding = useRef(false), seenPicks = useRef(0), seenCreating = useRef(new Set<string>())
   if (!newRoomPanel) {
@@ -430,8 +436,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const changed = last !== null && last !== inFront, picked = person.picks !== seenPicks.current || !!pending && !seenCreating.current.has(pending.id)
     seenPicks.current = person.picks
     if (pending) seenCreating.current.add(pending.id)
-    if (changed && fixed && before.kind === "shell" && before.pin && roomGone(before.pin)) holding.current = true
-    const keepTouchedDraft = fixed && last !== null && inFront.startsWith("desk:") && (last.startsWith("desk:") || before.kind === "shell" && before.pin?.kind === "agent" && before.pin.source === "remembered")
+    // Only hold a removed Room when it has an unsent draft (Row 1135); an empty composer follows the closed window back to the desk (Row 1657).
+    if (changed && fixed && before.kind === "shell" && before.pin && roomGone(before.pin) && hasPinnedRoomDraft(before.pin)) holding.current = true
+    const keepTouchedDraft = fixed && last !== null && inFront.startsWith("desk:") && (last.startsWith("desk:") || before.kind === "shell" && before.pin?.kind === "agent" && before.pin.source === "remembered" && (!roomGone(before.pin) || hasPinnedRoomDraft(before.pin)))
     const moved = picked || changed && (person.acting || !holding.current && !keepTouchedDraft)
     if (moved) holding.current = false
     recipientState.current = stepRecipient(recipientState.current, { kind: moved ? "navigated" : "listsChanged", focus: recipientFocus, live: recipientLive })
