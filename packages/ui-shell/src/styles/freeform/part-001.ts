@@ -42,6 +42,7 @@ var(--panel);}
 50% {opacity: .48;}}
 @media (prefers-reduced-motion: reduce) {.freeform-blob-title[data-running="true"] {animation: none;will-change: auto;opacity: .75;color: var(--muted);}}
 .freeform-blob-action {min-width: 0;overflow: hidden;color: var(--muted);text-overflow: ellipsis;white-space: nowrap;}
+.freeform-status-output > .freeform-blob-header > .freeform-blob-action {overflow: visible;text-overflow: clip;white-space: normal;overflow-wrap: break-word;}
 .freeform-blob-chevron {display: inline-grid;width: calc(var(--px)*16);height: calc(var(--px)*16);place-items: center;color: var(--text);}
 .freeform-blob-chevron svg {width: var(--ap-gap);height: var(--ap-gap);transition: transform calc(var(--ms)*130) ease;}
 .freeform-blob-header[aria-expanded="true"] .freeform-blob-chevron svg {transform: rotate(90deg);}

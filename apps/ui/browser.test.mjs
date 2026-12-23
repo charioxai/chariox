@@ -224,3 +224,49 @@ test("the terminal screen uses the really computed pixel text size without overl
     await page.close()
   }
 })
+
+// Row 1734: On narrow phone widths (and at 20 px text size), conversation status notices wrap instead of ellipsizing before the new permission value.
+test("conversation status notice wraps so permission change value stays readable at 390px and 20px", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const { freeformStyles } = await import("@chariox/ui-shell/styles/freeform")
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  for (const spec of [
+    { name: "phone-390-14px", width: 390, textSize: "14px" },
+    { name: "phone-390-20px", width: 390, textSize: "20px" },
+  ]) {
+    const page = await browser.newPage({ viewport: { width: spec.width, height: 844 } })
+    await page.setContent(`<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}\n${freeformStyles}</style></head>
+      <body style="margin:0"><div class="terminal-os" data-look="opal-light" style="--ui-text:${spec.textSize};--ui-text-user:${spec.textSize};font-size:${spec.textSize}">
+        <div class="shell variant-a" style="display:block;width:${spec.width}px;padding:0 16px;box-sizing:border-box">
+          <div style="width:calc(${spec.width}px - 74px)">
+            <section class="freeform-message freeform-agent-output freeform-status-output freeform-collapsible-output" data-expanded="false">
+              <button class="freeform-blob-header" type="button" data-freeform-blob-toggle aria-expanded="false">
+                <span class="freeform-blob-title">status</span>
+                <span class="freeform-blob-action">Permission changed to Full access by you.</span>
+                <span class="freeform-blob-chevron" aria-hidden="true">&gt;</span>
+              </button>
+            </section>
+          </div>
+        </div>
+      </div></body></html>`)
+    const report = await page.evaluate(() => {
+      const header = document.querySelector(".freeform-blob-header").getBoundingClientRect()
+      const action = document.querySelector(".freeform-blob-action")
+      const chevron = document.querySelector(".freeform-blob-chevron").getBoundingClientRect()
+      const cs = getComputedStyle(action)
+      return {
+        whiteSpace: cs.whiteSpace,
+        scrollWidth: action.scrollWidth,
+        clientWidth: action.clientWidth,
+        clipped: action.scrollWidth > action.clientWidth + 1,
+        chevronOverflow: Math.round(chevron.right - header.right),
+      }
+    })
+    assert.equal(report.clipped, false, `${spec.name} status notice must not clip horizontally (${JSON.stringify(report)})`)
+    assert.notEqual(report.whiteSpace, "nowrap", `${spec.name} status notice must allow wrapping (${JSON.stringify(report)})`)
+    assert.ok(report.chevronOverflow <= 1, `${spec.name} chevron must stay inside header (${JSON.stringify(report)})`)
+    await page.close()
+  }
+})
