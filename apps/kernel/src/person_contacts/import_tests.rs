@@ -2,6 +2,7 @@
 use super::import::{plan, read, CardBecomes, ImportPlan};
 use super::*;
 use crate::durable_state::DurableKernelStateStore;
+use crate::local::ContactPhoneLabel;
 use crate::test_temp_dir::TestTempDir;
 use std::collections::BTreeMap;
 
@@ -216,6 +217,122 @@ fn an_undo_takes_back_what_the_import_did_and_nothing_since() {
         .unwrap();
     assert_eq!(contacts.names(), ["Anna", "Carl"]);
     assert!(contacts.shown().people()[0].details == before);
+}
+
+/// Edits a contact as the person does: from what is shown.
+fn edit(contacts: &Contacts, number: &str, change: impl FnOnce(&mut Details)) {
+    let shown = contacts.shown().with_number(number)[0].clone();
+    let mut edited = shown.details.clone();
+    change(&mut edited);
+    contacts
+        .store
+        .change_person_contacts(
+            vec![
+                crate::durable_state::person_contacts::ContactChange::Write {
+                    id: shown.ids[0].clone(),
+                    was: shown.details,
+                    now: edited,
+                },
+            ],
+            NOW,
+        )
+        .unwrap();
+}
+
+#[test]
+fn an_undo_keeps_what_was_changed_on_a_contact_the_import_added_to() {
+    let mut contacts = Contacts::new();
+    contacts.import(&file(&[
+        &["FN:Anna", "TEL:+99 100 20001", "NOTE:first"],
+        &["FN:Bert", "TEL:+99 100 20002"],
+        &["FN:Carl", "TEL:+99 100 20003"],
+    ]));
+    let carl = contacts.shown().with_number("+99 100 20003")[0].clone();
+    let done = contacts.import(&file(&[
+        &[
+            "FN:Anna",
+            "TEL:+99 100 20001",
+            "NOTE:imported",
+            "EMAIL:anna@example.org",
+        ],
+        &[
+            "FN:Bert",
+            "TEL:+99 100 20002",
+            "TEL;TYPE=WORK:+99 100 20012",
+            "ORG:Imported",
+        ],
+        &["FN:Carl", "TEL:+99 100 20003", "NOTE:imported"],
+    ]));
+    edit(&contacts, "+99 100 20001", |anna| {
+        anna.note = Some("my correction".into());
+    });
+    edit(&contacts, "+99 100 20002", |bert| {
+        for item in &mut bert.items {
+            if let Item::Phone(phone) = item {
+                if phone.number.ends_with("20012") {
+                    phone.label = Some(ContactPhoneLabel::Home);
+                }
+            }
+        }
+    });
+    let undo = done.undo.plan(&contacts.records());
+    assert_eq!((undo.removed, undo.restored, undo.kept), (0, 1, 2));
+    contacts
+        .store
+        .change_person_contacts(undo.changes, NOW)
+        .unwrap();
+
+    let shown = contacts.shown();
+    let anna = &shown.with_number("+99 100 20001")[0].details;
+    assert_eq!(anna.note.as_deref(), Some("my correction"));
+    assert_eq!(
+        anna.items.len(),
+        1,
+        "the imported address nobody touched goes"
+    );
+    let bert = &shown.with_number("+99 100 20002")[0].details;
+    assert!(
+        bert.items.iter().any(|item| matches!(
+            item,
+            Item::Phone(phone) if phone.number.ends_with("20012") && phone.label == Some(ContactPhoneLabel::Home)
+        )),
+        "the number the person labelled stays"
+    );
+    assert_eq!(bert.organization, None);
+    assert!(shown.with_number("+99 100 20003")[0].details == carl.details);
+}
+
+#[test]
+fn an_undo_takes_a_country_code_back_unless_the_number_was_changed_since() {
+    for changed in [false, true] {
+        let mut contacts = Contacts::new();
+        contacts.import(&file(&[&["FN:Anna", "TEL:0100 20001"]]));
+        let before = contacts.shown().people()[0].details.clone();
+        let done = contacts.import(&file(&[&["FN:Anna", "TEL:+99 100 20001"]]));
+        let with_code = contacts.shown().people()[0].details.clone();
+        assert!(with_code != before, "the import added the country code");
+        if changed {
+            edit(&contacts, "+99 100 20001", |anna| {
+                let Some(Item::Phone(phone)) = anna.items.first_mut() else {
+                    panic!("Anna has a number");
+                };
+                phone.label = Some(ContactPhoneLabel::Home);
+            });
+        }
+        let edited = contacts.shown().people()[0].details.clone();
+        let undo = done.undo.plan(&contacts.records());
+        let kept = usize::from(changed);
+        assert_eq!(
+            (undo.removed, undo.restored, undo.kept),
+            (0, 1 - kept, kept)
+        );
+        contacts
+            .store
+            .change_person_contacts(undo.changes, NOW)
+            .unwrap();
+        let after = &contacts.shown().people()[0].details;
+        assert!(*after == if changed { edited } else { before });
+    }
 }
 
 #[test]
