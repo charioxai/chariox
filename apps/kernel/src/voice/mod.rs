@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use self::catalog::{RuntimeSpec, VoiceCatalog, VoiceSpec};
-use self::engine::{PiperEngine, TtsEngine};
+use self::engine::TtsEngine;
 use self::remote::CloudVoiceServices;
 use crate::config::UserCredentialVaultConfig;
 use crate::error::DaemonError;
@@ -306,7 +306,7 @@ impl VoiceService {
         Self::with_parts(
             dir,
             VoiceCatalog::pinned(),
-            Arc::new(PiperEngine),
+            Arc::new(crate::calls::PersistentPiperEngine::new()),
             CloudVoiceServices::default(),
         )
     }
@@ -673,6 +673,35 @@ impl VoiceService {
         let provider = self.selected_service();
         self.speak_text_with_provider(owner, text, raw, vault, provider)
             .await
+    }
+
+    /// Loads the local voice while the person still talks, so that the answer starts at once. A cloud voice has nothing to load.
+    pub fn prepare_to_speak(self: &Arc<Self>, owner: &str) {
+        let voice = {
+            let inner = self.lock();
+            if inner.settings.service != VoiceProvider::Local
+                || inner.settings.configured == Some(false)
+            {
+                return;
+            }
+            let chosen = inner.settings.voice_for(owner, VoiceProvider::Local);
+            let language = inner.settings.languages.get(owner).cloned();
+            self.catalog
+                .resolve_voice(chosen.as_deref(), language.as_deref())
+        };
+        if !self.model_ready_for(&voice) {
+            return;
+        }
+        self.model_use.fetch_add(1, Ordering::SeqCst);
+        let service = self.clone();
+        tokio::spawn(async move {
+            let speaker = service.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                speaker.engine.prepare(&speaker.dir, &voice);
+            })
+            .await;
+            service.release_model_when_idle();
+        });
     }
 
     /// Synthesizes text with a pre-selected provider, refusing cleanly if the active

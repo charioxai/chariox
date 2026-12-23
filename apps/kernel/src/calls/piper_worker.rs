@@ -2,12 +2,13 @@
 //!
 //! Piper dynamically links `libespeak-ng` (GPL-3.0-or-later), so it always runs in a separate
 //! process and is never linked into `chariox-kernel`. Keeping one warm `piper --json-input`
-//! process alive per active call avoids paying the ~1.2–1.5 s ONNX model load on every turn
+//! process alive per active call, and while the phone speaks its replies, avoids paying the ~1.2–1.5 s ONNX model load on every turn
 //! (measured on OnePlus 6 sdm845: cold 2.00 s -> warm 0.83 s / RTF 0.21).
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
@@ -15,7 +16,7 @@ use serde::Serialize;
 use crate::error::DaemonError;
 use crate::runtime::bounded_process::BoundedChildExt as _;
 use crate::voice::catalog::VoiceSpec;
-use crate::voice::engine::{SynthesizedAudio, TtsEngine, PIPER_MAX_OUTPUT_BYTES};
+use crate::voice::engine::{SynthesizedAudio, TtsEngine, PIPER_MAX_OUTPUT_BYTES, PIPER_TIMEOUT};
 
 #[derive(Serialize)]
 struct PiperJsonRequest<'a> {
@@ -29,7 +30,8 @@ struct RunningPiper {
     sample_rate_hz: u32,
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    /// One line for each finished sentence; closed when the process has ended.
+    finished: Receiver<String>,
     temp_dir: tempfile::TempDir,
     next_seq: u64,
 }
@@ -49,9 +51,12 @@ impl RunningPiper {
             ));
         }
 
-        let temp_dir = tempfile::Builder::new()
-            .prefix("chariox-call-tts-")
-            .tempdir()
+        // Piper hands each sentence over in a file: in memory where the system has a place for it.
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("chariox-call-tts-");
+        let temp_dir = builder
+            .tempdir_in("/dev/shm")
+            .or_else(|_| builder.tempdir())
             .map_err(|_| {
                 super::refuse(
                     "voice_synthesis_failed",
@@ -96,13 +101,24 @@ impl RunningPiper {
             ));
         };
 
+        // The thread ends with the process, whose output it reads.
+        let (sender, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if line.is_ok_and(|line| sender.send(line).is_ok()) {
+                    continue;
+                }
+                break;
+            }
+        });
+
         Ok(Self {
             dir: dir.to_path_buf(),
             voice_id: voice.id.clone(),
             sample_rate_hz: voice.sample_rate_hz,
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            finished,
             temp_dir,
             next_seq: 0,
         })
@@ -146,21 +162,21 @@ impl RunningPiper {
                 )
             })?;
 
-        let mut line = String::new();
-        let read = self.stdout.read_line(&mut line).map_err(|_| {
-            super::refuse(
-                "voice_synthesis_failed",
-                "Local voice synthesis worker failed to respond. Try again.",
-                true,
-            )
-        })?;
-        if read == 0 {
+        if let Err(ended) = self.finished.recv_timeout(PIPER_TIMEOUT) {
             let _ = std::fs::remove_file(&wav_path);
-            return Err(super::refuse(
-                "voice_synthesis_failed",
-                "Local voice synthesis worker exited before completing audio.",
-                true,
-            ));
+            return Err(match ended {
+                // Not tried again: the second try would wait as long.
+                RecvTimeoutError::Timeout => super::refuse(
+                    "voice_synthesis_timeout",
+                    "Local voice synthesis timed out. Try a shorter reply.",
+                    false,
+                ),
+                RecvTimeoutError::Disconnected => super::refuse(
+                    "voice_synthesis_failed",
+                    "Local voice synthesis worker exited before completing audio.",
+                    true,
+                ),
+            });
         }
 
         let wav_bytes = std::fs::read(&wav_path);
@@ -224,6 +240,23 @@ impl PersistentPiperEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    fn load(
+        worker: &mut Option<RunningPiper>,
+        dir: &Path,
+        voice: &VoiceSpec,
+    ) -> Result<(), DaemonError> {
+        if worker
+            .as_ref()
+            .is_none_or(|running| !running.matches(dir, voice))
+        {
+            if let Some(old) = worker.take() {
+                old.stop();
+            }
+            *worker = Some(RunningPiper::spawn(dir, voice)?);
+        }
+        Ok(())
+    }
 }
 
 impl TtsEngine for PersistentPiperEngine {
@@ -234,15 +267,7 @@ impl TtsEngine for PersistentPiperEngine {
         text: &str,
     ) -> Result<SynthesizedAudio, DaemonError> {
         let mut guard = self.lock();
-        let needs_spawn = guard
-            .as_ref()
-            .is_none_or(|running| !running.matches(dir, voice));
-        if needs_spawn {
-            if let Some(old) = guard.take() {
-                old.stop();
-            }
-            *guard = Some(RunningPiper::spawn(dir, voice)?);
-        }
+        Self::load(&mut guard, dir, voice)?;
 
         let attempt = guard
             .as_mut()
@@ -272,6 +297,13 @@ impl TtsEngine for PersistentPiperEngine {
                 }
                 Err(error)
             }
+        }
+    }
+
+    fn prepare(&self, dir: &Path, voice: &VoiceSpec) {
+        // Whoever speaks now has it loaded. A failure shows with the first sentence.
+        if let Ok(mut worker) = self.worker.try_lock() {
+            let _ = Self::load(&mut worker, dir, voice);
         }
     }
 
@@ -358,5 +390,85 @@ fn terminate_and_reap(child: &mut Child) {
     if child.try_wait().ok().flatten().is_none() {
         let _ = child.kill();
         let _ = child.bounded_wait();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A stand-in for the speaking program: it notes each start and hands a short sound over for every line.
+    fn install(dir: &Path, voice: &VoiceSpec) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let runtime = dir.join("runtime/piper");
+        std::fs::create_dir_all(&runtime).expect("runtime folder");
+        for file in [voice.model_path(dir), voice.config_path(dir)] {
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("voice folder");
+            std::fs::write(file, b"voice").expect("voice file");
+        }
+        let mut sound = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        sound.extend(16_000u32.to_le_bytes());
+        sound.extend(32_000u32.to_le_bytes());
+        sound.extend(b"\x02\0\x10\0data\x04\0\0\0\x01\0\x02\0");
+        std::fs::write(runtime.join("sound.wav"), sound).expect("sound");
+        let program = runtime.join("piper");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+here=$(dirname "$0")
+echo start >> "$here/starts"
+while read -r line; do
+  case "$line" in *"end now"*) exit 1 ;; esac
+  file=${line##*\"output_file\":\"}; file=${file%%\"*}
+  cp "$here/sound.wav" "$file"; echo "$file"; echo "$file" >> "$here/files"
+done
+"#,
+        )
+        .expect("program");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    }
+
+    fn lines(dir: &Path, name: &str) -> Vec<String> {
+        std::fs::read_to_string(dir.join("runtime/piper").join(name))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn row_1409_the_voice_is_loaded_once_and_ahead() {
+        let dir = tempfile::tempdir().expect("dir");
+        let voice = VoiceSpec::default_en();
+        install(dir.path(), &voice);
+        let engine = PersistentPiperEngine::new();
+
+        engine.prepare(dir.path(), &voice);
+        engine.prepare(dir.path(), &voice);
+        for sentence in ["Milk is on your list.", "You have \"three\" things to do."] {
+            let audio = engine
+                .synthesize(dir.path(), &voice, sentence)
+                .expect("sound");
+            assert_eq!(
+                (audio.sample_rate_hz, audio.pcm),
+                (16_000, vec![1, 0, 2, 0])
+            );
+        }
+        assert_eq!(lines(dir.path(), "starts").len(), 1);
+        for file in lines(dir.path(), "files") {
+            assert!(!Path::new(&file).exists(), "a spoken sentence was left");
+        }
+
+        // One that has ended is started once more; the sentence that ends it is not tried for ever.
+        engine
+            .synthesize(dir.path(), &voice, "end now")
+            .expect_err("it ends both times");
+        engine
+            .synthesize(dir.path(), &voice, "Hello.")
+            .expect("it starts again");
+        assert_eq!(lines(dir.path(), "starts").len(), 3);
+
+        engine.release();
+        assert!(engine.lock().is_none());
     }
 }

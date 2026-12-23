@@ -102,7 +102,7 @@ impl CloudVoiceServices {
                 });
                 (url, body)
             }
-            VoiceProvider::Local => unreachable!("local voice synthesis uses PiperEngine"),
+            VoiceProvider::Local => unreachable!("local voice synthesis uses the local engine"),
         };
 
         let body_bytes = serde_json::to_vec(&payload).map_err(|_| failed())?;

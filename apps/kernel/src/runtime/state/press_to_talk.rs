@@ -260,6 +260,9 @@ impl KernelRuntimeState {
                 &self.kernel_owner_user_id(),
             ));
         transcriber.warm();
+        self.owned
+            .voice
+            .prepare_to_speak(&self.kernel_owner_user_id());
         let show = |talk| device.show_talk(Some(named(talk)));
         named(listen(recorder, transcriber, show).await)
     }
