@@ -47,6 +47,7 @@ test("AgentTriggerIngressClient rejects closed read requests as agent offline in
   const client = new Ctor(fakeSocket, clientKeys, "k1")
   const internals = client as unknown as {
     message(frame: unknown): Promise<void>
+    readonly pending: ReadonlyMap<string, unknown>
   }
   await internals.message({ kind: "client_connected", target: { daemon_id: "k1" }, daemon_public_key: peerKeys.publicKeyBase64 })
   // Primitive/null frames must be ignored cleanly.
@@ -59,7 +60,8 @@ test("AgentTriggerIngressClient rejects closed read requests as agent offline in
   const readPromise = client.send({ ReadAgentTriggerHttpOptions: { trigger_id: "t1" } })
   const invokePromise = client.send({ InvokeAgentTrigger: { trigger_id: "t1" } })
   // Allow async encryption to enqueue both pending requests before closing.
-  await new Promise(resolve => setTimeout(resolve, 25))
+  for (const end = Date.now() + 10_000; internals.pending.size < 2 && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(internals.pending.size, 2)
   await client.close()
 
   await assert.rejects(readPromise, /agent offline/)

@@ -24,16 +24,20 @@ test("a command that ran past the retry deadline is answered once the kernel's r
         : { type: "response", request_id: frame.request_id, response: { ok: true }, error: null }))
     })
   })
+  // The first attempt may only stall as a retryable one while more than one stall time is left, so connecting gets most of the deadline.
+  const deadlineMs = 1_000
   const client = new LocalIpcClient(`ws://127.0.0.1:${address.port}`, {
-    controlRequestRetryDeadlineMs: 250, controlResponseStallMs: 100, reconnectJitterMs: 0,
+    controlRequestRetryDeadlineMs: deadlineMs, controlResponseStallMs: 100, reconnectJitterMs: 0,
   })
   t.after(() => {
     client.destroy()
     for (const socket of server.clients) socket.terminate()
     return new Promise<void>(resolve => server.close(() => resolve()))
   })
+  const started = Date.now()
   assert.deepEqual(await client.send({ CreateSession: { name: "long mutation" } }), { ok: true })
   assert.equal(attempts, 4)
+  assert.ok(Date.now() - started > deadlineMs, "the answer came after the retry deadline")
 })
 
 test("a kernel that keeps refusing a finished command ends the retries once, one extension after the first refusal", { timeout: 15_000 }, async (t) => {
