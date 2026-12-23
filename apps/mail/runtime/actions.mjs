@@ -92,6 +92,8 @@ export class MailActions {
     // Active agent-prepared draft to show visibly in Mail's Compose modal until sent or discarded.
     this.activeComposeDraft = null;
     this.stopped = false;
+    // The address and the account name of every sign-in that has not ended yet.
+    this.signInsUnderWay = new Set();
   }
 
   #clearMailNotifications(messageIds) {
@@ -1424,16 +1426,37 @@ export class MailActions {
     };
   }
 
+  /** A short name for a new account that no saved account and no other sign-in under way has. */
+  #freeAccountName(address) {
+    const underWay = [...this.signInsUnderWay];
+    const again = underWay.find(({ email }) => email.toLowerCase() === address.toLowerCase());
+    if (again) return again.account;
+    const taken = new Set([
+      ...this.db.listAccounts().flatMap(({ id, vaultAccountLabel }) => [id, vaultAccountLabel]),
+      ...underWay.map(({ account }) => account),
+    ]);
+    const slug = (text, size = 32) => text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, size).replace(/-+$/, '');
+    const free = (name) => name && !taken.has(name);
+    const names = [slug(address.split('@')[0]), slug(address)];
+    for (let n = 2; !names.some(free); n += 1) names.push(`${slug(address, 28)}-${n}`);
+    return names.find(free);
+  }
+
   /** Runs only after the person confirmed the card. The sign-in itself is theirs, on the provider's page. */
   async mailSignIn(input) {
     const { address, id, imap, smtp } = this.#signInOf(input);
-    const known = this.db.listAccounts();
     const kept = this.#accountOf(address);
-    const slug = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 32).replace(/-+$/, '');
-    const short = slug(address.split('@')[0]);
-    const taken = !short || known.some((account) => account.id === short || account.vaultAccountLabel === short);
-    const account = kept?.vaultAccountLabel || (taken ? slug(address) : short);
-    const { flowId } = await this.tcp.startSignIn({ signIn: id, account, email: address });
+    const account = kept?.vaultAccountLabel || this.#freeAccountName(address);
+    // Held from here on: another sign-in may be asked for before the machine has answered this one.
+    const held = { email: address, account };
+    this.signInsUnderWay.add(held);
+    let flowId;
+    try {
+      ({ flowId } = await this.tcp.startSignIn({ signIn: id, account, email: address }));
+    } catch (err) {
+      this.signInsUnderWay.delete(held);
+      throw err;
+    }
     const saved = {
       id: kept?.id ?? account,
       email: address,
@@ -1446,7 +1469,7 @@ export class MailActions {
       smtp: { ...smtp, username: address },
     };
     this.db.addSignIn({ flowId, email: address, account: saved }, MAX_SIGN_INS_KEPT);
-    this.#finishSignIn(flowId, saved);
+    this.#finishSignIn(flowId, saved, held);
     return { email: address, status: 'waiting_for_person', errorCode: null, account, next: 'The person signs in on the provider\'s page. mail_sign_in_status says how it ended.' };
   }
 
@@ -1462,7 +1485,16 @@ export class MailActions {
   }
 
   /** Waits for the end of a sign-in and saves the account, whether or not Mail's window is open. */
-  async #finishSignIn(flowId, account) {
+  async #finishSignIn(flowId, account, held = { email: account.email, account: account.vaultAccountLabel }) {
+    this.signInsUnderWay.add(held);
+    try {
+      await this.#awaitSignIn(flowId, account);
+    } finally {
+      this.signInsUnderWay.delete(held);
+    }
+  }
+
+  async #awaitSignIn(flowId, account) {
     let lost = 0;
     let result = { status: 'waiting' };
     while (result.status === 'waiting') {

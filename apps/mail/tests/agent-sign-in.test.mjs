@@ -43,6 +43,7 @@ async function withMail(results, body, connect = async () => {}) {
         return { flowId: `flow-${started.length}` };
       },
       signInResult: async (flowId) => {
+        if (typeof results === 'function') return results(flowId);
         assert.equal(flowId, `flow-${started.length}`);
         const next = results.shift();
         if (next instanceof Error) throw next;
@@ -101,6 +102,44 @@ test('a second address with the same name gets an account of its own; signing in
     await settled();
     assert.deepEqual(started.map((input) => input.account), ['alice', 'alice-example-org', 'alice']);
     assert.deepEqual(db.listAccounts().map((account) => account.vaultBindingId).sort(), ['vb-2', 'vb-3']);
+  });
+});
+
+test('sign-ins under way at the same time never share an account name', async () => {
+  const ends = new Map();
+  const result = (flowId) => new Promise((resolve) => ends.set(flowId, resolve));
+  await withMail(result, async ({ actions, db, started }) => {
+    // Asked at once, so the second starts before the first is even written down.
+    const asked = ['alice@gmail.com', 'alice@outlook.com', 'alice@yahoo.com'].map((email) => actions.mailSignIn({ email }));
+    await Promise.all(asked);
+    await actions.mailSignIn({ email: 'Alice@Gmail.com' });
+    assert.deepEqual(started.map(({ account }) => account), ['alice', 'alice-outlook-com', 'alice-yahoo-com', 'alice']);
+    for (const [flowId, end] of ends) if (flowId !== 'flow-1') end({ status: 'connected', bindingId: `vb-${flowId}` });
+    await settled();
+    assert.deepEqual(db.listAccounts().map(({ email, vaultAccountLabel }) => [email.toLowerCase(), vaultAccountLabel]).sort(), [
+      ['alice@gmail.com', 'alice'],
+      ['alice@outlook.com', 'alice-outlook-com'],
+      ['alice@yahoo.com', 'alice-yahoo-com'],
+    ]);
+    ends.get('flow-1')({ status: 'expired' });
+    await settled();
+  });
+});
+
+test('a long address whose own name is taken too still gets a free one, and a failed start frees it', async () => {
+  const waiting = () => new Promise(() => {});
+  const long = (end) => `a-very-long-name-of-a-person-here-${end}@gmail.com`;
+  await withMail(waiting, async ({ actions, started }) => {
+    for (const end of ['one', 'two', 'three']) await actions.mailSignIn({ email: long(end) });
+    const names = started.map(({ account }) => account);
+    assert.equal(new Set(names).size, 3, names.join(', '));
+    assert.ok(names.every((name) => name.length <= 32), names.join(', '));
+    const start = actions.tcp.startSignIn;
+    actions.tcp.startSignIn = async () => { throw new Error('refused'); };
+    await assert.rejects(actions.mailSignIn({ email: 'bob@gmail.com' }));
+    actions.tcp.startSignIn = start;
+    await actions.mailSignIn({ email: 'bob@outlook.com' });
+    assert.equal(started.at(-1).account, 'bob');
   });
 });
 
