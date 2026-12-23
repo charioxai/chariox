@@ -1401,7 +1401,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
           targets={bannerTargets}
         />
       ) : null}
-      {asksAboutTalk && localKernelId && session.status === "ready" ? <Suspense fallback={null}><LazyTalkQuestion navigator={navigator} kernelId={localKernelId} /></Suspense> : null}
+      {asksAboutTalk && !incomingCallSurface && localKernelId && session.status === "ready" ? <Suspense fallback={null}><LazyTalkQuestion navigator={navigator} kernelId={localKernelId} /></Suspense> : null}
       <ShellToasts
         host={host}
         navigator={navigator}

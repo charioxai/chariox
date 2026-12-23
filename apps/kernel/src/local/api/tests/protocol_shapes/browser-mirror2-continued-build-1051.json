@@ -3,7 +3,7 @@
     "MP-08",
     "MP-10"
   ],
-  "local_protocol": 1063,
+  "local_protocol": 1065,
   "peer_protocol": 469,
   "allocation": "Local 1051 (relay peer 469, Landing 22): additive `continued` on the mirror v2 `children` op (a later part of the first build, whose records list every animation their elements still have); absent means the page changed",
   "subscribe": {

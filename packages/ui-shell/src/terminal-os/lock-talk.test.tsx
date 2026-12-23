@@ -6,7 +6,7 @@ import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { act } from "react"
 import { glassMarks } from "./glass-mark.js"
-import { mount } from "./shell-test-support.js"
+import { id, mount } from "./shell-test-support.js"
 
 const locked = {
   pin_configured: true,
@@ -42,7 +42,7 @@ async function lockedPhone(t: TestContext) {
     })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
   }
-  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1063 }))
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1065 }))
   await shell.openRoom()
   await shell.kernel.pushResources()
   await says(locked)
@@ -171,4 +171,47 @@ test("what the person has to do first is said, and talking again is not offered"
     assert.equal(phone.doc.querySelector("[data-action='lock-talk-again']"), null, state)
     assert.ok(phone.doc.querySelector("[data-action='lock-swipe-unlock']"), state)
   }
+})
+
+test("an unlocked phone asks once whether it may be talked to while locked, and tells which agent is open", async t => {
+  const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32" })
+  const asked: Record<string, unknown>[] = []
+  let lock: Record<string, unknown> = { ...locked, locked: false, chariox_locked: false }
+  const send = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    const command = (request as { Device?: { command?: Record<string, unknown> } }).Device?.command
+    if (command?.op !== "lock" || !["talk_to", "set_talk_while_locked"].includes(String(command.action))) return send<T>(request)
+    asked.push(command)
+    if (command.action === "set_talk_while_locked") lock = { ...lock, talk_while_locked: command.on }
+    return { Device: { result: { op: "lock", lock } } } as T
+  }
+  const says = async () => {
+    await act(async () => {
+      shell.kernel.emit({
+        event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: JSON.stringify(lock),
+        body: { snapshot: { data: { result: { op: "lock", lock } } } },
+      } as never)
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  }
+  const question = () => shell.doc.querySelector("[data-talk-question]")
+  const field = shell.doc.createElement("input")
+  shell.doc.body.append(field)
+  field.focus()
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1065 }))
+  await shell.openRoom()
+  field.focus()
+  await shell.kernel.pushResources()
+  for (let i = 0; i < 40 && asked.length === 0; i++) await says()
+  assert.equal(asked[0]?.action, "talk_to")
+  assert.ok((asked[0]?.agent as { agent_id?: string } | undefined)?.agent_id, "the agent of the open Room")
+  assert.equal(question(), null, "not while the person types")
+
+  await act(async () => { field.blur(); await new Promise(resolve => setTimeout(resolve, 30)) })
+  for (let i = 0; i < 40 && !question(); i++) await says()
+  assert.match(question()?.textContent ?? "", /Someone who imitates your voice, or plays a recording of it, can use your Apps/)
+  await shell.click("[data-action='talk-while-locked-on']")
+  await says()
+  assert.deepEqual(asked.at(-1), { op: "lock", action: "set_talk_while_locked", on: true })
+  assert.equal(question(), null, "it is answered")
 })

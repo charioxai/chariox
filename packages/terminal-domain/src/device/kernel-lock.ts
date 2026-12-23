@@ -24,9 +24,9 @@ export function kernelSupportsDeviceLock(kernel: OutlineKernel): boolean {
     && (kernel.connectivity.protocol ?? 0) >= deviceLockMinimumProtocolVersion
 }
 
-/** Local 1063: a double press of the phone's power button talks to an agent. */
+/** Local 1065: a double press of the phone's power button talks to an agent. */
 export function kernelTalksWhileLocked(kernel: OutlineKernel): boolean {
-  return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1063
+  return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1065
 }
 
 /** True only when the kernel is connected and explicitly speaks an older protocol below 1040. */

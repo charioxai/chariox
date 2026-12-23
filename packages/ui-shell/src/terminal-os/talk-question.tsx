@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1409: a phone asks its person once whether a double press of the power button may talk to their agent while the
 // phone is locked. Settings → Lock screen changes the answer.
-import { memo, useState } from "react"
+import { memo, useEffect, useState } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
 import { useDeviceLock } from "./data/use-device-lock.js"
@@ -13,12 +13,29 @@ import { talkWhileLockedRisk } from "./talk-while-locked.js"
 
 warmHeadStyle("uninstall-app-confirm", uninstallAppConfirmStyles)
 
+const typesInto = (element: Element | null) =>
+  element !== null && element.matches("input, textarea, [contenteditable]:not([contenteditable='false'])")
+
+/** Whether the person has stopped typing since this was mounted. From then on the question may be there. */
+function useNotTyping(): boolean {
+  const [free, setFree] = useState(() => !typesInto(document.activeElement))
+  useEffect(() => {
+    if (free) return
+    // The field that takes over is focused only after the event.
+    const left = () => { window.setTimeout(() => { if (!typesInto(document.activeElement)) setFree(true) }, 0) }
+    document.addEventListener("focusout", left)
+    return () => document.removeEventListener("focusout", left)
+  }, [free])
+  return free
+}
+
 const TalkQuestion = memo(function TalkQuestion({ navigator, kernelId }: { readonly navigator: Navigator; readonly kernelId: KernelId }) {
   useHeadStyle("uninstall-app-confirm", uninstallAppConfirmStyles)
   const lock = useDeviceLock(navigator, kernelId, false)
   const [error, setError] = useState<string | null>(null)
   const [later, setLater] = useState(false)
-  if (later) return null
+  const free = useNotTyping()
+  if (later || !free) return null
   const answer = async (on: boolean) => {
     setError(null)
     const result = await lock.setTalkWhileLocked(on)

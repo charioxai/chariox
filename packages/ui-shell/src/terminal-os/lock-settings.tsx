@@ -267,7 +267,7 @@ export const LockSettingsPage = memo(function LockSettingsPage({
           change={value => { void handleTalkChange(value) }}
         />
         <p className="settings-note" data-lock-talk-note>
-          Press the power button twice to talk to your agent. {talkWhileLockedRisk}
+          Press the power button twice and speak. {talkWhileLockedRisk}
         </p>
       </> : null}
 
