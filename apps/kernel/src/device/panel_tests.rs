@@ -753,6 +753,56 @@ async fn the_display_panel_hears_the_backlight_change_whoever_set_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_modem_that_stopped_for_good_is_said_and_asks_for_a_restart() {
+    let temp = TestTempDir::new("device-modem-guard");
+    let system = PrivateBus::start(temp.path(), "system");
+    let _modem_manager = system.serve("org.freedesktop.ModemManager1").await;
+    let state = temp.path().join("state");
+    std::fs::write(&state, "idle\n").unwrap();
+    let services = DeviceServices::new(DeviceEnvironment {
+        modem_guard_state: state.clone(),
+        ..system.environment(temp.path())
+    });
+    let modem = || async {
+        let DeviceResult::Areas { areas } = services.handle(DeviceCommand::Areas).await.unwrap()
+        else {
+            panic!("the areas were asked for");
+        };
+        let row = areas.into_iter().find(|row| row.area == DeviceArea::Modem);
+        row.unwrap().availability
+    };
+    let here = DeviceAvailability::Available {
+        service: "ModemManager".into(),
+    };
+    let mut watch = services.follow(Followed::Areas);
+
+    // The first crash: the modem comes back by itself.
+    heard_after(&mut watch, || async {
+        std::fs::write(&state, "recovering\n").unwrap();
+    })
+    .await;
+    assert_eq!(modem().await, here);
+
+    // The second: ModemManager still runs, and the modem stays away.
+    std::fs::write(&state, "dead\n").unwrap();
+    assert!(hears(&mut watch).await);
+    assert_eq!(
+        modem().await,
+        DeviceAvailability::Absent {
+            reason: modem_guard::STOPPED.into()
+        }
+    );
+    let shell =
+        include_str!("../../../../packages/ui-shell/src/terminal-os/data/use-phone-status.ts");
+    assert!(shell.contains(modem_guard::STOPPED));
+
+    tokio::time::sleep(SETTLED).await;
+    std::fs::write(&state, "idle\n").unwrap();
+    assert!(hears(&mut watch).await);
+    assert_eq!(modem().await, here);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_machine_without_buses_or_devices_follows_nothing_and_says_nothing() {
     let phone_temp = TestTempDir::new("device-panel-server");
     let services = DeviceServices::new(DeviceEnvironment::without_buses(phone_temp.path()));

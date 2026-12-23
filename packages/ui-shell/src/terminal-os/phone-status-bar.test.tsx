@@ -60,6 +60,25 @@ test("the kiosk ignores a different machine even when it is the only one", async
   assert.ok(!kernel.resourceWatches.some(w => w.resource.startsWith("device_")))
 })
 
+test("a modem that stopped for good asks for a restart until it is back", async t => {
+  const { doc, kernel } = await mount(t, { compact: true, url, entries: [...entries] })
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  const modem = async (availability: object) => {
+    const data = { result: { op: "areas", areas: [{ area: "modem", availability }] } }
+    await act(async () => kernel.emit({ event: "kernel_resource_changed", resource: "device_areas", params: {},
+      revision: JSON.stringify(data), body: { snapshot: { data } } } as never))
+  }
+  const notice = () => doc.querySelector("[data-modem-stopped]")?.textContent
+  await modem({ state: "available", service: "ModemManager" })
+  assert.equal(notice(), undefined)
+  await modem({ state: "absent", reason: "ModemManager is not running on this machine." })
+  assert.equal(notice(), undefined, "a modem that restarts comes back by itself")
+  await modem({ state: "absent", reason: "Calls and Wi-Fi stopped. Restart your phone." })
+  assert.equal(notice(), "Calls and Wi-Fi stopped. Restart your phone.")
+  await modem({ state: "available", service: "ModemManager" })
+  assert.equal(notice(), undefined)
+})
+
 for (const gap of [false, true]) test(`SIM removal and insertion update the phone status bar ${gap ? "across modem restarts" : "immediately"}`, async t => {
   const { doc, kernel, navigator } = await mount(t, { compact: true, url, entries: [...entries] })
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))

@@ -38,22 +38,10 @@ trait Session {
 /// the notification is taken as it comes, and no file is read on a timer. Ends at once on a
 /// machine without a backlight.
 pub(super) async fn follow(backlight_dir: &Path, tell: &Tell) {
-    use notify::{EventKind, RecursiveMode, Watcher as _};
     let Some(panel) = Panel::find(backlight_dir) else {
         return;
     };
-    let said = tell.clone();
-    let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        // Reading a file is no change; a watch that lost events may have missed one.
-        if !matches!(event, Ok(event) if matches!(event.kind, EventKind::Access(_))) {
-            said.changed();
-        }
-    });
-    let watching = watcher.and_then(|mut watcher| {
-        watcher.watch(&panel.dir, RecursiveMode::NonRecursive)?;
-        Ok(watcher)
-    });
-    match watching {
+    match watch_files(&panel.dir, tell) {
         Ok(_watcher) => {
             // A change made while the watch was being set up reached nobody: said once, so
             // whoever watches reads what is so now.
@@ -66,6 +54,20 @@ pub(super) async fn follow(backlight_dir: &Path, tell: &Tell) {
             serde_json::json!({"panel": panel.name, "error": error.to_string()}),
         ),
     }
+}
+
+/// Says each change of the files at `path`, a directory or one file, while the watcher is kept.
+pub(super) fn watch_files(path: &Path, tell: &Tell) -> notify::Result<notify::RecommendedWatcher> {
+    use notify::{EventKind, RecursiveMode, Watcher as _};
+    let said = tell.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        // Reading a file is no change; a watch that lost events may have missed one.
+        if !matches!(event, Ok(event) if matches!(event.kind, EventKind::Access(_))) {
+            said.changed();
+        }
+    })?;
+    watcher.watch(path, RecursiveMode::NonRecursive)?;
+    Ok(watcher)
 }
 
 /// The backlight of the machine's own screen: a directory of `/sys/class/backlight`.

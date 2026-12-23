@@ -52,6 +52,7 @@ mod lock_tests;
 mod mobile;
 #[cfg(test)]
 mod mobile_tests;
+mod modem_guard;
 mod network;
 #[cfg(test)]
 pub(crate) mod network_tests;
@@ -117,6 +118,8 @@ pub struct DeviceEnvironment {
     pub rfkill: PathBuf,
     /// `/sys/class/rfkill` on Linux: what each radio switch is set to.
     pub rfkill_dir: PathBuf,
+    /// `/sys/kernel/chariox_modem_guard/state` on the phone image: what became of a crashed modem.
+    pub modem_guard_state: PathBuf,
     /// Durable state file for Chariox's screen-lock PIN, lock state, and known screen identities.
     pub lock_state_path: PathBuf,
     /// The device packs of the machine (device service v1): which parts a pack serves, and its device values.
@@ -192,6 +195,7 @@ impl DeviceEnvironment {
             tool_path: std::env::var_os("PATH"),
             rfkill: PathBuf::from("/dev/rfkill"),
             rfkill_dir: PathBuf::from("/sys/class/rfkill"),
+            modem_guard_state: PathBuf::from("/sys/kernel/chariox_modem_guard/state"),
             lock_state_path: crate::config::default_state_dir().join("device-lock.json"),
             devices: crate::device_interface::DeviceRegistry::of_this_machine(),
             ringer_volume_path: default_ringer_volume_path(),
@@ -220,6 +224,7 @@ impl DeviceEnvironment {
             tool_path: None,
             rfkill: dir.join("no-rfkill"),
             rfkill_dir: dir.join("no-rfkill-state"),
+            modem_guard_state: dir.join("no-modem-guard"),
             lock_state_path: dir.join("device-lock.json"),
             devices: Default::default(),
             ringer_volume_path: Some(dir.join("call-volume.json")),
@@ -1056,6 +1061,9 @@ impl DeviceServices {
                 },
                 DeviceArea::Network => running(&system, NETWORK).await,
                 DeviceArea::Bluetooth => running(&system, BLUETOOTH).await,
+                DeviceArea::Modem if modem_guard::stopped(&self.environment.modem_guard_state) => {
+                    absent(modem_guard::STOPPED)
+                }
                 DeviceArea::Modem => running(&system, MODEM).await,
                 DeviceArea::Power => running(&system, POWER).await,
                 DeviceArea::Display => self.display(&system).await,
@@ -1173,7 +1181,8 @@ static AREA_SERVICES: [signals::Watched; 5] = [
 ];
 
 /// Says every change of what the panel of `followed` shows, from the source that costs the
-/// least for it: the service's own signals, PipeWire's monitor or the backlight's file.
+/// least for it: the service's own signals, PipeWire's monitor, the backlight's file or
+/// the modem guard's.
 async fn follow_source(
     environment: &DeviceEnvironment,
     buses: &BusPool,
@@ -1186,7 +1195,10 @@ async fn follow_source(
         signals::tell_changes(environment, buses, Bus::System, watched, tell)
     };
     match followed {
-        Followed::Areas => on_system(&AREA_SERVICES).await,
+        Followed::Areas => tokio::select! {
+            () = on_system(&AREA_SERVICES) => {}
+            () = modem_guard::follow(&environment.modem_guard_state, tell) => {}
+        },
         Followed::Area(DeviceArea::Notifications | DeviceArea::Location) => {}
         Followed::Area(DeviceArea::Airplane) => on_system(airplane::PANEL).await,
         Followed::Area(DeviceArea::Network) => on_system(network::PANEL).await,

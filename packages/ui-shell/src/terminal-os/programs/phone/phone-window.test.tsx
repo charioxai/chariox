@@ -714,6 +714,15 @@ test("PhoneWindow loads existing lines once when an agent call appears and follo
   assert.equal(client.log.filter(op => op === "read:sim-agent").length, 1)
 })
 
+test("a modem that stopped for good asks for a restart in place of the keypad", async t => {
+  const store = createDataStore({ principal: "person", persistence: null })
+  store.put(deviceAreasResource, phoneKernel.id, undefined, [{ area: "modem", availability: { state: "absent", reason: "Calls and Wi-Fi stopped. Restart your phone." } }])
+  store.put(phoneStatusResource, phoneKernel.id, undefined, { voice_capable: false, open_calls: [], missed_count: 0 })
+  const { host } = await mountPhone(t, new FakePhoneClient(), 52_000, store, true)
+  assert.equal(host.querySelector("[data-phone-dialpad]"), null)
+  assert.equal(host.querySelector("[data-phone-unavailable] p")?.textContent, "Calls and Wi-Fi stopped. Restart your phone.")
+})
+
 test("1235 the handset stays on SIM changing across empty modem probes until PIN and registration", async t => {
   const store = createDataStore({ principal: "person", persistence: null })
   const client = new FakePhoneClient()

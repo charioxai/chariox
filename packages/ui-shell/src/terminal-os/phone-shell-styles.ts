@@ -28,7 +28,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-status-bar .phone-sim-action { appearance: none; background: none; border: 0; padding: 0; font: inherit; color: var(--accent); cursor: var(--cursor-pointer); }
   .terminal-os .phone-sim-notice {
     flex: none; min-height: var(--touch-target); background: var(--lens); color: var(--ink);
-    text-align: start; padding-inline: var(--density-pad-inline); border: 0; border-bottom: var(--rule);
+    text-align: start; align-content: center; padding-inline: var(--density-pad-inline); border: 0; border-bottom: var(--rule);
   }
   .terminal-os .phone-status-bar path { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
   .terminal-os .phone-vault-request { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-pad-block) var(--density-pad-inline); background: var(--chrome); color: var(--ink); }

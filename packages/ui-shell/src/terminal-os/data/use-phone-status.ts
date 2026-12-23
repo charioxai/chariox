@@ -20,6 +20,10 @@ export function registeredMobile(mobile: MobileState) {
   return mobile.sim.state === "ready" && (mobile.registration === "home" || mobile.registration === "roaming")
 }
 
+// The kernel's words for a modem that crashed twice and stays off (device/modem_guard.rs).
+// Every other missing modem may still come back by itself.
+const MODEM_STOPPED = "Calls and Wi-Fi stopped. Restart your phone."
+
 // Forget only on explicit modem loss. A new watch must request a fresh
 // registration even if the modem comes back with an identical revision.
 function useModemAvailability(kernel: KernelId | null) {
@@ -27,7 +31,9 @@ function useModemAvailability(kernel: KernelId | null) {
   const areas = useOptionalResource(deviceAreasResource, kernel, undefined)
   const voice = useOptionalResource(phoneStatusResource, kernel, undefined)
   const voiceAvailable = voice.state === "data" ? voice.data.voice_capable : undefined
-  const modem = areas.state === "data" ? areas.data.find(row => row.area === "modem")?.availability.state : undefined
+  const availability = areas.state === "data" ? areas.data.find(row => row.area === "modem")?.availability : undefined
+  const modem = availability?.state
+  const stopped = availability?.state === "absent" && availability.reason === MODEM_STOPPED ? MODEM_STOPPED : null
   useEffect(() => {
     if (!kernel || !store) return
     const saved = store.view(deviceMobileResource, kernel, undefined)
@@ -37,7 +43,7 @@ function useModemAvailability(kernel: KernelId | null) {
       store.forget(deviceMobileResource, kernel, undefined)
     }
   }, [store, kernel, modem, voiceAvailable])
-  return { modem, voiceAvailable }
+  return { modem, voiceAvailable, stopped }
 }
 
 export function usePhoneStatus(navigator: Navigator, kernel: KernelId | null) {
@@ -51,7 +57,7 @@ export function usePhoneStatus(navigator: Navigator, kernel: KernelId | null) {
   const areas = useDeviceFeed(navigator, kernel, deviceAreasResource)
   const source = (area: DeviceArea) => areas?.some(row => row.area === area && row.availability.state === "available") ? kernel : null
   const power = useDeviceFeed(navigator, source("power"), devicePowerResource, "power")
-  const { modem, voiceAvailable } = useModemAvailability(kernel)
+  const { modem, voiceAvailable, stopped } = useModemAvailability(kernel)
   const mobile = useDeviceFeed(navigator, modem === "available" ? kernel : null, deviceMobileResource, "modem", voiceAvailable)
   const wifi = useDeviceFeed(navigator, source("network"), deviceWifiResource, "network")
   const bluetooth = useDeviceFeed(navigator, source("bluetooth"), deviceBluetoothResource, "bluetooth")
@@ -64,13 +70,13 @@ export function usePhoneStatus(navigator: Navigator, kernel: KernelId | null) {
   const locationState = useDeviceFeed(navigator, hasLocation ? kernel : null, deviceLocationResource, "location")
   const camera = useDeviceFeed(navigator, source("camera"), deviceCameraResource, "camera")
   const output = sound?.outputs.find(item => item.default)
-  return { areas, power, mobile, wifi, bluetooth, output, display, airplane, notifications, camera, location: locationState, linkDown }
+  return { areas, power, mobile, wifi, bluetooth, output, display, airplane, notifications, camera, location: locationState, linkDown, modemStopped: stopped }
 }
 
 // A returning modem can report voice support before it has looked in the SIM tray.
 // The status bar owns both feeds. Do not reuse registration from before a modem loss.
 export function useHandsetService(kernel: KernelId | null) {
-  const { modem, voiceAvailable } = useModemAvailability(kernel)
+  const { modem, voiceAvailable, stopped } = useModemAvailability(kernel)
   const mobile = useOptionalResource(deviceMobileResource, kernel, undefined)
   const [changing, setChanging] = useState<KernelId | null>(null)
   const current = modem === "available" && mobile.state === "data" ? mobile.data : null
@@ -86,6 +92,7 @@ export function useHandsetService(kernel: KernelId | null) {
     }
   }, [kernel, changing, modem, sim, voiceAvailable])
   if (!kernel) return null
+  if (stopped) return stopped
   if (!current || (voiceAvailable === false && registeredMobile(current))) return "SIM changing"
   if (sim === "missing") return changing === kernel ? "SIM changing" : "No SIM card"
   if (sim === "pin_required") return "SIM PIN required"

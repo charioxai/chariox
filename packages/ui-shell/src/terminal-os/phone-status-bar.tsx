@@ -258,12 +258,15 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
         className="phone-status-left"
         data-has-sim-badge={
           mobile?.sim.state === "missing" || mobile?.sim.state === "pin_required" || mobile?.sim.state === "puk_required" || mobile?.sim.state === "carrier_locked"
+          || (locked && status.modemStopped)
             ? "true"
             : undefined
         }
       >
         {locked ? (
-          mobile?.sim.state === "ready" && carrierDisplayName(mobile.operator) ? (
+          status.modemStopped ? (
+            <span className="phone-sim-badge" role="img" aria-label={status.modemStopped} data-modem-stopped>Restart phone</span>
+          ) : mobile?.sim.state === "ready" && carrierDisplayName(mobile.operator) ? (
             <span className="phone-carrier-name" data-lock-carrier>{carrierDisplayName(mobile.operator)}</span>
           ) : mobile?.sim.state === "missing" ? (
             <span className="phone-sim-badge" data-sim-indicator="missing">No SIM</span>
@@ -342,6 +345,7 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
       </div>
       </>)}
     </div>
+    {status.modemStopped && !locked && <div className="phone-sim-notice" role="alert" data-modem-stopped>{status.modemStopped}</div>}
     {kernel && !locked && lockedSim && !showSimPrompt && (
       <button type="button" className="phone-sim-notice" data-action="sim-unlock-notice" onClick={() => setDismissedSimState(null)}>
         SIM locked · <strong>Unlock</strong>
