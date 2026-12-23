@@ -2141,10 +2141,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const gutters = new Map(), NO_GUTTER = JSON.stringify([0, [false, false]]);
     const gutterOf = root => {
       const view = root.defaultView, html = root.documentElement;
-      if (!view || !html) return [0, [false, false]];
+      if (!html || typeof view?.getComputedStyle !== 'function') return [0, [false, false]];
       const style = view.getComputedStyle(html), viewport = root.compatMode === 'BackCompat' ? root.body : html;
       const room = viewport ? view.innerWidth - viewport.clientWidth : 0; // 1 px is the rounding of a fractional page size
-      const width = room > 1 ? room / (style.scrollbarGutter.includes('both-edges') ? 2 : 1) : 0;
+      const width = room > 1 ? room / (style.scrollbarGutter?.includes('both-edges') ? 2 : 1) : 0;
       if (style.scrollbarWidth === 'none') return [width, [true, true]];
       // Chrome takes the viewport's ::-webkit-scrollbar skin from the body before the root, and ignores it on an element whose
       // scrollbar-width or scrollbar-color is not auto.
