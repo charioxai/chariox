@@ -594,6 +594,8 @@ pub(crate) enum WakeEnd {
     Succeeded,
     #[allow(dead_code, reason = "reported by the terminal driver")]
     Failed,
+    /// The source ended and nobody can tell how: never counted as success.
+    Unknown,
     /// The source can no longer be observed; it is never relaunched.
     Lost,
 }

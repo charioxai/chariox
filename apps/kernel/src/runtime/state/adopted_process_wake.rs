@@ -632,7 +632,7 @@ impl AdoptedProcessDriver {
                 }
             }
             let note = exit_code.is_none().then_some(
-                "the kernel did not start this command and its parent collected its exit code first; read the output it wrote",
+                "result unknown: Chariox did not start this command and could not read its exit code; read the output it wrote before you count it as done",
             );
             let occurrence = WakeOccurrence {
                 occurrence_id: format!("{id}-ended"),
@@ -646,12 +646,12 @@ impl AdoptedProcessDriver {
                 }),
                 summary: Some(match exit_code {
                     Some(code) => format!("`{}` exited with {code}", detail.command),
-                    None => format!("`{}` ended", detail.command),
+                    None => format!("`{}` ended, result unknown", detail.command),
                 }),
-                end: Some(if exit_code.is_none_or(|code| code == 0) {
-                    WakeEnd::Succeeded
-                } else {
-                    WakeEnd::Failed
+                end: Some(match exit_code {
+                    Some(0) => WakeEnd::Succeeded,
+                    Some(_) => WakeEnd::Failed,
+                    None => WakeEnd::Unknown,
                 }),
             };
             // The command is gone: this occurrence is the only copy of its end.

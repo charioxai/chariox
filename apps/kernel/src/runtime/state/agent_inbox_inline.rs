@@ -1,7 +1,7 @@
 //! The wake prompt carries the text of the events it wakes the agent for, so an
 //! agent that can act on them does not open its inbox first. What does not fit
 //! stays in the inbox behind the counts-and-kinds pointer.
-use super::agent_inbox_wake_text::{arrival_suffix, kind_label, wake_text};
+use super::agent_inbox_wake_text::{arrival_suffix, event_label, wake_text};
 use super::*;
 use crate::durable_state::agent_lifecycle::{self as ledger, InboxEvent};
 
@@ -104,7 +104,7 @@ impl KernelRuntimeState {
             let mut block = format!(
                 "Event {} ({}{}). {}",
                 event.sequence,
-                kind_label(&event.kind),
+                event_label(event),
                 arrival_suffix(event.arrived_at_ms),
                 sender.relation.guidance(&sender.name)
             );

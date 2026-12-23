@@ -1125,6 +1125,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             payload["end"] = match end {
                 WakeEnd::Succeeded => "succeeded",
                 WakeEnd::Failed => "failed",
+                WakeEnd::Unknown => "unknown",
                 WakeEnd::Lost => "lost",
             }
             .into();

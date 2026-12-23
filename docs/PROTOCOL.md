@@ -1703,7 +1703,8 @@ Row 868. An agent whose turn ended while long work runs shows as waiting, and cl
    Claude starts the agent's turn itself, so one end is one turn.
 
 An adopted command's end (`background_command_ended`) carries `exit_code` when the kernel read it
-from the zombie before its parent reaped it, else `null` with a note. The person's cancel
+from the zombie before its parent reaped it, else `null` with a note, `success: false` and
+`end: "unknown"`: the agent reads "ended, result unknown" and looks at the output. The person's cancel
 (`CancelAgentWake`, `CancelAgentWait`) ends the wait and stops what runs: a watched process as
 before, an adopted command and everything below it (TERM, KILL after 3 s, each by PID and start
 time), a terminal's command with Ctrl-C. The agent gets a notice at its next turn (for a declared

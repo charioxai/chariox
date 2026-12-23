@@ -1080,9 +1080,9 @@ pub(super) fn source_end(
     )
 }
 
-/// A watched process or wake source that exited normally with a non-zero status
-/// reached its real end (`process_lost: false` / `end: "failed"`), so it is
-/// `source_completed` rather than `source_lost`.
+/// A watched process or wake source that exited with a non-zero status, or with one
+/// nobody could read, reached its real end (`process_lost: false` / `end: "failed"` /
+/// `end: "unknown"`), so it is `source_completed` rather than `source_lost`.
 fn source_completed(success: bool, public_answer: &Option<serde_json::Value>) -> bool {
     if success {
         return true;
@@ -1091,7 +1091,7 @@ fn source_completed(success: bool, public_answer: &Option<serde_json::Value>) ->
         return false;
     };
     if let Some(end) = answer.get("end").and_then(serde_json::Value::as_str) {
-        return end == "failed";
+        return matches!(end, "failed" | "unknown");
     }
     answer.get("kind").and_then(serde_json::Value::as_str) == Some("process")
         && answer
