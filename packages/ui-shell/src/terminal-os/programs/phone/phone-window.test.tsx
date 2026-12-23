@@ -1083,7 +1083,7 @@ test("row 1371: failed call detail read stays silent without empty claim and rec
 
   const detail = host.querySelector("[data-recent-number-info]")!
   assert.ok(detail, "renders call detail metadata even when readCall fails")
-  assert.match(detail.querySelector("[data-call-detail-handler]")?.textContent ?? "", /Message taker/)
+  assert.match(detail.querySelector("[data-call-detail-handler]")?.textContent ?? "", /The message taker took this call/)
   assert.ok(!detail.querySelector("[data-call-detail-empty]"), "must not claim no transcript/summary was saved after a failed read")
   assert.doesNotMatch(host.textContent ?? "", /timed out/, "never surfaces internal read error wording")
 
