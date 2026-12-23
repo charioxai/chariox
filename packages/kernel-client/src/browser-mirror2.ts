@@ -447,10 +447,16 @@ export class BrowserMirror2Renderer {
       // handlers (including deferred search widgets) run before insertion.
       // Paste and IME keep beforeinput/composition's committed text path.
       if (/^[^\p{C}]$/u.test(key)) { event.preventDefault(); this.enqueue({ kind: 'key', key }); return }
-      if (['Tab', 'Enter', 'Escape', 'Backspace', 'Delete', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key)) {
+      const editableActive = Boolean(active && (
+        active.localName === 'textarea'
+        || (active.localName === 'input' && ['', 'text', 'search', 'email', 'url', 'password', 'tel', 'number'].includes(((active as HTMLInputElement).type || 'text').toLowerCase()))
+        || (active as HTMLElement).isContentEditable
+      ))
+      const editablePageKey = editableActive && (key === 'PageUp' || key === 'PageDown')
+      if (editablePageKey || ['Tab', 'Enter', 'Escape', 'Backspace', 'Delete', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key)) {
         event.preventDefault()
         // Shift keeps its meaning for focus and selection keys (back-tab, extending a range).
-        this.enqueue({ kind: 'key', key: shiftKey && ['Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key) ? `Shift+${key}` : key })
+        this.enqueue({ kind: 'key', key: shiftKey && (editablePageKey || ['Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key)) ? `Shift+${key}` : key })
       }
     })
     let composed: string | null = null

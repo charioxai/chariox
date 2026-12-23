@@ -361,6 +361,30 @@ test('MP-08: Page Up/Page Down scroll the viewer natively (no preventDefault); o
   assert.deepEqual(sent.map(action => (action as { key: string }).key), ['Tab', 'Shift+Tab', 'Shift+ArrowLeft', 'Shift+ArrowRight', 'Shift+ArrowUp', 'Shift+ArrowDown', 'Shift+Home', 'Shift+End', 'Enter'])
 })
 
+test('row 1755: Shift+PageUp inside a text input travels in strict key-queue order behind fast-typed letters', async () => {
+  const iframe = { setAttribute: () => {}, addEventListener: () => {}, style: {} }, container = { ownerDocument: { createElement: () => iframe }, append: () => {} }
+  const sent: unknown[] = []
+  const renderer = paintedRenderer(container as unknown as HTMLElement, async action => { sent.push(action) }) as unknown as { bind(doc: unknown): void; doc: unknown; documentId: string }
+  const input = { localName: 'input', type: 'text', selectionStart: 2, selectionEnd: 2, value: 'ab', closest: () => null }
+  const handlers = new Map<string, (event: unknown) => void>()
+  const doc = { activeElement: input, defaultView: { frameElement: iframe }, addEventListener: (type: string, fn: (event: unknown) => void) => handlers.set(type, fn), getSelection: () => null }
+  renderer.doc = doc
+  renderer.bind(doc)
+  renderer.documentId = 'd'
+  const press = (key: string, shiftKey = false) => { let prevented = false; handlers.get('keydown')!({ key, shiftKey, ctrlKey: false, metaKey: false, altKey: false, preventDefault: () => { prevented = true } }); return prevented }
+  for (const ch of ['a', 'b', 'c', 'd']) assert.equal(press(ch), true)
+  assert.equal(press('PageUp', true), true, 'Shift+PageUp inside a text input must be prevented and queued')
+  assert.equal(press('e'), true)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(sent.map(action => (action as { key: string }).key), ['a', 'b', 'c', 'd', 'Shift+PageUp', 'e'])
+  // Non-text inputs (checkbox, radio, button) must still scroll natively on PageUp/PageDown
+  for (const type of ['checkbox', 'radio', 'button']) {
+    doc.activeElement = { localName: 'input', type, closest: () => null } as unknown as typeof input
+    assert.equal(press('PageDown'), false, `non-text <input type="${type}"> must keep native PageDown scroll`)
+    assert.equal(press('PageUp'), false, `non-text <input type="${type}"> must keep native PageUp scroll`)
+  }
+})
+
 test('MP-08/MP-10: replies that never apply keep the failure streak, so the mirror ends (video fallback) instead of retrying forever', async () => {
   let sequence = 0
   const f = flow(async command => command.op === 'mirror_subscribe' ? { subscription_id: 's' } : command.op === 'mirror_close' ? { closed: true } : packet(++sequence, true))

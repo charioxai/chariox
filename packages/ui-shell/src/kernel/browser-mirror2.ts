@@ -203,7 +203,7 @@ const isInputRangeChord = (e: KeyboardEvent): boolean => {
     if (ctrlKey && !metaKey && !altKey && /^[abefnp]$/i.test(key)) return true
     return false
   }
-  return key === 'PageUp' || key === 'PageDown'
+  return false
 }
 type AdoptedSheetSlot = { raw: string; rendered: string; sheet: CSSStyleSheet }
 type Styled = { kind: 'css' | 'attr'; raw: string; node: Element; keys: string[]; fontStyle?: Mirror2FontStyle } | { kind: 'adopted'; raw: string[]; node: Document | ShadowRoot; keys: string[]; adopted?: AdoptedSheetSlot[] }
@@ -2549,10 +2549,10 @@ export class BrowserMirror2Renderer {
       if (direction) { event.preventDefault(); this.container.dispatchEvent(new CustomEvent(browserHistoryEvent, { bubbles: true, detail: direction })); return }
       this.flushRangeSync()
       const active = this.active()
-      // Modified navigation chords (Ctrl/Alt/Meta+Arrows/Home/End/Page) and PageUp/PageDown
+      // Modified navigation chords (Ctrl/Alt/Meta+Arrows/Home/End/Page)
       // move a contenteditable caret natively in the viewer; sync the resulting collapsed caret
       // to the kernel on the next tick or ahead of the next input/delta.
-      if (isEditableElement(active) && EDITABLE_NAV_KEYS.has(key) && (ctrlKey || metaKey || altKey || key === 'PageUp' || key === 'PageDown')) {
+      if (isEditableElement(active) && EDITABLE_NAV_KEYS.has(key) && (ctrlKey || metaKey || altKey)) {
         this.markEditableCaret(doc)
         return
       }
@@ -2572,16 +2572,25 @@ export class BrowserMirror2Renderer {
       // A select or picker keeps its keys (typeahead, arrows, its popup): the committed state goes as `set`.
       // Segmented temporal inputs (date/time/datetime-local/month/week) also keep Tab/Shift+Tab for internal sub-fields.
       if (active && picked(active) && key !== 'Enter' && (key !== 'Tab' || segmentedPicked(active))) return
-      // Page keys scroll the viewer's own copy natively; the scroll listener sends the position.
+      // Page keys scroll a non-editable viewer copy natively; inside text/editable fields they
+      // travel in key-queue order behind in-flight typed letters so Shift+PageUp selects every
+      // letter typed before it instead of the viewer's unconfirmed subset.
       // Ordinary physical keys use the existing native key path. Page keydown
       // handlers (including deferred search widgets) run before insertion.
       // Paste and IME keep beforeinput/composition's committed text path.
+      const editablePageKey = (key === 'PageUp' || key === 'PageDown') && Boolean(active && (
+        active.localName === 'textarea'
+        || (active.localName === 'input' && ['', 'text', 'search', 'email', 'url', 'password', 'tel', 'number'].includes(((active as HTMLInputElement).type || 'text').toLowerCase()))
+        || isEditableElement(active)
+      ))
       const action = keyAction(key, shiftKey && (key !== 'Enter' || shiftPressed || !touchFirst()))
+        ?? (editablePageKey ? { kind: 'key' as const, key: shiftKey ? `Shift+${key}` : key } : null)
       if (action) {
         event.preventDefault()
         // Any forwarded key may scroll the kernel's page (Space, arrows, a focus jump): the kernel owns scroll from here.
         this.handoffScrollToKernel()
         this.rangeHold = null
+        if (editablePageKey) this.supersedeLocalEcho()
         const echoed = this.applyLocalEcho(active, action)
         const checkedEchoIds = !echoed && action.kind === 'key' && action.key === ' ' ? this.applyCheckedEcho(active, false) : undefined
         if (!echoed && this.localEcho && this.localEcho.pending === 0) this.scheduleLocalEchoReconcile(180)
@@ -2589,7 +2598,6 @@ export class BrowserMirror2Renderer {
       } else {
         // Settle any active wheel glide before Chromium's native PageDown/PageUp scroll starts from here.
         if (key === 'PageDown' || key === 'PageUp') this.wheel.settle()
-        if (isTextRangeField(active) && isInputRangeChord(event as KeyboardEvent)) this.markRangeSync(active)
       }
     })
     let composed: string | null = null
