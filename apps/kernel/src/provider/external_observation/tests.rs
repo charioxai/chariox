@@ -593,11 +593,12 @@ fn only_an_answer_the_provider_ended_itself_is_final() {
     };
     let claude_end = "claude message completed\n{\"stop_reason\": \"end_turn\"}";
     let codex_end = "codex task_complete\n{}";
-    let cases: [(
-        &str,
-        &[(ObservedExternalProviderTurnRole, &str)],
-        Option<&str>,
-    ); 10] = [
+    type Case<'a> = (
+        &'a str,
+        &'a [(ObservedExternalProviderTurnRole, &'a str)],
+        Option<&'a str>,
+    );
+    let cases: [Case; 10] = [
         (
             "claude",
             &[(User, "go"), (Assistant, "Done."), (Status, claude_end)],

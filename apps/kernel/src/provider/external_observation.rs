@@ -423,11 +423,11 @@ impl<'a> ExternalProviderObservationPolicy<'a> {
     /// The answer that ended the last of `turns` (oldest first), when the provider finished that
     /// turn itself at or after `since_ms`. A turn that was stopped, failed, was cut off or still
     /// works has none.
-    pub(crate) fn final_answer_since<'t>(
+    pub(crate) fn final_answer_since(
         self,
-        turns: &'t [ObservedExternalProviderTurn],
+        turns: &[ObservedExternalProviderTurn],
         since_ms: u64,
-    ) -> Option<&'t str> {
+    ) -> Option<&str> {
         let mut latest_first = turns
             .iter()
             .rev()
