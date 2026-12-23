@@ -314,13 +314,13 @@ test("MP-08/MP-10 runtime.close() during an active background probe closes both 
 for (const site of ["same", "other", "unknown"] as const) test(`row 1667: typing kept while the video reconnects ${site === "same" ? "goes on to the same page" : `never reaches ${site === "other" ? "another site" : "a page whose site is unknown"}, and the person is told`}`, async () => {
   const { container, canvas } = fakeSurface()
   Object.assign(canvas, { hidden: true, focus() {} })
-  const sent: string[] = [], lost: string[] = [], shown: ((changed: boolean) => void)[] = []
+  const sent: string[] = [], lost: string[] = [], told: string[] = [], shown: ((changed: boolean) => void)[] = []
   let handlers: any, document: string | undefined = "kept-1"
   notePageSite("kept-1", "https://shop.example/"); notePageSite("kept-2", "https://bank.example/")
   const runtime = startBrowserPage(
     {
       client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
-      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError: message => { if (message) lost.push(message) }, onMirror() {},
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError: message => { if (message) lost.push(message) }, onInputLost: message => told.push(message), onMirror() {},
     },
     {
       mirror: async () => assert.fail("v2 required"),
@@ -347,6 +347,45 @@ for (const site of ["same", "other", "unknown"] as const) test(`row 1667: typing
   for (let i = 0; i < 40 && !sent.length && !lost.length; i++) { shown.at(-1)!(true); await new Promise(resolve => setTimeout(resolve, 20)) }
   assert.deepEqual(sent, site === "same" ? ["secret"] : [])
   assert.equal(lost.length, site === "same" ? 0 : 1)
+  assert.deepEqual(told, site === "same" ? [] : ["Another page opened, so what you typed was dropped. Type it again."], "row 1721: the host is asked to tell the person")
+  const closing = runtime.close(); for (const resolve of shown) resolve(false); await closing
+})
+
+test("row 1721: a burst of lost keys is told once, a lost scroll and an interruption are not told", async () => {
+  const { container, canvas } = fakeSurface()
+  Object.assign(canvas, { hidden: true, focus() {} })
+  const errors: string[] = [], told: string[] = [], shown: ((changed: boolean) => void)[] = []
+  let handlers: any
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError: message => { if (message) errors.push(message) }, onInputLost: message => told.push(message), onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        handlers ??= h
+        return { renderer: { frame: { focus() {} }, painted: true, documentId: "kept-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
+      }) as any,
+      display: (async () => ({
+        tabDisplay: true, viewport: { width: 910, height: 460 }, documentId: "kept-1", park: async () => {},
+        next: () => new Promise<boolean>(resolve => { shown.push(resolve) }),
+        input: async () => { throw new Error("the page is gone") }, close: async () => {},
+      })) as any,
+    },
+  )
+  await tick()
+  handlers.packet({ wire: 2, sequence: 1, document_id: "kept-1", reset: true, snapshot_complete: true, css_width: 910, css_height: 460, scroll: [0, 0] })
+  await new Promise(resolve => setTimeout(resolve, 260))
+  handlers.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+  await tick(); shown.at(-1)!(true); await tick(); await tick()
+  errors.length = 0
+  runtime.input({ kind: "scroll", x: 1, y: 1, delta_x: 0, delta_y: 40 }); await tick()
+  assert.equal(errors.length, 1); assert.deepEqual(told, [])
+  for (const text of ["a", "b", "c"]) runtime.input({ kind: "text", text })
+  await tick(); await tick()
+  assert.equal(errors.length, 4, "each one is logged")
+  assert.equal(told.length, 1); assert.match(told[0]!, /^Your input was not delivered because .+ Try again\.$/)
   const closing = runtime.close(); for (const resolve of shown) resolve(false); await closing
 })
 

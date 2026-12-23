@@ -88,10 +88,14 @@ function layoutChanged(a:ReturnType<typeof displayLayout>,b:ReturnType<typeof di
 // Row 487: a video crop the view's own resize retired reconnects at once; while the kernel finishes the resize (window
 // re-bind) a refused subscribe goes again every RESIZE_RETRY_MS, for RESIZE_RECONNECT_MS after the resize at most.
 const RESIZE_RECONNECT_MS=3000,RESIZE_RETRY_MS=40,RESIZE_RETRIES=40
+/** A sentence about lost input that comes again within this time (every key of one burst) is not told again. */
+const LOST_NOTICE_REPEAT_MS=5_000
 const RESIZE_APPLIED=Error("resize applied")
 export function startBrowserPage(options: {
   client: UserAppKernelClient; binding: BrowserBinding; container: HTMLElement; canvas: HTMLCanvasElement
   onMode(mode: BrowserPaintMode, preview?: string): void; onError(message: string): void; onMirror(mirror: Mirror, wire: 1 | 2): void
+  /** Something the person typed or pressed (not a scroll) did not reach the page and is gone; the same sentence goes to `onError` too. Once per sentence while it keeps repeating. */
+  onInputLost?(message: string): void
   /** A visible change, excluding empty mirror heartbeats; hosts may retain an idle preview. */
   onChanged?(): void
   /** Row 487: the video put a frame of a new page size on screen. The host places the canvas for it in the same frame: a kept
@@ -187,6 +191,13 @@ export function startBrowserPage(options: {
   let typingWaiting=false
   // A 15 s outage plus mirror reconstruction can exceed the old 20 s limit.
   // Keep a bounded minute of typing; the existing 256-action cap still applies.
+  let lostNotice={message:"",at:-Infinity}
+  const inputLost=(message:string)=>{
+    options.onError(message)
+    const at=performance.now(),repeated=message===lostNotice.message&&at-lostNotice.at<LOST_NOTICE_REPEAT_MS
+    lostNotice={message,at}
+    if(!repeated)options.onInputLost?.(message)
+  }
   const typing=new MirrorTypingHold({now:()=>performance.now(),maxAgeMs:60_000,max:256,retryMs:500,slowMs:1500,trace:(event,detail)=>diagnostic('typing_'+event,'ok',{detail:String(detail)}),
     page:()=>epoch?.document_id,
     ready:()=>!!(active&&!typingPaused&&displayReady?.value!==false&&mirror2&&epoch&&probe.answering),
@@ -197,7 +208,7 @@ export function startBrowserPage(options: {
     },
     pin:action=>mirror2?.renderer.pin?.(action),resolve:locator=>mirror2?.renderer.resolve?.(locator)??null,
     frame:()=>mirror2?.renderer.painted!==false?mirror2?.renderer.frame:undefined,
-    refused:error=>{diagnostic('typing_refused',error,{detail:error.code??'unknown'});options.onError(browserInputRefused(browserFailureReason(error)))},
+    refused:error=>{diagnostic('typing_refused',error,{detail:error.code??'unknown'});inputLost(browserInputRefused(browserFailureReason(error)))},
     changed:waiting=>{typingWaiting=waiting;if(active&&!parked)options.onError(waiting?"Reconnecting… what you typed is kept and goes out when the page is back":"");if(waiting){if(displayReady?.value!==false)probe.start()}else probe.stop()}})
   // The link is back (the kernel answered after not answering): a retry wait ends now and a stalled mirror subscribes again at once.
   const handOverTyping=(handed:Mirror2)=>handed.renderer.holdPendingTyping?.((action,page,pin)=>typing.hold(action,page,pin),outcome=>typing.awaiting(outcome))
@@ -497,7 +508,7 @@ export function startBrowserPage(options: {
           diagnostic(stage,error,{wire:2,sequence})
         }},
         heldTyping:(action,page,pin)=>{if(isHeldAction(action))typing.hold(action,page,pin)},
-        inputFailure:error=>{if(active&&current)options.onError(browserInputRefused(browserFailureReason(error)))},
+        inputFailure:error=>{if(active&&current)inputLost(browserInputRefused(browserFailureReason(error)))},
         failure:error=>{if(current)settle(error)},packet:packet=>{
           if(!active||!current)return
           if(!bgMode&&!packet.fallback)epoch={tab_id:packet.tab_id,generation:packet.generation,document_id:packet.document_id,subscription_id:packet.subscription_id,sequence:packet.sequence}
@@ -834,7 +845,7 @@ export function startBrowserPage(options: {
     if(!active||options.inputAllowed?.()===false)return
     const pending=transition?.showing?transition.input(value):display!.input(value)
     displayInputs.add(pending)
-    void pending.then(()=>cadence.wake()).catch(error=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused(browserFailureReason(error)))}).finally(()=>displayInputs.delete(pending))
+    void pending.then(()=>cadence.wake()).catch(error=>{if(active&&options.inputAllowed?.()!==false)(value.kind==="scroll"?options.onError:inputLost)(browserInputRefused(browserFailureReason(error)))}).finally(()=>displayInputs.delete(pending))
   }
   // Sent without waiting for replies, like live typing: the kernel takes display input in arrival order.
   const flushHeldTyping=()=>{
@@ -843,7 +854,7 @@ export function startBrowserPage(options: {
       const {value,page}=heldTyping.shift()!
       if(!page||!videoReportsDocuments()||staysOnSite(page,videoDocument()))sendDisplayInput(value);else lost=true
     }
-    if(lost)options.onError("Another page opened, so what you typed was dropped. Type it again.")
+    if(lost)inputLost("Another page opened, so what you typed was dropped. Type it again.")
     shownPage.document_id=videoDocument()??shownPage.document_id
     if(!heldTyping.length){clearTimeout(heldTimer);heldTimer=undefined}
   }
@@ -906,13 +917,13 @@ export function startBrowserPage(options: {
     input(value: KernelBrowserInput) {
       if(!active||options.inputAllowed?.()===false)return
       if(active&&(value.kind==="text"||value.kind==="key")&&(heldTyping.length||!videoShowsDocument())){
-        if(heldTyping.length>=HELD_TYPING_LIMIT){options.onError("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
+        if(heldTyping.length>=HELD_TYPING_LIMIT){inputLost("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
         heldTyping.push({value,page:shownPage.document_id})
-        heldTimer??=setTimeout(()=>{dropHeldTyping();if(active)options.onError("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
+        heldTimer??=setTimeout(()=>{dropHeldTyping();if(active)inputLost("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
         flushHeldTyping()
         return
       }
-      if(!display&&!transition?.showing){if(active)options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
+      if(!display&&!transition?.showing){if(active)(value.kind==="scroll"?options.onError:inputLost)("Your input was not delivered because the video is reconnecting. Try again.");return}
       sendDisplayInput(value)
     },
     async close() {active=false;closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},

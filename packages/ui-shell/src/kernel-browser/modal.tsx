@@ -75,7 +75,7 @@ export function applyModalModeReport(cur: ModalModeState, mode: BrowserPaintMode
 /** the kernel browser is a full window with Chromium-like chrome
  * (tab strip, toolbar, session controls). Status and errors float over the
  * page; nothing above the page explains the product. */
-export function KernelBrowserModal({ controller, open, suspendSurfaces = false, chooseRoom, onClose, embedded = false, agentLine, onFailure, onActionFailure, openingGiveUpMs = browserOpeningGiveUpMs }: { controller: KernelBrowserController; open: boolean
+export function KernelBrowserModal({ controller, open, suspendSurfaces = false, chooseRoom, onClose, embedded = false, agentLine, onFailure, onActionFailure, onInputLost, openingGiveUpMs = browserOpeningGiveUpMs }: { controller: KernelBrowserController; open: boolean
   /** Phone off-screen suspension: unmount live page/display streams while preserving controller tabs for instant return. */
   suspendSurfaces?: boolean
   /** How long the home page may stay opening before the pane offers Try again. */
@@ -90,7 +90,9 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   /** Embedded in a Room: a failure the view met. The view draws no sentence for it, so the host logs it. */
   onFailure?(message: string): void
   /** Embedded in a Room: a direct user action (navigate, close, open) that could not be performed. */
-  onActionFailure?(message: string): void }) {
+  onActionFailure?(message: string): void
+  /** Embedded in a Room: what the person typed or pressed did not reach the page and is gone. The view logs it through `onFailure`; the host tells the person. */
+  onInputLost?(message: string): void }) {
   // The window covers the prompt tools on Room routes, so touch users start a capture from here.
   const compact = useCompact()
   const phone = compact && embedded
@@ -255,6 +257,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     if(update.errorCleared)setDisplayError(null)
   },[isCurrent])
   const onError=useCallback((message:string,view:BrowserView)=>{if(isCurrent(view)){modeStateRef.current={...modeStateRef.current,displayError:message};setDisplayError(message);cancelHeaderNavigation()}},[isCurrent,cancelHeaderNavigation])
+  const onPageInputLost=useCallback((message:string,view:BrowserView)=>{if(isCurrent(view))onInputLost?.(message)},[isCurrent,onInputLost])
   const onBandError=useCallback((message:string)=>setBandError(message),[])
   // PERF_AUDIT 4.2.2/4.2.6 (540): the reply's window is shown now; without one the state is read now.
   const onBandReply=useCallback((reply:unknown,input?:{kind?:string})=>{ if(input?.kind==="click"||input?.kind==="drag")controller.followSoon(); const native=(reply as {chrome_window?:ChromeWindow}|null)?.chrome_window; if(native&&Number.isSafeInteger(native.window_generation))controller.followWindow(native); else void controller.refreshWindowAccess(true) },[controller])
@@ -450,7 +453,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     const isCurrentView = currentKey !== null && key === currentKey
     return <div key={key} className="kernel-browser-layer" data-incoming={view === incoming || undefined} data-left={view === leaving || undefined}
       data-background={isBackground || undefined} inert={view === incoming || isBackground || windowFront || !isCurrentView}>
-      <BrowserPageSurface view={view} quiet={embedded} displayReady={controller.displayReadinessFor(view.generation, view.attachmentRevision)} retention={controller.retention} resizeCache={controller.resizeCache} track={controller.trackPage} registerHistoryPreview={controller.registerHistoryPreview} contextMenuActions={{ openTab: url => { void controller.open(url) }, back: () => { void controller.history("back") }, forward: () => { void controller.history("forward") }, reload: () => { void controller.reload() }, canGoBack: Boolean(historyAvailable && view.tab.can_go_back), canGoForward: Boolean(historyAvailable && view.tab.can_go_forward) }} pointer={isCurrentView ? pointer : null} anchor={native ? "top" : "center"} current={(embedded || !!area) && view !== incoming && !isBackground && isCurrentView} covered={windowFront} layoutSettled={sizeSettled && !(phone && (editing || phoneKeyboardSettling))} onNavigation={onNavigation} onPlaying={onPlaying} onMode={onMode} onError={onError} onPainted={onPainted} onViewport={onPageViewport} onGeneration={onGeneration} onActivity={onActivity} />
+      <BrowserPageSurface view={view} quiet={embedded} displayReady={controller.displayReadinessFor(view.generation, view.attachmentRevision)} retention={controller.retention} resizeCache={controller.resizeCache} track={controller.trackPage} registerHistoryPreview={controller.registerHistoryPreview} contextMenuActions={{ openTab: url => { void controller.open(url) }, back: () => { void controller.history("back") }, forward: () => { void controller.history("forward") }, reload: () => { void controller.reload() }, canGoBack: Boolean(historyAvailable && view.tab.can_go_back), canGoForward: Boolean(historyAvailable && view.tab.can_go_forward) }} pointer={isCurrentView ? pointer : null} anchor={native ? "top" : "center"} current={(embedded || !!area) && view !== incoming && !isBackground && isCurrentView} covered={windowFront} layoutSettled={sizeSettled && !(phone && (editing || phoneKeyboardSettling))} onNavigation={onNavigation} onPlaying={onPlaying} onMode={onMode} onError={onError} {...embedded&&onInputLost?{onInputLost:onPageInputLost}:{}} onPainted={onPainted} onViewport={onPageViewport} onGeneration={onGeneration} onActivity={onActivity} />
     </div>
   })
   return <><section ref={windowElement} role={embedded ? "region" : "dialog"} aria-modal={embedded ? undefined : "false"} data-embedded={embedded || undefined} data-phone={phone || undefined} data-suspended={suspendSurfaces ? "true" : undefined} aria-hidden={!open || undefined} inert={!open} className="kernel-browser-window" aria-label="Browser" onWheelCapture={event => { if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.noteForegroundInput() }} onPointerDownCapture={event => { if (!(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown() }} onKeyDownCapture={event => { const tabShortcut = browserTabShortcut(event); if (tabShortcut) { event.preventDefault(); event.stopPropagation(); handleTabShortcut(tabShortcut); return } if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown(); const direction = historyShortcut(event.nativeEvent); if (direction) { event.preventDefault(); event.stopPropagation(); void controller.history(direction) } }} data-band={native ? "" : undefined}

@@ -84,7 +84,7 @@ export class SurfacePlayback {
   end():void{if(!this.last)return;this.last=false;this.onPlaying?.(this.view,false)}
 }
 
-export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
+export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onInputLost,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
   /** "top": the page hangs from the Chrome band above it instead of floating centred in a taller panel. */
   view: BrowserView; anchor?: "center"|"top"
   /** The shown, interactive Tab: it takes the person's input and sizes the shared browser window; a retained Tab follows when it becomes current. */
@@ -96,7 +96,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   layoutSettled?: boolean
   /** The agent working in this Tab, drawn over the page where its pointer is. */
   pointer?: AgentPointerShown | null
-  /** The Room's Browser view draws no failure sentence: an interruption reaches onError (the host logs it) and the paint mode only. */
+  /** The Room's Browser view draws no failure sentence: an interruption reaches onError (the host logs it) and the paint mode only. Lost input reaches onInputLost too. */
   quiet?: boolean
   /** A popup crops this shared viewport without resizing the source Tab. Input still uses full-page CSS coordinates.
    *  The crop is the shown, interactive surface of its popup, so it takes input although it is not the current Tab. */
@@ -111,7 +111,10 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   registerHistoryPreview?(tabId:string,preview:{epoch():number|undefined;preview(url:string,expectedEpoch?:number):boolean;cancel?(expectedEpoch?:number):boolean}):()=>void
   /** Row 662: tab/history actions exposed in the right-click page context menu. */
   contextMenuActions?: BrowserContextMenuActions
-  onMode(mode:BrowserPaintMode,view:BrowserView,preview:string|null):void; onError(message:string,view:BrowserView):void; onGeneration?(tabId:string,from:number,to:number):void
+  onMode(mode:BrowserPaintMode,view:BrowserView,preview:string|null):void; onError(message:string,view:BrowserView):void
+  /** What the person typed or pressed is lost: the host tells them. */
+  onInputLost?(message:string,view:BrowserView):void
+  onGeneration?(tabId:string,from:number,to:number):void
   /** The first mirror/video frame of this attachment is on screen. */
   onPainted?(view:BrowserView):void
   onViewport?(viewport:{width:number;height:number},view:BrowserView):void
@@ -302,6 +305,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport;paintMode=value;screen.hidden=value!=="video";if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)
         const next=runtime.current?.hasSelection;if(next!==selected){selected=next;notifyNoteSelectionChanged()}
       }},onError:message=>{if(active){setFailure(message);onError(message,view)}},
+      onInputLost:message=>{if(active)onInputLost?.(message,view)},
       onChanged:()=>{if(active)root.dispatchEvent(new Event("chariox:browser-painted",{bubbles:true}))},
       // Row 487: a video frame at a new page size is placed when it is drawn, not at the next read (never shown squeezed).
       onPresentedSize:()=>{if(active&&paintMode==="video")resize()},
@@ -317,7 +321,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     if(typeof document!=="undefined")document.addEventListener("visibilitychange",onFollowVisibility)
     startFollow()
     return ()=>{active=false;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();zoom?.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseWheel?.();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
-  },[view.client,view.tab.tab_id,view.generation,view.attachmentRevision,view.deviceScaleFactor,fixedViewport?.width,fixedViewport?.height,displayReady,retention,resizeCache,followEpoch,registerHistoryPreview,onMode,onError,onPainted,onViewport,onNavigation])
+  },[view.client,view.tab.tab_id,view.generation,view.attachmentRevision,view.deviceScaleFactor,fixedViewport?.width,fixedViewport?.height,displayReady,retention,resizeCache,followEpoch,registerHistoryPreview,onMode,onError,onInputLost,onPainted,onViewport,onNavigation])
   useLayoutEffect(()=>{if(!current||covered){setContextMenu(null);if(!current)deactivateSize.current?.()}},[current,covered])
   const wasInteractive=useRef(current&&!covered)
   // A selected cached page must own its keyboard before its first visible frame.
