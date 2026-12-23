@@ -447,3 +447,27 @@ test('retireOverlay clears the overlay canvas once per overlay revision instead 
   assert.equal(clears,afterOverlay+1,'a new overlay revision clears once on the next video frame');
  }finally{sink.close()}
 });
+test('a picture drawn by the worker stays on the screen when the display closes, and shows in snapshots',async()=>{
+ const drawn=[],prior=globalThis.OffscreenCanvas;let clears=0;
+ const context=()=>({drawImage(image){drawn.push(image.name)},clearRect(){clears++}});
+ globalThis.OffscreenCanvas=class{constructor(width,height){this.width=width;this.height=height;this.name='copy';this.context=context();}getContext(){return this.context;}};
+ const make=name=>{const own=context();return {name,width:8,height:8,style:{},dataset:{},setAttribute(){},remove(){this.removed=true},getContext(){return own;},transferControlToOffscreen:()=>({})};};
+ let video;
+ const document={defaultView:{getComputedStyle:()=>({position:'relative',objectFit:'fill'})},createElement:()=>video=make('worker picture')};
+ const open=()=>{const canvas=make('overlay');canvas.style.opacity='';canvas.ownerDocument=document;canvas.parentElement={style:{},insertBefore(){}};const sink=new VideoSink(canvas,()=>{},{direct:true,offscreen:true});sink.setup({setCanvas(){}});return {canvas,sink};};
+ try{
+  const empty=open();
+  assert.equal(empty.sink.snapshot(context()),false,'nothing to show before the first picture');
+  empty.sink.close({preserveFrame:true});
+  assert.deepEqual(drawn,[]);assert.equal(empty.canvas.dataset.displayFrozen,undefined);
+  const {canvas,sink}=open();
+  await sink.commit({image:null,decodedAt:10,committedAt:12},{width:8,height:8,sequence:1});
+  assert.equal(canvas.style.opacity,'0');
+  assert.equal(sink.snapshot(context()),true);assert.deepEqual(drawn.splice(0),['worker picture']);
+  const before=clears;
+  sink.close({preserveFrame:true});
+  assert.deepEqual(drawn,['worker picture','copy'],'the picture is copied onto the canvas that stays');
+  assert.equal(clears,before);assert.equal(canvas.dataset.displayFrozen,'1');assert.equal(video.removed,true);
+  assert.equal(canvas.style.opacity,'','the canvas that stays is visible');
+ }finally{globalThis.OffscreenCanvas=prior;}
+});
