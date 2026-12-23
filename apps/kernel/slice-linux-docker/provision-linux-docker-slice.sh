@@ -781,13 +781,13 @@ ensure_saved_state_capable_base() {
     log "saved state base labels accepted for $SLICE_BASE_IMAGE"
     return 0
   fi
-  fail "saved state migration required: runtime base $SLICE_BASE_IMAGE did not expose authoritative compatible Selkies labels after CHARIOX_SLICE_BUILD_IMAGE=$SLICE_BUILD_IMAGE; no container or home-volume mutation was attempted."
+  fail "saved state migration required: runtime base $SLICE_BASE_IMAGE did not expose authoritative compatible Selkies labels after CHARIOX_SLICE_BUILD_IMAGE=$SLICE_BUILD_IMAGE; ${SLICE_MUTATION_NOTE:-no container or home-volume mutation was attempted}."
 }
 
 require_saved_state_compatibility() {
   [[ -n "$SLICE_SAVED_HOME_ARCHIVE" && "$SLICE_VIEWER_BACKEND" == selkies ]] || return 0
   [[ -f "$SLICE_SAVED_HOME_ARCHIVE" ]] \
-    || fail "saved state migration required before selecting Selkies: saved home archive is missing at $SLICE_SAVED_HOME_ARCHIVE; no container or home-volume mutation was attempted."
+    || fail "saved state migration required before selecting Selkies: saved home archive is missing at $SLICE_SAVED_HOME_ARCHIVE; ${SLICE_MUTATION_NOTE:-no container or home-volume mutation was attempted}."
   log "saved state compatibility gate: validating image labels before mutation"
 
   if saved_state_image_compatible "$SLICE_IMAGE"; then
@@ -802,7 +802,7 @@ require_saved_state_compatibility() {
     SLICE_IMAGE="$SLICE_BASE_IMAGE"
     return 0
   fi
-  fail "saved state migration required before selecting Selkies: no runtime-compatible image with authoritative Selkies capability labels is available; no container or home-volume mutation was attempted. Use a current Selkies-capable image or select CHARIOX_SLICE_VIEWER_BACKEND=novnc."
+  fail "saved state migration required before selecting Selkies: no runtime-compatible image with authoritative Selkies capability labels is available; ${SLICE_MUTATION_NOTE:-no container or home-volume mutation was attempted}. Use a current Selkies-capable image or select CHARIOX_SLICE_VIEWER_BACKEND=novnc."
 }
 
 docker_target_arch() {
@@ -947,7 +947,7 @@ build_image() {
 
   if [[ -n "$SLICE_SAVED_HOME_ARCHIVE" && "$SLICE_VIEWER_BACKEND" == selkies ]]; then
     [[ -f "$SLICE_SAVED_HOME_ARCHIVE" ]] \
-      || fail "saved state migration required before selecting Selkies: saved home archive is missing at $SLICE_SAVED_HOME_ARCHIVE; no container or home-volume mutation was attempted."
+      || fail "saved state migration required before selecting Selkies: saved home archive is missing at $SLICE_SAVED_HOME_ARCHIVE; ${SLICE_MUTATION_NOTE:-no container or home-volume mutation was attempted}."
     case "$SLICE_BUILD_IMAGE" in
       always)
         ensure_saved_state_capable_base
@@ -1960,6 +1960,161 @@ destroy_container() {
   fi
 }
 
+# Restoring over an existing home. The new home is unpacked beside the old one inside the same volume while the old
+# container and home stay as they are. Then the container is set aside under another name and the two homes change places
+# by renames, which need no room and copy nothing. Until the new container is ready every step can be undone; a restore
+# that was cut short (power, kill) is put back at the start of the next one.
+SLICE_SET_ASIDE_CONTAINER="${SLICE_NAME}-before-restore"
+# Runs as root in the helper: STEP HOME ARCHIVE. The names say what lies where:
+#   next       the new home while it is filled, or after it was moved out again
+#   saving     a part of the old home; its other part is still in its place
+#   previous   the whole old home; what is in its place is new
+#   committed  the old home after the restore has succeeded; it only waits for its removal
+SLICE_HOME_EXCHANGE_PROGRAM='set -eu
+step=$1 home=$2 archive=$3
+next=$home/.chariox-restore-next saving=$home/.chariox-restore-saving
+previous=$home/.chariox-restore-previous committed=$home/.chariox-restore-committed empty=$home/.chariox-restore-empty
+move() { find "$1" -mindepth 1 -maxdepth 1 ! -name ".chariox-restore-*" -exec mv -t "$2" -- {} +; }
+like() { chown --reference="$1" "$2"; chmod --reference="$1" "$2"; }
+case "$step" in
+  fill)
+    rm -rf "$next"; mkdir "$next"
+    tar --zstd -C "$next" -xf "$archive"
+    rm -rf "$next"/.chariox-restore-*; chown -R slice:slice "$next" ;;
+  exchange)
+    rm -rf "$empty"; mkdir "$empty"; like "$home" "$empty"; mv -T "$empty" "$saving"
+    move "$home" "$saving"; mv -T "$saving" "$previous"
+    move "$next" "$home"; like "$next" "$home"; rmdir "$next" ;;
+  undo)
+    if [ -d "$previous" ]; then mkdir -p "$next"; move "$home" "$next"; mv -T "$previous" "$saving"; fi
+    if [ -d "$saving" ]; then move "$saving" "$home"; like "$saving" "$home"; rmdir "$saving"; fi
+    rm -rf "$next" "$empty" ;;
+  commit) mv -T "$previous" "$committed" ;;
+  committed) if [ -d "$committed" ]; then echo yes; else echo no; fi ;;
+  clean) rm -rf "$committed" ;;
+  *) exit 64 ;;
+esac'
+
+home_exchange_step() {
+  local seconds="$1" step="$2"
+  run_with_timeout "$seconds" docker exec -u root "$SLICE_HOME_EXCHANGE_HELPER" /bin/sh -c "$SLICE_HOME_EXCHANGE_PROGRAM" \
+    chariox-home-restore "$step" /home-dst none
+}
+
+open_home_exchange() {
+  local -a archive_mount=()
+  if [[ -n "$SLICE_SAVED_HOME_ARCHIVE_DIR" ]]; then archive_mount=(-v "$SLICE_SAVED_HOME_ARCHIVE_DIR:/restore:ro"); fi
+  SLICE_HOME_EXCHANGE_HELPER="${SLICE_NAME}-home-restore-$$"
+  run_with_timeout 30 docker rm -f "$SLICE_HOME_EXCHANGE_HELPER" >/dev/null 2>&1 || true
+  run_with_timeout 60 docker create ${DRILL_LABELS[@]+"${DRILL_LABELS[@]}"} --name "$SLICE_HOME_EXCHANGE_HELPER" --user root \
+    --memory 512m --cpus 1 --pids-limit 64 --network none \
+    --label "io.chariox.home-restore-helper=$SLICE_HOME_EXCHANGE_HELPER" \
+    -v "$SLICE_HOME_VOLUME:/home-dst" ${archive_mount[@]+"${archive_mount[@]}"} \
+    "$SLICE_IMAGE" sleep infinity >/dev/null || return 1
+  run_with_timeout 60 docker start "$SLICE_HOME_EXCHANGE_HELPER" >/dev/null
+}
+
+fill_next_home() {
+  local -a fill=(docker exec -i -u root "$SLICE_HOME_EXCHANGE_HELPER" /bin/sh -c "$SLICE_HOME_EXCHANGE_PROGRAM"
+    chariox-home-restore fill /home-dst)
+  if [[ -n "$SLICE_SAVED_HOME_ARCHIVE_DIR" ]]; then
+    run_with_timeout 120 "${fill[@]}" /restore/home.tar.zst < /dev/null
+  else
+    # The private archive flows through Docker stdin; no copy of it stays in the helper's layer.
+    run_with_file_stdin_timeout 120 "$SLICE_SAVED_HOME_ARCHIVE" "${fill[@]}" -
+  fi
+}
+
+# Prints yes or no; fails when Docker does not tell, so that "no answer" is never taken for "not there".
+container_listed() {
+  local names
+  names="$(run_with_timeout 30 docker ps -a --format '{{.Names}}')" || return 1
+  if grep -Fxq "$1" <<< "$names"; then echo yes; else echo no; fi
+}
+
+put_back_previous_slice() {
+  local aside current committed
+  aside="$(container_listed "$SLICE_SET_ASIDE_CONTAINER")" && committed="$(home_exchange_step 30 committed)" || return 1
+  if [[ "$committed" == yes ]]; then
+    # The last restore had succeeded and was cut short while it cleaned up.
+    if [[ "$aside" == yes ]]; then run_with_timeout 60 docker rm -f "$SLICE_SET_ASIDE_CONTAINER" >/dev/null || return 1; fi
+    home_exchange_step 300 clean || return 1
+    return 0
+  fi
+  if [[ "$aside" == yes ]]; then
+    current="$(container_listed "$SLICE_NAME")" || return 1
+    if [[ "$current" == yes ]]; then run_with_timeout 60 docker rm -f "$SLICE_NAME" >/dev/null || return 1; fi
+  fi
+  home_exchange_step 300 undo || return 1
+  if [[ "$aside" == yes ]]; then
+    run_with_timeout 30 docker rename "$SLICE_SET_ASIDE_CONTAINER" "$SLICE_NAME" >/dev/null || return 1
+  fi
+}
+
+abort_home_exchange() {
+  local status="$1"
+  trap - EXIT
+  if (( status == 0 )); then status=1; fi
+  if put_back_previous_slice; then
+    if [[ "$SLICE_HOME_EXCHANGE" == changed ]]; then
+      log "error: the restore failed; the previous container and home of $SLICE_NAME are back as they were"
+    else
+      log "error: the restore failed before the container or the home of $SLICE_NAME was touched; nothing was changed"
+    fi
+  elif [[ "$SLICE_HOME_EXCHANGE" == changed ]]; then
+    log "error: the restore failed and the previous state could not be put back yet. Nothing of it is lost: the container is kept as $SLICE_SET_ASIDE_CONTAINER and the home in volume $SLICE_HOME_VOLUME under .chariox-restore-previous or .chariox-restore-saving; the next restore puts them back first"
+  else
+    log "error: the restore failed before it changed the container or the home of $SLICE_NAME"
+  fi
+  run_with_timeout 30 docker rm -f "$SLICE_HOME_EXCHANGE_HELPER" >/dev/null 2>&1 || true
+  exit "$status"
+}
+
+begin_home_exchange() {
+  [[ -f "$SLICE_SAVED_HOME_ARCHIVE" ]] || fail "saved slice home archive not found: $SLICE_SAVED_HOME_ARCHIVE; nothing was changed"
+  SLICE_HOME_EXCHANGE=untouched
+  trap 'abort_home_exchange $?' EXIT
+  open_home_exchange || fail "could not open the home of $SLICE_NAME for the restore"
+  put_back_previous_slice || fail "an earlier restore of $SLICE_NAME was cut short and its previous state could not be put back"
+  log "unpacking saved home archive $SLICE_SAVED_HOME_ARCHIVE beside the present home in volume $SLICE_HOME_VOLUME"
+  fill_next_home || fail "the saved home could not be unpacked"
+  stop_container
+  local present
+  present="$(container_listed "$SLICE_NAME")" || fail "failed to inspect containers before the exchange"
+  SLICE_HOME_EXCHANGE=changed
+  SLICE_MUTATION_NOTE="the previous container and home are being put back"
+  if [[ "$present" == yes ]]; then
+    run_with_timeout 30 docker rename "$SLICE_NAME" "$SLICE_SET_ASIDE_CONTAINER" >/dev/null \
+      || fail "could not set the previous container of $SLICE_NAME aside"
+  fi
+  home_exchange_step 300 exchange || fail "the previous and the restored home could not change places"
+}
+
+finish_home_exchange() {
+  home_exchange_step 30 commit || fail "the restored home could not be made final"
+  trap - EXIT
+  # The restore stands. What is left of the previous slice is removed now or by the next restore.
+  local aside
+  if aside="$(container_listed "$SLICE_SET_ASIDE_CONTAINER")" \
+    && { [[ "$aside" == no ]] || run_with_timeout 60 docker rm -f "$SLICE_SET_ASIDE_CONTAINER" >/dev/null; } \
+    && home_exchange_step 300 clean; then :; else
+    log "the previous container or home of $SLICE_NAME could not be removed yet; the next restore removes it"
+  fi
+  run_with_timeout 30 docker rm -f "$SLICE_HOME_EXCHANGE_HELPER" >/dev/null 2>&1 \
+    || log "restore helper $SLICE_HOME_EXCHANGE_HELPER could not be removed"
+}
+
+# Whether a restore can keep the old home until the new one is complete. A home with a hard size limit has no room for both.
+present_home_can_wait() {
+  local inspection status=0
+  if disk_quota_enabled; then return 1; fi
+  inspection="$(run_with_timeout 20 docker volume inspect "$SLICE_HOME_VOLUME" 2>&1)" || status=$?
+  if (( status == 0 )); then return 0; fi
+  volume_inspect_reports_not_found "$inspection" "$status" \
+    || fail "could not inspect home volume $SLICE_HOME_VOLUME before the restore; nothing was changed: ${inspection:-unknown Docker error}"
+  return 1
+}
+
 restore_slice_state() {
   require_docker
   [[ -n "$SLICE_SAVED_HOME_ARCHIVE" ]] || fail "restore-state requires a saved home archive"
@@ -1971,13 +2126,18 @@ restore_slice_state() {
     node "$REPO_ROOT/apps/kernel/slice-linux-docker/protected-home-generation.mjs" --require-ready \
       || fail "restored home generation is incomplete; previous home is preserved"
     stop_container
+    SLICE_MUTATION_NOTE="the previous container has been removed; the previous home is preserved"
     if container_exists; then run_with_timeout 30 docker rm "$SLICE_NAME" >/dev/null; fi
+  elif present_home_can_wait; then
+    begin_home_exchange
   else
+    SLICE_MUTATION_NOTE="the previous container and home had already been removed"
     destroy_container
   fi
   ensure_container
   ensure_protected_runtime_barrier
   stop_container
+  if [[ -n "${SLICE_HOME_EXCHANGE:-}" ]]; then finish_home_exchange; fi
   log "saved slice state restored; container remains stopped"
 }
 
