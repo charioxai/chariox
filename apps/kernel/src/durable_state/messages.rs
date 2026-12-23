@@ -11,13 +11,18 @@ use crate::local::{
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
-const RECORD_MESSAGE: &str = "messages.record";
+pub(super) const RECORD_MESSAGE: &str = "messages.record";
 const MARK_THREAD_READ: &str = "messages.thread_read";
 const DELETE_MESSAGE: &str = "messages.message_deleted";
 const DELETE_THREAD: &str = "messages.thread_deleted";
 const SET_RULES: &str = "messages.rules_updated";
 
 const PREVIEW_MAX_CHARS: usize = 140;
+
+/// Whether an event of this kind takes texts away for good.
+pub(super) fn deletes(kind: &str) -> bool {
+    kind == DELETE_MESSAGE || kind == DELETE_THREAD
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StoredSmsRecord {
@@ -649,4 +654,151 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<SmsMessageRecord>
         error_code: row.get(12)?,
         error_message: row.get(13)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::durable_state::StoredNotice;
+
+    fn message(message_id: &str, thread_id: &str, body: &str, at_ms: u64) -> StoredSmsRecord {
+        StoredSmsRecord {
+            message_id: message_id.into(),
+            thread_id: thread_id.into(),
+            owner_user_id: "owner".into(),
+            peer: format!("+1555{thread_id}"),
+            can_reply: true,
+            direction: SmsDirection::Inbound,
+            state: SmsDeliveryState::Received,
+            body: body.into(),
+            timestamp_ms: at_ms,
+            read_at_ms: None,
+            sent_by: SmsSenderKind::Peer,
+            agent_id: None,
+            session_id: None,
+            modem_sms_path: None,
+            error_code: None,
+            error_message: None,
+        }
+    }
+
+    fn notice(thread_id: &str, body: &str) -> StoredNotice {
+        StoredNotice {
+            card_id: format!("sms:owner:{thread_id}"),
+            owner_user_id: "owner".into(),
+            session_id: String::new(),
+            agent_id: format!("sms:{thread_id}"),
+            title: "Message from GONEWORDS".into(),
+            body: Some(body.into()),
+            link: Some("chariox://open-messages/GONEWORDS".into()),
+            priority: Default::default(),
+            created_at_ms: 1_900_000_000_000,
+            read: false,
+            seen_at_ms: None,
+            folded: 0,
+        }
+    }
+
+    fn holds(directory: &std::path::Path, words: &str) -> bool {
+        ["state.sqlite3", "state.sqlite3-wal"].iter().any(|file| {
+            std::fs::read(directory.join(file)).is_ok_and(|bytes| {
+                bytes
+                    .windows(words.len())
+                    .any(|part| part == words.as_bytes())
+            })
+        })
+    }
+
+    /// Row 1968: the log of events keeps everything for good, so a text must not be in it, and a deleted one is gone
+    /// from the whole file.
+    #[test]
+    fn row_1968_a_deleted_message_leaves_no_words_in_the_file() {
+        let dir = crate::test_support::TestWorktree::new("messages-delete");
+        let store = DurableKernelStateStore::open(dir.path().join("state.sqlite3")).unwrap();
+        for index in 0..30 {
+            let body = format!("GONEWORDS number {index}");
+            let id = format!("gone-{index}");
+            store
+                .record_sms_message(message(&id, "0001", &body, 1_000 + index))
+                .unwrap();
+            store.replace_person_notice(notice("0001", &body)).unwrap();
+        }
+        store
+            .record_sms_message(message("one", "0002", "KEPTWORDS", 2_000))
+            .unwrap();
+        store
+            .record_sms_message(message("two", "0002", "GONEWORDS single", 2_001))
+            .unwrap();
+        for event in store.load_events_after(0).unwrap() {
+            let logged = event.payload.to_string();
+            assert!(
+                !logged.contains("WORDS") && !logged.contains("+1555"),
+                "the log holds a text: {logged}"
+            );
+        }
+        // The tables got everything.
+        let kept = store.get_sms_message("owner", "one").unwrap().unwrap();
+        assert_eq!(
+            (kept.body.as_str(), kept.peer.as_str()),
+            ("KEPTWORDS", "+15550002")
+        );
+
+        store.delete_sms_message("owner", "two").unwrap();
+        store
+            .remove_person_notice("owner", "sms:owner:0001")
+            .unwrap();
+        store.delete_sms_thread("owner", "0001").unwrap();
+
+        assert!(
+            !holds(dir.path(), "GONEWORDS"),
+            "a deleted text is still in the file"
+        );
+        assert!(holds(dir.path(), "KEPTWORDS"));
+        let threads = store.list_sms_threads("owner", 10, None).unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].last_message_preview, "KEPTWORDS");
+    }
+
+    /// An older kernel wrote the texts into the log. The first start takes them out, also after a while on the older
+    /// kernel again; a text that is still there stays readable.
+    #[test]
+    fn row_1968_a_start_takes_old_texts_out_of_the_log() {
+        let dir = crate::test_support::TestWorktree::new("messages-old-log");
+        let path = dir.path().join("state.sqlite3");
+        DurableKernelStateStore::open(path.clone())
+            .unwrap()
+            .record_sms_message(message("one", "0002", "KEPTWORDS", 2_000))
+            .unwrap();
+        for round in 0..2 {
+            let older = Connection::open(&path).unwrap();
+            for (kind, payload) in [
+                (
+                    RECORD_MESSAGE,
+                    serde_json::to_string(&message("old", "0001", "GONEWORDS", 1)).unwrap(),
+                ),
+                (
+                    "person_inbox.notice_replaced",
+                    serde_json::to_string(&notice("0001", "GONEWORDS")).unwrap(),
+                ),
+                ("other.event", r#"{"body":"OTHERWORDS"}"#.to_string()),
+            ] {
+                older
+                    .execute(
+                        "INSERT INTO durable_state_events
+                             (event_id, kind, subject_id, timestamp_ms, payload_json)
+                         VALUES (?1, ?2, 'old', 1, ?3)",
+                        params![format!("{kind}-{round}"), kind, payload],
+                    )
+                    .unwrap();
+            }
+            drop(older);
+            assert!(holds(dir.path(), "GONEWORDS"));
+
+            let store = DurableKernelStateStore::open(path.clone()).unwrap();
+            assert!(!holds(dir.path(), "GONEWORDS"), "round {round}");
+            assert!(holds(dir.path(), "OTHERWORDS"));
+            let kept = store.get_sms_message("owner", "one").unwrap().unwrap();
+            assert_eq!(kept.body, "KEPTWORDS");
+        }
+    }
 }

@@ -84,6 +84,36 @@ impl KernelRuntimeState {
         Ok(())
     }
 
+    /// After one message of a thread was deleted: its notice goes with the last unread one, and otherwise shows what
+    /// is still there, never the deleted words.
+    pub(crate) fn forget_message_in_sms_notice(
+        &self,
+        owner_user_id: &str,
+        thread_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.clear_thread_sms_notice(owner_user_id, thread_id)?;
+        let id = card_id(owner_user_id, thread_id);
+        let service = self.messages_service();
+        let _guard = service.lock_notices();
+        let store = self.durable_state_store();
+        let Some(thread) = store.find_sms_thread(owner_user_id, thread_id)? else {
+            return Ok(());
+        };
+        let notice = store
+            .person_inbox_state(owner_user_id, unix_epoch_ms())?
+            .notices
+            .into_iter()
+            .find(|notice| notice.card_id == id);
+        if let Some(mut notice) = notice {
+            if notice.body.as_deref() != Some(thread.last_message_preview.as_str()) {
+                notice.body = Some(thread.last_message_preview);
+                store.replace_person_notice(notice)?;
+                self.record_person_inbox_change();
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn clear_thread_sms_notice(
         &self,
         owner_user_id: &str,

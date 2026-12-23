@@ -158,6 +158,63 @@ fn check_sms_inbox(harness: LocalRouterTestHarness) {
     );
 }
 
+/// Row 1968: a deleted message is not left in the Notification Center while another one of its thread is unread.
+#[test]
+fn row_1968_the_notice_forgets_a_deleted_message() {
+    let harness = LocalRouterTestHarness::new();
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    harness
+        .runtime_state()
+        .set_messages_backend(Arc::clone(&backend) as _);
+    let receive = |body: &str, at_ms: u64| {
+        let item = backend.push_incoming("+15550000101", body, at_ms);
+        harness.block_on_test_task(async {
+            let state = harness.runtime_state();
+            let event = state
+                .messages_service()
+                .ingest_modem_sms("alice", item)
+                .await
+                .unwrap()
+                .expect("event");
+            state.handle_incoming_sms_event(event.clone()).await;
+            event.message.message_id
+        })
+    };
+    let shown = || {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = harness
+            .dispatch_as_user(
+                "alice",
+                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+            )
+            .expect("person inbox")
+        else {
+            panic!("expected PersonInbox");
+        };
+        cards
+            .into_iter()
+            .filter_map(|card| match card.body {
+                PersonInboxCardBody::Notice(notice) => notice.body,
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let delete = |message_id: String| {
+        messages(
+            &harness,
+            "alice",
+            MessagesCommand::DeleteMessage { message_id },
+        )
+    };
+    let first = receive("The first one", 1_700_000_010_000);
+    let second = receive("The second one", 1_700_000_020_000);
+    assert_eq!(shown(), ["The second one"]);
+
+    delete(second);
+    assert_eq!(shown(), ["The first one"]);
+    delete(first);
+    assert!(shown().is_empty(), "nothing is left to read in the thread");
+}
+
 #[test]
 fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests() {
     let mut config = crate::config::DaemonConfig::for_tests();

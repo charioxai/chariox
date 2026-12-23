@@ -338,7 +338,14 @@ impl KernelRuntimeState {
                 })
             }
             MessagesCommand::DeleteMessage { message_id } => {
+                let thread_id = self
+                    .durable_state_store()
+                    .get_sms_message(owner_user_id, &message_id)?
+                    .map(|message| message.thread_id);
                 let unread_count = service.delete_message(owner_user_id, &message_id)?;
+                if let Some(thread_id) = thread_id {
+                    let _ = self.forget_message_in_sms_notice(owner_user_id, &thread_id);
+                }
                 self.notify_messages_changed();
                 Ok(MessagesResult::Deleted {
                     id: message_id,

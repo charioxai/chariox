@@ -109,6 +109,7 @@ mod writer_latency_tests;
 use writer_fence::fenced_writer_error;
 pub(crate) mod acquired_machines;
 mod answer_turns;
+mod log_words;
 pub(crate) mod messages;
 pub(crate) mod notification_target;
 mod steered_prompts;
@@ -712,6 +713,10 @@ impl DurableKernelStateStore {
         })?;
         messages::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.messages",
+            message: error.to_string(),
+        })?;
+        log_words::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.log_words",
             message: error.to_string(),
         })?;
         local_ui_state::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
@@ -2333,14 +2338,13 @@ fn run_durable_writer_with(
         });
         let records = batch.len();
         let commit_started_at = Instant::now();
-        let deletes_call = batch.iter().any(|request| {
-            matches!(
-                request.operation,
-                DurableWriteOperation::Call(calls::CallWrite::Delete { .. })
-            )
+        let deletes_for_good = batch.iter().any(|request| match &request.operation {
+            DurableWriteOperation::Call(calls::CallWrite::Delete { .. }) => true,
+            DurableWriteOperation::Event { kind, .. } => messages::deletes(kind),
+            _ => false,
         });
         commit_durable_write_batch(&mut connection, batch, &health, &event_writes);
-        if deletes_call {
+        if deletes_for_good {
             empty_write_ahead_log(&connection);
         }
         crate::runtime::perf_timing::record_durable_commit(
@@ -2390,8 +2394,8 @@ fn empty_write_ahead_log(connection: &Connection) {
     let _ = connection.busy_timeout(SQLITE_BUSY_TIMEOUT);
     if emptied != Ok(0) {
         crate::logging::warn_with_fields(
-            "calls.history",
-            "a deleted call leaves the log file with a later checkpoint",
+            "durable_state.deleted",
+            "a deleted call or message leaves the log file with a later checkpoint",
             serde_json::json!({ "result": format!("{emptied:?}") }),
         );
     }
@@ -2467,7 +2471,7 @@ fn commit_durable_write_batch(
                         kind,
                         subject_id,
                         *timestamp_ms as i64,
-                        payload_json
+                        log_words::without_words(kind, payload_json)
                     ],
                 )
                 .and_then(|_| {
@@ -2477,14 +2481,15 @@ fn commit_durable_write_batch(
                     event_connection_imports::apply_event(&transaction, kind, payload_json)?;
                     decision_holders::apply_event(&transaction, kind, payload_json)?;
                     owner_view::apply_event(&transaction, kind, payload_json)?;
-                    if kind.starts_with("person_inbox.") {
+                    if kind.starts_with("person_inbox.") || kind.starts_with("messages.") {
                         overwriting_deleted(&transaction, || {
-                            person_inbox::apply_event(&transaction, kind, payload_json)
+                            person_inbox::apply_event(&transaction, kind, payload_json)?;
+                            messages::apply_event(&transaction, kind, payload_json)
                         })?;
                     } else {
                         person_inbox::apply_event(&transaction, kind, payload_json)?;
+                        messages::apply_event(&transaction, kind, payload_json)?;
                     }
-                    messages::apply_event(&transaction, kind, payload_json)?;
                     if kind == crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND {
                         let prompt_state =
                             crate::durable_prompt_state::DurablePromptStateEventPayload::decode(

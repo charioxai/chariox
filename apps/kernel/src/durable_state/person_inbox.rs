@@ -9,8 +9,8 @@ use rusqlite::{params, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-const NOTICE: &str = "person_inbox.notice";
-const REPLACE_NOTICE: &str = "person_inbox.notice_replaced";
+pub(super) const NOTICE: &str = "person_inbox.notice";
+pub(super) const REPLACE_NOTICE: &str = "person_inbox.notice_replaced";
 const REMOVE_NOTICE: &str = "person_inbox.notice_removed";
 const WORKFLOW_START_REFUSED: &str = "person_inbox.workflow_start_refused";
 const WORKFLOW_STARTED: &str = "person_inbox.workflow_started";
@@ -41,6 +41,8 @@ pub(crate) const PHONE_NOTICE_PREFIX: &str = "phone:";
 pub(crate) const CALL_SUMMARY_NOTICE_PREFIX: &str = "call_notice_";
 /// Origin prefix of generic installed-App notifications (row 1225, e.g. Mail).
 pub(crate) const APP_NOTICE_PREFIX: &str = "app:";
+/// Origin prefix of the notices about an incoming text (row 1039).
+pub(super) const SMS_NOTICE_PREFIX: &str = "sms:";
 const SMS_NOTICE_PATTERN: &str = "sms:*";
 const PHONE_NOTICE_PATTERN: &str = "phone:*";
 const APP_NOTICE_PATTERN: &str = "app:*";
