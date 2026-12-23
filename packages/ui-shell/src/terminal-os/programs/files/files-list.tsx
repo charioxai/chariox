@@ -6,6 +6,7 @@ import { DataTable, sortRows, type DataTableColumn, type SortState } from "../..
 import { LoadingMark } from "../../loading-mark.js"
 import { dateLabel, byteLabel } from "./files-format.js"
 import { entryProps, EntryGlyph, type EntryContext } from "./files-entry.js"
+import { FolderEmpty } from "./folder-empty.js"
 import { folderLoading, type FolderRead } from "./use-folders.js"
 
 const fileColumns: readonly DataTableColumn<FileEntry>[] = [
@@ -27,6 +28,7 @@ export const FilesList = memo(function FilesList({ current, context }: { readonl
       rows={ordered}
       sort={sort}
       onSortChange={setSort}
+      empty={<FolderEmpty read={current} />}
       presorted
       renderRow={entry => <tr key={entry.path} {...entryProps(entry, context, order)}><th scope="row"><span className="files-name-cell"><EntryGlyph entry={entry} /><span className="files-name">{entry.name}</span></span></th><td data-align="right" data-numeric="true">{entry.kind === "file" ? byteLabel(entry.size) : "—"}</td><td data-align="right" data-numeric="true">{dateLabel(entry.modifiedMs)}</td></tr>}
     /> : null}
@@ -42,6 +44,7 @@ export const FilesIcons = memo(function FilesIcons({ current, context }: { reado
   return <div className="files-icons" role="listbox" aria-multiselectable="true" aria-label="Files">
     {listing?.entries.map(entry => <div key={entry.path} role="option" className="files-tile" {...entryProps(entry, context, order)}><EntryGlyph entry={entry} /><span className="files-name">{entry.name}</span></div>)}
     {folderLoading(current) ? <LoadingMark /> : null}
+    <FolderEmpty read={current} />
     {refusal && !listing ? <p className="files-refusal" role="alert">{refusal}</p> : null}
   </div>
 })

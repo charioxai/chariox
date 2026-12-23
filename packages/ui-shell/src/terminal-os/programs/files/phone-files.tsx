@@ -10,6 +10,7 @@ import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useServiceHistory } from "../use-service-history.js"
 import type { EntryContext } from "./files-entry.js"
 import { EntryGlyph } from "./files-entry.js"
+import { FolderEmpty } from "./folder-empty.js"
 import { folderLoading, type FolderRead } from "./use-folders.js"
 
 type Place = { folder: string; active: string | null }
@@ -69,6 +70,7 @@ export const PhoneFiles = memo(function PhoneFiles({ folder, active, read, conte
     <div hidden={!!active} className="phone-files-list" ref={list} onScroll={e => { if (!active) positions.current.set(folder, e.currentTarget.scrollTop) }}>
       {read.listing?.entries.map(entry => <PhoneFileRow key={entry.path} entry={entry} selected={context.selected.has(entry.path)} dimmed={context.cut.has(entry.path)} open={context.open} menu={context.menu} />)}
       {folderLoading(read) && <LoadingMark />}
+      <FolderEmpty read={read} />
       {!read.listing && read.refusal && <p role="alert">{read.refusal}</p>}
     </div>
     {active && <div className="files-viewer-pane">{viewer}</div>}
