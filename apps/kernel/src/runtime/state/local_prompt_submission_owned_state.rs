@@ -91,6 +91,7 @@ impl KernelRuntimeOwnedState {
         if target_agent.remote_execution().is_some() {
             return Ok(None);
         }
+        self.prune_non_runnable_queued_workflow_prompts(&session_id, &target_agent_id)?;
         let session = self.session_store.get_session(&session_id)?;
         let queued_while_active = self
             .prompt_state_owner

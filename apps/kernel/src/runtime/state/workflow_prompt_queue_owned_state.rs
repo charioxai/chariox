@@ -567,6 +567,11 @@ impl KernelRuntimeOwnedState {
                     "error": error.to_string(),
                 }),
             );
+            return;
+        }
+        // Prune after releasing managed_activity_mutation_lock so mirroring cannot self-deadlock.
+        for agent in self.agent_store.get_session_agents(session_id) {
+            let _ = self.prune_non_runnable_queued_workflow_prompts(session_id, agent.id());
         }
     }
 

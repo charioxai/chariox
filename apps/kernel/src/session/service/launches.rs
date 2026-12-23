@@ -846,21 +846,20 @@ impl SessionService {
             {
                 return Ok(None);
             }
-            let count = session.current_workflow_runtime_instance_count(
-                workflow.id(),
-                endpoint.id(),
-                workflow.revision(),
-            );
+            let count =
+                session.active_workflow_runtime_instance_count(workflow.id(), endpoint.id());
             if count >= endpoint.max_instances() as usize {
                 continue;
             }
+            let has_active_primary =
+                session.has_active_primary_workflow_runtime_instance(workflow.id(), endpoint.id());
             let ordinal =
                 session.next_workflow_runtime_instance_ordinal(workflow.id(), endpoint.id());
             return Ok(Some(WorkflowRuntimeInstanceProvisionCandidate {
                 workflow,
                 endpoint,
                 ordinal,
-                primary: count == 0,
+                primary: !has_active_primary,
                 source_worktree_id: session.worktree_id().to_string(),
                 creating_agent_id: queued_prompt.created_by_agent_id().map(str::to_string),
             }));

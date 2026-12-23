@@ -45,17 +45,18 @@ impl KernelRuntimeOwnedState {
         session: &str,
         run: &str,
     ) -> Result<bool, DaemonError> {
-        self.durable_state_store
+        let expired = self
+            .durable_state_store
             .with_workflow_runtime_transition_lock(|| {
                 let Some(intent) = self.workflow_entry_intent(session, run)? else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if intent.submitted
                     || !intent
                         .queued_prompt
                         .notification_expired_at(crate::session::unix_epoch_ms())
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let mut sessions = self.session_store.write();
                 let before = sessions.get_session(session)?;
@@ -64,7 +65,7 @@ impl KernelRuntimeOwnedState {
                     .status()
                     .is_terminal()
                 {
-                    return Ok(true);
+                    return Ok(Some(None));
                 }
                 sessions.cancel_workflow_run(session, run)?;
                 let after = sessions.get_session(session)?;
@@ -75,18 +76,39 @@ impl KernelRuntimeOwnedState {
                     sessions.restore_session(before);
                     return Err(error);
                 }
-                drop(sessions);
-                self.release_workflow_node_workspace_claim(session, run, &intent.node_id);
-                self.record_notice(
-                    session,
-                    None,
-                    self.attachment_store.list_session_attachment_ids(session),
-                    format!(
-                        "Notification for workflow run `{run}` expired before entry submission."
-                    ),
-                );
-                Ok(true)
-            })
+                Ok(Some(Some((after, intent.node_id))))
+            })?;
+        let Some(committed) = expired else {
+            return Ok(false);
+        };
+        // Run prompt-queue cleanup and projection mirroring after releasing
+        // workflow_runtime_transition_lock to preserve lock ordering with
+        // managed_activity_mutation_lock.
+        if let Some((after, node_id)) = committed {
+            let removed = self
+                .prompt_state_owner
+                .remove_queued_prompts_by_workflow_run(&after, run);
+            if !removed.is_empty() {
+                self.release_unsent_agent_events(session, &removed);
+                let mut agent_ids = removed
+                    .iter()
+                    .map(|prompt| prompt.target_agent_id().to_string())
+                    .collect::<Vec<_>>();
+                agent_ids.sort();
+                agent_ids.dedup();
+                for agent_id in agent_ids {
+                    let _ = self.mirror_prompt_owner_agent_state(session, &agent_id);
+                }
+            }
+            self.release_workflow_node_workspace_claim(session, run, &node_id);
+            self.record_notice(
+                session,
+                None,
+                self.attachment_store.list_session_attachment_ids(session),
+                format!("Notification for workflow run `{run}` expired before entry submission."),
+            );
+        }
+        Ok(true)
     }
 
     /// Workspace release retries use the identical claimed entry path. None

@@ -875,6 +875,54 @@ impl KernelRuntimeOwnedState {
         self.advance_queued_prompt_dispatch_for_head(session_id, agent_id, provider_run_id, None)
     }
 
+    /// Drops any queued workflow prompts at the head of `agent_id`'s queue whose
+    /// workflow run is already terminal, paused, or archived so they can never
+    /// block later runs on the same agent.
+    pub(super) fn prune_non_runnable_queued_workflow_prompts(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<usize, DaemonError> {
+        let mut pruned = 0;
+        loop {
+            let session = self.session_store.get_session(session_id)?;
+            let Some(next_prompt) = self
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, agent_id)
+            else {
+                break;
+            };
+            let workflow_is_runnable =
+                next_prompt.workflow_run_id().is_none_or(|workflow_run_id| {
+                    session
+                        .workflow_runs()
+                        .iter()
+                        .find(|workflow_run| workflow_run.id() == workflow_run_id)
+                        .is_some_and(|workflow_run| {
+                            matches!(
+                                workflow_run.status(),
+                                crate::session::WorkflowRunStatus::Created
+                                    | crate::session::WorkflowRunStatus::Running
+                                    | crate::session::WorkflowRunStatus::Waiting
+                            )
+                        })
+                });
+            if workflow_is_runnable {
+                break;
+            }
+            let Some(removed) =
+                self.prompt_state_owner
+                    .remove_queued_prompt(&session, agent_id, next_prompt.id())
+            else {
+                continue;
+            };
+            self.release_unsent_agent_events(session_id, std::slice::from_ref(&removed));
+            self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
+            pruned += 1;
+        }
+        Ok(pruned)
+    }
+
     pub(super) fn advance_queued_prompt_dispatch_for_head(
         &self,
         session_id: &str,
@@ -896,6 +944,7 @@ impl KernelRuntimeOwnedState {
             return Ok(None);
         }
         let (session, next_prompt) = loop {
+            self.prune_non_runnable_queued_workflow_prompts(session_id, agent_id)?;
             let session = self.session_store.get_session(session_id)?;
             let Some(next_prompt) = self
                 .prompt_state_owner
@@ -911,31 +960,7 @@ impl KernelRuntimeOwnedState {
             if self.hold_queued_provider_turn(&session, agent_id, &next_prompt)? {
                 return Ok(None);
             }
-            let workflow_is_runnable =
-                next_prompt.workflow_run_id().is_none_or(|workflow_run_id| {
-                    session
-                        .workflow_runs()
-                        .iter()
-                        .find(|workflow_run| workflow_run.id() == workflow_run_id)
-                        .is_some_and(|workflow_run| {
-                            matches!(
-                                workflow_run.status(),
-                                crate::session::WorkflowRunStatus::Created
-                                    | crate::session::WorkflowRunStatus::Running
-                                    | crate::session::WorkflowRunStatus::Waiting
-                            )
-                        })
-                });
-            if workflow_is_runnable {
-                break (session, next_prompt);
-            }
-            let removed =
-                self.prompt_state_owner
-                    .remove_queued_prompt(&session, agent_id, next_prompt.id());
-            if removed.is_none() {
-                continue;
-            }
-            self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
+            break (session, next_prompt);
         };
         let agent = self.agent_store.get_agent(agent_id)?;
         if !self.provider_account_allows_queued_prompt_advance(

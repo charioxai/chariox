@@ -488,6 +488,26 @@ impl KernelRuntimeOwnedState {
         result
     }
 
+    pub(super) fn workflow_run_is_runnable(
+        &self,
+        session_id: &str,
+        workflow_run_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        Ok(session
+            .workflow_runs()
+            .iter()
+            .find(|run| run.id() == workflow_run_id)
+            .is_some_and(|run| {
+                matches!(
+                    run.status(),
+                    crate::session::WorkflowRunStatus::Created
+                        | crate::session::WorkflowRunStatus::Running
+                        | crate::session::WorkflowRunStatus::Waiting
+                )
+            }))
+    }
+
     fn workflow_submit_admitted_prompt(
         &self,
         prepared: &crate::app::KernelPreparedPromptSubmission,
@@ -495,6 +515,9 @@ impl KernelRuntimeOwnedState {
         workflow_node_run_id: &str,
     ) -> Result<WorkflowPromptDispatches, DaemonError> {
         let mut dispatches = WorkflowPromptDispatches::default();
+        if !self.workflow_run_is_runnable(&prepared.session_id, _workflow_run_id)? {
+            return Ok(dispatches);
+        }
         let target_agent = self
             .agent_store
             .get_agent(prepared.prompt.target_agent_id())?;
@@ -523,7 +546,9 @@ impl KernelRuntimeOwnedState {
         } else {
             None
         };
-        if self.workflow_expire_pending_entry(&prepared.session_id, _workflow_run_id)? {
+        if self.workflow_expire_pending_entry(&prepared.session_id, _workflow_run_id)?
+            || !self.workflow_run_is_runnable(&prepared.session_id, _workflow_run_id)?
+        {
             return Ok(dispatches);
         }
         let mut submission = match self.submit_local_prepared_prompt_for_provider_run(
@@ -537,6 +562,26 @@ impl KernelRuntimeOwnedState {
                 None => return Ok(dispatches),
             },
         };
+        if let crate::session::PromptSubmissionOutcome::Queued { prompt } = &submission.outcome {
+            if !self.workflow_run_is_runnable(&prepared.session_id, _workflow_run_id)? {
+                let session = self.session_store.get_session(&prepared.session_id)?;
+                if let Some(removed) = self.prompt_state_owner.remove_queued_prompt(
+                    &session,
+                    prompt.target_agent_id(),
+                    prompt.id(),
+                ) {
+                    self.release_unsent_agent_events(
+                        &prepared.session_id,
+                        std::slice::from_ref(&removed),
+                    );
+                    self.mirror_prompt_owner_agent_state(
+                        &prepared.session_id,
+                        prompt.target_agent_id(),
+                    )?;
+                }
+                return Ok(dispatches);
+            }
+        }
         #[cfg(test)]
         if matches!(
             &submission.outcome,

@@ -142,6 +142,8 @@ impl KernelRuntimeState {
                         super::vault_unlock_requests::subscribe_queued_prompt_cancellations(
                             session_id, agent_id,
                         );
+                    self.owned
+                        .prune_non_runnable_queued_workflow_prompts(session_id, agent_id)?;
                     let session = self.owned.session_store.get_session(session_id)?;
                     let Some(queued) = self
                         .owned
@@ -190,6 +192,13 @@ impl KernelRuntimeState {
                             code: super::runtime_vault_unlock_state::VAULT_UNLOCK_WITHDRAWN,
                             ..
                         }) => {
+                            continue;
+                        }
+                        Err(DaemonError::WorkflowRunNotFound { .. })
+                            if self.owned.prune_non_runnable_queued_workflow_prompts(
+                                session_id, agent_id,
+                            )? > 0 =>
+                        {
                             continue;
                         }
                         Err(error) => return Err(error),

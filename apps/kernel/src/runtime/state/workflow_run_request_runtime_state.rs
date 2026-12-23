@@ -443,6 +443,12 @@ impl KernelRuntimeState {
         let removed = owned
             .prompt_state_owner
             .remove_queued_prompts_by_workflow_run(&committed_session, &workflow_run_id);
+        let mut removed_prompt_agent_ids = removed
+            .iter()
+            .map(|prompt| prompt.target_agent_id().to_string())
+            .collect::<Vec<_>>();
+        removed_prompt_agent_ids.sort();
+        removed_prompt_agent_ids.dedup();
         for prompt in removed {
             if !unsent_prompts
                 .iter()
@@ -516,6 +522,9 @@ impl KernelRuntimeState {
             }
         }
         activity_mutation.record();
+        for agent_id in &removed_prompt_agent_ids {
+            owned.mirror_prompt_owner_agent_state(session_id, agent_id)?;
+        }
         let workflow_claim_owner_prefix = format!("{workflow_run_id}:");
         let _ = owned.prompt_workspace_claims.remove_matching(|claim| {
             claim.session_id == session_id
@@ -583,6 +592,24 @@ impl KernelRuntimeState {
         // A cancelling prompt keeps its successor queued until abort settlement.
         let mut workflow_dispatches = owned.workflow_maybe_start_next_queued_prompt(session_id);
         workflow_dispatches.extend(owned.workflow_retry_blocked_claims());
+        if !removed_prompt_agent_ids.is_empty() {
+            let current_session = owned.session_store.get_session(session_id)?;
+            for agent_id in removed_prompt_agent_ids {
+                if owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&current_session, &agent_id)
+                    .is_none()
+                    && owned
+                        .prompt_state_owner
+                        .peek_next_queued_prompt(&current_session, &agent_id)
+                        .is_some()
+                {
+                    workflow_dispatches
+                        .project_queue_promotions
+                        .push((session_id.to_string(), agent_id));
+                }
+            }
+        }
         self.spawn_workflow_prompt_dispatches(workflow_dispatches);
         Ok((workflow_run, owned.session_snapshot(session_id)?))
     }

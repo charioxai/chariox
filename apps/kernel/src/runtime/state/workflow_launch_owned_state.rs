@@ -46,6 +46,9 @@ impl KernelRuntimeOwnedState {
             // live prompt has completed and disappeared from the prompt queue.
             return Ok(WorkflowPromptDispatches::default());
         }
+        if !self.workflow_run_is_runnable(session_id, workflow_run.id())? {
+            return Ok(WorkflowPromptDispatches::default());
+        }
         if self.workflow_expire_pending_entry(session_id, workflow_run.id())? {
             return Ok(WorkflowPromptDispatches::default());
         }
@@ -180,7 +183,14 @@ impl KernelRuntimeOwnedState {
             Some(intent) => prompt.with_durable_operation(intent.operation_id, intent.fingerprint),
             None => prompt,
         };
-        if self.workflow_expire_pending_entry(session_id, workflow_run.id())? {
+        if self.workflow_expire_pending_entry(session_id, workflow_run.id())?
+            || !self.workflow_run_is_runnable(session_id, workflow_run.id())?
+        {
+            self.release_workflow_node_workspace_claim(
+                session_id,
+                workflow_run.id(),
+                node_run.id(),
+            );
             return Ok(WorkflowPromptDispatches::default());
         }
         let mut dispatches = self.workflow_submit_prepared_prompt(
@@ -202,6 +212,9 @@ impl KernelRuntimeOwnedState {
                 workflow_run.id(),
                 node_run.id(),
             );
+        }
+        if !dispatches.admitted_workflow_prompt {
+            return Ok(dispatches);
         }
         let source_attachment_id =
             crate::scheduler::runtime::workflow_prompt_source_attachment_id(workflow_run.id());

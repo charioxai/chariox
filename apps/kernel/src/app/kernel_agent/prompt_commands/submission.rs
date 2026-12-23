@@ -355,6 +355,10 @@ impl<'a> KernelAgentService<'a> {
         &mut self,
         admission: KernelPromptAdmission,
     ) -> Result<KernelPromptOwnerSubmission, DaemonError> {
+        self.prune_non_runnable_queued_workflow_prompts(
+            &admission.session_id,
+            &admission.target_agent_id,
+        )?;
         let outcome = self.app.prompt_owner_submit_prepared_prompt(
             &admission.session_id,
             admission.prompt.clone(),

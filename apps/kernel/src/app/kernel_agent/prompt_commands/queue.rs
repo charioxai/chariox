@@ -102,6 +102,32 @@ impl<'a> KernelAgentService<'a> {
             };
             let target_agent_id = peeked.target_agent_id().to_string();
             let owner = self.app.prompt_state_owner();
+            if let Some(workflow_run_id) = peeked.workflow_run_id() {
+                let session = self.app.sessions.get_session(session_id)?;
+                let workflow_is_runnable = session
+                    .workflow_runs()
+                    .iter()
+                    .find(|run| run.id() == workflow_run_id)
+                    .is_some_and(|run| {
+                        matches!(
+                            run.status(),
+                            crate::session::WorkflowRunStatus::Created
+                                | crate::session::WorkflowRunStatus::Running
+                                | crate::session::WorkflowRunStatus::Waiting
+                        )
+                    });
+                if !workflow_is_runnable {
+                    let removed = owner
+                        .remove_queued_prompt(&session, &target_agent_id, peeked.id())
+                        .is_some();
+                    self.app
+                        .mirror_prompt_owner_agent_state(session_id, &target_agent_id)?;
+                    if expected_next.is_some() || !removed {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+            }
             if let Some(reason) = owner.queued_provider_launch_wait(&peeked) {
                 let session = self.app.sessions.get_session(session_id)?;
                 if owner.note_provider_launch_wait(&session, &target_agent_id, peeked.id(), &reason)
@@ -352,6 +378,50 @@ impl<'a> KernelAgentService<'a> {
         )?;
         crate::app::KernelSessionReadService::new(self.app).session_snapshot(session_id)?;
         Ok(active)
+    }
+
+    pub(super) fn prune_non_runnable_queued_workflow_prompts(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<usize, DaemonError> {
+        let mut pruned = 0;
+        loop {
+            let Some(peeked) = self.peek_next_queued_prompt(session_id, agent_id)? else {
+                break;
+            };
+            let Some(workflow_run_id) = peeked.workflow_run_id() else {
+                break;
+            };
+            let session = self.app.sessions.get_session(session_id)?;
+            let workflow_is_runnable = session
+                .workflow_runs()
+                .iter()
+                .find(|run| run.id() == workflow_run_id)
+                .is_some_and(|run| {
+                    matches!(
+                        run.status(),
+                        crate::session::WorkflowRunStatus::Created
+                            | crate::session::WorkflowRunStatus::Running
+                            | crate::session::WorkflowRunStatus::Waiting
+                    )
+                });
+            if workflow_is_runnable {
+                break;
+            }
+            let owner = self.app.prompt_state_owner();
+            if owner
+                .remove_queued_prompt(&session, agent_id, peeked.id())
+                .is_some()
+            {
+                self.app
+                    .mirror_prompt_owner_agent_state(session_id, agent_id)?;
+                pruned += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(pruned)
     }
 
     fn peek_next_queued_prompt(

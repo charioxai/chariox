@@ -64,6 +64,22 @@ fn local_request_api_two_workflow_multi_node_collision_drill() {
     );
 }
 
+#[test]
+fn cancelled_workflow_run_entry_at_queue_head_does_not_block_later_runs_on_same_agent() {
+    run_workflow_run_lifecycle_large_stack_test(
+        "cancelled-workflow-run-entry-at-queue-head-does-not-block-later-runs",
+        cancelled_workflow_run_entry_at_queue_head_does_not_block_later_runs_on_same_agent_inner,
+    );
+}
+
+#[test]
+fn revision_bump_while_primary_instance_busy_never_shares_agent_with_second_run() {
+    run_workflow_run_lifecycle_large_stack_test(
+        "revision-bump-while-primary-instance-busy-never-shares-agent",
+        revision_bump_while_primary_instance_busy_never_shares_agent_with_second_run_inner,
+    );
+}
+
 fn run_workflow_run_lifecycle_large_stack_test(name: &str, test: impl FnOnce() + Send + 'static) {
     let handle = std::thread::Builder::new()
         .name(name.to_string())
@@ -1741,5 +1757,392 @@ fn wait_for_workflow_run_matching(
     }
     panic!(
         "workflow run `{workflow_run_id}` did not reach expected state ({reason}); last observation: {last:?}"
+    );
+}
+
+fn cancelled_workflow_run_entry_at_queue_head_does_not_block_later_runs_on_same_agent_inner() {
+    let worktree = crate::test_support::TestWorktree::new("r1716-cancelled-head");
+    let harness = LocalRouterTestHarness::new();
+    let session = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .expect("session create should succeed")
+    {
+        LocalDaemonResponse::SessionCreated { session, .. } => session,
+        _ => panic!("unexpected local response"),
+    };
+    let agent = harness.spawn_workflow_test_agent(session.id(), "r1716-agent");
+    match harness
+        .dispatch(LocalDaemonRequest::LaunchProviderRun(
+            LaunchProviderRunRequest {
+                session_id: session.id().to_string(),
+                agent_id: Some(agent.id().to_string()),
+                adapter_key: "dev-stub".to_string(),
+                provider: "slow-structured".to_string(),
+                account_profile: "default".to_string(),
+                model: "default".to_string(),
+                variant: None,
+                structured_endpoint: None,
+                provider_session_id: None,
+                native_tui: false,
+                native_checkpoint_binding: None,
+            },
+        ))
+        .expect("provider should launch")
+    {
+        LocalDaemonResponse::ProviderRunLaunched { .. }
+        | LocalDaemonResponse::ProviderRunLaunchAccepted { .. } => {}
+        _ => panic!("unexpected local response"),
+    }
+    let _ = harness.wait_for_active_provider_run(session.id());
+    let workflow = match harness
+        .dispatch(LocalDaemonRequest::CreateWorkflow(CreateWorkflowRequest {
+            session_id: session.id().to_string(),
+            alias: Some("r1716-cancelled-head".to_string()),
+        }))
+        .expect("workflow should create")
+    {
+        LocalDaemonResponse::WorkflowCreated { workflow, .. } => workflow,
+        _ => panic!("unexpected local response"),
+    };
+    let node = harness.add_workflow_test_node(session.id(), workflow.id(), agent.id());
+    let endpoint = match harness
+        .dispatch(LocalDaemonRequest::CreateWorkflowEndpoint(
+            CreateWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                entry_node_id: node.id().to_string(),
+                alias: Some("entry".to_string()),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("workflow endpoint should create")
+    {
+        LocalDaemonResponse::WorkflowEndpointCreated { endpoint, .. } => endpoint,
+        _ => panic!("unexpected local response"),
+    };
+
+    let first_run = match harness
+        .dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
+            InvokeWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                endpoint_ref: endpoint.id().to_string(),
+                prompt: Some("first cancelled workflow".to_string()),
+                queue_ref: None,
+                publication_invocation: None,
+            },
+        ))
+        .expect("first workflow should start")
+    {
+        LocalDaemonResponse::WorkflowRunInvoked { workflow_run, .. } => workflow_run,
+        other => panic!("expected first workflow run to start, got {other:?}"),
+    };
+    let first_node_run_id = first_run.node_runs()[0].id().to_string();
+
+    // Cancel the first run so it transitions to Stopped and is archived out of active runs.
+    match harness
+        .dispatch(LocalDaemonRequest::CancelWorkflowRun(
+            CancelWorkflowRunRequest {
+                session_id: session.id().to_string(),
+                workflow_run_ref: first_run.id().to_string(),
+            },
+        ))
+        .expect("first workflow should cancel")
+    {
+        LocalDaemonResponse::WorkflowRunCancelled { .. } => {}
+        other => panic!("expected workflow cancellation, got {other:?}"),
+    }
+    let settle_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        harness.pump_transport_runtime();
+        let idle = harness.with_app_mut(|app| {
+            let active_none = app
+                .prompt_owner_active_prompt_for_agent(session.id(), agent.id())
+                .expect("prompt owner read should succeed")
+                .is_none();
+            let current = app
+                .sessions()
+                .get_session(session.id())
+                .expect("session should exist");
+            let run_stopped = current
+                .workflow_run(first_run.id())
+                .is_none_or(|run| run.status() == WorkflowRunStatus::Stopped);
+            active_none && run_stopped
+        });
+        if idle {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "first cancelled run should settle and archive before reproducing queue head blockage"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Place the cancelled run's prompt at the head of the agent's queue, reproducing a cancelled
+    // pre-start run entry stranded ahead of later work.
+    let stale_prompt = crate::session::PromptQueueItem::new(
+        "stale-cancelled-workflow-head",
+        crate::scheduler::runtime::workflow_prompt_source_attachment_id(first_run.id()),
+        agent.id(),
+        "stale cancelled workflow prompt",
+        crate::session::PromptStatus::Queued,
+    )
+    .with_workflow_context(first_run.id(), &first_node_run_id);
+    harness.with_app_mut(|app| {
+        let outcome = app
+            .prompt_owner_submit_prepared_prompt(session.id(), stale_prompt, true)
+            .expect("stale prompt should queue");
+        assert!(matches!(
+            outcome,
+            crate::session::PromptSubmissionOutcome::Queued { .. }
+        ));
+        app.mirror_prompt_owner_agent_state(session.id(), agent.id())
+            .expect("mirror should persist stale head");
+    });
+
+    // Invoke a second workflow run on the same agent through the real local API entry point.
+    let second_run = match harness
+        .dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
+            InvokeWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                endpoint_ref: endpoint.id().to_string(),
+                prompt: Some("second run after cancelled head".to_string()),
+                queue_ref: None,
+                publication_invocation: None,
+            },
+        ))
+        .expect("second workflow should start")
+    {
+        LocalDaemonResponse::WorkflowRunInvoked { workflow_run, .. } => workflow_run,
+        other => panic!("expected second workflow run to start, got {other:?}"),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.pump_transport_runtime();
+        let (stale_gone, second_active) = harness.with_app(|app| {
+            let current = app
+                .sessions()
+                .get_session(session.id())
+                .expect("session should exist");
+            let active = current.active_prompt_for_agent(agent.id());
+            let queued = current.queued_prompts_for_agent(agent.id());
+            let stale_gone = queued.is_none_or(|items| {
+                items
+                    .iter()
+                    .all(|prompt| prompt.workflow_run_id() != Some(first_run.id()))
+            });
+            let second_active =
+                active.is_some_and(|prompt| prompt.workflow_run_id() == Some(second_run.id()));
+            (stale_gone, second_active)
+        });
+        if stale_gone && second_active {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let diagnostic = harness.with_app(|app| {
+                let current = app
+                    .sessions()
+                    .get_session(session.id())
+                    .expect("session should exist");
+                let active = current
+                    .active_prompt_for_agent(agent.id())
+                    .map(|p| (p.id().to_string(), p.workflow_run_id().map(str::to_string)));
+                let queued = current
+                    .queued_prompts_for_agent(agent.id())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|p| (p.id().to_string(), p.workflow_run_id().map(str::to_string)))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let run_status = current.workflow_run(second_run.id()).map(|r| r.status());
+                format!("active={active:?}, queued={queued:?}, second_run_status={run_status:?}")
+            });
+            panic!(
+                "cancelled workflow run prompt at queue head blocked later run `{}`: {diagnostic}",
+                second_run.id()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn revision_bump_while_primary_instance_busy_never_shares_agent_with_second_run_inner() {
+    let worktree = crate::test_support::TestWorktree::new("r1716-no-shared-agent");
+    let harness = LocalRouterTestHarness::new();
+    let session = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .expect("session create should succeed")
+    {
+        LocalDaemonResponse::SessionCreated { session, .. } => session,
+        _ => panic!("unexpected local response"),
+    };
+    let agent = harness.spawn_workflow_test_agent(session.id(), "r1716-primary-agent");
+    match harness
+        .dispatch(LocalDaemonRequest::LaunchProviderRun(
+            LaunchProviderRunRequest {
+                session_id: session.id().to_string(),
+                agent_id: Some(agent.id().to_string()),
+                adapter_key: "dev-stub".to_string(),
+                provider: "slow-structured".to_string(),
+                account_profile: "default".to_string(),
+                model: "default".to_string(),
+                variant: None,
+                structured_endpoint: None,
+                provider_session_id: None,
+                native_tui: false,
+                native_checkpoint_binding: None,
+            },
+        ))
+        .expect("provider should launch")
+    {
+        LocalDaemonResponse::ProviderRunLaunched { .. }
+        | LocalDaemonResponse::ProviderRunLaunchAccepted { .. } => {}
+        _ => panic!("unexpected local response"),
+    }
+    let _ = harness.wait_for_active_provider_run(session.id());
+    let workflow = match harness
+        .dispatch(LocalDaemonRequest::CreateWorkflow(CreateWorkflowRequest {
+            session_id: session.id().to_string(),
+            alias: Some("r1716-shared-agent".to_string()),
+        }))
+        .expect("workflow should create")
+    {
+        LocalDaemonResponse::WorkflowCreated { workflow, .. } => workflow,
+        _ => panic!("unexpected local response"),
+    };
+    let node = harness.add_workflow_test_node(session.id(), workflow.id(), agent.id());
+    let endpoint = match harness
+        .dispatch(LocalDaemonRequest::CreateWorkflowEndpoint(
+            CreateWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                entry_node_id: node.id().to_string(),
+                alias: Some("entry".to_string()),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("workflow endpoint should create")
+    {
+        LocalDaemonResponse::WorkflowEndpointCreated { endpoint, .. } => endpoint,
+        _ => panic!("unexpected local response"),
+    };
+    match harness
+        .dispatch(LocalDaemonRequest::ApplyWorkflowDesignOp(
+            crate::local::ApplyWorkflowDesignOpRequest {
+                session_id: session.id().to_string(),
+                origin_client_id: "r1716-test".to_string(),
+                op_id: "op-raise-instances".to_string(),
+                op: crate::local::WorkflowDesignOp::EndpointUpdate {
+                    workflow_id: workflow.id().to_string(),
+                    endpoint_id: endpoint.id().to_string(),
+                    patch: crate::local::WorkflowDesignEndpointPatch {
+                        alias: None,
+                        entry_node_id: None,
+                        max_instances: Some(2),
+                    },
+                },
+            },
+        ))
+        .expect("max_instances update should succeed")
+    {
+        LocalDaemonResponse::WorkflowDesignOpAccepted { .. } => {}
+        other => panic!("expected design op accepted, got {other:?}"),
+    }
+
+    let first_run = match harness
+        .dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
+            InvokeWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                endpoint_ref: endpoint.id().to_string(),
+                prompt: Some("first run occupying primary".to_string()),
+                queue_ref: None,
+                publication_invocation: None,
+            },
+        ))
+        .expect("first workflow should start")
+    {
+        LocalDaemonResponse::WorkflowRunInvoked { workflow_run, .. } => workflow_run,
+        other => panic!("expected first workflow run to start, got {other:?}"),
+    };
+    let first_agent_id = first_run.node_runs()[0].agent_id().to_string();
+    assert_eq!(first_agent_id, agent.id());
+
+    // Bump workflow revision while the primary instance is busy with the first run.
+    match harness
+        .dispatch(LocalDaemonRequest::ApplyWorkflowDesignOp(
+            crate::local::ApplyWorkflowDesignOpRequest {
+                session_id: session.id().to_string(),
+                origin_client_id: "r1716-test".to_string(),
+                op_id: "op-bump-revision".to_string(),
+                op: crate::local::WorkflowDesignOp::NodeUpdate {
+                    workflow_id: workflow.id().to_string(),
+                    node_id: node.id().to_string(),
+                    patch: crate::local::WorkflowDesignNodePatch {
+                        label: None,
+                        instructions: Some(Some("updated instructions".to_string())),
+                        can_complete_workflow_run: None,
+                        can_emit_intermediate_run_output: None,
+                        wait_for_all_inputs: None,
+                        intermediate_output_schema_ref: None,
+                        max_turns: None,
+                    },
+                },
+            },
+        ))
+        .expect("node update should bump workflow revision")
+    {
+        LocalDaemonResponse::WorkflowDesignOpAccepted { .. } => {}
+        other => panic!("expected design op accepted, got {other:?}"),
+    }
+
+    let second_run = match harness
+        .dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
+            InvokeWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                endpoint_ref: endpoint.id().to_string(),
+                prompt: Some("second run after revision bump".to_string()),
+                queue_ref: None,
+                publication_invocation: None,
+            },
+        ))
+        .expect("second workflow should start on an isolated clone")
+    {
+        LocalDaemonResponse::WorkflowRunInvoked { workflow_run, .. } => workflow_run,
+        other => panic!("expected second workflow run to start, got {other:?}"),
+    };
+    let second_agent_id = second_run.node_runs()[0].agent_id().to_string();
+    assert_ne!(
+        first_agent_id, second_agent_id,
+        "two concurrent runs must never share the primary source agent across a workflow revision bump"
+    );
+    let primary_count = harness.with_app(|app| {
+        app.sessions()
+            .get_session(session.id())
+            .expect("session should exist")
+            .workflow_runtime_instances()
+            .iter()
+            .filter(|instance| {
+                instance.workflow_id() == workflow.id()
+                    && instance.endpoint_id() == endpoint.id()
+                    && instance.primary()
+                    && instance.status()
+                        != crate::session::WorkflowEndpointRuntimeInstanceStatus::Stale
+            })
+            .count()
+    });
+    assert_eq!(
+        primary_count, 1,
+        "at most one non-stale primary instance may exist for an endpoint"
     );
 }
