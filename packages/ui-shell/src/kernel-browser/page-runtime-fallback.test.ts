@@ -506,3 +506,100 @@ test("Row 1448: a navigation during a background probe asks for the new document
     await runtime.close()
   }
 })
+
+test("Row 1448: the first video frame shows before the page copy it replaces is taken apart", async () => {
+  const { doc, container, canvas } = fakeSurface()
+  const events: string[] = []
+  const frames: Array<() => void> = []
+  ;(doc as any).defaultView = { addEventListener() {}, removeEventListener() {}, requestAnimationFrame: (run: () => void) => frames.push(run), cancelAnimationFrame() {} }
+  let handler: any, frame!: (changed: boolean) => void, reads = 0
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+      container,
+      canvas,
+      watched: { value: true, subscribe: () => () => {} },
+      onMode: mode => events.push(`mode:${mode}`),
+      onError: assert.fail,
+      onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        handler = h
+        return { renderer: { frame: { id: "m1" }, painted: true }, close: async (options?: { preserveFrame?: boolean }) => { events.push(options?.preserveFrame ? "copy_closed" : "copy_removed") } }
+      }) as any,
+      display: async () => ({
+        viewport: { width: 910, height: 460 },
+        documentId: "d1",
+        tabDisplay: true,
+        park: async (parked: boolean) => { events.push(`park:${parked}`) },
+        next: () => reads++ ? new Promise<boolean>(() => {}) : new Promise<boolean>(resolve => { frame = resolve }),
+        input: async () => {},
+        close: async () => {},
+      }) as any,
+    },
+  )
+  try {
+    await tick()
+    handler.packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: true, document_id: "d1", css_width: 910, css_height: 460, device_scale_factor: 1 })
+    for (let i = 0; i < 60 && !frame; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    handler.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+    await tick()
+    events.length = 0
+    frame(true)
+    await tick()
+    assert.deepEqual(events, ["mode:video"], "nothing is taken apart in the task that shows the video")
+    assert.equal(canvas.hidden, false)
+    for (const run of frames.splice(0)) run()
+    for (let i = 0; i < 40 && !events.includes("copy_removed"); i++) await new Promise(resolve => setTimeout(resolve, 5))
+    assert.deepEqual(events, ["mode:video", "copy_closed", "copy_removed"])
+  } finally {
+    await runtime.close()
+  }
+})
+
+test("Row 1448: closing the page before that frame still takes the page copy apart once", async () => {
+  const { doc, container, canvas } = fakeSurface()
+  const events: string[] = []
+  ;(doc as any).defaultView = { addEventListener() {}, removeEventListener() {}, requestAnimationFrame: () => 1, cancelAnimationFrame() {} }
+  let handler: any, frame!: (changed: boolean) => void, reads = 0
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+      container,
+      canvas,
+      watched: { value: true, subscribe: () => () => {} },
+      onMode() {},
+      onError: assert.fail,
+      onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        handler = h
+        return { renderer: { frame: { id: "m1" }, painted: true }, close: async (options?: { preserveFrame?: boolean }) => { events.push(options?.preserveFrame ? "copy_closed" : "copy_removed") } }
+      }) as any,
+      display: async () => ({
+        viewport: { width: 910, height: 460 },
+        documentId: "d1",
+        tabDisplay: true,
+        park: async () => {},
+        next: () => reads++ ? new Promise<boolean>(resolve => setTimeout(resolve, 5, false)) : new Promise<boolean>(resolve => { frame = resolve }),
+        input: async () => {},
+        close: async () => {},
+      }) as any,
+    },
+  )
+  await tick()
+  handler.packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: true, document_id: "d1", css_width: 910, css_height: 460, device_scale_factor: 1 })
+  for (let i = 0; i < 60 && !frame; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  handler.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+  await tick()
+  frame(true)
+  await tick()
+  await runtime.close()
+  assert.deepEqual(events, ["copy_closed", "copy_removed"])
+})

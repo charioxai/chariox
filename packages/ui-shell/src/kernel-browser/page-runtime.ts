@@ -251,7 +251,9 @@ export function startBrowserPage(options: {
   let videoUnavailable: unknown
   let deferredHeldRelease:(() => void)|undefined
   let flushRevealWait:(() => void)|undefined
-  const flushDeferredHeld=()=>{flushRevealWait?.();const run=deferredHeldRelease;deferredHeldRelease=undefined;run?.()}
+  // The mirror closes before its held frame goes, whoever ends the wait.
+  let closeRetiredMirror:(()=>void)|undefined
+  const flushDeferredHeld=()=>{flushRevealWait?.();closeRetiredMirror?.();const run=deferredHeldRelease;deferredHeldRelease=undefined;run?.()}
   const displayInputs=new Set<Promise<unknown>>()
   // Typing that arrives while the video has no displayed document (a new subscription before its first frame, or a
   // reconnect) is kept in order and sent once a document shows, as the mirror keeps what is typed while it reconnects.
@@ -571,12 +573,14 @@ export function startBrowserPage(options: {
           retiringPrevious?.close(),
           retiringMirror2?.close(preserveMirror?{preserveFrame:true}:undefined),
         ])
-        // The parked Tab already owns its display. Run the lightweight remote mirror_close once the
-        // first frame arrives, and defer heavy iframe/region DOM teardown past the revealed paint/composite.
+        // The parked Tab already owns its display. Row 1448: closing the mirror also takes its spare and history iframes
+        // out of the page (about 10 ms of the task that shows the first video frame), so all of it waits past that paint.
         if(resumedFrame){
           const localClosed=retiringTransition?.close()
           const frameReady=resumedFrame.catch(()=>{})
-          const mirrorClosed=frameReady.then(()=>retiringMirror2?.close(preserveMirror?{preserveFrame:true}:undefined))
+          let closingMirror:Promise<unknown>|undefined
+          const closeMirror=()=>closingMirror??=Promise.resolve(retiringMirror2?.close(preserveMirror?{preserveFrame:true}:undefined))
+          closeRetiredMirror=()=>{closeRetiredMirror=undefined;void closeMirror().catch(()=>{})}
           const view=options.canvas.ownerDocument?.defaultView
           const afterReveal=view?.requestAnimationFrame
             ?()=>new Promise<void>(resolve=>{
@@ -590,8 +594,7 @@ export function startBrowserPage(options: {
           const heavyClose=()=>Promise.allSettled([retiringRegions?.close(closingRegion),retiringPrevious?.close()])
           retiringMirror=bounded(Promise.allSettled([
             localClosed,
-            mirrorClosed,
-            frameReady.then(afterReveal).then(()=>{flushDeferredHeld();return heavyClose()}),
+            frameReady.then(afterReveal).then(()=>{flushDeferredHeld();return Promise.allSettled([closeMirror(),heavyClose()])}),
           ]),teardownMs)
         }else{
           await bounded(Promise.allSettled([retiringTransition?.close(),closeRemote()]),teardownMs)
