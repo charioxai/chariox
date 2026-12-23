@@ -15,7 +15,7 @@ const bundle = await build({
   bundle: true, format: 'iife', globalName: 'Mirror', write: false,
 })
 
-async function viewer(t) {
+async function viewer(t, above) {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage'] })
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 800, height: 800 } })
@@ -24,7 +24,7 @@ async function viewer(t) {
     : route.abort())
   await page.goto('https://viewer.invalid/')
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
-  await page.evaluate(async () => {
+  await page.evaluate(async above => {
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
     const sent = window.sent = []
     let sequence = 0, y = 0
@@ -35,18 +35,18 @@ async function viewer(t) {
       if (sequence) await wait(command.flush ? 5 : 50)
       const common = { wire: 2, subscription_id: 's', tab_id: 't', generation: 1, document_id: 'd', sequence: ++sequence, css_width: 800, css_height: 800, device_scale_factor: 1, focused: null, selection: null, resources: [], tiles: [], snapshot_complete: true, scroll: [0, y] }
       return sequence > 1 ? { ...common, reset: false, base_sequence: sequence - 1, ops: [] } : { ...common, reset: true, base_sequence: null, root: 'n1', nodes: [ // compact rows: id step, parent back, kind or tag, attributes
-        [1, 0, 1], [1, 1, 'html'], [1, 1, 'body'], [1, 1, 'div', { style: 'height:500px' }], [1, 2, 'div', { style: 'height:4500px' }]] }
+        [1, 0, 1], [1, 1, 'html'], [1, 1, 'body'], [1, 1, 'div', { style: `height:${above}px` }], [1, 2, 'div', { style: 'height:4500px' }]] }
     }
     const session = await Mirror.attachBrowserMirror2({ protocolVersion: 1051, request: async ({ KernelBrowser: { command } }) => ({ KernelBrowser: { result: await run(command) } }) },
       document.querySelector('#pane'), { tab_id: 't', generation: 1, device_scale_factor: 1 }, { failure: error => { window.failure = String(error) } })
     for (let i = 0; i < 200 && !session.renderer.painted; i++) await wait(10)
     session.renderer.setInteractive?.(true)
-  })
+  }, above)
   return page
 }
 
 test('the page scrolls under a resting pointer: the kernel hovers what is there now', async t => {
-  const page = await viewer(t)
+  const page = await viewer(t, 500)
   await page.mouse.move(400, 300)
   await page.waitForTimeout(300)
   assert.deepEqual(await page.evaluate(() => sent.map(action => [action.kind, action.node_id])), [['move', 'n4']])
@@ -56,4 +56,19 @@ test('the page scrolls under a resting pointer: the kernel hovers what is there 
   assert.equal(failure, undefined)
   assert.deepEqual(actions.filter(action => action.kind === 'move').map(action => action.node_id), ['n4', 'n5'], JSON.stringify(actions))
   assert.deepEqual([actions.at(-1).kind, actions.at(-1).y], ['scroll_to', 400], 'the page ends where the wheel took it')
+})
+
+test('an element from below the screen comes under the pointer: the kernel scrolls to it before it hovers it', async t => {
+  const page = await viewer(t, 1000)
+  await page.mouse.move(400, 300)
+  await page.waitForTimeout(300)
+  // A slow screen: the position of a follow-up scroll waits for its frame longer than the hover does.
+  await page.evaluate(() => { const next = window.requestAnimationFrame.bind(window); window.requestAnimationFrame = run => setTimeout(() => next(run), 100) })
+  await page.mouse.wheel(0, 10)
+  await page.mouse.wheel(0, 890)
+  await page.waitForTimeout(1200)
+  const actions = await page.evaluate(() => sent.map(action => [action.kind, action.node_id ?? action.y]))
+  assert.deepEqual(actions.filter(([kind]) => kind === 'move'), [['move', 'n4'], ['move', 'n5']], JSON.stringify(actions))
+  const before = actions.slice(0, actions.findIndex(([, node]) => node === 'n5'))
+  assert.deepEqual(before.at(-1), ['scroll_to', 900], JSON.stringify(actions))
 })

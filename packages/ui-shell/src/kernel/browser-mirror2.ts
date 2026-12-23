@@ -2275,19 +2275,29 @@ export class BrowserMirror2Renderer {
       if (this.moveTimer === undefined) this.moveTimer = setTimeout(() => {
         this.moveTimer = undefined
         const move = this.pendingMove; this.pendingMove = null
-        if (move && !this.disposed && !this.pointerDown) this.enqueue(move)
+        if (!move || this.disposed || this.pointerDown) return
+        // The scroll that brought this element under the pointer goes first: the kernel ignores a move to one out of its view.
+        if (this.scrollTargets.size) this.flushScrollTargets()
+        this.enqueue(move)
       }, 12)
+    }
+    const frameCursor = (e: PointerEvent, hit: ReturnType<typeof element>): void => {
+      if (this.frameCursor) this.pointFrameCursor(hit && this.records.get(hit.id)?.tag === 'iframe' ? hit.el as HTMLElement : null, doc, e)
     }
     on('pointermove', event => {
       const e = event as PointerEvent, pid = e.pointerId ?? 0, hit = element(event)
-      if (this.frameCursor) this.pointFrameCursor(hit && this.records.get(hit.id)?.tag === 'iframe' ? hit.el as HTMLElement : null, doc, e)
+      frameCursor(e, hit)
       // Mouse button chord: releasing the primary button while another button stays held emits pointermove with buttons & 1 === 0.
       if (activePointerId !== null && pid === activePointerId && e.pointerType !== 'touch' && (e.buttons & 1) === 0) { finishPrimary(e); return }
       if (activePointerId !== null && pid === activePointerId && origin && (e.buttons & 1) && Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > dragSlop(e)) dragged = true
       hover(e, hit)
     })
     // The page moved under a pointer that rests (a scroll): Chrome then reports what is under it now, without a move.
-    on('pointerover', event => hover(event as PointerEvent, element(event)))
+    on('pointerover', event => {
+      const e = event as PointerEvent, hit = element(event)
+      frameCursor(e, hit)
+      hover(e, hit)
+    })
     // B3: the pointer left this document with no button held: the kernel's mouse leaves the page too (mouseleave runs, :hover
     // ends), unless a move inside the copy follows in the same input (from a nested document back to its parent).
     on('mouseleave', event => {
