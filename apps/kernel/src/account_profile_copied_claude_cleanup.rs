@@ -13,10 +13,19 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
 const CLAUDE_NATIVE_CREDENTIALS_FILE: &str = ".credentials.json";
+const COPIED_NATIVE_CLAUDE_LOGIN_KIND: &str = "copied_native_claude_login";
 const PROVIDER_ACCOUNT_NOTICE_ORIGIN: &str = "provider-account:";
 const PROVIDER_ACCOUNT_NOTICE_TARGET: &str = "chariox://provider-sign-in/";
 const REMOVED_COPY_AUTH_ERROR: &str =
     "This copied Claude login was removed. Sign in again with a 1-year Claude setup token.";
+
+/// Explicit translation from the original machine's root (stored in `provider-accounts.json`)
+/// into the directory where a saved picture is mounted on the inspecting host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountedPictureMapping {
+    pub original_root: PathBuf,
+    pub mounted_root: PathBuf,
+}
 
 /// Where to inspect or clean copied native Claude logins.
 #[derive(Debug, Clone)]
@@ -28,6 +37,7 @@ pub struct CopiedClaudeLoginTarget {
     pub machine_id: String,
     pub machine_name: Option<String>,
     pub saved_picture: Option<String>,
+    pub mount_mapping: Option<MountedPictureMapping>,
 }
 
 impl CopiedClaudeLoginTarget {
@@ -42,23 +52,83 @@ impl CopiedClaudeLoginTarget {
             machine_id: config.daemon_id.clone(),
             machine_name: config.machine_name(),
             saved_picture: None,
+            mount_mapping: None,
         }
     }
 
+    /// Resolve a saved kernel's real state layout (`config/paths.rs`):
+    /// `<chariox_home>/kernels/<daemon_id>/provider-accounts.json` and `state.db` side-by-side,
+    /// with credentials under `<chariox_home>/credentials`.
+    /// Accepts either the kernel's private state directory (`.../kernels/<daemon_id>`) or the
+    /// Chariox home directory (`.../.chariox`).
     pub fn from_state_root(
         state_root: &Path,
         bootstrap_receipt_path: Option<PathBuf>,
         saved_picture: Option<String>,
+        mount_mapping: Option<MountedPictureMapping>,
     ) -> Self {
-        let accounts_registry_path = state_root.join("provider-accounts").join("accounts.json");
-        let credential_registry_dir = state_root.join("credentials");
-        let durable_state_path = state_root.join("kernel-state").join("state.db");
-        let machine_id = state_root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or("unknown-machine")
-            .to_string();
+        let confirmed_kernel_id = bootstrap_receipt_path
+            .as_deref()
+            .and_then(|path| {
+                crate::managed_bootstrap::read_confirmed_managed_machine_identity(Some(path))
+                    .ok()
+                    .flatten()
+            })
+            .map(|identity| identity.kernel_id);
+
+        let (kernel_state_dir, chariox_home) = if state_root.join("provider-accounts.json").exists()
+            || state_root.join("state.db").exists()
+        {
+            let home = state_root
+                .parent()
+                .filter(|parent| parent.file_name().and_then(|n| n.to_str()) == Some("kernels"))
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
+            (state_root.to_path_buf(), home)
+        } else if state_root.join("kernels").is_dir() {
+            let kernels_dir = state_root.join("kernels");
+            let resolved = confirmed_kernel_id
+                .as_deref()
+                .map(|id| kernels_dir.join(id))
+                .filter(|dir| dir.is_dir())
+                .or_else(|| {
+                    let mut dirs = fs::read_dir(&kernels_dir)
+                        .ok()?
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.path())
+                        .filter(|path| path.is_dir());
+                    let first = dirs.next()?;
+                    if dirs.next().is_none() {
+                        Some(first)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| state_root.to_path_buf());
+            (resolved, Some(state_root.to_path_buf()))
+        } else {
+            let home = state_root
+                .parent()
+                .filter(|parent| parent.file_name().and_then(|n| n.to_str()) == Some("kernels"))
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
+            (state_root.to_path_buf(), home)
+        };
+
+        let accounts_registry_path = kernel_state_dir.join("provider-accounts.json");
+        let durable_state_path = kernel_state_dir.join("state.db");
+        let credential_registry_dir = chariox_home
+            .map(|home| home.join("credentials"))
+            .unwrap_or_else(|| kernel_state_dir.join("credentials"));
+        let machine_id = confirmed_kernel_id
+            .or_else(|| {
+                kernel_state_dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "unknown-machine".to_string());
         Self {
             accounts_registry_path,
             credential_registry_dir,
@@ -67,6 +137,7 @@ impl CopiedClaudeLoginTarget {
             machine_id,
             machine_name: None,
             saved_picture,
+            mount_mapping,
         }
     }
 }
@@ -91,6 +162,10 @@ pub struct CopiedClaudeLoginCandidate {
     pub owner_user_id: String,
     pub profile_id: String,
     pub label: String,
+    pub login_kind: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounted_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_kernel_id: Option<String>,
     pub provenance: CopiedClaudeLoginProvenance,
@@ -276,6 +351,67 @@ fn machine_display_label(
     }
 }
 
+fn path_has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
+/// Resolves the credential path recorded in `provider-accounts.json` to the actual host path
+/// to inspect or remove. For a mounted saved picture, translates from `original_root` into
+/// `mounted_root` and never addresses the inspecting host's unmapped absolute path.
+fn resolve_claude_credentials_path(
+    claude_config_dir: &Path,
+    saved_picture: Option<&str>,
+    mount_mapping: Option<&MountedPictureMapping>,
+) -> Result<(PathBuf, PathBuf), &'static str> {
+    if !claude_config_dir.is_absolute() || path_has_parent_dir(claude_config_dir) {
+        return Err("Claude profile directory path is not a safe absolute path; leaving untouched");
+    }
+    let original_cred_path = claude_config_dir.join(CLAUDE_NATIVE_CREDENTIALS_FILE);
+    match mount_mapping {
+        Some(mapping) => {
+            if !mapping.original_root.is_absolute()
+                || !mapping.mounted_root.is_absolute()
+                || path_has_parent_dir(&mapping.original_root)
+                || path_has_parent_dir(&mapping.mounted_root)
+            {
+                return Err("mount mapping roots must be safe absolute paths; leaving untouched");
+            }
+            let relative = claude_config_dir
+                .strip_prefix(&mapping.original_root)
+                .map_err(|_| {
+                    "Claude profile path is outside the saved picture's original root; leaving untouched"
+                })?;
+            let effective = mapping
+                .mounted_root
+                .join(relative)
+                .join(CLAUDE_NATIVE_CREDENTIALS_FILE);
+            if !effective.starts_with(&mapping.mounted_root) || path_has_parent_dir(&effective) {
+                return Err("translated credential path escapes mounted picture root; leaving untouched");
+            }
+            Ok((original_cred_path, effective))
+        }
+        None if saved_picture.is_some() => Err(
+            "saved picture requires an explicit mount mapping (--mount-from / --mount-to); refusing to inspect host paths",
+        ),
+        None => Ok((original_cred_path.clone(), original_cred_path)),
+    }
+}
+
+fn cleanup_notice_copy(key: &str, vars: &[(&str, &str)]) -> String {
+    let template = crate::session::runtime_card_copy("provider_sign_in_notice_origin_kernel", key)
+        .unwrap_or_else(|| {
+            panic!(
+                "provider_sign_in_notice_origin_kernel copy `{key}` must be registered in docs/runtime-card-types.json"
+            )
+        });
+    let mut rendered = template.to_string();
+    for (name, value) in vars {
+        rendered = rendered.replace(&format!("{{{name}}}"), value);
+    }
+    rendered
+}
+
 fn inspect_native_credentials_file(path: &Path) -> Result<Option<bool>, DaemonError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -450,8 +586,25 @@ pub fn list_copied_claude_logins(
             continue;
         };
 
-        let cred_path = claude_config_dir.join(CLAUDE_NATIVE_CREDENTIALS_FILE);
-        let state = match inspect_native_credentials_file(&cred_path)? {
+        let (original_cred_path, effective_cred_path) = match resolve_claude_credentials_path(
+            claude_config_dir,
+            target.saved_picture.as_deref(),
+            target.mount_mapping.as_ref(),
+        ) {
+            Ok(paths) => paths,
+            Err(reason) => {
+                skipped.push(CopiedClaudeLoginSkipped {
+                    owner_user_id: stored.public.owner_user_id.clone(),
+                    profile_id: stored.public.profile_id.clone(),
+                    label: stored.public.label.clone(),
+                    reason: CopiedClaudeLoginSkipReason::UncertainProvenance,
+                    detail: reason.to_string(),
+                });
+                continue;
+            }
+        };
+
+        let state = match inspect_native_credentials_file(&effective_cred_path)? {
             Some(true) => CopiedClaudeLoginCandidateState::FilesPresent,
             Some(false) => {
                 skipped.push(CopiedClaudeLoginSkipped {
@@ -480,6 +633,12 @@ pub fn list_copied_claude_logins(
             owner_user_id: stored.public.owner_user_id.clone(),
             profile_id: stored.public.profile_id.clone(),
             label: stored.public.label.clone(),
+            login_kind: COPIED_NATIVE_CLAUDE_LOGIN_KIND.to_string(),
+            path: original_cred_path.display().to_string(),
+            mounted_path: target
+                .mount_mapping
+                .is_some()
+                .then(|| effective_cred_path.display().to_string()),
             source_kernel_id: provenance.1,
             provenance: provenance.0,
             files,
@@ -529,7 +688,10 @@ fn write_single_setup_token_notice(
         kernel_id: kernel_id.to_string(),
         provider: "claude".to_string(),
         account_profile: first_removed.profile_id.clone(),
-        label: format!("Create setup token on {machine_label}"),
+        label: cleanup_notice_copy(
+            "copied_claude_login_removed_action",
+            &[("machine", machine_label)],
+        ),
     };
     let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&action).map_err(|error| {
         cleanup_error(
@@ -549,7 +711,10 @@ fn write_single_setup_token_notice(
             "{PROVIDER_ACCOUNT_NOTICE_ORIGIN}{}",
             first_removed.profile_id
         ),
-        title: format!("Sign in again on {machine_label}"),
+        title: cleanup_notice_copy(
+            "copied_claude_login_removed_title",
+            &[("machine", machine_label)],
+        ),
         body: Some(body.to_string()),
         link: Some(format!("{PROVIDER_ACCOUNT_NOTICE_TARGET}{encoded}")),
         priority: crate::local::PersonInboxPriority::High,
@@ -647,6 +812,13 @@ pub fn remove_copied_claude_logins(
             ));
         };
 
+        let (_, effective_cred_path) = resolve_claude_credentials_path(
+            claude_config_dir,
+            target.saved_picture.as_deref(),
+            target.mount_mapping.as_ref(),
+        )
+        .map_err(|reason| cleanup_error("remove copied claude login file", reason))?;
+
         let mut files_removed = Vec::new();
         let mut files_already_absent = Vec::new();
         for relative in &candidate.files {
@@ -656,9 +828,8 @@ pub fn remove_copied_claude_logins(
                     format!("refused to remove unexpected file `{relative}`"),
                 ));
             }
-            let path = claude_config_dir.join(relative);
-            match inspect_native_credentials_file(&path)? {
-                Some(true) => match fs::remove_file(&path) {
+            match inspect_native_credentials_file(&effective_cred_path)? {
+                Some(true) => match fs::remove_file(&effective_cred_path) {
                     Ok(()) => files_removed.push(relative.clone()),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         files_already_absent.push(relative.clone());
@@ -712,8 +883,9 @@ pub fn remove_copied_claude_logins(
         &fresh.machine_id,
         target.saved_picture.as_deref(),
     );
-    let owner_notice = format!(
-        "Previously copied Claude login data was removed on {machine_label}. Sign in again with a 1-year Claude setup token so Claude keeps working here."
+    let owner_notice = cleanup_notice_copy(
+        "copied_claude_login_removed_body",
+        &[("machine", &machine_label)],
     );
     let inbox_notice_recorded = match (target.durable_state_path.as_deref(), requested.first()) {
         (Some(db_path), Some(first)) => write_single_setup_token_notice(
@@ -737,18 +909,75 @@ pub fn remove_copied_claude_logins(
     })
 }
 
+/// Explicitly removes ONLY the exact targets from a previously inspected
+/// `CopiedClaudeLoginListReport`. Refuses if the machine, saved picture, target id, profile,
+/// or credential path does not match the current removable list.
+pub fn remove_copied_claude_logins_from_list(
+    target: &CopiedClaudeLoginTarget,
+    listed: &CopiedClaudeLoginListReport,
+) -> Result<CopiedClaudeLoginRemovalReport, DaemonError> {
+    if listed.removable.is_empty() {
+        return Err(cleanup_error(
+            "remove copied claude logins",
+            "the provided list contains no removable targets",
+        ));
+    }
+    let fresh = list_copied_claude_logins(target)?;
+    if listed.machine_id != fresh.machine_id || listed.saved_picture != fresh.saved_picture {
+        return Err(cleanup_error(
+            "remove copied claude logins",
+            "refused: provided list is for a different machine or saved picture",
+        ));
+    }
+    let mut ids = Vec::with_capacity(listed.removable.len());
+    for entry in &listed.removable {
+        let Some(current) = fresh
+            .removable
+            .iter()
+            .find(|candidate| candidate.target_id == entry.target_id)
+        else {
+            return Err(cleanup_error(
+                "remove copied claude logins",
+                format!(
+                    "refused: listed target `{}` is not in the current removable list",
+                    entry.target_id
+                ),
+            ));
+        };
+        if current.owner_user_id != entry.owner_user_id
+            || current.profile_id != entry.profile_id
+            || current.login_kind != entry.login_kind
+            || current.path != entry.path
+            || current.mounted_path != entry.mounted_path
+        {
+            return Err(cleanup_error(
+                "remove copied claude logins",
+                format!(
+                    "refused: listed target `{}` no longer matches current machine metadata; re-run list first",
+                    entry.target_id
+                ),
+            ));
+        }
+        ids.push(entry.target_id.clone());
+    }
+    remove_copied_claude_logins(target, &ids)
+}
+
 /// Explicit operator CLI for Row #457 Part 3 (`chariox-kernel --copied-claude-logins list|remove ...`).
 /// Never invoked automatically at daemon startup or upgrade.
 pub fn run_copied_claude_logins_cli(args: &[String]) -> Result<String, String> {
     let Some(subcommand) = args.first().map(String::as_str) else {
         return Err(
-            "usage: --copied-claude-logins <list|remove> [--state-root <dir>] [--bootstrap-receipt <path>] [--saved-picture <id>] [--target <id> ...]"
+            "usage: --copied-claude-logins <list|remove> [--state-root <dir>] [--bootstrap-receipt <path>] [--saved-picture <id>] [--mount-from <original_root> --mount-to <mounted_root>] [--list-file <path> | --target <id> ...]"
                 .to_string(),
         );
     };
     let mut state_root: Option<PathBuf> = None;
     let mut bootstrap_receipt: Option<PathBuf> = None;
     let mut saved_picture: Option<String> = None;
+    let mut mount_from: Option<PathBuf> = None;
+    let mut mount_to: Option<PathBuf> = None;
+    let mut list_file: Option<PathBuf> = None;
     let mut targets: Vec<String> = Vec::new();
 
     let mut index = 1usize;
@@ -775,6 +1004,27 @@ pub fn run_copied_claude_logins_cli(args: &[String]) -> Result<String, String> {
                 saved_picture = Some(value.clone());
                 index += 2;
             }
+            "--mount-from" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--mount-from requires an absolute path".to_string())?;
+                mount_from = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--mount-to" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--mount-to requires an absolute path".to_string())?;
+                mount_to = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--list-file" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--list-file requires a path".to_string())?;
+                list_file = Some(PathBuf::from(value));
+                index += 2;
+            }
             "--target" => {
                 let value = args
                     .get(index + 1)
@@ -788,16 +1038,31 @@ pub fn run_copied_claude_logins_cli(args: &[String]) -> Result<String, String> {
         }
     }
 
-    let target = match state_root {
-        Some(root) => {
-            CopiedClaudeLoginTarget::from_state_root(&root, bootstrap_receipt, saved_picture)
+    let mount_mapping = match (mount_from, mount_to) {
+        (Some(original_root), Some(mounted_root)) => Some(MountedPictureMapping {
+            original_root,
+            mounted_root,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err("pass both --mount-from and --mount-to together".to_string());
         }
+    };
+
+    let target = match state_root {
+        Some(root) => CopiedClaudeLoginTarget::from_state_root(
+            &root,
+            bootstrap_receipt,
+            saved_picture,
+            mount_mapping,
+        ),
         None => {
             let config =
                 crate::config::DaemonConfig::load_from_env().map_err(|error| error.to_string())?;
             let mut target = CopiedClaudeLoginTarget::from_config(&config);
             target.bootstrap_receipt_path = bootstrap_receipt;
             target.saved_picture = saved_picture;
+            target.mount_mapping = mount_mapping;
             target
         }
     };
@@ -808,8 +1073,19 @@ pub fn run_copied_claude_logins_cli(args: &[String]) -> Result<String, String> {
             serde_json::to_string_pretty(&report).map_err(|error| error.to_string())
         }
         "remove" => {
-            let report = remove_copied_claude_logins(&target, &targets)
-                .map_err(|error| error.to_string())?;
+            let report = if let Some(list_path) = list_file {
+                if !targets.is_empty() {
+                    return Err("pass either --list-file or --target, not both".to_string());
+                }
+                let raw = fs::read_to_string(&list_path)
+                    .map_err(|error| format!("could not read list file: {error}"))?;
+                let listed: CopiedClaudeLoginListReport = serde_json::from_str(&raw)
+                    .map_err(|error| format!("invalid list file JSON: {error}"))?;
+                remove_copied_claude_logins_from_list(&target, &listed)
+                    .map_err(|error| error.to_string())?
+            } else {
+                remove_copied_claude_logins(&target, &targets).map_err(|error| error.to_string())?
+            };
             serde_json::to_string_pretty(&report).map_err(|error| error.to_string())
         }
         other => Err(format!(
@@ -1320,9 +1596,25 @@ mod tests {
             "chariox-row457-p3-picture-{}",
             rand::random::<u64>()
         ));
-        let picture_root = root.join("mounted-saved-picture");
-        fs::create_dir_all(picture_root.join("provider-accounts")).unwrap();
-        let receipt_path = root.join("picture-bootstrap-receipt.json");
+        // Real saved kernel layout (config/paths.rs):
+        //   <mounted>/home/chariox/.chariox/kernels/<kernel_id>/provider-accounts.json
+        //   <mounted>/home/chariox/.chariox/kernels/<kernel_id>/state.db
+        //   <mounted>/home/chariox/.chariox/credentials/
+        // with profile locators recorded under the ORIGINAL machine's root (/original-rented-host/...),
+        // NOT the inspecting host's mounted directory.
+        let original_root = root.join("original-rented-host");
+        let mounted_root = root.join("mounted-saved-picture");
+        let original_chariox_home = original_root.join("home/chariox/.chariox");
+        let mounted_chariox_home = mounted_root.join("home/chariox/.chariox");
+        let mounted_kernel_dir = mounted_chariox_home.join("kernels/kernel-pic-1");
+        fs::create_dir_all(&mounted_kernel_dir).unwrap();
+        let _db = crate::durable_state::DurableKernelStateStore::open(
+            mounted_kernel_dir.join("state.db"),
+        )
+        .unwrap();
+        drop(_db);
+
+        let receipt_path = mounted_root.join("etc/chariox/managed-bootstrap-receipt.json");
         write_confirmed_bootstrap_receipt(
             &receipt_path,
             "env-pic-1",
@@ -1330,12 +1622,17 @@ mod tests {
             "kernel-pic-1",
         );
 
-        let registry_path = picture_root.join("provider-accounts").join("accounts.json");
-        let registry = ProviderAccountProfileRegistry::open(&registry_path).unwrap();
+        // Seed registry inside the ORIGINAL machine root, then copy ONLY provider-accounts.json
+        // and the credential files into the mounted picture directory. Leave a decoy file under
+        // original_root to prove the inspecting host's unmapped path is NEVER touched.
+        let orig_kernel_dir = original_chariox_home.join("kernels/kernel-pic-1");
+        fs::create_dir_all(&orig_kernel_dir).unwrap();
+        let orig_registry_path = orig_kernel_dir.join("provider-accounts.json");
+        let registry = ProviderAccountProfileRegistry::open(&orig_registry_path).unwrap();
         let first = registry
             .create_managed(DEFAULT_LOCAL_USER_ID, "claude", "Copied One")
             .unwrap();
-        let first_file = seed_native_claude_file(
+        let orig_first_file = seed_native_claude_file(
             &registry,
             DEFAULT_LOCAL_USER_ID,
             &first.profile_id,
@@ -1344,7 +1641,7 @@ mod tests {
         let second = registry
             .create_managed(DEFAULT_LOCAL_USER_ID, "claude", "Copied Two")
             .unwrap();
-        let second_file = seed_native_claude_file(
+        let orig_second_file = seed_native_claude_file(
             &registry,
             DEFAULT_LOCAL_USER_ID,
             &second.profile_id,
@@ -1353,22 +1650,59 @@ mod tests {
         drop(registry);
 
         mark_as_copied_managed_native_replica(
-            &registry_path,
+            &orig_registry_path,
             DEFAULT_LOCAL_USER_ID,
             &first.profile_id,
             "home-kernel-1",
         );
         mark_as_copied_managed_native_replica(
-            &registry_path,
+            &orig_registry_path,
             DEFAULT_LOCAL_USER_ID,
             &second.profile_id,
             "home-kernel-1",
         );
 
+        // Copy registry + credential files into the mounted saved picture at the translated paths.
+        fs::copy(
+            &orig_registry_path,
+            mounted_kernel_dir.join("provider-accounts.json"),
+        )
+        .unwrap();
+        let first_rel = orig_first_file.strip_prefix(&original_root).unwrap();
+        let second_rel = orig_second_file.strip_prefix(&original_root).unwrap();
+        let mounted_first_file = mounted_root.join(first_rel);
+        let mounted_second_file = mounted_root.join(second_rel);
+        fs::create_dir_all(mounted_first_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(mounted_second_file.parent().unwrap()).unwrap();
+        fs::copy(&orig_first_file, &mounted_first_file).unwrap();
+        fs::copy(&orig_second_file, &mounted_second_file).unwrap();
+
+        // Without an explicit mount mapping, saved-picture inspection refuses to touch host paths.
+        let unmapped = CopiedClaudeLoginTarget::from_state_root(
+            &mounted_chariox_home,
+            Some(receipt_path.clone()),
+            Some("saved-picture-test-01".into()),
+            None,
+        );
+        let unmapped_list = list_copied_claude_logins(&unmapped).unwrap();
+        assert!(unmapped_list.removable.is_empty());
+        assert_eq!(unmapped_list.skipped.len(), 2);
+        assert!(unmapped_list
+            .skipped
+            .iter()
+            .all(|s| s.reason == CopiedClaudeLoginSkipReason::UncertainProvenance));
+        assert!(orig_first_file.exists());
+        assert!(mounted_first_file.exists());
+
+        // With explicit mount mapping, from_state_root resolves the real layout and translates paths.
         let target = CopiedClaudeLoginTarget::from_state_root(
-            &picture_root,
+            &mounted_chariox_home,
             Some(receipt_path),
             Some("saved-picture-test-01".into()),
+            Some(MountedPictureMapping {
+                original_root: original_root.clone(),
+                mounted_root: mounted_root.clone(),
+            }),
         );
         let listed = list_copied_claude_logins(&target).unwrap();
         assert_eq!(
@@ -1376,6 +1710,25 @@ mod tests {
             Some("saved-picture-test-01")
         );
         assert_eq!(listed.removable.len(), 2);
+        let serialized_list = serde_json::to_string(&listed).unwrap();
+        assert!(!serialized_list.contains(FAKE_COPIED_NATIVE));
+        assert!(!serialized_list.contains(FAKE_COPIED_NATIVE_2));
+        for candidate in &listed.removable {
+            assert_eq!(candidate.login_kind, COPIED_NATIVE_CLAUDE_LOGIN_KIND);
+            assert!(candidate
+                .path
+                .starts_with(&original_root.display().to_string()));
+            assert!(candidate
+                .mounted_path
+                .as_deref()
+                .is_some_and(|p| p.starts_with(&mounted_root.display().to_string())));
+        }
+
+        // Tampered list (unlisted profile) is refused by remove_copied_claude_logins_from_list.
+        let mut tampered = listed.clone();
+        tampered.removable[0].profile_id = "unlisted-profile".to_string();
+        assert!(remove_copied_claude_logins_from_list(&target, &tampered).is_err());
+
         let first_id = listed
             .removable
             .iter()
@@ -1391,8 +1744,8 @@ mod tests {
             .target_id
             .clone();
 
-        // Simulate crash halfway through target #1: file already deleted, registry not yet updated.
-        fs::remove_file(&first_file).unwrap();
+        // Simulate crash halfway through target #1: mounted file already deleted, registry not yet updated.
+        fs::remove_file(&mounted_first_file).unwrap();
         let mid_list = list_copied_claude_logins(&target).unwrap();
         let mid_first = mid_list
             .removable
@@ -1408,24 +1761,35 @@ mod tests {
             CopiedClaudeLoginCandidateState::PartialRegistryPending
         );
 
-        // First resumed run finishes target #1 cleanly even though its file was already deleted.
+        // First resumed run finishes target #1 cleanly even though its mounted file was already deleted.
         let run1 = remove_copied_claude_logins(&target, std::slice::from_ref(&first_id)).unwrap();
         assert_eq!(
             run1.removed[0].files_already_absent,
             vec![CLAUDE_NATIVE_CREDENTIALS_FILE]
         );
         assert!(
-            second_file.exists(),
+            mounted_second_file.exists(),
             "unlisted target #2 must stay untouched until explicitly removed"
         );
 
-        // Second run finishes target #2 cleanly.
-        let run2 = remove_copied_claude_logins(&target, std::slice::from_ref(&second_id)).unwrap();
+        // Second run finishes target #2 cleanly via the exact list-report input path.
+        let remaining_list = list_copied_claude_logins(&target).unwrap();
+        assert_eq!(remaining_list.removable.len(), 1);
+        assert_eq!(remaining_list.removable[0].target_id, second_id);
+        let run2 = remove_copied_claude_logins_from_list(&target, &remaining_list).unwrap();
         assert_eq!(
             run2.removed[0].files_removed,
             vec![CLAUDE_NATIVE_CREDENTIALS_FILE]
         );
-        assert!(!second_file.exists());
+        assert!(!mounted_second_file.exists());
+        assert!(
+            orig_first_file.exists() && orig_second_file.exists(),
+            "host paths outside the mounted picture must never be deleted"
+        );
+        assert!(
+            run2.inbox_notice_recorded,
+            "real state.db must receive the setup-token notice"
+        );
         assert!(run2.owner_notice.contains("saved-picture-test-01"));
 
         let final_list = list_copied_claude_logins(&target).unwrap();

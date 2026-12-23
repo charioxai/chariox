@@ -189,6 +189,20 @@ fn upsert_provider_sign_in_notice(
     Ok(())
 }
 
+fn provider_sign_in_notice_copy(key: &str, vars: &[(&str, &str)]) -> String {
+    let template = crate::session::runtime_card_copy("provider_sign_in_notice_origin_kernel", key)
+        .unwrap_or_else(|| {
+            panic!(
+                "provider_sign_in_notice_origin_kernel copy `{key}` must be registered in docs/runtime-card-types.json"
+            )
+        });
+    let mut rendered = template.to_string();
+    for (name, value) in vars {
+        rendered = rendered.replace(&format!("{{{name}}}"), value);
+    }
+    rendered
+}
+
 fn upsert_claude_expiry_notice(
     runtime_state: &KernelRuntimeState,
     config: &crate::config::DaemonConfig,
@@ -202,20 +216,32 @@ fn upsert_claude_expiry_notice(
     let (title, body, priority) = match status {
         crate::provider::ClaudeSetupTokenExpiryStatus::ExpiringSoon { days_remaining, .. } => {
             let day_word = if days_remaining == 1 { "day" } else { "days" };
+            let days_str = days_remaining.to_string();
             (
-                format!("Renew Claude setup token on {machine}"),
-                format!(
-                    "Your one-year Claude setup token for {} on {machine} expires in {days_remaining} {day_word}. Create a new setup token so Claude keeps working on this machine.",
-                    profile.label
+                provider_sign_in_notice_copy(
+                    "claude_setup_token_expiring_title",
+                    &[("machine", &machine)],
+                ),
+                provider_sign_in_notice_copy(
+                    "claude_setup_token_expiring_body",
+                    &[
+                        ("account", &profile.label),
+                        ("machine", &machine),
+                        ("days_remaining", &days_str),
+                        ("day_word", day_word),
+                    ],
                 ),
                 PersonInboxPriority::High,
             )
         }
         crate::provider::ClaudeSetupTokenExpiryStatus::Expired { .. } => (
-            format!("Claude setup token expired on {machine}"),
-            format!(
-                "Your one-year Claude setup token for {} on {machine} has reached its end date. Create a new setup token to keep Claude working on this machine.",
-                profile.label
+            provider_sign_in_notice_copy(
+                "claude_setup_token_expired_title",
+                &[("machine", &machine)],
+            ),
+            provider_sign_in_notice_copy(
+                "claude_setup_token_expired_body",
+                &[("account", &profile.label), ("machine", &machine)],
             ),
             PersonInboxPriority::High,
         ),
@@ -228,7 +254,10 @@ fn upsert_claude_expiry_notice(
         SignInNoticeContent {
             title,
             body,
-            action_label: format!("Create new setup token on {machine}"),
+            action_label: provider_sign_in_notice_copy(
+                "claude_setup_token_renew_action",
+                &[("machine", &machine)],
+            ),
             priority,
             now_ms,
         },

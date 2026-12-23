@@ -308,7 +308,14 @@ impl KernelRuntimeState {
                 None
             } else {
                 let body = if run.adapter_key() == "claude" {
-                    format!("{provider} on {machine}: {reason}. Sign in with a Claude setup token; other machines are not affected.")
+                    verification_card_copy(
+                        "claude_setup_token_recovery_body",
+                        &[
+                            ("provider", &provider),
+                            ("machine", &machine),
+                            ("reason", &reason),
+                        ],
+                    )
                 } else {
                     format!("{provider} on {machine}: {reason}. Other machines are not affected. The new sign-in stays on {machine}.")
                 };
@@ -970,6 +977,7 @@ mod tests {
             "verification_body",
             "verification_retry_label",
             "verification_dismiss_label",
+            "claude_setup_token_recovery_body",
         ] {
             assert!(
                 crate::session::runtime_card_copy("provider_auth_recovery", key).is_some(),
