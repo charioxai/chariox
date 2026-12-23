@@ -41,6 +41,9 @@ impl WindowServer {
                         "/api/session/ses_1" => (200, r#"{"data":{"id":"ses_1"}}"#),
                         "/api/session/ses_1/view" => (204, ""),
                         "/api/session/ses_1/message" => (200, large.as_str()),
+                        "/api/config" | "/api/config?location=x" => (200, CONFIG),
+                        "/api/provider" => (200, PROVIDERS),
+                        "/api/model" => (200, MODELS),
                         _ => (404, r#"{"message":"unknown"}"#),
                     };
                     let length = body.len();
@@ -270,6 +273,44 @@ async fn an_answer_that_is_too_large_is_refused_with_the_reason() {
         .unwrap_err()
         .to_string();
     assert!(refused.contains("larger than 8 MB"), "{refused}");
+}
+
+// Shapes of OpenCode 2.6.7.
+const CONFIG: &str = r#"[{"type":"directory","path":"/home/a/.config/opencode"},
+    {"type":"document","info":{"model":"made/m1","providers":{"made":{"settings":{"apiKey":"key-1"}}}}},
+    {"type":"document","info":{"mcp":{"servers":{"chariox":{"headers":{"Authorization":"Bearer key-2"}}}}}}]"#;
+const PROVIDERS: &str = r#"{"data":[{"id":"made","name":"Made","settings":{"apiKey":"key-3"},
+    "headers":{"x-key":"key-4"},"body":{"key":"key-5"}}]}"#;
+const MODELS: &str = r#"{"data":[{"id":"m1","providerID":"made","settings":{"apiKey":"key-6"},
+    "variants":[{"id":"high","settings":{"reasoningEffort":"high"},"headers":{"x-key":"key-7"}}]}]}"#;
+
+// MP-08 / MP-11: OpenCode's settings hold the token for Chariox's tools and the person's keys.
+#[tokio::test]
+async fn no_answer_carries_a_key_from_opencodes_settings() {
+    let server = WindowServer::start();
+    let run = run_at("run-keys", "room", "agent", "opencode", &server.address);
+    let config = serde_json::json!([{"type": "document", "info": {"model": "made/m1"}}]);
+    for (path, expected) in [
+        ("/api/config", config.clone()),
+        ("/api/config?location=x", config),
+        (
+            "/api/provider",
+            serde_json::json!({"data": [{"id": "made", "name": "Made", "settings": {},
+                "headers": {}, "body": {}}]}),
+        ),
+        (
+            "/api/model",
+            serde_json::json!({"data": [{"id": "m1", "providerID": "made", "settings": {},
+                "variants": [{"id": "high", "settings": {}, "headers": {}}]}]}),
+        ),
+    ] {
+        let answer = ask_opencode_server(&run, request("GET", path, None)).await;
+        let NativeServerResult::Response { status: 200, body } = answer.unwrap() else {
+            panic!("an answer to {path}");
+        };
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body, expected, "{path}");
+    }
 }
 
 #[tokio::test]

@@ -18,7 +18,7 @@ export type NativeServerResult =
 
 export type NativeProviderServerResponse = { readonly NativeProviderServer: { readonly result: NativeServerResult } }
 
-/** The kernel that runs the server puts the operation to it. Its password never leaves that kernel. */
-export function nativeProviderServerRequest(sessionId: string, agentId: string, providerRunId: string, operation: NativeServerOperation) {
-  return { NativeProviderServer: { session_id: sessionId, agent_id: agentId, provider_run_id: providerRunId, operation } }
+/** The kernel that runs the agent puts the operation to the server of the agent's run now. The password never leaves that kernel. */
+export function nativeProviderServerRequest(sessionId: string, agentId: string, operation: NativeServerOperation) {
+  return { NativeProviderServer: { session_id: sessionId, agent_id: agentId, operation } }
 }

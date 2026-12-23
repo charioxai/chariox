@@ -1437,11 +1437,10 @@ pub enum RelayPeerRequest {
         actor: crate::room_terminal::TerminalActor,
         operation: crate::local::RoomTerminalOperation,
     },
-    /// What OpenCode's own window asks of the server of this agent's run. The worker adds the
-    /// server's password.
+    /// What OpenCode's own window asks of the server of this agent. The worker finds the agent's
+    /// run and adds the server's password.
     LeasedNativeProviderServer {
         leased_agent_id: String,
-        provider_run_id: String,
         operation: crate::local::NativeServerOperation,
     },
     RunAgentCommand {

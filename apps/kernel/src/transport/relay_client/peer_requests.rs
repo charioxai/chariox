@@ -1791,10 +1791,9 @@ pub(super) async fn handle_daemon_peer_request_inner(
                 },
                 RelayPeerRequest::LeasedNativeProviderServer {
                     leased_agent_id,
-                    provider_run_id,
                     operation,
                 } => match router
-                    .relay_native_provider_server(&leased_agent_id, &provider_run_id, operation)
+                    .relay_native_provider_server(&leased_agent_id, operation)
                     .await
                 {
                     Ok(result) => RelayPeerResponse::LeasedNativeProviderServer { result },

@@ -185,7 +185,6 @@ async fn a_request_of_opencodes_window_goes_to_the_worker_that_runs_the_agent() 
     let ask = NativeProviderServerRequest {
         session_id: home.session_id.clone(),
         agent_id: home.agent_id.clone(),
-        provider_run_id: format!("leased:{LEASED_AGENT}:{WORKER_RUN}"),
         operation: operation.clone(),
     };
     let answer = NativeServerResult::Response {
@@ -209,7 +208,6 @@ async fn a_request_of_opencodes_window_goes_to_the_worker_that_runs_the_agent() 
         serde_json::to_value(&request).unwrap(),
         serde_json::json!({
             "kind": "leased_native_provider_server", "leased_agent_id": LEASED_AGENT,
-            "provider_run_id": WORKER_RUN,
             "operation": serde_json::to_value(&operation).unwrap(),
         })
     );
@@ -219,7 +217,6 @@ async fn a_request_of_opencodes_window_goes_to_the_worker_that_runs_the_agent() 
     let read = NativeProviderServerRequest {
         session_id: home.session_id.clone(),
         agent_id: home.agent_id.clone(),
-        provider_run_id: format!("leased:{LEASED_AGENT}:{WORKER_RUN}"),
         operation: NativeServerOperation::ReadEvents {
             stream_id: "from-before".into(),
             after: 7,

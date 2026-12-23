@@ -43,8 +43,9 @@ pub(crate) async fn ask_opencode_server(
         NativeServerOperation::Request { method, path, body } => {
             let method = passed_on(&method, &path, run.provider_session_id())?;
             let client = client_of(run)?;
+            let asked = path.clone();
             let (status, answer) = blocking(move || {
-                client.window_request(method, &path, body.as_ref(), REQUEST_LIMIT)
+                client.window_request(method, &asked, body.as_ref(), REQUEST_LIMIT)
             })
             .await?;
             if answer.len() > MAX_BODY_BYTES {
@@ -53,6 +54,11 @@ pub(crate) async fn ask_opencode_server(
 .into(),
                 ));
             }
+            let answer = if status == 200 {
+                without_keys(&path, answer)?
+            } else {
+                answer
+            };
             let body = String::from_utf8(answer)
                 .map_err(|_| refused("OpenCode answered with something other than text".into()))?;
             Ok(NativeServerResult::Response { status, body })
@@ -177,6 +183,50 @@ fn passed_on(
     known.ok_or_else(|| {
         refused("this is not available in OpenCode's own window; use Chariox for it".into())
     })
+}
+
+/// The answer without the keys the server's settings hold: the token for Chariox's tools and the
+/// person's own provider keys. Of the settings the window uses the default model only.
+fn without_keys(path: &str, answer: Vec<u8>) -> Result<Vec<u8>, DaemonError> {
+    let route = path.split('?').next().unwrap_or_default();
+    if !matches!(
+        route,
+        "/api/agent" | "/api/config" | "/api/model" | "/api/provider"
+    ) {
+        return Ok(answer);
+    }
+    let unreadable = |_| refused("OpenCode gave an answer Chariox cannot read".into());
+    let mut answer: serde_json::Value = serde_json::from_slice(&answer).map_err(unreadable)?;
+    if route == "/api/config" {
+        let models: Vec<_> = answer
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["type"] == "document")
+            .filter_map(|entry| entry["info"].get("model"))
+            .map(|model| serde_json::json!({"type": "document", "info": {"model": model}}))
+            .collect();
+        answer = models.into();
+    } else {
+        empty_settings(&mut answer);
+    }
+    serde_json::to_vec(&answer).map_err(unreadable)
+}
+
+fn empty_settings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (name, field) in fields {
+                if matches!(name.as_str(), "settings" | "headers" | "body") {
+                    *field = serde_json::json!({});
+                } else {
+                    empty_settings(field);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(empty_settings),
+        _ => {}
+    }
 }
 
 fn matches_one(patterns: &[&str], route: &str) -> bool {

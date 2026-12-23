@@ -697,11 +697,10 @@ impl CommandRouter {
     pub(crate) async fn relay_native_provider_server(
         &self,
         leased_agent_id: &str,
-        provider_run_id: &str,
         operation: crate::local::NativeServerOperation,
     ) -> Result<crate::local::NativeServerResult, DaemonError> {
         self.runtime_state
-            .relay_native_provider_server(leased_agent_id, provider_run_id, operation)
+            .relay_native_provider_server(leased_agent_id, operation)
             .await
     }
 

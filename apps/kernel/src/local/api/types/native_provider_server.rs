@@ -3,14 +3,14 @@
 
 use super::*;
 
-/// What a provider's own terminal window asks of the server that runs its agent. The kernel that
-/// runs the server adds its password; no message carries it. Only who acts for the agent's owner
+/// What a provider's own terminal window asks of the server that runs its agent now. The kernel
+/// that runs the server finds the agent's run, which a restart replaces, and adds the server's
+/// password; no message carries it. Only who acts for the agent's owner
 /// may send it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeProviderServerRequest {
     pub session_id: String,
     pub agent_id: String,
-    pub provider_run_id: String,
     pub operation: NativeServerOperation,
 }
 

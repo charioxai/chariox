@@ -1,7 +1,4 @@
-import {
-  type PromptAttachmentPart,
-  type RuntimeProviderRun,
-} from "../cli-types.js"
+import type { PromptAttachmentPart } from "../cli-types.js"
 
 export type OpenCodePromptBody = {
   id?: unknown
@@ -57,27 +54,7 @@ export function extractOpenCodeSelection(body: OpenCodeModelBody): NativeProvide
   }
 }
 
-export function shouldApplyNativeSelection(
-  incoming: NativeProviderSelection,
-  lastNativeSelection: NativeProviderSelection | null,
-  run: RuntimeProviderRun,
-) {
-  const incomingModel = incoming.model?.trim() || undefined
-  const incomingVariant = incoming.variant?.trim() || undefined
-  if (!incomingModel && incomingVariant === undefined) {
-    return false
-  }
-  const currentModel = run.model?.trim() || undefined
-  const currentVariant = run.variant?.trim() || undefined
-  if (incomingModel === currentModel && incomingVariant === currentVariant) {
-    return false
-  }
-  if (
-    lastNativeSelection
-    && incomingModel === (lastNativeSelection.model?.trim() || undefined)
-    && incomingVariant === (lastNativeSelection.variant?.trim() || undefined)
-  ) {
-    return false
-  }
-  return true
+export function sameSelection(left: NativeProviderSelection, right: NativeProviderSelection): boolean {
+  const plain = (value: string | null | undefined) => value?.trim() ?? ""
+  return plain(left.model) === plain(right.model) && plain(left.variant) === plain(right.variant)
 }

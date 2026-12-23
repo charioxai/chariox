@@ -15,7 +15,7 @@ import {
   type NativeServerOperation,
   type NativeServerResult,
   submitPromptRequest,
-  updateProviderRunSelectionRequest,
+  updateAgentProfileRequest,
 } from "../ipc-requests.js"
 import {
   preparePromptAttachmentsForSubmit,
@@ -32,20 +32,18 @@ import {
   type NativeProviderSelection,
   type OpenCodeModelBody,
   type OpenCodePromptBody,
-  shouldApplyNativeSelection,
+  sameSelection,
 } from "./opencode-prompt.js"
 import { TypedMessages } from "./opencode-typed-messages.js"
-import { getNativeProviderRun } from "./provider-run-control.js"
 
 type OpenCodeProxyDebug = (label: string, payload: unknown) => void
 
 type OpenCodeProxyState = {
-  providerRunId: string | null
   providerSessionId: string | null
-  providerRunLocal: boolean
   /** The model the person chose in the client; the next prompt takes it. */
   chosenSelection: NativeProviderSelection | null
-  lastNativeSelection: NativeProviderSelection | null
+  /** The model the agent has, as far as the client knows. */
+  agentSelection: NativeProviderSelection
   initialModel: { providerID: string; id: string; variant?: string } | null
   typedMessages: TypedMessages
 }
@@ -69,11 +67,9 @@ export type OpenCodeNativeProxy = {
 
 export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise<OpenCodeNativeProxy> {
   const state: OpenCodeProxyState = {
-    providerRunId: null,
     providerSessionId: null,
-    providerRunLocal: true,
     chosenSelection: null,
-    lastNativeSelection: null,
+    agentSelection: {},
     initialModel: null,
     typedMessages: new TypedMessages(),
   }
@@ -106,10 +102,9 @@ export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise
   return {
     server,
     bindProviderRun(run) {
-      state.providerRunId = run.id
       state.initialModel = openCodeModel(run)
       state.providerSessionId = run.provider_session_id ?? null
-      state.providerRunLocal = run.session_id === options.sessionId
+      state.agentSelection = { model: run.model, ...(run.variant ? { variant: run.variant } : {}) }
     },
   }
 }
@@ -206,7 +201,7 @@ async function submitNativePrompt(
   options: OpenCodeProxyOptions,
   state: OpenCodeProxyState,
 ): Promise<void> {
-  if (!state.providerRunId) {
+  if (!state.providerSessionId) {
     sendJson(response, 503, { message: "OpenCode is not ready yet." })
     return
   }
@@ -217,19 +212,18 @@ async function submitNativePrompt(
   })
   options.debug("prompt", { characters: text.length, attachments: attachments.length })
   const selection = state.chosenSelection
-  const run = selection && state.providerRunLocal
-    ? await getNativeProviderRun(options.client, state.providerRunId)
-    : null
-  if (selection && run && shouldApplyNativeSelection(selection, state.lastNativeSelection, run)) {
-    const updated = await updateProviderRunSelection(
-      options.client,
-      options.sessionId,
-      state.providerRunId,
-      selection,
-    )
-    options.debug("selection_applied", { model: updated.model, variant: updated.variant })
+  if (selection && !sameSelection(selection, state.agentSelection)) {
+    // The agent keeps it, on another machine and after a restart as well.
+    await options.client.send<Record<string, unknown>>(updateAgentProfileRequest({
+      sessionId: options.sessionId,
+      agentId: options.agentId,
+      model: selection.model ?? null,
+      effort: selection.variant ?? null,
+      clearEffort: !selection.variant,
+    }))
+    options.debug("selection_applied", selection)
+    state.agentSelection = selection
   }
-  if (selection) state.lastNativeSelection = selection
   // Before the kernel answers: its message can arrive earlier than the answer.
   if (typeof body.id === "string") state.typedMessages.add(body.id, text)
   try {
@@ -255,13 +249,11 @@ async function submitNativePrompt(
 /** Everything the kernel does not decide itself. The kernel that runs the server asks it and adds its password. */
 async function askServer<K extends NativeServerResult["result"]>(
   options: OpenCodeProxyOptions,
-  state: OpenCodeProxyState,
   operation: NativeServerOperation,
   expected: K,
 ): Promise<Extract<NativeServerResult, { result: K }>> {
-  if (!state.providerRunId) throw new Error("OpenCode is not ready yet.")
   const response = await options.client.send<Record<string, unknown>>(
-    nativeProviderServerRequest(options.sessionId, options.agentId, state.providerRunId, operation),
+    nativeProviderServerRequest(options.sessionId, options.agentId, operation),
   )
   const { result } = expectVariant<NativeProviderServerResponse["NativeProviderServer"]>(response, "NativeProviderServer")
   if (result.result !== expected) throw new Error(`unexpected answer: expected ${expected}`)
@@ -277,7 +269,7 @@ async function proxyToOpenCode(
   sessionModel: OpenCodeProxyState["initialModel"],
 ): Promise<void> {
   const sent = await readRequestBuffer(request)
-  const answer = await askServer(options, state, {
+  const answer = await askServer(options, {
     operation: "request",
     method: request.method ?? "GET",
     path,
@@ -299,11 +291,11 @@ async function proxyToOpenCode(
 const EVENT_WAIT_MS = 4_000
 
 async function streamOpenCodeEvents(response: ServerResponse, options: OpenCodeProxyOptions, state: OpenCodeProxyState): Promise<void> {
-  const { stream_id } = await askServer(options, state, { operation: "open_events" }, "events_opened")
+  const { stream_id } = await askServer(options, { operation: "open_events" }, "events_opened")
   let closed = false
   const close = () => {
     closed = true
-    askServer(options, state, { operation: "close_events", stream_id }, "events_closed").catch(() => {})
+    askServer(options, { operation: "close_events", stream_id }, "events_closed").catch(() => {})
   }
   if (response.destroyed) return close()
   response.once("close", close)
@@ -312,7 +304,7 @@ async function streamOpenCodeEvents(response: ServerResponse, options: OpenCodeP
   // When the events end, for whatever reason, the client connects again by itself and reads the conversation anew.
   try {
     for (let after = 0; !closed;) {
-      const read = await askServer(options, state, { operation: "read_events", stream_id, after, wait_ms: EVENT_WAIT_MS }, "events")
+      const read = await askServer(options, { operation: "read_events", stream_id, after, wait_ms: EVENT_WAIT_MS }, "events")
       if (closed) return
       after = read.next
       for (const event of read.events) {
@@ -321,7 +313,12 @@ async function streamOpenCodeEvents(response: ServerResponse, options: OpenCodeP
         response.write(`${redactHiddenInstructions(event)}\n\n`)
       }
       if (read.ended) return
-      if (response.writableNeedDrain) await Promise.race([once(response, "drain"), once(response, "close")])
+      if (response.writableNeedDrain) {
+        const waiting = new AbortController()
+        const { signal } = waiting
+        // The one that did not happen goes too.
+        await Promise.race([once(response, "drain", { signal }), once(response, "close", { signal })]).finally(() => waiting.abort())
+      }
     }
   } catch (error) {
     options.debug("events_failed", { error: formatError(error) })
@@ -349,25 +346,6 @@ function sendJson(response: ServerResponse, status: number, body: unknown): void
 function sendEmpty(response: ServerResponse): void {
   response.writeHead(204)
   response.end()
-}
-
-async function updateProviderRunSelection(
-  client: LocalIpcClient,
-  sessionId: string,
-  providerRunId: string,
-  selection: NativeProviderSelection,
-): Promise<RuntimeProviderRun> {
-  const response = await client.send<Record<string, unknown>>(
-    updateProviderRunSelectionRequest(sessionId, providerRunId, {
-      model: selection.model ?? null,
-      variant: selection.variant ?? null,
-      clearVariant: selection.variant === "",
-    }),
-  )
-  return expectVariant<{ provider_run: RuntimeProviderRun }>(
-    response,
-    "ProviderRunSelectionUpdated",
-  ).provider_run
 }
 
 async function readRequestJson<T>(request: IncomingMessage): Promise<T> {

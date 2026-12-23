@@ -9,7 +9,7 @@ use crate::agent::RemoteAgentBinding;
 use crate::local::{
     LocalDaemonResponse, NativeProviderServerRequest, NativeServerOperation, NativeServerResult,
 };
-use crate::provider::{ask_opencode_server, worker_provider_run_id_from_projected_leased_id};
+use crate::provider::{ask_opencode_server, RuntimeProviderRun};
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
 
 impl KernelRuntimeState {
@@ -22,7 +22,6 @@ impl KernelRuntimeState {
         let NativeProviderServerRequest {
             session_id,
             agent_id,
-            provider_run_id,
             operation,
         } = request;
         let agent = self
@@ -36,18 +35,15 @@ impl KernelRuntimeState {
         }
         let result = match agent.remote_execution() {
             Some(binding) => {
-                self.forward_native_provider_server(binding, &provider_run_id, operation)
+                self.forward_native_provider_server(binding, operation)
                     .await?
             }
             None => {
-                let run = self.owned.provider_store.get_run(&provider_run_id)?;
-                if run.session_id() != session_id || run.agent_instance_id() != Some(&*agent_id) {
-                    return Err(DaemonError::ProviderRunNotInSession {
-                        session_id,
-                        provider_run_id,
-                    });
-                }
-                ask_opencode_server(&run, operation).await?
+                let run = self
+                    .owned
+                    .provider_store
+                    .get_run_for_agent(&session_id, &agent_id);
+                ask_opencode_server(&running(run)?, operation).await?
             }
         };
         Ok(LocalDaemonResponse::NativeProviderServer { result })
@@ -56,7 +52,6 @@ impl KernelRuntimeState {
     async fn forward_native_provider_server(
         &self,
         binding: &RemoteAgentBinding,
-        provider_run_id: &str,
         operation: NativeServerOperation,
     ) -> Result<NativeServerResult, DaemonError> {
         if !binding.relay_peer_protocol_compatible() {
@@ -67,11 +62,6 @@ impl KernelRuntimeState {
         let wait_ms = operation.wait_ms();
         let request = RelayPeerRequest::LeasedNativeProviderServer {
             leased_agent_id: binding.leased_agent_id.clone(),
-            provider_run_id: worker_provider_run_id_from_projected_leased_id(
-                &binding.leased_agent_id,
-                provider_run_id,
-            )
-            .unwrap_or_else(|| provider_run_id.to_string()),
             operation,
         };
         match self
@@ -85,23 +75,29 @@ impl KernelRuntimeState {
         }
     }
 
-    /// The same from the home kernel that holds the lease: the run is one of this worker.
+    /// The same from the home kernel that holds the lease.
     pub(crate) async fn relay_native_provider_server(
         &self,
         leased_agent_id: &str,
-        provider_run_id: &str,
         operation: NativeServerOperation,
     ) -> Result<NativeServerResult, DaemonError> {
-        let (agent_id, run_id) = (leased_agent_id.to_string(), provider_run_id.to_string());
+        let agent_id = leased_agent_id.to_string();
         let run = self
             .with_app_side_effect(move |app| {
                 let mut runtime = crate::app::RemoteLeaseRuntime::new(app);
                 runtime.consume_leased_agent_authorization(&agent_id)?;
-                runtime.leased_provider_run(&agent_id, &run_id)
+                runtime.leased_agent_run(&agent_id)
             })
             .await?;
-        ask_opencode_server(&run, operation).await
+        ask_opencode_server(&running(run)?, operation).await
     }
+}
+
+/// A restart ends the run of an idle agent, and its next message starts another one.
+fn running(run: Option<RuntimeProviderRun>) -> Result<RuntimeProviderRun, DaemonError> {
+    run.ok_or_else(|| {
+        unavailable("OpenCode is not running for this agent; it starts with the next message")
+    })
 }
 
 fn unavailable(message: &str) -> DaemonError {

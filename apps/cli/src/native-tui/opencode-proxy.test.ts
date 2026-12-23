@@ -32,12 +32,14 @@ test("MP-08 MP-10 MP-11 the client starts with the agent's model, and a later ch
     assert.equal(data.sessionID, "ses_1")
     assert.equal(data.payload.text, "read public docs")
   }
-  const changes = () => h.requests.filter((request) => request.UpdateProviderRunSelection).length
+  const changes = () => h.requests.filter((request) => request.UpdateAgentProfile).length
   await send("gpt-6.1-sol")
   assert.equal(changes(), 0)
   await send("another-model")
   await send("another-model")
   assert.equal(changes(), 1)
+  const { UpdateAgentProfile: change } = h.requests.find((request) => request.UpdateAgentProfile)
+  assert.deepEqual([change.session_id, change.agent_id, change.model, change.clear_effort], ["session", "agent", "openai/another-model", true])
   assert.equal(h.requests.filter((request) => request.SubmitPrompt).length, 3)
   assert.deepEqual(h.upstream, [`GET ${own}`], "prompts and model choices reach OpenCode through the kernel")
 })
@@ -149,7 +151,7 @@ test("events that cannot be read end the client's stream, so that it connects ag
   assert.equal(await response.text(), 'data: {"type":"one"}\n\ndata: {"type":"two"}\n\n')
 })
 
-test("a kernel that restarts while the window reads ends the stream, and the window's next one works", async (t) => {
+test("a restart ends the run of an idle agent, and the window goes on with the next one", async (t) => {
   const h = await harness(t)
   h.silence()
   const reading = await h.call("GET", "/api/event")
@@ -157,8 +159,34 @@ test("a kernel that restarts while the window reads ends the stream, and the win
   h.restart()
   assert.equal(await reading.text(), "")
   h.silence(false)
+  const refused = await h.call("GET", "/api/event")
+  assert.equal(refused.status, 502)
+  assert.match(refused.statusText, /starts with the next message/)
+  // Choosing a model and writing need no run; the message starts one, with another number.
+  assert.equal((await h.call("POST", `${own}/model`, { model: { providerID: "openai", id: "another-model" } })).status, 204)
+  assert.equal((await h.call("POST", `${own}/prompt`, { id: "msg_1", text: "hello again" })).status, 200)
+  assert.deepEqual(h.requests.flatMap((request) => Object.keys(request)), ["UpdateAgentProfile", "SubmitPrompt"])
+  assert.equal(h.run(), "run-2")
   h.events.push({ type: "after the restart" })
   assert.equal(await (await h.call("GET", "/api/event")).text(), 'data: {"type":"after the restart"}\n\n')
+  assert.equal((await h.call("GET", own)).status, 200)
+})
+
+test("a slow client leaves no listeners behind while the events wait for it", async (t) => {
+  const h = await harness(t)
+  const warnings: Error[] = []
+  const warned = (warning: Error) => warnings.push(warning)
+  process.on("warning", warned)
+  t.after(() => process.off("warning", warned))
+  const large = "x".repeat(4 * 1024 * 1024)
+  for (let count = 0; count < 24; count += 1) h.events.push({ type: "large", large })
+  const response = await h.call("GET", "/api/event")
+  const reader = response.body!.getReader()
+  let bytes = 0
+  for (let part = await reader.read(); !part.done; part = await reader.read()) bytes += part.value.length
+  assert(bytes > 24 * large.length)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(warnings.map(({ name }) => name), [])
 })
 
 async function harness(t: TestContext) {
@@ -166,8 +194,10 @@ async function harness(t: TestContext) {
   let refused = false
   const upstream: string[] = []
   const hidden = `visible ${hiddenInstructionsStart}secret words${hiddenInstructionsEnd}`
-  let run = {
-    id: "run", session_id: "session", agent_instance_id: "agent", provider: "opencode",
+  /** The agent's run in the kernel; a restart ends it, the next message starts another one. */
+  let kernelRun: string | null = "run-1"
+  const run = {
+    id: "run-1", session_id: "session", agent_instance_id: "agent", provider: "opencode",
     state: "Running", model: "openai/gpt-6.1-sol", provider_session_id: "ses_1",
   } as RuntimeProviderRun
   const requests: any[] = []
@@ -177,7 +207,8 @@ async function harness(t: TestContext) {
   /** The kernel with OpenCode's server behind it. */
   const server = async (request: any) => {
     const { operation, ...of } = request
-    assert.deepEqual(of, { session_id: "session", agent_id: "agent", provider_run_id: "run" })
+    assert.deepEqual(of, { session_id: "session", agent_id: "agent" }, "no request names a run, which a restart replaces")
+    if (!kernelRun) throw new Error("OpenCode is not running for this agent; it starts with the next message")
     if (operation.operation === "request") {
       upstream.push(`${operation.method} ${operation.path}${operation.body === undefined ? "" : ` ${JSON.stringify(operation.body)}`}`)
       if (operation.path.endsWith("/view")) return { result: "response", status: 204, body: "" }
@@ -211,12 +242,9 @@ async function harness(t: TestContext) {
         return { NativeProviderServer: { result: await server(request.NativeProviderServer) } }
       }
       requests.push(request)
-      if (request.GetProviderRun) return { ProviderRun: { provider_run: run } }
-      if (request.UpdateProviderRunSelection) {
-        run = { ...run, model: request.UpdateProviderRunSelection.model }
-        return { ProviderRunSelectionUpdated: { provider_run: run } }
-      }
+      if (request.UpdateAgentProfile) return { AgentProfileUpdated: {} }
       if (refused) throw new Error("refused")
+      if (request.SubmitPrompt) kernelRun ??= "run-2"
       return { PromptSubmitted: {} }
     } } as unknown as LocalIpcClient,
   })
@@ -227,7 +255,8 @@ async function harness(t: TestContext) {
     requests, upstream, url, events,
     refuse: (value: boolean) => { refused = value },
     silence: (value = true) => { silent = value },
-    restart: () => { restarted = true; wake?.() },
+    restart: () => { restarted = true; kernelRun = null; wake?.() },
+    run: () => kernelRun,
     reading: () => wake !== null,
     call: (method: string, path: string, body?: unknown, signal?: AbortSignal) => fetch(url(path), {
       method,

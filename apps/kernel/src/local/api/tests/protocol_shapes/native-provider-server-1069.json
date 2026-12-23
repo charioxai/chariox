@@ -6,7 +6,6 @@
       "NativeProviderServer": {
         "session_id": "room-1",
         "agent_id": "agent-1",
-        "provider_run_id": "run-1",
         "operation": {
           "operation": "request",
           "method": "POST",
@@ -21,7 +20,6 @@
       "NativeProviderServer": {
         "session_id": "room-1",
         "agent_id": "agent-1",
-        "provider_run_id": "run-1",
         "operation": {
           "operation": "request",
           "method": "GET",
@@ -33,7 +31,6 @@
       "NativeProviderServer": {
         "session_id": "room-1",
         "agent_id": "agent-1",
-        "provider_run_id": "run-1",
         "operation": {
           "operation": "open_events"
         }
@@ -43,7 +40,6 @@
       "NativeProviderServer": {
         "session_id": "room-1",
         "agent_id": "agent-1",
-        "provider_run_id": "run-1",
         "operation": {
           "operation": "read_events",
           "stream_id": "stream-1",
@@ -56,7 +52,6 @@
       "NativeProviderServer": {
         "session_id": "room-1",
         "agent_id": "agent-1",
-        "provider_run_id": "run-1",
         "operation": {
           "operation": "close_events",
           "stream_id": "stream-1"
@@ -107,7 +102,6 @@
     "request": {
       "kind": "leased_native_provider_server",
       "leased_agent_id": "leased-1",
-      "provider_run_id": "run-1",
       "operation": {
         "operation": "request",
         "method": "POST",
@@ -120,7 +114,6 @@
     "request_without_body": {
       "kind": "leased_native_provider_server",
       "leased_agent_id": "leased-1",
-      "provider_run_id": "run-1",
       "operation": {
         "operation": "request",
         "method": "GET",
@@ -130,7 +123,6 @@
     "open_events": {
       "kind": "leased_native_provider_server",
       "leased_agent_id": "leased-1",
-      "provider_run_id": "run-1",
       "operation": {
         "operation": "open_events"
       }
@@ -138,7 +130,6 @@
     "read_events": {
       "kind": "leased_native_provider_server",
       "leased_agent_id": "leased-1",
-      "provider_run_id": "run-1",
       "operation": {
         "operation": "read_events",
         "stream_id": "stream-1",
@@ -149,7 +140,6 @@
     "close_events": {
       "kind": "leased_native_provider_server",
       "leased_agent_id": "leased-1",
-      "provider_run_id": "run-1",
       "operation": {
         "operation": "close_events",
         "stream_id": "stream-1"
