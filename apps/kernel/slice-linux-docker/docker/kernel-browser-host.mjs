@@ -2041,14 +2041,14 @@ export class KernelBrowserHost {
         continue;
       }
       if (now - unwatchedSince < this.unwatchedMediaPauseMs || this.mediaPausedTargets.has(tab.target_id) || this.frozenTargets.has(tab.target_id)) continue;
-      // Already confirmed playing background music and still audible: avoid waking JS every 5 s until audio stops or tab is muted.
-      if (this.audioPlayingTargets.has(tab.target_id) && tab.audible && !tab.muted) continue;
       try {
         const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
         if (this.running || this.isTabActiveOrProtected(tab)) continue;
         const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sessionId);
         const { pausedCount, pausedAudibleCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
-        const keepsAudio = !tab.muted && (audioPlaying > 0 || (pausedAudibleCount === 0 && Boolean(tab.audible)));
+        // Keep a tab that already had confirmed background audio unfrozen even when a later <video> (e.g. ad) is paused;
+        // once Chrome reports audible=false or muted=true, protection drops and idle freeze proceeds normally.
+        const keepsAudio = !tab.muted && (audioPlaying > 0 || (Boolean(tab.audible) && (pausedAudibleCount === 0 || this.audioPlayingTargets.has(tab.target_id))));
         if (keepsAudio) {
           this.audioPlayingTargets.add(tab.target_id);
         } else {

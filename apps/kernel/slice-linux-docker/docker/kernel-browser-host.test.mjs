@@ -6704,6 +6704,45 @@ test("Row 1566: background music tab behind another active tab stays unfrozen wh
   assert.equal(host.frozenTargets.has(fgEntry.target_id), false, "watched foreground tab stays active");
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 40 }));
 
+test("Row 1566: music tab keeps audio playing while pausing a delayed <video> started later", () => using(async ({ host, connection }) => {
+  const musicTab = await host.request({ op: "open", url: "https://music.example/playlist" });
+  const musicEntry = host.tabs.get(musicTab.tab_id);
+  musicEntry.audible = true;
+  host.activeTarget = musicEntry.target_id;
+
+  let delayedVideoPlaying = false;
+  let delayedVideoPaused = 0;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video")) {
+      if (sessionId === `session-${musicEntry.target_id}`) {
+        if (delayedVideoPlaying) {
+          delayedVideoPlaying = false;
+          delayedVideoPaused += 1;
+          return { result: { value: { paused: 1, pausedAudible: 1, audioPlaying: 1 } } };
+        }
+        return { result: { value: { paused: 0, pausedAudible: 0, audioPlaying: 1 } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // First pass detects background music and protects the tab from freezing.
+  host.noteTabUnwatched(musicTab.tab_id);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  await host.pauseUnwatchedMedia();
+  assert.equal(host.audioPlayingTargets.has(musicEntry.target_id), true, "music tab recorded as playing background audio");
+  assert.equal(host.frozenTargets.has(musicEntry.target_id), false, "music tab stays unfrozen");
+
+  // Later on the same unwatched tab, a delayed <video> (e.g. ad) starts playing alongside the music.
+  delayedVideoPlaying = true;
+  await host.pauseUnwatchedMedia();
+  assert.equal(delayedVideoPaused, 1, "delayed <video> on music tab must still be paused");
+  assert.equal(delayedVideoPlaying, false);
+  assert.equal(host.frozenTargets.has(musicEntry.target_id), false, "music tab stays unfrozen while audio keeps playing");
+  assert.equal(musicEntry.audible, true, "music tab stays audible");
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 15, backgroundFreezeMs: 40 }));
+
 test("Row 1484: stale audio subscription is reaped on idle tick so active tab can freeze", () => using(async ({ host, sent }) => {
   const shown = await host.request({ op: "open", url: "https://example.com/audio" });
   const targetId = host.tabs.get(shown.tab_id).target_id;
