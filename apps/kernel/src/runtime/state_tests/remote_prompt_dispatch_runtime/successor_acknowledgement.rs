@@ -1,9 +1,11 @@
-//! Review P2s (#1850, #1869 r9): a successor started right after a leased turn's ending is
-//! acknowledged like any other dispatch, its delivery and the agent state it leaves in one
+//! A successor started right after a leased turn's ending is dispatched like any other queued
+//! prompt: the turn it starts is followed, a refusal ends it, a lost answer is asked for again.
+//! Review P2s (#1850, #1869 r9): it is acknowledged like any other dispatch, its delivery and the agent state it leaves in one
 //! commit under the ending's ownership locks. An owner update or the successor's own failure
 //! lands wholly before or wholly after it, alike in memory and after a restart.
 use super::lost_worker_run::{
-    delivered_fixture, lose_the_accepted_turn, lose_the_accepted_turn_answering_after,
+    delivered_fixture, lose_the_accepted_turn, lose_the_accepted_turn_answering_after, submitted,
+    submitted_home_prompt,
 };
 use super::*;
 use std::time::Duration;
@@ -96,15 +98,15 @@ fn bound_run(agent: &crate::agent::AgentInstance) -> Option<&str> {
         .and_then(|binding| binding.active_worker_provider_run_id.as_deref())
 }
 
-// The reviewer's interleaving on #1850: the owner hides the agent right after the inline
+// The reviewer's interleaving on #1850: the owner hides the agent right after the
 // acknowledgement wrote the successor's delivery with Idle, before memory left Error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_owner_hide_right_after_an_inline_acknowledgement_keeps_its_successor_out_of_error() {
+async fn an_owner_hide_right_after_a_successor_acknowledgement_keeps_its_successor_out_of_error() {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("fake relay listener should bind");
     let relay_url = format!("ws://{}", listener.local_addr().unwrap());
-    let fixture = delivered_fixture(&relay_url, "inline-ack-hide-after", LOST_RUN).await;
+    let fixture = delivered_fixture(&relay_url, "successor-ack-hide-after", LOST_RUN).await;
     let (request, owner) = hide_request(&fixture);
     let runtime = fixture.runtime.clone();
     let hide_slot = Arc::new(std::sync::Mutex::new(None::<HideThread>));
@@ -151,14 +153,14 @@ async fn an_owner_hide_right_after_an_inline_acknowledgement_keeps_its_successor
 }
 
 // #1850: an owner hide changed the agent while the lost turn's Error still held, and writes
-// the agent durably only after the inline acknowledgement would have.
+// the agent durably only after the acknowledgement would have.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_owner_hide_begun_before_an_inline_acknowledgement_never_writes_back_its_old_error() {
+async fn an_owner_hide_begun_before_a_successor_acknowledgement_never_writes_back_its_old_error() {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("fake relay listener should bind");
     let relay_url = format!("ws://{}", listener.local_addr().unwrap());
-    let fixture = delivered_fixture(&relay_url, "inline-ack-hide-before", LOST_RUN).await;
+    let fixture = delivered_fixture(&relay_url, "successor-ack-hide-before", LOST_RUN).await;
     let (request, owner) = hide_request(&fixture);
     let runtime = fixture.runtime.clone();
     let submitted = Arc::new(tokio::sync::Notify::new());
@@ -215,14 +217,14 @@ async fn an_owner_hide_begun_before_an_inline_acknowledgement_never_writes_back_
 }
 
 // The reviewer's interleaving on #1869: the successor's own failed ending commits right
-// after its inline acknowledgement wrote the delivery with Idle.
+// after its acknowledgement wrote the delivery with Idle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_successor_failing_during_its_inline_acknowledgement_keeps_its_own_error() {
+async fn a_successor_failing_during_its_acknowledgement_keeps_its_own_error() {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("fake relay listener should bind");
     let relay_url = format!("ws://{}", listener.local_addr().unwrap());
-    let fixture = delivered_fixture(&relay_url, "inline-ack-fails", LOST_RUN).await;
+    let fixture = delivered_fixture(&relay_url, "successor-ack-fails", LOST_RUN).await;
     let mut binding = fixture
         .runtime
         .owned
@@ -359,23 +361,296 @@ fn journaled_active_prompt(
         .and_then(|state| state.active_prompt)
 }
 
-// Review P1 (#1850/#1869 r9): the worker accepted the successor, but the acknowledgement's
-// write fails. Nothing of it may hold anywhere (owner, session, journal, binding), and once
-// the write succeeds again the same accepted run is acknowledged without a restart or a
-// second submission.
+/// The worker of `fixture` behind its relay, answering one request at a time.
+struct FakeWorker {
+    listener: TcpListener,
+    id: String,
+    machine_id: String,
+    public_key: String,
+    private_key: String,
+    home_public_key: String,
+    leased_agent_id: String,
+    execution_lease_id: String,
+    successor_prompt_id: String,
+}
+
+impl FakeWorker {
+    fn new(listener: TcpListener, fixture: &ReceiptReconciliationFixture) -> Self {
+        let agent = fixture
+            .runtime
+            .owned
+            .agent_store
+            .get_agent(&fixture.agent_id)
+            .unwrap();
+        let binding = agent.remote_execution().expect("agent is leased");
+        Self {
+            listener,
+            id: fixture.worker_id.clone(),
+            machine_id: fixture.worker_machine_id.clone(),
+            public_key: fixture.worker_public_key.clone(),
+            private_key: fixture.worker_private_key.clone(),
+            home_public_key: fixture.home_public_key.clone(),
+            leased_agent_id: fixture.leased_agent_id.clone(),
+            execution_lease_id: binding.execution_lease_id.clone(),
+            successor_prompt_id: fixture.successor_prompt_id.clone(),
+        }
+    }
+
+    async fn next(&self) -> FakeRelayPeerRequest {
+        receive_fake_worker_peer_request(
+            &self.listener,
+            &self.id,
+            &self.machine_id,
+            &self.public_key,
+            &self.private_key,
+            None,
+        )
+        .await
+    }
+
+    async fn answer(&self, request: FakeRelayPeerRequest, response: RelayPeerResponse) {
+        send_fake_worker_peer_response(
+            request,
+            &self.id,
+            &self.private_key,
+            &self.home_public_key,
+            response,
+        )
+        .await;
+    }
+
+    async fn refuse(&self, request: FakeRelayPeerRequest, code: &str) {
+        send_fake_worker_peer_error(request, &self.id, code, "refused by the fake worker").await;
+    }
+
+    /// The restarted worker no longer knows the accepted turn; returns home's next request,
+    /// its queued successor.
+    async fn lose_the_accepted_turn(&self) -> FakeRelayPeerRequest {
+        let drain = self.next().await;
+        assert!(matches!(
+            &drain.request,
+            RelayPeerRequest::DrainLeasedRuntimeProjection { provider_run_id, .. }
+                if provider_run_id == LOST_RUN
+        ));
+        self.refuse(drain, "leased_agent_not_found").await;
+        let successor = self.next().await;
+        assert_eq!(
+            submitted_home_prompt(&successor.request).map(|(_, prompt)| prompt),
+            Some(self.successor_prompt_id.as_str()),
+        );
+        successor
+    }
+
+    async fn accept_successor(&self, request: FakeRelayPeerRequest) {
+        let accepted = submitted(
+            &self.successor_prompt_id,
+            &self.leased_agent_id,
+            SUCCESSOR_RUN,
+        );
+        self.answer(request, accepted).await;
+    }
+
+    async fn answer_successor_receipt(&self, request: FakeRelayPeerRequest) {
+        assert!(is_successor_receipt_query(
+            &request.request,
+            &self.successor_prompt_id
+        ));
+        let receipt = RelayPeerResponse::LeasedPromptReceiptQueried {
+            receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
+                home_prompt_id: self.successor_prompt_id.clone(),
+                worker_provider_run_id: SUCCESSOR_RUN.to_string(),
+                phase: crate::transport::relay_peer::LeasedPromptReceiptPhase::Active,
+                target_home_prompt_id: None,
+                execution_lease_id: Some(self.execution_lease_id.clone()),
+            }),
+        };
+        self.answer(request, receipt).await;
+    }
+}
+
+fn is_successor_receipt_query(request: &RelayPeerRequest, prompt_id: &str) -> bool {
+    matches!(
+        request,
+        RelayPeerRequest::ReconcileLeasedPromptReceipt { home_prompt_id, .. }
+            if home_prompt_id == prompt_id
+    )
+}
+
+fn is_successor_drain(request: &RelayPeerRequest) -> bool {
+    matches!(
+        request,
+        RelayPeerRequest::DrainLeasedRuntimeProjection { provider_run_id, .. }
+            if provider_run_id == SUCCESSOR_RUN
+    )
+}
+
+/// Loses the fixture's accepted turn while `worker` plays its part, and returns what it saw.
+async fn lose_the_turn_while<T: Send + 'static>(
+    fixture: &ReceiptReconciliationFixture,
+    worker: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    let worker = tokio::spawn(worker);
+    let _ = fixture
+        .runtime
+        .drain_remote_prompt_projection_once(&fixture.session_id, &fixture.agent_id)
+        .await;
+    tokio::time::timeout(Duration::from_secs(30), worker)
+        .await
+        .expect("the fake worker should finish its part")
+        .expect("fake worker assertions should hold")
+}
+
+// Row 1771: the worker restarts and loses an accepted turn; the next message runs there and
+// ends, but nobody asks for its result, so the agent shows running for ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_inline_acknowledgement_whose_write_fails_binds_its_accepted_run_on_retry() {
+async fn the_successor_of_a_lost_turn_is_followed_until_it_ends() {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("fake relay listener should bind");
     let relay_url = format!("ws://{}", listener.local_addr().unwrap());
-    let fixture = delivered_fixture(&relay_url, "inline-ack-write-fails", LOST_RUN).await;
+    let fixture = delivered_fixture(&relay_url, "successor-followed", LOST_RUN).await;
+    let worker = FakeWorker::new(listener, &fixture);
+    let followed = lose_the_turn_while(&fixture, async move {
+        let successor = worker.lose_the_accepted_turn().await;
+        worker.accept_successor(successor).await;
+        worker.next().await.request
+    })
+    .await;
+    assert!(
+        is_successor_drain(&followed),
+        "home follows the turn it started: {followed:?}"
+    );
+}
+
+// Row 1771: a successor the worker refuses stayed active for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_successor_of_a_lost_turn_ends_with_its_reason() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake relay listener should bind");
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let fixture = delivered_fixture(&relay_url, "successor-refused", LOST_RUN).await;
+    let worker = FakeWorker::new(listener, &fixture);
+    lose_the_turn_while(&fixture, async move {
+        let successor = worker.lose_the_accepted_turn().await;
+        worker
+            .refuse(
+                successor,
+                crate::transport::relay_peer::REMOTE_PROVIDER_ACCOUNT_UNUSABLE_CODE,
+            )
+            .await;
+    })
+    .await;
+
+    let owned = &fixture.runtime.owned;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let active = owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &fixture.agent_id);
+        let told = owned
+            .operational_history_store
+            .load_session_history_entries(&fixture.session_id, Some(&fixture.agent_id))
+            .unwrap()
+            .iter()
+            .any(|entry| {
+                entry.text.contains(
+                    "The selected provider account is unavailable for use on worker kernel",
+                )
+            });
+        if active.is_none() && told {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the refused successor ends and says why; active={:?} told={told}",
+            active.map(|prompt| prompt.id().to_string())
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// Row 1771: the connection breaks after the successor was sent. Home asks the worker again
+// until it knows, and never sends it a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_successor_whose_answer_was_lost_is_asked_for_until_the_worker_answers() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake relay listener should bind");
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let fixture = delivered_fixture(&relay_url, "successor-answer-lost", LOST_RUN).await;
+    let worker = FakeWorker::new(listener, &fixture);
+    let successor = fixture.successor_prompt_id.clone();
+    let followed = lose_the_turn_while(&fixture, async move {
+        drop(worker.lose_the_accepted_turn().await);
+        let asked = worker.next().await;
+        assert!(is_successor_receipt_query(&asked.request, &successor));
+        drop(asked);
+        let asked_again = worker.next().await;
+        worker.answer_successor_receipt(asked_again).await;
+        worker.next().await.request
+    })
+    .await;
+    assert!(is_successor_drain(&followed), "{followed:?}");
+    wait_for_successor_delivered(&fixture).await;
+}
+
+// Row 923: a Room deleted while a prompt's delivery is uncertain ends the questions about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_room_ends_the_questions_about_its_uncertain_prompt() {
+    let fixture = make_receipt_reconciliation_fixture("ws://127.0.0.1:9", "deleted-room").await;
+    let owned = &fixture.runtime.owned;
+    owned
+        .session_store
+        .delete_session(&fixture.session_id)
+        .expect("the Room is deleted");
+    fixture
+        .runtime
+        .spawn_remote_prompt_receipt_reconciliation(fixture.dispatch.clone());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !owned.remote_prompt_recoveries.lock().unwrap().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing is left to ask about in a deleted Room"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// Review P1 (#1850/#1869 r9): the worker accepted the successor, but the acknowledgement's
+// write fails. Nothing of it may hold anywhere (owner, session, journal, binding), and once
+// the write succeeds again the same accepted run is acknowledged from the worker's receipt,
+// without a restart or a second submission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_successor_acknowledgement_whose_write_fails_binds_its_accepted_run_on_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake relay listener should bind");
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let fixture = delivered_fixture(&relay_url, "successor-ack-write-fails", LOST_RUN).await;
     let fault = fail_successor_run_binding(&fixture);
 
-    let _ = lose_the_accepted_turn_answering_after(listener, &fixture, LOST_RUN, None).await;
+    let worker = FakeWorker::new(listener, &fixture);
+    let receipts = lose_the_turn_while(&fixture, async move {
+        let successor = worker.lose_the_accepted_turn().await;
+        worker.accept_successor(successor).await;
+        tokio::spawn(async move {
+            loop {
+                let request = worker.next().await;
+                if is_successor_drain(&request.request) {
+                    return;
+                }
+                worker.answer_successor_receipt(request).await;
+            }
+        })
+    })
+    .await;
 
-    // The lost turn's ending and its successor's acknowledgement run after the drain returns;
-    // through a whole window of failing writes nothing of the acknowledgement may hold.
+    // Through a whole window of failing writes nothing of the acknowledgement may hold.
     let owned = &fixture.runtime.owned;
     let successor = fixture.successor_prompt_id.as_str();
     let window = tokio::time::Instant::now() + 2 * RACE_WINDOW;
@@ -416,6 +691,10 @@ async fn an_inline_acknowledgement_whose_write_fails_binds_its_accepted_run_on_r
         .execute_batch("DROP TRIGGER fail_successor_run_binding;")
         .expect("fault trigger should drop");
     wait_for_successor_delivered(&fixture).await;
+    tokio::time::timeout(Duration::from_secs(10), receipts)
+        .await
+        .expect("home follows the acknowledged run")
+        .expect("home only asks for the receipt it needs");
     let live = owned.agent_store.get_agent(&fixture.agent_id).unwrap();
     assert_eq!(
         bound_run(&live),
