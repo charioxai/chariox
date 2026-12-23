@@ -551,6 +551,7 @@ async function handleShutter() {
   } finally {
     if (countdownInterval != null) window.clearInterval(countdownInterval);
     el('countdown-overlay').classList.add('hidden');
+    el('rec-badge').classList.toggle('hidden', !state.cameraState?.active?.recording);
     state.capturing = false;
     el('btn-shutter').disabled = false;
     previewLoop.resetPaintedFrame();

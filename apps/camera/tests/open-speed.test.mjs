@@ -162,12 +162,12 @@ function makeGallery(count = 8) {
   }));
 }
 
-function makeState({ revision = 1, viewfinder_open = false, in_use = false, gallery = makeGallery(8), view_request } = {}) {
+function makeState({ revision = 1, viewfinder_open = false, in_use = false, mode = 'photo', gallery = makeGallery(8), view_request } = {}) {
   return {
     revision,
     viewfinder_open,
     active: { in_use, recording: false, actor: in_use ? 'person' : null },
-    settings: { camera_id: 'back', flash: 'off', timer_seconds: 0, zoom_tenths: 10, mode: 'photo', resolution: { width: 1280, height: 720 } },
+    settings: { camera_id: 'back', flash: 'off', timer_seconds: 0, zoom_tenths: 10, mode, resolution: { width: 1280, height: 720 } },
     cameras: [
       { id: 'back', name: 'Back Camera', facing: 'back', has_flash: true, min_zoom_tenths: 10, max_zoom_tenths: 40, resolutions: [{ width: 1280, height: 720 }] },
       { id: 'front', name: 'Front Camera', facing: 'front', has_flash: false, min_zoom_tenths: 10, max_zoom_tenths: 20, resolutions: [{ width: 1280, height: 720 }] },
@@ -440,6 +440,40 @@ test('app.mjs on wide desktop keeps pre-first-frame reads at zero and populates 
 
     assert.equal(harness.getEl('gallery-grid').children.length, 4, 'desktop side-rail grid mounts after frame #1');
     assert.equal(calls.filter((c) => c.tool === 'camera_read_media').length, 4, 'all 4 desktop side-rail thumbnails load after frame #1');
+  } finally {
+    cleanup();
+  }
+});
+
+test('Row 1696: failed video capture hides the REC badge instead of leaving it stuck visible', async () => {
+  const harness = makeCameraHarness({
+    callImpl: (tool) => {
+      if (tool === 'camera_viewfinder_start' || tool === 'camera_status') {
+        return Promise.resolve({ state: makeState({ revision: 2, viewfinder_open: true, in_use: true, mode: 'video', gallery: [] }) });
+      }
+      if (tool === 'camera_preview_frame') {
+        return Promise.resolve({ kind: 'preview_frame', frame: { camera_id: 'back', mime_type: 'image/jpeg', data_base64: 'F1==', width: 360, height: 640, timestamp_ms: 100, revision: 2 } });
+      }
+      if (tool === 'camera_capture_video') {
+        return Promise.reject(new Error('Camera busy'));
+      }
+      return Promise.resolve({ ok: true });
+    },
+    changesImpl: () => new Promise(() => {}),
+  });
+
+  const cleanup = harness.install();
+  try {
+    await import(pathToFileURL(path.join(cameraDir, 'ui/app.mjs')).href + `?row1696-rec-badge=${Date.now()}`);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(harness.getEl('rec-badge').classList.contains('hidden'), true, 'REC badge starts hidden');
+
+    harness.getEl('btn-shutter').dispatch('click');
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(harness.getEl('rec-badge').classList.contains('hidden'), true, 'REC badge must be hidden again after video capture fails');
+    assert.equal(harness.getEl('btn-shutter').disabled, false, 'shutter button is re-enabled after failure');
+    assert.match(harness.getEl('banner-text').textContent, /Camera busy/);
   } finally {
     cleanup();
   }
