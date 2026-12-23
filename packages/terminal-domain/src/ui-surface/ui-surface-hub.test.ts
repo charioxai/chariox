@@ -305,7 +305,7 @@ test("row 1523 (#405): resuming the same surface across transport_resumed keeps 
       },
     },
   })
-  hub.retain(kernelId, 1052)
+  hub.retain(kernelId, 1078)
   await settle()
   listener!(requested("uis-1", "uic-1"))
   await settle()
@@ -365,7 +365,7 @@ test("row 1523 (#405): resuming advances revision and flushes state changes queu
       }
     },
   })
-  hub.retain(kernelId, 1052)
+  hub.retain(kernelId, 1078)
   await settle()
   hub.setState({ view: "one" })
   stateTimers.shift()?.()

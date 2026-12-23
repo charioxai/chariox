@@ -1,5 +1,5 @@
 {
-  "protocol_version": 1052,
+  "protocol_version": 1078,
   "relay_peer_protocol_version": 469,
   "inline": {
     "KernelTerminal": {

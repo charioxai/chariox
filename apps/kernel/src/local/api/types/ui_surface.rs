@@ -33,7 +33,7 @@ pub struct RegisterUiSurfaceRequest {
     pub kind: UiSurfaceKind,
     pub registrations: Vec<UiActionDeclaration>,
     pub state: Value,
-    /// Protocol 1052: resume an existing surface of this client across a link switch, keeping open calls.
+    /// Protocol 1078: resume an existing surface of this client across a link switch, keeping open calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_surface_id: Option<String>,
 }

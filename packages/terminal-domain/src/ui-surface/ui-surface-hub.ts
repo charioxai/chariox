@@ -71,7 +71,7 @@ const defaultStateDelayMs = 150
 const permanentRefusalCodes = new Set(["ui_action_mismatch", "invalid_ui_surface", "ui_surface_unsupported", "ui_surface_relay_only"])
 
 /** The first local protocol whose kernel takes `RegisterUiSurface` with `resume_surface_id` (row 1523). */
-export const uiSurfaceResumeMinimumProtocolVersion = 1052
+export const uiSurfaceResumeMinimumProtocolVersion = 1078
 
 type Surface = {
   readonly kernelId: KernelId
