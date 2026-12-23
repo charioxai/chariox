@@ -257,6 +257,7 @@ const undoBar = createUndoBar({
   onUndo: undoDelete,
 });
 
+/** Brings `item` back and tells whether it is back. */
 async function undoDelete(item) {
   hideBanner();
   try {
@@ -264,8 +265,10 @@ async function undoDelete(item) {
     applyCameraState(res.state);
     const index = state.galleryItems.findIndex(({ name }) => name === item.name);
     el('gallery-grid').children[index]?.focus();
+    return true;
   } catch (err) {
     showBanner(err?.message || 'Could not bring this item back. Try again.');
+    return false;
   }
 }
 

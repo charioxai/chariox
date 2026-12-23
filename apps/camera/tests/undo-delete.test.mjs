@@ -14,11 +14,14 @@ const cameraDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 function makeBar() {
   const part = () => Object.assign(new EventTarget(), { hidden: true, textContent: '' });
   const [bar, text, undo, dismiss] = [part(), part(), part(), part()];
-  const seen = { inView: true, undone: [], timer: null };
+  const seen = { inView: true, undone: [], comesBack: true, timer: null };
   const undoBar = createUndoBar({
     bar, text, undo, dismiss,
     isInView: () => seen.inView,
-    onUndo: (item) => seen.undone.push(item.path),
+    onUndo: async (item) => {
+      seen.undone.push(item.path);
+      return seen.comesBack;
+    },
     setTimer: (run, ms) => (seen.timer = { run, ms }),
     clearTimer: () => { seen.timer = null; },
   });
@@ -39,6 +42,20 @@ test('row 1762: the bar shows for each new deletion, by whoever, and brings back
   assert.deepEqual([seen.undone, bar.hidden], [['/c/b.mp4'], true]);
   undoBar.follow([deletion('a.jpg', 10)]);
   assert.equal(bar.hidden, true, 'an older deletion is not offered again');
+});
+
+test('row 1762: after an Undo that failed the bar stays until it works or is dismissed', async () => {
+  const { bar, undo, seen, undoBar } = makeBar();
+  undoBar.follow([deletion('a.jpg', 10)]);
+  seen.comesBack = false;
+  fire(undo, 'click');
+  await new Promise(setImmediate);
+  fire(bar, 'pointerleave');
+  assert.deepEqual([bar.hidden, seen.timer], [false, null]);
+  seen.comesBack = true;
+  fire(undo, 'click');
+  await new Promise(setImmediate);
+  assert.deepEqual([seen.undone, bar.hidden], [['/c/a.jpg', '/c/a.jpg'], true]);
 });
 
 test('row 1762: the bar waits under the pointer, the keyboard and out of view, and goes by itself, by × or when undone elsewhere', () => {

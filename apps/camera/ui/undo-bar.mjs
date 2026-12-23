@@ -5,7 +5,7 @@ const SHOWN_FOR_MS = 6000;
 /**
  * The bar that offers to bring the last deleted photo or video back. It shows for a moment after a deletion, by the
  * person or by an agent, and once when Camera opens. Its time runs only while the album is in view (`isInView`) and
- * neither the pointer nor the keyboard is on the bar.
+ * neither the pointer nor the keyboard is on the bar. After an Undo that failed it stays, so the person can try again.
  */
 export function createUndoBar({
   bar,
@@ -19,26 +19,34 @@ export function createUndoBar({
 }) {
   let offered = null;
   let lastDeletedAt = 0;
+  let stays = false;
   let timer = null;
 
   const hold = () => clearTimer(timer);
   const run = () => {
     hold();
-    if (offered && isInView()) timer = setTimer(hide, SHOWN_FOR_MS);
+    if (offered && !stays && isInView()) timer = setTimer(hide, SHOWN_FOR_MS);
   };
   const hide = () => {
     hold();
     offered = null;
     bar.hidden = true;
   };
+  const show = (item, afterFailure) => {
+    offered = item;
+    stays = afterFailure;
+    text.textContent = item.kind === 'video' ? 'Video deleted' : 'Photo deleted';
+    bar.hidden = false;
+    run();
+  };
 
   for (const type of ['pointerenter', 'focusin']) bar.addEventListener(type, hold);
   for (const type of ['pointerleave', 'focusout']) bar.addEventListener(type, run);
   dismiss.addEventListener('click', hide);
-  undo.addEventListener('click', () => {
+  undo.addEventListener('click', async () => {
     const item = offered;
     hide();
-    if (item) onUndo(item);
+    if (!(await onUndo(item)) && !offered) show(item, true);
   });
 
   return {
@@ -47,10 +55,7 @@ export function createUndoBar({
       const [latest] = deleted;
       if (latest && latest.deleted_at_ms > lastDeletedAt) {
         lastDeletedAt = latest.deleted_at_ms;
-        offered = latest;
-        text.textContent = latest.kind === 'video' ? 'Video deleted' : 'Photo deleted';
-        bar.hidden = false;
-        run();
+        show(latest, false);
       } else if (offered && !deleted.some((item) => item.path === offered.path)) {
         hide();
       }
