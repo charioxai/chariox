@@ -267,6 +267,8 @@
       "install_heading": "Install {name}?",
       "update_heading": "Update {name}?",
       "reinstall_heading": "Reinstall {name}?",
+      "update_data": "Its data is kept.",
+      "reinstall_data": "Its data is kept. Its earlier automations, inbox routes and connection grants are not restored.",
       "machine_subtitle": "on {machine}",
       "tcp_connect_port": "Connects to any server (port {port})",
       "tcp_connect_ports": "Connects to any server (ports {ports})",

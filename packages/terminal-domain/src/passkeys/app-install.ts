@@ -18,11 +18,6 @@ export interface AppInstallSummary {
   readonly data: string | null
 }
 
-const dataLine: Readonly<Record<AppInstallOperation, string | null>> = {
-  install: null,
-  update: "Its data is kept.",
-  reinstall: "Its data is kept. Its earlier automations, inbox routes and connection grants are not restored.",
-}
 const verb: Readonly<Record<AppInstallOperation, string>> = { install: "Install", update: "Update", reinstall: "Reinstall" }
 const assetVerb: Readonly<Record<string, string>> = { select: "Choose", read: "Read", create: "Create", update: "Change", activate: "Turn on" }
 
@@ -120,6 +115,7 @@ function networkAccessLines(network: unknown): string[] {
 }
 
 const installCopy = runtimeCardCopy.app_install
+const dataLine: Readonly<Record<AppInstallOperation, string | null>> = { install: null, update: installCopy.update_data, reinstall: installCopy.reinstall_data }
 
 function friendlyAppIdName(appId: string): string {
   const trimmed = appId.trim()
