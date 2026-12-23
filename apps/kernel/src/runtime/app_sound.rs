@@ -200,9 +200,9 @@ pub(crate) enum Next {
 /// What a locked screen says of a failed sound: what happened and why, in one short line. The App says what else helps.
 fn why_it_failed(reason: Option<&str>) -> &'static str {
     match reason {
-        Some("connection_lost") => "Stopped: connection lost",
+        Some("connection_lost") => "Stopped: no connection",
         Some("file_missing") => "Not played: file is gone",
-        Some("cannot_play") => "Not played: wrong format",
+        Some("cannot_play") => "Not played: bad format",
         Some("browser_stopped") => "Stopped: sound failed",
         _ => "Not played: no answer",
     }
