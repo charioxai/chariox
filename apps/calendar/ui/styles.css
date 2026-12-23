@@ -446,7 +446,7 @@ form label > * {
 }
 /* Too low for two lines: the time goes behind the title. */
 @container (max-height: 36px) {
-  .slots .event small {
+  .day .slots .event small {
     display: inline;
     margin: 0 0 0 8px;
   }

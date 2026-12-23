@@ -1228,6 +1228,10 @@ test('a short timed entry shows its title and time on one line, never half a lin
       oneLine: length < 45,
     }));
     assert.deepEqual(entries, expected, width + ' wide');
+    // The narrow columns of the week keep the title alone.
+    await page.click('[data-mode=week]');
+    await page.locator('#grid.week .slots .event').first().waitFor();
+    assert.equal(await page.locator('#grid.week .slots .event small:visible').count(), 0, width + ' wide, week');
     await page.close();
   }
 });
