@@ -9,8 +9,11 @@ MD-4 native drill and recovery, MD-5 shared Vault protection. These are not MP a
 The home kernel owns a lazy browser host per authenticated user. No session,
 Room, slice, container, grant, or private-window flag is involved. Room browser
 paths continue unchanged. Profile selection is one module: private
-`<kernel-state-root>/kernel-browser/<sha256(user-id)>/profile`, one per user on
-this kernel. The state root comes from the existing private kernel state path
+`<kernel-state-root>/kernel-browser/<sha256(profile-user)>/profile`. For another
+person `profile-user` is their user id. For the machine's owner it is `local` before
+a Cloud account is linked and for the first linked account, and
+`cloud-account:<user-id>` for every other linked account, so two accounts never
+share sign-ins. The state root comes from the existing private kernel state path
 (default beneath `CHARIOX_HOME/kernels/<kernel-id>`). No cookie/profile synchronization or access from other kernels.
 
 ## MD-2: ownership and control

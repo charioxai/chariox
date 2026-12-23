@@ -53,9 +53,9 @@ upload leases and the owned desktop; the browser profile persists. Non-root
 Linux kernels and macOS retain their existing paths and identities.
 
 Each browser dir carries a root-owned `owner.json` naming its kernel profile
-root. Unlinking the kernel (`/cloud unlink` or a permanent removal from Cloud)
-stops its browsers and removes its profile directories, including its verified
-`/var/lib/chariox-browser` dirs. Every root kernel start sweeps the dirs of
+root. `/cloud unlink` stops its browsers and keeps the profiles, so the same
+account finds its sign-ins again. A permanent removal from Cloud also removes the
+profile directories, including the verified `/var/lib/chariox-browser` dirs. Every root kernel start sweeps the dirs of
 ended kernels: a dir whose recorded root is gone, and a legacy dir with no
 record at all that no browser has written to for seven days. A dir whose
 Chromium is still running, or whose record is a link, foreign or forged, is
