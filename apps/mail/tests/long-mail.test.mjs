@@ -6,19 +6,20 @@ import { inChrome, startPackedMail } from './app-host.mjs';
 const PIECE = 10_000;
 const lines = (count) => Array.from({ length: count }, (_, i) => `Line ${i + 1} of the report`).join('\n');
 const people = Array.from({ length: 45 }, (_, i) => ({ name: '', address: `person${i + 1}@example.net` }));
+const files = Array.from({ length: 25 }, (_, i) => ({ id: `file-${i + 1}`, filename: `scan ${i + 1}.pdf`, contentType: 'application/pdf', sizeBytes: 1024, isInline: false }));
 
 let packed;
 before(async () => { packed = await startPackedMail(); });
 after(() => packed?.stop());
 
-/** Mail's machine gives the email in pieces of 10,000 letters and 20 people. */
+/** Mail's machine gives the email in pieces of 10,000 letters, 20 people and 20 files. */
 async function openLong(t, text, html = '', broken = null) {
   const opened = await packed.open(t);
-  await opened.page.evaluate(({ text: whole, html: page, people: all, PIECE: size, broken: from }) => {
+  await opened.page.evaluate(({ text: whole, html: page, people: all, files: allFiles, PIECE: size, broken: from }) => {
     window.broken = from;
     const known = window.answers.mail_read();
-    window.answers.mail_read = ({ bodyOffset = 0, htmlOffset = 0, toOffset = 0, bodyLimit = size, htmlLimit = size }) => {
-      if ({ bodyOffset, htmlOffset, toOffset }[window.broken] > 0) throw new Error('The connection broke');
+    window.answers.mail_read = ({ bodyOffset = 0, htmlOffset = 0, toOffset = 0, attachmentOffset = 0, bodyLimit = size, htmlLimit = size }) => {
+      if ({ bodyOffset, htmlOffset, toOffset, attachmentOffset }[window.broken] > 0) throw new Error('The connection broke');
       const next = (offset, length, total) => (offset + length < total ? offset + length : null);
       const textSize = Math.min(size, bodyLimit);
       const htmlSize = Math.min(size, htmlLimit);
@@ -27,12 +28,13 @@ async function openLong(t, text, html = '', broken = null) {
         messages: [{
           ...known.messages[0],
           to: all.slice(toOffset, toOffset + 20), nextToOffset: next(toOffset, 20, all.length),
+          attachments: allFiles.slice(attachmentOffset, attachmentOffset + 20), nextAttachmentOffset: next(attachmentOffset, 20, allFiles.length),
           textBody: whole.slice(bodyOffset, bodyOffset + textSize), nextBodyOffset: next(bodyOffset, textSize, whole.length), textBodyTotalBytes: whole.length,
           sanitizedHtmlExcerpt: page.slice(htmlOffset, htmlOffset + htmlSize), nextHtmlOffset: next(htmlOffset, htmlSize, page.length), sanitizedHtmlTotalBytes: page.length,
         }],
       };
     };
-  }, { text, html, people, PIECE, broken });
+  }, { text, html, people, files, PIECE, broken });
   await opened.mail.click('.msg-row');
   await opened.mail.locator('#reader-subject', { hasText: 'Your account' }).waitFor();
   return opened;
@@ -70,6 +72,20 @@ for (const [what, broken, html] of [['text', 'bodyOffset', ''], ['page', 'htmlOf
     await more.click();
     await more.waitFor({ state: 'detached', timeout: 10_000 });
     if (!html) assert.match(await mail.locator('.reader-plain-body').textContent(), /Line 1500 of the report$/);
+  });
+}
+
+for (const [what, broken] of [['people', 'toOffset'], ['files', 'attachmentOffset']]) {
+  test(`one press shows the ${what} of a short email that did not come at first`, inChrome, async (t) => {
+    const { page, mail } = await openLong(t, 'See you at noon.', '', broken);
+    const more = mail.getByRole('button', { name: 'Show the whole email', exact: true });
+    await more.waitFor({ timeout: 5000 });
+    await page.evaluate(() => { window.broken = null; });
+    await more.click();
+    await more.waitFor({ state: 'detached', timeout: 5000 });
+    assert.equal(await mail.locator('.reader-attachments .att-chip').count(), 25);
+    await mail.getByRole('button', { name: 'Details', exact: true }).click();
+    await mail.getByText(/person45@example\.net/).first().waitFor({ timeout: 5000 });
   });
 }
 

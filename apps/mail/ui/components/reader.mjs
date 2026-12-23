@@ -559,6 +559,9 @@ export function createReaderView({
           m.nextHtmlOffset ?? null,
           (m.textBody || '').length,
           m.nextBodyOffset ?? null,
+          m.to?.length, m.nextToOffset ?? null,
+          m.cc?.length, m.nextCcOffset ?? null,
+          m.attachments?.length, m.nextAttachmentOffset ?? null,
           state.remoteImagePolicy.isAllowed(
             m.id,
             normalizeSenderEmail(m.from),
