@@ -20,6 +20,35 @@ impl RemoteQueueFixture {
             .set_active_prompt_status_for_test(&session, &leased.backing_agent_id, status);
     }
 
+    /// The message reaches the worker's provider before the worker has recorded the turn as running.
+    /// A state that a test sets in between is overwritten by that record.
+    async fn wait_for_running_worker_turn(&self) {
+        for _ in 0..400 {
+            let running = {
+                let mut worker = self.app_worker.lock().await;
+                let leased = RemoteLeaseRuntime::new(&mut worker)
+                    .leased_agent_snapshot_for_test(&self.leased_agent_id)
+                    .expect("worker leased agent should exist");
+                worker
+                    .prompt_owner_active_prompt_for_agent(
+                        &leased.backing_session_id,
+                        &leased.backing_agent_id,
+                    )
+                    .expect("worker prompt should load")
+                    .is_some_and(|active| {
+                        active.status() == PromptStatus::Running
+                            && active.durable_delivery_phase()
+                                == Some(DurablePromptDeliveryPhase::Delivered)
+                    })
+            };
+            if running {
+                return;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the worker should record its turn as running");
+    }
+
     async fn worker_deliveries(&self) -> usize {
         self.app_worker
             .lock()
@@ -136,6 +165,7 @@ async fn refused_then_delivered_once(name: &str, restart: bool) {
     else {
         panic!("the second message should wait");
     };
+    fixture.wait_for_running_worker_turn().await;
     fixture.set_worker_turn(PromptStatus::Dispatching).await;
     let request = LocalDaemonRequest::SteerQueuedPrompt(crate::local::SteerQueuedPromptRequest {
         session_id: fixture.session_id.clone(),
