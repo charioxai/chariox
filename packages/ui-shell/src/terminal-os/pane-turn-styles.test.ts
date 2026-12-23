@@ -31,3 +31,11 @@ test("MP-08 settled turns with content-visibility: auto leave room for multi-dig
   assert.ok(ffOlEm && Number(ffOlEm[1]) >= 2.6, `.freeform-markdown ol needs >= 2.6em padding-left, got ${ffOl[1]}`)
   assert.match(freeformMarkdownStyles, /\.freeform-markdown\s+ul\s*\{[^}]*padding-left:\s*1\.5em;/, ".freeform-markdown ul keeps 1.5em")
 })
+
+test("choosing a pane in a Room sets its colour only where it shows, never on the conversation, whose every element would inherit it", () => {
+  const rules = [...paneStyles.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*--ap-surface: var\(--pane-active-surface\)[^{}]*)\}/g)].flatMap(rule => rule[1]!.split(/,(?![^(]*\))/).map(selector => selector.trim()))
+  const inRoom = rules.filter(selector => selector.includes(".strip-pane >"))
+  assert.deepEqual(rules.filter(selector => !inRoom.includes(selector)), [".terminal-os :not(.strip-pane) > .agent-pane.pane-active .agent-terminal.ap"])
+  // What reads the colour: a box of its own, or a fade drawn by ::before and ::after.
+  assert.ok(inRoom.length > 0 && inRoom.every(selector => /(::before|::after|:is\(\.ap-clock, \.pane-transcript-prompt\))$/.test(selector)), inRoom.join("\n"))
+})

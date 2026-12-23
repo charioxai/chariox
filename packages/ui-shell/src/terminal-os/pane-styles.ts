@@ -398,7 +398,13 @@ pointer-events: none;
 .agent-work-item.stopped .work-copy span { color: var(--muted); }
 .terminal-os .ap { --pane-prompt-surface: color-mix(in srgb, var(--panel) 88%, var(--accent-soft)); }
 .terminal-os .agent-terminal.ap { --ap-surface: var(--pane-terminal-surface); }
-.terminal-os .agent-pane.pane-active .agent-terminal.ap { --ap-surface: var(--pane-active-surface); }
+.terminal-os :not(.strip-pane) > .agent-pane.pane-active .agent-terminal.ap { --ap-surface: var(--pane-active-surface); }
+/* In a Room only what shows this colour gets the chosen pane's: every element inherits a variable of the conversation, so setting it there styles the whole conversation again at each switch. */
+.terminal-os .strip-pane > .agent-pane.pane-active :is(.ap-clock, .pane-transcript-prompt),
+.terminal-os .strip-pane > .agent-pane.pane-active .agent-terminal.ap::before,
+.terminal-os .strip-pane > .agent-pane.pane-active .ap-table-frame::before,
+.terminal-os .strip-pane > .agent-pane.pane-active .ap-table-frame::after,
+.terminal-os .strip-pane > .agent-pane.pane-active .ap-code pre::after { --ap-surface: var(--pane-active-surface); }
 .terminal-os .ap-turn { min-width: 0; }
 .terminal-os .ap-info, .terminal-os [data-turn-prompt], .terminal-os .ap-reserve, .terminal-os .ap-skeleton { overflow-anchor: none; }
 .terminal-os .ap-turn .pane-transcript-prompt { width: fit-content; max-width: min(85%, 640px); margin-left: auto; padding: calc(var(--density-gap) + var(--density-pad-block) / 2) calc(var(--density-pad-inline) + var(--density-pad-block)); border: 1px solid color-mix(in srgb, var(--ink) 10%, transparent); border-radius: calc(var(--density-radius) + var(--density-pad-block)); background: color-mix(in srgb, var(--ink) 7%, var(--ap-surface)); color: var(--ink); }
