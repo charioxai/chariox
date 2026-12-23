@@ -1898,6 +1898,112 @@ async fn leased_output_usage_does_not_require_a_worker_account_registration() {
     }
 }
 
+/// A fresh process names its native session only after it took the first turn: the turn's delivery
+/// record then takes that session, so a restart knows which conversation holds the request.
+#[tokio::test]
+async fn a_first_turn_takes_the_session_its_provider_confirms() {
+    let worktree = crate::test_support::TestWorktree::new("first-turn-session");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "first-turn-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let prompt = crate::session::PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment.id(),
+        agent.id(),
+        "fix the bug",
+        crate::session::PromptStatus::Queued,
+    );
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+        .unwrap()
+    else {
+        panic!("prompt must start")
+    };
+    let request = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "claude",
+        "claude",
+        "default",
+        "sonnet",
+    )
+    .with_agent_id(agent.id());
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        "first-turn-run",
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "first-turn".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: Default::default(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("stdio://claude".into()),
+        },
+    );
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.update_provider_run_projection(run.clone());
+    app.mark_active_prompt_delivery(
+        session.id(),
+        agent.id(),
+        prompt.id(),
+        crate::session::DurablePromptDeliveryPhase::Delivered,
+        Some(run.id().into()),
+        None,
+    )
+    .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let recorded = || {
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(session.id())
+            .unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent.id())
+            .expect("the turn stays active")
+    };
+    // A later answer of the same run does not move the record again.
+    for named in ["native-first", "native-later"] {
+        runtime
+            .apply_owned_structured_output_batch(
+                session.id(),
+                run.id(),
+                Vec::new(),
+                crate::provider::ProviderPromptSignalBatch {
+                    resolved_resume_state: Some(
+                        crate::provider::ProviderResumeState::from_claude_session_id(named),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let turn = recorded();
+        assert_eq!(
+            turn.durable_delivery_provider_session_id(),
+            Some("native-first")
+        );
+        assert_eq!(
+            turn.durable_delivery_phase(),
+            Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+        );
+    }
+}
+
 #[tokio::test]
 async fn panes_stream_maintenance_cannot_strand_a_ready_sibling() {
     // MP-08 / MP-10: A waits for its lane while B has one finished poll and

@@ -729,6 +729,28 @@ impl KernelRuntimeState {
             }
         }
         if let Some(resume_state) = poll_result.resolved_resume_state.as_ref() {
+            if let Some((agent_id, provider_session_id)) = projected_provider_run
+                .agent_instance_id()
+                .zip(resume_state.provider_session_id(projected_provider_run.adapter_key()))
+            {
+                if let Some((prompt_id, phase)) = owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent_snapshot(&session, agent_id)
+                    .as_ref()
+                    .and_then(|prompt| {
+                        crate::app::delivery_without_session(prompt, provider_run_id)
+                    })
+                {
+                    owned.mark_active_prompt_delivery(
+                        session_id,
+                        agent_id,
+                        &prompt_id,
+                        phase,
+                        Some(provider_run_id.to_string()),
+                        Some(provider_session_id.to_string()),
+                    )?;
+                }
+            }
             // A substitute run reruns one turn; it never becomes the agent's profile.
             if let Some(agent_id) = projected_provider_run
                 .agent_instance_id()

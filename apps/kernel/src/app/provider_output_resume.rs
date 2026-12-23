@@ -3,6 +3,20 @@ use crate::app::DaemonApp;
 use crate::error::DaemonError;
 use crate::provider::{ProviderPromptSignalBatch, RuntimeProviderRun};
 
+/// The active turn `provider_run_id` was given before its provider named the native session, with the
+/// phase it has. Its delivery record then takes the confirmed session, so a restart knows which
+/// conversation holds the request.
+pub(crate) fn delivery_without_session(
+    prompt: &crate::session::PromptQueueItem,
+    provider_run_id: &str,
+) -> Option<(String, crate::session::DurablePromptDeliveryPhase)> {
+    (prompt.durable_delivery_provider_run_id() == Some(provider_run_id)
+        && prompt.durable_delivery_provider_session_id().is_none())
+    .then(|| prompt.durable_delivery_phase())
+    .flatten()
+    .map(|phase| (prompt.id().to_string(), phase))
+}
+
 pub(crate) fn persist_resolved_resume_state(
     app: &mut DaemonApp,
     provider_run: &RuntimeProviderRun,
@@ -11,6 +25,26 @@ pub(crate) fn persist_resolved_resume_state(
     let Some(resume_state) = poll_result.resolved_resume_state.as_ref() else {
         return Ok(());
     };
+    if let Some((agent_id, provider_session_id)) = provider_run
+        .agent_instance_id()
+        .zip(resume_state.provider_session_id(provider_run.adapter_key()))
+    {
+        let active =
+            app.prompt_owner_active_prompt_for_agent(provider_run.session_id(), agent_id)?;
+        if let Some((prompt_id, phase)) = active
+            .as_ref()
+            .and_then(|prompt| delivery_without_session(prompt, provider_run.id()))
+        {
+            app.mark_active_prompt_delivery(
+                provider_run.session_id(),
+                agent_id,
+                &prompt_id,
+                phase,
+                Some(provider_run.id().to_string()),
+                Some(provider_session_id.to_string()),
+            )?;
+        }
+    }
     // A substitute run reruns one turn; it never becomes the agent's profile.
     let Some(agent_id) = provider_run
         .agent_instance_id()

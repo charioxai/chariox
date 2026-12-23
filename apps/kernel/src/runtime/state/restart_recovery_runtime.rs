@@ -2152,28 +2152,29 @@ impl KernelRuntimeState {
             // Accepted without a recovery operation is the only phase known to be safe for raw redispatch.
             return Ok(UncertainLocalRecoveryOutcome::TranscriptPending);
         };
-        let request_text = request_for_another_session(
+        let request_text = request_to_repeat(
             &prompt,
-            prompt_provider_session_id.as_deref(),
             &provider_session_id,
+            matched.as_ref().map(|matched| {
+                (
+                    matched.provider_session_id.as_str(),
+                    matched.recovery_operation_observed,
+                )
+            }),
         );
-        if prompt.durable_delivery_provider_session_id() != Some(provider_session_id.as_str()) {
-            let Some(provider_run_id) = prompt.durable_delivery_provider_run_id() else {
-                // The newer provider session may be authoritative, but without the
-                // durable run identity we cannot safely rewrite the prompt's delivery
-                // record. Keep the recovery pending until transcript observation or
-                // durable state supplies enough identity to reconcile it.
-                return Ok(UncertainLocalRecoveryOutcome::TranscriptPending);
-            };
-            prompt = self.owned.mark_active_prompt_delivery(
-                session_id,
-                agent.id(),
-                prompt.id(),
-                delivery_phase,
-                Some(provider_run_id.to_string()),
-                Some(provider_session_id.clone()),
-            )?;
-        }
+        let moved_from_run = if prompt.durable_delivery_provider_session_id()
+            == Some(provider_session_id.as_str())
+        {
+            None
+        } else if let Some(provider_run_id) = prompt.durable_delivery_provider_run_id() {
+            Some(provider_run_id.to_string())
+        } else {
+            // The newer provider session may be authoritative, but without the
+            // durable run identity we cannot safely rewrite the prompt's delivery
+            // record. Keep the recovery pending until transcript observation or
+            // durable state supplies enough identity to reconcile it.
+            return Ok(UncertainLocalRecoveryOutcome::TranscriptPending);
+        };
         if let Some(operation_id) = existing_recovery_operation.as_deref() {
             let operation_observed = matched
                 .as_ref()
@@ -2197,6 +2198,16 @@ impl KernelRuntimeState {
         )?;
         if substitute.is_none() {
             self.persist_recovered_provider_session(agent, adapter_key, &provider_session_id)?;
+        }
+        if let Some(provider_run_id) = moved_from_run {
+            prompt = self.owned.mark_active_prompt_delivery(
+                session_id,
+                agent.id(),
+                prompt.id(),
+                delivery_phase,
+                Some(provider_run_id),
+                Some(provider_session_id.clone()),
+            )?;
         }
         self.dispatch_prompt_continuation(
             session_id,
@@ -2285,7 +2296,15 @@ impl KernelRuntimeState {
             prompt_id: prompt.id().to_string(),
             target_active_prompt_id: None,
             source_attachment_id: format!("{KERNEL_RECOVERY_ATTACHMENT_PREFIX}{operation_id}"),
-            prompt: continuation(&operation_id),
+            prompt: {
+                let text = continuation(&operation_id);
+                #[cfg(test)]
+                SENT_CONTINUATIONS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((prompt.id().to_string(), text.clone()));
+                text
+            },
             hidden_system_context,
             attachments,
             prompt_origin: crate::session::PromptOrigin::Chariox,
@@ -2506,23 +2525,46 @@ fn recoverable_queued_workflow_prompt(
         })
 }
 
+/// The continuation texts the tests' turns were sent, by prompt id.
+#[cfg(test)]
+static SENT_CONTINUATIONS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
 fn provider_restart_continuation_prompt(operation_id: &str) -> String {
     format!(
         "[Chariox recovery operation {operation_id}] Continue the active task from the current provider session state. Do not repeat completed tool calls or external side effects. If the task already completed, return its final response from the existing results."
     )
 }
 
-/// The request a delivered turn's continuation repeats: the turn goes on in another native session
-/// than the one it was delivered to, for example after a switch away and back while it ran. A
-/// workflow turn's session is always its own.
-fn request_for_another_session(
+/// The request a delivered turn's continuation repeats when the resumed native session may not hold
+/// it. That session holds it when the turn was delivered to it, or when its transcript shows it.
+/// Repeated is safe, left out is not: the turn can go on in another session than the one it was
+/// delivered to (a switch away and back while it ran), the delivery may name no session, and an
+/// earlier recovery that already moved the delivery record may have failed before the provider got
+/// its text. `transcript` is the session whose transcript shows this turn, and whether it shows the
+/// earlier recovery. A workflow turn's session is always its own.
+fn request_to_repeat(
     prompt: &crate::session::PromptQueueItem,
-    delivered_session_id: Option<&str>,
     resumed_session_id: &str,
+    transcript: Option<(&str, bool)>,
 ) -> Option<String> {
-    (prompt.workflow_run_id().is_none()
-        && delivered_session_id.is_some_and(|delivered| delivered != resumed_session_id))
-    .then(|| prompt.prompt().to_string())
+    if prompt.workflow_run_id().is_some() {
+        return None;
+    }
+    let seen = transcript.filter(|(session_id, _)| *session_id == resumed_session_id);
+    let held = match prompt.durable_delivery_provider_session_id() {
+        Some(delivered) if delivered != resumed_session_id => false,
+        Some(_) if prompt.durable_recovery_operation_id().is_none() => true,
+        // The record may be the earlier recovery's: its text, with the request, counts once the
+        // provider took it.
+        Some(_) => {
+            prompt.durable_recovery_phase()
+                == Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+                || seen.is_some_and(|(_, recovery_observed)| recovery_observed)
+        }
+        None => seen.is_some(),
+    };
+    (!held).then(|| prompt.prompt().to_string())
 }
 
 fn delivered_recovery_continuation_prompt(
@@ -2819,23 +2861,47 @@ mod tests {
     }
 
     #[test]
-    fn a_delivered_turn_that_goes_on_in_another_session_carries_its_request() {
-        let prompt = PromptQueueItem::new(
-            "p1",
-            "attachment",
-            "agent",
-            "fix the bug",
-            PromptStatus::Queued,
-        );
+    fn a_delivered_turn_repeats_its_request_unless_its_session_holds_it() {
+        use crate::session::DurablePromptDeliveryPhase::{Delivered, Dispatching};
+        let delivered_to = |session: Option<&str>| {
+            let mut prompt = PromptQueueItem::new(
+                "p1",
+                "attachment",
+                "agent",
+                "fix the bug",
+                PromptStatus::Queued,
+            );
+            prompt.set_durable_delivery(Delivered, Some("run".into()), session.map(Into::into));
+            prompt
+        };
+        let request = Some("fix the bug".to_string());
         // Delivered to the second account's session, resumed in the first account's.
-        let request = request_for_another_session(&prompt, Some("second"), "first");
-        assert_eq!(request.as_deref(), Some("fix the bug"));
+        let elsewhere = delivered_to(Some("second"));
+        assert_eq!(request_to_repeat(&elsewhere, "first", None), request);
         // The session the turn was delivered to holds the request already.
+        let mut here = delivered_to(Some("first"));
+        assert_eq!(request_to_repeat(&here, "first", None), None);
+        // A record that names no session: only the transcript can show the request.
+        let unnamed = delivered_to(None);
+        assert_eq!(request_to_repeat(&unnamed, "first", None), request);
         assert_eq!(
-            request_for_another_session(&prompt, Some("first"), "first"),
+            request_to_repeat(&unnamed, "first", Some(("second", false))),
+            request
+        );
+        assert_eq!(
+            request_to_repeat(&unnamed, "first", Some(("first", false))),
             None
         );
-        assert_eq!(request_for_another_session(&prompt, None, "first"), None);
+        // An earlier recovery moved the record here; its text counts once the provider took it.
+        let operation = here.begin_durable_recovery_operation();
+        here.mark_durable_recovery_phase(&operation, Dispatching);
+        assert_eq!(request_to_repeat(&here, "first", None), request);
+        assert_eq!(
+            request_to_repeat(&here, "first", Some(("first", true))),
+            None
+        );
+        here.mark_durable_recovery_phase(&operation, Delivered);
+        assert_eq!(request_to_repeat(&here, "first", None), None);
 
         let operation = "chariox-recovery:p1:1";
         let carried = delivered_recovery_continuation_prompt(operation, true, request.as_deref());
@@ -2846,6 +2912,137 @@ mod tests {
             delivered_recovery_continuation_prompt(operation, false, None),
             provider_restart_continuation_prompt(operation)
         );
+    }
+
+    /// A restart while an agent was back on its first account's session: the turn's delivery names
+    /// no session, the second account's, or, after a recovery that failed to start the provider,
+    /// already the resumed one. The provider gets the request each time.
+    #[tokio::test]
+    async fn a_restarted_turn_sends_its_request_to_a_session_that_never_had_it() {
+        crate::test_support::isolated_env_test!();
+        let _environment = crate::env_lock::lock();
+        let worktree = std::env::current_dir().expect("test workspace should resolve");
+        let worktree = worktree.to_string_lossy().into_owned();
+        for (case, delivered_to, failed_before) in [
+            ("first-turn", None, false),
+            ("second-account", Some("claude-second"), false),
+            ("failed-recovery", Some("claude-first"), true),
+            ("ordinary", Some("claude-first"), false),
+        ] {
+            let mut app =
+                crate::test_support::bootstrap_authenticated_app(DaemonConfig::for_tests())
+                    .expect("daemon should boot");
+            let (session, agent) = KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new(
+                    worktree.as_str(),
+                    worktree.as_str(),
+                ))
+                .expect("session should create");
+            let attachment = KernelSessionService::new(&mut app)
+                .attach(AttachRequest::new(
+                    session.id(),
+                    format!("attachment-{case}"),
+                    ClientCapabilityLevel::FullTerminal,
+                ))
+                .expect("attachment should attach");
+            app.agents_mut()
+                .set_agent_runtime_profile_with_account_profile(
+                    agent.id(),
+                    "claude",
+                    Some("test-model".to_string()),
+                    None,
+                    Some("default".to_string()),
+                    crate::provider::ProviderResumeState::from_claude_session_id("claude-first"),
+                )
+                .expect("resume state should seed");
+            let prompt = PromptQueueItem::new(
+                format!("prompt-{case}"),
+                attachment.id(),
+                agent.id(),
+                format!("fix the bug of {case}"),
+                PromptStatus::Queued,
+            );
+            let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+                .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+                .expect("prompt should start")
+            else {
+                panic!("prompt should start immediately");
+            };
+            app.mark_active_prompt_delivery(
+                session.id(),
+                agent.id(),
+                prompt.id(),
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(format!("run-before-{case}")),
+                delivered_to.map(str::to_string),
+            )
+            .expect("delivery should persist");
+            insert_running_test_provider_run(
+                &mut app,
+                "claude",
+                session.id(),
+                agent.id(),
+                &format!("run-after-{case}"),
+                "claude-first",
+            );
+            let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+                Arc::new(Mutex::new(app)),
+                crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+            );
+            let runtime = router.runtime_state();
+            if failed_before {
+                // The operation stays Accepted when its provider did not start.
+                runtime
+                    .owned
+                    .begin_active_prompt_recovery(session.id(), agent.id(), prompt.id())
+                    .expect("recovery should begin");
+            }
+            let agent = runtime
+                .owned
+                .agent_store
+                .get_agent(agent.id())
+                .expect("agent should remain");
+            let current = runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .expect("session should remain");
+            let prompt = runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&current, agent.id())
+                .expect("turn should remain active");
+            let outcome = runtime
+                .reconcile_uncertain_local_prompt(
+                    session.id(),
+                    &agent,
+                    &prompt,
+                    crate::session::DurablePromptDeliveryPhase::Delivered,
+                )
+                .await
+                .expect("recovery should run");
+            assert!(
+                matches!(
+                    outcome,
+                    UncertainLocalRecoveryOutcome::ContinuationDispatched
+                ),
+                "{case}"
+            );
+            let sent = SENT_CONTINUATIONS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(prompt_id, _)| prompt_id == prompt.id())
+                .map(|(_, text)| text.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(sent.len(), 1, "{case}");
+            assert_eq!(
+                sent[0].contains(&format!("fix the bug of {case}")),
+                case != "ordinary",
+                "{case}: {}",
+                sent[0]
+            );
+        }
     }
 
     #[test]
