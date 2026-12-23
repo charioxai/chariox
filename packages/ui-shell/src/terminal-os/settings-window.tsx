@@ -403,7 +403,7 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
           <Suspense fallback={<div className="settings-window" data-wifi-settings role="status"><LoadingMark /></div>}>
             <LazyWifiSettings key={context.kernelId} {...context} active={programs.current && (!phone || detail)} openVault={() => services.accounts.openVault(selectedKernel)} />
           </Suspense>
-        ))} /> : <LoadingMark />) : <LazySettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} onOpenMachines={() => chooseSection("machines")} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} archived={archived} />}</Suspense></section> : null}
+        ))} /> : <LoadingMark />) : <LazySettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} onOpenMachines={() => chooseSection("machines")} onOpenLock={() => chooseSection("lock")} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} archived={archived} />}</Suspense></section> : null}
       </div>
     </section>
   )

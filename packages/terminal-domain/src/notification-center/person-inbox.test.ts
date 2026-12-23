@@ -186,6 +186,22 @@ test("Row 1024: setInboxCardStateRequest serializes dismiss as { dismiss: {} }",
   )
 })
 
+test("row 1926: a device signed in with a phone keeps Sign out, and pressing it asks the machine to sign it out", () => {
+  const signedIn = { card_type: "notify_person_notice_origin_agent", agent_id: "phone-sign-in:signed_in:4000:s1", agent_name: null, title: "Firefox on Windows was signed in with Sam's phone", body: null, link: null,
+    priority: "high", origin: "kernel", created_at_ms: 4_000, read: false, folded: 0, action: { kind: "sign_out_device", label: "Sign out" } }
+  const wire = { cards: [{ card_id: signedIn.agent_id, session_id: "", snoozed_until_ms: null, body: { notice: signedIn } }], mutes: [] }
+  const fresh = personInboxResource.sanitize(wire)
+  for (const inbox of [fresh, personInboxResource.sanitize(JSON.parse(JSON.stringify(fresh)))]) {
+    const card = inbox?.cards[0]
+    assert.ok(card && card.kind === "notice")
+    assert.deepEqual(card.notice.action, { kind: "sign_out_device", label: "Sign out" })
+  }
+  assert.deepEqual(
+    setInboxCardStateRequest([signedIn.agent_id], { signOut: true }),
+    { SetInboxCardState: { card_ids: [signedIn.agent_id], change: { sign_out: {} } } },
+  )
+})
+
 test("row 1039: incoming SMS notice parses open_messages action and stays out of persisted browser storage", () => {
   const smsNotice = {
     card_type: "incoming_sms_notice_origin_kernel",

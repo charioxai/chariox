@@ -30,6 +30,7 @@ import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "./ui-actio
 import { reportUiError } from "./ui-error.js"
 import { useStore } from "./use-store.js"
 
+const LazyPhoneSignIns = lazy(async () => ({ default: (await import("./phone-sign-ins.js")).PhoneSignIns }))
 const LazyLockSettingsPage = lazy(() => import("./lock-settings.js"))
 const LazyNotificationsSettingsPage = lazy(() => import("./settings-notifications.js"))
 const LazyCallAgentSettings = lazy(() =>
@@ -110,6 +111,7 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
   PhoneBack,
   onCustomize,
   onOpenMachines,
+  onOpenLock,
   updateRequest,
   dictationRequest,
   voice,
@@ -127,6 +129,7 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
   readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined
   readonly onCustomize: () => void
   readonly onOpenMachines?: (() => void) | undefined
+  readonly onOpenLock: () => void
   readonly updateRequest: SettingsRequest | null
   readonly dictationRequest: SettingsRequest | null
   readonly voice: KernelVoice | undefined
@@ -135,7 +138,7 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
 }) {
   if (section === "appearance") return <AppearancePage services={services} onCustomize={onCustomize} phone={phone} PhoneBack={PhoneBack} />
   if (section === "notification-settings") return <Suspense fallback={null}><LazyNotificationsSettingsPage navigator={programs.navigator} kernels={kernels} storage={services.storage} principal={services.principal} /></Suspense>
-  if (section === "machines") return <Machines services={services} navigator={programs.navigator} phone={phone} updateKernelId={updateRequest?.kernelId ?? null} />
+  if (section === "machines") return <Machines services={services} navigator={programs.navigator} phone={phone} updateKernelId={updateRequest?.kernelId ?? null} onOpenLock={onOpenLock} />
   if (section === "updates") return <SoftwareUpdate updates={services.updates} renderOutdatedUpgrade={services.renderOutdatedUpgrade} onOpenMachines={onOpenMachines} />
   if (section === "lock" && services.accounts.navigator) {
     return <Suspense fallback={null}><LazyLockSettingsPage key={shown} navigator={services.accounts.navigator} kernels={selectedTargets} storage={services.storage} principal={services.principal} /></Suspense>
@@ -151,7 +154,7 @@ export default SettingsSectionPage
 
 const unpaired = (setup: SetupKernel | undefined) => setup !== undefined && setup.status.state !== "paired"
 
-const Machines = memo(function Machines({ services, navigator, phone, updateKernelId }: { readonly services: SettingsServices; readonly navigator: Navigator; readonly phone: boolean; readonly updateKernelId: KernelId | null }) {
+const Machines = memo(function Machines({ services, navigator, phone, updateKernelId, onOpenLock }: { readonly onOpenLock: () => void; readonly services: SettingsServices; readonly navigator: Navigator; readonly phone: boolean; readonly updateKernelId: KernelId | null }) {
   const selected = useSelectedMachine().kernel
   const { machineEnrollment } = services
   const kernels = useLiveSettingsOutline(navigator, services.kernels)
@@ -217,6 +220,7 @@ const Machines = memo(function Machines({ services, navigator, phone, updateKern
           {kernelSetup ? <SetupRows kernels={ordered} all={linked} setup={kernelSetup} restart={services.restartKernel} /> : <SettingsKernelInventory kernels={linked} localKernelId={services.localKernelId} remove={services.forgetKernel} watchRemovals={services.watchKernelRemovals} undo={services.undoKernelRemoval} restart={services.restartKernel} />}
         </div>
       ) : null}
+      {phone ? <Suspense fallback={null}><LazyPhoneSignIns navigator={navigator} kernels={linked} onOpenLock={onOpenLock} /></Suspense> : null}
       {services.agentAccess ? <ServiceSection label="External agent access"><SettingsAgentAccess kernels={linked} access={services.agentAccess} /></ServiceSection> : null}
       {services.toolLoading ? <ToolLoadingSettings key={selected?.id} service={services.toolLoading} kernels={ordered} /> : null}
       {afterList.map(item => <Fragment key={item.id}>{item.render(slotContext)}</Fragment>)}

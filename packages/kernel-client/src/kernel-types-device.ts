@@ -280,7 +280,44 @@ export interface LocationState {
   readonly issue: string | null
 }
 
+/** The person's other devices that this phone signs in; only from the phone's own screen. */
+export type SignInsCommand =
+  | { readonly action: "status" | "disallow" }
+  | { readonly action: "show_code" | "refuse"; readonly code: string }
+  | { readonly action: "approve"; readonly code: string; readonly pin: string }
+  | { readonly action: "allow"; readonly pin: string }
+  | { readonly action: "sign_out"; readonly id: string }
+
+/** `waiting`: turned on in a browser, not yet confirmed on this phone. */
+export type SignInsPermission = "off" | "waiting" | "on"
+
+export interface SignedInDevice {
+  readonly id: string
+  readonly device: string
+  /** Absent when it is not known. */
+  readonly place?: string
+  readonly phone_name: string
+  readonly signed_in_at: string
+  readonly expires_at: string
+}
+
+export interface WaitingDevice {
+  readonly code: string
+  readonly device: string
+  readonly place?: string
+  readonly requested_at: string
+  readonly expires_at: string
+  readonly signed_in_for_days: number
+}
+
+export type SignInsResult =
+  | { readonly kind: "state"; readonly permission: SignInsPermission; readonly pin_configured: boolean; readonly devices: readonly SignedInDevice[] }
+  | { readonly kind: "waiting"; readonly waiting: WaitingDevice }
+  | { readonly kind: "approved" | "refused"; readonly device: string }
+  | { readonly kind: "done" }
+
 export type DeviceCommand =
+  | ({ readonly op: "sign_ins" } & SignInsCommand)
   | { readonly op: "location"; readonly action: "status" | "stop" }
   | { readonly op: "location"; readonly action: "set_enabled"; readonly enabled: boolean }
   | { readonly op: "location"; readonly action: "set_agents"; readonly allowed: boolean }

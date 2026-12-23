@@ -479,6 +479,54 @@
     "seam": "event gateway"
   },
   {
+    "path": "/v1/phone-sign-ins",
+    "callers": [
+      "apps/kernel/src/runtime/cloud_api_client/phone_sign_ins.rs"
+    ],
+    "why": "the connected service owns browser logins and which of them a phone approved; the phone's own screen lists them",
+    "seam": "phone sign-in"
+  },
+  {
+    "path": "/v1/phone-sign-ins/code",
+    "callers": [
+      "apps/kernel/src/runtime/cloud_api_client/phone_sign_ins.rs"
+    ],
+    "why": "the connected service holds the code of the browser that waits; the phone shows, approves or refuses it",
+    "seam": "phone sign-in"
+  },
+  {
+    "path": "/v1/phone-sign-ins/end",
+    "callers": [
+      "apps/kernel/src/runtime/cloud_api_client/phone_sign_ins.rs"
+    ],
+    "why": "the connected service ends a browser login that a phone approved",
+    "seam": "phone sign-in"
+  },
+  {
+    "path": "/v1/phone-sign-ins/notices",
+    "callers": [
+      "apps/kernel/src/runtime/cloud_api_client/phone_sign_ins.rs"
+    ],
+    "why": "the connected service keeps which phone sign-ins the person was not yet told of on every machine",
+    "seam": "phone sign-in"
+  },
+  {
+    "path": "/v1/phone-sign-ins/notices/clear",
+    "callers": [
+      "apps/kernel/src/runtime/cloud_api_client/phone_sign_ins.rs"
+    ],
+    "why": "a notice dismissed on one machine leaves the person's other machines",
+    "seam": "phone sign-in"
+  },
+  {
+    "path": "/v1/phone-sign-ins/permission",
+    "callers": [
+      "apps/kernel/src/runtime/cloud_api_client/phone_sign_ins.rs"
+    ],
+    "why": "the connected service keeps whether this phone may approve browser logins; the person confirms it with the phone's PIN",
+    "seam": "phone sign-in"
+  },
+  {
     "path": "/v1/projects/<project",
     "callers": [
       "scripts/e2e-stack/vault-autonomy/neon-live.mjs"
