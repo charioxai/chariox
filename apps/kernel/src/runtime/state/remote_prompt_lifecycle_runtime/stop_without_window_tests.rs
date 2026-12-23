@@ -1,0 +1,388 @@
+//! Row 1915: pausing a goal and ending a meta agent's task stop the turns of agents on another
+//! machine although the window that sent those turns is gone. No worker answers here.
+use super::*;
+use crate::durable_state::agent_lifecycle::{completion, ExecutionState, Operation};
+use crate::session::{PromptQueueItem, PromptStatus};
+
+const TURN_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct Room {
+    runtime: KernelRuntimeState,
+    session_id: String,
+    owner: String,
+    lead: String,
+    led: Vec<String>,
+}
+
+fn turn_of(agent_id: &str) -> String {
+    format!("turn-{agent_id}")
+}
+
+fn waiting_of(agent_id: &str) -> String {
+    format!("waiting-{agent_id}")
+}
+
+impl Room {
+    /// A lead and the agents it leads. Each of those works on another machine and has a message
+    /// waiting behind its turn. The window that sent all of them is gone.
+    async fn with_led_agents(count: usize) -> Self {
+        let mut app = crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+            .expect("daemon should boot");
+        let (session, lead) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(crate::session::CreateSessionRequest::new(
+                "stop-without-window",
+                std::env::current_dir()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            ))
+            .expect("session should be created");
+        let window = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "window-that-closes",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("the window should attach");
+        let mut led = Vec::new();
+        for number in 0..count {
+            let agent = crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                        .with_parent_agent_id(lead.id()),
+                )
+                .expect("the led agent should spawn");
+            let run = format!("{WORKER_RUN_ID}-{number}");
+            app.agents
+                .bind_remote_execution(
+                    agent.id(),
+                    crate::agent::RemoteAgentBinding {
+                        worker_kernel_id: WORKER_ID.to_string(),
+                        worker_machine_id: "worker-machine-without-window".to_string(),
+                        execution_lease_id: format!("worker-lease-{number}"),
+                        leased_agent_id: format!("{LEASED_AGENT_ID}-{number}"),
+                        active_worker_provider_run_id: Some(run.clone()),
+                        relay_url: None,
+                        relay_token: None,
+                        relay_peer_protocol_version: Some(
+                            crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                        ),
+                        worker_worktree_id: None,
+                    },
+                )
+                .expect("the agent should bind to its worker");
+            for prompt_id in [turn_of(agent.id()), waiting_of(agent.id())] {
+                app.prompt_owner_submit_prepared_prompt(
+                    session.id(),
+                    PromptQueueItem::new(
+                        &prompt_id,
+                        window.id(),
+                        agent.id(),
+                        "work on the other machine",
+                        PromptStatus::Queued,
+                    ),
+                    false,
+                )
+                .expect("the message should be taken");
+            }
+            app.mark_active_prompt_delivery(
+                session.id(),
+                agent.id(),
+                &turn_of(agent.id()),
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(run),
+                None,
+            )
+            .expect("the turn should run on the worker");
+            led.push(agent.id().to_string());
+        }
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        runtime
+            .detach_attachment(window.id())
+            .expect("the window should close");
+        Self {
+            runtime,
+            session_id: session.id().to_string(),
+            owner: session.owner_user_id().to_string(),
+            lead: lead.id().to_string(),
+            led,
+        }
+    }
+
+    fn prompts(&self, agent_id: &str) -> (Option<PromptQueueItem>, Vec<String>) {
+        let session = self
+            .runtime
+            .owned
+            .session_store
+            .get_session(&self.session_id)
+            .unwrap();
+        let (active, queued) = self
+            .runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, agent_id);
+        let queued = queued.iter().map(|prompt| prompt.id().to_string());
+        (active, queued.collect())
+    }
+
+    async fn turn_ends(&self, agent_id: &str) {
+        let started = std::time::Instant::now();
+        while self
+            .prompts(agent_id)
+            .0
+            .is_some_and(|prompt| prompt.id() == turn_of(agent_id))
+        {
+            assert!(
+                started.elapsed() < TURN_ENDS_WITHIN,
+                "the turn of {agent_id} goes on"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    fn start_goal(&self, agent_id: &str) {
+        let now = crate::session::unix_epoch_ms();
+        for operation in [
+            Operation::Begin {
+                owner: self.owner.clone(),
+                room: self.session_id.clone(),
+                agent: agent_id.to_string(),
+                prompt: turn_of(agent_id),
+                run: Some("goal-run".into()),
+                now,
+            },
+            Operation::StartGoal {
+                task: turn_of(agent_id),
+                owner: self.owner.clone(),
+                objective: "Review the repository".into(),
+                minutes: 10,
+                now,
+            },
+        ] {
+            self.runtime
+                .owned
+                .durable_state_store
+                .agent_lifecycle(operation)
+                .expect("the goal should start");
+        }
+    }
+
+    fn goal_task(&self) -> crate::durable_state::agent_lifecycle::AgentTaskExecution {
+        self.runtime
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(&self.session_id), Some(&self.led[0]))
+            .unwrap()
+            .into_iter()
+            .find(|task| task.goal.is_some())
+            .expect("the goal's task")
+    }
+
+    async fn pause_goal(
+        &self,
+    ) -> Result<crate::durable_state::agent_lifecycle::AgentTaskExecution, crate::error::DaemonError>
+    {
+        let task = self.goal_task();
+        self.runtime
+            .control_goal_for_owner(super::super::super::agent_goal_runtime::GoalControlInput {
+                session_id: &self.session_id,
+                owner: &self.owner,
+                target_agent_id: Some(&self.led[0]),
+                goal_id: &task.goal.as_ref().unwrap().id,
+                revision: task.revision,
+                action: "pause",
+                value: None,
+                sudo: None,
+            })
+            .await
+    }
+
+    async fn end_lead_task(&self) -> Result<(), crate::error::DaemonError> {
+        self.runtime
+            .owned
+            .agent_store
+            .activate_agent_meta_mode(&self.lead, None)
+            .expect("the lead should enter meta mode");
+        self.runtime
+            .mutate_metaagent_task_session(&self.session_id, "metaagent_task_updated", |sessions| {
+                sessions.start_or_update_metaagent_task(
+                    &self.session_id,
+                    &self.lead,
+                    "lead the others",
+                )?;
+                sessions.get_session(&self.session_id)
+            })
+            .expect("the lead's task should start");
+        self.runtime
+            .execute_metaagent_task_request(
+                &self.owner,
+                crate::local::LocalDaemonRequest::AbortMetaagentTask(
+                    crate::local::AbortMetaagentTaskRequest {
+                        session_id: self.session_id.clone(),
+                        metaagent_id: self.lead.clone(),
+                        reason: None,
+                    },
+                ),
+            )
+            .await
+            .map(drop)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pausing_a_goal_stops_its_turn_whose_window_is_gone() {
+    let room = Room::with_led_agents(1).await;
+    let agent = room.led[0].clone();
+    room.start_goal(&agent);
+
+    room.pause_goal()
+        .await
+        .expect("the pause should be taken without an error");
+
+    room.turn_ends(&agent).await;
+    assert_eq!(
+        room.prompts(&agent).0.map(|prompt| prompt.id().to_string()),
+        Some(waiting_of(&agent)),
+        "the person's own waiting message goes on"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pausing_a_goal_takes_back_its_waiting_check_whose_window_is_gone() {
+    let room = Room::with_led_agents(1).await;
+    let agent = room.led[0].clone();
+    let window = room
+        .prompts(&agent)
+        .0
+        .unwrap()
+        .source_attachment_id()
+        .to_string();
+    room.start_goal(&agent);
+    room.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Settle {
+            room: room.session_id.clone(),
+            agent: agent.clone(),
+            prompt: turn_of(&agent),
+            run: "goal-run".into(),
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .expect("the goal's work should end");
+    let check = completion::evaluation(&room.goal_task())
+        .expect("the goal is checked next")
+        .prompt_id
+        .clone();
+    // The goal's own turn is over: another message runs, and the check waits behind it.
+    let session = room
+        .runtime
+        .owned
+        .session_store
+        .get_session(&room.session_id)
+        .unwrap();
+    room.runtime
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, &agent)
+        .expect("the goal's turn should end");
+    let running = room
+        .runtime
+        .owned
+        .prompt_state_owner
+        .activate_next_queued_prompt_for_dispatch(&session, &agent, None)
+        .expect("the queue should be readable")
+        .expect("the other message should run");
+    room.runtime
+        .owned
+        .prompt_state_owner
+        .submit_prepared_prompt_with_queue_policy(
+            &session,
+            PromptQueueItem::new(
+                &check,
+                &window,
+                &agent,
+                "Check completion",
+                PromptStatus::Queued,
+            )
+            .with_prompt_origin(crate::session::PromptOrigin::CompletionCheck),
+            true,
+            true,
+        )
+        .expect("the check should wait");
+    room.runtime
+        .owned
+        .mirror_prompt_owner_agent_state(&room.session_id, &agent)
+        .unwrap();
+    assert_eq!(room.prompts(&agent).1, [check]);
+
+    room.pause_goal()
+        .await
+        .expect("the pause should be taken without an error");
+
+    let (active, queued) = room.prompts(&agent);
+    assert!(queued.is_empty(), "the check still waits: {queued:?}");
+    let active = active.expect("the other message goes on");
+    assert_eq!(active.id(), running.id());
+    assert_ne!(active.status(), PromptStatus::Cancelling);
+    assert_ne!(room.goal_task().state, ExecutionState::Working);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ending_a_leads_task_stops_every_led_agent_whose_window_is_gone() {
+    let room = Room::with_led_agents(3).await;
+
+    room.end_lead_task()
+        .await
+        .expect("the end should be taken without an error");
+
+    for agent in &room.led {
+        room.turn_ends(agent).await;
+        let (active, queued) = room.prompts(agent);
+        assert!(active.is_none(), "a waiting message started: {active:?}");
+        assert!(queued.is_empty(), "{queued:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_led_agent_whose_stop_fails_keeps_its_messages_and_the_others_are_stopped() {
+    let room = Room::with_led_agents(3).await;
+    // The first one the lead comes to: every change of its messages fails to be stored.
+    let failing = room
+        .runtime
+        .owned
+        .agent_store
+        .get_session_agents(&room.session_id)
+        .into_iter()
+        .map(|agent| agent.id().to_string())
+        .find(|agent| room.led.contains(agent))
+        .unwrap();
+    rusqlite::Connection::open(room.runtime.owned.durable_state_store.path())
+        .expect("durable store should open")
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_the_stop BEFORE INSERT ON durable_state_events
+             WHEN NEW.kind = '{kind}'
+               AND json_extract(NEW.payload_json, '$.agent_id') = '{failing}'
+             BEGIN SELECT RAISE(FAIL, 'injected stop failure'); END;",
+            kind = crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND,
+        ))
+        .expect("fault trigger should install");
+
+    room.end_lead_task()
+        .await
+        .expect_err("the person hears that one agent was not stopped");
+
+    assert_eq!(
+        room.prompts(&failing).1,
+        [waiting_of(&failing)],
+        "no message is dropped before the stop has worked"
+    );
+    for agent in room.led.iter().filter(|agent| **agent != failing) {
+        room.turn_ends(agent).await;
+        let (active, queued) = room.prompts(agent);
+        assert!(active.is_none(), "a waiting message started: {active:?}");
+        assert!(queued.is_empty(), "{queued:?}");
+    }
+}

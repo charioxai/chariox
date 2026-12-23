@@ -1180,6 +1180,7 @@ impl KernelRuntimeState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn cancel_agent_prompt_with_external_authority(
         &self,
         session_id: &str,

@@ -22,6 +22,13 @@ pub(crate) fn parse_meta_slash_command(prompt: &str) -> Option<MetaSlashCommand>
     Some(MetaSlashCommand { task_prompt })
 }
 
+/// A turn marked as stopping, and what is left to do for its stop. `window` sent the turn.
+enum ControlledStop {
+    Local(crate::app::KernelPromptAbortDispatch),
+    WithoutProvider { prompt_id: String, window: String },
+    Leased { prompt_id: String, window: String },
+}
+
 impl KernelRuntimeState {
     /// Keep rejected task mutations invisible to session readers and activity sampling.
     pub(super) fn mutate_metaagent_task_session(
@@ -756,13 +763,14 @@ impl KernelRuntimeState {
                 // The durable task transition has committed. Settle its cancellation
                 // under kernel authority even if the initiating grant is revoked.
                 let settlement = self.with_external_command_authority(None);
-                settlement
+                let own_turn = settlement
                     .cancel_active_metaagent_prompt_if_any(
                         &request.session_id,
                         &metaagent,
                         "abort_metaagent_task",
                     )
-                    .await?;
+                    .await;
+                // The agents it leads are stopped although its own stop failed.
                 settlement
                     .cancel_controlled_regular_agent_work(
                         &request.session_id,
@@ -770,6 +778,7 @@ impl KernelRuntimeState {
                         "abort_metaagent_task",
                     )
                     .await?;
+                own_turn?;
                 let session = settlement
                     .deactivate_meta_mode_for_terminal_task(
                         &request.session_id,
@@ -825,57 +834,184 @@ impl KernelRuntimeState {
             .filter(|agent| !agent.is_metaagent())
             .filter(|agent| agent.parent_agent_id() == Some(metaagent.id()))
             .collect::<Vec<_>>();
+        // An agent whose stop fails leaves the others to be stopped all the same.
+        let mut first_error = None;
         for agent in controlled_agents {
             self.authorize_current_external_command()?;
-            let _ = self
-                .owned
-                .remove_queued_prompts_for_agent(session_id, agent.id())?;
-            let session = self.owned.session_store.get_session(session_id)?;
-            let Some(active_prompt) = self
-                .owned
-                .prompt_state_owner
-                .active_prompt_for_agent(&session, agent.id())
-            else {
-                continue;
-            };
-            if active_prompt.status() == crate::session::PromptStatus::Cancelling {
-                continue;
+            if let Err(error) = self.stop_controlled_agent(session_id, &agent).await {
+                crate::logging::warn_with_fields(
+                    "metaagent.task",
+                    "failed to cancel controlled worker prompt",
+                    serde_json::json!({
+                        "operation": operation,
+                        "session_id": session_id,
+                        "metaagent_id": metaagent.id(),
+                        "worker_agent_id": agent.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+                first_error.get_or_insert(error);
             }
-            let attachment_id = active_prompt.source_attachment_id().to_string();
-            match self
-                .cancel_agent_prompt_with_external_authority(
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Stops the agent's turn and drops what waits behind it. The stop is taken first, so a stop
+    /// that fails leaves the waiting messages; they go before the turn ends, so none of them
+    /// starts in its place.
+    async fn stop_controlled_agent(
+        &self,
+        session_id: &str,
+        agent: &crate::agent::AgentInstance,
+    ) -> Result<(), DaemonError> {
+        let mut stopping = Vec::new();
+        let taken = loop {
+            let turn = match self.running_controlled_prompt(session_id, agent.id()) {
+                Ok(turn) => turn,
+                Err(error) => break Err(error),
+            };
+            if let Some(turn) = turn {
+                match self.begin_controlled_stop(session_id, agent, &turn) {
+                    Ok(stop) => stopping.extend(stop),
+                    Err(error) => break Err(error),
+                }
+            }
+            if let Err(error) = self
+                .owned
+                .remove_queued_prompts_for_agent(session_id, agent.id())
+            {
+                break Err(error);
+            }
+            // The turn may have ended by itself and started a waiting message just before.
+            match self.running_controlled_prompt(session_id, agent.id()) {
+                Ok(None) => break Ok(()),
+                Ok(Some(_)) => {}
+                Err(error) => break Err(error),
+            }
+        };
+        let mut result = taken;
+        for stop in stopping {
+            let finished = self
+                .finish_controlled_stop(session_id, agent.id(), stop)
+                .await;
+            result = result.and(finished);
+        }
+        result
+    }
+
+    /// The agent's turn, unless it is being stopped already.
+    fn running_controlled_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<crate::session::PromptQueueItem>, DaemonError> {
+        let session = self.owned.session_store.get_session(session_id)?;
+        Ok(self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .filter(|prompt| prompt.status() != crate::session::PromptStatus::Cancelling))
+    }
+
+    /// Marks exactly this turn as stopping. The window that sent it may be gone. `None`: it has
+    /// ended by itself.
+    fn begin_controlled_stop(
+        &self,
+        session_id: &str,
+        agent: &crate::agent::AgentInstance,
+        turn: &crate::session::PromptQueueItem,
+    ) -> Result<Option<ControlledStop>, DaemonError> {
+        let begun = if agent.remote_execution().is_some() {
+            self.owned
+                .begin_remote_prompt_cancellation_if_matches(
                     session_id,
                     agent.id(),
-                    &attachment_id,
+                    turn.source_attachment_id(),
+                    Some(turn.id()),
+                )
+                .map(|begun| {
+                    begun.map(|_| {
+                        self.end_stopped_remote_prompt_after_grace(
+                            session_id,
+                            agent.id(),
+                            turn.id(),
+                        );
+                        ControlledStop::Leased {
+                            prompt_id: turn.id().to_string(),
+                            window: turn.source_attachment_id().to_string(),
+                        }
+                    })
+                })
+        } else {
+            match self.owned.cancel_local_prompt_if_matches(
+                session_id,
+                agent.id(),
+                turn.source_attachment_id(),
+                Some(turn.id()),
+            ) {
+                Ok(cancellation) => Ok(cancellation
+                    .and_then(|cancellation| cancellation.dispatch)
+                    .map(ControlledStop::Local)),
+                Err(DaemonError::NoActiveProviderRun { .. }) => {
+                    let session = self.owned.session_store.get_session(session_id)?;
+                    let begun = self
+                        .owned
+                        .prompt_state_owner
+                        .begin_cancelling_prompt_if_matches(&session, agent.id(), Some(turn.id()));
+                    self.owned
+                        .mirror_prompt_owner_agent_state(session_id, agent.id())?;
+                    Ok(begun.map(|_| ControlledStop::WithoutProvider {
+                        prompt_id: turn.id().to_string(),
+                        window: turn.source_attachment_id().to_string(),
+                    }))
+                }
+                Err(error) => Err(error),
+            }
+        };
+        match begun {
+            Err(DaemonError::NoActivePrompt { .. }) => Ok(None),
+            begun => begun,
+        }
+    }
+
+    async fn finish_controlled_stop(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        stop: ControlledStop,
+    ) -> Result<(), DaemonError> {
+        let finished = match stop {
+            ControlledStop::Local(dispatch) => {
+                self.spawn_prompt_abort(dispatch, self.provider_runtime_lanes.clone());
+                return Ok(());
+            }
+            ControlledStop::WithoutProvider { prompt_id, window } => self
+                .cancel_local_prompt_without_provider(
+                    session_id,
+                    agent_id,
+                    &prompt_id,
+                    self.owned.cancel_initiator(&window),
+                )
+                .await
+                .map(|_| ()),
+            ControlledStop::Leased { prompt_id, window } => self
+                .cancel_remote_agent_prompt_if_matches(
+                    session_id,
+                    agent_id,
+                    &window,
+                    Some(&prompt_id),
                     self.external_command_authority.as_ref().map(
                         super::external_command_authority::ExternalCommandAuthority::as_request,
                     ),
                 )
                 .await
-            {
-                Ok(cancellation) => {
-                    if let Some(dispatch) = cancellation.dispatch {
-                        self.spawn_prompt_abort(dispatch, self.provider_runtime_lanes.clone());
-                    }
-                }
-                Err(DaemonError::NoActivePrompt { .. }) => {}
-                Err(error) => {
-                    crate::logging::warn_with_fields(
-                        "metaagent.task",
-                        "failed to cancel controlled worker prompt",
-                        serde_json::json!({
-                            "operation": operation,
-                            "session_id": session_id,
-                            "metaagent_id": metaagent.id(),
-                            "worker_agent_id": agent.id(),
-                            "error": error.to_string(),
-                        }),
-                    );
-                    return Err(error);
-                }
-            }
+                .map(|_| ()),
+        };
+        match finished {
+            // It ended meanwhile.
+            Err(DaemonError::NoActivePrompt { .. }) => Ok(()),
+            finished => finished,
         }
-        Ok(())
     }
 
     pub(crate) async fn cancel_active_metaagent_prompt_if_any(
@@ -898,10 +1034,11 @@ impl KernelRuntimeState {
         }
         let attachment_id = self.ensure_metaagent_task_attachment(session_id, metaagent)?;
         match self
-            .cancel_agent_prompt_with_external_authority(
+            .cancel_agent_prompt_if_matches_with_external_authority(
                 session_id,
                 metaagent.id(),
                 &attachment_id,
+                Some(active_prompt.id()),
                 self.external_command_authority
                     .as_ref()
                     .map(super::external_command_authority::ExternalCommandAuthority::as_request),

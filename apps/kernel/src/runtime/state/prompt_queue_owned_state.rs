@@ -2274,6 +2274,18 @@ impl KernelRuntimeOwnedState {
         prompt_id: &str,
     ) -> Result<crate::app::KernelQueuedPromptCancellation, DaemonError> {
         let _ = self.ensure_attachment_in_session(session_id, attachment_id)?;
+        self.cancel_queued_prompt_of_any_window(session_id, agent_id, attachment_id, prompt_id)
+    }
+
+    /// As `cancel_queued_prompt`, for a caller with its own authority over the prompt:
+    /// `attachment_id` is only the window that sent it, and that may be gone.
+    pub(super) fn cancel_queued_prompt_of_any_window(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        attachment_id: &str,
+        prompt_id: &str,
+    ) -> Result<crate::app::KernelQueuedPromptCancellation, DaemonError> {
         let target_agent = self.agent_store.get_agent(agent_id)?;
         if target_agent.session_id() != session_id {
             return Err(DaemonError::AgentNotInSession {

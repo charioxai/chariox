@@ -755,7 +755,7 @@ impl KernelRuntimeState {
                     || Some(p.id()) == task.pending_prompt_id.as_deref()
                     || Some(p.id()) == check
             }) {
-                self.owned.cancel_queued_prompt(
+                self.owned.cancel_queued_prompt_of_any_window(
                     &task.room_id,
                     &task.agent_id,
                     prompt.source_attachment_id(),
@@ -771,16 +771,22 @@ impl KernelRuntimeState {
         else {
             return Ok(());
         };
-        if let Some(cancellation) = self
-            .cancel_remote_agent_prompt_if_remote(
+        // The turn is named: the window that sent it may be gone, and its successor is not meant.
+        let remote = match self
+            .cancel_remote_agent_prompt_if_matches(
                 &task.room_id,
                 &task.agent_id,
                 prompt.source_attachment_id(),
-                None,
+                Some(prompt.id()),
                 None,
             )
-            .await?
+            .await
         {
+            // It ended by itself meanwhile.
+            Err(DaemonError::NoActivePrompt { .. }) => return Ok(()),
+            remote => remote?,
+        };
+        if let Some(cancellation) = remote {
             if let Some(dispatch) = cancellation.dispatch {
                 self.spawn_prompt_abort(dispatch, self.provider_runtime_lanes.clone());
             }
@@ -952,7 +958,7 @@ impl KernelRuntimeState {
         let session = self.owned.session_store.get_session(&task.room_id)?;
         if let Some(queue) = session.queued_prompts_for_agent(&task.agent_id) {
             for prompt in queue.iter().filter(|p| p.id() == check) {
-                self.owned.cancel_queued_prompt(
+                self.owned.cancel_queued_prompt_of_any_window(
                     &task.room_id,
                     &task.agent_id,
                     prompt.source_attachment_id(),

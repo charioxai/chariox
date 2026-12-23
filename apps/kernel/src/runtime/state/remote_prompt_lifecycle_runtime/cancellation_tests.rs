@@ -4,6 +4,8 @@ mod cancelled_child_notice_tests;
 mod completed_cancellation_tests;
 #[path = "deadline_cancellation_tests.rs"]
 mod deadline_cancellation_tests;
+#[path = "stop_without_window_tests.rs"]
+mod stop_without_window_tests;
 #[path = "sweep_stall_tests.rs"]
 mod sweep_stall_tests;
 

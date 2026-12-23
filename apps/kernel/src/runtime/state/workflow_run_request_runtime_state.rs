@@ -546,10 +546,11 @@ impl KernelRuntimeState {
             .collect::<Vec<_>>();
         for (agent_id, attachment_id, prompt_id) in active_agents {
             let cancellation = match self
-                .cancel_agent_prompt_with_external_authority(
+                .cancel_agent_prompt_if_matches_with_external_authority(
                     session_id,
                     &agent_id,
                     &attachment_id,
+                    Some(&prompt_id),
                     // The interrupt and queued-prompt removal already committed atomically.
                     // Cancellation is required kernel settlement of that transition.
                     None,

@@ -8,6 +8,7 @@ use super::remote_prompt_worker_submission_runtime::remote_prompt_error_should_r
 use super::*;
 
 impl KernelRuntimeState {
+    #[cfg(test)]
     pub(super) async fn cancel_remote_agent_prompt_if_remote(
         &self,
         session_id: &str,
