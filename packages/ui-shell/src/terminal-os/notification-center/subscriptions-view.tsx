@@ -168,9 +168,9 @@ export const SubscriptionsView = memo(function SubscriptionsView({ navigator, en
   })
   const subscriptionColumns = useMemo<readonly DataTableColumn<SubscriptionEntry>[]>(() => [
     { key: "subscriber", label: "Subscriber", width: "21%", sort: { value: entry => rowWords(entry, kernels).who } },
-    { key: "source", label: "Source", width: "24%", sort: { value: entry => rowWords(entry, kernels).source } },
+    { key: "source", label: "Source", width: "22%", sort: { value: entry => rowWords(entry, kernels).source } },
     { key: "filter", label: "Only when", width: "19%", sort: { value: entry => rowWords(entry, kernels).filter } },
-    { key: "lastFired", label: "Last fired", width: "10%", align: "right", numeric: true, sort: { value: entry => rowWords(entry, kernels).lastFiredAtMs, defaultDirection: "descending" } },
+    { key: "lastFired", label: "Last fired", width: "12%", align: "right", numeric: true, sort: { value: entry => rowWords(entry, kernels).lastFiredAtMs, defaultDirection: "descending" } },
     { key: "fired", label: "Fired", width: "8%", align: "right", numeric: true, sort: { value: entry => rowWords(entry, kernels).fired, defaultDirection: "descending" } },
     { key: "health", label: "Health", width: "18%", sort: { value: entry => healthWords[rowWords(entry, kernels).health] } },
     { key: "actions", label: "Actions", srOnly: true, width: "calc(var(--px) * 34)" },

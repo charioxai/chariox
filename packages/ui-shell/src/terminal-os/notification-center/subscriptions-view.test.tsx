@@ -1,0 +1,34 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import "../test-dom.js"
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act, type ComponentProps } from "react"
+import { createRoot } from "react-dom/client"
+import { SubscriptionsView } from "./subscriptions-view.js"
+
+;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+// Measured in Chrome at the usual text size: the words "Last fired" take 60 px; the sort arrow, its gap and the cell's padding take 32 px.
+const LAST_FIRED_HEADING = 92
+// The shared table never gets narrower than 864 px (it scrolls instead); the row menu's column takes a fixed 34 px of that.
+const SHARED_WIDTH_AT_THE_NARROWEST = 864 - 34
+
+test("the heading Last fired of the Subscriptions table fits at the table's smallest width", async t => {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  const props = { navigator: {}, entries: [], kernels: [], actions: {}, selected: null, select: () => {}, openTurn: () => {} } as unknown as ComponentProps<typeof SubscriptionsView>
+  await act(async () => { root.render(<SubscriptionsView {...props} />) })
+
+  const headings = [...container.querySelectorAll("thead th")].map(heading => (heading.textContent ?? "").trim())
+  const widths = [...container.querySelectorAll<HTMLTableColElement>("colgroup col")].map(column => column.style.width)
+  assert.equal(widths.length, headings.length)
+  const shares = widths.filter(width => /^[\d.]+%$/.test(width)).map(Number.parseFloat)
+  assert.equal(shares.length, widths.length - 1, "every column but the row menu has a share")
+  assert.equal(shares.reduce((sum, share) => sum + share, 0), 100)
+
+  const lastFired = Number.parseFloat(widths[headings.indexOf("Last fired")] ?? "")
+  assert.ok(SHARED_WIDTH_AT_THE_NARROWEST * lastFired / 100 >= LAST_FIRED_HEADING, `${lastFired}% is too narrow for the heading`)
+})
