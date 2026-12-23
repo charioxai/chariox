@@ -132,11 +132,13 @@ export const filesStyles = `
 .terminal-os .files-sync-field { display: grid; gap: var(--density-pad-block); color: var(--muted); }
 .terminal-os .files-sync-field :is(input, select) { width: 100%; box-sizing: border-box; min-height: var(--density-row); padding: var(--density-pad-block) var(--density-pad-inline); border-radius: var(--density-radius); border: var(--rule); background: var(--panel); color: var(--ink); font: inherit; }
 @container files-window (max-width: 440px) {
-  .terminal-os .files-toolbar { padding: var(--density-pad-block) var(--density-pad-inline); gap: calc(var(--density-pad-block) / 2); }
+  .terminal-os .files-toolbar { flex-wrap: wrap; overflow-x: visible; padding: var(--density-pad-block) var(--density-pad-inline); gap: calc(var(--density-pad-block) / 2); }
   .terminal-os .files-toolbar > .files-kernel-picker { flex: 0 0 auto; min-width: calc(var(--density-gap) * 8); }
   .terminal-os .files-toolbar-spacer { display: none; }
+  .terminal-os .files-switch + .files-switch { margin-left: 0; }
   .terminal-os .files-switch .window-tab { padding: 0 var(--density-pad-block); }
   .terminal-os .files-column { flex: 0 0 min(calc(var(--room-panel-w) + var(--density-gap) * 6), 85%); }
+  .terminal-os .files-columns > .files-column:last-child:not(.files-preview) { flex: 1 0 100%; max-width: 100%; }
   .terminal-os .files-column.files-preview { flex: 1 0 100%; }
 }
 @media (max-width: 768px) {

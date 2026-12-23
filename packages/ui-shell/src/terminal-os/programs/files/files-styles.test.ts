@@ -1,0 +1,34 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+import { filesStyles } from "./files-styles.js"
+
+function containerBlock(css: string, query: string): string {
+  const start = css.indexOf(query)
+  assert.notEqual(start, -1, `expected ${query} block in filesStyles`)
+  const open = css.indexOf("{", start)
+  assert.notEqual(open, -1)
+  let depth = 0
+  for (let i = open; i < css.length; i += 1) {
+    if (css[i] === "{") depth += 1
+    else if (css[i] === "}") {
+      depth -= 1
+      if (depth === 0) return css.slice(open + 1, i)
+    }
+  }
+  throw new Error(`unclosed block for ${query}`)
+}
+
+test("Row 1661: narrow Files drawer wraps toolbar buttons without sideways scrolling and constrains last column width", () => {
+  const narrow = containerBlock(filesStyles, "@container files-window (max-width: 440px)")
+
+  const toolbarRule = /\.terminal-os\s+\.files-toolbar\s*\{([^}]*)\}/.exec(narrow)
+  assert.ok(toolbarRule, "narrow files-window container must style .files-toolbar")
+  assert.match(toolbarRule[1]!, /flex-wrap:\s*wrap/, "narrow Files toolbar must wrap buttons so all actions are reachable without moving sideways")
+  assert.match(toolbarRule[1]!, /overflow-x:\s*visible/, "narrow Files toolbar must not hide buttons behind horizontal scrolling")
+
+  const lastColRule = /\.files-columns\s*>\s*\.files-column:last-child:not\(\.files-preview\)\s*\{([^}]*)\}/.exec(narrow)
+  assert.ok(lastColRule, "narrow files-window container must override .files-columns > .files-column:last-child:not(.files-preview) so 232px min basis does not clip filenames on the left")
+  assert.match(lastColRule[1]!, /flex:\s*1\s+0\s+100%|max-width:\s*100%/, "narrow last column must stay within 100% container width instead of overflowing 232px")
+})
