@@ -871,7 +871,11 @@ export function startBrowserPage(options: {
     if(!active||options.inputAllowed?.()===false)return
     const pending=transition?.showing?transition.input(value):display!.input(value)
     displayInputs.add(pending)
-    void pending.then(()=>cadence.wake()).catch(error=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused(browserFailureReason(error)))}).finally(()=>displayInputs.delete(pending))
+    void pending.then(()=>cadence.wake()).catch(error=>{
+      if(!active||options.inputAllowed?.()===false)return
+      const message=browserInputRefused(browserFailureReason(error))
+      if(value.kind==='text'||value.kind==='key')typingLost(message);else options.onError(message)
+    }).finally(()=>displayInputs.delete(pending))
   }
   // Sent without waiting for replies, like live typing: the kernel takes display input in arrival order.
   const flushHeldTyping=()=>{

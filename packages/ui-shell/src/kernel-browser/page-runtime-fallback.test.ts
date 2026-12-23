@@ -538,3 +538,34 @@ for (const site of ["same", "other"] as const) test(`row 1666: typing that waite
     assert.equal(lost.length > 0, site === "other")
   } finally { await runtime.close() }
 })
+
+test("row 1666: a letter the kernel refuses in the video is shown to the person, a refused click only reaches the log", async () => {
+  const { container, canvas } = fakeSurface()
+  const lost: string[] = [], errors: string[] = []
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas,
+      onMode() {}, onError: message => { if (message) errors.push(message) }, onMirror() {}, onTypingLost: message => lost.push(message),
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        setTimeout(() => h.packet({ wire: 2, sequence: 1, fallback: "byte_budget" }), 0)
+        return { renderer: { frame: {}, painted: false }, close: async () => {} }
+      }) as any,
+      display: (async () => ({
+        viewport: { width: 910, height: 460 }, documentId: "d1",
+        next: async () => { await new Promise(resolve => setTimeout(resolve, 10)); return true },
+        input: async () => { throw Error("refused") }, close: async () => {},
+      })) as any,
+    },
+  )
+  try {
+    for (let i = 0; i < 80 && canvas.hidden !== false; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    runtime.input({ kind: "click", x: 1, y: 1 } as any); await tick()
+    assert.equal(errors.length, 1); assert.deepEqual(lost, [])
+    runtime.input({ kind: "text", text: "a" }); await tick()
+    assert.equal(lost.length, 1); assert.equal(errors.length, 2)
+  } finally { await runtime.close() }
+})
