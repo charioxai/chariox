@@ -1,7 +1,7 @@
 # Phone and machine settings
 
 Use this when the person asks you to change a setting on the machine a kernel runs on: Wi-Fi,
-Bluetooth, mobile data, the SIM, the sound volume or the screen brightness, to read its battery,
+Bluetooth, mobile data, the SIM, the sound volume, the screen brightness or battery saving, to read its battery,
 to check recent calls or notifications, or to look up, add or change a contact in its address
 book. The kernel controls each one through the same Linux service the phone's own shell and apps
 use, so what you change shows up in the shell's quick settings and in the phone's contacts app
@@ -41,7 +41,7 @@ person which service is missing and do not retry. Off Linux every area is absent
 | `modem` | ModemManager | `op: "mobile"` |
 | `sound` | PipeWire, with its tools `pw-dump` and `wpctl` | `op: "sound"` |
 | `display` | the kernel backlight, through logind | `op: "display"` |
-| `power` | UPower | `op: "power"`, read only |
+| `power` | UPower | `op: "power"`: read the battery, turn battery saving on or off |
 | `camera` | PipeWire / libcamera (and flash LEDs) | `op: "camera"` or `camera` room command (`chariox.commands.docs`) |
 | `contacts` | the phone's address book (evolution-data-server) | `op: "contacts"` |
 | `airplane` | NetworkManager and BlueZ | `op: "airplane"` |
@@ -162,9 +162,14 @@ and over.
 - `{"op": "power", "action": "status"}`: `battery_percent`, `state` (`charging`, `discharging`,
   `full`, `not_charging` or `unknown`), `on_external_power`, `warning` (`none`, `low`, `critical`
   or `shutdown_imminent`) and, when the machine can estimate them, `seconds_to_empty` while it
-  discharges and `seconds_to_full` while it charges.
+  discharges and `seconds_to_full` while it charges. `battery_saving` tells whether battery
+  saving is on.
+- `{"op": "power", "action": "set_battery_saving", "enabled": true}`: movement on the screen gets
+  simpler, so the battery lasts longer; `false` ends it. It ends by itself when the battery
+  charges to 80 percent. Turned on at 80 percent or more, it stays until the next charge passes
+  80 percent. At 20 percent the machine asks its person once.
 
-The battery is read only. `not_charging` on external power is normal, for example at a charge
+`not_charging` on external power is normal, for example at a charge
 limit. A machine with several batteries reports them as one. A desktop or a server answers
 `power_no_battery`: that is normal, so say so and do not retry.
 

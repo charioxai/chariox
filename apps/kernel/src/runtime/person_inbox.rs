@@ -1242,7 +1242,8 @@ impl OwnedInbox {
             let action = provider_account::action(notice)
                 .or_else(|| sms::action(notice))
                 .or_else(|| phone::action(notice))
-                .or_else(|| app::action(notice));
+                .or_else(|| app::action(notice))
+                .or_else(|| device_action(notice, &self.kernel_id));
             let room = self
                 .sessions
                 .iter()
@@ -1365,6 +1366,14 @@ fn interaction_agent_is_live(session: &RuntimeSession, interaction: &RuntimeInte
         .agents()
         .iter()
         .any(|agent| agent.id() == agent_id && !agent.archived())
+}
+
+/// What a card about this machine's own device offers. Off Linux nothing raises one.
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+use device::action as device_action;
+#[cfg(not(any(all(target_os = "linux", not(chariox_device_unsupported)), test)))]
+fn device_action(_notice: &StoredNotice, _kernel_id: &str) -> Option<PersonInboxNoticeAction> {
+    None
 }
 
 fn notice_card_type(notice: &StoredNotice) -> Option<&'static str> {

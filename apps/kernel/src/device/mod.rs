@@ -21,6 +21,7 @@ use zbus::{fdo::DBusProxy, names::BusName, Connection};
 mod airplane;
 #[cfg(test)]
 mod airplane_tests;
+mod battery_saving;
 mod bluetooth;
 #[cfg(test)]
 pub(crate) mod bluetooth_tests;
@@ -86,7 +87,7 @@ mod vcard;
 #[cfg(test)]
 mod vcard_tests;
 
-pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
+pub(crate) use event_kinds::{BatteryQuestion, DeviceCondition, DeviceEvent, DeviceSignal};
 pub(crate) use pairing::{
     PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT,
 };
@@ -123,6 +124,9 @@ pub struct DeviceEnvironment {
     pub devices: std::sync::Arc<crate::device_interface::DeviceRegistry>,
     /// Shared persisted call/ringer volume state file (`~/.config/chariox/call-volume.json`).
     pub ringer_volume_path: Option<PathBuf>,
+    /// Where the machine's own services read the battery mode. The device pack makes its
+    /// directory.
+    pub battery_mode_path: Option<PathBuf>,
     pub waits: DeviceWaits,
 }
 
@@ -195,6 +199,7 @@ impl DeviceEnvironment {
             lock_state_path: crate::config::default_state_dir().join("device-lock.json"),
             devices: crate::device_interface::DeviceRegistry::of_this_machine(),
             ringer_volume_path: default_ringer_volume_path(),
+            battery_mode_path: Some(PathBuf::from("/run/chariox-battery/mode")),
             waits: DeviceWaits::default(),
         }
     }
@@ -223,6 +228,7 @@ impl DeviceEnvironment {
             lock_state_path: dir.join("device-lock.json"),
             devices: Default::default(),
             ringer_volume_path: Some(dir.join("call-volume.json")),
+            battery_mode_path: None,
             waits: DeviceWaits::default(),
         }
     }
@@ -319,6 +325,7 @@ pub struct DeviceServices {
     panels: Panels,
     radio_lock: tokio::sync::Mutex<()>,
     notification_lock: tokio::sync::Mutex<()>,
+    battery_saving: battery_saving::BatterySaving,
     #[cfg(test)]
     test_contacts: std::sync::Mutex<Option<TestContacts>>,
     #[cfg(test)]
@@ -366,6 +373,7 @@ impl DeviceServices {
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
+            battery_saving: Default::default(),
             #[cfg(test)]
             test_contacts: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -393,6 +401,7 @@ impl DeviceServices {
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
+            battery_saving: Default::default(),
             test_contacts: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_data_cut: Default::default(),
@@ -423,6 +432,7 @@ impl DeviceServices {
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
+            battery_saving: Default::default(),
             test_contacts: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_data_cut: Default::default(),
@@ -951,9 +961,14 @@ impl DeviceServices {
             }
             DeviceCommand::Power(command) => {
                 let system = self.system(waits.call).await?;
-                let power = power::Power::new(&system, &self.environment.power_supply_dir)
-                    .run(command)
+                let mut power = power::Power::new(&system, &self.environment.power_supply_dir)
+                    .status()
                     .await?;
+                if let crate::local::PowerCommand::SetBatterySaving { enabled } = command {
+                    self.set_battery_saving(enabled, power.battery_percent)
+                        .await?;
+                }
+                power.battery_saving = Some(self.battery_saving_on().await);
                 Ok(DeviceResult::Power { power })
             }
             DeviceCommand::Contacts(command) => {

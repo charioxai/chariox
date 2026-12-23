@@ -626,3 +626,23 @@ async fn leased_agent_room_run_command_routes_phone_surfaces_for_owner_and_forei
         without_sudo.payload
     );
 }
+
+/// Row 1827: an agent of the person turns battery saving on and off with the page's own request.
+#[test]
+fn settings_power_turns_battery_saving_on_and_off() {
+    for enabled in [true, false] {
+        let command = format!("{{\"enabled\":{enabled}}}");
+        let request = crate::transport::runtime_tools::phone_surfaces::command_request(&[
+            "settings".into(),
+            "power".into(),
+            "set_battery_saving".into(),
+            command,
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            request["request"]["Device"]["command"],
+            serde_json::json!({"op": "power", "action": "set_battery_saving", "enabled": enabled})
+        );
+    }
+}

@@ -218,6 +218,14 @@ pub enum PersonInboxNoticeAction {
         item_data: Option<serde_json::Value>,
         label: String,
     },
+    /// Turns battery saving on at the machine `kernel_id`, whose battery is short. Only the
+    /// device that is this machine asks its person; `dismiss_label` is what the card's
+    /// Dismiss is called there.
+    TurnOnBatterySaving {
+        kernel_id: String,
+        label: String,
+        dismiss_label: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

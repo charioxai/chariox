@@ -81,6 +81,7 @@ impl PrivateBus {
             lock_state_path: dir.join("device-lock.json"),
             devices: Default::default(),
             ringer_volume_path: Some(dir.join("call-volume.json")),
+            battery_mode_path: None,
             waits: super::DeviceWaits {
                 call: wait,
                 wifi_join: wait,

@@ -64,7 +64,7 @@ pub enum DeviceCommand {
     Sound(SoundCommand),
     /// Screen brightness: read from the kernel backlight, set through logind.
     Display(DisplayCommand),
-    /// Battery and charging through UPower; read only.
+    /// Battery and charging through UPower, and battery saving.
     Power(PowerCommand),
     /// The person's address book through evolution-data-server, the one the phone's own apps use.
     Contacts(ContactsCommand),
@@ -292,6 +292,8 @@ pub enum DisplayCommand {
 pub enum PowerCommand {
     /// The battery's charge, whether it charges, and whether the machine is on external power.
     Status,
+    /// Turns battery saving on or off on a machine with a battery.
+    SetBatterySaving { enabled: bool },
 }
 
 /// How many contacts `list` answers with when the request names no `limit`.
@@ -876,6 +878,9 @@ pub struct PowerState {
     /// Why a plugged-in battery is not actively charging; omitted while charging or unplugged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_charging_reason: Option<NotChargingReason>,
+    /// Whether battery saving is on; absent from a kernel that does not know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_saving: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

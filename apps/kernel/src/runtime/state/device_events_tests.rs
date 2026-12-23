@@ -208,6 +208,77 @@ async fn a_low_battery_and_a_locked_sim_are_inbox_notices_for_as_long_as_they_la
 }
 
 #[tokio::test]
+async fn the_battery_saving_question_stands_alone_and_leaves_when_it_is_answered() {
+    let rig = rig().await;
+    let kernel_id = rig.runtime.owned.config_projection.snapshot().daemon_id;
+    let titles = || -> Vec<String> {
+        let notices = rig.device_notices();
+        notices.into_iter().map(|notice| notice.title).collect()
+    };
+    let low = |holds| {
+        rig.runtime
+            .take_device_signal(DeviceSignal::Condition {
+                condition: DeviceCondition::BatteryLow,
+                holds,
+            })
+            .unwrap();
+    };
+    let question = |asks| {
+        rig.runtime.device_services().ask_battery_saving(asks);
+        rig.runtime.reconcile_battery_question().unwrap();
+    };
+    low(true);
+    assert_eq!(titles(), ["Battery is low"]);
+
+    question(Some(20));
+    let notices = rig.device_notices();
+    assert_eq!(notices.len(), 1, "never two cards about one battery");
+    assert_eq!(notices[0].title, "Turn on battery saving?");
+    assert_eq!(
+        notices[0].body.as_deref(),
+        Some("The battery is at 20%. Movement on the screen gets simpler, so it lasts longer.")
+    );
+    assert_eq!(
+        notices[0].action,
+        Some(crate::local::PersonInboxNoticeAction::TurnOnBatterySaving {
+            kernel_id,
+            label: "Turn on".into(),
+            dismiss_label: "Not now".into(),
+        })
+    );
+
+    // Turned on: the low battery was said already.
+    question(None);
+    assert_eq!(titles(), Vec::<String>::new());
+    low(true);
+    assert_eq!(titles(), Vec::<String>::new());
+    low(false);
+
+    // Both at once, the low battery first: the question is the one card, and "Not now" ends both.
+    rig.runtime.device_services().ask_battery_saving(Some(15));
+    low(true);
+    assert_eq!(titles(), ["Turn on battery saving?"]);
+    rig.runtime
+        .durable_state_store()
+        .set_person_inbox_card_state(
+            &rig.runtime
+                .provider_account_authority_owner_user_id(&rig.runtime.kernel_owner_user_id()),
+            vec!["device:battery_saving_question".into()],
+            crate::local::InboxCardChange::Dismiss {},
+            crate::session::unix_epoch_ms(),
+        )
+        .unwrap();
+    rig.runtime.reconcile_battery_question().unwrap();
+    low(true);
+    assert_eq!(titles(), Vec::<String>::new());
+    // Charged and low again without a question, as with battery saving on.
+    question(None);
+    low(false);
+    low(true);
+    assert_eq!(titles(), ["Battery is low"]);
+}
+
+#[tokio::test]
 async fn a_failed_call_recovery_is_one_inbox_notice_and_a_recovery_is_none() {
     let rig = rig().await;
     let failed = |holds| {

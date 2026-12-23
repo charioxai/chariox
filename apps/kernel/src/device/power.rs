@@ -1,10 +1,10 @@
 //! Battery and charging through UPower, the service the phone shell's battery indicator reads.
 //! UPower's display device is the one battery the shell shows, combined from every battery the
-//! machine has. Read only.
+//! machine has. Battery saving is Chariox's own (`battery_saving`).
 use super::signals::{Place, Watched};
 use super::{log_warn, properties, timed_out};
 use crate::error::DaemonError;
-use crate::local::{BatteryState, BatteryWarning, NotChargingReason, PowerCommand, PowerState};
+use crate::local::{BatteryState, BatteryWarning, NotChargingReason, PowerState};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -200,12 +200,12 @@ pub(super) fn classify_not_charging_reason(
     None
 }
 
-/// The display device says each change of the battery's state and warning level.
+/// The display device says each change of the battery's state, warning level and charge.
 pub(super) const WATCHED: Watched = Watched {
     service: super::POWER,
     objects: Place::At(DISPLAY_DEVICE),
     properties: &[(DEVICE, &["IsPresent", "State", "WarningLevel"])],
-    levels: &[],
+    levels: &[(DEVICE, "Percentage")],
     signals: &[],
     object_manager: None,
 };
@@ -246,6 +246,7 @@ pub(super) struct Battery {
     pub(super) low: bool,
     pub(super) full: bool,
     pub(super) percent: u8,
+    pub(super) state: BatteryState,
 }
 
 /// The battery now; `None` on a machine without one and while UPower does not answer.
@@ -255,6 +256,7 @@ pub(super) async fn battery(bus: &Connection) -> Option<Battery> {
         low: power.warning != BatteryWarning::None,
         full: power.state == BatteryState::Full,
         percent: power.battery_percent,
+        state: power.state,
     })
 }
 
@@ -271,13 +273,7 @@ impl<'a> Power<'a> {
         }
     }
 
-    pub(super) async fn run(&self, command: PowerCommand) -> Result<PowerState, DaemonError> {
-        match command {
-            PowerCommand::Status => self.status().await,
-        }
-    }
-
-    async fn status(&self) -> Result<PowerState, DaemonError> {
+    pub(super) async fn status(&self) -> Result<PowerState, DaemonError> {
         let battery = self.read(DISPLAY_DEVICE, DEVICE).await?;
         let number = |name: &str| {
             battery
@@ -334,6 +330,7 @@ impl<'a> Power<'a> {
             on_external_power,
             warning: warning(number("WarningLevel")),
             not_charging_reason,
+            battery_saving: None,
         })
     }
 

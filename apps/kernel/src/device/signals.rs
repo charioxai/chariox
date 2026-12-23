@@ -204,12 +204,13 @@ pub(super) fn told(watched: &'static Watched, message: &Message) -> Told {
     }
 }
 
-/// A level as its service writes it: a byte, a number, or a number followed by whether it is
+/// A level as its service writes it: a byte, a number, a percentage with decimals, or a number followed by whether it is
 /// recent, as ModemManager's signal quality.
 fn level_of(value: &Value<'_>) -> Option<u32> {
     match value {
         Value::U8(level) => Some(u32::from(*level)),
         Value::U32(level) => Some(*level),
+        Value::F64(level) => Some(level.round().max(0.0) as u32),
         Value::Structure(parts) => level_of(parts.fields().first()?),
         _ => None,
     }

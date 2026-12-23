@@ -398,6 +398,37 @@ fn power_state_not_charging_reason_roundtrip() {
 }
 
 #[test]
+fn battery_saving_1068_round_trips_and_is_absent_from_an_older_kernel() {
+    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1068) };
+    let request = serde_json::json!({"Device": {"command": {
+        "op": "power", "action": "set_battery_saving", "enabled": true
+    }}});
+    let parsed: crate::local::LocalDaemonRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), request);
+    for invalid in [
+        serde_json::json!({"op": "power", "action": "set_battery_saving"}),
+        serde_json::json!({"op": "power", "action": "set_battery_saving", "enabled": true, "until": 80}),
+    ] {
+        assert!(serde_json::from_value::<crate::local::DeviceCommand>(invalid).is_err());
+    }
+    let mut state = serde_json::json!({
+        "battery_percent": 20, "state": "discharging", "on_external_power": false, "warning": "low"
+    });
+    let older: crate::local::PowerState = serde_json::from_value(state.clone()).unwrap();
+    assert_eq!(older.battery_saving, None);
+    assert_eq!(serde_json::to_value(older).unwrap(), state);
+    state["battery_saving"] = true.into();
+    let newer: crate::local::PowerState = serde_json::from_value(state.clone()).unwrap();
+    assert_eq!(serde_json::to_value(newer).unwrap(), state);
+    let action = serde_json::json!({
+        "kind": "turn_on_battery_saving", "kernel_id": "phone", "label": "Turn on", "dismiss_label": "Not now"
+    });
+    let parsed: crate::local::PersonInboxNoticeAction =
+        serde_json::from_value(action.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), action);
+}
+
+#[test]
 fn location_1047_commands_round_trip_and_reject_individual_grants() {
     const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1047) };
     for action in [

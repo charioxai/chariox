@@ -49,6 +49,8 @@ pub struct DeviceServices {
     connectivity_guard: connectivity_guard::ConnectivityGuard,
     lock: lock::LockController,
     panels: panel::Panels,
+    #[cfg(test)]
+    battery_question: tokio::sync::watch::Sender<Option<BatteryQuestion>>,
 }
 
 impl DeviceServices {
@@ -67,6 +69,8 @@ impl DeviceServices {
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             lock: lock::LockController::new(environment.lock_state_path),
             panels: panel::Panels::new(),
+            #[cfg(test)]
+            battery_question: tokio::sync::watch::Sender::new(None),
         }
     }
 
@@ -276,10 +280,18 @@ impl DeviceServices {
 #[path = "event_kinds.rs"]
 mod event_kinds;
 #[cfg(test)]
-pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
+pub(crate) use event_kinds::{BatteryQuestion, DeviceCondition, DeviceEvent, DeviceSignal};
 
 #[cfg(test)]
 impl DeviceServices {
+    pub(crate) fn battery_question(&self) -> tokio::sync::watch::Receiver<Option<BatteryQuestion>> {
+        self.battery_question.subscribe()
+    }
+
+    pub(crate) fn ask_battery_saving(&self, percent: Option<u8>) {
+        self.battery_question.send_replace(Some(percent.into()));
+    }
+
     pub(crate) async fn watch_events(&self, _signals: tokio::sync::mpsc::Sender<DeviceSignal>) {}
 
     pub(crate) async fn watch_telephony_health(

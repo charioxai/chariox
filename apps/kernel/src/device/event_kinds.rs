@@ -76,3 +76,16 @@ pub(crate) enum DeviceSignal {
         holds: bool,
     },
 }
+
+/// Whether the person is being asked to turn battery saving on, and about which charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatteryQuestion {
+    No,
+    At { percent: u8 },
+}
+
+impl From<Option<u8>> for BatteryQuestion {
+    fn from(question: Option<u8>) -> Self {
+        question.map_or(Self::No, |percent| Self::At { percent })
+    }
+}

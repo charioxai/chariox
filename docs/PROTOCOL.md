@@ -6030,8 +6030,9 @@ request comes from the device's locked screen.
 device with `id`, `name`, `default`, `volume_percent` and `muted`, the default one first; volume
 and mute go to the default device of the `target`. `display` (the kernel backlight, read from its
 files and set through logind on the foreground session of the kernel's user): `status` and
-`set_brightness { percent }` (1 to 100, never 0) answer `{ brightness_percent }`. `power` (UPower and Linux `/sys/class/power_supply`, read only): `status` answers `{ battery_percent, state, seconds_to_empty?, seconds_to_full?,
-on_external_power, warning, not_charging_reason? }`, where `state` is `charging`, `discharging`, `full`, `not_charging`
+`set_brightness { percent }` (1 to 100, never 0) answer `{ brightness_percent }`. `power` (UPower and Linux `/sys/class/power_supply`): `status` and, since 1068,
+`set_battery_saving { enabled }` answer `{ battery_percent, state, seconds_to_empty?, seconds_to_full?,
+on_external_power, warning, not_charging_reason?, battery_saving? }`, where `state` is `charging`, `discharging`, `full`, `not_charging`
 or `unknown`, `warning` is `none`, `low`, `critical` or `shutdown_imminent`, and `not_charging_reason`
 (omitted while charging, unplugged, or when no cause is identified) is `thermal`, `charge_limit`,
 `paused`, `weak_charger` or `full`. `contacts`
@@ -6096,6 +6097,19 @@ starts is not an occurrence. An occurrence's `message` is one sentence and its `
 that waits for its PIN are also Inbox notices of origin `kernel` (card type
 `notify_person_notice_origin_agent`, ids `device:battery_low` and `device:sim_pin_required`) for
 as long as the condition lasts: raised when it begins or is found at start, removed when it ends.
+
+1068 adds battery saving (row 1827). The mode belongs to the machine, survives a restart of its
+kernel and is `battery_saving` in the `power` status; a page follows the mode of the device it is
+shown on, never of a machine it looks at. While the battery charges, the mode ends at 80 percent,
+however it was turned on; turned on by hand at 80 percent or more, it stays until the next charge
+passes 80 percent. At 20 percent and discharging, the kernel asks once with the Inbox notice
+`device:battery_saving_question`, whose action is `turn_on_battery_saving` (`kernel_id`, `label`,
+`dismiss_label`), and again only after the battery was charged above 20 percent. A charger or
+turning the mode on removes the question. While it stands, `device:battery_low` is not shown
+beside it. A client shows the question only on the device `kernel_id` is. Where the device pack
+made the directory `/run/chariox-battery`, the kernel writes `normal` or `saving` to
+`/run/chariox-battery/mode` for the machine's own services; a missing file means `normal`. Heat
+never changes the mode.
 
 1040 serves a machine's device settings as kernel resources (section 4.1.1), so no settings
 panel reads them on a timer. `device_areas` (no params) is the `areas` reply. `device_area`

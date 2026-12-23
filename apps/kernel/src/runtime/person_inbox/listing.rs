@@ -3,11 +3,11 @@
 //! kernel sign-in notice listed with what needs the person, App notifications apart.
 use crate::error::DaemonError;
 use crate::local::{
-    InboxCardAction, InboxCardActionRun, InboxCardChange, InboxCardEntry, InboxCardFilter,
-    InboxSection, ListInboxCardsRequest, LocalDaemonRequest, LocalDaemonResponse, PersonInboxCard,
-    PersonInboxCardBody, PersonInboxCardOriginKind, PersonInboxNoticeAction,
-    PersonInboxNoticeOrigin, PersonInboxPriority, RespondToInteractionRequest,
-    SetInboxCardStateRequest,
+    DeviceCommand, DeviceRequest, InboxCardAction, InboxCardActionRun, InboxCardChange,
+    InboxCardEntry, InboxCardFilter, InboxSection, ListInboxCardsRequest, LocalDaemonRequest,
+    LocalDaemonResponse, PersonInboxCard, PersonInboxCardBody, PersonInboxCardOriginKind,
+    PersonInboxNotice, PersonInboxNoticeAction, PersonInboxNoticeOrigin, PersonInboxPriority,
+    PowerCommand, RespondToInteractionRequest, SetInboxCardStateRequest,
 };
 use crate::runtime::command::KernelCaller;
 use crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE;
@@ -209,6 +209,29 @@ fn actions(card: &PersonInboxCard, person_only: &PersonOnly<'_>) -> Vec<InboxCar
                 })
                 .collect()
         }
+        PersonInboxCardBody::Notice(PersonInboxNotice {
+            action:
+                Some(PersonInboxNoticeAction::TurnOnBatterySaving {
+                    label,
+                    dismiss_label,
+                    ..
+                }),
+            ..
+        }) => vec![
+            InboxCardAction {
+                id: "turn_on".into(),
+                label: label.clone(),
+                run: InboxCardActionRun::Send {
+                    request: Box::new(LocalDaemonRequest::Device(DeviceRequest {
+                        command: DeviceCommand::Power(PowerCommand::SetBatterySaving {
+                            enabled: true,
+                        }),
+                    })),
+                    takes_reply: false,
+                },
+            },
+            change("dismiss", dismiss_label, InboxCardChange::Dismiss {}),
+        ],
         PersonInboxCardBody::Notice(notice) => vec![
             if notice.read {
                 change(

@@ -112,10 +112,25 @@ impl KernelRuntimeState {
                 calls.changes().wait_for_change_after(seen).await;
             }
         };
+        // Asked by the watcher's charge, answered by whoever turns battery saving on.
+        let mut asks = self.device_services().battery_question();
+        let battery_question = async {
+            while asks.changed().await.is_ok() {
+                if let Err(error) = self.reconcile_battery_question() {
+                    let code = crate::transport::kernel_protocol::map_kernel_error(&error).code;
+                    crate::logging::warn_with_fields(
+                        "daemon.device_events",
+                        "the battery saving question did not reach the Inbox",
+                        serde_json::json!({"error": code}),
+                    );
+                }
+            }
+        };
         tokio::join!(
             watch,
             calls_watch,
             take,
+            battery_question,
             lock_watch,
             lock_cleanup,
             call_hold,

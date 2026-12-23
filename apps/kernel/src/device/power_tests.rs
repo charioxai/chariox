@@ -169,6 +169,46 @@ impl Machine {
     }
 }
 
+impl Machine {
+    async fn set_battery_saving(&self, enabled: bool) -> Result<PowerState, DaemonError> {
+        let command = DeviceCommand::Power(PowerCommand::SetBatterySaving { enabled });
+        match self.services.handle(command).await? {
+            DeviceResult::Power { power } => Ok(power),
+            other => panic!("expected the battery's state, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn battery_saving_is_kept_and_answers_with_the_state_after_it() {
+    let phone = machine(World::default()).await;
+
+    let on = phone.set_battery_saving(true).await.unwrap();
+
+    assert_eq!((on.battery_percent, on.battery_saving), (98, Some(true)));
+    assert_eq!(phone.status().await.unwrap(), on);
+    // Another kernel process on the same machine, as after a restart.
+    let restarted = DeviceServices::new(phone.services.environment.clone());
+    assert!(restarted.battery_saving_on().await);
+    let off = phone.set_battery_saving(false).await.unwrap();
+    assert_eq!(off.battery_saving, Some(false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_without_a_battery_has_no_battery_saving() {
+    let desktop = machine(World {
+        kind: KIND_UNKNOWN,
+        present: false,
+        ..World::default()
+    })
+    .await;
+
+    let (refused, _) = code(desktop.set_battery_saving(true).await.unwrap_err());
+
+    assert_eq!(refused, "power_no_battery");
+    assert!(!desktop.services.battery_saving_on().await);
+}
+
 fn code(error: DaemonError) -> (String, String) {
     match error {
         DaemonError::MachineRequest { code, message } => (code, message),
@@ -196,6 +236,7 @@ async fn status_reports_a_full_battery_on_the_charger() {
             on_external_power: true,
             warning: BatteryWarning::None,
             not_charging_reason: None,
+            battery_saving: Some(false),
         }
     );
 }
@@ -224,6 +265,7 @@ async fn a_discharging_battery_tells_how_long_it_lasts() {
             on_external_power: false,
             warning: BatteryWarning::Low,
             not_charging_reason: None,
+            battery_saving: Some(false),
         }
     );
 }
@@ -250,6 +292,7 @@ async fn a_charging_battery_tells_how_long_until_it_is_full() {
             on_external_power: true,
             warning: BatteryWarning::None,
             not_charging_reason: None,
+            battery_saving: Some(false),
         }
     );
 }

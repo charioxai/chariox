@@ -54,6 +54,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         examples: &[
             "settings areas",
             "settings power",
+            "settings power set_battery_saving '{\"enabled\":true}'",
             "settings sound",
             "settings display",
             "settings dnd",

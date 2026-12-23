@@ -926,4 +926,6 @@ pub use workspace::*;
 /// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 /// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
 /// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1051;
+/// Local 1068 (row 1827, relay peer unchanged): battery saving of a machine with a battery: `PowerCommand::SetBatterySaving`,
+/// optional `PowerState.battery_saving`, and `PersonInboxNoticeAction::TurnOnBatterySaving` on the question at 20 percent.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1068;

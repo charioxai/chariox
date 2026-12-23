@@ -123,6 +123,32 @@ fn by_id<'a>(entries: &'a [InboxCardEntry], id: &str) -> &'a InboxCardEntry {
 }
 
 #[test]
+fn the_battery_saving_question_offers_its_own_two_answers() {
+    let question = notice(
+        "device:battery_saving_question",
+        "",
+        json!({"kind": "chariox", "label": "Chariox"}),
+        true,
+        json!({"kind": "turn_on_battery_saving", "kernel_id": "k", "label": "Turn on", "dismiss_label": "Not now"}),
+        false,
+    );
+    let entries = listed_cards(vec![question], &InboxCardFilter::default(), 1_000);
+    let labels: Vec<_> = entries[0]
+        .actions
+        .iter()
+        .map(|a| a.label.as_str())
+        .collect();
+    assert_eq!(labels, ["Turn on", "Not now"]);
+    let InboxCardActionRun::Send { request, .. } = &entries[0].actions[0].run else {
+        panic!("an agent of the person turns it on like the person");
+    };
+    assert_eq!(
+        serde_json::to_value(request).unwrap(),
+        json!({"Device": {"command": {"op": "power", "action": "set_battery_saving", "enabled": true}}})
+    );
+}
+
+#[test]
 fn lists_what_the_center_shows_with_its_sections_and_groups() {
     let entries = listed(&InboxCardFilter::default(), 1_000);
     assert_eq!(

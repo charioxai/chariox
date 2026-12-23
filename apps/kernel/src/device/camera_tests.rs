@@ -1583,6 +1583,7 @@ async fn viewfinder_idle_watchdog_clears_in_use_and_notifies_panel_without_stop_
         lock_state_path: temp.path().join("device-lock.json"),
         devices: Default::default(),
         ringer_volume_path: Some(temp.path().join("call-volume.json")),
+        battery_mode_path: None,
         waits: super::DeviceWaits::default(),
     };
     let services =
