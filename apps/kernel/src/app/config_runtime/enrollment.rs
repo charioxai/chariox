@@ -1,9 +1,7 @@
 //! MP-08/MP-10/MP-11: Cloud enrollment keeps the OS owner's existing work.
 use crate::app::DaemonApp;
-use crate::durable_state::local_ui_state::{paired_scope, unpaired_scope};
 use crate::durable_state::owner_enrollment::{EnrolledRoom, OwnerEnrollment};
 use crate::error::DaemonError;
-use crate::runtime::cloud_relay_control::active_cloud_profile;
 use crate::session::DEFAULT_LOCAL_USER_ID;
 
 impl DaemonApp {
@@ -18,8 +16,6 @@ impl DaemonApp {
         // The account is persisted before this. Startup runs it again, so an interrupted
         // sign-in is finished there; work of other people is untouched.
         let mut enrollment = OwnerEnrollment::new(DEFAULT_LOCAL_USER_ID, owner);
-        enrollment.desks = active_cloud_profile(&self.config)
-            .map(|profile| (unpaired_scope(DEFAULT_LOCAL_USER_ID), paired_scope(profile)));
         let mut sessions = self.sessions.write();
         for mut project in sessions.durable_projects() {
             if project.owner_user_id() == DEFAULT_LOCAL_USER_ID {
@@ -59,8 +55,10 @@ impl DaemonApp {
         let mut updated = Vec::new();
         sessions.restore_projects(enrollment.projects);
         for EnrolledRoom { session, agents } in enrollment.rooms {
+            // An agent may have changed since it was read: only its owner is set.
             for agent in agents {
-                self.agents.restore_agent(agent);
+                self.agents
+                    .enroll_agent_owner(agent.id(), DEFAULT_LOCAL_USER_ID, owner);
             }
             let runs = self
                 .providers

@@ -1,5 +1,6 @@
 //! Row 1902: the first sign-in hands everything over or nothing, and only once.
 use super::*;
+use crate::durable_state::local_ui_state::desks_scope;
 use crate::durable_state::{DurableKernelStateStore, StoredNotice, StoredSmsRecord};
 use crate::local::{
     InboxCardChange, MessagesRules, PersonInboxNoticeAction, PersonInboxOrigin,
@@ -196,7 +197,7 @@ impl Computer {
             )
             .unwrap();
         store
-            .save_local_ui_state(&unpaired_scope(local), 0, "{}".into(), 1)
+            .save_local_ui_state(&desks_scope(local), 0, "{}".into(), 1)
             .unwrap();
         store.revoke_owner_view("realm", local, "agent").unwrap();
         // An index whose first build is over, as on a computer in use.
@@ -269,11 +270,7 @@ impl Computer {
 
     /// How many records of each kind `owner` holds.
     fn held_by(&self, owner: &str) -> Vec<(&'static str, i64)> {
-        let scope = if owner == PERSON {
-            "paired:realm:account:enrolled-person".to_owned()
-        } else {
-            unpaired_scope(owner)
-        };
+        let scope = desks_scope(owner);
         let of = |table: &str, column: &str, owner: &str| {
             count(
                 &self.state(),
@@ -487,6 +484,91 @@ fn row1902_texts_with_one_number_become_one_thread_and_the_persons_own_rules_win
         .enroll_owner(OwnerEnrollment::new(local, PERSON))
         .unwrap();
     assert_eq!(contents(&path), after, "a second pass changes nothing");
+}
+
+/// Desks and text rules are private. When the person who signs in has their own, the older
+/// ones must not wait under `local` for whoever signs in next.
+#[test]
+fn row1902_the_next_person_gets_nothing_the_first_one_left_behind() {
+    crate::test_support::isolated_env_test!();
+    let root = crate::test_support::TestWorktree::new("row1902-next-person");
+    let store = DurableKernelStateStore::open(root.path().join("kernel/state.db")).unwrap();
+    let local = DEFAULT_LOCAL_USER_ID;
+    let mut private = MessagesRules::default();
+    private.default_rule.instruction = "private".into();
+    store.set_sms_rules(local, private, 1).unwrap();
+    store
+        .set_sms_rules(PERSON, MessagesRules::default(), 2)
+        .unwrap();
+    let state = root.path().join("kernel/state.db");
+    let desks = |scope: &str, at_ms: u64| {
+        run_sql(
+            &state,
+            &format!("INSERT INTO local_ui_state VALUES('{scope}',1,'{{}}',{at_ms})"),
+        );
+    };
+    desks(&desks_scope(local), 1);
+    desks(&desks_scope(PERSON), 2);
+
+    for person in [PERSON, "next-person"] {
+        store
+            .enroll_owner(OwnerEnrollment::new(local, person))
+            .unwrap();
+    }
+
+    let left = |table: &str| count(&state, &format!("SELECT count(*) FROM {table}"));
+    assert_eq!((left("local_ui_state"), left("sms_rules")), (1, 1));
+    assert_eq!(
+        count(
+            &state,
+            &format!(
+                "SELECT count(*) FROM local_ui_state d JOIN sms_rules r
+                 WHERE d.owner_scope='{}' AND d.updated_at_ms=2 AND r.owner_user_id='{PERSON}'",
+                desks_scope(PERSON)
+            )
+        ),
+        1
+    );
+}
+
+/// Earlier versions named the realm and the account in the key of the Desks.
+#[test]
+fn row1902_desks_an_earlier_version_stored_are_found_and_the_newest_own_set_stays() {
+    crate::test_support::isolated_env_test!();
+    let earlier = format!("paired:realm:account:{PERSON}");
+    let (own, before) = (desks_scope(PERSON), desks_scope(DEFAULT_LOCAL_USER_ID));
+    let other = "paired:realm:account:someone-else";
+    for (sets, stays) in [
+        (vec![(earlier.as_str(), 1)], 1),
+        (vec![(earlier.as_str(), 2), (own.as_str(), 1)], 2),
+        (vec![(earlier.as_str(), 1), (own.as_str(), 2)], 2),
+        (vec![(before.as_str(), 9), (earlier.as_str(), 1)], 1),
+        (vec![(before.as_str(), 3)], 3),
+    ] {
+        let root = crate::test_support::TestWorktree::new("row1902-earlier-desks");
+        let state = root.path().join("kernel/state.db");
+        let store = DurableKernelStateStore::open(state.clone()).unwrap();
+        for (scope, at_ms) in sets.iter().chain(&[(other, 5)]) {
+            run_sql(
+                &state,
+                &format!("INSERT INTO local_ui_state VALUES('{scope}',1,'{{}}',{at_ms})"),
+            );
+        }
+        store
+            .enroll_owner(OwnerEnrollment::new(DEFAULT_LOCAL_USER_ID, PERSON))
+            .unwrap();
+        let of = |scope: &str| {
+            count(
+                &state,
+                &format!(
+                    "SELECT coalesce(sum(updated_at_ms),0) FROM local_ui_state
+                     WHERE owner_scope='{scope}'"
+                ),
+            )
+        };
+        assert_eq!((of(&own), of(other)), (stays, 5), "{sets:?}");
+        assert_eq!(count(&state, "SELECT count(*) FROM local_ui_state"), 2);
+    }
 }
 
 /// The same rule as `every_owner_keyed_table_is_classified_for_enrollment`, for the

@@ -1,7 +1,8 @@
 //! The first Cloud sign-in hands everything made on this kernel before it to the
 //! signed-in person, in one transaction on the sole writer: all of it or none.
 //! Records of a signed-in person are never overwritten. A record they already hold
-//! under the same key wins and the local one stays stored under `local`.
+//! under the same key wins and the local one stays stored under `local`; desks and text
+//! rules are private and one of a kind, so there the outvoted ones go.
 use super::workflow_gate;
 use super::workflow_notifications;
 use super::{app_event_delivery::WriterDisposition, DurableWriterRequest};
@@ -60,8 +61,6 @@ pub(crate) struct OwnerEnrollment {
     pub(crate) owned_rooms: BTreeSet<String>,
     /// The open questions of those Rooms: a snoozed one stays snoozed.
     pub(crate) room_cards: Vec<String>,
-    /// The keys `old` and `new` keep their desks under.
-    pub(crate) desks: Option<(String, String)>,
 }
 
 pub(crate) struct EnrolledRoom {
@@ -208,13 +207,7 @@ fn apply(
     let threads = super::messages::enroll_owner_in(tx, old, new).map_err(sql)?;
     super::person_inbox::enroll_owner_in(tx, enrollment, &threads).map_err(sql)?;
     super::usage_alerts::enroll_owner_in(tx, old, new, &enrollment.owned_rooms).map_err(sql)?;
-    if let Some((from, to)) = &enrollment.desks {
-        tx.execute(
-            "UPDATE OR IGNORE local_ui_state SET owner_scope=?1 WHERE owner_scope=?2",
-            params![to, from],
-        )
-        .map_err(sql)?;
-    }
+    super::local_ui_state::enroll_owner_in(tx, old, new).map_err(sql)?;
     for (table, column) in [
         ("durable_browser_import", "user_id"),
         ("peer_agent_followers", "owner"),

@@ -27,17 +27,48 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The key of a person's desks while this kernel has no active Cloud profile.
-pub(crate) fn unpaired_scope(owner: &str) -> String {
+/// The key this kernel keeps its owner's desks under. It names the owner alone, as Rooms
+/// and texts do: another relay, a sign-out or a new sign-in is still the same person.
+pub(crate) fn desks_scope(owner: &str) -> String {
     format!("unpaired:{owner}")
 }
 
-/// The key of a person's desks under their Cloud profile.
-pub(crate) fn paired_scope(profile: &crate::config::PersistedCloudRelayProfile) -> String {
-    format!(
-        "paired:{}:{}:{}",
-        profile.realm_id, profile.account_id, profile.user_id
-    )
+/// Hands the desks and drafts of `old` to `new`. A person has one set: their own stays
+/// when there are two, and the other goes as on every save, so nobody who signs in later
+/// gets it. Also finds sets that an earlier version kept under `paired:realm:account:user`.
+pub(super) fn enroll_owner_in(
+    tx: &rusqlite::Transaction<'_>,
+    old: &str,
+    new: &str,
+) -> rusqlite::Result<()> {
+    let mut own = Vec::new();
+    let mut handed_over = Vec::new();
+    let mut statement =
+        tx.prepare("SELECT owner_scope FROM local_ui_state ORDER BY updated_at_ms DESC")?;
+    for scope in statement.query_map([], |row| row.get::<_, String>(0))? {
+        let scope = scope?;
+        let belongs_to = |person: &str| {
+            scope == desks_scope(person)
+                || (scope.starts_with("paired:") && scope.ends_with(&format!(":{person}")))
+        };
+        if belongs_to(new) {
+            own.push(scope);
+        } else if belongs_to(old) {
+            handed_over.push(scope);
+        }
+    }
+    let mut found = own.into_iter().chain(handed_over);
+    let Some(kept) = found.next() else {
+        return Ok(());
+    };
+    for scope in found {
+        tx.execute("DELETE FROM local_ui_state WHERE owner_scope = ?1", [scope])?;
+    }
+    tx.execute(
+        "UPDATE local_ui_state SET owner_scope = ?1 WHERE owner_scope = ?2 AND ?1 <> ?2",
+        params![desks_scope(new), kept],
+    )?;
+    Ok(())
 }
 
 #[derive(Debug)]

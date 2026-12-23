@@ -330,6 +330,9 @@ pub(super) fn enroll_owner_in(
         "UPDATE OR IGNORE sms_rules SET owner_user_id = ?1 WHERE owner_user_id = ?2",
         params![new, old],
     )?;
+    // Their own rules won. The others hold private instructions the next person who signs
+    // in must not get.
+    tx.execute("DELETE FROM sms_rules WHERE owner_user_id = ?1", [old])?;
     Ok(moved)
 }
 

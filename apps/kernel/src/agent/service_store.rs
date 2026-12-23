@@ -109,6 +109,10 @@ impl AgentServiceStore {
         self.write().restore_agent(agent)
     }
 
+    pub(crate) fn enroll_agent_owner(&self, agent_id: &str, old: &str, owner: &str) {
+        self.write().enroll_agent_owner(agent_id, old, owner);
+    }
+
     pub(crate) fn assign_missing_default_aliases(&self) -> usize {
         self.write().assign_missing_default_aliases()
     }

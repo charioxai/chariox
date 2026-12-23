@@ -304,6 +304,15 @@ impl AgentService {
         self.store.insert_restored(agent)
     }
 
+    /// Changes the owner of an agent that still belongs to `old`, and nothing else.
+    pub(crate) fn enroll_agent_owner(&mut self, agent_id: &str, old: &str, owner: &str) {
+        if let Some(agent) = self.store.get_mut(agent_id) {
+            if agent.owner_user_id() == old {
+                agent.set_owner_user_id(owner);
+            }
+        }
+    }
+
     pub(crate) fn materialize_publication_agent(
         &mut self,
         agent: AgentInstance,
@@ -1947,6 +1956,26 @@ mod default_agent_alias_tests {
         value["created_at_ms"] = created_at_ms.into();
         let agent = serde_json::from_value(value).expect("agent should deserialize");
         service.restore_agent(agent)
+    }
+
+    /// Row 1902: an agent renamed while its owner signs in keeps the new name, and another
+    /// person's agent keeps its owner.
+    #[test]
+    fn enrolling_an_agents_owner_changes_nothing_else() {
+        let mut service = AgentService::new();
+        let mut agent = restored(&mut service, "session-1", Some("before"), 1);
+        let id = agent.id().to_owned();
+        agent.set_owner_user_id("local");
+        service.restore_agent(agent);
+        service.alias_agent(&id, Some("after".into())).unwrap();
+        let renamed = service.get_agent(&id).unwrap();
+
+        service.enroll_agent_owner(&id, "someone-else", "person");
+        assert_eq!(service.get_agent(&id).unwrap(), renamed);
+        service.enroll_agent_owner(&id, "local", "person");
+        let mut expected = renamed;
+        expected.set_owner_user_id("person");
+        assert_eq!(service.get_agent(&id).unwrap(), expected);
     }
 
     #[test]

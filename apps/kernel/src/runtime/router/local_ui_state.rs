@@ -4,12 +4,12 @@
 //! `SaveLocalUiState`.
 //!
 //! Strictly owner-scoped on this kernel: derives the storage scope from this kernel's own
-//! authenticated owner and active pairing, never from request fields, and refuses collaborators,
+//! authenticated owner, never from request fields, and refuses collaborators,
 //! guests, agents, and cross-machine draft targets.
 
 use std::collections::BTreeSet;
 
-use crate::durable_state::local_ui_state::{paired_scope, unpaired_scope, LocalUiStateSaveError};
+use crate::durable_state::local_ui_state::{desks_scope, LocalUiStateSaveError};
 use crate::error::DaemonError;
 use crate::local::{
     LocalDaemonResponse, LocalUiStatePayload, SaveLocalUiStateRequest,
@@ -50,15 +50,8 @@ impl CommandRouter {
         {
             return Err(not_owner());
         }
-        let config = self.config_projection.snapshot();
-        let scope = if let Some(profile) =
-            crate::runtime::cloud_relay_control::active_cloud_profile(&config)
-        {
-            paired_scope(profile)
-        } else {
-            unpaired_scope(&local_owner)
-        };
-        Ok((scope, config.daemon_id))
+        let daemon_id = self.config_projection.snapshot().daemon_id;
+        Ok((desks_scope(&local_owner), daemon_id))
     }
 
     pub(super) fn read_local_ui_state(

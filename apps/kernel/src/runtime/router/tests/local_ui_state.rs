@@ -344,6 +344,100 @@ async fn cross_machine_draft_targets_and_invalid_desks_are_refused() {
     assert_eq!(ok, LocalDaemonResponse::LocalUiStateSaved { revision: 1 });
 }
 
+fn signed_in(daemon_id: &str, user: &str) -> crate::config::PersistedCloudRelayProfile {
+    crate::config::PersistedCloudRelayProfile {
+        api_url: "https://cloud.example.test".into(),
+        email: format!("{user}@example.test"),
+        account_id: format!("acct-{user}"),
+        user_id: user.into(),
+        account_slug: format!("acct-{user}"),
+        realm_id: format!("realm-{user}"),
+        relay_url: "wss://relay.example.test".into(),
+        issuer_id: "issuer-b".into(),
+        client_id: None,
+        client_alias: None,
+        machine_id: None,
+        machine_credential: None,
+        kernel_id: Some(daemon_id.to_owned()),
+        kernel_credential: None,
+        kernel_unlinked: false,
+        kernel_removal_pending: false,
+        kernel_public_key_thumbprint: None,
+        cloud_session_token: None,
+        cloud_session_expires_at_ms: None,
+        token_expires_at_ms: None,
+        direct_lease_public_key: None,
+    }
+}
+
+/// Row 1902: signing in while the kernel uses its own relay, connecting to the Cloud relay
+/// afterwards and signing out are all still the same person, with the same Desks.
+#[tokio::test]
+async fn desks_stay_through_sign_in_on_an_own_relay_connect_and_sign_out() {
+    let mut config = DaemonConfig::for_tests();
+    let daemon_id = config.daemon_id.clone();
+    let user = "first-owner-user";
+    let mut state = sample_state(&daemon_id, "before the sign-in");
+    let own_relay = Some("wss://own-relay.example.test".to_owned());
+    config.relay_url.clone_from(&own_relay);
+    save_as(
+        &router(config.clone()),
+        None,
+        KernelCommandSource::LocalIpc,
+        KernelCallerKind::LocalClient,
+        0,
+        state.clone(),
+    )
+    .await
+    .unwrap();
+    let profile = signed_in(&daemon_id, user);
+    let steps = [
+        ("signed in", Some(profile.clone()), own_relay, None),
+        (
+            "connected",
+            Some(profile.clone()),
+            Some(profile.relay_url.clone()),
+            None,
+        ),
+        ("signed out", None, None, Some(user.to_owned())),
+        ("signed in again", Some(profile), None, None),
+    ];
+    for (index, (step, profile, relay_url, signed_out)) in steps.into_iter().enumerate() {
+        config.cloud_relay = profile;
+        config.relay_url = relay_url;
+        config.signed_out_owner_user_id = signed_out;
+        let router = router(config.clone());
+        let revision = index as u64 + 1;
+        let found = read_as(
+            &router,
+            Some(user),
+            KernelCommandSource::LocalIpc,
+            KernelCallerKind::LocalClient,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            found,
+            LocalDaemonResponse::LocalUiStateSnapshot {
+                revision,
+                state: Some(state),
+            },
+            "{step}"
+        );
+        state = sample_state(&daemon_id, step);
+        save_as(
+            &router,
+            Some(user),
+            KernelCommandSource::LocalIpc,
+            KernelCallerKind::LocalClient,
+            revision,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn owner_scope_isolates_state_across_restart_and_owner_change() {
     let mut config = DaemonConfig::for_tests();
@@ -381,31 +475,8 @@ async fn owner_scope_isolates_state_across_restart_and_owner_change() {
             }
         );
     }
-    let signed_in = |user: &str| crate::config::PersistedCloudRelayProfile {
-        api_url: "https://cloud.example.test".into(),
-        email: format!("{user}@example.test"),
-        account_id: format!("acct-{user}"),
-        user_id: user.into(),
-        account_slug: format!("acct-{user}"),
-        realm_id: format!("realm-{user}"),
-        relay_url: "wss://relay.example.test".into(),
-        issuer_id: "issuer-b".into(),
-        client_id: None,
-        client_alias: None,
-        machine_id: None,
-        machine_credential: None,
-        kernel_id: Some(daemon_id.clone()),
-        kernel_credential: None,
-        kernel_unlinked: false,
-        kernel_removal_pending: false,
-        kernel_public_key_thumbprint: None,
-        cloud_session_token: None,
-        cloud_session_expires_at_ms: None,
-        token_expires_at_ms: None,
-        direct_lease_public_key: None,
-    };
     // Row 1902: the first sign-in is the same person -> their Desk 2 + draft stay theirs.
-    config.cloud_relay = Some(signed_in("first-owner-user"));
+    config.cloud_relay = Some(signed_in(&daemon_id, "first-owner-user"));
     {
         let first_owner_router = router(config.clone());
         let snap = read_as(
@@ -425,7 +496,7 @@ async fn owner_scope_isolates_state_across_restart_and_owner_change() {
         );
     }
     // Re-pair to a different owner -> new owner never sees previous owner's Desk/drafts.
-    config.cloud_relay = Some(signed_in("new-owner-user"));
+    config.cloud_relay = Some(signed_in(&daemon_id, "new-owner-user"));
     let new_owner_router = router(config);
     let snap = read_as(
         &new_owner_router,

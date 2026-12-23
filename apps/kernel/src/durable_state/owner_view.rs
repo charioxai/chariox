@@ -6,8 +6,6 @@ use crate::error::DaemonError;
 use super::DurableKernelStateStore;
 
 const REVOKED: &str = "owner_view.revoked";
-/// Cloud enrollment re-owns the local owner's revocations: a view the owner took
-/// away must stay taken away for the enrolled owner.
 
 #[derive(Deserialize, Serialize)]
 struct Revocation {
@@ -25,7 +23,8 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-/// Moves the taken-away views of `old` to `new`.
+/// Moves the taken-away views of `old` to `new`: what the owner took away before the
+/// sign-in stays taken away after it.
 pub(super) fn enroll_owner_in(tx: &Transaction<'_>, old: &str, new: &str) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO owner_view_revocations (realm_id, owner_id, agent_id)
