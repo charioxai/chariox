@@ -28,8 +28,8 @@ enum Glass {
 }
 enum Order {
     Turn,
-    /// The screen draws: the picture before is given back and the next one may come.
-    Draw,
+    /// The screen draws: the picture before is given back and the next one may come. It reports when it has said so.
+    Draw(Sender<()>),
     Silence,
 }
 
@@ -39,6 +39,15 @@ struct Screen {
     orders: Sender<Order>,
     path: std::path::PathBuf,
     ended: JoinHandle<Vec<String>>,
+}
+
+impl Screen {
+    /// The screen draws; its answer waits in the film's socket when this returns.
+    fn draws(&self) {
+        let (said, answer) = channel();
+        self.orders.send(Order::Draw(said)).unwrap();
+        answer.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
 }
 
 fn event(socket: &mut UnixStream, object: u32, opcode: u16, words: &[u32]) {
@@ -111,7 +120,7 @@ fn screen(globals: &'static [(&'static str, u32)]) -> (Dir, Screen) {
         let (mut margin, mut size) = ((0, 0), (0, 0));
         loop {
             match order.try_recv() {
-                Ok(Order::Draw) => {
+                Ok(Order::Draw(said)) => {
                     for id in callbacks.drain(..) {
                         event(&mut socket, id, 0, &[7]);
                         event(&mut socket, 1, 1, &[id]);
@@ -120,6 +129,7 @@ fn screen(globals: &'static [(&'static str, u32)]) -> (Dir, Screen) {
                     while held.len() > 1 {
                         event(&mut socket, held.remove(0), 0, &[]);
                     }
+                    let _ = said.send(());
                 }
                 Ok(Order::Turn) => {
                     let output = kinds.iter().find(|(_, kind)| *kind == "wl_output").unwrap();
@@ -306,7 +316,7 @@ fn picture(shade: u8) -> Vec<u8> {
 }
 /// Lets the screen draw and waits until the film knows it.
 fn draw(film: &mut Below, screen: &Screen) {
-    screen.orders.send(Order::Draw).unwrap();
+    screen.draws();
     let end = Instant::now() + Duration::from_secs(5);
     while film.drawing.is_some() {
         film.wait(end).unwrap();
@@ -372,8 +382,7 @@ fn row1363_a_picture_that_comes_early_fills_the_screens_next_turn() {
     let (mut direct, mut node) = worker(&screen);
     allow(&mut direct, 1);
     let turn = |direct: &mut Direct| {
-        screen.orders.send(Order::Draw).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        screen.draws();
         direct.film_state(1000.)
     };
     direct.film_show(&picture(1), 1000.);
@@ -405,8 +414,7 @@ fn row1363_a_picture_that_comes_early_fills_the_screens_next_turn() {
     direct.film_show(&picture(11), 1000.);
     assert_eq!(next(&screen), Glass::Picture(picture(11)));
     direct.film_show(&picture(12), 1000.);
-    screen.orders.send(Order::Draw).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
+    screen.draws();
     assert_eq!(direct.film_state(1500.), FilmState::default());
     assert_eq!(next(&screen), Glass::Clear);
     nothing_new(&screen);
@@ -438,8 +446,7 @@ fn row1363_the_browsers_screen_writes_a_picture_where_the_glass_shows_it() {
         }
     };
     let turn = |direct: &mut Direct| {
-        screen.orders.send(Order::Draw).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        screen.draws();
         direct.film_state(1000.)
     };
     let now = || 1000.;
@@ -506,8 +513,7 @@ fn row1363_the_film_goes_when_it_is_hidden_and_when_the_permission_runs_out() {
         assert_eq!(screen.seen.try_recv(), Ok(Glass::Clear));
         film.show(&picture(9)).unwrap();
         nothing_new(&screen);
-        screen.orders.send(Order::Draw).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        screen.draws();
         film.receive().unwrap();
     }
     // A permission is short; a long one would outlive a Node that hangs.
@@ -638,8 +644,7 @@ fn row1363_a_retire_takes_the_film_away_before_the_next_picture_and_for_good() {
     assert_eq!(direct.film_state(1000.), FilmState::default());
     allow(&mut direct, 2);
     assert!(direct.film_state(1000.).showing);
-    screen.orders.send(Order::Draw).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
+    screen.draws();
     assert!(direct.film_state(1000.).wants_picture);
     direct.film_show(&picture(3), 1000.);
     assert_eq!(direct.film_news.take(), Some(true));

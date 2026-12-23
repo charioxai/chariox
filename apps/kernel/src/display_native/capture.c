@@ -665,21 +665,24 @@ int cx_capture_read_fast(struct Capture *c, uint8_t *out, int *bounds) {
     return 1;
 }
 
-/* MP-08/MP-10/MP-11: exact sparse damage, not the union's collateral pixels. */
+/* One line a film: which way its pictures take. */
+static int film_copied(const char *why) {fprintf(stderr,"MD-DISPLAY: film pictures are copied: %s\n",why);return 0;}
 /* Row 1363: the Browser's screen writes a film's picture straight into the memory `fd` that the phone's screen program
  * shows, mapped here at `pool`. 0: this X server or its libraries cannot, and the caller copies as before. */
 int cx_capture_film_attach(struct Capture *c,int fd,uint8_t *pool) {
     int major=0,minor=0;Bool pixmaps;
     cx_capture_film_detach(c);
     pthread_once(&film_once,film_load);
-    if(!film_x.attach||!film_x.version(c->display,&major,&minor,&pixmaps)||major<1||(major==1&&minor<2))return 0;
+    if(!film_x.attach)return film_copied("libX11-xcb.so.1 or libxcb-shm.so.0 is missing");
+    if(!film_x.version(c->display,&major,&minor,&pixmaps)||major<1||(major==1&&minor<2))return film_copied("the X server is too old");
     void *connection=film_x.connection(c->display);
     int own=fcntl(fd,F_DUPFD_CLOEXEC,3); /* the request closes the file it sends */
-    if(!connection||own<0){if(own>=0)close(own);return 0;}
+    if(!connection||own<0){if(own>=0)close(own);return film_copied("the memory cannot be passed on");}
     uint32_t segment=film_x.id(connection);
     void *error=film_x.check(connection,film_x.attach(connection,segment,own,0));
-    if(error||segment==UINT32_MAX){free(error);return 0;}
+    if(error||segment==UINT32_MAX){free(error);return film_copied("the X server refused the memory");}
     c->film.shmseg=segment;c->film.shmid=-1;c->film.shmaddr=(char*)pool;
+    fprintf(stderr,"MD-DISPLAY: film pictures are written once, by the X server\n");
     return 1;
 }
 /* One readback into `out` inside the film's memory: the X server's own write is the only copy. `last` is the film's
@@ -691,6 +694,7 @@ int cx_capture_read_film(struct Capture *c,uint8_t *out,const uint8_t *last) {
     return !last||memcmp(out,last,(size_t)c->width*4*c->height)!=0;
 }
 
+/* MP-08/MP-10/MP-11: exact sparse damage, not the union's collateral pixels. */
 int cx_capture_tiles(struct Capture *c,int *out){if(c->tile_count>0)memcpy(out,c->tiles,c->tile_count*4*sizeof(int));return c->tile_count;}
 int cx_capture_adjacent_tiles(struct Capture *c,int *out){if(c->adjacent_count>0)memcpy(out,c->adjacent,c->adjacent_count*4*sizeof(int));return c->adjacent_count;}
 void cx_capture_admit(struct Capture *c,const uint8_t *pixels){
