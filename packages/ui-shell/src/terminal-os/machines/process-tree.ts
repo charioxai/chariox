@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { connectivityLabel, kernelRemovable, type KernelConnectivity, type KernelId, type KernelsState, type OutlineKernel } from "@chariox/terminal-domain"
+import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-minimum.js"
 import type { ExecSummary } from "@chariox/kernel-client/run-command"
 import type { DiskUsageEntry, RoomDiskUsage } from "./disk-usage.js"
 import { kernelLastSeenText } from "../../ui/kernel-removal-copy.js"
@@ -29,6 +30,8 @@ export interface MachineNode {
   readonly process?: HealthProcess
   /** Row 500: a "kernel" node a person may remove (Settings' Remove): at once, or after a question because it may come back. */
   readonly removable?: "plain" | "confirm"
+  /** A "kernel" node of the person's own that is open here but too old to offer this screen to its agents. */
+  readonly screenNeedsUpdate?: true
 }
 const enrolledJobPlacementProtocol = 1013
 
@@ -140,7 +143,8 @@ export function machineTree(outline: readonly OutlineKernel[], kernels: KernelsS
       return {id, kind: "room" as const, label: `${project.name} / ${entry.room.title}`, sinceMs: entry.room.createdAtMs, state: aggregateState(observed ?? null, children.reduce((sum, node) => sum + queuedLaunches(node), 0)), disk: known ? occupancy : null, rows: known && observed !== undefined ? totalRows(children) : null, children: order.sort(children)}
     })))
     const removable = kernelRemovable(kernel)
-    const node: MachineNode = {id: `kernel:${kernel.id}`, kind: "kernel", kernelId: kernel.id, label: kernel.name, ...removable ? {removable, detail: kernelLastSeenText(kernel.heartbeatAt ?? kernel.lastSeenAt, Date.now())} : {}, connectivity: kernel.connectivity, state: kernel.connectivityLabel, disk: known ? totalDisk(rooms) : null, rows: known ? totalRows(rooms) : null, children: [...rooms, ...remoteProcessSections(kernel, samples, now, known, order)]}
+    const screenNeedsUpdate = !kernel.shared && kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) < uiSurfaceMinimumProtocolVersion
+    const node: MachineNode = {id: `kernel:${kernel.id}`, kind: "kernel", kernelId: kernel.id, label: kernel.name, ...removable ? {removable, detail: kernelLastSeenText(kernel.heartbeatAt ?? kernel.lastSeenAt, Date.now())} : {}, ...screenNeedsUpdate ? {screenNeedsUpdate} : {}, connectivity: kernel.connectivity, state: kernel.connectivityLabel, disk: known ? totalDisk(rooms) : null, rows: known ? totalRows(rooms) : null, children: [...rooms, ...remoteProcessSections(kernel, samples, now, known, order)]}
     const physicalId = kernels.byId[kernel.id]?.machineId
     const hostId = identity?.(kernel.id, physicalId)
     const machineId = order.machineId([...(hostId ? [hostId] : []), ...(physicalId ? [physicalId] : []), `machine:${kernel.id}`])

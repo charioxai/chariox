@@ -4,10 +4,6 @@
 // runs the calls an agent sends it, and answers each one. The kernel decides which surface a call goes to; this side never guesses.
 import { uiSurfaceSentinel, type KernelEventRecord, type KernelId, type KernelLink } from "../platform/kernel-link.js"
 
-/** The first local protocol whose kernel takes `RegisterUiSurface` with this shell's catalogue (row 1769: no `effect`); an older
- *  kernel holds another catalogue and refuses the registration, so the tab does not try. */
-export const uiSurfaceMinimumProtocolVersion = 1063
-
 export type UiClientKind = "desktop" | "phone" | "tablet"
 
 /** What a person calls this client and its kind, the same on every kernel. The kernel knows the client itself by its relay identity. */

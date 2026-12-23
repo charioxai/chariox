@@ -196,8 +196,10 @@ export const LiveKernelStatus = memo(function LiveKernelStatus({ kernelsStore, i
   return <KernelStatus connectivity={connectivity} name={name} />
 })
 
+export const machineUpdateAdvice = "Update Chariox on that machine and restart it."
+
 /** The indicator with its words, for a row that names the kernel's state; a kernel that needs an update also says how to update it. */
-export const KernelStatusLine = memo(function KernelStatusLine({ source, name, updateAdvice = "Update Chariox on that machine and restart it.", detail }: { readonly source: { readonly connectivity?: KernelConnectivity | null }; readonly name?: string; readonly updateAdvice?: string; /** Words that stay readable on hover beside the status, such as the relay's own error. */ readonly detail?: string | null }) {
+export const KernelStatusLine = memo(function KernelStatusLine({ source, name, updateAdvice = machineUpdateAdvice, detail }: { readonly source: { readonly connectivity?: KernelConnectivity | null }; readonly name?: string; readonly updateAdvice?: string; /** Words that stay readable on hover beside the status, such as the relay's own error. */ readonly detail?: string | null }) {
   if (!source.connectivity) return null
   return <span className="machines-status" data-tooltip={detail ?? undefined} data-tooltip-placement={detail ? "bottom" : undefined}><KernelStatus connectivity={source.connectivity} name={name} /><span>{connectivityLabel(source.connectivity)}{source.connectivity.state === "needs-update" && <span className="machines-step"> · {updateAdvice}</span>}</span></span>
 })

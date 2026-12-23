@@ -7,7 +7,7 @@ import test from "node:test"
 import { act } from "react"
 
 import type { KernelEventRecord } from "@chariox/terminal-domain"
-import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
+import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-minimum.js"
 
 import { mount } from "./shell-test-support.js"
 

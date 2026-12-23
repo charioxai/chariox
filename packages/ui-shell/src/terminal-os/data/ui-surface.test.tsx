@@ -6,7 +6,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
 import { createStore, type KernelId, type KernelLink, type OutlineKernel } from "@chariox/terminal-domain"
-import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
+import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-minimum.js"
 
 import { UiSurface, uiSurfaceKernels } from "./ui-surface.js"
 import { noPresence, type UiPresence } from "../ui-actions/ui-presence.js"
