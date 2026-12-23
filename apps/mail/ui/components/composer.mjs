@@ -10,6 +10,7 @@
  */
 import { askWebAddress } from './action-modal.mjs';
 import { createCharioxMenu } from './menu.mjs';
+import { fetchReceivedFile, listReceivedFiles } from './received-files.mjs';
 import {
   MAX_DRAFT_SNAPSHOT_BYTES,
   buildOutboxReconcileInput,
@@ -126,12 +127,16 @@ export function createComposerController({
 }) {
   let isOpen = false;
   let dirty = false;
+  let edits = 0;
   let autosaveTimer = null;
   let activeDraftId = null;
   let activeDraftVersion = 0;
   let replyContext = { inReplyTo: null, references: [], replyToMessageId: null, replyAll: false };
   let isHtmlMode = false;
-  let stagedParts = []; // [{ stagedPartId, filename, contentType, disposition, sizeBytes }]
+  // [{ stagedPartId, filename, contentType, disposition, sizeBytes }]; a file of a received mail has `from`, and no
+  // `stagedPartId` until its content is here.
+  let stagedParts = [];
+  let listing = null;
   let availableIdentities = [];
   let selectedIdentity = null;
   let wantedSender = {};
@@ -149,6 +154,7 @@ export function createComposerController({
   const bccField = createChipField(bccWrapEl, bccInputEl, correspondentDatalistEl?.id, markDirty);
 
   function markDirty() {
+    edits += 1;
     dirty = true;
     if (autosaveStatusEl) autosaveStatusEl.textContent = 'Unsaved changes';
     clearTimeout(autosaveTimer);
@@ -442,6 +448,48 @@ export function createComposerController({
     if (modeToggleBtnEl) modeToggleBtnEl.textContent = isHtmlMode ? 'Plain text' : 'Rich text';
   }
 
+  /** The files of the mail this message passes on. */
+  function takeFilesOf(message) {
+    const parts = stagedParts;
+    const asked = listReceivedFiles(callBackend, message).then((files) => {
+      for (const file of files) {
+        const part = { filename: file.filename, contentType: file.contentType, disposition: 'attachment', sizeBytes: file.sizeBytes, from: { messageId: message.id, attachmentId: file.id } };
+        parts.push(part);
+        bring(part);
+      }
+      if (parts !== stagedParts) return;
+      listing = null;
+      renderAttachments();
+    });
+    listing = asked;
+    asked.catch(() => {});
+  }
+
+  function bring(part) {
+    part.failed = null;
+    part.arriving = fetchReceivedFile(callBackend, part.from.messageId, part.from.attachmentId)
+      .then(({ stagedPartId }) => { part.stagedPartId = stagedPartId; }, (err) => { part.failed = err?.message || 'It could not be loaded.'; })
+      .then(() => {
+        part.arriving = null;
+        if (!isOpen || !stagedParts.includes(part)) return;
+        renderAttachments();
+        if (activeDraftId || dirty) markDirty();
+      });
+  }
+
+  const filesMissing = () => Boolean(listing) || stagedParts.some((part) => !part.stagedPartId);
+
+  /** A message is sent or closed only with all its files, never quietly without one. */
+  async function filesArrived() {
+    const arriving = () => stagedParts.filter((part) => part.arriving);
+    if (autosaveStatusEl && (listing || arriving().length)) autosaveStatusEl.textContent = 'Loading files…';
+    await listing;
+    listing = null;
+    while (arriving().length) await Promise.all(arriving().map((part) => part.arriving));
+    const missing = stagedParts.find((part) => part.failed);
+    if (missing) throw new Error(`${missing.filename} is not loaded. ${missing.failed} Try again or remove it.`);
+  }
+
   function renderAttachments() {
     if (!attachmentsEl) return;
     attachmentsEl.replaceChildren(
@@ -451,18 +499,30 @@ export function createComposerController({
         chip.textContent = `📎 ${part.filename} `;
         const sz = document.createElement('span');
         sz.className = 'att-size';
-        sz.textContent = formatBytes(part.sizeBytes);
+        sz.textContent = part.arriving ? 'Loading…' : part.failed ? 'Not loaded' : formatBytes(part.sizeBytes);
         const rm = document.createElement('button');
         rm.type = 'button';
         rm.className = 'btn-icon';
         rm.textContent = '×';
         rm.setAttribute('aria-label', `Remove ${part.filename}`);
         rm.addEventListener('click', () => {
-          stagedParts = stagedParts.filter((p) => p.stagedPartId !== part.stagedPartId);
+          stagedParts.splice(stagedParts.indexOf(part), 1);
           renderAttachments();
           markDirty();
         });
-        chip.append(sz, rm);
+        chip.append(sz);
+        if (part.failed) {
+          const again = document.createElement('button');
+          again.type = 'button';
+          again.className = 'btn-ghost';
+          again.textContent = 'Try again';
+          again.addEventListener('click', () => {
+            bring(part);
+            renderAttachments();
+          });
+          chip.append(again);
+        }
+        chip.append(rm);
         return chip;
       }),
     );
@@ -618,7 +678,7 @@ export function createComposerController({
       ...(htmlBody !== undefined ? { htmlBody } : {}),
       ...(stagedParts.length > 0
         ? {
-            parts: stagedParts.map((p) => ({
+            parts: stagedParts.filter((p) => p.stagedPartId).map((p) => ({
               stagedPartId: p.stagedPartId,
               filename: p.filename,
               contentType: p.contentType,
@@ -638,13 +698,16 @@ export function createComposerController({
 
   async function saveDraft({ silent = false, asCopy = false } = {}) {
     try {
+      if (!silent) await filesArrived();
       const prefs = callbacks.getPreferences?.() ?? {};
       const input = buildDraftInput(prefs, { omitDraftId: asCopy });
+      const saved = edits;
       if (!silent && autosaveStatusEl) autosaveStatusEl.textContent = 'Saving draft…';
       const res = await callBackend('mail_draft', input);
       activeDraftId = res.draftId;
       activeDraftVersion = res.draftVersion;
-      dirty = false;
+      // What came or was typed while this ran is not in the draft yet.
+      if (saved === edits) dirty = filesMissing();
       if (autosaveStatusEl) autosaveStatusEl.textContent = `Draft saved (v${res.draftVersion})`;
       return res;
     } catch (err) {
@@ -669,9 +732,8 @@ export function createComposerController({
         }
         sendAfterMs = Math.floor(parsed);
       }
-      if (autosaveStatusEl) {
-        autosaveStatusEl.textContent = sendAfterMs ? 'Scheduling message…' : 'Preparing & sending…';
-      }
+      await filesArrived();
+      if (autosaveStatusEl) autosaveStatusEl.textContent = sendAfterMs ? 'Scheduling message…' : 'Preparing & sending…';
       const draft = await saveDraft({ silent: true });
       const sendPayload = sendAfterMs
         ? { ...draft.sendSnapshot, sendAfterMs }
@@ -708,6 +770,8 @@ export function createComposerController({
     activeDraftId = restorable ? (restoreDraft?.draftId || null) : null;
     activeDraftVersion = restorable ? (restoreDraft?.draftVersion || 0) : 0;
     stagedParts = restorable && restoreDraft?.stagedParts ? [...restoreDraft.stagedParts] : [];
+    listing = null;
+    for (const part of stagedParts) if (!part.stagedPartId && part.from) bring(part);
     isHtmlMode = Boolean(restorable && restoreDraft?.isHtmlMode);
     replyContext = {
       inReplyTo: restorable ? (restoreDraft?.inReplyTo || null) : null,
@@ -763,6 +827,7 @@ export function createComposerController({
         if (subjectInputEl) subjectInputEl.value = message.subject || '';
       }
 
+      if (mode === 'forward' || mode === 'edit_as_new') takeFilesOf(message);
       const body = mode === 'edit_as_new'
         ? (message.textBody || '')
         : composeBodyWithSignatureAndQuote({
@@ -900,7 +965,7 @@ export function createComposerController({
         isHtmlMode,
         textBody: plainTextareaEl?.value || '',
         htmlBody: htmlEditorEl?.innerHTML || '',
-        stagedParts,
+        stagedParts: stagedParts.map(({ arriving: _arriving, failed: _failed, ...part }) => part),
       }),
     };
   }

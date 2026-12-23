@@ -152,3 +152,107 @@ test('one press on a received file saves it', inChrome, async (t) => {
   await mail.locator('#toast-text', { hasText: 'offer.pdf was not saved.' }).waitFor({ timeout: 2000 });
   assert.equal(await file.isEnabled(), true);
 });
+
+test('a forwarded mail carries its files, and goes only when all are there', inChrome, async (t) => {
+  const { page, mail, calls } = await packed.open(t);
+  const sent = () => page.waitForFunction(() => window.calls.some(([method]) => method === 'mail_draft'), null, { timeout: 3000 });
+  await page.evaluate(() => {
+    window.answers.mail_attachment_fetch = () => window.fileComes;
+    window.answers.mail_draft = (input) => ({ draftId: 'd-1', draftVersion: 1, sendSnapshot: input });
+    window.fileComes = Promise.reject(Object.assign(new Error('The mail server cannot be reached right now.'), { code: 'FILE_NOT_FETCHED' }));
+  });
+  await mail.click('.msg-row');
+  await mail.locator('.reader-attachments').waitFor();
+  await page.keyboard.press('f');
+  const file = mail.locator('#cmp-attachments .att-chip', { hasText: 'offer.pdf' });
+  await file.getByRole('button', { name: 'Try again' }).waitFor({ timeout: 2000 });
+  await mail.fill('#cmp-to-input', 'carol@example.com');
+  await mail.press('#cmp-to-input', 'Enter');
+  await mail.click('#btn-send-mail');
+  await mail.locator('#compose-autosave', { hasText: 'offer.pdf is not loaded' }).waitFor({ timeout: 2000 });
+  assert.deepEqual(await calls('mail_send'), [], 'it does not go without its file');
+
+  await page.evaluate(() => {
+    window.calls.length = 0;
+    window.fileComes = new Promise((resolve) => { window.fileIsHere = () => resolve({ part: { stagedPartId: 'received-1' } }); });
+  });
+  await file.getByRole('button', { name: 'Try again' }).click();
+  await file.getByText('Loading…').waitFor({ timeout: 2000 });
+  await mail.click('#btn-send-mail');
+  await page.waitForTimeout(200);
+  assert.deepEqual(await calls('mail_send'), [], 'it waits for its file');
+  await page.evaluate(() => window.fileIsHere());
+  await sent();
+  await mail.locator('#compose-modal.hidden').waitFor({ state: 'attached', timeout: 3000 });
+  const [message] = await calls('mail_send');
+  assert.deepEqual(message.parts, [{ stagedPartId: 'received-1', filename: 'offer.pdf', contentType: 'application/pdf', disposition: 'attachment' }]);
+});
+
+test('a forwarded mail that saved itself still waits for its files before it closes', inChrome, async (t) => {
+  const { page, mail, calls } = await packed.open(t);
+  await page.evaluate(() => {
+    const fileComes = new Promise((resolve) => { window.fileIsHere = () => resolve({ part: { stagedPartId: 'received-1' } }); });
+    window.answers.mail_attachment_fetch = () => fileComes;
+    window.answers.mail_draft = (input) => ({ draftId: 'd-1', draftVersion: 1, sendSnapshot: input });
+  });
+  await mail.click('.msg-row');
+  await mail.locator('.reader-attachments').waitFor();
+  await page.keyboard.press('f');
+  await mail.fill('#cmp-to-input', 'carol@example.com');
+  await mail.press('#cmp-to-input', 'Enter');
+  await page.waitForFunction(() => window.calls.some(([method]) => method === 'mail_draft'), null, { timeout: 6000 });
+  await mail.locator('#compose-autosave', { hasText: 'Draft saved' }).waitFor({ timeout: 2000 });
+  await mail.click('#btn-compose-close');
+  await page.waitForTimeout(300);
+  assert.equal(await mail.locator('#compose-modal').isVisible(), true, 'the file is not there yet');
+  await page.evaluate(() => window.fileIsHere());
+  await mail.locator('#compose-modal.hidden').waitFor({ state: 'attached', timeout: 3000 });
+  assert.deepEqual((await calls('mail_draft')).at(-1).parts.map((part) => part.stagedPartId), ['received-1']);
+});
+
+test('a file that comes while the message saves itself is saved when it closes', inChrome, async (t) => {
+  const { page, mail, calls } = await packed.open(t);
+  await page.evaluate(() => {
+    const fileComes = new Promise((resolve) => { window.fileIsHere = () => resolve({ part: { stagedPartId: 'received-1' } }); });
+    const saveEnds = new Promise((resolve) => { window.endSave = resolve; });
+    window.answers.mail_attachment_fetch = () => fileComes;
+    window.answers.mail_draft = async (input) => {
+      if (!input.parts?.length) await saveEnds;
+      return { draftId: 'd-1', draftVersion: 1, sendSnapshot: input };
+    };
+  });
+  await mail.click('.msg-row');
+  await mail.locator('.reader-attachments').waitFor();
+  await page.keyboard.press('f');
+  await mail.fill('#cmp-to-input', 'carol@example.com');
+  await mail.press('#cmp-to-input', 'Enter');
+  await page.waitForFunction(() => window.calls.some(([method]) => method === 'mail_draft'), null, { timeout: 6000 });
+  await page.evaluate(() => window.fileIsHere());
+  await mail.locator('#cmp-attachments .att-chip:not(:has-text("Loading"))').waitFor({ timeout: 2000 });
+  await page.evaluate(() => window.endSave());
+  await mail.locator('#compose-autosave', { hasText: 'Draft saved' }).waitFor({ timeout: 2000 });
+  await mail.click('#btn-compose-close');
+  await mail.locator('#compose-modal.hidden').waitFor({ state: 'attached', timeout: 3000 });
+  assert.deepEqual((await calls('mail_draft')).at(-1).parts.map((part) => part.stagedPartId), ['received-1']);
+});
+
+test('an answer carries no files, and a file taken out of a forward stays out', inChrome, async (t) => {
+  const { page, mail, calls } = await packed.open(t);
+  await page.evaluate(() => {
+    window.answers.mail_attachment_fetch = () => ({ part: { stagedPartId: 'received-1' } });
+    window.answers.mail_draft = (input) => ({ draftId: 'd-1', draftVersion: 1, sendSnapshot: input });
+  });
+  await mail.click('.msg-row');
+  await mail.locator('.reader-attachments').waitFor();
+  await page.keyboard.press('r');
+  await mail.locator('#compose-modal:not(.hidden)').waitFor();
+  assert.equal(await mail.locator('#cmp-attachments .att-chip').count(), 0);
+  await mail.click('#btn-discard-draft');
+  await page.keyboard.press('f');
+  await mail.getByRole('button', { name: 'Remove offer.pdf' }).click();
+  await mail.fill('#cmp-to-input', 'carol@example.com');
+  await mail.press('#cmp-to-input', 'Enter');
+  await mail.click('#btn-send-mail');
+  await mail.locator('#compose-modal.hidden').waitFor({ state: 'attached', timeout: 3000 });
+  assert.equal((await calls('mail_send'))[0].parts, undefined);
+});
