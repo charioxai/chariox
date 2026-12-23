@@ -680,9 +680,8 @@ impl DaemonError {
                 .is_exact_peer_refusal(crate::transport::relay_peer::LEASED_PROMPT_RUN_CHANGED_CODE)
     }
 
-    /// The relay or the worker kernel answered the request with an error. Only a
-    /// worker that disconnected after the relay forwarded the request leaves
-    /// its side unknown.
+    /// The relay or the worker kernel answered the request with an error, and nothing came of
+    /// it. An answer that was lost is no refusal: see [`Self::is_peer_answer_lost`].
     pub(crate) fn is_answered_peer_refusal(&self) -> bool {
         matches!(
             self,
@@ -690,7 +689,7 @@ impl DaemonError {
                 operation: "read relay peer response" | "read temporary relay peer response",
                 code,
                 ..
-            } if code != "target_disconnected"
+            } if !leaves_the_peer_unknown(code)
         )
     }
 
@@ -707,11 +706,12 @@ impl DaemonError {
         )
     }
 
-    /// The relay handed the request to the other kernel and no answer came back: that kernel
-    /// dropped off, or the wait for its answer ran out. What it did is unknown.
+    /// The other kernel got the request, or may have, and its answer is not to be had: the link
+    /// to it dropped, the wait ran out, or it ran the request and no longer keeps the answer.
+    /// What it did is unknown here.
     pub(crate) fn is_peer_answer_lost(&self) -> bool {
         match self {
-            Self::RelayTransport { code, .. } => code == "target_disconnected",
+            Self::RelayTransport { code, .. } => leaves_the_peer_unknown(code),
             Self::LocalTransport {
                 operation: "read relay peer response",
                 message,
@@ -731,4 +731,19 @@ impl DaemonError {
             } if code == expected_code
         )
     }
+}
+
+/// The error codes of a request the other kernel may have carried out.
+fn leaves_the_peer_unknown(code: &str) -> bool {
+    use crate::transport::relay_client::{
+        peer_replay::PEER_ANSWER_DROPPED_CODE, PEER_DIRECT_AMBIGUOUS_CODE,
+        PEER_DIRECT_DISCONNECTED_CODE,
+    };
+    matches!(
+        code,
+        "target_disconnected"
+            | PEER_ANSWER_DROPPED_CODE
+            | PEER_DIRECT_DISCONNECTED_CODE
+            | PEER_DIRECT_AMBIGUOUS_CODE
+    )
 }

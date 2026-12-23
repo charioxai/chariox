@@ -901,21 +901,32 @@ async fn remote_refusal() {
         !unresolved(&missing_dir),
         "a worker's answered refusal settles the obligation"
     );
-    // The worker dropped off after the relay forwarded the request: it may have created the agent.
-    let disconnected = register();
-    let error = crate::app::settle_remote_spawn_failure(
-        &store,
-        Some(&disconnected),
-        "worker",
-        DaemonError::RelayTransport {
-            operation: "read relay peer response",
-            code: "target_disconnected".into(),
-            message: "target daemon disconnected from relay".into(),
-            retryable: true,
-        },
-    );
-    assert!(error.to_string().contains("uncertain dispatch"), "{error}");
-    assert!(unresolved(&disconnected));
+    // The worker dropped off after the request went out, or ran it and no longer keeps its
+    // answer: it may have created the agent.
+    for (code, retryable) in [
+        ("target_disconnected", true),
+        ("peer_answer_no_longer_kept", false),
+        ("peer_direct_disconnected", true),
+        ("peer_direct_ambiguous_disconnect", false),
+    ] {
+        let lost = register();
+        let error = crate::app::settle_remote_spawn_failure(
+            &store,
+            Some(&lost),
+            "worker",
+            DaemonError::RelayTransport {
+                operation: "read relay peer response",
+                code: code.into(),
+                message: format!("the worker's answer is lost: {code}"),
+                retryable,
+            },
+        );
+        assert!(
+            error.to_string().contains("uncertain dispatch"),
+            "{code}: {error}"
+        );
+        assert!(unresolved(&lost), "{code}: the delegate stays open");
+    }
     // Any other failure may have created the agent: the obligation stays for inspection.
     let uncertain = register();
     let error = crate::app::settle_remote_spawn_failure(

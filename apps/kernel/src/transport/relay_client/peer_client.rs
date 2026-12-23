@@ -548,7 +548,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
             let is_direct_disconnect = envelope
                 .error
                 .as_ref()
-                .is_some_and(|e| e.code == "peer_direct_disconnected");
+                .is_some_and(|e| e.code == super::peer_direct::PEER_DIRECT_DISCONNECTED_CODE);
             if is_direct_disconnect || stale_direct_identity {
                 if let Some((fb_target, fb_encrypted, sent_at)) = fallback.take() {
                     if stale_direct_identity {
@@ -559,7 +559,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
                     {
                         return Err(DaemonError::RelayTransport {
                             operation: "read relay peer response",
-                            code: "peer_direct_ambiguous_disconnect".into(),
+                            code: super::peer_direct::PEER_DIRECT_AMBIGUOUS_CODE.into(),
                             message: "direct peer link dropped past replay retention window; reconcile before retrying".into(),
                             retryable: false,
                         });

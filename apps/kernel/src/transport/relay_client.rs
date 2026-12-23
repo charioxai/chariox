@@ -124,6 +124,7 @@ pub use peer_client::{
     send_peer_request_via_temporary_connection,
     send_peer_request_via_temporary_connection_with_timeout, LEASED_PROMPT_SUBMIT_RESPONSE_TIMEOUT,
 };
+pub(crate) use peer_direct::{PEER_DIRECT_AMBIGUOUS_CODE, PEER_DIRECT_DISCONNECTED_CODE};
 use peer_events::{handle_daemon_peer_event, pump_leased_projection_events};
 use peer_requests::handle_daemon_peer_request;
 #[cfg(test)]
