@@ -67,7 +67,7 @@ export const phoneBrowserStyles = `
     padding: 0 0 0 calc(var(--px) * 14); box-sizing: border-box; overflow: hidden; border: var(--rule); border-radius: var(--button-curve, calc(var(--px) * 22)); corner-shape: var(--cut, round); color: var(--ink);
   }
   .terminal-os[data-look] .shell .phone-controls > .phone-browser-url-edit.phone-browser-url-edit,
-  .terminal-os .phone-browser-inline-header > .phone-browser-url-edit { background: var(--panel); border-color: var(--accent); }
+  .terminal-os .phone-browser-inline-header > .phone-browser-url-edit { background: var(--panel); box-shadow: none !important; }
   .terminal-os .phone-browser-inline-header > .phone-browser-url-edit { inset: var(--density-radius) var(--density-gap); }
   .terminal-os :is(.phone-controls, .phone-browser-inline-header) > .phone-browser-url-edit.phone-browser-url-edit:not([data-editing]) { opacity: 0; pointer-events: none; }
   .terminal-os .phone-browser-history { flex: none; display: flex; align-items: center; padding: 0; overflow: hidden; }
