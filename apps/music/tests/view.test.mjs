@@ -73,6 +73,14 @@ test('the packed Music page, wide and narrow', { skip: !stage }, async (t) => {
     await page.getByText('3:42').waitFor();
     await page.waitForFunction(() => /^1:(19|2\d)$/.test(document.querySelector('#at').textContent));
     await picture('songs');
+    // Example text has the muted colour of the look, not Chrome's own grey, which is too dark in the dark look.
+    assert.deepEqual(await page.locator('#search').evaluate((field) => {
+      const muted = Object.assign(document.createElement('i'), { style: 'color:var(--chariox-muted)' });
+      document.body.append(muted);
+      const [wanted, shown] = [getComputedStyle(muted).color, getComputedStyle(field, '::placeholder').color];
+      muted.remove();
+      return shown === wanted || { wanted, shown };
+    }), true);
     await button('Next').click();
     await page.locator('#title').getByText('Rain on the roof').waitFor();
     await button('Pause').click();

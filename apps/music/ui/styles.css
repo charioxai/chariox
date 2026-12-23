@@ -119,6 +119,10 @@ nav [aria-pressed='true'] {
   height: 34px;
   color: var(--chariox-ink);
 }
+#find input::placeholder {
+  color: var(--chariox-muted);
+  opacity: 1;
+}
 /* The browser's own cross is blue in every look. */
 #search::-webkit-search-cancel-button {
   display: none;
