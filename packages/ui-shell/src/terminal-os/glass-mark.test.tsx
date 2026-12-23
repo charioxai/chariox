@@ -6,7 +6,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
-import { glassMarks, glassReportMark, reportGlassIn, useOnGlass, type GlassSurface } from "./glass-mark.js"
+import { glassAliveMark, glassMarks, glassReportMark, reportGlassIn, useOnGlass, type GlassSurface } from "./glass-mark.js"
 import { FakeKernel, id, mount } from "./shell-test-support.js"
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -79,4 +79,44 @@ for (const kiosk of [true, false]) test(`row 1617: the ${kiosk ? "kiosk phone's 
     entries: [{ kernelId: id("phone-1"), machineId: "oneplus-6", displayName: "This phone", issuer: "kernel" as const, presence: "online" as const }],
   })
   assert.equal(doc.title.includes(glassReportMark), kiosk)
+})
+
+test("row 1626: kiosk page toggles the invisible alive mark on frames, pauses while hidden, and cleans up", async t => {
+  document.title = "Chariox\u2060"
+  const prevHidden = Object.getOwnPropertyDescriptor(document, "hidden")
+  Object.defineProperty(document, "hidden", { configurable: true, value: false })
+  t.after(() => {
+    if (prevHidden) Object.defineProperty(document, "hidden", prevHidden)
+    else delete (document as { hidden?: boolean }).hidden
+  })
+  const frame = frames(t)
+  const stop = reportGlassIn(document, 15)
+  t.after(stop)
+  assert.equal(document.title, `Chariox\u2060${glassReportMark}`)
+
+  // Interval fires, but until the frame loop runs (renderer not hung) the alive mark must not flip.
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.equal(document.title, `Chariox\u2060${glassReportMark}`, "a hung frame loop must not pulse alive")
+
+  frame()
+  assert.equal(document.title, `Chariox\u2060${glassReportMark}${glassAliveMark}`)
+
+  await new Promise(resolve => setTimeout(resolve, 35))
+  frame()
+  assert.equal(document.title, `Chariox\u2060${glassReportMark}`)
+
+  // While hidden, pulsing pauses; returning to visible triggers a fresh pulse on the next frame.
+  Object.defineProperty(document, "hidden", { configurable: true, value: true })
+  await new Promise(resolve => setTimeout(resolve, 35))
+  frame()
+  assert.equal(document.title, `Chariox\u2060${glassReportMark}`)
+
+  Object.defineProperty(document, "hidden", { configurable: true, value: false })
+  const ViewEvent = document.defaultView?.Event ?? Event
+  document.dispatchEvent(new ViewEvent("visibilitychange"))
+  frame()
+  assert.equal(document.title, `Chariox\u2060${glassReportMark}${glassAliveMark}`)
+
+  stop()
+  assert.equal(document.title, "Chariox\u2060")
 })

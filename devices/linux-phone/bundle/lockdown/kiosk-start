@@ -16,7 +16,7 @@ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell as Layer
 from kiosk_bootstrap import LoopbackBootstrapCoordinator, resolve_loopback_target
 from kiosk_proximity import Proximity
 from kiosk_screen import ScreenGuard
-from kiosk_toplevel import ToplevelWatcher
+from kiosk_toplevel import PageHangWatch, ToplevelWatcher
 from kiosk_wifi import WifiPanel
 
 Atspi = None
@@ -239,6 +239,7 @@ def _kernel_replaced(launched, current):
 
 
 _KERNEL_WATCH_SECS = 1
+_PAGE_HEALTH_WATCH_SECS = 1
 
 
 def loaded(pid):
@@ -417,6 +418,7 @@ def start(command):
     )
     loopback = LoopbackBootstrapCoordinator(loopback_target)
     browser = probe = listener = unwatch = watcher = None
+    page_health = PageHangWatch()
     browser_via_loopback = False
     if use_atspi:
         _ensure_atspi()
@@ -498,7 +500,7 @@ def start(command):
     gesture = wifi_gesture(window, show)
 
     def check():
-        nonlocal browser, probe, next_try, deadline, ready_since, offline_at, listener, unwatch, retry_failures, needs_ticket_refresh, browser_via_loopback
+        nonlocal browser, probe, next_try, deadline, ready_since, offline_at, listener, unwatch, watcher, retry_failures, needs_ticket_refresh, browser_via_loopback
         now = time.monotonic()
         if browser:
             if browser.poll() is not None:
@@ -520,14 +522,15 @@ def start(command):
                 if now - ready_since >= .5:
                     if use_atspi and parse_qs(urlsplit(url).query).get("local_wifi") == ["1"]:
                         unwatch = watch_wifi(browser.pid, url, covers)
-                    if watcher is not None:
-                        watcher.close()
+                    if watcher is None:
+                        watcher = ToplevelWatcher(url)
                     window.destroy()
                     if use_atspi:
                         listener = sign_in_control(browser.pid, url, covers)
                     GLib.child_watch_add(browser.pid, lambda pid, status: Gtk.main_quit())
                     if endpoint:
                         GLib.timeout_add_seconds(_KERNEL_WATCH_SECS, watch_kernel)
+                    GLib.timeout_add_seconds(_PAGE_HEALTH_WATCH_SECS, watch_page_health)
                     return False
             else:
                 ready_since = 0
@@ -598,6 +601,26 @@ def start(command):
         if browser is None or browser.poll() is not None:
             return False
         if _kernel_replaced(launched_kernel, _endpoint_identity(endpoint)):
+            stop(browser)
+            Gtk.main_quit()
+            return False
+        return True
+
+    def watch_page_health():
+        # Row 1626: reopen a page that hangs for good, crashes, or drops its window after a good start.
+        # Stop the browser before Gtk.main_quit() so screen.dispose() never reveals an unlocked frame,
+        # and leave ringd untouched so an incoming call keeps ringing meanwhile.
+        if browser is None or browser.poll() is not None or watcher is None:
+            return False
+        reason = page_health.check(
+            watcher.page_snapshot(),
+            screen_off=screen.controller.screen_off,
+            cover_neutral=screen.controller.cover_neutral,
+            call_active=screen.call_active,
+            now=time.monotonic(),
+        )
+        if reason is not None:
+            print(f"kiosk-start: reopening browser ({reason})", file=sys.stderr, flush=True)
             stop(browser)
             Gtk.main_quit()
             return False

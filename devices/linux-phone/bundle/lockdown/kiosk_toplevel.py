@@ -15,14 +15,23 @@ WLR_FOREIGN_TOPLEVEL_MANAGER = "zwlr_foreign_toplevel_manager_v1"
 # instead of an in-flight slow navigation or OAuth redirect.
 BARE_URL_ERROR_GRACE_SECS = 5.0
 
-# Row 1617: invisible marks in the Chariox page's title (packages/ui-shell glass-mark.ts). The first says that the page
-# reports what it has drawn; the others say that the lock screen or the call screen is drawn.
+# Row 1617 / 1626: invisible marks in the Chariox page's title (packages/ui-shell glass-mark.ts).
+# The first says that the page reports at all; lock and call say which full-screen surface is drawn;
+# alive toggles periodically while the page's main thread and frame loop are running.
 GLASS_REPORT_MARK = "\u2061"
 GLASS_LOCK_MARK = "\u2062"
 GLASS_CALL_MARK = "\u2063"
+GLASS_ALIVE_MARK = "\u2064"
+_INVISIBLE_MARKS_RE = re.compile(r"[\u2060-\u2064]+")
+
+# Row 1626: reopen a page that hangs for good after a good start, without closing a slow page or one showing a call.
+PAGE_HANG_SECS = 25.0
+PAGE_ERROR_REOPEN_SECS = 8.0
+PAGE_MISSING_WINDOW_SECS = 10.0
 
 _ERROR_SUBSTRINGS = (
     "chrome-error:",
+    "could not start",
     "this site can't be reached",
     "this site can\u2019t be reached",
     "can't reach this page",
@@ -83,7 +92,7 @@ def _wl_message(obj_id, opcode, payload=b""):
 
 
 def _normalize_title(title):
-    cleaned = (title or "").strip()
+    cleaned = _INVISIBLE_MARKS_RE.sub("", title or "").strip()
     for suffix in (" - Chromium", " - Google Chrome"):
         if cleaned.endswith(suffix):
             cleaned = cleaned[:-len(suffix)].strip()
@@ -137,6 +146,7 @@ class ToplevelWatcher:
         self._manager_id = None
         self._rx = bytearray()
         self._handles = {}
+        self._title_seq = 0
 
     def _alloc_id(self):
         oid = self._next_id
@@ -269,6 +279,8 @@ class ToplevelWatcher:
                 states.append(struct.unpack_from("=I", payload, pos)[0])
             entry["pending_activated"] = 2 in states
         elif opcode == 5:  # done
+            if entry["pending_title"] != entry["title"]:
+                self._title_seq += 1
             entry["title"] = entry["pending_title"]
             entry["app_id"] = entry["pending_app_id"]
             entry["activated"] = entry["pending_activated"]
@@ -330,22 +342,128 @@ class ToplevelWatcher:
             return None
         return any(GLASS_LOCK_MARK in t for t in titles), any(GLASS_CALL_MARK in t for t in titles)
 
-    def browser_status(self):
-        """Return True when Chromium maps a valid page, False on error/stuck page, None while loading."""
+    def page_snapshot(self):
+        """Current Chromium toplevel health snapshot for post-start hang/error monitoring (Row 1626)."""
         if not self._drain():
-            return None
+            return {
+                "connected": False,
+                "has_window": False,
+                "status": None,
+                "reports": False,
+                "page_call": False,
+                "alive_mark": False,
+                "title_seq": self._title_seq,
+            }
         candidates = [
             h for h in self._handles.values()
             if h["done"] and is_chromium_app_id(h["app_id"], self.url)
         ]
-        if not candidates:
-            return None
         candidates.sort(key=lambda h: h["activated"], reverse=True)
         now = self._clock()
+        status = None
         for handle in candidates:
-            status = classify_toplevel_title(handle["title"])
-            if status is not None:
-                return status
+            classified = classify_toplevel_title(handle["title"])
+            if classified is not None:
+                status = classified
+                break
             if handle["bare_since"] is not None and (now - handle["bare_since"]) >= self._bare_url_grace_secs:
-                return False
+                status = False
+                break
+        titles = [h["title"] for h in candidates]
+        return {
+            "connected": True,
+            "has_window": bool(candidates),
+            "status": status,
+            "reports": any(GLASS_REPORT_MARK in t for t in titles),
+            "page_call": any(GLASS_CALL_MARK in t for t in titles),
+            "alive_mark": any(GLASS_ALIVE_MARK in t for t in titles),
+            "title_seq": self._title_seq,
+        }
+
+    def browser_status(self):
+        """Return True when Chromium maps a valid page, False on error/stuck page, None while loading."""
+        return self.page_snapshot()["status"]
+
+
+class PageHangWatch:
+    """Post-start liveness watchdog for the phone kiosk browser (Row 1626).
+
+    Reopens a browser whose page hangs for good, crashes to an error page, or loses its window,
+    while never closing a slow page, a sleeping display, a third-party sign-in page, or a page showing/in a call.
+    """
+
+    def __init__(
+        self,
+        *,
+        hang_secs=PAGE_HANG_SECS,
+        error_reopen_secs=PAGE_ERROR_REOPEN_SECS,
+        missing_window_secs=PAGE_MISSING_WINDOW_SECS,
+    ):
+        self.hang_secs = float(hang_secs)
+        self.error_reopen_secs = float(error_reopen_secs)
+        self.missing_window_secs = float(missing_window_secs)
+        self._last_seq = None
+        self._last_alive_at = None
+        self._neutral_since = None
+        self._error_since = None
+        self._missing_since = None
+
+    def check(self, snapshot, *, screen_off=False, cover_neutral=False, call_active=False, now=None):
+        """Return a short reason string when the browser should be reopened, or None while healthy/protected."""
+        if now is None:
+            now = time.monotonic()
+        seq = snapshot.get("title_seq", 0)
+        if snapshot.get("page_call") or call_active:
+            self._error_since = None
+            self._missing_since = None
+            self._neutral_since = None
+            self._last_seq = seq
+            self._last_alive_at = now
+            return None
+        if not snapshot.get("connected") or screen_off:
+            self._neutral_since = None
+            if not snapshot.get("connected"):
+                self._error_since = None
+                self._missing_since = None
+            self._last_seq = seq
+            self._last_alive_at = now
+            return None
+        if not snapshot.get("has_window"):
+            self._error_since = None
+            self._neutral_since = None
+            self._last_seq = None
+            self._last_alive_at = None
+            if self._missing_since is None:
+                self._missing_since = now
+            if (now - self._missing_since) >= self.missing_window_secs:
+                return "window_missing"
+            return None
+        self._missing_since = None
+        if snapshot.get("status") is False:
+            self._neutral_since = None
+            self._last_seq = None
+            self._last_alive_at = None
+            if self._error_since is None:
+                self._error_since = now
+            if (now - self._error_since) >= self.error_reopen_secs:
+                return "error_page"
+            return None
+        self._error_since = None
+        if snapshot.get("reports"):
+            if self._last_seq is None or seq != self._last_seq:
+                self._last_seq = seq
+                self._last_alive_at = now
+        else:
+            self._last_seq = seq
+            self._last_alive_at = now
+        if cover_neutral:
+            if self._neutral_since is None:
+                self._neutral_since = now
+            if (now - self._neutral_since) >= self.hang_secs:
+                return "cover_neutral_stuck"
+        else:
+            self._neutral_since = None
+        if snapshot.get("reports") and self._last_alive_at is not None:
+            if (now - self._last_alive_at) >= self.hang_secs:
+                return "page_hung"
         return None
