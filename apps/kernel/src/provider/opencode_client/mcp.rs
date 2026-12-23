@@ -133,4 +133,41 @@ mod tests {
             .expect("client should wait for connected status");
         server.join().expect("server thread should join");
     }
+
+    /// Row 1871: OpenCode answered; only the tool server stayed away.
+    #[test]
+    fn a_tool_server_that_stays_away_is_named_and_not_called_a_silent_provider() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
+        let address = listener.local_addr().expect("test listener address");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("client should connect");
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).expect("request should read");
+            let body = r#"{"files":{"status":"disabled"}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("server should write response");
+        });
+        let error = OpenCodeClient::new("provider-run-1", format!("http://{address}"))
+            .expect("client should initialize")
+            .wait_until_mcp_server_connected("files", Duration::ZERO, Duration::ZERO)
+            .expect_err("the tool server never connects");
+        server.join().expect("server thread should join");
+
+        assert!(!crate::provider::is_opencode_server_stall_error(
+            "opencode", &error
+        ));
+        let outcome = crate::provider::TurnOutcome::classify("opencode", &error.to_string());
+        assert_eq!(
+            (outcome.kind, outcome.retryable, outcome.reason.as_str()),
+            (
+                crate::provider::TurnOutcomeKind::Other,
+                true,
+                "OpenCode could not connect to the tool server `files` in time."
+            )
+        );
+    }
 }

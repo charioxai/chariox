@@ -36,6 +36,9 @@ test("MP-08 EA2-80 completed and cancelled are not error states", () => {
 
 test("UIHC-FAILED-TURN a failed turn is explained in plain words, with the kernel's reason when it adds something", () => {
   assert.deepEqual(turnOutcomeExplanation({ kind: "sign_in_required", retryable: false, reason: "claude account Work: not authenticated" }), { headline: "The provider needs you to sign in again.", reason: "claude account Work: not authenticated" })
+  // The headline fits a crash and a provider Chariox ended; the reason says which it was.
+  for (const reason of ["The provider process stopped unexpectedly.", "The provider no longer answered, so Chariox stopped it."])
+    assert.deepEqual(turnOutcomeExplanation({ kind: "provider_crashed", retryable: true, reason }), { headline: "The provider stopped.", reason })
   assert.deepEqual(turnOutcomeExplanation({ kind: "other", retryable: true, reason: "  " }), { headline: "This turn could not finish.", reason: "" })
   assert.deepEqual(turnOutcomeExplanation({ kind: "network", retryable: true, reason: "The connection to the provider failed." }), { headline: "The connection to the provider failed.", reason: "" }, "a reason that only repeats the headline is not said twice")
 })

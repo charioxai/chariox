@@ -12,7 +12,7 @@ const headlines: Record<TurnOutcome["kind"], string> = {
   overloaded: "The provider is overloaded right now.",
   usage_limit: "The provider's usage limit was reached.",
   sign_in_required: "The provider needs you to sign in again.",
-  provider_crashed: "The provider stopped unexpectedly.",
+  provider_crashed: "The provider stopped.",
   model_refused: "The model refused this request.",
   network: "The connection to the provider failed.",
   other: "This turn could not finish.",
