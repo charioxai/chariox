@@ -450,3 +450,23 @@ fn the_modems_reason_is_logged_without_a_phone_number() {
         "the person gets plain words: {error}"
     );
 }
+
+/// Nobody knows whether an answer without a reply went through, so it is never tried a second time.
+#[test]
+fn row1794_only_a_refusal_gets_a_second_try() {
+    let error = |code: &str| DaemonError::RelayTransport {
+        operation: "calls",
+        code: code.to_owned(),
+        message: "test".to_owned(),
+        retryable: true,
+    };
+    for no_reply in [
+        "calls_modem_timeout",
+        "calls_modem_unavailable",
+        "calls_modem_exec_failed",
+        "device_telephony_unreachable",
+    ] {
+        assert!(!answering::is_refusal(&error(no_reply)), "{no_reply}");
+    }
+    assert!(answering::is_refusal(&error("calls_modem_command_failed")));
+}

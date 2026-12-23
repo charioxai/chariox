@@ -142,11 +142,15 @@ impl CallServiceState {
     }
 }
 
-/// A modem that did not reply at all may still act on the first try: it gets no second one.
-fn is_refusal(error: &DaemonError) -> bool {
+/// A modem that did not reply at all may still act on the first try: it gets no second one. The same for the program of
+/// a device pack that stands before the modem.
+pub(super) fn is_refusal(error: &DaemonError) -> bool {
     !matches!(error, DaemonError::RelayTransport { code, .. } if matches!(
         code.as_str(),
-        "calls_modem_unavailable" | "calls_modem_exec_failed" | "calls_modem_timeout"
+        "calls_modem_unavailable"
+            | "calls_modem_exec_failed"
+            | "calls_modem_timeout"
+            | "device_telephony_unreachable"
     ))
 }
 
