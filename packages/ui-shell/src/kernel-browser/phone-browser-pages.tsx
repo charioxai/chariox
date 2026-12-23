@@ -118,7 +118,7 @@ export const phoneBrowserStyles = `
   }
   .terminal-os .phone-browser-url-action:active { background: var(--surface-selected); color: var(--ink); }
   .terminal-os .phone-browser-url-blob .kernel-browser-tab-loading-bar { top: auto; bottom: 0; height: calc(var(--px) * 2); }
-  .terminal-os .phone-browser-url-blob .kernel-browser-tab-loading-spinner { left: calc(var(--density-gap) + var(--px) * 9); top: 50%; }
+  .terminal-os .phone-browser-url-blob .kernel-browser-tab-loading-spinner { left: calc(var(--density-gap) + var(--px) * 9); top: 50%; width: calc(var(--px) * 15); height: calc(var(--px) * 15); box-sizing: border-box; margin: calc(var(--px) * -7.5) 0 0 calc(var(--px) * -7.5); }
   .terminal-os .phone-browser-url-blob[data-loading] .phone-browser-url-icon { visibility: hidden; }
   .terminal-os .phone-browser-pages { display: flex; flex-direction: column; gap: var(--ap-gap); }
   .terminal-os .phone-browser-sheet-actions {
