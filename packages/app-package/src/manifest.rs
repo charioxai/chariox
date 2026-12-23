@@ -173,6 +173,17 @@ pub struct Capabilities {
     pub device_camera: bool,
 }
 
+impl Capabilities {
+    /// A signed way to reach something outside this machine: a website, a mail server, a
+    /// connected service, or a push to a remote repository.
+    pub fn leaves_the_machine(&self) -> bool {
+        !self.network.is_empty()
+            || !self.connections.is_empty()
+            || self.tcp.is_some()
+            || self.workspace.is_some()
+    }
+}
+
 /// Orthogonal voice capabilities a provider can advertise and an App can require.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

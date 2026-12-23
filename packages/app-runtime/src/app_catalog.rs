@@ -90,6 +90,7 @@ pub struct AppCatalog {
     release: ReleaseMetadata,
     tools: BTreeMap<String, CompiledTool>,
     clipboard_write: bool,
+    leaves_the_machine: bool,
     ui_actions: Vec<chariox_app_package::v2::UiActionDeclaration>,
 }
 
@@ -176,6 +177,7 @@ impl AppCatalog {
             release: candidate.release_metadata().clone(),
             tools,
             ui_actions: package.ui_actions(),
+            leaves_the_machine: package.manifest().capabilities.leaves_the_machine(),
             clipboard_write: package
                 .manifest()
                 .capabilities
@@ -231,6 +233,11 @@ impl AppCatalog {
     /// Signed declaration only; the kernel still requires human acceptance.
     pub fn allows_clipboard_write(&self) -> bool {
         self.clipboard_write
+    }
+
+    /// Whether the App signed a way to reach something outside this machine.
+    pub fn leaves_the_machine(&self) -> bool {
+        self.leaves_the_machine
     }
 
     /// Discovery data only. Call require_current before publication and then

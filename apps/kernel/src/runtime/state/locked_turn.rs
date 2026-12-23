@@ -1,190 +1,19 @@
-//! Row 1409: the owner spoke to an agent on the locked phone. What the agent does in that turn
-//! runs, except what reaches other people, spends, deletes for good, touches security or reads
-//! private messages: that waits for the unlock. [`waits_while_locked`] is the only place that
-//! decides it. It judges the action, never an App's name.
+//! Row 1409: the owner spoke to an agent on the locked phone. Which of the agent's steps wait for
+//! the unlock. What an action does comes from [`action_facts`]; here is only what is not a fact
+//! about one action: work set up for later, another screen, and the same acts asked for as a
+//! request (a general tool, a room command, the `chariox` command line).
 use super::kernel_access::{is_agent_messages_write, restricted_request};
 use crate::local::{
     CallCommand, CameraCommand, ContactsCommand, DeviceCommand, DeviceRequest, LocalDaemonRequest,
     LocationCommand, MobileCommand, StoreRequest, VoiceCommand, VoiceRequest, WatcherRequest,
 };
-use chariox_app_package::v2::{StandingClass, UiActionEffect};
+use crate::runtime::action_facts::{
+    names_tool, own_tool_facts, plain_tool_name, waits_while_locked,
+};
 
-/// What the machine knows about an action before it runs.
-pub(crate) enum Action<'a> {
-    App(AppAction<'a>),
-    /// One of Chariox's own tools, by the name the agent called.
-    Tool(&'a str),
-    /// What a general tool or the command line asks of the machine.
-    Request(&'a LocalDaemonRequest),
-    /// A connector, an MCP server or a script: nothing it says about itself is signed.
-    Extension,
-}
-
-/// What an App signed about one of its actions.
-pub(crate) struct AppAction<'a> {
-    /// `None`: the App declares nothing for it.
-    pub(crate) effect: Option<UiActionEffect>,
-    /// Every standing class any action of the App carries.
-    pub(crate) app_classes: &'a [StandingClass],
-    /// `network`, `tcp` or `connections` in its manifest.
-    pub(crate) leaves_the_machine: bool,
-    /// The input names an agent and the App may wake agents.
-    pub(crate) wakes_an_agent: bool,
-}
-
-pub(crate) fn waits_while_locked(action: &Action<'_>) -> bool {
-    match action {
-        Action::App(action) => app_action_waits(action),
-        Action::Tool(name) => own_tool(name) != OwnTool::Runs,
-        Action::Request(request) => request_waits(request),
-        Action::Extension => true,
-    }
-}
-
-fn app_action_waits(action: &AppAction<'_>) -> bool {
-    use UiActionEffect::{Approval, PersonConfirmed, Read, Write};
-    let holds_messages = action.app_classes.contains(&StandingClass::SendMessage);
-    match action.effect {
-        _ if action.wakes_an_agent || holds_messages => true,
-        Some(Approval | PersonConfirmed) => true,
-        // An App with a class for shared places signs comments and replies as plain writes.
-        Some(Write) => !action.app_classes.is_empty(),
-        Some(Read) => false,
-        None => action.leaves_the_machine,
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum OwnTool {
-    Runs,
-    Waits,
-    Unknown,
-}
-
-/// Chariox's own tools by their name without prefix, `.` as `_`. A family ends in `*`.
-const RUNS: &[&str] = &[
-    "agent_app_action",
-    "agents_*",
-    "app_view_catalog",
-    "app_view_changes",
-    "app_view_state",
-    "app_views",
-    "appearance_*",
-    "apply_patch",
-    "patch_artifact",
-    "call_status",
-    "commands_*",
-    "device_camera",
-    "edit_artifact",
-    "environment_check",
-    "environment_propose",
-    "environment_read",
-    "environment_save",
-    "environment_setup",
-    "environment_update",
-    "events_*",
-    "file_copy",
-    "files_*",
-    "get_session_agent",
-    "guides_*",
-    "handoff_request",
-    "history_*",
-    "http_request",
-    "images_load",
-    "jobs_*",
-    "kernel_browser",
-    "kernel_browser_share",
-    "kernel_computer",
-    "list_credential_handles",
-    "list_extensions",
-    "list_session_agents",
-    "list_skills",
-    "load_*",
-    "machines_limits",
-    "machines_options",
-    "machines_status",
-    "manage_skills",
-    "mandate_list_resources",
-    "mandate_record_resource",
-    "meta_*",
-    "move_artifact",
-    "notification_sources",
-    "notification_unsubscribe",
-    "notify_person",
-    "owner_view",
-    "peek_agent",
-    "permission_prompt",
-    "promote_agent_message",
-    "query_recall",
-    "read_*",
-    "request_popup",
-    "room_*",
-    "search_recall",
-    "send_agent_message",
-    "slice_*",
-    "store_get",
-    "store_list",
-    "terminal_*",
-    "tools_find",
-    "trace_*",
-    "ui_catalog",
-    "ui_changes",
-    "ui_clients",
-    "ui_highlight",
-    "ui_point",
-    "ui_state",
-    "vault_uses",
-    "visual_*",
-    "watcher_dry_run",
-    "watcher_status",
-    "whats_new",
-    "workflow_code_canvas_contract",
-    "workflow_code_export",
-    "workflow_code_list",
-    "workflow_code_package_export",
-    "workflow_code_read",
-    "workflow_code_run",
-    "workflow_code_source_export*",
-    "workflow_code_validate",
-    "workflow_registry_get",
-    "workflow_registry_list",
-    "workflow_registry_run",
-    "write_artifact",
-    // Judged by the request they carry, or by what the App signed.
-    "app_view_batch",
-    "app_view_invoke",
-    "device_wifi",
-    "kernel_request",
-];
-const WAITS: &[&str] = &[
-    // Other people, private messages.
-    "call_*",
-    "messages_*",
-    // The Vault, access and accounts.
-    "agent_auth_register",
-    "environment_use_vault_entry",
-    "http_request_with_credential",
-    "kernel_browser_paste_secret",
-    "kernels_*",
-    "manage_credential_vault",
-    "oauth_*",
-    "paste_secret_*",
-    "privileged_run",
-    "register_*",
-    "request_credential_secret",
-    "request_extension",
-    "send_secret_to_terminal",
-    "store_install",
-    "vault_*",
-    // Spends, or ends something that costs money.
-    "machines_acquire",
-    "machines_release",
-    "machines_set_limits",
-    // Gone for good.
-    "delete_artifact",
-    "mandate_revoke_resource",
-    "mandate_set_resource_revoke",
-    // Sets up work that later runs without the owner.
+/// Sets up work that later runs without the owner. A timer or a reminder is not among them: it
+/// wakes the same agent, and its turn keeps the mark.
+const SETS_UP_WORK: &[&str] = &[
     "notification_subscribe",
     "watcher_activate",
     "watcher_create",
@@ -198,38 +27,19 @@ const WAITS: &[&str] = &[
     "workflow_registry_add*",
     "workflow_registry_delete",
     "workflow_registry_load",
-    // Presses anything a person could press on another screen.
-    "ui_batch",
-    "ui_invoke",
 ];
+/// Presses anything a person could press on another screen.
+const PRESSES: &[&str] = &["ui_batch", "ui_invoke"];
 
-fn own_tool(name: &str) -> OwnTool {
-    let name = name.strip_prefix("mcp__chariox__").unwrap_or(name);
-    let name = name.replace('.', "_");
-    let name = name.strip_prefix("chariox_").unwrap_or(&name);
-    // The Meta names of the workflow tools do the same work.
-    let name = match name.strip_prefix("meta_") {
-        Some(rest) if rest.starts_with("workflow_") => rest,
-        _ => name,
-    };
-    // The most exact entry decides: `call_status` before `call_*`.
-    let best = |list: &[&str]| {
-        list.iter()
-            .filter(|entry| match entry.strip_suffix('*') {
-                Some(family) => name.starts_with(family),
-                None => **entry == name,
-            })
-            .map(|entry| entry.len())
-            .max()
-    };
-    match (best(RUNS), best(WAITS)) {
-        (None, None) => OwnTool::Unknown,
-        (runs, waits) if runs > waits => OwnTool::Runs,
-        _ => OwnTool::Waits,
-    }
+/// Whether one of Chariox's own tools waits. A tool nobody described waits too.
+pub(crate) fn tool_waits(tool: &str) -> bool {
+    let name = plain_tool_name(tool);
+    names_tool(SETS_UP_WORK, &name).is_some()
+        || names_tool(PRESSES, &name).is_some()
+        || own_tool_facts(tool).is_none_or(|facts| waits_while_locked(&facts))
 }
 
-fn request_waits(request: &LocalDaemonRequest) -> bool {
+pub(crate) fn request_waits(request: &LocalDaemonRequest) -> bool {
     use LocalDaemonRequest as R;
     if restricted_request(request) || is_agent_messages_write(request) {
         return true;
@@ -432,89 +242,25 @@ fn device_waits(command: &DeviceCommand) -> bool {
 mod tests {
     use super::*;
     use crate::local::*;
-    use UiActionEffect::{Approval, PersonConfirmed, Read, Write};
-
-    fn app(effect: Option<UiActionEffect>, app_classes: &[StandingClass], out: bool) -> bool {
-        waits_while_locked(&Action::App(AppAction {
-            effect,
-            app_classes,
-            leaves_the_machine: out,
-            wakes_an_agent: false,
-        }))
-    }
-
-    /// Each App as it signs its actions today; the rule never sees its name.
-    #[test]
-    fn row_1409_apps_work_on_the_locked_phone_except_what_reaches_other_people() {
-        let mail = [StandingClass::SendMessage];
-        let github = [
-            StandingClass::Merge,
-            StandingClass::Close,
-            StandingClass::Review,
-        ];
-        for (what, waits, expected) in [
-            ("calendar: read", app(Some(Read), &[], true), false),
-            ("calendar: add an entry", app(Some(Write), &[], true), false),
-            (
-                "calendar: invite",
-                app(Some(PersonConfirmed), &[], true),
-                true,
-            ),
-            (
-                "todo: declares nothing, no way out",
-                app(None, &[], false),
-                false,
-            ),
-            ("documents: change", app(Some(Write), &[], false), false),
-            ("documents: delete", app(Some(Approval), &[], false), true),
-            ("mail: read", app(Some(Read), &mail, true), true),
-            ("mail: send", app(Some(PersonConfirmed), &mail, true), true),
-            ("github: read", app(Some(Read), &github, true), false),
-            ("github: comment", app(Some(Write), &github, true), true),
-            (
-                "slack: declares nothing, has a connection",
-                app(None, &[], true),
-                true,
-            ),
-        ] {
-            assert_eq!(waits, expected, "{what}");
-        }
-        let todo_for_an_agent = AppAction {
-            effect: None,
-            app_classes: &[],
-            leaves_the_machine: false,
-            wakes_an_agent: true,
-        };
-        assert!(waits_while_locked(&Action::App(todo_for_an_agent)));
-        assert!(waits_while_locked(&Action::Extension));
-    }
 
     #[test]
-    fn row_1409_own_tools_that_send_pay_delete_or_open_the_vault_wait() {
-        for name in [
-            "chariox.call.place",
-            "mcp__chariox__chariox_messages_send",
-            "chariox_messages_read_thread",
-            "chariox.vault.use_env",
-            "chariox.machines.acquire",
+    fn row_1409_a_timer_runs_and_a_workflow_or_watcher_waits() {
+        for tool in [
+            "chariox.watcher.create",
             "chariox.meta.workflow_code.apply",
-            "chariox.delete_artifact",
+            "chariox.workflow_registry.add",
             "chariox.ui_invoke",
+            "chariox.call.place",
         ] {
-            assert!(waits_while_locked(&Action::Tool(name)), "{name}");
+            assert!(tool_waits(tool), "{tool}");
         }
-        for name in [
-            "chariox.call.status",
-            "chariox.kernel_browser",
-            "chariox.terminal_send",
-            "chariox.jobs.run",
-            "chariox.files.trash",
-            "chariox.history.read",
-            "chariox.meta.workflow_code.list",
+        for tool in [
+            "chariox.events.timer",
+            "chariox.workflow_code.run",
+            "chariox.ui_state",
         ] {
-            assert!(!waits_while_locked(&Action::Tool(name)), "{name}");
+            assert!(!tool_waits(tool), "{tool}");
         }
-        assert!(waits_while_locked(&Action::Tool("chariox.something_new")));
     }
 
     /// The way around the tools: the same act asked for as a command or on the command line.
