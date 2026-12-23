@@ -2,15 +2,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
+  boundedSend,
   browserSignedInSitesRequest,
   browserSignOutSiteRequest,
   parseBrowserSignedInSitesReply,
   type BrowserSignedInSite,
   type KernelId,
+  type KernelLink,
+  type KernelRequest,
+  type KernelSendOptions,
   type Navigator,
 } from "@chariox/terminal-domain"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
-import { answerWithin, pollWhileVisible } from "../visible-poll.js"
+import { pollWhileVisible } from "../visible-poll.js"
 import { useKeyedAction } from "./use-action.js"
 
 export type BrowserSitesState =
@@ -21,6 +25,14 @@ export type BrowserSitesState =
 
 /** How long a machine may take to say which sites are signed in. */
 const readLimitMs = 15_000
+
+const runAfter = (run: () => void, delayMs: number) => {
+  const timer = setTimeout(run, delayMs)
+  return () => clearTimeout(timer)
+}
+
+const sharedSend = (shared: Pick<Navigator, "requestKernel">, id: KernelId): KernelLink["send"] =>
+  <T>(request: KernelRequest, options?: KernelSendOptions) => shared.requestKernel(id, request, options) as Promise<T>
 
 const hasKnownSites = (state: BrowserSitesState | undefined): boolean =>
   state?.status === "ready" || state?.status === "stopped"
@@ -69,7 +81,7 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
     try {
       const reply = link
         ? await (await link.client).send(browserSignedInSitesRequest, { timeoutMs: readLimitMs, retryOnTimeout: false })
-        : await answerWithin(readLimitMs, shared!.requestKernel(id, browserSignedInSitesRequest))
+        : await boundedSend({ send: sharedSend(shared!, id) }, runAfter)(browserSignedInSitesRequest)
       if (!isCurrent()) return true
       const parsed = parseBrowserSignedInSitesReply(reply)
       updateKernelState(id, () => ({ status: parsed.state, sites: parsed.sites }))

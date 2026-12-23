@@ -25,7 +25,7 @@ import { startRoomSession, type RoomListing, type RoomSession, type RoomViewSnap
 import type { Collaboration, KernelDirectory, PendingKernelRemoval } from "../control-plane/control-plane.js"
 import { readCompletePublicSnapshot, type InventorySessionSource, type ProjectSource, type PublicSnapshot } from "../inventory/public-snapshot.js"
 import { applyConfirmedChange, applyRowsChanged, readRowsChanged, type RowsChange } from "../inventory/rows-delta.js"
-import { announcesMissedEvents, KernelRefusal, refusedByKernel, type KernelRequest, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus } from "../platform/kernel-link.js"
+import { announcesMissedEvents, KernelRefusal, refusedByKernel, type KernelRequest, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus, type KernelSendOptions } from "../platform/kernel-link.js"
 import { pageVisibility, shareKernelLinks, type LinkLiveness, type LinkVisibility } from "../platform/shared-kernel-links.js"
 import { kernelLinkRetryDelaysMs, withRetryJitter } from "@chariox/kernel-transport/retry-delays"
 import { acknowledgeAgentOutputSeenRequest } from "@chariox/kernel-transport/agent-output"
@@ -155,7 +155,7 @@ export interface Navigator {
   /** Pins a Project to the top of the Sidebar, or unpins it; the pin is the kernel's, so every client sees it. The star shows at once and goes back only if the kernel refuses. */
   pinProject(kernelId: KernelId, projectId: string, pinned: boolean): Promise<KernelChangeResult>
   /** Sends one request on the kernel's shared connection, for views that read and change kernel state without a connection of their own. */
-  requestKernel(kernelId: KernelId, request: KernelRequest): Promise<Record<string, unknown>>
+  requestKernel(kernelId: KernelId, request: KernelRequest, options?: KernelSendOptions): Promise<Record<string, unknown>>
   /** What the person does about a workflow that needs them: settle a run, retry it, name who is responsible. */
   readonly workflows: WorkflowActions
   pinRoom(kernelId: KernelId, roomId: string, pinned: boolean): Promise<KernelChangeResult>
@@ -1197,10 +1197,10 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
 
   const stops = startStopTurns({ request: (agent, scope) => navigator.prompts.stop(agent, scope), prompts, agents, kernels, schedule, ends: stopEnds })
 
-  const requestKernel: Navigator["requestKernel"] = async (kernelId, request) => {
+  const requestKernel: Navigator["requestKernel"] = async (kernelId, request, options) => {
     const connection = connections.get(kernelId)
     if (!connection) throw Error("The machine is not connected.")
-    return connection.link.send<Record<string, unknown>>(request)
+    return connection.link.send<Record<string, unknown>>(request, options)
   }
   const navigator: Navigator = {
     ...(deps.directory.undoRemoval ? {

@@ -71,10 +71,3 @@ export function pollWhileVisible(read: () => Promise<unknown>, options: VisibleP
   else void run()
   return end
 }
-
-/** The answer, or a failure once `ms` have passed: a read that never ends would also end the asking. */
-export async function answerWithin<T>(ms: number, answer: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Error("The machine did not answer in time.")), ms) })
-  try { return await Promise.race([answer, late]) } finally { clearTimeout(timer) }
-}

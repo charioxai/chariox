@@ -82,6 +82,7 @@ export { kernelManagementGroups, kernelManagementStatus, kernelRemovable, kernel
 export * from "./navigator/responsible-choices.js"
 export { applyLaunch, launchOf, type KernelLaunch, type LaunchDefaults, type LaunchState } from "./navigator/launch-store.js"
 export { launchFreshMs, startNavigator, type AcknowledgeResult, type KernelChangeResult, type DirectoryPhase, type Navigator, type NavigatorDeps } from "./navigator/navigator.js"
+export { boundedSend } from "./navigator/bounded-send.js"
 export { inventoryReadGapMs } from "./navigator/kernel-inventory-store.js"
 export { heldViewLink } from "./navigator/held-view-link.js"
 export { linkFinished } from "./platform/shared-kernel-links.js"
