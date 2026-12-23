@@ -563,7 +563,7 @@ export function startBrowserPage(options: {
           handOverTyping(retiringMirror2)
           retiringPrevious=heldMirror
           heldMirror=retiringMirror2
-          if(!resumedFrame)captureKeys(retiringMirror2.renderer)
+          captureKeys(retiringMirror2.renderer)
         }
         // A concurrent page close must join this bounded teardown through done,
         // not close the same subscription again and wait for its remote reply.

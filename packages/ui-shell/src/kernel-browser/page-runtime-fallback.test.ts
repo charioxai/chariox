@@ -603,3 +603,53 @@ test("Row 1448: closing the page before that frame still takes the page copy apa
   await runtime.close()
   assert.deepEqual(events, ["copy_closed", "copy_removed"])
 })
+
+test("Row 1448: letters typed while a page switches to its parked video are kept, not lost with the copy", async () => {
+  const { doc, container, canvas } = fakeSurface()
+  const keys: ((event: any) => void)[] = [], notices: string[] = []
+  let sinks = 0, focused = 0, handler: any, frame!: (changed: boolean) => void, reads = 0
+  const sink = {
+    dataset: {} as Record<string, string>, style: {}, value: "", setAttribute() {}, removeAttribute() {}, remove() {}, blur() {}, removeEventListener() {},
+    addEventListener(name: string, run: (event: any) => void) { if (name === "keydown") keys.push(run) },
+    focus() { focused++; Object.assign(doc, { activeElement: sink }) },
+  }
+  const copy = { ownerDocument: doc, contentDocument: null, focus() {} }
+  Object.assign(doc, { createElement: () => { sinks++; return sink } })
+  Object.assign(container, { append() {}, contains: () => true, getBoundingClientRect: () => ({ left: 0, top: 0, width: 910, height: 460 }) })
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError: message => { if (message) notices.push(message) }, onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        handler ??= h
+        return { renderer: { frame: copy, painted: true, documentId: "d1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
+      }) as any,
+      display: (async () => ({
+        tabDisplay: true, viewport: { width: 910, height: 460 }, documentId: "d1", park: async () => {},
+        next: () => reads++ ? new Promise<boolean>(resolve => setTimeout(resolve, 5, false)) : new Promise<boolean>(resolve => { frame = resolve }),
+        input: async () => {}, close: async () => {},
+      })) as any,
+    },
+  )
+  try {
+    await tick()
+    handler.packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: true, document_id: "d1", css_width: 910, css_height: 460, device_scale_factor: 1 })
+    for (let i = 0; i < 60 && !frame; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    Object.assign(doc, { activeElement: copy })
+    handler.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+    await tick()
+    assert.equal(sinks, 1, "the switch keeps the keyboard")
+    assert.ok(focused > 0)
+    let kept = false
+    for (const run of keys) run({ key: "a", target: sink, preventDefault() { kept = true }, stopPropagation() {}, stopImmediatePropagation() {} })
+    assert.ok(kept, "a letter typed during the switch is taken, not left to the inert copy")
+    assert.match(notices.join(), /what you typed is kept/)
+  } finally {
+    const closing = runtime.close()
+    frame(false)
+    await closing
+  }
+})
