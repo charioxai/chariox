@@ -36,7 +36,7 @@ export class VideoSink {
    try{const transferred=video.transferControlToOffscreen();decoder.setCanvas(transferred,{alpha:false});workerCanvas=true;}
    catch{workerCanvas=false;}
   }
-  this.workerCanvas=workerCanvas;
+  this.workerCanvas=workerCanvas;this.workerDrawn=false;
   if(this.direct&&!this.paced&&!track&&!workerCanvas)video.getContext?.('2d',{desynchronized:true});
   this.track=track;this.video=video;
   if(this.canvas.dataset){delete this.canvas.dataset.displayPresentedSequence;delete this.canvas.dataset.displayCommittedAt;}
@@ -140,7 +140,7 @@ export class VideoSink {
   }
   if(result.committedAt!==undefined){
    const hadFrozen=this.overlayActive||this.canvasFull||this.canvas.dataset?.displayFrozen==='1';
-   this.canvasFull=false;
+   this.canvasFull=false;this.workerDrawn=true;
    this.last?.close();this.last=null;
    if(this.awaitingFirst&&this.video&&hadFrozen){
     this.firstRevision=this.overlayRevision;this.firstTimer??=setTimeout(()=>this.firstPresented(),FIRST_PRESENT_MS);
@@ -234,6 +234,8 @@ export class VideoSink {
   if(frame){this.last?.close();this.last=frame;}
  }
  remember(image){this.last?.close();this.last=image.clone?.();}
+ /** The complete picture on the screen. A worker's canvas hands no picture back; the canvas itself can still be drawn from. */
+ shownPicture(){return this.last??(this.workerCanvas&&this.workerDrawn?this.video:null);}
  retireOverlay(){
   if(!this.video&&!this.track)return;
   if(this.retiredRevision===this.overlayRevision)return;
@@ -279,12 +281,13 @@ export class VideoSink {
    return true;
   }
   let drew=false;
-  if((this.video||this.track||this.skippedDraw||this.externalSink)&&this.last){context.globalCompositeOperation='copy';context.drawImage(this.last,0,0,this.canvas.width,this.canvas.height);context.globalCompositeOperation='source-over';drew=true;}
+  const shown=this.shownPicture();
+  if((this.video||this.track||this.skippedDraw||this.externalSink)&&shown){context.globalCompositeOperation='copy';context.drawImage(shown,0,0,this.canvas.width,this.canvas.height);context.globalCompositeOperation='source-over';drew=true;}
   if((!this.video&&!this.track&&!this.skippedDraw&&!this.externalSink)||this.overlayActive){context.drawImage(this.canvas,0,0);drew=true;}
   return drew;
  }
  freeze(){
-  if((this.video||this.track||this.skippedDraw||this.externalSink)&&this.last&&!this.canvasFull){
+  if((this.video||this.track||this.skippedDraw||this.externalSink)&&this.shownPicture()&&!this.canvasFull){
    const copy=new OffscreenCanvas(this.canvas.width,this.canvas.height);this.snapshot(copy.getContext('2d'));
    this.canvas.getContext('2d').drawImage(copy,0,0);copy.width=1;copy.height=1;
    this.skippedDraw=false;this.canvasFull=true;
