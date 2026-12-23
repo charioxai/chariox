@@ -55,6 +55,18 @@ function assertSupportedPort(port, role) {
 // The providers whose own page Mail signs in on (`capabilities.signIn` in app.json).
 const SIGN_IN_PROVIDERS = Object.freeze({ google: 'Google', microsoft: 'Microsoft', yahoo: 'Yahoo', aol: 'AOL' });
 const MAX_SIGN_INS_KEPT = 8;
+// What a connection says when the server's name or port leads nowhere.
+const UNREACHABLE = new Set([
+  'CONNECT_FAILED', 'CONNECT_TIMEOUT', 'DNS_ERROR', 'DNS_TIMEOUT', 'TLS_HANDSHAKE_TIMEOUT',
+  'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'ETIMEDOUT',
+]);
+
+/** What keeps mail from coming, in the words the person and the agent both need: which server, and how it answered. */
+function mailTrouble(account) {
+  const code = account.lastErrorCode;
+  const trouble = !code ? null : UNREACHABLE.has(code) ? 'server_unreachable' : code === 'sign_in_refused' ? 'server_refused' : 'mail_not_fetched';
+  return { server: account.imap?.host ?? '', trouble };
+}
 const SIGN_IN_LOOKS_LOST = 5;
 
 const isAddress = (text) => text.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text);
@@ -120,6 +132,7 @@ export class MailActions {
         vaultAccountLabel: a.vaultAccountLabel,
         status: a.status,
         lastErrorCode: a.lastErrorCode,
+        ...mailTrouble(a),
         unreadCount: a.unreadCount,
       })),
       folders,
@@ -303,6 +316,7 @@ export class MailActions {
         vaultAccountLabel: a.vaultAccountLabel,
         status: a.status,
         lastErrorCode: a.lastErrorCode,
+        ...mailTrouble(a),
         unreadCount: a.unreadCount,
         sendPermitted: true,
       })),
@@ -1468,7 +1482,7 @@ export class MailActions {
       if (result.status === 'connected') {
         await this.mailAccountRegister({ ...account, vaultBindingId: result.bindingId });
       }
-      this.db.endSignIn(flowId, result.status, result.errorCode);
+      this.db.endSignIn(flowId, result.status === 'connected' ? 'fetching_mail' : result.status, result.errorCode);
     } catch (err) {
       this.db.endSignIn(flowId, 'failed', 'not_saved');
       this.log?.write?.('warn', 'saving a signed-in account failed', JSON.stringify({ error: err?.message ?? String(err) }));
@@ -1476,14 +1490,27 @@ export class MailActions {
   }
 
   mailSignInStatus() {
-    return {
-      signIns: this.db.listSignIns().map(({ email, status, errorCode }) => ({
-        email,
-        status,
-        errorCode,
-        ...(status === 'failed' ? { next: 'This sign-in ended. Start again with mail_sign_in.' } : {}),
-      })),
-    };
+    return { signIns: this.db.listSignIns().map((signIn) => this.#signInStanding(signIn)) };
+  }
+
+  /** `connected` only once mail came: until then, what the first fetch met. */
+  #signInStanding({ flowId, email, status, errorCode, account }) {
+    const standing = (now, code, next) => ({ email, status: now, errorCode: code, ...(next ? { next } : {}) });
+    if (status === 'failed') return standing(status, errorCode, 'This sign-in ended. Start again with mail_sign_in.');
+    if (status !== 'fetching_mail') return standing(status, errorCode);
+    const kept = this.db.getAccount(account.id);
+    if (!kept) return standing('failed', 'account_removed', 'The account is no longer in Mail. Start again with mail_sign_in.');
+    if (kept.status === 'connected') {
+      this.db.endSignIn(flowId, 'connected');
+      return standing('connected', null);
+    }
+    const { server, trouble } = mailTrouble(kept);
+    const next = {
+      server_unreachable: `The sign-in worked, but Mail cannot reach ${server}. The person checks the server in Account settings; mail_sync tries again.`,
+      server_refused: `${server} refused the sign-in for ${email}. Start again with mail_sign_in; the person signs in with that address.`,
+      mail_not_fetched: 'The sign-in worked, but Mail could not fetch mail. The person looks in Account settings; mail_sync tries again.',
+    }[trouble];
+    return standing(trouble ?? 'fetching_mail', kept.lastErrorCode, next ?? 'The sign-in worked and Mail fetches mail now. Ask again in a moment.');
   }
 
   async mailSetupPlan({ email, preferredRoute = null, authError = null, providerId = null } = {}) {

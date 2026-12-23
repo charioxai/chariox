@@ -198,7 +198,7 @@ function isCertErrorText(text) {
   );
 }
 
-function isReauthErrorText(code, text, authKind) {
+function isReauthErrorText(code, text) {
   if (
     code === 'reauth_required' ||
     code === 'invalid_grant' ||
@@ -215,23 +215,26 @@ function isReauthErrorText(code, text, authKind) {
     text.includes('aadsts700082') ||
     text.includes('aadsts70000') ||
     text.includes('expired or revoked') ||
-    text.includes('token has been expired') ||
-    text.includes('xoauth2') ||
-    text.includes('oauthbearer')
-  ) {
-    return true;
-  }
-  if (
-    authKind === 'oauth2' &&
-    (code === 'eauth' ||
-      text.includes('authenticationfailed') ||
-      text.includes('authentication failed') ||
-      text.includes('invalid credentials') ||
-      text.includes('535 '))
+    text.includes('token has been expired')
   ) {
     return true;
   }
   return false;
+}
+
+/** The mail server itself said no to a provider sign-in that is still good: most often another address's. */
+function isRefusedSignIn(code, text, authKind) {
+  return (
+    code === 'sign_in_refused' ||
+    text.includes('xoauth2') ||
+    text.includes('oauthbearer') ||
+    (authKind === 'oauth2' &&
+      (code === 'eauth' ||
+        text.includes('authenticationfailed') ||
+        text.includes('authentication failed') ||
+        text.includes('invalid credentials') ||
+        text.includes('535 ')))
+  );
 }
 
 function isAppPasswordErrorText(code, text, authKind) {
@@ -400,7 +403,7 @@ export function classifyMailAuthError(error, context = {}) {
     };
   }
 
-  if (isReauthErrorText(code, haystack, authKind)) {
+  if (isReauthErrorText(code, haystack)) {
     return {
       code: 'reauth_required',
       severity: 'warning',
@@ -414,6 +417,23 @@ export function classifyMailAuthError(error, context = {}) {
         'Your messages and drafts stay intact while reconnecting.',
       ],
       actions: [{ id: 'reconnect_oauth', label: 'Reconnect account' }],
+      agentCard: {
+        cardType: 'popup_browser_region',
+      },
+      retryable: false,
+    };
+  }
+
+  if (isRefusedSignIn(code, haystack, authKind)) {
+    return {
+      code: 'sign_in_refused',
+      severity: 'warning',
+      surface: 'in_app_banner',
+      providerId,
+      title: 'The mail server did not accept the sign-in',
+      summary: 'The mail server did not accept the sign-in for this address. Sign in again with this address.',
+      steps: ['Sign in again on your mail provider’s page, with the address this account has in Mail.'],
+      actions: [{ id: 'reconnect_oauth', label: 'Sign in again' }],
       agentCard: {
         cardType: 'popup_browser_region',
       },

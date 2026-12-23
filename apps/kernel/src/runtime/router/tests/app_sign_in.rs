@@ -194,7 +194,8 @@ impl Machine {
         tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 let now = self.in_mail(mail, "mail_sign_in_status", json!({})).await;
-                if now["signIns"][0]["status"] != "waiting_for_person" {
+                let status = now["signIns"][0]["status"].as_str().unwrap();
+                if !["waiting_for_person", "fetching_mail"].contains(&status) {
                     return now["signIns"][0].clone();
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -619,6 +620,13 @@ fn pack_built_in_mail(apps: &std::path::Path) {
     .unwrap();
 }
 
+/// The account is Mail's, and its server's name leads nowhere: the agent reads exactly that.
+fn unreachable(ended: &Value) {
+    assert_eq!(ended["status"], "server_unreachable", "{ended}");
+    let next = ended["next"].as_str().unwrap();
+    assert!(next.contains("cannot reach imap.gmail.test"), "{ended}");
+}
+
 /// The whole way in the real Mail, running as its own process: the agent names an address, the
 /// person confirms one card and signs in, and Mail keeps the account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -709,7 +717,7 @@ async fn an_agent_adds_an_account_to_the_real_mail_with_one_card() {
         }))
         .await;
     let ended = machine.sign_in_end(&mail).await;
-    assert_eq!(ended["status"], "connected", "{ended}");
+    unreachable(&ended);
 
     let kept = machine.in_mail(&mail, "mail_accounts", json!({})).await;
     let once = kept.to_string().matches(address).count();
@@ -796,7 +804,7 @@ async fn an_agent_adds_an_account_to_the_real_mail_with_one_card() {
         }))
         .await;
     let ended = machine.sign_in_end(&mail).await;
-    assert_eq!(ended["status"], "connected", "{ended}");
+    unreachable(&ended);
     let kept = machine.in_mail(&mail, "mail_accounts", json!({})).await;
     assert_eq!(kept.to_string().matches(address).count(), once, "{kept}");
     assert_eq!(machine.store.app_accounts(OWNER, &mail).unwrap().len(), 1);

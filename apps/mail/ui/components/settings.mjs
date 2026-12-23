@@ -6,7 +6,7 @@
 import { ask, tell } from './action-modal.mjs';
 import { agentActionEffect, agentActionName } from './agent-action-names.mjs';
 import {
-  describeAccountError,
+  accountTrouble,
   ACCOUNT_AVATAR_ICONS,
   ACTOR_COLORS,
   validateMailPort,
@@ -1126,7 +1126,7 @@ export function createSettingsController({
       }
       const failed = account?.status === 'error';
       statusMsg.textContent = failed ? '' : `Connecting ${email}…`;
-      errBox.textContent = failed ? describeAccountError(account.lastErrorCode) : '';
+      errBox.textContent = (failed && accountTrouble(account)?.text) || '';
       return null;
     },
     isOpen: () => !modalEl?.classList.contains('hidden'),

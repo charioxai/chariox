@@ -5,11 +5,35 @@ import path from 'node:path';
 import test from 'node:test';
 import { loadUiActionsFromDisk, MailActions } from '../runtime/actions.mjs';
 import { MailDatabase } from '../runtime/db.mjs';
+import { MailSyncEngine } from '../runtime/sync-engine.mjs';
+import { accountTrouble } from '../ui/components/utils.mjs';
 
 const ROOT = path.join(import.meta.dirname, '..');
-const settled = () => new Promise((resolve) => setImmediate(resolve));
+const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-async function withMail(results, body) {
+/** The real fetching with a stand-in mail server: `connect` is what it answers a login. */
+function fetching(db, connect) {
+  const engine = new MailSyncEngine({
+    db,
+    createImapClient: () => ({
+      usable: false,
+      connect,
+      // An empty mailbox.
+      list: async () => [{ path: 'INBOX', specialUse: '\\Inbox', flags: new Set() }],
+      getMailboxLock: async () => ({ release: () => {} }),
+      mailbox: { uidValidity: 1, uidNext: 1, exists: 0, highestModseq: '1' },
+      search: async () => [],
+      fetch: async function* () {},
+      logout: async () => {},
+      close: () => {},
+    }),
+  });
+  engine.startIdle = () => {};
+  engine.startPeriodicPoll = () => {};
+  return engine;
+}
+
+async function withMail(results, body, connect = async () => {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-mail-sign-in-'));
   try {
     const started = [];
@@ -26,14 +50,15 @@ async function withMail(results, body) {
       },
     };
     let db = new MailDatabase(dir);
+    const mail = () => new MailActions({ db, tcp, sync: fetching(db, connect) });
     const restart = () => {
       db.close();
       db = new MailDatabase(dir);
-      const actions = new MailActions({ db, tcp });
+      const actions = mail();
       actions.resumeSignIns();
       return { actions, db };
     };
-    await body({ actions: new MailActions({ db, tcp }), db, started, restart });
+    await body({ actions: mail(), db, started, restart });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -114,6 +139,76 @@ test('a sign-in under way when Mail restarts still ends: connected, or ended wit
       assert.deepEqual(third.actions.mailSignInStatus().signIns, [{ email: 'alice@gmail.com', ...expected }]);
     });
   }
+});
+
+const SIGNED_IN = { status: 'connected', bindingId: 'vb-1' };
+const failing = (code, message = code) => async () => {
+  throw Object.assign(new Error(message), { code });
+};
+
+test('a mail server Mail cannot reach: the agent and the person both read which one', async () => {
+  for (const code of ['CONNECT_FAILED', 'DNS_ERROR', 'DNS_TIMEOUT', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND']) {
+    let connect = failing(code);
+    await withMail([SIGNED_IN], async ({ actions }) => {
+      await actions.mailSignIn({ email: 'alice@gmail.com' });
+      await settled();
+      assert.deepEqual(actions.mailSignInStatus().signIns, [
+        {
+          email: 'alice@gmail.com',
+          status: 'server_unreachable',
+          errorCode: code,
+          next: 'The sign-in worked, but Mail cannot reach imap.gmail.com. The person checks the server in Account settings; mail_sync tries again.',
+        },
+      ]);
+      const [account] = actions.viewState().accounts;
+      assert.deepEqual(accountTrouble(account), {
+        text: 'Mail cannot reach imap.gmail.com for alice@gmail.com. Check the server in Account settings.',
+        action: 'Account settings',
+        opens: 'accounts',
+      });
+      // Reached again: connected, and nothing is left to say.
+      connect = async () => {};
+      await actions.mailSync({ accountId: 'alice' });
+      assert.equal(actions.mailSignInStatus().signIns[0].status, 'connected');
+      assert.equal(accountTrouble(actions.viewState().accounts[0]), null);
+    }, () => connect());
+  }
+});
+
+test('a sign-in the mail server refuses is not called expired, and leads to a new sign-in', async () => {
+  await withMail([SIGNED_IN], async ({ actions }) => {
+    await actions.mailSignIn({ email: 'alice@gmail.com' });
+    await settled();
+    assert.deepEqual(actions.mailSignInStatus().signIns, [
+      {
+        email: 'alice@gmail.com',
+        status: 'server_refused',
+        errorCode: 'sign_in_refused',
+        next: 'imap.gmail.com refused the sign-in for alice@gmail.com. Start again with mail_sign_in; the person signs in with that address.',
+      },
+    ]);
+    assert.deepEqual(accountTrouble(actions.viewState().accounts[0]), {
+      text: 'imap.gmail.com did not accept the sign-in for alice@gmail.com. Sign in again with that address.',
+      action: 'Sign in again',
+      opens: 'setup',
+    });
+  }, failing('EAUTH', 'AUTHENTICATIONFAILED Invalid credentials'));
+});
+
+test('a sign-in that did expire still says so, and never "connected" before mail came', async () => {
+  await withMail([SIGNED_IN], async ({ actions }) => {
+    await actions.mailSignIn({ email: 'alice@gmail.com' });
+    await settled();
+    const [entry] = actions.mailSignInStatus().signIns;
+    assert.equal(entry.status, 'mail_not_fetched');
+    assert.equal(entry.errorCode, 'reauth_required');
+    assert.match(accountTrouble(actions.viewState().accounts[0]).text, /The sign-in is no longer valid/);
+  }, failing('reauth_required', 'invalid_grant'));
+  await withMail([SIGNED_IN], async ({ actions }) => {
+    await actions.mailSignIn({ email: 'alice@gmail.com' });
+    await settled();
+    assert.equal(actions.mailSignInStatus().signIns[0].status, 'fetching_mail');
+  }, () => new Promise(() => {}));
 });
 
 test('an address Mail cannot place needs a provider, and nothing starts without one', async () => {

@@ -1060,7 +1060,7 @@ export function applyFlagPatchToSelection(state, messageIds, flagPatch = {}) {
 /**
  * Translates backend error codes into clean human-friendly guidance (zero raw IMAP/OAuth dumps).
  */
-export function describeAccountError(errorCode) {
+function describeAccountError(errorCode) {
   switch (errorCode) {
     case 'reauth_required':
       return 'The sign-in is no longer valid. Sign in again in Settings.';
@@ -1087,6 +1087,31 @@ export function describeAccountError(errorCode) {
     default:
       return errorCode ? 'The mail could not be fetched. Sync again, or check the account in Settings.' : '';
   }
+}
+
+/** What Mail's top bar says when mail does not come to an account, and what its button opens. */
+export function accountTrouble(account) {
+  const { email, server, trouble, lastErrorCode } = account;
+  if (!lastErrorCode) return null;
+  if (trouble === 'server_unreachable') {
+    return {
+      text: `Mail cannot reach ${server} for ${email}. Check the server in Account settings.`,
+      action: 'Account settings',
+      opens: 'accounts',
+    };
+  }
+  if (trouble === 'server_refused') {
+    return {
+      text: `${server} did not accept the sign-in for ${email}. Sign in again with that address.`,
+      action: 'Sign in again',
+      opens: 'setup',
+    };
+  }
+  return {
+    text: `${account.displayName || email}: ${describeAccountError(lastErrorCode)}`,
+    action: 'Account settings',
+    opens: 'accounts',
+  };
 }
 
 const INTERNAL_IMAP_KEYWORDS_UI = new Set([

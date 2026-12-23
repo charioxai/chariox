@@ -6,7 +6,7 @@ import {
   ACCOUNT_AVATAR_ICONS,
   buildFolderTree,
   accountColor,
-  describeAccountError,
+  accountTrouble,
   getMonogram,
   summarizeOutboxCounts,
 } from './utils.mjs';
@@ -81,7 +81,7 @@ export function createRailView({
     dot.className = `rail-dot${
       acc.lastErrorCode ? ' danger' : acc.status === 'syncing' ? ' warn' : acc.status === 'offline' ? ' muted' : ''
     }`;
-    dot.title = describeAccountError(acc.lastErrorCode) || (acc.status === 'syncing' ? 'Fetching mail' : 'Connected');
+    dot.title = accountTrouble(acc)?.text || (acc.status === 'syncing' ? 'Fetching mail' : 'Connected');
     meta.append(dot);
 
     if (acc.unreadCount > 0) {

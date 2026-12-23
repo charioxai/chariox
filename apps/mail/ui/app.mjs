@@ -25,9 +25,9 @@ import { createTriageDrawerView } from './components/triage-drawer.mjs';
 import { fetchRest, hasRest } from './components/whole-message.mjs';
 import {
   MAX_QUOTED_BYTES,
+  accountTrouble,
   applyFlagPatchToSelection,
   createRemoteImagePolicy,
-  describeAccountError,
   draftInput,
   formatCount,
   resolveKeyboardShortcut,
@@ -267,10 +267,11 @@ function updateHealthBanner() {
   }
   const errored = state.accounts.find((a) => a.lastErrorCode);
   if (errored) {
-    showGlobalBanner(`${errored.displayName || errored.email}: ${describeAccountError(errored.lastErrorCode)}`, {
+    const { text, action, opens } = accountTrouble(errored);
+    showGlobalBanner(text, {
       tone: 'danger',
-      actionLabel: 'Account settings',
-      onAction: () => settings.open(state, 'accounts'),
+      actionLabel: action,
+      onAction: () => settings.open(state, opens, { email: opens === 'setup' ? errored.email : null }),
     });
     return;
   }

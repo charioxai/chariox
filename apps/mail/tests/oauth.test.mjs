@@ -577,7 +577,7 @@ describe('classifyMailAuthError & MailSyncEngine error handling', () => {
         assert.equal(acct.lastErrorCode, nonAuth.code);
       }
 
-      // 2. OAuth2 account hitting AUTHENTICATIONFAILED / 535 gets reauth_required (NEVER app_password_required)
+      // 2. OAuth2 account hitting AUTHENTICATIONFAILED / 535 is a refused sign-in: not expired (NEVER app_password_required)
       const oauthAuthErr = Object.assign(new Error('AUTHENTICATIONFAILED 535 5.7.3'), {
         code: 'EAUTH',
         responseText: 'AUTHENTICATIONFAILED',
@@ -596,15 +596,15 @@ describe('classifyMailAuthError & MailSyncEngine error handling', () => {
       await assert.rejects(
         () => oauthEngine.syncAccount('acct-ms'),
         (err) => {
-          assert.equal(err.code, 'reauth_required');
+          assert.equal(err.code, 'sign_in_refused');
           assert.ok(err.guidance);
-          assert.equal(err.guidance.code, 'reauth_required');
+          assert.equal(err.guidance.code, 'sign_in_refused');
           assert.equal(err.agentCard.cardType, 'popup_browser_region');
           assert.doesNotMatch(err.message, /app password/i);
           return true;
         },
       );
-      assert.equal(db.getAccount('acct-ms').lastErrorCode, 'reauth_required');
+      assert.equal(db.getAccount('acct-ms').lastErrorCode, 'sign_in_refused');
 
       // 3. Password account hitting AUTHENTICATIONFAILED gets app_password_required
       db.upsertAccount({
