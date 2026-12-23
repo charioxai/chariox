@@ -2756,7 +2756,7 @@ fn row_1961_only_the_persons_own_message_lets_the_agent_answer_whatever_began_it
             "an agent's own request",
             "prompt-by-agent-",
             |mut prompt| {
-                prompt.mark_sent_by_an_agent();
+                prompt.mark_not_the_persons();
                 prompt
             },
         ),
