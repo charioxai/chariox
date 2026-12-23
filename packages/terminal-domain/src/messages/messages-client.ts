@@ -96,9 +96,12 @@ export interface KernelMessagesClient {
   listContacts(query?: string, limit?: number): Promise<readonly PhoneContact[]>
 }
 
+// The kernel's own refusal arrives inside the sentence; the error itself then only says that a transport failed.
+const relayedRefusal = /relay transport `messages` failed with code `([a-z_]+)`/
+
 function normalizeFailure(error: unknown): Error {
   const failure = new Error(plainFailureText(error, "The Messages request failed."))
-  const code = isRecord(error) ? error.code : undefined
+  const code = (error instanceof Error ? relayedRefusal.exec(error.message)?.[1] : undefined) ?? (isRecord(error) ? error.code : undefined)
   return typeof code === "string" ? Object.assign(failure, { code }) : failure
 }
 

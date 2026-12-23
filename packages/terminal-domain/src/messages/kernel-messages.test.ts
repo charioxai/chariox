@@ -140,6 +140,15 @@ test("createKernelMessagesClient sends typed commands and parses replies", async
 })
 
 
+test("a refusal of the machine keeps its own code and sentence", async () => {
+  const client = createKernelMessagesClient("phone-1" as KernelId, {
+    send: async () => {
+      throw Object.assign(new Error("kernel transport `messages` failed: relay transport `messages` failed with code `messages_thread_not_found` (retryable=false): That message thread was not found."), { code: "local_transport_error" })
+    },
+  })
+  await assert.rejects(client.getThread("sms-thread-abc"), { code: "messages_thread_not_found", message: "That message thread was not found." })
+})
+
 test("Messages is available to connected personal kernels from local protocol 1040", () => {
   const connectivity = { state: "connected" as const, protocol: 1040 }
   assert.equal(kernelSupportsMessages({ connectivity: { ...connectivity, protocol: 1039 } }), false)

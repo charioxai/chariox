@@ -95,12 +95,19 @@ test("Messages and Phone follow the selected machine's advertised services while
   }
 })
 
-// Row 1983: one text can go, not only the whole conversation.
+// Row 1983: one text can go, not only the whole conversation. Page nodes are compared inside `ok`: a failed `equal` prints the whole page.
 async function openConversation(bodies: readonly string[]) {
   const { MessagesWindow } = await import("./messages-window.js")
   const { createDataStore } = await import("@chariox/terminal-domain")
+  const { createKernelMessagesClient } = await import("@chariox/terminal-domain/messages")
   const { DataProvider } = await import("../../data/data-context.js")
   const page = setupDom()
+  // How the machine's refusal reaches the page for a conversation that is gone.
+  const gone = createKernelMessagesClient(phoneKernel.id, {
+    send: async () => {
+      throw Object.assign(new Error("kernel transport `messages` failed: relay transport `messages` failed with code `messages_thread_not_found` (retryable=false): That message thread was not found."), { code: "local_transport_error" })
+    },
+  })
   let kept: SmsMessageRecord[] = bodies.map((body, index) => ({
     seq: index + 1, message_id: `m${index + 1}`, thread_id: "t1", peer: "+15550000101", direction: "inbound", state: "received",
     body, timestamp_ms: 1_700_000_000_000 + index, read_at_ms: 1_700_000_000_000 + index, sent_by: "peer",
@@ -116,7 +123,7 @@ async function openConversation(bodies: readonly string[]) {
     status: async () => ({ sms_capable: true, unread_count: 0, threads_revision: 1, rules }),
     listThreads: async () => ({ threads: kept.length ? [thread()] : [], unread_count: 0 }),
     getThread: async () => {
-      if (!kept.length) throw Object.assign(new Error("That message thread was not found."), { code: "messages_thread_not_found" })
+      if (!kept.length) return gone.getThread("t1")
       return { thread: thread(), messages: kept }
     },
     listContacts: async () => [],
@@ -164,7 +171,7 @@ test("row 1983: a long press on one text deletes that text alone, after a questi
     await page.pointer(page.bubble("Birnbaum am Zaun"), "pointerdown", 100)
     await page.pointer(page.bubble("Birnbaum am Zaun"), "pointermove", 140)
     await page.wait(500)
-    assert.equal(page.doc.querySelector('[role="menu"]'), null)
+    assert.ok(!page.doc.querySelector('[role="menu"]'))
     assert.equal(await page.lift(page.bubble("Birnbaum am Zaun"), 140), true)
 
     await page.pointer(page.bubble("Birnbaum am Zaun"), "pointerdown", 100)
@@ -196,15 +203,15 @@ test("row 1983: the keyboard reaches each text, and the last one closes the conv
     assert.equal(page.bubble("Birnbaum am Zaun").tabIndex, -1)
     await act(async () => page.bubble("Kirschkern im Schuh").focus())
     await key(page.bubble("Kirschkern im Schuh"), "ArrowUp")
-    assert.equal(page.doc.activeElement, page.bubble("Birnbaum am Zaun"))
+    assert.ok(page.doc.activeElement === page.bubble("Birnbaum am Zaun"))
     for (const words of ["Birnbaum am Zaun", "Kirschkern im Schuh"]) {
       await key(page.bubble(words), "Enter")
       await page.click("messages-delete-message")
       await page.click("messages-confirm-delete-message")
     }
     assert.deepEqual(page.deleted, ["m1", "m2"])
-    assert.equal(page.doc.querySelector("[data-messages-thread-view]"), null, "nothing is left to show")
-    assert.equal(page.doc.querySelector(".messages-error-bar"), null)
+    assert.ok(!page.doc.querySelector("[data-messages-thread-view]"), "nothing is left to show")
+    assert.ok(!page.doc.querySelector(".messages-error-bar"))
   } finally {
     page.cleanup()
   }
