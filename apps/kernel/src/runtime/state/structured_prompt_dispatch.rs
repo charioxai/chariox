@@ -91,10 +91,11 @@ impl KernelRuntimeState {
                 )
             })
             .transpose()?;
+        let prompt_text = owned.text_for_provider(dispatch)?;
         let explicit_handoff = handoff.as_ref().filter(|handoff| !handoff.derived);
         let prompt = match explicit_handoff {
             Some(handoff) => super::context_handoff::inject_protected_context_handoff(
-                &dispatch.prompt,
+                &prompt_text,
                 handoff,
                 |context| {
                     owned
@@ -102,7 +103,7 @@ impl KernelRuntimeState {
                         .scrub(&dispatch.session_id, context)
                 },
             )?,
-            None => dispatch.prompt.clone(),
+            None => prompt_text,
         };
         let render_handoff = |room| {
             let text = handoff

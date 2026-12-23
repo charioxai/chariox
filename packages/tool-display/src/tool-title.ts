@@ -337,8 +337,9 @@ function toolTitlePatchObject(files: readonly ApplyPatchFile[], active = false) 
 let callClock: Intl.DateTimeFormat | undefined
 let callDay: Intl.DateTimeFormat | undefined
 
-/** "Read the call with Mia Berg, 2:03 PM"; with the day when it was not today. */
+/** "Read the call with Mia Berg, 2:03 PM"; with the day when it was not today. The call agent's own row says where the text is. */
 function toolTitleCallText(input: Record<string, unknown> | null, now = new Date()) {
+  if (input?.kept === "recents") return "The text of this call is in Recents"
   const title = `Read the call with ${toolTitleShort(toolTitleString(input, "with")) ?? "a person"}`
   const stamp = input?.call_started_at_ms
   if (typeof stamp !== "number" || !Number.isFinite(stamp)) return title

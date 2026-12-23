@@ -500,10 +500,10 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     setOverlay(null)
     change?.(state => openProgram(state, { programId: "messages", kernelId, ...(threadId ? { threadId } : {}), ...(peer ? { peer } : {}) }))
   }, [change])
-  const openPhone = useCallback((kernelId: KernelId, target?: string) => {
+  const openPhone = useCallback((kernelId: KernelId, target?: string, callId?: string) => {
     if (kernelId !== selectedMachineRef.current.kernel?.id) selectedMachineRef.current.select(kernelId)
     const phoneTarget = target === "keypad" || target === "recents" || target === "contacts"
-      ? { phoneTab: target as "keypad" | "recents" | "contacts" }
+      ? { phoneTab: target as "keypad" | "recents" | "contacts", ...(callId ? { phoneCallId: callId } : {}) }
       : target
         ? { dialNumber: target }
         : {}

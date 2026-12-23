@@ -39,6 +39,7 @@ test("tool titles use a verb and an object for each provider's tool shapes", () 
     [{ id: "v2", tool: "mcp__chariox__chariox_visual_show", status: "running", input: { path: "/w/chart.html" } }, "Showing a page"],
     [{ id: "c1", tool: "mcp__chariox__chariox_call_read", status: "completed", input: { who: "Mia" } }, "Looked for the call"],
     [{ id: "c2", tool: "chariox.call.text", status: "completed", input: { with: "Mia Berg" } }, "Read the call with Mia Berg"],
+    [{ id: "c3", tool: "chariox.call.text", status: "completed", input: { with: "Mia Berg", call_started_at_ms: 5, kept: "recents" } }, "The text of this call is in Recents"],
     [{ id: "w1", tool: "chariox.wait", status: "running", input: { reason: "the build" } }, "Waiting"],
     [{ id: "w2", tool: "chariox.wait", status: "completed", input: { reason: "the build" } }, "Waited"],
     [{ id: "v3", tool: "chariox.visual.preview", status: "completed", input: { html: "<p>x</p>" } }, "Previewed a page"],

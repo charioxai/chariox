@@ -21,6 +21,9 @@ pub(super) fn tool_title(snapshot: &Map<String, Value>, running: bool) -> String
         return wait_title(snapshot);
     }
     if raw_name == crate::runtime::state::CALL_TEXT_ROW {
+        if input.and_then(|input| input.get("kept")) == Some(&Value::from("recents")) {
+            return "The text of this call is in Recents".into();
+        }
         let with = input
             .and_then(|input| input.get("with"))
             .and_then(Value::as_str)
@@ -444,6 +447,13 @@ mod tests {
         assert_eq!(
             tool(row(serde_json::json!({})), false),
             "Read the call with a person"
+        );
+        assert_eq!(
+            tool(
+                row(serde_json::json!({"with":"Mia Berg","kept":"recents"})),
+                false
+            ),
+            "The text of this call is in Recents"
         );
     }
 

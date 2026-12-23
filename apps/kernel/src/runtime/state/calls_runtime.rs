@@ -412,6 +412,14 @@ fn plain_requester_label(candidate: Option<&str>) -> String {
     }
 }
 
+fn call_heading(call: &CallSnapshot) -> String {
+    let who = call_peer_label(call);
+    match call.direction {
+        crate::local::CallDirection::Incoming => format!("Phone call from {who}"),
+        crate::local::CallDirection::Outgoing => format!("Phone call to {who}"),
+    }
+}
+
 /// The prompt that starts the bound agent's turn: that one turn is the call. On a live voice the agent supervises:
 /// the voice talks, the agent follows, steers and answers its questions.
 fn call_prompt(
@@ -420,11 +428,7 @@ fn call_prompt(
     live: bool,
     requested_by: Option<&str>,
 ) -> String {
-    let who = call_peer_label(call);
-    let how = match call.direction {
-        crate::local::CallDirection::Incoming => format!("Phone call from {who}"),
-        crate::local::CallDirection::Outgoing => format!("Phone call to {who}"),
-    };
+    let how = call_heading(call);
     let owner = binding.context.owner_label();
     let role = if live {
         "A live voice talks with the other side for you: it has said that they are talking to an automated \
@@ -1569,25 +1573,29 @@ impl KernelRuntimeState {
             conversation.is_some_and(|conversation| conversation.is_live()),
             requested_by,
         );
-        self.submit_call_prompt_text(binding, prompt_text).await
+        self.submit_call_prompt_text(binding, call, prompt_text)
+            .await
     }
 
-    /// Submits a call-agent turn prompt (initial or automatic recovery retry).
+    /// Submits a call-agent turn prompt (initial or automatic recovery retry). The Room keeps only its heading, and a
+    /// row that leads to the call in Recents.
     pub(super) async fn submit_call_prompt_text(
         &self,
         binding: &AgentBinding,
+        call: &CallSnapshot,
         prompt_text: String,
     ) -> Result<(), DaemonError> {
         let attachment = self
             .owned
             .ensure_agent_trigger_attachment(&binding.session_id)?;
         let prompt = crate::session::PromptQueueItem::new(
-            self.owned.session_store.reserve_prompt_id(),
+            super::call_room::call_turn_id(&self.owned.session_store.reserve_prompt_id()),
             &attachment,
             &binding.agent_id,
-            prompt_text,
+            call_heading(call),
             crate::session::PromptStatus::Queued,
-        );
+        )
+        .with_text_for_provider(prompt_text.clone());
         let mut submission = self
             .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
                 session_id: binding.session_id.clone(),
@@ -1609,10 +1617,12 @@ impl KernelRuntimeState {
                 "phone-call",
             );
         }
+        self.show_call_in_room(&binding.session_id, &binding.agent_id, call);
         if let Some(runtime_dispatch) = submission.dispatch.take() {
             self.spawn_prompt_dispatch(runtime_dispatch, self.provider_runtime_lanes.clone());
         }
-        if let Some(remote_dispatch) = submission.remote_dispatch.take() {
+        if let Some(mut remote_dispatch) = submission.remote_dispatch.take() {
+            remote_dispatch.prompt = prompt_text;
             self.spawn_remote_prompt_dispatch(remote_dispatch);
         }
         Ok(())

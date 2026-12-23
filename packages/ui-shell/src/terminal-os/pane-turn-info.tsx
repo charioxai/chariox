@@ -13,7 +13,7 @@ export const OpenCallAgentRemedyContext = createContext<((kernelId: KernelId, re
 /** Opens the Messages window on a kernel, optionally focused on a specific thread or pre-filled recipient number. */
 export const OpenMessagesContext = createContext<((kernelId: KernelId, threadId?: string, peer?: string) => void) | null>(null)
 /** Opens the Phone window on a kernel, optionally focused on a specific tab or pre-filling a dial number. */
-export const OpenPhoneContext = createContext<((kernelId: KernelId, target?: string) => void) | null>(null)
+export const OpenPhoneContext = createContext<((kernelId: KernelId, target?: string, callId?: string) => void) | null>(null)
 /** Opens the Contacts window on a kernel, optionally previewing a `.vcf` file path for import. */
 export const OpenContactsContext = createContext<((kernelId: KernelId, importPath?: string) => void) | null>(null)
 /** Opens an installed App window on a kernel, optionally navigating to a specific item; returns false if unavailable. */

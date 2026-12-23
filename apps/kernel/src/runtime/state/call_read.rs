@@ -18,7 +18,29 @@ const NOT_KEPT: &str = "What was said on the call is not kept in this Room.";
 /// The same for the call agent's own tools, whose arguments are words of the call too.
 const IN_RECENTS: &str = "The text of this call is in Recents.";
 /// What the call agent does on a call: all of it speaks, hears or writes down words of the call.
-const TOOLS_ON_A_CALL: [&str; 6] = ["answer", "hand_over", "hang_up", "note", "place", "speak"];
+const TOOLS_ON_A_CALL: [&str; 7] = [
+    "answer",
+    "hand_over",
+    "hang_up",
+    "note",
+    "place",
+    "send_dtmf",
+    "speak",
+];
+/// What may stay of a tool's row on a call; a title can repeat its input.
+const ROW_WITHOUT_WORDS: [&str; 11] = [
+    "background",
+    "finished_at_ms",
+    "id",
+    "input",
+    "output",
+    "server",
+    "started_at_ms",
+    "status",
+    "tool",
+    "type",
+    "work_id",
+];
 const NO_TEXT: &str = "No text was kept of this call.";
 const VAULT_CLOSED: &str =
     "This call has a text. It can be read once the person unlocks the Vault: tell them so.";
@@ -114,7 +136,7 @@ fn day_of(day: &str, today: chrono::NaiveDate) -> Result<chrono::NaiveDate, Daem
 }
 
 /// Who the other side is: the contact's name, else the number.
-fn other_side(call: &CallSnapshot) -> &str {
+pub(super) fn other_side(call: &CallSnapshot) -> &str {
     [&call.contact_name, &call.number]
         .into_iter()
         .flatten()
@@ -372,7 +394,9 @@ impl KernelRuntimeState {
         }
         let row = serde_json::json!({
             "tool": CALL_TEXT_ROW, "id": key, "status": "completed",
-            "input": { "with": call.with, "call_started_at_ms": call.started_at_ms },
+            "input": {
+                "with": call.with, "call_started_at_ms": call.started_at_ms, "call_id": call.call_id,
+            },
         });
         self.owned
             .write_kernel_tool_row(session_id, agent_id, run_id, &key, row);
@@ -395,13 +419,14 @@ impl KernelRuntimeState {
     }
 
     #[cfg(test)]
-    pub(crate) fn latest_call_text_row_for_test(
+    pub(crate) fn latest_kernel_row_for_test(
         &self,
         session_id: &str,
         agent_id: &str,
+        prefix: &str,
     ) -> Option<serde_json::Value> {
         self.owned
-            .latest_kernel_tool_row(session_id, agent_id, "call-text:")
+            .latest_kernel_tool_row(session_id, agent_id, prefix)
             .map(|(_, _, row)| row)
     }
 
@@ -442,19 +467,7 @@ pub(super) fn row_without_call_words(
     }
     let mut row: serde_json::Value = serde_json::from_str(text).ok()?;
     if works_on_a_call(&row) {
-        // The row comes first without an answer, already with what the agent says.
-        for (field, words) in [
-            ("input", serde_json::json!({})),
-            ("output", IN_RECENTS.into()),
-        ] {
-            if let Some(value) = row.get_mut(field).filter(|value| !value.is_null()) {
-                *value = words;
-            }
-        }
-        for copy in ["raw", "text"] {
-            row.as_object_mut()?.remove(copy);
-        }
-        return serde_json::to_vec(&row).ok();
+        return without_words(row);
     }
     // Every record of a call has its id; a refusal has none and stays readable.
     if !text.contains("call_id") {
@@ -467,6 +480,22 @@ pub(super) fn row_without_call_words(
     row["output"] = NOT_KEPT.into();
     for copy in ["raw", "text"] {
         row.as_object_mut()?.remove(copy);
+    }
+    serde_json::to_vec(&row).ok()
+}
+
+/// A tool's row on a call: which tool it was and how it ended. It comes first without an answer, already with what the
+/// agent says.
+pub(super) fn without_words(mut row: serde_json::Value) -> Option<Vec<u8>> {
+    let fields = row.as_object_mut()?;
+    fields.retain(|field, _| ROW_WITHOUT_WORDS.contains(&field.as_str()));
+    for (field, words) in [
+        ("input", serde_json::json!({})),
+        ("output", IN_RECENTS.into()),
+    ] {
+        if let Some(value) = fields.get_mut(field).filter(|value| !value.is_null()) {
+            *value = words;
+        }
     }
     serde_json::to_vec(&row).ok()
 }

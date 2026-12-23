@@ -1122,7 +1122,7 @@ async fn keep_another_call(
 fn row_of(room: &PhoneSurfaceRoom) -> Option<serde_json::Value> {
     room.router
         .runtime_state()
-        .latest_call_text_row_for_test(&room.session_id, &room.agent_id)
+        .latest_kernel_row_for_test(&room.session_id, &room.agent_id, "call-text:")
 }
 
 /// Row 1802: the person asks, the agent reads the last call that was answered, and the Room says so.

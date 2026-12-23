@@ -936,6 +936,7 @@ pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGA
 mod call_agent_failure;
 mod call_agent_stall;
 mod call_read;
+mod call_room;
 mod call_text_lock;
 mod call_texts;
 mod call_tools;

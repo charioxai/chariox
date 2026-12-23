@@ -423,6 +423,10 @@ impl Rig {
 
     /// The person writes to the agent in its Room, as from the prompt bar.
     fn person_prompt(&self, text: &str) -> String {
+        self.person_prompt_to(&self.agent_id, text)
+    }
+
+    fn person_prompt_to(&self, agent_id: &str, text: &str) -> String {
         let LocalDaemonResponse::SessionAttached { attachment } = self
             .harness
             .dispatch(LocalDaemonRequest::AttachToSession(
@@ -442,7 +446,7 @@ impl Rig {
                 crate::local::SubmitPromptRequest {
                     session_id: self.session_id.clone(),
                     attachment_id: attachment.id().to_string(),
-                    target_agent_id: Some(self.agent_id.clone()),
+                    target_agent_id: Some(agent_id.into()),
                     prompt: text.into(),
                     attachments: Vec::new(),
                 },
@@ -455,7 +459,7 @@ impl Rig {
             panic!("the idle agent starts the prompt: {outcome:?}");
         };
         self.harness
-            .wait_for_prompt_delivery(&self.session_id, &self.agent_id, prompt.id());
+            .wait_for_prompt_delivery(&self.session_id, agent_id, prompt.id());
         prompt.id().to_string()
     }
 
@@ -2903,12 +2907,10 @@ fn row_1802_a_summary_after_the_person_deleted_the_call_is_refused_and_tells_nob
         .all(|notice| !format!("{:?}", notice.body).contains("SECRET")));
 }
 
-/// Row 1802: with a Vault the words of a call are kept locked. The call agent still leaves its summary while the
-/// Vault is closed, and all of it can be read once the person opens the Vault.
-#[test]
-fn row_1802_the_text_of_a_call_waits_locked_until_the_person_opens_the_vault() {
-    crate::test_support::isolated_env_test!();
-    let dir = crate::test_support::TestTempDir::new("call-text-vault");
+const VAULT_WORDS: &str = "words for a test";
+
+/// A phone whose person has a Vault, which is open.
+fn rig_with_vault(dir: &crate::test_support::TestTempDir) -> (Rig, std::path::PathBuf) {
     let vault = dir.path().join("vault.json");
     let mut config = phone_config();
     config.user_config.credential_vault.backend =
@@ -2916,23 +2918,52 @@ fn row_1802_the_text_of_a_call_waits_locked_until_the_person_opens_the_vault() {
     config.user_config.credential_vault.path = vault.display().to_string();
     let rig = Rig::with_config(config);
     rig.harness.list_mcp_tools(&rig.token);
-    let passphrase = || crate::local::VaultPassphrase::new("words for a test");
     let state = rig.harness.runtime_state();
-    let owner = state.kernel_owner_user_id();
+    let request = crate::local::CreateCredentialVaultRequest {
+        origin: crate::local::CredentialVaultOrigin::Passphrase {
+            passphrase: crate::local::VaultPassphrase::new(VAULT_WORDS),
+        },
+    };
     rig.harness
-        .block_on_test_task(async {
+        .block_on_test_task(async move {
+            let owner = state.kernel_owner_user_id();
             state
-                .create_credential_vault_for_owner(
-                    &owner,
-                    crate::local::CreateCredentialVaultRequest {
-                        origin: crate::local::CredentialVaultOrigin::Passphrase {
-                            passphrase: passphrase(),
-                        },
-                    },
-                )
+                .create_credential_vault_for_owner(&owner, request)
                 .await
         })
         .expect("create the Vault");
+    (rig, vault)
+}
+
+fn close_vault(vault: &std::path::Path) {
+    crate::secret::lock_chariox_encrypted_vault(vault).unwrap();
+    crate::secret::clear_vault_secret_process_cache().unwrap();
+}
+
+fn open_vault(rig: &Rig) {
+    let state = rig.harness.runtime_state();
+    let request = crate::local::UnlockCredentialVaultRequest {
+        passphrase: crate::local::VaultPassphrase::new(VAULT_WORDS),
+        duration: crate::local::VaultUnlockDuration::UntilKernelStops,
+        surface: crate::local::VaultUnlockSurface::VaultWindow,
+    };
+    rig.harness
+        .block_on_test_task(async move {
+            let owner = state.kernel_owner_user_id();
+            state
+                .unlock_credential_vault_for_owner(&owner, request)
+                .await
+        })
+        .expect("open the Vault");
+}
+
+/// Row 1802: with a Vault the words of a call are kept locked. The call agent still leaves its summary while the
+/// Vault is closed, and all of it can be read once the person opens the Vault.
+#[test]
+fn row_1802_the_text_of_a_call_waits_locked_until_the_person_opens_the_vault() {
+    crate::test_support::isolated_env_test!();
+    let dir = crate::test_support::TestTempDir::new("call-text-vault");
+    let (rig, vault) = rig_with_vault(&dir);
 
     let ringing = rig.ring("+491701234567");
     rig.call(CallCommand::Answer {
@@ -2949,8 +2980,7 @@ fn row_1802_the_text_of_a_call_waits_locked_until_the_person_opens_the_vault() {
     assert_eq!(rig.finish(speak).unwrap()["event"], "ended");
     rig.until("the ended call", || rig.open_calls().is_empty());
 
-    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
-    crate::secret::clear_vault_secret_process_cache().unwrap();
+    close_vault(&vault);
     let hang_up = rig.tool(
         "chariox.call.hang_up",
         serde_json::json!({"summary": "They come on Friday."}),
@@ -2987,20 +3017,7 @@ fn row_1802_the_text_of_a_call_waits_locked_until_the_person_opens_the_vault() {
     assert!(notices().contains("Unlock the Vault to read what was said."));
     assert!(!notices().contains("Friday"));
 
-    rig.harness
-        .block_on_test_task(async {
-            state
-                .unlock_credential_vault_for_owner(
-                    &owner,
-                    crate::local::UnlockCredentialVaultRequest {
-                        passphrase: passphrase(),
-                        duration: crate::local::VaultUnlockDuration::UntilKernelStops,
-                        surface: crate::local::VaultUnlockSurface::VaultWindow,
-                    },
-                )
-                .await
-        })
-        .expect("open the Vault");
+    open_vault(&rig);
     let (open, lines) = read();
     assert_eq!(open.text_locked, None);
     assert_eq!(open.audit.summary.as_deref(), Some("They come on Friday."));
@@ -3011,6 +3028,178 @@ fn row_1802_the_text_of_a_call_waits_locked_until_the_person_opens_the_vault() {
     assert!(!lines.is_empty());
     assert!(!rig.status().texts_locked);
     assert!(notices().contains("They come on Friday."));
+}
+
+/// Every file of this kernel that has the word, by name: databases and their logs, histories, prompts.
+fn files_with(word: &str) -> Vec<String> {
+    let mut folders = vec![crate::credential::chariox_home().expect("the test's own home")];
+    let (mut found, mut read) = (Vec::new(), 0);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if kind.is_file() {
+                let bytes = std::fs::read(entry.path()).unwrap_or_default();
+                read += 1;
+                if bytes
+                    .windows(word.len())
+                    .any(|part| part == word.as_bytes())
+                {
+                    found.push(entry.path().display().to_string());
+                }
+            }
+        }
+    }
+    assert!(read > 0, "the kernel keeps files");
+    found
+}
+
+/// Row 1967 and decision 212: the words of a call are in no file of the Room, only locked in Recents. Afterwards the
+/// call agent and any other agent of the person read them with the one tool, when the person asks and the Vault is open.
+#[test]
+fn row_1967_the_words_of_a_call_are_only_in_recents_and_the_person_can_still_ask_about_them() {
+    use crate::provider::{ProviderPromptChunk, ProviderPromptSignalBatch};
+    use crate::terminal::TerminalOutputKind;
+    crate::test_support::isolated_env_test!();
+    let dir = crate::test_support::TestTempDir::new("call-room-vault");
+    let (rig, vault) = rig_with_vault(&dir);
+    let (other_agent, other_token) = rig.second_agent("helper");
+    let state = rig.harness.runtime_state();
+    let run_id = call_agent_run_id(&rig);
+    let puts_out = |chunks: Vec<(TerminalOutputKind, String)>| {
+        let batch = ProviderPromptSignalBatch {
+            chunks: chunks
+                .into_iter()
+                .enumerate()
+                .map(|(at, (kind, text))| ProviderPromptChunk {
+                    kind,
+                    merge_key: Some(format!("m{}-{at}", text.len())),
+                    bytes: text.into_bytes(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        rig.harness
+            .block_on_test_task(state.apply_owned_structured_output_batch(
+                &rig.session_id,
+                &run_id,
+                Vec::new(),
+                batch,
+            ))
+            .expect("the output applies");
+    };
+
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Ask about SECRETWORD one.".into(),
+        },
+    });
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_INCOMING)
+    });
+    let prompt = rig.harness.with_app(|app| {
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        session
+            .active_prompt_for_agent(&rig.agent_id)
+            .cloned()
+            .expect("the call is the agent's turn")
+    });
+    assert!(prompt.text_for_provider().contains("SECRETWORD one"));
+    assert_eq!(prompt.prompt(), "Phone call from +491701234567");
+    puts_out(vec![
+        (
+            TerminalOutputKind::ProviderReasoning,
+            "They want SECRETWORD two.".into(),
+        ),
+        (
+            TerminalOutputKind::ProviderOutput,
+            "I tell them SECRETWORD three.".into(),
+        ),
+        (
+            TerminalOutputKind::ProviderTool,
+            serde_json::json!({
+                "id": "search-1", "tool": "WebSearch", "title": "SECRETWORD four",
+                "status": "completed", "input": { "query": "SECRETWORD four" },
+                "output": "SECRETWORD five",
+            })
+            .to_string(),
+        ),
+    ]);
+    let speak = rig.tool(
+        "chariox.call.speak",
+        serde_json::json!({"text": "SECRETWORD six?"}),
+    );
+    rig.harness.runtime_state().calls().test_voice().close();
+    assert_eq!(rig.finish(speak).unwrap()["event"], "ended");
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary": "They come for SECRETWORD seven."}),
+    );
+    rig.finish(hang_up).unwrap();
+    rig.until("the ended call", || rig.open_calls().is_empty());
+    puts_out(vec![(
+        TerminalOutputKind::ProviderOutput,
+        "The call was about SECRETWORD eight.".into(),
+    )]);
+
+    let row = state
+        .latest_kernel_row_for_test(&rig.session_id, &rig.agent_id, "call-room:")
+        .expect("the Room leads to the call");
+    assert_eq!(row["input"]["call_id"], ringing.call_id.as_str(), "{row}");
+    assert_eq!(row["input"]["kept"], "recents", "{row}");
+    assert!(!files_with("search-1").is_empty(), "the tools stay visible");
+    assert_eq!(files_with("SECRETWORD"), Vec::<String>::new());
+
+    let ends_call_turn = rig.harness.with_app(|app| {
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        session.active_prompt_for_agent(&rig.agent_id).is_some()
+    });
+    if ends_call_turn {
+        rig.end_turn(&rig.agent_id);
+    }
+    let reads = |token: &str| {
+        rig.tool_as(token, "chariox.call.read", serde_json::json!({}))
+            .map(|answer| answer.to_string())
+    };
+    for token in [&rig.token, &other_token] {
+        let refused = reads(token).unwrap_err();
+        assert!(refused.contains("the person's own question"), "{refused}");
+    }
+    rig.person_prompt("What did they say on the phone?");
+    rig.person_prompt_to(&other_agent, "What was the call about?");
+    for (agent, token) in [(&rig.agent_id, &rig.token), (&other_agent, &other_token)] {
+        let answer = reads(token).unwrap();
+        assert!(answer.contains("SECRETWORD seven"), "{answer}");
+        let row = state
+            .latest_kernel_row_for_test(&rig.session_id, agent, "call-text:")
+            .expect("the Room shows that the call was read");
+        assert_eq!(row["input"]["call_id"], ringing.call_id.as_str(), "{row}");
+        assert!(!row.to_string().contains("SECRETWORD"), "{row}");
+    }
+    close_vault(&vault);
+    for token in [&rig.token, &other_token] {
+        let answer = reads(token).unwrap();
+        assert!(
+            answer.contains("once the person unlocks the Vault") && !answer.contains("SECRETWORD"),
+            "{answer}"
+        );
+    }
+    open_vault(&rig);
+    for token in [&rig.token, &other_token] {
+        let answer = reads(token).unwrap();
+        assert!(answer.contains("SECRETWORD seven"), "{answer}");
+    }
+    assert_eq!(files_with("SECRETWORD"), Vec::<String>::new());
+
+    // What the agent answers to the person's own question is theirs to see.
+    puts_out(vec![(
+        TerminalOutputKind::ProviderOutput,
+        "They come on ANSWERDAY.".into(),
+    )]);
+    assert!(!files_with("ANSWERDAY").is_empty());
 }
 
 #[test]
@@ -3815,7 +4004,7 @@ fn row_1371_owner_self_outgoing_call_greets_owner_by_name_and_injects_context() 
         let session = app.sessions().get_session(&rig.session_id).unwrap();
         session
             .active_prompt_for_agent(&rig.agent_id)
-            .map(|item| item.prompt().to_owned())
+            .map(|item| item.text_for_provider().to_owned())
             .expect("call agent has active prompt")
     });
     assert!(
@@ -3900,7 +4089,7 @@ fn row_1371_known_contact_appointment_request_delivers_named_notice_and_keeps_gu
         let session = app.sessions().get_session(&rig.session_id).unwrap();
         session
             .active_prompt_for_agent(&rig.agent_id)
-            .map(|item| item.prompt().to_owned())
+            .map(|item| item.text_for_provider().to_owned())
             .expect("call agent has active prompt")
     });
     assert!(
@@ -4286,7 +4475,7 @@ fn call_agent_transient_failure_retries_turn_with_call_context_before_handing_ov
                 .get_session(&rig.session_id)
                 .ok()
                 .and_then(|session| session.active_prompt_for_agent(&rig.agent_id).cloned())
-                .map(|p| (p.id().to_string(), p.prompt().to_string()));
+                .map(|p| (p.id().to_string(), p.text_for_provider().to_string()));
             (run_id, prompt)
         })
     };
@@ -4454,7 +4643,7 @@ fn row_1281_call_status_exposes_default_prompt_and_active_call_composes_addition
         let session = app.sessions().get_session(&rig.session_id).unwrap();
         session
             .active_prompt_for_agent(&rig.agent_id)
-            .map(|item| item.prompt().to_owned())
+            .map(|item| item.text_for_provider().to_owned())
             .expect("call agent has active prompt")
     });
     let default_pos = prompt
@@ -4533,7 +4722,7 @@ fn row_1281_per_agent_additions_override_default_choice_and_person_call_omits_pr
         let session = app.sessions().get_session(&rig.session_id).unwrap();
         session
             .active_prompt_for_agent(&rig.agent_id)
-            .map(|item| item.prompt().to_owned())
+            .map(|item| item.text_for_provider().to_owned())
             .expect("call agent has active prompt")
     });
     assert!(

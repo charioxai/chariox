@@ -59,13 +59,12 @@ export interface RecentCallDetail {
   readonly call: CallSnapshot | null
   readonly lines: Lines
   readonly loaded: boolean
-  /** The call was deleted while its page was open. */
+  /** The call was deleted, before or while its page was open. */
   readonly gone: boolean
 }
 
-/** One ended call with its text. It is read again when the phone's count of deletions or its Vault changes. */
-export function useRecentCallDetail(client: KernelPhoneClient | null, entry: CallSnapshot | null, deletedCalls = 0, textsLocked = false): RecentCallDetail {
-  const callId = entry?.call_id ?? null
+/** One ended call with its text; `entry` is what the list already has of it. It is read again when the phone's count of deletions or its Vault changes. */
+export function useRecentCallDetail(client: KernelPhoneClient | null, callId: string | null, entry: CallSnapshot | null, deletedCalls = 0, textsLocked = false): RecentCallDetail {
   const [fetched, setFetched] = useState<{
     readonly client: KernelPhoneClient
     readonly callId: string

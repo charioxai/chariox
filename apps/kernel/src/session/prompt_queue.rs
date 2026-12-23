@@ -312,6 +312,8 @@ struct PromptPrivateMetadata {
     sent_by_an_agent: bool,
     person_joined_at_ms: Vec<u64>,
     pending_goal: Option<PendingGoal>,
+    /// Never stored: see [`PromptQueueItem::with_text_for_provider`].
+    text_for_provider: Option<String>,
 }
 
 /// A `/goal` the owner sent while the agent was busy: it starts when its turn starts, so the goal
@@ -547,6 +549,22 @@ impl PromptQueueItem {
     pub(crate) fn with_prompt_text(mut self, prompt: impl Into<String>) -> Self {
         self.prompt = prompt.into();
         self
+    }
+
+    /// The agent gets `text`; the Room, the history and the files keep only the prompt itself. For the words of a
+    /// phone call, which are kept in one place (row 1967). After a restart it is gone, and so is the call.
+    pub(crate) fn with_text_for_provider(mut self, text: String) -> Self {
+        self.private_metadata
+            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
+            .text_for_provider = Some(text);
+        self
+    }
+
+    pub(crate) fn text_for_provider(&self) -> &str {
+        self.private_metadata
+            .as_deref()
+            .and_then(|metadata| metadata.text_for_provider.as_deref())
+            .unwrap_or(&self.prompt)
     }
 
     /// MP-08 / MP-10 / MP-11: bind source identities before queue admission.

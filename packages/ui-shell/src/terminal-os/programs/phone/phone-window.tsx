@@ -46,6 +46,8 @@ export type PhoneTab = "keypad" | "recents" | "contacts"
 export interface PhoneTabRequest {
   readonly tab: PhoneTab
   readonly nonce: number
+  /** The call whose page Recents opens. */
+  readonly callId?: string
 }
 
 export interface RemoteCallClaim {
@@ -160,14 +162,15 @@ export const PhoneWindow = memo(function PhoneWindow({
   useFastTouchTap(bottomDockRef, showBottomDock, ".phone-pill-tab, .phone-bottom-search")
 
   const [tab, setTab] = useState<PhoneTab>(tabRequest?.tab ?? initialTab)
-  const [recent, setRecent] = useState<CallSnapshot | null>(null)
+  // The call whose page is open; one that a link asked for has no entry of the list yet.
+  const [recent, setRecent] = useState<{ readonly callId: string; readonly entry: CallSnapshot | null } | null>(null)
   const [viewingRecentContact, setViewingRecentContact] = useState(false)
   useEffect(() => {
     setTab(initialTab)
   }, [initialTab])
   useEffect(() => {
     if (!tabRequest) return
-    setRecent(null)
+    setRecent(tabRequest.callId ? { callId: tabRequest.callId, entry: null } : null)
     setViewingRecentContact(false)
     setTab(tabRequest.tab)
     if (tabRequest.tab === "recents" && client?.markMissedSeen) {
@@ -376,10 +379,12 @@ export const PhoneWindow = memo(function PhoneWindow({
   }, [ended, attempt, onReleaseRemoteCall])
 
   const activeContact = activeCall ? matchContactForNumber(activeCall.number, lookupContacts) : null
-  const recentEntry = tab === "recents" ? recent : null
-  const recentDetail = useRecentCallDetail(client, recentEntry, status?.deleted_calls, status?.texts_locked)
+  const openRecent = tab === "recents" ? recent : null
+  const recentDetail = useRecentCallDetail(client, openRecent?.callId ?? null, openRecent?.entry ?? null, status?.deleted_calls, status?.texts_locked)
+  const recentEntry = openRecent ? openRecent.entry ?? recentDetail.call : null
   useEffect(() => {
     if (!recentDetail.gone) return
+    if (openRecent && !recentEntry) setActionError("This call was deleted.")
     setRecent(null)
     setViewingRecentContact(false)
   }, [recentDetail.gone])
@@ -547,7 +552,7 @@ export const PhoneWindow = memo(function PhoneWindow({
             contacts={lookupContacts}
             filter={recentsFilter}
             busy={busy}
-            onInfo={entry => { setRecent(entry); setViewingRecentContact(false) }}
+            onInfo={entry => { setRecent({ callId: entry.call_id, entry }); setViewingRecentContact(false) }}
             nowMs={now()}
             onFilterChange={setRecentsFilter}
             onCall={handleCall}

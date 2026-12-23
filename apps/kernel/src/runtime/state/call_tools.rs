@@ -490,6 +490,7 @@ impl KernelRuntimeState {
         {
             Ok(PlaceOutcome::Placed(call)) => {
                 let call = *call;
+                self.show_call_in_room(agent.session.id(), &agent.agent_id, &call);
                 self.publish_calls(vec![call.clone()]).await;
                 Ok(serde_json::json!({ "event": "dialing", "call": call }))
             }
@@ -554,6 +555,7 @@ impl KernelRuntimeState {
             .calls
             .answer_by_agent(&call_id, binding, actor)
             .await?;
+        self.show_call_in_room(agent.session.id(), &agent.agent_id, &call);
         self.publish_calls(vec![call.clone()]).await;
         Ok(serde_json::json!({ "event": "answered", "call": call }))
     }

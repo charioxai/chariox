@@ -175,6 +175,21 @@ fn prompt_dispatch_guard_diagnostics(
 }
 
 impl KernelRuntimeOwnedState {
+    /// What the agent is sent for this prompt, which can be more than the Room keeps of it.
+    pub(super) fn text_for_provider(
+        &self,
+        dispatch: &crate::app::KernelPromptDispatch,
+    ) -> Result<String, DaemonError> {
+        let session = self.session_store.get_session(&dispatch.session_id)?;
+        let private = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &dispatch.agent_id)
+            .filter(|prompt| !dispatch.steering && prompt.id() == dispatch.prompt_id)
+            .filter(|prompt| prompt.text_for_provider() != prompt.prompt())
+            .map(|prompt| prompt.text_for_provider().to_owned());
+        Ok(private.unwrap_or_else(|| dispatch.prompt.clone()))
+    }
+
     pub(super) fn prompt_dispatch_matches_active_prompt(
         &self,
         dispatch: &crate::app::KernelPromptDispatch,
@@ -930,13 +945,14 @@ impl KernelRuntimeState {
             &dispatch.prompt_id,
             dispatch.steering,
         )?;
+        let prompt_text = owned.text_for_provider(dispatch)?;
         // Claude native turns carry the handoff as hidden context, sized to
         // the room the turn's other hidden context leaves.
         let prompt_with_handoff = match &context_handoff {
             Some(handoff) if !uses_claude_native_bridge => {
-                super::context_handoff::inject_context_handoff(&dispatch.prompt, handoff)
+                super::context_handoff::inject_context_handoff(&prompt_text, handoff)
             }
-            _ => dispatch.prompt.clone(),
+            _ => prompt_text.clone(),
         };
         let prompt_with_hidden_context =
             join_hidden_context(&hidden_system_context, &prompt_with_handoff);
@@ -948,8 +964,8 @@ impl KernelRuntimeState {
                 .await;
         }
         // The terminal shows what the provider is sent: recorded once the send boundary let
-        // this dispatch through, never for one it withdrew or cut (row 619).
-        let terminal_input = (!internal_recovery).then(|| {
+        // this dispatch through, never for one it withdrew or cut (row 619), nor the words of a call.
+        let terminal_input = (!internal_recovery && prompt_text == dispatch.prompt).then(|| {
             if uses_claude_native_bridge {
                 provider_prompt.as_bytes().to_vec()
             } else {
@@ -1036,7 +1052,7 @@ impl KernelRuntimeState {
                 prompt_id: dispatch.prompt_id.clone(),
                 target_active_prompt_id: dispatch.target_active_prompt_id.clone(),
                 source_attachment_id: dispatch.source_attachment_id.clone(),
-                prompt: dispatch.prompt.clone(),
+                prompt: prompt_text.clone(),
                 hidden_system_context: hidden_system_context.clone(),
                 attachments: dispatch.attachments.clone(),
                 prompt_origin: dispatch.prompt_origin,

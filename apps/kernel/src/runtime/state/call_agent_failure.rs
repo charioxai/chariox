@@ -198,7 +198,7 @@ impl KernelRuntimeState {
             &lines,
             attempt,
         );
-        let submitted = self.submit_call_prompt_text(&binding, prompt).await;
+        let submitted = self.submit_call_prompt_text(&binding, &call, prompt).await;
         conversation.finish_turn_retry();
         match submitted {
             Ok(()) => {

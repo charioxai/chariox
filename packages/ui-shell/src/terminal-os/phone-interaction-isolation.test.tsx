@@ -11795,6 +11795,12 @@ test("1394 Wave 122: usePhoneNavigation avoids extra renders on Home return and 
     assert.strictEqual(withPhoneTab.desks[0]!.windows[1], browserBefore)
     assert.strictEqual(phoneTabRequest(withPhoneTab.desks[0]!.windows[0]!)?.tab, "keypad")
 
+    // Row 1967: a launch can name the call; the next launch without one shows the list.
+    const withCall = openProgram(withPhoneTab, { programId: "phone", kernelId: null, phoneTab: "recents", phoneCallId: "call-7" })
+    assert.deepStrictEqual(phoneTabRequest(withCall.desks[0]!.windows[0]!), { tab: "recents", nonce: 2, callId: "call-7" })
+    const withoutCall = openProgram(withCall, { programId: "phone", kernelId: null, phoneTab: "recents" })
+    assert.deepStrictEqual(phoneTabRequest(withoutCall.desks[0]!.windows[0]!), { tab: "recents", nonce: 3 })
+
     const withShow = openProgram(withPhoneTab, { programId: "browser", kernelId: null, show: { url: "https://example.test", nonce: 7 } })
     assert.strictEqual(clones, 0, `expected 0 structuredClone calls in openProgram(show), got ${clones}`)
     assert.strictEqual(withShow.desks[1], desk2Before)

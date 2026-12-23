@@ -405,6 +405,40 @@ test("row 1802: a call's page says that its text is locked, and shows it once th
   assert.ok(!page().includes("Friday"), "the words go with the lock")
 })
 
+test("row 1967: a link opens exactly its call in Recents, and says when that call was deleted", async t => {
+  const client = new FakePhoneClient()
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+  const open = async (nonce: number, callId?: string) => {
+    await act(async () => {
+      root.render(<PhoneWindow client={client} initial={phoneKernel.id} kernels={[phoneKernel]} initialTab="recents" tabRequest={{ tab: "recents", nonce, ...callId ? { callId } : {} }} now={() => 52_000} />)
+    })
+    await settle()
+  }
+  const opened = () => host.querySelector("[data-recent-number-info]")?.textContent ?? null
+
+  // The call is older than the list: only its id is known.
+  const old: CallSnapshot = { ...client.historyCalls[1]!, call_id: "h-old", number: "+12025550199", summary: "She comes on Friday." }
+  client.readCall = async callId => {
+    client.log.push(`read:${callId}`)
+    if (callId !== "h-old") throw Object.assign(new Error("There is no such call."), { code: "call_not_found" })
+    return { kind: "call", detail: { call: old, lines: [], next_seq: 0 } }
+  }
+  await open(1, "h-old")
+  assert.match(opened() ?? "", /She comes on Friday\./)
+  assert.ok(client.log.includes("read:h-old"))
+
+  await open(2)
+  assert.equal(opened(), null, "Recents alone shows the list")
+  assert.equal(host.querySelectorAll("[data-call-log-entry]").length, 2)
+
+  await open(3, "h-gone")
+  assert.equal(opened(), null)
+  assert.equal(host.querySelector("[data-phone-error] .phone-error-text")?.textContent, "This call was deleted.")
+})
+
 test("Recents keeps unsaved numbers out of the address book and does not dial on Info", async t => {
   const client = new FakePhoneClient()
   client.contactList = []

@@ -1,12 +1,16 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useMemo } from "react"
+import { memo, useContext, useMemo } from "react"
 import type { ToolDisplay, ToolDisplayBlock } from "@chariox/tool-display"
-import { parseToolDisplay } from "@chariox/terminal-domain"
+import { parseToolDisplay, type KernelId } from "@chariox/terminal-domain"
 import { parseUnifiedDiff } from "../markdown/diff-view.js"
+import { ActionControl } from "./action-control.js"
+import { Icon } from "./icon.js"
 import { PaneCode, PaneMarkdown } from "./pane-content.js"
 import { PaneImage, WorkspaceImage } from "./pane-images.js"
 import { ActivityRow, CallRow, useWorkspaceRelative } from "./pane-activity.js"
+import { PaneMentionContext } from "./pane-references.js"
+import { OpenPhoneContext } from "./pane-turn-info.js"
 import { toolMember, type ActivityMember, type ActivityStatus } from "./activity-run.js"
 import { toolCallHint, toolCallSummary, toolCallTitle, toolCallWords } from "./tool-call-title.js"
 
@@ -57,7 +61,7 @@ function isHousekeepingTool(raw: Record<string, unknown>): boolean {
 /** `background`: the call the agent left running after its turn moved on, and when it started and finished, when the call says so. */
 /** `words`: what the call does in the agent's own words, its description, when it has one. */
 /** `job`: the kernel's row of a command it runs as a job (on this machine or another): it runs until the job ends, whatever the turn did. */
-export type ToolRow = { readonly title: string; readonly summary: string; readonly hint: string | undefined; readonly member: ActivityMember; readonly display: ToolDisplay | null; readonly pictured: boolean; readonly screenshot?: true; readonly housekeeping?: true; readonly timing?: ToolTiming; readonly background?: BackgroundCall; readonly words?: string; readonly job?: true }
+export type ToolRow = { readonly title: string; readonly summary: string; readonly hint: string | undefined; readonly member: ActivityMember; readonly display: ToolDisplay | null; readonly pictured: boolean; readonly screenshot?: true; readonly housekeeping?: true; readonly timing?: ToolTiming; readonly background?: BackgroundCall; readonly words?: string; readonly job?: true; /** The phone call this row leads to. */ readonly phoneCallId?: string }
 /** `wait`: the kernel's row for an agent's wait, which has its own words. */
 export type ToolTiming = { readonly startedAt: number | undefined; readonly finishedAt: number | undefined }
 export type BackgroundCall = ToolTiming & { readonly wait?: true; /** The task the kernel's wait row belongs to, which a person ends the wait through. */ readonly taskId?: string }
@@ -65,6 +69,13 @@ export type BackgroundCall = ToolTiming & { readonly wait?: true; /** The task t
 const instant = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : undefined
 function backgroundCall(raw: Record<string, unknown>): BackgroundCall | undefined {
   return raw.background === true ? { startedAt: instant(raw.started_at_ms), finishedAt: instant(raw.finished_at_ms), ...raw.tool === "chariox.wait" ? { wait: true as const, ...typeof raw.work_id === "string" ? { taskId: raw.work_id } : {} } : {} } : undefined
+}
+
+/** The call of the kernel's row about the text of a phone call. */
+function phoneCallOf(raw: Record<string, unknown>): string | undefined {
+  if (raw.tool !== "chariox.call.text" || !raw.input || typeof raw.input !== "object") return undefined
+  const callId = (raw.input as Record<string, unknown>).call_id
+  return typeof callId === "string" && callId ? callId : undefined
 }
 
 interface ParsedToolSnapshot {
@@ -122,7 +133,8 @@ function parseToolSnapshotUncached(text: string): ParsedToolSnapshot {
   const startedAt = instant(raw.started_at_ms), finishedAt = instant(raw.finished_at_ms)
   const timing = background ?? (startedAt !== undefined && (status === "running" || finishedAt !== undefined) ? { startedAt, finishedAt } : undefined)
   const job = raw.tool === "chariox.jobs.run" && typeof raw.id === "string" && raw.id.startsWith("job:")
-  const row: ToolRow = { title, summary: toolCallSummary(display, raw), hint: toolCallHint(display), member: toolMember(display.title, status), display, pictured, ...screenshot ? { screenshot: true as const } : {}, ...housekeeping ? { housekeeping: true as const } : {}, ...timing ? { timing } : {}, ...background ? { background } : {}, ...words ? { words } : {}, ...job ? { job: true as const } : {} }
+  const phoneCallId = phoneCallOf(raw)
+  const row: ToolRow = { title, summary: toolCallSummary(display, raw), hint: toolCallHint(display), member: toolMember(display.title, status), display, pictured, ...screenshot ? { screenshot: true as const } : {}, ...housekeeping ? { housekeeping: true as const } : {}, ...timing ? { timing } : {}, ...background ? { background } : {}, ...words ? { words } : {}, ...job ? { job: true as const } : {}, ...phoneCallId ? { phoneCallId } : {} }
   // One picture or one note: a result the kernel left its picture out of says so, and the file is not drawn next to that.
   const omitted = typeof raw.images_omitted === "number" && raw.images_omitted > 0
   const inlinePictureFile = omitted || imageBlocks.length > 0 ? undefined : pictureFile(raw)
@@ -168,9 +180,23 @@ export function toolRow(text: string): ToolRow {
   return readToolSnapshot(text).row
 }
 
+/** The Room keeps no word of a phone call: its row opens exactly this call in Recents, on the Room's own machine. */
+export const PhoneCallRow = memo(function PhoneCallRow({ callId, title }: { readonly callId: string; readonly title: string }) {
+  const openPhone = useContext(OpenPhoneContext)
+  const kernelId = useContext(PaneMentionContext)?.kernelId
+  if (!openPhone || !kernelId) return <ActivityRow title={title} status="done" />
+  return <section className="ap-step">
+    <ActionControl action="app.open"><button type="button" className="ap-step-row" data-phone-call-row={callId} onClick={() => openPhone(kernelId as KernelId, "recents", callId)}>
+      <span className="ap-what ap-link" title={title}>{title}</span>
+      <Icon name="chevron" />
+    </button></ActionControl>
+  </section>
+})
+
 /** A tool call as one row, its content shown under it. A pictured call keeps its image visible and folds raw details behind its chevron. */
 export const PaneTool = memo(function PaneTool({ text }: { readonly text: string }) {
   const { row, hasDetails, callId } = readToolSnapshot(text)
+  if (row.phoneCallId) return <PhoneCallRow callId={row.phoneCallId} title={row.title} />
   if (row.pictured) {
     const images = <ToolBody text={text} part="images" />
     if (hasDetails) {
