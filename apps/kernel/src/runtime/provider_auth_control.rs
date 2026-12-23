@@ -414,11 +414,14 @@ pub(super) fn terminal_provider_auth_args(
         (_, crate::runtime::state::ProviderAuthProcessOperation::Login, _) => {
             vec!["auth".to_string(), "login".to_string()]
         }
-        (_, crate::runtime::state::ProviderAuthProcessOperation::Logout, _) => vec![
+        ("opencode", crate::runtime::state::ProviderAuthProcessOperation::Logout, _) => vec![
             "auth".to_string(),
             "logout".to_string(),
             "--standalone".to_string(),
         ],
+        (_, crate::runtime::state::ProviderAuthProcessOperation::Logout, _) => {
+            vec!["auth".to_string(), "logout".to_string()]
+        }
     }
 }
 

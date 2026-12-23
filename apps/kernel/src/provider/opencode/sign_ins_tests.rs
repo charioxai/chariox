@@ -162,3 +162,78 @@ fn a_file_that_never_reached_opencode_is_copied_as_it_is() {
     assert!(names_no_sign_in(&std::fs::read(home.file()).unwrap()));
     assert!(!names_no_sign_in(b"{}"));
 }
+
+#[test]
+fn a_renewed_sign_in_stays_in_use_beside_an_older_one_of_the_same_service() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let home = Home::new("opencode-sign-ins-beside");
+    std::env::set_var(
+        "CHARIOX_OPENCODE_BIN",
+        opencode_2::write_program(home.root.path()),
+    );
+    home.sign_in("openai", "made-up-older");
+    home.sign_in("openai", "made-up-in-use");
+    refresh_opencode_sign_ins(&home.environment).unwrap();
+
+    // A renewed copy: another entry is in use, the older one is as it was. Its order says nothing.
+    let mut file = entries(&std::fs::read(home.file()).unwrap()).unwrap();
+    file[0]["id"] = "cred_renewed".into();
+    file[0]["value"]["key"] = "made-up-renewed".into();
+    file.reverse();
+    std::fs::write(home.file(), serde_json::to_vec(&file).unwrap()).unwrap();
+    hand_over_opencode_sign_ins(&home.environment).unwrap();
+    assert_eq!(
+        home.held(),
+        [
+            held("openai", "made-up-renewed", true),
+            held("openai", "made-up-older", false),
+        ]
+    );
+    assert_eq!(home.key("openai").as_deref(), Some("made-up-renewed"));
+}
+
+#[test]
+fn the_sign_ins_of_a_foreign_home_are_read_without_changing_it() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let home = Home::new("opencode-sign-ins-foreign");
+    std::env::set_var(
+        "CHARIOX_OPENCODE_BIN",
+        opencode_2::write_program(home.root.path()),
+    );
+    let data_home = home.root.path().join("data");
+    assert_eq!(opencode_sign_ins_of_home(&data_home).unwrap(), None);
+    assert_eq!(
+        opencode_sign_ins_of_home(&home.root.path().join("missing")).unwrap(),
+        None
+    );
+
+    // A key file OpenCode has not read yet, then the database a sign-in left behind.
+    let key_file = data_home.join("opencode/auth.json");
+    std::fs::write(
+        &key_file,
+        r#"{"openai":{"type":"api","key":"made-up-file"}}"#,
+    )
+    .unwrap();
+    let key =
+        |contents: Option<Vec<u8>>| entries(&contents.unwrap()).unwrap()[0]["value"]["key"].clone();
+    assert_eq!(
+        key(opencode_sign_ins_of_home(&data_home).unwrap()),
+        "made-up-file"
+    );
+    assert_eq!(
+        std::fs::read_dir(data_home.join("opencode"))
+            .unwrap()
+            .count(),
+        1,
+        "the home stays as it was"
+    );
+    std::fs::remove_file(&key_file).unwrap();
+    home.sign_in("openai", "made-up-database");
+    assert_eq!(
+        key(opencode_sign_ins_of_home(&data_home).unwrap()),
+        "made-up-database"
+    );
+    assert!(!home.file().exists());
+}

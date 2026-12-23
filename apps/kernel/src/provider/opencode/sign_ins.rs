@@ -126,8 +126,7 @@ impl Account<'_> {
         // The answer holds secrets: an error names no part of it.
         let mut held = entries(&self.run(&["export"])?)
             .ok_or_else(|| failed("OpenCode auth export gave no readable list".into()))?;
-        // An import makes the first entry of a service the one in use.
-        held.sort_by_key(|entry| entry["active"] == false);
+        in_use_first(&mut held);
         Ok(held)
     }
 
@@ -142,26 +141,32 @@ impl Account<'_> {
         )
     }
 
-    /// Gives OpenCode the file. An entry it has under the same name keeps its old value on an
-    /// import, so what differs or is gone is removed first.
+    /// Gives OpenCode the file. An import keeps the old value of an entry with the same name, and
+    /// leaves the entry in use as it is, so a service that differs is signed out first, as a whole.
     fn hand_over(&self, contents: &[u8]) -> Result<(), DaemonError> {
         // Nothing to hand over: what OpenCode holds stays, and the next check writes the file anew.
         let Some(wanted) = entries(contents) else {
             return Ok(());
         };
-        for held in self.exported()? {
-            if !wanted.contains(&held) {
-                if let (Some(service), Some(id)) =
-                    (held["integrationID"].as_str(), held["id"].as_str())
-                {
-                    self.run(&["logout", service, id])?;
-                }
+        let mut ordered = wanted.clone();
+        in_use_first(&mut ordered);
+        let stored = (ordered != wanted)
+            .then(|| self.store(&ordered))
+            .transpose()?;
+        let held = self.exported()?;
+        for entry in &held {
+            let service = &entry["integrationID"];
+            if same_sign_ins(of_service(&held, service), of_service(&wanted, service)) {
+                continue;
+            }
+            if let (Some(service), Some(id)) = (service.as_str(), entry["id"].as_str()) {
+                self.run(&["logout", service, id])?;
             }
         }
         if !wanted.is_empty() {
             self.run(&["import", &self.file().display().to_string()])?;
         }
-        self.note_known(contents)
+        self.note_known(stored.as_deref().unwrap_or(contents))
     }
 
     fn hand_over_if_new(&self) -> Result<(), DaemonError> {
@@ -176,6 +181,22 @@ impl Account<'_> {
         crate::account_profile::atomic_write_private(&self.file(), &contents)?;
         Ok(contents)
     }
+}
+
+/// An import makes the first entry of a service the one in use.
+fn in_use_first(entries: &mut [Value]) {
+    entries.sort_by_key(|entry| entry["active"] == false);
+}
+
+fn of_service<'a>(entries: &'a [Value], service: &Value) -> Vec<&'a Value> {
+    entries
+        .iter()
+        .filter(|entry| entry["integrationID"] == *service)
+        .collect()
+}
+
+fn same_sign_ins(held: Vec<&Value>, wanted: Vec<&Value>) -> bool {
+    held.len() == wanted.len() && held.iter().all(|entry| wanted.contains(entry))
 }
 
 fn digest(contents: &[u8]) -> String {
@@ -252,6 +273,44 @@ pub(crate) fn add_opencode_key(
         let contents = account.store(&entries)?;
         account.hand_over(&contents)
     })
+}
+
+/// The sign-in file of a home that is not the kernel's own, such as a published deployment's: it
+/// holds OpenCode's database or a key file, may be read-only, and stays as it is. OpenCode answers
+/// from a copy. `None`: nobody is signed in there.
+pub(crate) fn opencode_sign_ins_of_home(data_home: &Path) -> Result<Option<Vec<u8>>, DaemonError> {
+    let copy = tempfile::tempdir().map_err(|error| failed(error.to_string()))?;
+    let environment: BTreeMap<String, String> = [
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ]
+    .into_iter()
+    .map(|name| (name.into(), copy.path().join(name).display().to_string()))
+    .collect();
+    let source = data_home.join("opencode");
+    let target = copy.path().join("XDG_DATA_HOME/opencode");
+    let copied = std::fs::create_dir_all(&target).and_then(|()| {
+        for folder in environment.values() {
+            std::fs::create_dir_all(folder)?;
+        }
+        for entry in std::fs::read_dir(&source)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                std::fs::write(target.join(entry.file_name()), std::fs::read(entry.path())?)?;
+            }
+        }
+        Ok(())
+    });
+    match copied {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        copied => copied.map_err(|error| failed(error.to_string()))?,
+    }
+    refresh_opencode_sign_ins(&environment)?;
+    let contents = std::fs::read(target.join("credentials.json"))
+        .map_err(|error| failed(error.to_string()))?;
+    Ok((!names_no_sign_in(&contents)).then_some(contents))
 }
 
 #[cfg(all(test, unix))]

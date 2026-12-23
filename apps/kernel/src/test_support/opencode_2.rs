@@ -7,6 +7,10 @@ import json, os, sys
 folder = os.path.join(os.environ.get("XDG_DATA_HOME", "/nowhere"), "opencode")
 path = os.path.join(folder, "stand-in-database.json")
 def held():
+    first = os.path.join(folder, "auth.json")
+    if not os.path.exists(path) and os.path.exists(first):
+        keep([{"id": "cred_%s" % service, "integrationID": service, "label": "API key", "active": True,
+               "value": {"type": "key", "key": entry["key"]}} for service, entry in json.load(open(first)).items()])
     return json.load(open(path)) if os.path.exists(path) else []
 def keep(entries):
     os.makedirs(folder, exist_ok=True)

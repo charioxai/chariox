@@ -34,8 +34,8 @@ pub(crate) use discovery::{
 };
 pub(crate) use sign_ins::{
     add_opencode_key, hand_over_opencode_sign_ins, names_no_sign_in as opencode_names_no_sign_in,
-    opencode_sign_ins, refresh_opencode_sign_ins, refresh_used_opencode_sign_ins,
-    SIGN_INS_FILE as OPENCODE_SIGN_INS_FILE,
+    opencode_sign_ins, opencode_sign_ins_of_home, refresh_opencode_sign_ins,
+    refresh_used_opencode_sign_ins, SIGN_INS_FILE as OPENCODE_SIGN_INS_FILE,
 };
 
 const OPENCODE_ENV_OVERRIDE: &str = "CHARIOX_OPENCODE_BIN";

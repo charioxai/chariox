@@ -3251,6 +3251,26 @@ impl ProviderAccountProfileRegistry {
         Ok(project_usage_freshness(removed.public))
     }
 
+    /// Asks OpenCode for its newest sign-ins before an export reads the file. The program runs
+    /// outside the registry's lock.
+    fn refresh_sign_ins_for_export(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        profile_id: &str,
+    ) -> Result<(), DaemonError> {
+        if provider != "opencode" {
+            return Ok(());
+        }
+        let environment = {
+            let document = self.read_document()?;
+            resolve_stored_profile(&document, owner_user_id, provider, profile_id)?
+                .locator
+                .environment()
+        };
+        crate::provider::refresh_used_opencode_sign_ins(&environment)
+    }
+
     pub(crate) fn export_materialization(
         &self,
         owner_user_id: &str,
@@ -3258,6 +3278,7 @@ impl ProviderAccountProfileRegistry {
         profile_id: &str,
     ) -> Result<ProviderAccountMaterialization, DaemonError> {
         let provider = normalize_provider(provider)?;
+        self.refresh_sign_ins_for_export(owner_user_id, provider, profile_id)?;
         // One read of the registry: a second read_document() while this guard is held deadlocks
         // the kernel as soon as a writer queues between the two (std's RwLock prefers writers).
         let (profile, mut files, credential_source) = {
@@ -3325,7 +3346,7 @@ impl ProviderAccountProfileRegistry {
             return Ok(profile);
         }
         let locator = ProviderAccountLocator::home_relative(provider, source_home)?;
-        let files = materialization_files(&locator)?;
+        let mut files = materialization_files(&locator)?;
         let credential_path = if provider == "claude" {
             ".credentials.json"
         } else {
@@ -3333,6 +3354,16 @@ impl ProviderAccountProfileRegistry {
                 .and_then(|paths| paths.first().copied())
                 .ok_or_else(|| unsupported_provider(provider))?
         };
+        if provider == "opencode" && !materialization_has_file(&files, credential_path) {
+            use base64::Engine as _;
+            let data_home = source_home.join(".local/share");
+            if let Some(contents) = crate::provider::opencode_sign_ins_of_home(&data_home)? {
+                files.push(ProviderAccountMaterializationFile {
+                    relative_path: credential_path.to_string(),
+                    contents_base64: base64::engine::general_purpose::STANDARD.encode(contents),
+                });
+            }
+        }
         require_materialization_file(&files, credential_path, provider, profile_id)?;
         self.materialize_replica(
             owner_user_id,
@@ -3370,6 +3401,8 @@ impl ProviderAccountProfileRegistry {
     ) -> Result<ProviderAccountMaterialization, AccountMaterializationExportError> {
         let provider =
             normalize_provider(provider).map_err(AccountMaterializationExportError::Other)?;
+        self.refresh_sign_ins_for_export(owner_user_id, provider, profile_id)
+            .map_err(AccountMaterializationExportError::Other)?;
         let document = self
             .read_document()
             .map_err(AccountMaterializationExportError::Other)?;
@@ -5722,10 +5755,6 @@ fn collect_native_login_files_bounded_checked(
 ) -> Result<&'static [&'static str], AccountMaterializationExportError> {
     let paths = native_login_relative_paths(provider)
         .ok_or_else(|| AccountMaterializationExportError::Other(unsupported_provider(provider)))?;
-    if provider == "opencode" {
-        crate::provider::refresh_used_opencode_sign_ins(&locator.environment())
-            .map_err(AccountMaterializationExportError::Other)?;
-    }
     for relative_path in paths {
         let source = materialization_destination(locator, relative_path)
             .map_err(AccountMaterializationExportError::Other)?;

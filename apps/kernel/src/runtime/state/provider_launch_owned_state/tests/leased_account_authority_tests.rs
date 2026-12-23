@@ -450,7 +450,7 @@ async fn mp11_amfix_exact_profile_launch_matches_admission_and_home_alias() {
             relative_path: "data/opencode/credentials.json".into(),
             contents_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                b"{}",
+                b"[]",
             ),
         }],
         generated_at_ms: crate::session::unix_epoch_ms(),

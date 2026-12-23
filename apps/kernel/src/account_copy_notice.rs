@@ -58,6 +58,7 @@ impl ProviderAccountProfileRegistry {
                     || value.as_array().is_some_and(|sign_ins| {
                         sign_ins.iter().any(|sign_in| {
                             sign_in["integrationID"] == "openai"
+                                && sign_in["active"] != false
                                 && sign_in["value"]["type"] == "key"
                         })
                     })
