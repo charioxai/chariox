@@ -1,0 +1,50 @@
+{
+  "items": [
+    "MP-08",
+    "MP-10"
+  ],
+  "local_protocol": 1052,
+  "peer_protocol": 469,
+  "allocation": "Local 1052 (relay peer unchanged): additive `gutter` op of a mirror v2 document: the CSS px its own scrollbar takes, measured, and the axes whose bar the page hides",
+  "subscribe": {
+    "KernelBrowser": {
+      "command": {
+        "op": "mirror_subscribe",
+        "tab_id": "t",
+        "generation": 1,
+        "device_scale_factor": 1,
+        "wire": 2
+      }
+    }
+  },
+  "scrollbar_takes_room": {
+    "wire": 2,
+    "sequence": 2,
+    "ops": [
+      {
+        "op": "gutter",
+        "id": "n1",
+        "width": 15,
+        "hidden": [
+          false,
+          false
+        ]
+      }
+    ]
+  },
+  "page_hides_its_scrollbar": {
+    "wire": 2,
+    "sequence": 3,
+    "ops": [
+      {
+        "op": "gutter",
+        "id": "n1",
+        "width": 0,
+        "hidden": [
+          true,
+          true
+        ]
+      }
+    ]
+  }
+}

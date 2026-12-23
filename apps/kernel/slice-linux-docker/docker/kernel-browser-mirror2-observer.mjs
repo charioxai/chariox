@@ -618,7 +618,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const urlKeys = new Map(), usedKeys = new Set(), cssKeys = new Set(); let snapshotted = false;
     let selectedDoc = null; // the document whose selection changed last
     const tileDeferredSince = new Map();
-    let tileTimer = 0, focusCheckTimer = 0, clickFocusTimer = 0, scrollCheckTimer = 0, lastFocusedNode = null, lastFocusVisible = false, lastSelection = null, cachedScroll = [scrollX, scrollY];
+    let tileTimer = 0, focusCheckTimer = 0, clickFocusTimer = 0, scrollCheckTimer = 0, gutterTimer = 0, guttersDue = false, lastFocusedNode = null, lastFocusVisible = false, lastSelection = null, cachedScroll = [scrollX, scrollY];
     let newResources = [], pendingSheets = [], adoptedDirty = false, lastFormCheck = 0, formCursor = 0, lastStateCheck = 0, stateCursor = 0, lastHostCheck = 0, hostIterator = null, lastClosedCheck = 0, observerBornAt = performance.now(), pressedAt = -Infinity, clickedAt = -Infinity;
     // Decision G (Row 1319): a pointer press holds focus/selection briefly (12 ms) while the button is down,
     // and a completed click holds a focus-only packet for one frame + timer margin (50 ms max) so an overlay
@@ -996,7 +996,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
+    const dispose = () => { continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -1081,7 +1081,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const forget = id => {
       const node = nodes.get(id);
       for (const child of kids.get(id) ?? []) forget(child);
-      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); intrinsicOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); scrolledIds.delete(id); stateNodes.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); reportedRequirements.delete(id); pendingAbsentRoots.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
+      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); intrinsicOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); scrolledIds.delete(id); stateNodes.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); gutters.delete(id); reportedRequirements.delete(id); pendingAbsentRoots.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
       if (node) ids.delete(node);
     };
     // Mirrored form controls: property writes (value, checked, selectedIndex) make no mutation record.
@@ -2134,6 +2134,45 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // The viewer keeps such a Tab warm. A video or audio is an opaque tile, so only those are looked at.
     let reportedPlaying = false;
     const mediaPlaying = () => { for (const id of opaque) { const node = nodes.get(id); if (node?.isConnected && node.namespaceURI === HTML && (node.localName === 'video' || node.localName === 'audio') && !node.paused && !node.ended && node.readyState > 2) return true; } return false; };
+    // The room the page's own scrollbar takes beside each document, measured, and the axes whose bar the page itself hides. The
+    // viewer gives its copy exactly this room; a document that was never named has neither.
+    const gutters = new Map(), NO_GUTTER = JSON.stringify([0, [false, false]]);
+    const gutterOf = root => {
+      const view = root.defaultView, html = root.documentElement;
+      if (!view || !html) return [0, [false, false]];
+      const style = view.getComputedStyle(html), viewport = root.compatMode === 'BackCompat' ? root.body : html;
+      const room = viewport ? view.innerWidth - viewport.clientWidth : 0; // 1 px is the rounding of a fractional page size
+      const width = room > 1 ? room / (style.scrollbarGutter.includes('both-edges') ? 2 : 1) : 0;
+      if (style.scrollbarWidth === 'none') return [width, [true, true]];
+      // Chrome takes the viewport's ::-webkit-scrollbar skin from the body before the root, and ignores it on an element whose
+      // scrollbar-width or scrollbar-color is not auto.
+      const skinOf = element => {
+        if (!element) return null;
+        const own = view.getComputedStyle(element);
+        if (own.display === 'none' || own.display === 'contents' || own.scrollbarWidth !== 'auto' || own.scrollbarColor !== 'auto') return null;
+        const skin = view.getComputedStyle(element, '::-webkit-scrollbar');
+        return skin.display !== 'inline' || skin.width !== 'auto' || skin.height !== 'auto' ? skin : null;
+      };
+      const skin = style.scrollbarColor === 'auto' ? skinOf(root.body) ?? skinOf(html) : null;
+      return [width, skin ? [skin.display === 'none' || skin.height === '0px', skin.display === 'none' || skin.width === '0px'] : [false, false]];
+    };
+    const gutterOps = ops => {
+      guttersDue = false;
+      for (const [id, root] of roots) {
+        if (root.nodeType !== 9) continue;
+        const [width, hidden] = gutterOf(root), signature = JSON.stringify([width, hidden]);
+        if (signature !== (gutters.get(id) ?? NO_GUTTER)) { gutters.set(id, signature); ops.push({ op: 'gutter', id, width, hidden }); }
+      }
+      return ops;
+    };
+    // An urgent echo leaves without a layout read: the task after it looks whether its change moved a scrollbar.
+    const watchGutters = () => {
+      gutterTimer ||= setTimeout(() => {
+        gutterTimer = 0;
+        guttersDue = [...roots].some(([id, root]) => root.nodeType === 9 && JSON.stringify(gutterOf(root)) !== (gutters.get(id) ?? NO_GUTTER));
+        if (guttersDue) wake();
+      }, 0);
+    };
     const reportedRequirements = new Map(), absentKeys = new Map(), absentOf = new Map(), installedFamilies = new Map(), pendingAbsentRoots = new Set();
     const updateAbsentRoot = (id, root, key) => {
       absentKeys.set(id, key);
@@ -2190,13 +2229,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const snapshot = (known = [], options = {}) => {
       retained = new Set(known); viewportFirst = options.viewport_first === true; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
       observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
-      clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
+      clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // The producer fences the old epoch before calling snapshot. Reclaim the
       // local id range without walking the previous (possibly huge) document.
       ids = new WeakMap(); clocks = new WeakMap(); serial = 0;
-      reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); nodes.clear(); kids.clear(); parentOf.clear(); kindOf.clear(); resOf.clear(); densityOf.clear(); intrinsicOf.clear(); cssKeys.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); scrolledIds.clear(); stateNodes.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
+      gutters.clear(); reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); nodes.clear(); kids.clear(); parentOf.clear(); kindOf.clear(); resOf.clear(); densityOf.clear(); intrinsicOf.clear(); cssKeys.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); scrolledIds.clear(); stateNodes.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
       pendingSheets = []; fullSheets.clear(); hostIterator = null; budget = { nodes: 0, bytes: 0 };
       if (collectWaapi(true).running) armWaapiTimer();
       newResources = [...urlKeys.values()].map(({ key, kind, url }) => ({ key, url, kind }));
@@ -2209,7 +2248,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // by time after 256 visits, with the same byte/document bounds.
       const root = idOf(document), out = withAdoptedPass(() => chunk(1024, 1024));
       adoptedDirty = false;
-      return packRepeatedSheets({ root, nodes: out, ops: fontOps([], true, false), ...take(), ...header(), document_mode: documentMode() });
+      return packRepeatedSheets({ root, nodes: out, ops: gutterOps(fontOps([], true, false)), ...take(), ...header(), document_mode: documentMode() });
     };
     const svgImageKey = node => { const href = node.getAttribute('href') ?? node.getAttribute('xlink:href'); return href && !href.startsWith('#') ? resource(href, node.baseURI, 'image') : null; };
     // Protocol 501: `<use href="sprite.svg#icon">` names a symbol in another document (no fragment: nothing).
@@ -2497,6 +2536,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }, 0);
       }
       const finalOps = fontOps(ops);
+      if (!urgent || scrolled || guttersDue) gutterOps(finalOps); else if (styleDirtied) watchGutters();
       if (finalOps.length > 0) { clickedAt = -Infinity; clearTimeout(clickFocusTimer); clickFocusTimer = 0; }
       return packRepeatedSheets({ ops: finalOps, changed: rebound, ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: finalOps.length > 0 ? 0 : clickHoldMs(), loaded: loadedCount() });
       });
@@ -3647,7 +3687,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       wake(); return true;
     };
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = (holdBulk = false) => fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuation !== null) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuation !== null) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. A change flagged

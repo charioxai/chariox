@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { feedsGutter, feedsGutterSheets, nativeScrollbarStyle, nodeFeedsGutter, ownsSheet, recordFeedsGutter, RelationalGutter, syncNativeScrollbarGutter } from './browser-mirror2-scrollbar.js'
+import { applyScrollbarRoom, nativeScrollbarStyle, NO_GUTTER, type Mirror2Gutter } from './browser-mirror2-scrollbar.js'
 import { forwardsDrag, pageDragPoint, pointerFocusTarget, type MirrorPageDrag } from './browser-mirror2-drag.js'
 import { mirror2AbsentFont, Mirror2FontStyle, patchMirror2FontSheet, mirror2RenderedFontReady, mirror2DocumentFontsReady, mirror2FontsHold, mirror2FontsWithin, mirror2HandoverOverdue } from './browser-mirror2-fonts.js'
 import { Mirror2SheetCache } from './browser-mirror2-sheets.js'
@@ -289,13 +289,8 @@ export class BrowserMirror2Renderer {
   private clearTiles = new Set<string>()
   private selects: Array<[Element, Mirror2Form]> = []
   private states: Element[] = [] // UA state to apply once this packet's DOM is attached
-  // The root's scrollbar gutter is read again only after a change that can alter it (Y5: reading it on every packet restyled
-  // and relaid out the whole copy, many times a second, while a page's scroll animations ran).
-  private gutterStale = true
-  private gutterSheetsStale = true
-  private gutterRelational: RelationalGutter[] = [] // per document, :has() rules that can change its gutter
-  private elementsChanged = false // this packet changed elements, form or UA state (a :has() rule may match differently)
-  private gutterViewport = '' // the page size (CSS px) the gutter was read at: a resize can switch the page's media rules
+  private gutters = new Map<string, Mirror2Gutter>() // per document, the scrollbar room the kernel measured
+  private guttersStale = false // a room was reported, or a document that has one was written again
   private targeted = new WeakMap<Document, Element>() // per document, the element its fragment names (`:target`)
   private frameDocuments = new Set<string>() // frame document records (protocol 503: each has its own fragment)
   private clocksUnread = 0; private clocksAt = 0 // animation clocks received and not yet applied, and when they came
@@ -1463,26 +1458,14 @@ export class BrowserMirror2Renderer {
   }
   // The kernel's focus in the viewer: the viewer page's own control outside the mirror keeps its focus.
   private syncGutters(): void {
-    const sheetsChanged = this.gutterSheetsStale
-    this.gutterStale = false
-    this.gutterSheetsStale = false
-    this.gutterRelational = []
-    for (const d of [this.doc, ...[...this.frameDocuments].map(id => this.dom.get(id) as Document | undefined)]) { if (d?.nodeType !== 9) continue; const relational = syncNativeScrollbarGutter(d, sheetsChanged, d === this.doc ? this.frame : undefined); if (relational) this.gutterRelational.push(relational) }
-  }
-  private focusMovedLocally(): void {
-    if (this.disposed || this.gutterStale || !this.gutterRelational.some(relational => relational.changed())) return
-    if (this.navigation.holding) this.gutterStale = true; else this.syncGutters()
+    this.guttersStale = false
+    for (const doc of [this.doc, ...[...this.frameDocuments].map(id => this.dom.get(id) as Document | undefined)]) {
+      if (doc?.nodeType === 9) applyScrollbarRoom(doc, this.gutters.get(this.ids.get(doc) ?? '') ?? NO_GUTTER, doc === this.doc ? this.frame : undefined)
+    }
   }
   private takeFocus(id: string | null): void {
     if (!this.interactive) return
-    const was = this.active(), wasRing = was?.matches(':focus-visible') === true
     this.focusElement(id)
-    // A root `:has(:focus)` rule follows focus, which no element op carries: once focus is applied its gutter rules are asked
-    // again (a navigation still preparing its copy settles the gutter with its own next packet).
-    const now = this.active()
-    if ((now !== was || (now?.matches(':focus-visible') === true) !== wasRing) && !this.gutterStale && this.gutterRelational.some(relational => relational.changed())) {
-      if (this.navigation.holding) this.gutterStale = true; else this.syncGutters()
-    }
   }
   private focusElement(id: string | null): void {
     const outside = this.frame.ownerDocument.activeElement, elsewhere = !!outside && outside !== this.frame && outside !== this.frame.ownerDocument.body
@@ -2426,9 +2409,6 @@ export class BrowserMirror2Renderer {
     })
     on('input', this.pickedInput)
     on('change', this.committed)
-    // A root `:has(:focus)` rule follows a focus the person's click took in the copy before the kernel confirms it (the confirming
-    // packet then changes nothing): the recorded gutter rules are asked again after each local focus change.
-    on('focusin', () => this.focusMovedLocally()); on('focusout', () => queueMicrotask(() => this.focusMovedLocally()))
     on('mousedown', event => {
       this.clearSelectAllContextMenuSuppression()
       const button = (event as MouseEvent).button
@@ -3086,7 +3066,6 @@ export class BrowserMirror2Renderer {
     if (next === previous && next?.hasAttribute('chariox-target') !== false) return
     previous?.removeAttribute('chariox-target'); next?.setAttribute('chariox-target', '')
     if (next) this.targeted.set(doc, next); else this.targeted.delete(doc)
-    this.elementsChanged = true // `html:has(:target)` follows it (c#768 review)
   }
   private targets(fragment: string | null): void {
     if (this.doc) this.target(this.doc, fragment)
@@ -3331,6 +3310,7 @@ export class BrowserMirror2Renderer {
     this.dom.delete(id); this.records.delete(id); this.styled.delete(id); this.styled.delete(`${id}#style`); this.styled.delete(`${id}#adopted`); this.kept.delete(id)
     this.frameDocuments.delete(id); this.shadowRoots?.delete(id)
     if (this.fontRequirements.delete(id)) this.fontRequirementsVersion++
+    this.gutters.delete(id)
     const tile = this.tileUrls.get(id); if (tile) { URL.revokeObjectURL(tile); this.tileUrls.delete(id) }; this.tileBoxes.delete(id); this.clearTiles.delete(id); this.tileTurns.delete(id); this.tileUnder.delete(id)
     if (node) this.ids.delete(node)
   }
@@ -3357,7 +3337,7 @@ export class BrowserMirror2Renderer {
       if (html) { if (nested.documentElement) nested.documentElement.replaceWith(html); else nested.appendChild(html); this.csp(nested) }
       if (documentRecord.adopted?.length) this.setStyled(documentRecord.id, { kind: 'adopted', raw: documentRecord.adopted as string[], node: nested, keys: [] })
       else { this.shadows.delete(nested); this.shadowKeys.delete(nested); nested.adoptedStyleSheets = [] } // a replaced document's sheets do not style the new one
-      this.bind(nested); this.gutterStale = true; this.gutterSheetsStale = true
+      this.bind(nested); this.guttersStale = true
     }
   }
   private subtree(records: Mirror2Record[], rootId: string): Mirror2Record[] {
@@ -3374,7 +3354,7 @@ export class BrowserMirror2Renderer {
     let scrollbars = Array.from(head.children).find((el): el is HTMLStyleElement => !this.ids.has(el) && el.matches('style[data-chariox-native-scrollbar]'))
     if (!scrollbars) {
       scrollbars = doc.createElement('style'); scrollbars.setAttribute('data-chariox-native-scrollbar', ''); scrollbars.textContent = nativeScrollbarStyle(); meta.after(scrollbars)
-      this.gutterStale = true; this.gutterSheetsStale = true
+      this.guttersStale = true
     }
   }
   private sheets = new Map<string, string>()
@@ -3616,9 +3596,7 @@ export class BrowserMirror2Renderer {
       // A new document retires every video. Ordinary mutations keep them: the kernel re-measures each lease and
       // retires it when its region's identity or geometry changed, and a dropped tile closes its own slot.
       if (packet.reset) this.regionSlots?.retire()
-      const viewport = `${packet.css_width}x${packet.css_height}`
-      if (viewport !== this.gutterViewport) { this.gutterViewport = viewport; this.gutterStale = true }
-      if (packet.reset) { this.resetSerial++; this.gutterStale = true; this.gutterSheetsStale = true; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
+      if (packet.reset) { this.resetSerial++; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
       mark('apply_build')
       const hasDomLayoutOps = !packet.reset && (packet.ops ?? []).some(op => op.op === 'children' || op.op === 'attr' || op.op === 'css' || op.op === 'adopted' || op.op === 'size' || op.op === 'text')
       const hasLayoutOps = hasDomLayoutOps || (!packet.reset && complete.length > 0)
@@ -3629,7 +3607,6 @@ export class BrowserMirror2Renderer {
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       if (!packet.reset && complete.length > 0) {
-        // A resolved resource URL in a sheet cannot change its scrollbar-gutter rules: the gutter stays as read.
         const completeKeys = new Set(complete.map(resource => resource.key))
         for (const entry of this.styled.values()) {
           if (!entry.keys.some(key => completeKeys.has(key))) continue
@@ -3667,10 +3644,8 @@ export class BrowserMirror2Renderer {
         const target: Node = doc ?? element
         if (packet.reset || !this.targetScrollPending(target)) this.deferred.set(element, [x, y])
       }
-      // The gutter changes the root's width, so it is settled before scroll positions apply; hidden preparation skips the style read.
-      if (!this.gutterStale && this.elementsChanged && this.gutterRelational.some(relational => relational.changed())) this.gutterStale = true
-      this.elementsChanged = false
-      if (this.gutterStale && (!this.navigation.holding || packet.snapshot_complete === true || packet.snapshot_viewport_complete === true)) this.syncGutters()
+      // The room changes the root's width, so it is settled before scroll positions apply. Its colour follows the page's own.
+      if (this.guttersStale || packet.ops?.length && [...this.gutters.values()].some(gutter => gutter.width > 0)) this.syncGutters()
       // hidden native preparation keeps the latest
       // scroller positions, without laying out the growing tree per packet.
       const prevKernelRoot = this.lastKernelRootScroll
@@ -3793,7 +3768,7 @@ export class BrowserMirror2Renderer {
     for (const url of this.tileUrls.values()) URL.revokeObjectURL(url)
     this.tileTurns.clear(); this.tileUnder.clear()
     this.tileUrls.clear(); this.tileBoxes.clear(); this.clearTiles.clear(); this.dom.clear(); this.records.clear(); this.styled.clear(); this.kept.clear(); this.frameDocuments.clear(); this.shadowRoots.clear(); this.ids = new WeakMap(); this.counts = { tile: 0, mask: 0 }; this.clocksUnread = 0; this.currentProtected = false
-    this.fontRequirements.clear(); this.fontRequirementsVersion++
+    this.fontRequirements.clear(); this.fontRequirementsVersion++; this.gutters.clear(); this.guttersStale = true
     const records = packet.nodes ?? [], frames: Array<{ frame: HTMLIFrameElement; id: string }> = []
     const root = records[0]!
     const main = this.subtree(records, root.id)
@@ -3821,23 +3796,19 @@ export class BrowserMirror2Renderer {
   private op(op: Mirror2Op, scrolls: Array<[Element, number, number]>): void {
     const node = this.dom.get(op.id)
     if (!node) return // removed earlier in this packet
-    if (feedsGutter(op, node)) { this.gutterStale = true; if (feedsGutterSheets(op, node)) this.gutterSheetsStale = true }
-    if (op.op === 'attr' || op.op === 'children' || op.op === 'text' || op.op === 'form' || op.op === 'state') this.elementsChanged = true
     switch (op.op) {
+      case 'gutter': this.gutters.set(op.id, { width: op.width, hidden: op.hidden }); this.guttersStale = true; break
       case 'fonts': this.fontRequirements.set(op.id, op.required); this.fontRequirementsVersion++; this.fontsAt = performance.now(); this.shadowFonts(node as Document, op.absent ?? []); break
       case 'children': {
         const frames: Array<{ frame: HTMLIFrameElement; id: string }> = []
         // A frame's child is its document: rebuild the frame's own document.
         if (this.records.get(op.id)?.kind === 'frame') {
-          this.gutterStale = true; this.gutterSheetsStale = true
           const nested = (node as HTMLIFrameElement).contentDocument
           if (nested) this.forgetTree(nested)
           this.hydrateFrames([{ frame: node as HTMLIFrameElement, id: op.id }], op.nodes, scrolls)
           break
         }
         const doc = node.nodeType === 9 ? node as Document : node.ownerDocument!
-        const wasBodyEmpty = node === doc.body && node.childNodes.length === 0
-        let sheetsTouched = node.nodeType === 9 || node === doc.documentElement || node.nodeType === 1 && ownsSheet(node as Element) || op.nodes.some(recordFeedsGutter)
         const fresh = this.build(op.nodes, doc, frames, scrolls)
         const container: Node = node
         const desired: Node[] = [], shadowIds: string[] = []
@@ -3854,7 +3825,6 @@ export class BrowserMirror2Renderer {
             ?? (ancestor.nodeType === 11 ? (ancestor as ShadowRoot).host ?? null
               : ancestor.nodeType === 9 ? (ancestor as Document).defaultView?.frameElement ?? null : null)
           if (ancestor === container && child.parentNode !== container) {
-            sheetsTouched ||= nodeFeedsGutter(child)
             container.appendChild(child)
           }
           const record = this.records.get(this.ids.get(child) ?? ''); if (record) record.parent = op.id
@@ -3867,12 +3837,10 @@ export class BrowserMirror2Renderer {
         for (const child of Array.from(container.childNodes)) {
           if (keep.has(child) || isRegionOverlay(child) || isTileInk(child)) continue
           if (!this.ids.has(child) && child.nodeType === 1 && (child as Element).matches?.('meta[http-equiv], style[data-chariox-native-scrollbar]')) { headPrefix.push(child); continue }
-          sheetsTouched ||= nodeFeedsGutter(child)
           this.forgetTree(child); container.removeChild(child)
         }
         const ordered = headPrefix.length ? [...headPrefix, ...desired] : desired
         for (let i = 0; i < ordered.length; i++) if (container.childNodes[i] !== ordered[i]) {
-          if (i >= headPrefix.length) sheetsTouched ||= nodeFeedsGutter(ordered[i]!)
           container.insertBefore(ordered[i]!, container.childNodes[i] ?? null)
         }
         for (const id of shadowIds) { const record = this.records.get(id)!; const fragment = fresh.get(id); if (fragment && node.nodeType === 1) this.attachShadow(node as Element, record, fragment as DocumentFragment) }
@@ -3885,8 +3853,6 @@ export class BrowserMirror2Renderer {
         const select = node.nodeType === 1 ? (node as Element).closest('select') : null, selected = select && this.records.get(this.ids.get(select) ?? '')?.form
         if (selected) this.form(select!, selected)
         this.hydrateFrames(frames, op.nodes, scrolls)
-        if (sheetsTouched) { this.gutterStale = true; this.gutterSheetsStale = true }
-        else if (node === doc.body && wasBodyEmpty !== (node.childNodes.length === 0)) this.gutterStale = true
         break
       }
       case 'attr': {

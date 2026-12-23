@@ -7194,6 +7194,15 @@ without the capability, or with deferred boxes open, still re-snapshots as befor
 so the web asks only kernels at 1015 or later. `browser-mirror2-layout-delta-1015.json` pins the shape (Rust hash test
 `browser_mirror2_layout_delta_1015_shape_is_pinned`).
 
+### Row 1449: the room of a page's scrollbar (local 1052)
+
+Local 1052 (relay peer unchanged) adds the mirror v2 op `{op:"gutter", id, width, hidden:[x, y]}` for a document. `width` is the
+measured room in CSS px that the page's own scrollbar takes beside the document; `hidden` names the axes whose scrollbar the page
+hides itself. The viewer lays its copy out beside exactly that room instead of working it out from the page's style rules, so text
+wraps where the page's does. It arrives with the snapshot and again when it changes; a document that was never named has no room
+and hides nothing. `browser-mirror2-scrollbar-room-1052.json` pins the shape (Rust hash test
+`browser_mirror2_scrollbar_room_1052_shape_is_pinned`).
+
 ### MP-08 / MP-10 / MP-11: visible-page video follows a resize (local 1015)
 
 Local 1015 (relay peer unchanged) adds the opt-in `display_subscribe` field `resize_rebind:true` for a default visible-page
