@@ -162,7 +162,7 @@ test("Store window browses, searches, inspects Details with no Uninstall button,
   assert.ok(storeRequests.some(r => (r as { action?: string }).action === "install"), "Store install request sent")
   const error = "[data-store-detail='com.chariox.todo'] [data-store-action-error]"
   for (let i = 0; i < 50 && !shell.doc.querySelector(error); i++) await settle()
-  assert.equal(shell.doc.querySelector(error)?.textContent, "The App runtime on this machine isn't installed correctly. Reinstall Chariox.")
+  assert.equal(shell.doc.querySelector(error)?.textContent, "This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then try again.")
   assert.equal(shell.doc.querySelectorAll("[data-store-action-error]").length, 1)
 })
 

@@ -109,6 +109,9 @@ impl KernelRuntimeState {
         Ok(crate::local::LocalDaemonResponse::AppInstallationsListed {
             installations,
             next_cursor,
+            builtin_apps_missing: (caller == room.owner_user_id())
+                .then(|| self.app_control().builtin_apps_missing(caller))
+                .flatten(),
         })
     }
 

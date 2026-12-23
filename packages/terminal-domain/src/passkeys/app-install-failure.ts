@@ -6,6 +6,7 @@ export function appInstallFailureReason(code: string | null): string {
   if (code?.startsWith("app_update_migration_failed_")) code = "app_update_migration_failed"
   switch (code) {
     case "app_install_node_runtime_unavailable":
+      return "This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then try again."
     case "app_wasm_runtime":
       return "The App runtime on this machine isn't installed correctly. Reinstall Chariox."
     case "app_wasm_containment":

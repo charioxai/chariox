@@ -291,6 +291,7 @@ async fn app_relay_replays_reauthorize_the_owner_and_read_current_installations(
     let empty = LocalDaemonResponse::AppInstallationsListed {
         installations: vec![],
         next_cursor: None,
+        builtin_apps_missing: None,
     };
     assert_eq!(
         dispatch(&router, &cache, Some("alice"), list.clone(), "list").await,

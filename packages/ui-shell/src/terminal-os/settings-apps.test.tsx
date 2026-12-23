@@ -8,7 +8,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { createDataStore, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
-import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
+import { appInstallationsResource, builtinAppsMissingResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import { DataProvider } from "./data/data-context.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { AppsSettings } from "./settings-apps.js"
@@ -96,7 +96,7 @@ test("row 1163: reopening Settings > Apps renders remembered installations on th
       </DataProvider>,
     )
   })
-  assert.equal(watchCalls, 1, "mounted Settings > Apps retains the kernel resource feed subscription")
+  assert.equal(watchCalls, 2, "mounted Settings > Apps retains the kernel resource feed subscription")
   assert.equal(container.querySelectorAll("[data-settings-installed-app]").length, 2)
 
   await act(async () => {
@@ -149,4 +149,40 @@ test("row 1769: the Browser row says Stopped, with the line to start it, only wh
   assert.deepEqual(await show(), ["Stopped", true])
   running = true
   assert.deepEqual(await show(), ["Running", false])
+})
+
+test("row 1867: the Apps page says which built-in Apps the machine could not add, why, and what to do", async t => {
+  const kernelId = "k-1867" as KernelId
+  const kernel = { id: kernelId, name: "studio", shared: false, connectivity: { state: "connected", protocol: 1064 }, availability: { listed: true, machineUp: true }, roomList: { state: "ready" }, projects: [] } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  const notice = "Calendar and Mail could not be added: this machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then restart Chariox."
+  // Both views read the one answer the machine gives.
+  let answer: Record<string, unknown> = { installations: [], builtin_apps_missing: notice }
+  const navigator = {
+    watchKernelResource: (id: KernelId, resource: typeof builtinAppsMissingResource) => {
+      const value = resource.sanitize(answer)
+      if (value !== undefined) store.put(resource, id, undefined, value)
+      return () => {}
+    },
+    requestKernel: async () => { throw Error("unknown variant") },
+  } as unknown as Navigator
+  const show = async () => {
+    const host = document.createElement("div")
+    document.body.append(host)
+    const root = createRoot(host)
+    await act(async () => root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={undefined} navigator={navigator} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    ))
+    const text = host.querySelector("[data-settings-installed-apps] [data-builtin-apps-missing]")?.textContent ?? null
+    await act(async () => root.unmount())
+    host.remove()
+    return text
+  }
+  assert.equal(await show(), notice)
+  answer = { installations: [], builtin_apps_missing: null }
+  assert.equal(await show(), null, "nothing is said once the Apps are there")
 })

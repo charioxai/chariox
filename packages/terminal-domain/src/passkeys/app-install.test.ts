@@ -149,9 +149,8 @@ test("the operation's outcome: running until it commits, is cancelled, or fails 
 })
 
 test("a rejected runtime names the repair and never suggests repeating the same install", () => {
-  for (const code of ["app_install_node_runtime_unavailable", "app_wasm_runtime"]) {
-    assert.equal(appInstallFailureReason(code), "The App runtime on this machine isn't installed correctly. Reinstall Chariox.")
-  }
+  assert.equal(appInstallFailureReason("app_wasm_runtime"), "The App runtime on this machine isn't installed correctly. Reinstall Chariox.")
+  assert.equal(appInstallFailureReason("app_install_node_runtime_unavailable"), "This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then try again.")
 })
 
 test("install refusals give a specific next step without exposing codes", () => {

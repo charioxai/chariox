@@ -120,7 +120,7 @@ pub enum LocalDaemonResponse {
     AppPublisherEnrollmentStatus { operation: AppPublisherEnrollmentSummary, },
     AppInstallOperationStatus { operation: AppInstallOperationSummary, },
     AppPackageUploadStatus { upload: AppPackageUploadSummary, },
-    AppInstallationsListed { installations: Vec<AppInstallationSummary>, next_cursor: Option<String>, },
+    AppInstallationsListed { installations: Vec<AppInstallationSummary>, next_cursor: Option<String>, /** Protocol 1064: which built-in Apps this machine could not add, why, and what to do; one sentence for the person and for agents. */ #[serde(default, skip_serializing_if = "Option::is_none")] builtin_apps_missing: Option<String>, },
     AppInstallation { installation: AppInstallationSummary, },
     AppInstallationJournal { installation_id: String, updates: Vec<AppUpdateSummary>, },
     AppDataSnapshotRestored { installation_id: String, generation: String, snapshot_id: String, },

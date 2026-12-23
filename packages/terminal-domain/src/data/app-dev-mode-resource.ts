@@ -134,6 +134,14 @@ export const appInstallationsResource = defineResource<readonly AppInstallationR
   merge: mergeById(item => item.installationId),
 })
 
+/** The machine's own sentence about built-in Apps it could not add (which, why, what to do); empty when none is missing. It comes with the same answer as the installations. */
+export const builtinAppsMissingResource = defineResource<string, undefined>({
+  name: "kernel.builtin_apps_missing", scope: "kernel", params: noParams, cache: "memory", maxBytes: 4 * 1024, schema: 1, revision: "kernel-feed", feed: "app_installations",
+  owners: ["settings"],
+  sanitize: value => typeof value === "string" ? value : isRecord(value) ? text(value.builtin_apps_missing) ?? "" : undefined,
+  merge: mergeValue,
+})
+
 export interface AppDevToolDeclaration {
   readonly name: string
   readonly description?: string

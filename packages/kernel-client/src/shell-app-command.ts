@@ -169,10 +169,11 @@ export async function executeAppCommand(
     return { ok: true, message: `Uninstalled ${data.installation.installation_id}. ${kept}`, data }
   }
   if (action === "list") {
-    const page = expect<{ installations: AppInstallationSummary[]; next_cursor: string | null }>(response, "AppInstallationsListed")
+    const page = expect<{ installations: AppInstallationSummary[]; next_cursor: string | null; builtin_apps_missing?: string }>(response, "AppInstallationsListed")
     const installations = Array.isArray(page.installations) ? page.installations : []
     const lines = installations.map(formatInstallation)
     if (page.next_cursor) lines.push(`Next page: app list --after ${JSON.stringify(page.next_cursor)}`)
+    if (page.builtin_apps_missing) lines.push(page.builtin_apps_missing)
     return { ok: true, message: lines.join("\n") || "No App installations.", data: page }
   }
   if (action === "status") {

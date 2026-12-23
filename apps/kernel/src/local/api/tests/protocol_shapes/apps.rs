@@ -35,6 +35,7 @@ fn app_installation_protocol_shapes_are_versioned_and_preserve_generations() {
         LocalDaemonResponse::AppInstallationsListed {
             installations: vec![],
             next_cursor: None,
+            builtin_apps_missing: None,
         },
         LocalDaemonResponse::AppInstallation {
             installation: AppInstallationSummary {

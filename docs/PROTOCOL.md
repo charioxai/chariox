@@ -3938,6 +3938,9 @@ Workflow trigger and deployment direction:
   `cancel`. An action the person turned off answers `TURNED_OFF`. `GrantAppStanding`, `RevokeAppStanding`,
   `ListAppStanding`, `standing_permissions`, `AppViewAction.effect` and the camera's `policy` with `set_policy` are gone:
   the camera's commands follow the switches of the Camera App.
+- protocol 1064: `ListAppInstallations` answers the owner with `builtin_apps_missing`, one sentence that names the built-in
+  Apps this start could not add, why, and what to do (for example no usable Node.js). Clients and agents show it as it is;
+  it is absent when none is missing, and a later start replaces it.
 - protocol 1011 / relay peer 448: `app_confirmation.preview` (`[{label, value}]`, 1 to 12 rows of plain text) carries the
   rows a backend-served App answered.
 - protocol 1012: sign in to a provider from a Vault entry. `SendProviderLoginVaultEntry {login_id, credential_id}`

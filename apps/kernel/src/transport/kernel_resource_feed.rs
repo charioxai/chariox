@@ -837,6 +837,7 @@ impl Feed {
         session_id: Option<String>,
     ) -> Result<Value, DaemonError> {
         let mut installations = Vec::new();
+        let mut builtin_apps_missing = Value::Null;
         let mut after = None;
         loop {
             let page = self
@@ -860,12 +861,18 @@ impl Feed {
             if let Some(Value::Array(rows)) = page.get_mut("installations").map(Value::take) {
                 installations.extend(rows);
             }
+            if let Some(notice) = page.get_mut("builtin_apps_missing") {
+                builtin_apps_missing = notice.take();
+            }
             match page.get("next_cursor").and_then(Value::as_str) {
                 Some(cursor) => after = Some(cursor.to_owned()),
                 None => break,
             }
         }
-        Ok(serde_json::json!({ "installations": installations }))
+        Ok(serde_json::json!({
+            "installations": installations,
+            "builtin_apps_missing": builtin_apps_missing
+        }))
     }
 
     /// The first snapshot supplies history. Later reads can include several lines from one wake.

@@ -5,7 +5,7 @@
 import { memo, useEffect, useRef, useState } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { appDisplayName, isSystemAppId, kernelSupportsBrowserH264, kernelSupportsBrowserRestart, kernelSupportsBrowserSignedInSites, type AppInstallationRecord, type KernelBrowserH264, type KernelId, type Navigator, type OutlineKernel, type RoomApp } from "@chariox/terminal-domain"
-import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
+import { appInstallationsResource, builtinAppsMissingResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { AppAgentRulesPopup, agentGroupsSummary } from "./app-agent-rules-popup.js"
 import { useAppAgentPermissions } from "./data/use-app-agent-permissions.js"
@@ -131,10 +131,15 @@ const KernelInstalledApps = memo(function KernelInstalledApps({ kernel, navigato
 }) {
   // Read remembered installations synchronously so reopening Settings > Apps renders them on the first frame.
   const installations = useResource(appInstallationsResource, kernel.id, undefined)
+  const missing = useResource(builtinAppsMissingResource, kernel.id, undefined)
 
   useEffect(() => {
     if (!navigator) return
-    return navigator.watchKernelResource(kernel.id, appInstallationsResource, undefined, {}, () => {})
+    const stops = [
+      navigator.watchKernelResource(kernel.id, appInstallationsResource, undefined, {}, () => {}),
+      navigator.watchKernelResource(kernel.id, builtinAppsMissingResource, undefined, {}, () => {}),
+    ]
+    return () => { for (const stop of stops) stop() }
   }, [navigator, kernel.id])
 
   if (installations.state !== "data") return null
@@ -145,6 +150,7 @@ const KernelInstalledApps = memo(function KernelInstalledApps({ kernel, navigato
       {visible.map(app => (
         <InstalledAppRow key={`${kernel.id}:${app.installationId}`} kernel={kernel} app={app} navigator={navigator} openApp={openApp} onUninstallApp={onUninstallApp} />
       ))}
+      {missing.state === "data" && missing.data ? <p className="settings-accounts-note" data-builtin-apps-missing>{missing.data}</p> : null}
     </>
   )
 })
