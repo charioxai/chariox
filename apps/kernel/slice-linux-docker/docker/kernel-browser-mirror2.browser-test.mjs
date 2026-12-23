@@ -7638,6 +7638,15 @@ test("Row 1835: scrolling a page that is being left is answered at once and hold
   for (let i = 0; i < 60 && host.busyInputs.parked("adapter"); i++) await settle(50);
   assert.equal(host.busyInputs.parked("adapter"), 0); assert.equal(await context.evaluate("scrollY"), 0, "the next page stands at its top");
 }, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title>", delay_ms: 30000 }, "/elsewhere": { type: "text/html", body: '<!doctype html><title>elsewhere</title><div style="height:4000px">tall</div>' } }));
+test("Row 1835: a scroll kept while the page was being left still counts when the copy was rebuilt meanwhile", () => mirrored(tallLeavingPage, async context => {
+  const { snapshot } = await beginLeaving(context), { input, evaluate, host } = context, stream = [...host.mirror.streams.values()][0];
+  assert.equal((await timed(input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 300 }))).outcome, "taken");
+  stream.resetAt = stream.issued + 1; // what an observation does that got no answer for 5 s
+  const at = performance.now(); while (performance.now() - at < 9000 && await evaluate("scrollY") !== 300) await settle(50);
+  assert.equal(await evaluate("scrollY"), 300); assert.ok(snapshot.sequence < stream.resetAt);
+  assert.equal(host.busyInputs.parked("adapter"), 0);
+}, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 3000 } }));
+
 test("Row 1835: after a load that comes to nothing the page that stays stands where it was scrolled to, and so after a second one", () => mirrored(tallLeavingPage, async context => {
   const { snapshot, field } = await beginLeaving(context), { input, evaluate, requested, host } = context, to = y => timed(input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y }));
   const stands = async y => { const at = performance.now(); while (performance.now() - at < 9000) { if (await evaluate("scrollY") === y) return true; await settle(50); } return false; };

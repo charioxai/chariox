@@ -2188,7 +2188,9 @@ export class Mirror2 {
     // reconstructed observation does not cancel them or let Enter overtake a
     // refused letter's retry. Addressed input still needs its observed base.
     const nativeFocus = action?.kind === 'key' || action?.kind === 'text' && action.node_id === undefined;
-    if (stream.fallback || !Number.isSafeInteger(input.sequence) || input.sequence < 1 || input.sequence > stream.issued || !nativeFocus && input.sequence < stream.resetAt) throw new MirrorInputEpochRefusal();
+    // Row 1835: where the page itself stands depends on no node of a copy, so a copy rebuilt meanwhile does not cancel it.
+    const wholePage = action?.kind === 'scroll_to' && (action.node_id ?? null) === null;
+    if (stream.fallback || !Number.isSafeInteger(input.sequence) || input.sequence < 1 || input.sequence > stream.issued || !nativeFocus && !wholePage && input.sequence < stream.resetAt) throw new MirrorInputEpochRefusal();
     const validId = id => typeof id === 'string' && /^n[1-9][0-9]{0,15}$/.test(id);
     if (!action || typeof action.kind !== 'string') throw new Error('MP-11: invalid mirror input');
     if (['click', 'move', 'focus', 'scroll', 'blur', 'set'].includes(action.kind) && !validId(action.node_id) || action.kind === 'selection' && (!validId(action.anchor_id) || !validId(action.focus_id))) throw new Error('MP-11: invalid mirror input');
