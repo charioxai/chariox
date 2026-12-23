@@ -199,10 +199,12 @@ impl Computer {
             .save_local_ui_state(&unpaired_scope(local), 0, "{}".into(), 1)
             .unwrap();
         store.revoke_owner_view("realm", local, "agent").unwrap();
+        // An index whose first build is over, as on a computer in use.
         run_sql(
             &root.path().join("kernel/history.db"),
             &format!(
-                "INSERT INTO public_history VALUES(900001,'ref','{local}','{room}','{agent}',
+                "UPDATE public_history_build SET complete=1;
+                 INSERT INTO public_history VALUES(900001,'ref','{local}','{room}','{agent}',
                  'user_prompt','findme','{{\"owner_user_id\":\"{local}\"}}')"
             ),
         );
@@ -521,7 +523,10 @@ fn row1902_every_table_of_a_person_is_handed_over_or_named_here() {
         "usage_alert_rules.owner_user_id",
     ];
     // Belongs to this machine's own owner, as its provider accounts do.
-    const STAYS_WITH_THE_MACHINE: &[&str] = &["person_inbox_app_rules.owner_user_id"];
+    const STAYS_WITH_THE_MACHINE: &[&str] = &[
+        "event_connection_imports.owner_user_id",
+        "person_inbox_app_rules.owner_user_id",
+    ];
     let named = HANDED_OVER
         .iter()
         .chain(STAYS_WITH_THE_MACHINE)
