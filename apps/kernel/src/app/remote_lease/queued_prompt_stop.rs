@@ -135,6 +135,7 @@ impl RemoteLeaseRuntime<'_> {
                 self.app
                     .prompt_state_owner
                     .remove_queued_prompt(&session, agent_id, prompt.id());
+                self.app.leased_workflow_turns.remove(prompt.id());
             }
         }
         self.app

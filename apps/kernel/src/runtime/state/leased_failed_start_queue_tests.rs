@@ -56,8 +56,9 @@ fn worker() -> Worker {
 }
 
 impl Worker {
-    /// Sends the home's prompt; it is queued for the run whose id comes back.
-    async fn submit(&self) -> String {
+    /// Sends the home's prompt, from a person or from a workflow; it is queued for the run whose
+    /// id comes back.
+    async fn submit(&self, from_workflow: bool) -> String {
         let (run_id, outcome) = self
             .runtime
             .submit_relay_leased_prompt(
@@ -73,7 +74,14 @@ impl Worker {
                 "Work on the request",
                 "",
                 Vec::new(),
-                None,
+                from_workflow.then(|| crate::execution_lease::RemoteWorkflowTurnContext {
+                    home_kernel_id: "home-kernel".into(),
+                    home_session_id: "home-session".into(),
+                    home_agent_id: "home-agent".into(),
+                    workflow_run_id: "home-run".into(),
+                    workflow_node_run_id: "home-node-run".into(),
+                    delivery_token: "home-turn-token".into(),
+                }),
                 Some(RemoteGitTurnContext {
                     home_session_id: "home-session".into(),
                     home_agent_id: "home-agent".into(),
@@ -105,6 +113,18 @@ impl Worker {
 
     /// The home hears that its prompt ended, and nothing is left that could run it.
     async fn assert_ended_and_gone(&self, run_id: &str) {
+        // Gone before the home asks: it may never ask again.
+        let open_workflow_turn = self
+            .runtime
+            .with_app_side_effect(|app| {
+                crate::app::RemoteLeaseRuntime::new(app)
+                    .has_leased_workflow_turn_binding_for_test(HOME_PROMPT)
+            })
+            .await;
+        assert!(
+            !open_workflow_turn,
+            "the worker still holds the workflow turn open"
+        );
         let (_, event) = self
             .runtime
             .with_app_side_effect(|app| {
@@ -155,49 +175,53 @@ impl Worker {
 
 #[tokio::test]
 async fn a_leased_prompt_whose_start_failed_does_not_wait_for_the_next_one() {
-    let worker = worker();
-    let run_id = worker.submit().await;
-    let run = worker
-        .runtime
-        .owned
-        .provider_store
-        .get_run(&run_id)
-        .unwrap();
-    assert_eq!(run.state(), ProviderRunState::Starting);
-    worker
-        .runtime
-        .fail_provider_launch(
-            &crate::app::StartedProviderLaunch {
-                run,
-                previous_active_run_id: None,
-                older_launches: Vec::new(),
-                focus_generation: 0,
-                provider_credential_env: Default::default(),
-            },
-            &DaemonError::LocalTransport {
-                operation: "initialize remote lease provider runtime",
-                message: FAILURE.into(),
-            },
-        )
-        .await;
-    worker.assert_ended_and_gone(&run_id).await;
+    for from_workflow in [false, true] {
+        let worker = worker();
+        let run_id = worker.submit(from_workflow).await;
+        let run = worker
+            .runtime
+            .owned
+            .provider_store
+            .get_run(&run_id)
+            .unwrap();
+        assert_eq!(run.state(), ProviderRunState::Starting);
+        worker
+            .runtime
+            .fail_provider_launch(
+                &crate::app::StartedProviderLaunch {
+                    run,
+                    previous_active_run_id: None,
+                    older_launches: Vec::new(),
+                    focus_generation: 0,
+                    provider_credential_env: Default::default(),
+                },
+                &DaemonError::LocalTransport {
+                    operation: "initialize remote lease provider runtime",
+                    message: FAILURE.into(),
+                },
+            )
+            .await;
+        worker.assert_ended_and_gone(&run_id).await;
+    }
 }
 
 #[tokio::test]
 async fn a_leased_prompt_whose_start_failed_while_it_was_queued_is_gone_too() {
-    let worker = worker();
-    let providers = worker.runtime.owned.provider_store.clone();
-    let session_id = worker.leased.backing_session_id.clone();
-    crate::app::BEFORE_QUEUE_COMMIT.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move |run_id| {
-            providers
-                .record_terminal_diagnostic(run_id, FAILURE.to_string())
-                .unwrap();
-            providers
-                .terminate_run_provider_only(&session_id, run_id)
-                .unwrap();
-        }));
-    });
-    let run_id = worker.submit().await;
-    worker.assert_ended_and_gone(&run_id).await;
+    for from_workflow in [false, true] {
+        let worker = worker();
+        let providers = worker.runtime.owned.provider_store.clone();
+        let session_id = worker.leased.backing_session_id.clone();
+        crate::app::BEFORE_QUEUE_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |run_id| {
+                providers
+                    .record_terminal_diagnostic(run_id, FAILURE.to_string())
+                    .unwrap();
+                providers
+                    .terminate_run_provider_only(&session_id, run_id)
+                    .unwrap();
+            }));
+        });
+        let run_id = worker.submit(from_workflow).await;
+        worker.assert_ended_and_gone(&run_id).await;
+    }
 }
