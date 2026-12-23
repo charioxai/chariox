@@ -191,9 +191,9 @@ export function startBrowserPage(options: {
     prepare:(action:TypingAction)=>{
       const request={KernelBrowser:{command:{op:'mirror_input',...epoch!,action}}}
       const commandIdentity={commandId:crypto.randomUUID()}
-      return typingRequest(options.client,request,{commandIdentity,timeoutMs:2000,retryOnTimeout:false})
+      return typingRequest(options.client,request,{commandIdentity,timeoutMs:2000,retryOnTimeout:false},epoch!.generation)
     },
-    client:()=>options.client,
+    client:()=>options.client,generation:()=>epoch?.generation,
     pin:action=>mirror2?.renderer.pin?.(action),resolve:locator=>mirror2?.renderer.resolve?.(locator)??null,
     frame:()=>mirror2?.renderer.painted!==false?mirror2?.renderer.frame:undefined,
     refused:error=>{diagnostic('typing_refused',error,{detail:error.code??'unknown'});options.onError(browserInputRefused(browserFailureReason(error)))},
@@ -510,7 +510,7 @@ export function startBrowserPage(options: {
         // Observation credits and initial mirror_subscribe (inline_initial_packet carries the full DOM snapshot + CSS + tiles)
         // allow 19s of queued/busy renderer work under the controller's 20s bound, plus slow/jittery transport time.
         const sendOptions={commandIdentity,timeoutMs:command?.op==='mirror_next'||command?.op==='mirror_subscribe'?30000:8000,retryOnTimeout:false as const,...(lifecycle?{expectedFailure:isRetiredBrowserLifecycleFailure}:{}),...(write?.onWritten?{onWritten:write.onWritten}:{})}
-        const send=input?.op==='mirror_input'?typingRequest(options.client,r,sendOptions):()=>options.client.send(r,sendOptions)
+        const send=input?.op==='mirror_input'?typingRequest(options.client,r,sendOptions,(command as {generation?:number}).generation):()=>options.client.send(r,sendOptions)
         return input?.op==='mirror_input'?typing.send(input.action,send,{KernelBrowser:{result:{}}},(command as {document_id?:string}).document_id,own?.renderer.pin?.(input.action as Mirror2Action)):send()
       }},options.container,{...options.binding,...appliedLayout},{
         ...(options.videoFallback !== false ? {preparing:prepareNavigation} : {}),

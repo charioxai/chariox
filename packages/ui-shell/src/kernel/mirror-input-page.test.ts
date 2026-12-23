@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { BrowserKernelRequestError } from '@chariox/kernel-transport/browser-kernel-errors'
 import { notePageSite, staysOnSite, handOverWaiting, type ShownPage } from './mirror-input-page.js'
 import { MirrorTypingHold, typingRequest, type HeldAction, type Pin, type TypingClient } from './mirror-typing-hold.js'
 
@@ -85,4 +86,20 @@ test('row 1692: a key whose answer is unknown goes on through the new view with 
   ended = true; handOverWaiting(shown, old.release()); old.close()
   const next = view({ async send(request, options) { sent.push(`${options.commandIdentity.commandId}: ${(request as { text: string }).text}`) } })
   try { next.adopt(shown.waiting!); await new Promise(resolve => setTimeout(resolve, 60)); assert.deepEqual(sent, ['first a: a', 'new b: b']); assert.equal(next.waiting, 0) } finally { next.close() }
+})
+
+for (const [what, action] of [['key', { kind: 'text', text: 'a' }], ['click', { kind: 'click', node_id: 'old', x: 1, y: 1 }]] as const) test(`row 1692: a ${what} without an answer is made anew when the browser started again, and the typing behind it follows`, async () => {
+  const taken: string[] = [], shown: ShownPage = {}, node = (a: HeldAction): Pin | undefined => 'node_id' in a ? () => ({ ...a, node_id: 'new' }) : undefined
+  // The kernel refuses a request that names an earlier start of the browser, before any input runs.
+  const view = (generation: number, client: TypingClient, page: string) => new MirrorTypingHold({ now: () => performance.now(), maxAgeMs: 60_000, max: 9, retryMs: 5, ready: () => true, page: () => page, client: () => client, generation: () => generation, pin: node, resolve: () => 'new',
+    prepare: a => typingRequest(client, { generation, a }, { commandIdentity: { commandId: 'x' }, timeoutMs: 1, retryOnTimeout: false }, generation) })
+  const gone: TypingClient = { async send(_request, options) { options.onWritten?.(); throw Error('Kernel client closed') } }
+  const old = view(1, gone, 'form')
+  await old.send(action, typingRequest(gone, { generation: 1, a: action }, { commandIdentity: { commandId: 'first' }, timeoutMs: 1, retryOnTimeout: false }, 1), undefined, 'form')
+  await old.send({ kind: 'text', text: 'b' }, async () => undefined, undefined, 'form')
+  handOverWaiting(shown, old.release()); old.close()
+  const next = view(2, { async send(request) { const { generation, a } = request as { generation: number; a: { kind: string; text?: string; node_id?: string } }
+    if (generation !== 2) throw new BrowserKernelRequestError({ code: 'user_domain_stale_epoch', message: 'Refresh Browser state' })
+    taken.push([a.kind, a.text ?? a.node_id].join(' ')) } }, 'form')
+  try { next.adopt(shown.waiting!); await new Promise(resolve => setTimeout(resolve, 60)); assert.deepEqual(taken, [what === 'key' ? 'text a' : 'click new', 'text b']); assert.equal(next.waiting, 0) } finally { next.close() }
 })

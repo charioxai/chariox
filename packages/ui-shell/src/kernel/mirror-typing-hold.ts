@@ -45,16 +45,18 @@ export type TypingSend<T=unknown> = (()=>Promise<T>) & {
   written?():boolean
   /** The same request with the same identity through another view's client. */
   through?(client: TypingClient): TypingSend
+  /** The browser start the request names. */
+  generation?: number
 }
 export type TypingClient = { send(request: unknown, options: { commandIdentity: { commandId: string }; timeoutMs: number; retryOnTimeout: false; onWritten?: () => void }): Promise<unknown> }
 
 /** One input request that keeps its identity, so the kernel can match a second try with the first one. */
-export function typingRequest(client: TypingClient, request: unknown, options: Parameters<TypingClient['send']>[1], sent = false): TypingSend {
+export function typingRequest(client: TypingClient, request: unknown, options: Parameters<TypingClient['send']>[1], generation?: number, sent = false): TypingSend {
   let written = sent
   return Object.assign(() => client.send(request, { ...options, onWritten: () => { written = true; options.onWritten?.() } }), {
-    written: () => written,
+    written: () => written, generation,
     // The first view's `onWritten` belongs to a mirror that is gone.
-    through: (next: TypingClient) => typingRequest(next, request, { ...options, onWritten: undefined }, written),
+    through: (next: TypingClient) => typingRequest(next, request, { ...options, onWritten: undefined }, generation, written),
   })
 }
 
@@ -91,6 +93,8 @@ export class MirrorTypingHold {
     prepare(action: HeldAction): TypingSend
     /** This view's client: a request another view already tried goes on through it. */
     client?(): TypingClient
+    /** The browser start of the mirror that is live now: it goes up each time the browser starts. */
+    generation?(): number | undefined
     /** Where an action's nodes sit in the mirror that is live now, taken before it is sent (ids die with that mirror). */
     pin?(action: HeldAction): Pin | undefined
     /** Finds a pinned node in the mirror that is live now. */
@@ -314,6 +318,9 @@ export class MirrorTypingHold {
         // A key typed before this one that has not been answered yet may still come back to be held: it goes first.
         for (const ticket of this.inflight) if (ticket < next.ticket) return
         if (!this.options.ready()) { this.options.trace?.('no_mirror', this.held.length); return }
+        // The browser started again since: it takes no request that names an earlier start. The input itself is bound to the page that is back.
+        const started = this.options.generation?.()
+        if (next.retry?.generation !== undefined && started !== undefined && next.retry.generation !== started) next.retry = undefined
         // A request already prepared names its own document, and the kernel refuses it on any other.
         const page = this.options.page()
         if (!next.retry && !staysOnSite(next.page, page)) { this.held.shift(); this.options.trace?.('other_site', next.ticket); this.report(); continue }
