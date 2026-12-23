@@ -16,6 +16,7 @@ const FRAME_PATIENCE_MS = 150;
 const FIRST_FRAME_HOLD_MS = 3000;
 // A frame joins the page once Chrome would paint it, or after this long.
 const FRAME_PAINT_MS = 8000;
+const FRAME_DOCUMENTS = 4; // a frame that moves on more often than this meanwhile is copied as it is
 export const rebaseId = (id, slot) => slot ? `n${slot * FRAME_SLOT + Number(id.slice(1))}` : id;
 export const rebaseKey = (key, slot) => slot ? `r${slot * KEY_SLOT + Number(key.slice(1))}` : key;
 export const slotOf = id => Math.floor(Number(id.slice(1)) / FRAME_SLOT);
@@ -117,11 +118,11 @@ export class MirrorFrames {
     return child;
   }
   // Until Chrome would paint the frame. Its box is empty in Chrome too, so the page's first copy does not wait for it.
-  async painted(child, job) {
+  async painted(child, job, until) {
     const ask = ms => this.mirror.evaluate(child, `${child.ref}.whenPainted(${ms})`, true, ms + 5000);
     if (await ask(0) !== false) return;
     if (job) job.unpainted = true;
-    await ask(FRAME_PAINT_MS);
+    await ask(Math.max(0, until - Date.now()));
   }
   async loaderId(child) {
     const { frameTree } = await child.connection.send('Page.getFrameTree', {}, child.sessionId);
@@ -217,7 +218,10 @@ export class MirrorFrames {
   async mount(host, hostSlot, stream, owner, frame, policy, tab, depth, holdBulk = false, slot = ++stream.frameSlot, job = null) {
     const current = () => { if (job?.dropped) throw new Error('MP-11: retired frame copy'); };
     let child = await this.world(host, frame, stream.id); current();
-    try { await this.painted(child, job); } catch { current(); child = await this.world(host, frame, stream.id); } // the frame went to another document
+    const until = Date.now() + FRAME_PAINT_MS;
+    for (let documents = 0; documents < FRAME_DOCUMENTS; documents++) {
+      try { await this.painted(child, job, until); break; } catch { current(); child = await this.world(host, frame, stream.id); current(); } // the frame went to another document: that one is copied
+    }
     current();
     if (job) job.child = child;
     const loaderId = await this.loaderId(child); current();

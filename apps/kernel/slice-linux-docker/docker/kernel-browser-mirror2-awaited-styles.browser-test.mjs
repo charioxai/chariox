@@ -72,14 +72,18 @@ test("an imported stylesheet that fails holds nothing", async t => {
   assert(seen.at - seen.sheetAt < 1500, `complete ${seen.at - seen.sheetAt} ms after the stylesheet failed`);
 });
 
-test("a frame joins the page with its stylesheet, and the page does not wait for it", async t => {
+const NOTICE = '<!doctype html><link rel="stylesheet" href="/late.css"><p>notice</p>';
+// `frame`: what the page's frame shows first; it ends in the document at /notice.
+async function framed(t, frame) {
   const root = await mkdtemp(path.join(tmpdir(), "styles-")), apps = await mkdtemp(path.join(tmpdir(), "styles-apps-"));
   let port, sheetAt = 0;
   const server = createServer((request, response) => {
     if (request.url === "/late.css") { setTimeout(() => { sheetAt = Date.now(); response.setHeader("Content-Type", "text/css"); response.end("p{color:rgb(1,2,3)}"); }, SHEET_MS); return; }
+    if (request.url === "/never.css") return;
     response.setHeader("Content-Type", "text/html");
     // Another host name: a frame the page's own copy cannot read, as a site's cookie notice.
-    response.end(request.url === "/frame" ? '<!doctype html><link rel="stylesheet" href="/late.css"><p>notice</p>' : `<!doctype html><h1>page</h1><iframe src="http://localhost:${port}/frame" width="300" height="200"></iframe>`);
+    if (request.url === "/frame") return response.end(frame);
+    response.end(request.url === "/notice" ? NOTICE : `<!doctype html><h1>page</h1><iframe src="http://localhost:${port}/frame" width="300" height="200"></iframe>`);
   });
   await new Promise(resolve => server.listen(0, resolve)); port = server.address().port;
   const host = new KernelBrowserHost(root, { appStorageRoot: apps });
@@ -105,4 +109,8 @@ test("a frame joins the page with its stylesheet, and the page does not wait for
   assert(sheetAt > 0 && noticeAt >= sheetAt, "the frame joined before its stylesheet");
   assert.match(text, /1, ?2, ?3/, "the frame joined without its stylesheet");
   assert(pageAt && pageAt < sheetAt, `the page waited for the frame: complete ${pageAt - sheetAt} ms after its stylesheet`);
-});
+}
+
+test("a frame joins the page with its stylesheet, and the page does not wait for it", t => framed(t, NOTICE));
+
+test("so does a frame that goes to another document while it waits", t => framed(t, '<!doctype html><script>setTimeout(() => location.replace("/notice"), 600)</script><link rel="stylesheet" href="/never.css"><p>first</p>'));
