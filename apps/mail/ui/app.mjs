@@ -7,6 +7,7 @@
 import { ask, closeActionModal, isActionModalOpen, openActionModal, tell } from './components/action-modal.mjs';
 import { createComposerController } from './components/composer.mjs';
 import { describeSending } from './components/outbox-words.mjs';
+import { readLink } from './components/link-address.mjs';
 import { createPhoneController } from './components/phone-controller.mjs';
 import {
   applyFolderSwitch,
@@ -529,7 +530,7 @@ const imageLoader = createImageLoader({
 
 async function openLink(link) {
   if (link.compose) {
-    composer.open(state, { restoreDraft: link.compose, title: 'New Message' });
+    composer.open(state, { message: state.selectedMessage, restoreDraft: link.compose, title: 'New Message' });
     return;
   }
   const answer = await window.chariox.call('host.open_link', { url: link.href }).catch(() => null);
@@ -641,22 +642,29 @@ const reader = createReaderView({
         setStatus('');
       }
     },
-    async onUnsubscribe(messageId) {
-      setStatus('Unsubscribing…');
-      try {
-        const res = await callBackend('mail_unsubscribe', { messageId });
-        if (res.unsubscribed) {
-          showToast('Unsubscribed via RFC 8058 one-click request.');
-        } else if (res.url) {
-          showToast(`Sender requires web unsubscribe: ${res.url}`);
-        } else {
-          showToast('No one-click unsubscribe endpoint available.');
-        }
-      } catch (err) {
-        showToast(err?.message || 'Unsubscribe failed');
-      } finally {
+    async onUnsubscribe({ id: messageId, listUnsubscribe }) {
+      let refused = false;
+      if (listUnsubscribe.oneClick && listUnsubscribe.http) {
+        setStatus('Unsubscribing…');
+        const res = await callBackend('mail_unsubscribe', { messageId }).catch(() => null);
         setStatus('');
+        if (res?.unsubscribed) {
+          showToast('Unsubscribed. The list took your request.');
+          return;
+        }
+        refused = true;
       }
+      const link = readLink(listUnsubscribe.http) ?? readLink(listUnsubscribe.mailto);
+      if (link?.compose) {
+        composer.open(state, { message: state.selectedMessage, restoreDraft: link.compose, title: 'Send this to leave the list' });
+        return;
+      }
+      if (!link) {
+        showToast('This mailing list gives no address to unsubscribe.');
+        return;
+      }
+      const text = `${refused ? 'The list did not take the request. You can still leave it on its website:' : 'You leave this list on its website:'}\n${link.shown}`;
+      if (await ask({ title: 'Unsubscribe', text, confirmLabel: 'Open website' })) await openLink(link);
     },
     async onReaderAction(action) {
       const msg = state.selectedMessage;

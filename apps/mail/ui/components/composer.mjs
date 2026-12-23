@@ -820,10 +820,11 @@ export function createComposerController({
   }
 
   function open(state, { mode = 'new', message = null, restoreDraft = null, title = null } = {}) {
-    const received = mode === 'new' ? null : message;
-    populateIdentities(state, restoreDraft ?? {
+    const received = mode === 'new' && !restoreDraft ? null : message;
+    populateIdentities(state, {
       accountId: received?.accountId ?? (state.unifiedInbox ? null : state.selectedAccountId),
       addresses: [...(received?.to ?? []), ...(received?.cc ?? [])].map(normalizeSenderEmail),
+      ...restoreDraft,
     });
     isOpen = true;
     opened += 1;

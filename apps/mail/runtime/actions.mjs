@@ -1311,10 +1311,15 @@ export class MailActions {
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: 'List-Unsubscribe=One-Click',
       });
-      return { unsubscribed: Boolean(res?.ok), method: 'rfc8058_http_post', status: res?.status ?? 0 };
+      // A refusal leaves the other ways: the list's website, or an email to it.
+      if (!res?.ok) return { unsubscribed: false, method: 'refused', status: res?.status ?? 0, url: lu.http, ...(lu.mailto ? { mailto: lu.mailto } : {}) };
+      return { unsubscribed: true, method: 'rfc8058_http_post', status: res.status };
     }
     if (lu.http) {
       return { unsubscribed: false, method: 'link_required', url: lu.http };
+    }
+    if (lu.mailto) {
+      return { unsubscribed: false, method: 'email_required', mailto: lu.mailto };
     }
     return { unsubscribed: false, method: 'none' };
   }

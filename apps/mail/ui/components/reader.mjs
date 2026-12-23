@@ -5,7 +5,7 @@
  * - Strict sandboxed `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="...">` whose CSP lets
  *   nothing of the email run: only the fixed link reporter, by its fingerprint (`buildSafeHtmlCsp`)
  * - Remote-image blocked banner with "Load once" AND "Always allow for <sender>"
- * - RFC 8058 "Unsubscribe" banner
+ * - "Unsubscribe" banner of a mailing list
  * - HTML/Plain toggle, fixed-width font toggle, per-message light/dark toggle, zoom
  * - Show Headers / Raw Source (with SPF/DKIM/DMARC badges), Download Full Message
  * - Attachment chips with size, preview, & download
@@ -527,7 +527,7 @@ export function createReaderView({
       }
     }
 
-    // Thread-level banners: RFC 8058 Unsubscribe (RD-06)
+    // Thread-level banners: Unsubscribe (RD-06)
     if (bannersEl) {
       const banners = [];
       const lu = primary.listUnsubscribe || {};
@@ -535,14 +535,12 @@ export function createReaderView({
         const unsub = document.createElement('div');
         unsub.className = 'reader-banner info';
         const txt = document.createElement('span');
-        txt.textContent = lu.oneClick
-          ? 'This mailing list supports one-click unsubscribe (RFC 8058).'
-          : 'This message includes a mailing list unsubscribe option.';
+        txt.textContent = 'This email is from a mailing list.';
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'btn-secondary';
         btn.textContent = 'Unsubscribe';
-        btn.addEventListener('click', () => callbacks.onUnsubscribe(primary.id));
+        btn.addEventListener('click', () => callbacks.onUnsubscribe(primary));
         unsub.append(txt, btn);
         banners.push(unsub);
       }
