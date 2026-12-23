@@ -88,6 +88,26 @@ test("the standalone directory contains the hosts, styles, fonts and lazy render
   assert.ok(!bundle.includes("url(/assets/"))
 })
 
+test("in a narrow Room list a press on an icon opens its view, not the button beside it", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  const pressed = async (collapsed, x) => {
+    await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}</style><div class="terminal-os"><div class="room-shell${collapsed ? " inner-panel-collapsed" : ""}" style="display:grid;width:900px;height:600px;grid-template-columns:${collapsed ? 42 : 240}px 1fr">
+      <aside class="inner-panel"><nav class="inner-panel-tabs"><div class="nav-row-action"><button class="nav-row nav-row-primary" data-pressed="view"><svg class="icon"></svg><span>Agents</span><small class="nav-row-count">1</small></button><button class="nav-row-trailing-action" data-pressed="create"><svg class="icon"></svg></button></div></nav></aside></div></div>`)
+    const row = await page.locator(".nav-row-action").boundingBox()
+    const at = [row.x + row.width * x, row.y + row.height / 2]
+    await page.mouse.move(...at)
+    await page.waitForTimeout(200)
+    return page.evaluate(([left, top]) => document.elementFromPoint(left, top).closest("button").dataset.pressed, at)
+  }
+  for (const x of [0.3, 0.5, 0.7]) assert.equal(await pressed(true, x), "view", `narrow list, ${x} of its width`)
+  assert.equal(await pressed(false, 0.3), "view")
+  assert.equal(await pressed(false, 0.92), "create", "a wide list keeps the button at the row's end")
+})
+
 // The list a menu row opens stands beside the menu, where it was placed on the screen, whole and on top.
 test("a menu's second list is placed on the screen, not inside the menu", { timeout: 60_000 }, async t => {
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")

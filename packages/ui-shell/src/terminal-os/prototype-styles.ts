@@ -26,6 +26,8 @@ export const prototypeStyles = `
 .terminal-os .inner-panel-collapsed .inner-panel-head { justify-content: center; padding: 0; }
 .terminal-os .inner-panel-collapsed .inner-panel-head strong, .terminal-os .inner-panel-collapsed .inner-panel-layout-actions, .terminal-os .inner-panel-collapsed .inner-panel-content:not(.room-section-items) { display: none; }
 .terminal-os .inner-panel-collapsed .inner-panel-width-splitter { display: none; }
+/* A narrow list is one icon wide: a row's own button (create, close) would lie over that icon and take its press. */
+.terminal-os .inner-panel-collapsed .inner-panel-tabs .nav-row-trailing-action { display: none; }
 .terminal-os .command-search { display: flex; height: calc(var(--density-row) + var(--density-gap)); align-items: center; gap: var(--density-gap); margin: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) var(--density-gap); padding: 0 var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); }
 .terminal-os .command-search:focus-within { border-color: var(--accent); outline: calc(var(--density-pad-block) / 2) solid var(--accent); outline-offset: -1px; }
 .terminal-os .command-search:focus-within > .icon { color: var(--ink); }
