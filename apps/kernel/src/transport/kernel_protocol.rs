@@ -1357,6 +1357,9 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
         DaemonError::SteerDeliveredEventUnrecorded { .. } => {
             kernel_error("prompt_steer_event_unrecorded", error, false)
         }
+        DaemonError::RemoteQueuedSteerUnconfirmed { held, .. } => {
+            kernel_error(crate::error::remote_steer_code(*held), error, false)
+        }
         DaemonError::SessionNotFound { .. } => kernel_error("session_not_found", error, false),
         DaemonError::SessionAliasConflict { .. } => {
             kernel_error("session_alias_conflict", error, false)

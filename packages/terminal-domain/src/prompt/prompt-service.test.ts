@@ -167,6 +167,26 @@ for (const outcome of ["delivered", "cancelled"]) test(`a deferred queue notice 
   await h.service.close()
 })
 
+for (const settled of ["while it waits", "before the answer"]) test(`Send now says a message the other machine has not confirmed still waits, until it leaves the queue ${settled}`, async () => {
+  const h = harness()
+  const room = (ids: string[]) => ({ SessionState: { session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { active_prompt: { id: "running-now", status: "running" }, queued_prompts: ids.map(id => ({ id, prompt: id })) } } } } })
+  h.snapshot(room(["q"]).SessionState)
+  h.held(room(["q"]))
+  let refuse = (_error: Error) => {}
+  h.hold.queue = new Promise<void>((_resolve, reject) => { refuse = reject })
+  const sending = h.service.sendQueued(agent, "q")
+  await settle()
+  if (settled === "before the answer") h.roomChanged(room([]))
+  refuse(Object.assign(new KernelRefusal("The other machine has not confirmed this message yet."), { code: "prompt_steer_waiting" }))
+  await sending
+  assert.deepEqual(h.service.settingRefusals.get().map(row => row.stays), settled === "before the answer" ? [] : ["waiting"])
+  assert.equal(h.service.queueChanges.get().length, 0, "the row is an ordinary queue row again")
+  h.roomChanged(room([]))
+  assert.equal(h.service.settingRefusals.get().length, 0, "the notice ends with the message")
+  assert.equal(h.requests.filter(request => "SteerQueuedPrompt" in request).length, 1, "it is never sent twice")
+  await h.service.close()
+})
+
 test("a deferred queue notice clears on a fresh queue read when no Room is held", async () => {
   const h = harness()
   h.snapshot({ session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { active_prompt: { id: "running-now" }, queued_prompts: [{ id: "q", prompt: "q" }] } } } })

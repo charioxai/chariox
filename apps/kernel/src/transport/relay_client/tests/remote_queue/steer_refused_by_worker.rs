@@ -148,12 +148,15 @@ async fn refused_then_delivered_once(name: &str, restart: bool) {
         .router
         .dispatch(command, request)
         .await
-        .expect_err("a worker that is still starting the turn takes no steer")
-        .to_string();
+        .expect_err("a worker that is still starting the turn takes no steer");
+    let DaemonError::RemoteQueuedSteerUnconfirmed { held: true, cause } = &refusal else {
+        panic!("the message must be held at the home: {refusal:?}");
+    };
     assert!(
-        refusal.contains("`prompt_steer_rejected`"),
-        "the worker itself must refuse, by the code that crosses the relay: {refusal}"
+        cause.to_string().contains("`prompt_steer_rejected`"),
+        "the worker itself must refuse, by the code that crosses the relay: {cause}"
     );
+    assert_plain_waiting_words(&refusal);
     assert_eq!(fixture.worker_deliveries().await, 0);
     assert_eq!(
         fixture.queued_prompt_texts().await,

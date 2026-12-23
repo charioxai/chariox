@@ -22,6 +22,7 @@ export const SettingRefusalNotice = memo(function SettingRefusalNotice({ navigat
   )
   // A refused Unhide is said in the Room panel's Hidden row: this pane is not on screen.
   if (refusal.field === "queue" && refusal.stays === "deferred") return <div className="ap-queue-notice" role="status" data-queue-deferred="true"><p>Queued; it will be delivered after the current step.</p></div>
+  if (refusal.field === "queue" && refusal.stays === "waiting") return <div className="ap-queue-notice" role="status" data-queue-waiting="true"><p>The other machine has not confirmed the queued message yet. It still waits and goes out by itself.</p></div>
   if (refusal.field === "queue") return <div className="ap-error-final" role="alert" data-setting-refusal="queue"><p>{refusal.stays === "cancel" ? "Couldn’t remove this prompt from the queue; it stays queued." : refusal.stays === "steer" ? "Delivery is not confirmed. Check this prompt in the queue before sending it again." : "Couldn’t change this queued prompt; it stays as it was."}</p></div>
   if (refusal.field === "move") return <div className="ap-error-final" role="alert" data-setting-refusal="move"><p>{refusal.stays === "held" ? "Couldn’t cancel the move; it goes on." : `Couldn’t move this agent; it stays on ${moveMachineName ?? "its machine"}.`}</p></div>
   if (refusal.field === "deleted") return <div className="ap-error-final" role="alert" data-setting-refusal="deleted"><p>Couldn’t delete this agent; it stays in the Room.</p></div>

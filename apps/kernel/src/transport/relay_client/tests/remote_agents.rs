@@ -3004,15 +3004,15 @@ async fn remote_machine_agents_execute_prompts_through_the_home_session_async(
             return;
         }
         if lose_queued_prompt_reply {
-            let uncertain_error = match dispatch_result {
-                Err(DaemonError::LocalTransport { message, .. }) => message,
-                other => panic!("expected a diagnostic for the lost worker receipt, got {other:?}"),
-            };
+            let error = dispatch_result.expect_err("the worker's receipt was lost");
             assert!(
-                uncertain_error.contains("remote steer outcome is uncertain")
-                    && uncertain_error.contains(queued_prompt_id.as_str()),
-                "lost reply should explain the exact queued prompt is held pending a worker receipt: {uncertain_error}"
+                matches!(
+                    &error,
+                    DaemonError::RemoteQueuedSteerUnconfirmed { held: true, .. }
+                ),
+                "a lost reply holds the exact queued prompt until the worker's receipt: {error:?}"
             );
+            assert_plain_waiting_words(&error);
 
             let mut worker_deliveries = 0;
             for _ in 0..80 {

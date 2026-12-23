@@ -7064,6 +7064,10 @@ prompt produces the normal prompt lifecycle events. If the event cannot be recor
 delivery, the request fails with the code `prompt_steer_event_unrecorded` and a
 message that names the steer id, says it was delivered and must not be sent again;
 it is distinct from `prompt_steer_rejected`, which means nothing was delivered.
+When `SteerQueuedPrompt` goes to an agent on another machine and that machine does
+not confirm it, the request fails with `prompt_steer_waiting`: the message is held
+in the queue and settles by itself, so do not send it again. If the hold could not
+be saved, the code is `prompt_steer_unconfirmed`; check the agent first.
 Local 591 and relay peer 197 add this event shape, and
 `RelayStatus.status.capabilities` advertises `outside_steer_events_v1` for it.
 

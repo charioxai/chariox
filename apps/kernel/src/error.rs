@@ -4,7 +4,7 @@ pub(crate) mod provider_profile_refusal;
 pub(crate) mod runtime_tool;
 mod user_domain_refusal;
 pub(crate) use actionable_refusals::{
-    message as actionable_refusal_message, PROVIDER_DEV_STUB_DISABLED_CODE,
+    message as actionable_refusal_message, remote_steer_code, PROVIDER_DEV_STUB_DISABLED_CODE,
 };
 pub use provider_profile_refusal::{ProviderProfileRefusal, UsageExhaustion};
 pub(crate) use user_domain_refusal::HostFailure;
@@ -513,6 +513,10 @@ pub enum DaemonError {
         "steer `{steer_id}` was delivered but its event was not recorded; do not send it again"
     )]
     SteerDeliveredEventUnrecorded { steer_id: String },
+    /// The other machine did not confirm a queued message that was sent into its running turn.
+    /// `held`: the message is saved as waiting and settles by itself once that machine answers.
+    #[error("{}", actionable_refusals::remote_steer_message(*.held))]
+    RemoteQueuedSteerUnconfirmed { held: bool, cause: Box<DaemonError> },
     /// A steer was written but its acknowledgement failed, so the provider may
     /// already hold it. Replaying it could show the agent the message twice.
     #[error("provider steer for run `{provider_run_id}` was not confirmed and is not replayed")]

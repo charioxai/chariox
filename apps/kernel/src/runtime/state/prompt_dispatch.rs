@@ -125,7 +125,7 @@ impl KernelRuntimeState {
         prepared: &RemoteQueuedPromptSteerPreparation,
         remote_execution: &crate::agent::RemoteAgentBinding,
         reservation: &RemoteQueuedPromptSteerReservation,
-        cause: &DaemonError,
+        cause: DaemonError,
     ) -> DaemonError {
         let target_home_prompt_id = prepared.target_active_prompt_id.clone();
         let worker_provider_run_id = remote_execution.active_worker_provider_run_id.clone();
@@ -152,33 +152,33 @@ impl KernelRuntimeState {
                 )
             })
             .await;
-        let persisted_ok = persisted.is_ok();
-        let prefix = match persisted {
-            Ok(()) => format!(
-                "queued prompt `{}` remote steer outcome is uncertain for home prompt `{}` on worker `{}` run `{}`; the exact item is durably blocked until an exact worker receipt is reconciled",
-                prepared.prompt.id(),
-                target_home_prompt_id,
-                worker_kernel_id,
-                worker_provider_run_id.as_deref().unwrap_or("unknown"),
-            ),
-            Err(persist_error) => format!(
-                "queued prompt `{}` remote steer outcome is uncertain for home prompt `{}` on worker `{}` run `{}`; durable hold could not be confirmed, so do not retry or advance this item: {persist_error}",
-                prepared.prompt.id(),
-                target_home_prompt_id,
-                worker_kernel_id,
-                worker_provider_run_id.as_deref().unwrap_or("unknown"),
-            ),
-        };
-        if persisted_ok {
+        let held = persisted.is_ok();
+        // The person reads one plain sentence; the ids and both causes stay in the log.
+        crate::logging::warn_with_fields(
+            "daemon.remote_prompt_dispatch",
+            "the worker did not confirm a queued steer",
+            serde_json::json!({
+                "session_id": session_id,
+                "agent_id": agent_id,
+                "queued_prompt_id": prepared.prompt.id(),
+                "home_prompt_id": target_home_prompt_id,
+                "worker_kernel_id": worker_kernel_id,
+                "worker_provider_run_id": worker_provider_run_id,
+                "held": held,
+                "hold_error": persisted.err().map(|error| error.to_string()),
+                "relay_result": cause.to_string(),
+            }),
+        );
+        if held {
             self.spawn_remote_queued_steer_receipt_reconciliation(
                 session_id.to_string(),
                 agent_id.to_string(),
                 queued_prompt.id().to_string(),
             );
         }
-        DaemonError::LocalTransport {
-            operation: "steer remote queued prompt",
-            message: format!("{prefix}; relay result: {cause}"),
+        DaemonError::RemoteQueuedSteerUnconfirmed {
+            held,
+            cause: Box::new(cause),
         }
     }
 
@@ -1614,7 +1614,7 @@ impl KernelRuntimeState {
                                 &prepared,
                                 &last_sent_remote_execution,
                                 &reservation_guard,
-                                &error,
+                                error,
                             )
                             .await);
                     }
@@ -1645,7 +1645,7 @@ impl KernelRuntimeState {
                                 &prepared,
                                 &last_sent_remote_execution,
                                 &reservation_guard,
-                                &error,
+                                error,
                             )
                             .await);
                     }
@@ -1714,7 +1714,7 @@ impl KernelRuntimeState {
                                 &prepared,
                                 &last_sent_remote_execution,
                                 &reservation_guard,
-                                &error,
+                                error,
                             )
                             .await);
                     }
@@ -1757,7 +1757,7 @@ impl KernelRuntimeState {
                         &prepared,
                         &last_sent_remote_execution,
                         &reservation_guard,
-                        &error,
+                        error,
                     )
                     .await);
             }
@@ -1782,7 +1782,7 @@ impl KernelRuntimeState {
                         &prepared,
                         &last_sent_remote_execution,
                         &reservation_guard,
-                        &error,
+                        error,
                     )
                     .await);
             }
@@ -1812,7 +1812,7 @@ impl KernelRuntimeState {
                     &prepared,
                     &remote_execution,
                     &reservation_guard,
-                    &error,
+                    error,
                 )
                 .await),
         }

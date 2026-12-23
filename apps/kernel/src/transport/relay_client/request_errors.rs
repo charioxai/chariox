@@ -36,6 +36,11 @@ pub(super) fn map_relay_error(error: &DaemonError) -> RelayError {
         DaemonError::SteerDeliveredEventUnrecorded { .. } => {
             relay_error("prompt_steer_event_unrecorded", &error.to_string(), false)
         }
+        DaemonError::RemoteQueuedSteerUnconfirmed { held, .. } => relay_error(
+            crate::error::remote_steer_code(*held),
+            &error.to_string(),
+            false,
+        ),
         DaemonError::ProviderAccountNameTaken { .. }
         | DaemonError::DuplicateProviderAccount { .. }
         | DaemonError::ProviderLoginCodeIncomplete
@@ -357,12 +362,25 @@ mod tests {
         assert_eq!(projected.code, "prompt_steer_rejected");
         assert!(!projected.retryable);
 
-        let uncertain = map_relay_error(&DaemonError::LocalTransport {
-            operation: "steer remote queued prompt",
-            message: "worker acknowledgement lost; exact queued item held".into(),
-        });
-        assert_eq!(uncertain.code, "transport_error");
-        assert!(uncertain.retryable);
+        for (held, code, words) in [
+            (true, "prompt_steer_waiting", "goes out by itself"),
+            (false, "prompt_steer_unconfirmed", "could not save"),
+        ] {
+            let uncertain = map_relay_error(&DaemonError::RemoteQueuedSteerUnconfirmed {
+                held,
+                cause: Box::new(DaemonError::LocalTransport {
+                    operation: "steer remote queued prompt",
+                    message: "worker acknowledgement lost for run `run-7`".into(),
+                }),
+            });
+            assert_eq!(uncertain.code, code);
+            assert!(uncertain.message.contains(words), "{}", uncertain.message);
+            assert!(!uncertain.message.contains("run-7"));
+            assert!(
+                !uncertain.retryable,
+                "a second send could reach the agent twice"
+            );
+        }
     }
 
     #[test]

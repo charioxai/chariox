@@ -156,7 +156,7 @@ type AgentSettingField = Exclude<PendingSettingField, "queue">
 export type SettingRefusal =
   | { readonly agent: AgentRef; readonly field: AgentSettingField; readonly stays: string }
   | { readonly agent: AgentRef; readonly field: "queue"; readonly stays: QueueChange["kind"] }
-  | { readonly agent: AgentRef; readonly field: "queue"; readonly stays: "deferred"; readonly promptId: string }
+  | { readonly agent: AgentRef; readonly field: "queue"; readonly stays: "deferred" | "waiting"; readonly promptId: string }
 /** The kernel's refusal of a command whose attachment is gone: it proves the command was not dispatched. */
 const attachmentMissing = (error: unknown) => isAttachmentGoneError(error)
 
@@ -289,14 +289,14 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
   let spawnSeq = 0
   const sameRoom = (left: RoomRef, right: RoomRef) => left.kernelId === right.kernelId && left.sessionId === right.sessionId
   const settleDeferredQueue = (kernelId: KernelId, roomId: string, state: Record<string, unknown>) => settingRefusals.update(rows => {
-    const remaining = rows.filter(row => row.field !== "queue" || row.stays !== "deferred" || row.agent.kernelId !== kernelId || row.agent.sessionId !== roomId
+    const remaining = rows.filter(row => row.field !== "queue" || !("promptId" in row) || row.agent.kernelId !== kernelId || row.agent.sessionId !== roomId
       || records(record(record(state.prompt_states)?.[row.agent.agentId])?.queued_prompts).some(prompt => prompt.id === row.promptId))
     return remaining.length === rows.length ? rows : remaining
   })
   let queueSeq = 0
   // A queue change shows at once; the kernel's answer settles it once the Room state shows it (or at once when no Room is held),
   // and a refusal takes the row back and says so in the agent's pane.
-  const changeQueue = async (agent: AgentRef, promptId: string, kind: QueueChange["kind"], send: () => Promise<void | "queued" | "next">, prompt?: string) => {
+  const changeQueue = async (agent: AgentRef, promptId: string, kind: QueueChange["kind"], send: () => Promise<void | "queued" | "waiting" | "next">, prompt?: string) => {
     const seq = ++queueSeq, mine = (row: QueueChange) => row.seq === seq
     queueChanges.update(rows => [...rows.filter(row => !(sameAgent(row.agent, agent) && row.promptId === promptId)), { agent, promptId, kind, ...(prompt === undefined ? {} : { prompt }), seq, answered: false }])
     settingRefusals.update(rows => rows.some(row => sameAgent(row.agent, agent)) ? rows.filter(row => !sameAgent(row.agent, agent)) : rows)
@@ -310,12 +310,12 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
     }) : () => {}
     try {
       const outcome = await send()
-      if (outcome === "queued" || outcome === "next") {
+      if (outcome) {
         queueChanges.update(rows => rows.filter(row => !mine(row)))
         if (outcome === "next") return
         const current = observed.session
         if (current && !records(record(record(current.prompt_states)?.[agent.agentId])?.queued_prompts).some(item => item.id === promptId)) return
-        settingRefusals.update(rows => [...rows.filter(row => !sameAgent(row.agent, agent)), { agent, field: "queue", stays: "deferred", promptId }])
+        settingRefusals.update(rows => [...rows.filter(row => !sameAgent(row.agent, agent)), { agent, field: "queue", stays: outcome === "waiting" ? "waiting" : "deferred", promptId }])
         return
       }
       queueChanges.update(rows => heldState(agent.kernelId, agent.sessionId) === null ? rows.filter(row => !mine(row)) : rows.map(row => mine(row) ? { ...row, answered: true } : row))
@@ -649,6 +649,8 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
         reply = await link.send<Record<string, unknown>>({ [command]: { session_id: agent.sessionId, attachment_id: attachmentId, target_agent_id: agent.agentId, prompt_id: promptId, ...(prompt === undefined ? {} : { prompt }) } })
       } catch (error) {
         const code = (error as { readonly code?: unknown } | null)?.code
+        // The other machine has not answered: this kernel holds the message and settles it by itself.
+        if (command === "SteerQueuedPrompt" && refusedByKernel(error) && code === "prompt_steer_waiting") return "waiting" as const
         if (command !== "SteerQueuedPrompt" || attachmentMissing(error) || !refusedByKernel(error)
           || !["prompt_steer_rejected", "no_active_prompt", "no_active_provider_run"].includes(typeof code === "string" ? code : "")) throw error
         // A definitive refusal cannot have delivered it. Confirm the exact row is
