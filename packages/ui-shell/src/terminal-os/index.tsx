@@ -19,7 +19,7 @@ import { Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, use
 import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 
-import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type PersonInbox, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
 import {
   deskName, activeDesk, activeTabForFrame, bringTabForward, forgetRoomPlaces, savePanePlace, tabsForFrame, addDesk, favoriteRoomKey, arrangeRoomViewTiles, arrangeWindowTabs, closeRoomViewTile, closeRoomWindows, moveRoomView, removeRoomView, resizeRoomViews, selectRoomView, selectRoomSubAgent, setRoomSubAgents, toggleRoomViewsFullScreen, closeWindowTab, detachWindowTab, focusWindow, minimizeWindow, moveWindowTab, mostRecentlyFocused, openOrRevealRoomWindow, openRoomView, openWindow, removeDesk, retitleWindowTab, resizeSplit, setFloatRect, revealWindow, selectRoomWorkflow, setWorkflowSurface, takeRoomBrowserPage, takeRoomRevealHit, showWorkflowRun, selectWindowPromptTarget, selectWindowTab, shellPromptContext, switchDesk, switchShellMachine, isFrameVisibleOnDesk, isTabPutAway,
   loadHeadersHidden, saveHeadersHidden, loadTopBarAutoHide, saveTopBarAutoHide, type Desk, type ShellState, type WindowFrame, type WindowTab,
@@ -276,7 +276,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   useEffect(() => announcement?.watchReinstall?.(() => {
     recordAnnouncement(current => current === announcement ? null : current)
   }), [announcement])
-  const { entries: cards, loadedKernels: inboxLoadedKernels } = usePersonInboxWithLoaded(navigator, outline)
+  const { entries: cards, loadedKernels: inboxLoadedKernels, served: servedInboxes } = usePersonInboxWithLoaded(navigator, outline)
   const activeAgentCalls = useActiveAgentCalls(navigator, kernelChoicesOutline, cards, announce)
   // One array per Inbox change: the banner keeps each change until its chunk is in.
   const inbox = useMemo(() => cards.filter(entry => entry.card.kind !== "needs_you" ||
@@ -995,6 +995,8 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     readonly cardId: string
     readonly cardKind: LockScreenCardKind
     readonly deadlineMs: number
+    /** The Inbox the page held at the tap. A locked device is served its Inbox without notices, so only a later one says that a notice is gone. */
+    readonly inboxAtTap: PersonInbox | undefined
   } | null>(null)
   const [focusedInboxCardId, setFocusedInboxCardId] = useState<string | null>(null)
   const clearFocusedInboxCard = useCallback(() => setFocusedInboxCardId(null), [])
@@ -1020,7 +1022,8 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
       const match = await findLockCardInboxEntry(inbox, pendingLockCard.kernelId, pendingLockCard.cardId)
       if (cancelled) return
       if (!match) {
-        if (inboxLoadedKernels.has(pendingLockCard.kernelId) || remainingMs === 0) {
+        const served = servedInboxes.get(pendingLockCard.kernelId)
+        if ((served && served !== pendingLockCard.inboxAtTap) || remainingMs === 0) {
           if (timer !== null) window.clearTimeout(timer)
           setPendingLockCard(current => (current?.cardId === pendingLockCard.cardId ? null : current))
           fallbackByKind(pendingLockCard)
@@ -1068,7 +1071,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
       cancelled = true
       if (timer !== null) window.clearTimeout(timer)
     }
-  }, [pendingLockCard, screenLocked, inbox, inboxLoadedKernels])
+  }, [pendingLockCard, screenLocked, inbox, servedInboxes])
 
   const incomingCallSurface = (enforcedLock
         ? (incomingCalls.some(entry => entry.kernel.id === enforcedLock.kernel.id) || activeAgentCalls.answered.some(entry => entry.kernel.id === enforcedLock.kernel.id))
@@ -1419,7 +1422,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
             openPhone: kernelId => openPhone(kernelId, "recents"),
             openNotifications: () => actions.openApp("notifications"),
             openCard: (kernelId, cardId, cardKind) => {
-              setPendingLockCard({ kernelId, cardId, cardKind, deadlineMs: Date.now() + 5_000 })
+              setPendingLockCard({ kernelId, cardId, cardKind, deadlineMs: Date.now() + 5_000, inboxAtTap: servedInboxes.get(kernelId) })
             },
           }}
           onOpenCamera={cameraBuiltIn ? () => actions.openApp(cameraBuiltIn.id) : undefined}

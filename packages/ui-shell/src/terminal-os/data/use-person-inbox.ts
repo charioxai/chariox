@@ -118,6 +118,8 @@ export function sameInboxKernelInputs(
 export function usePersonInboxWithLoaded(navigator: Navigator, kernels: readonly OutlineKernel[]): {
   readonly entries: readonly InboxEntry[]
   readonly loadedKernels: ReadonlySet<KernelId>
+  /** Each kernel's Inbox as it was last served; a new one is a new object. */
+  readonly served: ReadonlyMap<KernelId, PersonInbox>
 } {
   const holders = useOptionalHolders(personInboxResource)
   const appHolders = useOptionalHolders(desktopAppsResource)
@@ -171,7 +173,7 @@ export function usePersonInboxWithLoaded(navigator: Navigator, kernels: readonly
     cachedRef.current = { kernels, byKernel, now, appsByKernel, entries: next }
     return next
   }, [kernels, byKernel, now, appsByKernel])
-  return { entries, loadedKernels }
+  return { entries, loadedKernels, served: byKernel }
 }
 
 export function usePersonInbox(navigator: Navigator, kernels: readonly OutlineKernel[]): readonly InboxEntry[] {
