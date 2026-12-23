@@ -260,10 +260,7 @@ impl KernelRuntimeState {
                     }
                     // The owner said yes to the first try's logins, so no retry adds or drops one.
                     if let Some(named) = &logins {
-                        let mut named = named.clone();
-                        named.sort();
-                        named.dedup();
-                        if named != choice.logins {
+                        if self.logins_by_id(named.clone()) != choice.logins {
                             let kept: Vec<_> = choice.logins.iter().map(login_reference).collect();
                             return Err(acquisition_error(
                                 "invalid_request",

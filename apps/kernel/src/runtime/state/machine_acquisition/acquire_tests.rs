@@ -2216,3 +2216,66 @@ async fn an_unknown_login_is_refused_with_the_names_that_exist() {
     assert!(error.contains("Nothing was rented"), "{error}");
     assert!(service.acquires.lock().unwrap().is_empty());
 }
+
+/// The names a person sees order the login too: `default` and the account's label.
+#[tokio::test]
+async fn a_login_is_named_by_default_or_by_its_label() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, _token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let account = state
+        .provider_account_profile_registry()
+        .set_default(owner, "claude", "Vaulted Claude")
+        .unwrap()
+        .profile_id;
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        &vault_pass,
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    for (request_id, name) in [("by-default", "default"), ("by-label", "Vaulted Claude")] {
+        acquisition(&state, rent_naming(request_id, "claude", name), None)
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let sent = service.acquires.lock().unwrap().last().unwrap()["logins"].clone();
+        assert_eq!(
+            sent,
+            serde_json::json!([{"provider": "claude", "account_profile": account}]),
+            "{name}"
+        );
+    }
+    // A retry may name the same account in the other way.
+    acquisition(
+        &state,
+        rent_naming("by-default", "claude", "Vaulted Claude"),
+        None,
+    )
+    .await
+    .expect("the same login under its other name");
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).ok();
+}
+
+#[tokio::test]
+async fn an_order_with_too_many_logins_is_refused_before_the_owner_is_asked() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, _token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let mut request = rent("r1", Some("small"), Some("south"));
+    if let MachineAcquisitionRequest::Acquire { logins, .. } = &mut request {
+        *logins = Some(
+            (0..17)
+                .map(|number| crate::local::MachineLogin {
+                    provider: "codex".into(),
+                    account_profile: format!("work-{number}"),
+                })
+                .collect(),
+        );
+    }
+    let error = acquisition(&state, request, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("at most 16 logins"), "{error}");
+    assert!(service.acquires.lock().unwrap().is_empty());
+}

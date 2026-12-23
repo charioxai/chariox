@@ -18,7 +18,7 @@ use crate::managed_context::package::{
 
 const MAX_CONTEXT_PLAN_BYTES: usize = 72 * 1024;
 const MAX_REFERENCE_BYTES: usize = 4 * 1024;
-const MAX_PROVIDER_ACCOUNTS: usize = 16;
+pub(crate) const MAX_PROVIDER_ACCOUNTS: usize = 16;
 const MAX_GIT_CREDENTIALS: usize = 16;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

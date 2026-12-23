@@ -3,20 +3,52 @@
 //! copies none.
 use super::*;
 use crate::local::MachineLogin;
+use crate::managed_bootstrap::MAX_PROVIDER_ACCOUNTS;
 use crate::runtime::provider_account_portability::{all_owner_accounts, login_owner};
 
 impl KernelRuntimeState {
-    /// The named logins, once each and in one order. A name this kernel has no signed-in login for
-    /// is refused with the names it has, before the owner is asked and before anything is charged.
+    /// The named logins by account id, once each and in one order. A name may be the id, the
+    /// account's label or `default`, as everywhere in Chariox; one that stands for no account stays
+    /// as it is.
+    pub(super) fn logins_by_id(&self, named: Vec<MachineLogin>) -> Vec<MachineLogin> {
+        let owner = login_owner(&self.owned.config_projection.snapshot());
+        let profiles = self.provider_account_profile_registry();
+        let mut logins: Vec<_> = named
+            .into_iter()
+            .map(
+                |login| match profiles.get(&owner, &login.provider, &login.account_profile) {
+                    Ok(profile) => MachineLogin {
+                        provider: profile.provider,
+                        account_profile: profile.profile_id,
+                    },
+                    Err(_) => login,
+                },
+            )
+            .collect();
+        logins.sort();
+        logins.dedup();
+        logins
+    }
+
+    /// The logins an order copies. A name this kernel has no signed-in login for is refused with
+    /// the names it has, before the owner is asked and before anything is charged.
     pub(super) fn named_logins(
         &self,
-        mut named: Vec<MachineLogin>,
+        named: Vec<MachineLogin>,
     ) -> Result<Vec<MachineLogin>, DaemonError> {
         if named.is_empty() {
             return Ok(named);
         }
-        named.sort();
-        named.dedup();
+        let named = self.logins_by_id(named);
+        if named.len() > MAX_PROVIDER_ACCOUNTS {
+            return Err(acquisition_error(
+                "invalid_request",
+                &format!(
+                    "One order copies at most {MAX_PROVIDER_ACCOUNTS} logins; this one names {}. Nothing was rented",
+                    named.len()
+                ),
+            ));
+        }
         let owner = login_owner(&self.owned.config_projection.snapshot());
         let known: Vec<MachineLogin> =
             all_owner_accounts(self.provider_account_profile_registry(), &owner)?
