@@ -1104,7 +1104,7 @@ test("Sound panel renders Ringer and alerts controls when state.ringer is presen
   assert.deepEqual(errors.scopes(), [])
 })
 
-test("row 1399: Power panel explains why a plugged-in device is not charging for every kernel reason and fallbacks", async t => {
+test("row 1399: Power panel explains why a plugged-in device is not charging for every reason the kernel names and guesses none", async t => {
   const errors = captureUiErrors(t)
   const phone = makeKernel("k-phone", "Miguel's phone", 1040, { hardwareModel: "OnePlus 6" })
   const harness = makeHarness(t, { kernels: [phone], areasByKernel: { "k-phone": fullAreas } })
@@ -1132,21 +1132,20 @@ test("row 1399: Power panel explains why a plugged-in device is not charging for
     const row = reasonRow()
     assert.ok(row, `reason note shown for ${reason}`)
     assert.equal(row.getAttribute("data-power-not-charging-reason"), reason)
+    assert.ok(row.classList.contains("device-settings-note"), "the note lines up with the rows around it")
     assert.ok(!row.closest(".settings-kernel"), "explanation renders in a full-width wrapping note outside single-line SettingsRow ellipsis")
     assert.match(row.textContent ?? "", pattern)
   }
 
-  // 2. Fallback when not_charging_reason is absent
-  await pushPower({ battery_percent: 86, state: "not_charging", on_external_power: true, warning: "none" })
-  assert.equal(reasonRow()?.getAttribute("data-power-not-charging-reason"), "unknown")
-  assert.match(reasonRow()?.textContent ?? "", /heat, a charge limit, or a weak USB source/i)
-
-  await pushPower({ battery_percent: 99, state: "not_charging", on_external_power: true, warning: "none" })
-  assert.equal(reasonRow()?.getAttribute("data-power-not-charging-reason"), "full")
+  // 2. No cause named: the page says only that charging may be paused, and never guesses one from the numbers
+  for (const battery_percent of [86, 99]) {
+    await pushPower({ battery_percent, state: "not_charging", on_external_power: true, warning: "none" })
+    assert.equal(reasonRow()?.getAttribute("data-power-not-charging-reason"), "unknown")
+    assert.match(reasonRow()?.textContent ?? "", /heat, a charge limit, or a weak USB source/i)
+  }
 
   await pushPower({ battery_percent: 86, state: "discharging", on_external_power: true, warning: "none" })
-  assert.equal(reasonRow()?.getAttribute("data-power-not-charging-reason"), "weak_charger")
-  assert.match(reasonRow()?.textContent ?? "", /still draining/i)
+  assert.ok(!reasonRow(), "no invented cause while the battery drains and none is named")
 
   // 3. Normal charging and unplugged discharging hide the reason note
   await pushPower({ battery_percent: 86, state: "charging", on_external_power: true, warning: "none" })

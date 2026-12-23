@@ -55,14 +55,11 @@ function notChargingReason(state: PowerState): { readonly code: string; readonly
       return { code: "weak_charger", text: "Plugged in, but this USB source does not supply enough power. Use a higher-power charger." }
     case "full":
       return { code: "full", text: "Battery is full and holding charge on external power." }
+    // The kernel names a cause whenever the battery drains on external power; without one there is only this to say.
     case undefined:
-      if (state.state === "discharging") {
-        return { code: "weak_charger", text: "Plugged in, but the battery is still draining. This USB source may be too slow for current use." }
-      }
-      if (state.battery_percent >= 98) {
-        return { code: "full", text: "Battery is full and holding charge on external power." }
-      }
-      return { code: "unknown", text: "Plugged in, not charging. Charging may be paused due to heat, a charge limit, or a weak USB source." }
+      return state.state === "not_charging"
+        ? { code: "unknown", text: "Plugged in, not charging. Charging may be paused due to heat, a charge limit, or a weak USB source." }
+        : null
   }
 }
 
@@ -85,7 +82,7 @@ export const PowerPanel = memo(function PowerPanel({ navigator, kernelId }: { re
           {warning ? <SettingsRow label={warning} data-power-warning={state.warning} /> : null}
           <SettingsRow label="Battery" value={`${state.battery_percent}%`} />
           <SettingsRow label="State" value={batteryStateLabel(state)} />
-          {reason ? <small className="nav-row-count" role="status" data-power-not-charging-reason={reason.code}>{reason.text}</small> : null}
+          {reason ? <small className="nav-row-count device-settings-note" role="status" data-power-not-charging-reason={reason.code}>{reason.text}</small> : null}
           <SettingsRow label="Power source" value={state.on_external_power ? "External power" : "Battery"} />
         </div>
       )}
