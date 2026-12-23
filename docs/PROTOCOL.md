@@ -6404,13 +6404,18 @@ without one). `null` means unknown: a client keeps Back and Forward disabled for
 hints; they never admit input or pixels. `mp08_mp10_browser_header_933_shape_and_hash` pins the shape.
 
 Allocated 932 (relay peer 381; allocated as 386) adds the HTTP trigger source `{"kind": "http", "ingress_id", "port"}` (the
-create request sends `{"kind": "http"}` and the kernel picks both; `ingress_id` is the key of the address, 256 random bits that only
-the Room's owner is sent, and the local gateway answers 401 on every path without it. An address of an earlier kernel, whose key
-was the trigger's `id`, gets a new one when this kernel starts), `InvokeAgentTrigger
+create request sends `{"kind": "http"}` and the kernel picks both), `InvokeAgentTrigger
 {session_id, trigger_id, payload}` answering `AgentTriggerInvoked {invocation}` and
 `ReadAgentTriggerTranscript {session_id, trigger_id, cursor?}` answering `AgentTriggerTranscript`.
 The `schedule`, `http` and `notification` prompt origins also travel in
 `SubmitLeasedPrompt.git_context.prompt_origin`: the home refuses a worker below peer 381 instead of sending one. `local_daemon_protocol_http_agent_trigger_shape_is_versioned` pins the shapes.
+
+Allocated 1087 (relay peer unchanged, row 2000) adds `new_key` to `UpdateAgentTrigger`: true gives the address of an HTTP trigger a
+new key at once. `ingress_id` is that key: 256 random bits, sent to the Room's owner only, masked in the Room's history and in the
+answers agents get. The local gateway answers 401 on every path without it. An address of an earlier kernel, whose key was the
+trigger's `id`, gets a new one when this kernel starts. After each new key the trigger's `last_error` says that the address must be
+copied again, until a request arrives. Whoever calls the address from a command line shows the key to the computer's other users
+while that command runs.
 
 Allocated 1070 (relay peer unchanged, row 1855) makes an HTTP trigger's page a visitor's own: a
 visitor sees their own requests and the answers to them, the Room stays the owner's full view.

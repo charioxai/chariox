@@ -120,17 +120,40 @@ impl SessionService {
             .add_agent_trigger(trigger))
     }
 
-    /// Gives every address of this session that can be guessed a key; true when there was one.
+    /// Gives every address of this session that can be guessed a key.
     pub(crate) fn key_guessable_agent_addresses(
         &mut self,
         session_id: &str,
-    ) -> Result<bool, DaemonError> {
-        Ok(self
+    ) -> Result<(), DaemonError> {
+        for trigger in self
+            .agent_trigger_session_mut(session_id)?
+            .agent_triggers_mut()
+        {
+            if trigger.address_is_guessable() {
+                trigger.renew_address_key();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn renew_agent_address_key(
+        &mut self,
+        session_id: &str,
+        trigger_id: &str,
+    ) -> Result<(), DaemonError> {
+        let trigger = self
             .agent_trigger_session_mut(session_id)?
             .agent_triggers_mut()
             .iter_mut()
-            .map(AgentTrigger::key_guessable_address)
-            .fold(false, |any, changed| any | changed))
+            .find(|trigger| trigger.id() == trigger_id)
+            .ok_or_else(|| agent_trigger_not_found(session_id, trigger_id))?;
+        if trigger.renew_address_key() {
+            return Ok(());
+        }
+        Err(DaemonError::LocalTransport {
+            operation: "agent trigger update",
+            message: "only an HTTP trigger has an address with a key".into(),
+        })
     }
 
     /// The notification trigger of an agent: the picker's name for the source is kept for display.

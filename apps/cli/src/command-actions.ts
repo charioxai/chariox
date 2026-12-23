@@ -539,7 +539,7 @@ export function createCommandActionHandlers(deps: CommandActionDeps) {
           `${trigger.id}  ${trigger.label} · ${trigger.busyPolicy}`,
           trigger.done ? "done" : trigger.enabled ? trigger.localUrl ?? (trigger.offline ? "offline" : trigger.nextRunAtMs === null ? "listening" : `next ${new Date(trigger.nextRunAtMs).toLocaleTimeString()}`) : "off",
           `${trigger.fired} fired`,
-          trigger.lastError ? `last error: ${trigger.lastError}` : "",
+          trigger.lastError ?? "",
         ].filter(Boolean).join(" · ")), ...deliveries.map(delivery => [
           triggerPromptOriginLabel(delivery.origin) ?? delivery.origin,
           "Not confirmed", delivery.busy_policy, `/trigger resend ${delivery.prompt_id}`,
@@ -581,7 +581,7 @@ export function createCommandActionHandlers(deps: CommandActionDeps) {
       : action.type === "update"
         ? updateAgentTriggerRequest(sessionId, action.triggerId, action.change === "on" || action.change === "off"
           ? { enabled: action.change === "on" }
-          : { busyPolicy: action.change })
+          : action.change === "new-key" ? { newKey: true } : { busyPolicy: action.change })
         : action.type === "resend" ? resendTriggerDeliveryRequest(sessionId, action.promptId)
         : deleteAgentTriggerRequest(sessionId, action.triggerId)
     const result = await deps.sendAgentTriggerRequest(request)
@@ -591,7 +591,7 @@ export function createCommandActionHandlers(deps: CommandActionDeps) {
       action.type === "add" ? `trigger ${action.source.kind} · ${action.busyPolicy}`
         : action.type === "create"
         ? `trigger ${action.repeat === "every" ? "every" : "in"} ${action.minutes} ${action.minutes === 1 ? "minute" : "minutes"} · ${action.busyPolicy}`
-        : action.type === "update" ? `trigger ${action.triggerId} ${action.change}`
+        : action.type === "update" ? (action.change === "new-key" ? `trigger ${action.triggerId} has a new address; copy it from /trigger list` : `trigger ${action.triggerId} ${action.change}`)
         : action.type === "resend" ? `trigger firing ${action.promptId} sent again` : `trigger ${action.triggerId} removed`,
       "info",
     )

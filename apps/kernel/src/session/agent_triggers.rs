@@ -376,13 +376,23 @@ impl AgentTrigger {
         matches!(&self.source, AgentTriggerSource::Http { ingress_id, .. } if *ingress_id == self.id)
     }
 
-    /// Gives an address that can be guessed a key; the old address answers nobody afterwards.
-    pub(crate) fn key_guessable_address(&mut self) -> bool {
-        let guessable = self.address_is_guessable();
-        if let (true, AgentTriggerSource::Http { ingress_id, .. }) = (guessable, &mut self.source) {
-            *ingress_id = new_address_key();
+    /// The key in the address of an HTTP trigger; no other trigger has an address.
+    pub(crate) fn address_key(&self) -> Option<&str> {
+        match &self.source {
+            AgentTriggerSource::Http { ingress_id, .. } => Some(ingress_id),
+            _ => None,
         }
-        guessable
+    }
+
+    /// Gives the address a new key: the old address answers nobody afterwards, and the trigger
+    /// says so until a request comes in through the new one. False without an address.
+    pub(crate) fn renew_address_key(&mut self) -> bool {
+        let AgentTriggerSource::Http { ingress_id, .. } = &mut self.source else {
+            return false;
+        };
+        *ingress_id = new_address_key();
+        self.last_error = Some(ADDRESS_IS_NEW.into());
+        true
     }
 
     #[cfg(test)]
@@ -662,6 +672,9 @@ impl AgentTrigger {
         };
     }
 }
+
+pub(crate) const ADDRESS_IS_NEW: &str =
+    "This address is new. Copy it again: programs that still use the old one are refused.";
 
 /// The key in the address of an HTTP trigger: 256 random bits, safe in a URL. Whoever has the
 /// address may use it; the kernel hands it to the Room's owner only.

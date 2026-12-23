@@ -101,12 +101,12 @@ export async function changeAgentTrigger(
   kernelId: KernelId,
   sessionId: string,
   triggerId: string,
-  action: "enable" | "disable" | "delete",
+  action: "enable" | "disable" | "delete" | "new_key",
 ): Promise<ActionOutcome> {
   try {
     const request = action === "delete"
       ? { DeleteAgentTrigger: { session_id: sessionId, trigger_id: triggerId } }
-      : { UpdateAgentTrigger: { session_id: sessionId, trigger_id: triggerId, enabled: action === "enable" } }
+      : { UpdateAgentTrigger: { session_id: sessionId, trigger_id: triggerId, ...(action === "new_key" ? { new_key: true } : { enabled: action === "enable" }) } }
     const reply = await navigator.requestKernel(kernelId, request)
     const expected = action === "delete" ? "AgentTriggerDeleted" : "AgentTriggerUpdated"
     if (!(expected in reply)) return { ok: false, code: "trigger_change_failed", reason: "The kernel did not confirm the trigger change." }

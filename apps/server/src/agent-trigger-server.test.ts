@@ -27,6 +27,7 @@ async function fixture(httpOptions: AgentHttpOptions = { route: "/", methods: ["
   }
   const own = (visitor: string, promptId: string) => visitors.get(visitor)?.find(turn => turn.prompt_id === promptId)
   const client = {
+    triggerId: "http-test",
     async ingress() { return "local-test" },
     async open(visitor: string | undefined) { return open(visitor) },
     async subscribe() {}, async close() {}, onChange(callback: (output: boolean) => void) { changed = callback; return () => {} },
@@ -172,7 +173,9 @@ test("row 2000: a program without the key in the address reaches nothing and is 
       assert.equal(response.statusCode, 401, `${request.method} ${request.url}`)
       assert.doesNotMatch(response.body + JSON.stringify(response.headers), /local-test/, "a refusal does not tell the key")
       if (request.method !== "HEAD") assert.match(response.body, /This address needs its key/)
+      assert.equal(response.headers["set-cookie"], undefined, "a refused program is no visitor")
     }
+    assert.equal(f.reads, 0, "a refusal asks the kernel nothing")
     assert.equal(f.invocations.length, 0)
     // The kernel asks whether its gateway is up by the trigger's id and learns nothing else.
     const ready = await f.app.inject("/http-test/health")

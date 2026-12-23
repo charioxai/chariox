@@ -65,6 +65,108 @@ async fn row2000_an_address_of_an_earlier_kernel_gets_a_key_once_and_keeps_it() 
     let first = key(&stored(&runtime));
     assert_eq!(first.len(), 43);
     assert_eq!(stored(&runtime).id(), made.id(), "the trigger is the same");
+    assert_eq!(
+        stored(&runtime).last_error(),
+        Some(crate::session::ADDRESS_IS_NEW),
+        "the owner is told that programs need the new address"
+    );
     runtime.key_guessable_agent_addresses();
     assert_eq!(key(&stored(&runtime)), first);
+}
+
+fn update(
+    room: &str,
+    trigger: &AgentTrigger,
+    new_key: bool,
+) -> crate::local::UpdateAgentTriggerRequest {
+    crate::local::UpdateAgentTriggerRequest {
+        session_id: room.into(),
+        trigger_id: trigger.id().into(),
+        busy_policy: None,
+        prompt: None,
+        enabled: None,
+        new_key,
+    }
+}
+
+#[tokio::test]
+async fn row2000_a_new_key_is_for_the_owners_http_trigger_only() {
+    let (_root, runtime, room, agent, _, _, _) = runtime_with_active_prompt().await;
+    let made = create(&runtime, &room, &agent);
+    let now = || runtime.owned.session_snapshot(&room).unwrap();
+    assert!(runtime
+        .update_agent_trigger(update(&room, &made, true), "someone-else")
+        .await
+        .is_err());
+    assert_eq!(key(&now().agent_triggers()[0]), key(&made));
+
+    let schedule = runtime
+        .owned
+        .session_store
+        .write()
+        .create_agent_schedule_trigger(
+            &room,
+            &agent,
+            "local",
+            crate::session::AgentSchedule::interval(60, crate::session::AgentTriggerRepeat::Every),
+            AgentTriggerBusyPolicy::Queue,
+            None,
+        )
+        .unwrap();
+    let refused = runtime
+        .update_agent_trigger(update(&room, &schedule, true), "local")
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("only an HTTP trigger"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn row2000_the_key_is_masked_in_the_history_until_the_address_has_another() {
+    let (_root, runtime, room, agent, _, _, _) = runtime_with_active_prompt().await;
+    let made = create(&runtime, &room, &agent);
+    let shown = |text: &str| {
+        runtime
+            .owned
+            .room_secret_observations
+            .scrub_text_or_withhold(&room, text)
+    };
+    let address = |key: &str| format!("curl http://127.0.0.1:32123/{key}/");
+    let first = key(&made);
+    assert!(shown(&address(&first)).contains(&first), "not masked yet");
+    // The test kernel has no gateway to start; the key is masked before that is tried.
+    let _ = runtime.start_agent_trigger_gateway(&room, &made).await;
+    assert!(!shown(&address(&first)).contains(&first));
+    assert!(shown(&address(&first)).starts_with("curl http://127.0.0.1:32123/"));
+
+    runtime
+        .owned
+        .session_store
+        .write()
+        .renew_agent_address_key(&room, made.id())
+        .unwrap();
+    // `made` still has the old key, as a caller's older copy can.
+    let _ = runtime.start_agent_trigger_gateway(&room, &made).await;
+    let second = key(&runtime
+        .owned
+        .session_snapshot(&room)
+        .unwrap()
+        .agent_triggers()[0]);
+    assert_ne!(first, second);
+    assert!(!shown(&address(&second)).contains(&second));
+    assert!(
+        shown(&address(&first)).contains(&first),
+        "a dead key is forgotten"
+    );
+
+    runtime
+        .owned
+        .session_store
+        .write()
+        .delete_agent_trigger(&room, made.id())
+        .unwrap();
+    runtime.reconcile_agent_trigger_gateways().await;
+    assert!(shown(&address(&second)).contains(&second));
 }

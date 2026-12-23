@@ -13,6 +13,8 @@ pub(super) struct AgentTriggerGatewayStore(Arc<tokio::sync::Mutex<GatewayState>>
 #[derive(Default)]
 struct GatewayState {
     children: BTreeMap<String, Child>,
+    /// The Room and the key of each address, as it is masked in that Room's history.
+    masked: BTreeMap<String, (String, String)>,
     retry_at: BTreeMap<String, u64>,
 }
 
@@ -37,6 +39,7 @@ impl KernelRuntimeState {
             }
         }
         gateways.children.remove(&key);
+        self.mask_agent_address(&mut gateways, &key, session_id, trigger.id())?;
         let result = launch_gateway(self, session_id, trigger.id(), port.get()).await;
         match result {
             Ok(child) => {
@@ -51,6 +54,81 @@ impl KernelRuntimeState {
                 Err(error)
             }
         }
+    }
+
+    /// Whoever has the address may use it, so its key is written into no history, notice or
+    /// answer to an agent. A key that is gone is forgotten: a Room keeps only so many.
+    fn mask_agent_address(
+        &self,
+        gateways: &mut GatewayState,
+        gateway: &str,
+        room: &str,
+        trigger: &str,
+    ) -> Result<(), DaemonError> {
+        // As it is now: the caller's copy of the trigger can be older than a new key.
+        let Some(key) = self
+            .owned
+            .session_store
+            .read()
+            .non_ended_session_refs()
+            .find(|session| session.id() == room)
+            .and_then(|session| session.agent_triggers().iter().find(|t| t.id() == trigger))
+            .and_then(|trigger| trigger.address_key().map(str::to_owned))
+        else {
+            return Err(http_error("the HTTP trigger no longer exists"));
+        };
+        if gateways
+            .masked
+            .get(gateway)
+            .is_some_and(|(_, known)| *known == key)
+        {
+            return Ok(());
+        }
+        {
+            let _history = self.owned.operational_history_store.lock_public_history()?;
+            self.owned
+                .room_secret_observations
+                .register_stored_with_locked_public_history(room, &key)?;
+        }
+        if let Some((room, old)) = gateways
+            .masked
+            .insert(gateway.to_owned(), (room.to_owned(), key))
+        {
+            self.unmask_agent_address(&room, &old);
+        }
+        Ok(())
+    }
+
+    fn unmask_agent_address(&self, room: &str, key: &str) {
+        let _ = self
+            .owned
+            .room_secret_observations
+            .drop_value(room, "", key, false);
+    }
+
+    /// Ends the gateway that knows the old key and starts one that reads the new key.
+    pub(super) async fn restart_agent_trigger_gateway(
+        &self,
+        session_id: &str,
+        trigger: &AgentTrigger,
+    ) -> Result<(), DaemonError> {
+        let key = format!("{session_id}:{}", trigger.id());
+        let old = self
+            .owned
+            .agent_trigger_gateways
+            .0
+            .lock()
+            .await
+            .children
+            .remove(&key);
+        if let Some(mut child) = old {
+            // It holds the port until it has ended.
+            child
+                .kill()
+                .await
+                .map_err(|e| http_error(format!("cannot end the old gateway: {e}")))?;
+        }
+        self.start_agent_trigger_gateway(session_id, trigger).await
     }
 
     /// Row 2000: an address made by an earlier kernel gets a key before its gateway starts.
@@ -74,7 +152,7 @@ impl KernelRuntimeState {
                 .session_store
                 .write()
                 .key_guessable_agent_addresses(&room);
-            if changed.is_ok_and(|changed| changed) {
+            if changed.is_ok() {
                 let _ = self
                     .owned
                     .persist_agent_trigger_session(&room, "agent_trigger_address_keyed");
@@ -117,6 +195,13 @@ impl KernelRuntimeState {
                 false
             });
             gateways.retry_at.retain(|key, _| desired.contains_key(key));
+            gateways.masked.retain(|key, (room, old)| {
+                let kept = desired.contains_key(key);
+                if !kept {
+                    self.unmask_agent_address(room, old);
+                }
+                kept
+            });
         }
         for (key, (session_id, trigger)) in desired {
             let retry_at = self

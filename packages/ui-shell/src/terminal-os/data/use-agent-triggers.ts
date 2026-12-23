@@ -70,6 +70,18 @@ export function useAgentTriggers(navigator: Navigator, agent: AgentRef, banners:
     failureDetails: () => ({ machineName: navigator.kernels?.get().byId[agent.kernelId]?.name }),
   })
 
+  // Not shown before the machine has it: until then the old address is the right one to copy.
+  const newKey = useOptimisticAction<[string]>("room-work.trigger.new-key", {
+    key: triggerId => triggerId,
+    apply: () => () => {},
+    send: async triggerId => {
+      const response = await navigator.requestKernel(agent.kernelId, { UpdateAgentTrigger: { session_id: agent.sessionId, trigger_id: triggerId, new_key: true } })
+      if (!response.AgentTriggerUpdated) throw new Error("The machine did not confirm the new key.")
+    },
+    failureMessage: "Couldn’t make a new key",
+    failureDetails: () => ({ machineName: navigator.kernels?.get().byId[agent.kernelId]?.name }),
+  })
+
   const shownBanners = useMemo(() => {
     if (predictions.size === 0) return banners
     return banners.flatMap(banner => {
@@ -81,5 +93,5 @@ export function useAgentTriggers(navigator: Navigator, agent: AgentRef, banners:
     })
   }, [banners, predictions])
 
-  return { banners: shownBanners, toggle: toggle.run, remove: remove.run }
+  return { banners: shownBanners, toggle: toggle.run, remove: remove.run, newKey: newKey.run }
 }

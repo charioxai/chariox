@@ -85,6 +85,12 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
   const run = async (action: () => Promise<void>) => {
     try { await action(); setEditing(null) } catch (error) { reportUiError("room-work", error) }
   }
+  const copyAddress = async (address: string) => {
+    try { await window.navigator.clipboard.writeText(address) } catch (error) {
+      reportUiError("room-work", error)
+      notifyFailure?.("Couldn’t copy the address")
+    }
+  }
   const goalAction = useAction("goal.control", async (verb: string, action: () => Promise<void>) => {
     try {
       await action()
@@ -117,6 +123,8 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
           {!readOnly && queued && banner.canSteer ? <ActionControl action="agent.queue"><button type="button" className="button-ghost button-compact" data-action="send-queued-prompt" aria-label={`Steer ${banner.label}`} onClick={() => { void run(() => navigator.prompts.sendQueued(agent, queued)) }}>Steer</button></ActionControl> : null}
           {!readOnly && queued && banner.canCancel !== false ? <ActionControl action="agent.queue"><button type="button" className="work-icon-action work-delete" data-action="cancel-queued-prompt" aria-label={`Remove ${banner.label} from the queue`} data-tooltip="Remove from queue" onClick={() => { void run(() => navigator.prompts.cancelQueued(agent, queued)) }}><Icon name="close" /></button></ActionControl> : null}
           {banner.counts ? <span className="work-countdown">{banner.counts}</span> : null}
+          {banner.address ? <PhoneLocalButton data-phone-local="copy-trigger-address" type="button" className="button-ghost button-compact" data-action="copy-trigger-address" aria-label={`Copy the address of ${banner.label} ${banner.text}`} data-tooltip="Whoever has the address can use it" onClick={() => { void copyAddress(banner.address!) }}>Copy address</PhoneLocalButton> : null}
+          {!readOnly && banner.address ? <ActionControl action="agent.trigger"><button type="button" className="button-ghost button-compact" data-action="new-trigger-key" aria-label={`New key for ${banner.label} ${banner.text}`} data-tooltip="Make a new address; the old one stops working" onClick={() => { void triggers.newKey(banner.triggerId!) }}>New key</button></ActionControl> : null}
           {banner.triggerId ? <span className="work-state" data-trigger-state>{banner.triggerEnabled ? "On" : "Off"}</span> : null}
           {!readOnly && banner.triggerId ? <><ActionControl action="agent.trigger"><button type="button" className="button-ghost button-compact" data-action="toggle-trigger" aria-label={`${banner.triggerEnabled ? "Turn off" : "Turn on"} ${banner.label} ${banner.text}`} onClick={() => { void triggers.toggle(banner.triggerId!, !banner.triggerEnabled) }}>{banner.triggerEnabled ? "Turn off" : "Turn on"}</button></ActionControl><ActionControl action="agent.trigger"><button type="button" className="work-icon-action work-delete" data-action="delete-trigger" aria-label={`Delete ${banner.label} ${banner.text}`} onClick={() => { void triggers.remove(banner.triggerId!) }}><Icon name="trash" /></button></ActionControl></> : null}
           {banner.processId && banner.waitingSinceMs !== undefined && openMachinesRow && now - banner.waitingSinceMs >= LONG_WAIT_MS ? <><span className="work-countdown">{Math.floor((now - banner.waitingSinceMs) / 60000)} min</span><ActionControl action="room.job"><button type="button" className="work-icon-action" data-action="open-machines-row" aria-label={`Waiting ${Math.floor((now - banner.waitingSinceMs) / 60000)} min: show in Machines`} title="Show in Machines" onClick={() => openMachinesRow(banner.processId!)}><Icon name="desktop" /></button></ActionControl></> : null}
@@ -151,7 +159,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
         ) : inQueue(banner) ? (
           <ActionControl action="agent.queue"><button type="button" className="work-copy" disabled aria-label={`${banner.label}: ${banner.text}`}><span>{banner.text}</span></button></ActionControl>
         ) : (
-          <span className="work-copy" title={banner.need} data-tooltip={banner.need ? undefined : (detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text)} data-tooltip-overflow={banner.need ? undefined : "span"}><span>{detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text}</span></span>
+          <span className="work-copy" title={banner.need} data-tooltip={banner.need ? undefined : (detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text)} data-tooltip-overflow={banner.need ? undefined : "span"}><span>{detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text}{banner.notice ? <span className="work-goal-reason" data-trigger-notice> — {banner.notice}</span> : null}</span></span>
         )}
         {!phone ? workActions(banner) : banner.outcome === "Sending…" ? <span className="work-actions"><span className="work-countdown">{banner.outcome}</span></span> : null}
       </div>
@@ -178,6 +186,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
         <div className="app-popup-body" data-work-detail={selected.id}>
           <div className="work-kind">{selected.label}</div>
           <p data-goal-full-objective={selected.goal ? selected.goal.id : undefined}>{selected.text}</p>
+          {selected.notice ? <p data-trigger-notice>{selected.notice}</p> : null}
           {selected.goal?.state === "blocked" && selected.goal.reason
             ? <p data-goal-reason>{selected.goal.reason}</p>
             : selected.need && selected.need !== selected.text ? <p>{selected.need}</p> : null}

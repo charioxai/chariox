@@ -1948,7 +1948,8 @@ export const shellUiDeclarations = [
           "enum": [
             "enable",
             "disable",
-            "delete"
+            "delete",
+            "new_key"
           ]
         }
       },

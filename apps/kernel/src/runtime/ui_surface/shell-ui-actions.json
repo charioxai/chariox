@@ -1944,7 +1944,8 @@
           "enum": [
             "enable",
             "disable",
-            "delete"
+            "delete",
+            "new_key"
           ]
         }
       },

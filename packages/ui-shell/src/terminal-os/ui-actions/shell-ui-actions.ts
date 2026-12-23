@@ -1115,7 +1115,7 @@ export function runShellUiAction(context: ShellUiContext, action: string, input:
     }
     case "agent.trigger": {
       const { kernel, entry } = roomNamed(context, text(input, "machine"), required(input, "room"))
-      const triggerId = required(input, "trigger_id"), actionArg = required(input, "action") as "enable" | "disable" | "delete"
+      const triggerId = required(input, "trigger_id"), actionArg = required(input, "action") as "enable" | "disable" | "delete" | "new_key"
       return changeAgentTrigger(context.navigator, kernel.id, entry.room.id, triggerId, actionArg).then(result => {
         if (!result.ok) fail(result.code, result.reason)
         return { room: entry.room.title, trigger_id: triggerId, action: actionArg }

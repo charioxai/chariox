@@ -178,6 +178,8 @@ pub use agent_trigger_http_options::{
     AgentHttpMethod, AgentHttpOptions, AgentHttpOptionsRequest, AgentHttpParser, AgentHttpResponse,
     AgentHttpResponseMode,
 };
+#[cfg(test)]
+pub(crate) use agent_triggers::ADDRESS_IS_NEW;
 pub use agent_triggers::{
     AgentSchedule, AgentTrigger, AgentTriggerBusyPolicy, AgentTriggerDispatch,
     AgentTriggerNotificationSource, AgentTriggerOutcome, AgentTriggerRepeat, AgentTriggerSource,

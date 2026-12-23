@@ -36,6 +36,10 @@ export interface RoomBanner {
   /** Set on an agent trigger: the id the kernel turns it off, on and deletes it by. */
   readonly triggerId?: string
   readonly triggerEnabled?: boolean
+  /** An HTTP trigger's address on the machine of the Room. It holds its key: it is copied, never shown. */
+  readonly address?: string
+  /** What the owner must know about the trigger: its address is new, or its last request failed. */
+  readonly notice?: string
   readonly notificationOffline?: boolean
   /** A trigger's firings so far, and "Done" once a schedule fired its max runs. */
   readonly counts?: string
@@ -468,7 +472,7 @@ function agentBanners(session: Record<string, unknown>, agent: Record<string, un
     const fired = Number(trigger.fired) || 0, skipped = Number(trigger.coalesced) || 0
     const done = typeof source.max_runs === "number" && fired >= source.max_runs
     const counts = done ? "Done" : `${fired} fired${skipped ? ` · ${skipped} skipped` : ""}`
-    if (source.kind === "http") banners.push({ ...row, label: "HTTP", text: `${(Array.isArray(source.methods) ? source.methods.map(text) : []).join(" and ")} ${text(source.route)}`, counts })
+    if (source.kind === "http") banners.push({ ...row, label: "HTTP", text: `${(Array.isArray(source.methods) ? source.methods.map(text) : []).join(" and ")} ${text(source.route)}`, counts, ...addressOf(source), ...(text(trigger.last_error).trim() ? { notice: text(trigger.last_error).trim() } : {}) })
 
   }
   // The kernel projects task executions in creation order. A new task replaces
@@ -583,4 +587,9 @@ export function readSudoWindows(response: unknown, roomId: string): RoomSudoWind
     if (!Number.isSafeInteger(expiresAtMs) || (expiresAtMs as number) <= 0 || !Number.isSafeInteger(revision) || (revision as number) < 0 || ![60, 120, 240, 480].includes(durationMinutes as number)) return []
     return [{ entryId, agentId, expiresAtMs: expiresAtMs as number, durationMinutes: durationMinutes as number, revision: revision as number, warned: raw.warning_sent === true }]
   })
+}
+
+function addressOf(source: Record<string, unknown>): Pick<RoomBanner, "address"> {
+  const port = source.port, key = text(source.ingress_id)
+  return typeof port === "number" && Number.isInteger(port) && port > 0 && port <= 65535 && key ? { address: `http://127.0.0.1:${port}/${encodeURIComponent(key)}/` } : {}
 }

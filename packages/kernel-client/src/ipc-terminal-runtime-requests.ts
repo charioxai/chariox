@@ -187,7 +187,7 @@ export function createAgentNotificationTriggerRequest(options: {
 export function updateAgentTriggerRequest(
   sessionId: string,
   triggerId: string,
-  changes: { busyPolicy?: AgentTriggerBusyPolicy; prompt?: string; enabled?: boolean },
+  changes: { busyPolicy?: AgentTriggerBusyPolicy; prompt?: string; enabled?: boolean; /** The address of an HTTP trigger gets a new key; the old address is refused. */ newKey?: true },
 ) {
   return {
     UpdateAgentTrigger: {
@@ -196,6 +196,7 @@ export function updateAgentTriggerRequest(
       ...(changes.busyPolicy ? { busy_policy: changes.busyPolicy } : {}),
       ...(changes.prompt !== undefined ? { prompt: changes.prompt } : {}),
       ...(changes.enabled !== undefined ? { enabled: changes.enabled } : {}),
+      ...(changes.newKey ? { new_key: true } : {}),
     },
   }
 }

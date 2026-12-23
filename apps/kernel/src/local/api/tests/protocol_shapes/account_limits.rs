@@ -14,7 +14,7 @@ fn account_limits_1023_snapshot_and_hash() {
     let bytes = include_bytes!("account-limits-1023.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "2fcdd5da0710018c63f627383c54d40452bb298a971ee561bf91913c977c27e9"
+        "402d2b18ba2aab6c94694dcb2fba08a1698a4a0d82351e6004f5e39330f5f37f"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

@@ -32,7 +32,7 @@ function visitorCookie(request: FastifyRequest): string | undefined {
   return undefined
 }
 
-export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "ingress" | "open" | "options" | "subscribe" | "invoke" | "reply" | "resend" | "conversation" | "picture" | "onChange" | "close">, host: string, options: { base?: string; localOriginGuard?: boolean; csrfToken?: string } = {}) {
+export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "triggerId" | "ingress" | "open" | "options" | "subscribe" | "invoke" | "reply" | "resend" | "conversation" | "picture" | "onChange" | "close">, host: string, options: { base?: string; localOriginGuard?: boolean; csrfToken?: string } = {}) {
   loopbackHost(host)
   const ingress = await client.ingress()
   const base = options.base ?? `/${ingress}/`
@@ -116,7 +116,7 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
       contentType: String(request.headers["content-type"] ?? "text/plain"), visitor: visitorCookie(request) }, kernel, base, limit))
   }
   // Every program and every account of this computer reaches the port; only the owner is told the key in the address.
-  const address = Buffer.from(base.slice(0, -1)), readiness = `/${meta.trigger.id}/health`
+  const address = Buffer.from(base.slice(0, -1)), readiness = `/${client.triggerId}/health`
   const hasKey = (request: FastifyRequest) => {
     const path = request.url.split("?")[0]!, shown = Buffer.from(path.slice(0, address.length))
     return shown.length === address.length && timingSafeEqual(shown, address) && ["", "/"].includes(path.charAt(address.length))
@@ -135,7 +135,7 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     return refusal === reply ? reply : reply.send(refusal)
   })
   // For the kernel that started this gateway. It asks by the trigger's id, which is no secret.
-  app.get(readiness, async () => ({ trigger_id: meta.trigger.id }))
+  app.get(readiness, async () => ({ trigger_id: client.triggerId }))
   app.get(base + "assets/*", async (request, reply) => {
     const name = (request.params as { "*": string })["*"]
     const bytes = assets.get(name)

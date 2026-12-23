@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1070,
+  "local_protocol": 1087,
   "peer_protocol": 469,
   "reset_header": {
     "snapshot_complete": false

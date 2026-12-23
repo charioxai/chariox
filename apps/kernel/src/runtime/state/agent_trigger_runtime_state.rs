@@ -187,16 +187,27 @@ impl KernelRuntimeState {
             caller_user_id,
             "update agent trigger",
         )?;
-        let trigger = self.owned.session_store.write().update_agent_trigger(
-            &request.session_id,
-            &request.trigger_id,
-            request.busy_policy,
-            request.prompt,
-            request.enabled,
-        )?;
+        let trigger = {
+            let mut sessions = self.owned.session_store.write();
+            // Before the other changes: refused for a trigger without an address, it changes nothing.
+            if request.new_key {
+                sessions.renew_agent_address_key(&request.session_id, &request.trigger_id)?;
+            }
+            sessions.update_agent_trigger(
+                &request.session_id,
+                &request.trigger_id,
+                request.busy_policy,
+                request.prompt,
+                request.enabled,
+            )?
+        };
         let session = self
             .owned
             .persist_agent_trigger_session(&request.session_id, "agent_trigger_updated")?;
+        if request.new_key {
+            self.restart_agent_trigger_gateway(&request.session_id, &trigger)
+                .await?;
+        }
         Ok(crate::local::LocalDaemonResponse::AgentTriggerUpdated { trigger, session })
     }
 
@@ -3618,6 +3629,7 @@ pub(super) mod tests {
                             busy_policy: None,
                             prompt: None,
                             enabled: Some(enabled),
+                            new_key: false,
                         },
                         owner.owner_user_id(),
                     )
@@ -3663,6 +3675,7 @@ pub(super) mod tests {
                         busy_policy: Some(AgentTriggerBusyPolicy::Queue),
                         prompt: None,
                         enabled: None,
+                        new_key: false,
                     },
                     owner.owner_user_id(),
                 )
@@ -3686,6 +3699,7 @@ pub(super) mod tests {
                             busy_policy: None,
                             prompt: None,
                             enabled: Some(enabled),
+                            new_key: false,
                         },
                         owner.owner_user_id(),
                     )

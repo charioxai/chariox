@@ -365,11 +365,29 @@ fn local_daemon_protocol_agent_trigger_shape_is_versioned() {
         busy_policy: Some(crate::session::AgentTriggerBusyPolicy::Queue),
         prompt: None,
         enabled: Some(false),
+        new_key: false,
     });
     let delete = LocalDaemonRequest::DeleteAgentTrigger(crate::local::DeleteAgentTriggerRequest {
         session_id: "session-1".into(),
         trigger_id: "trigger-1".into(),
     });
+    // Protocol 1087: a new key for an HTTP trigger's address; left out when false.
+    assert_eq!(
+        serde_json::to_value(LocalDaemonRequest::UpdateAgentTrigger(
+            crate::local::UpdateAgentTriggerRequest {
+                session_id: "session-1".into(),
+                trigger_id: "trigger-1".into(),
+                busy_policy: None,
+                prompt: None,
+                enabled: None,
+                new_key: true,
+            }
+        ))
+        .unwrap(),
+        serde_json::json!({ "UpdateAgentTrigger": {
+            "session_id": "session-1", "trigger_id": "trigger-1", "new_key": true,
+        } })
+    );
     let requests = serde_json::json!([create, update, delete]);
     assert_eq!(
         requests,

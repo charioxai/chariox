@@ -930,4 +930,4 @@ pub use workspace::*;
 /// the answers to them. `OpenAgentTriggerVisitor` -> `AgentTriggerVisitorOpened`, `visitor` on `InvokeAgentTrigger`,
 /// `ReadAgentTriggerReply` and `ResendTriggerDelivery`, `AgentTriggerTranscript {page}`, `ReadAgentTriggerPicture`
 /// and the reply `answered_elsewhere`; a stored trigger no longer lists `recent_firings`.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1070;
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1087;

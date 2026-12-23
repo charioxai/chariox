@@ -82,6 +82,18 @@ test("notification source availability follows the kernel without detaching or d
   assert.equal(Object.hasOwn(read(false, false), "notificationOffline"), false, "a disabled trigger stays off")
 })
 
+test("row 2000: an HTTP trigger's row carries its address to copy and says that it is new", () => {
+  const read = (trigger: Record<string, unknown>) => readRoomSnapshot({ SessionState: { session: { id: "room", agents: [{ id: "a" }], agent_triggers: [
+    { id: "http", agent_id: "a", enabled: true, fired: 0, coalesced: 0, ...trigger },
+  ] }, agent_activity: {} } }, "room").agents[0]!.banners[0]!
+  const source = { kind: "http", ingress_id: "made-up-key", port: 32123, route: "/", methods: ["POST"], parser: { kind: "json" }, mode: "async" }
+  const row = read({ source, last_error: "This address is new." })
+  assert.equal(row.address, "http://127.0.0.1:32123/made-up-key/")
+  assert.equal(row.notice, "This address is new.")
+  assert.doesNotMatch(row.text, /made-up-key/, "the key is not on the screen")
+  assert.deepEqual([read({ source: { ...source, port: 0 } }).address, read({ source, last_error: null }).notice], [undefined, undefined])
+})
+
 test("HTTP status remains; schedule updates have no automatic agent-pane row", () => {
   const snapshot = readRoomSnapshot({ SessionState: { session: { id: "room", agents: [{ id: "a" }], agent_triggers: [
     { id: "http", agent_id: "a", enabled: true, fired: 3, coalesced: 0, source: { kind: "http", route: "/hooks/build", methods: ["POST"], parser: { kind: "json" }, mode: "sync" } },
