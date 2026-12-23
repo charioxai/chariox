@@ -9553,6 +9553,12 @@ run starts) or `flag{subscription_id, subscriber_name, source_name, health, at_m
 delivering; it leaves when the subscription is fixed or removed). `SetInboxCardState{card_ids, change}` reads,
 snoozes and wakes cards, and `SetInboxMute{origin:{session_id, agent_id}, muted}` mutes one agent's notices; needs-you cards cannot be muted.
 
+Signing in another device with this phone (local 1084, row 1926): `Device{command:{op: "sign_ins", action}}` with
+`status`, `show_code{code}`, `approve{code, pin}`, `refuse{code}`, `allow{pin}`, `disallow` and `sign_out{id}`. Only
+the phone's own screen may send it; an agent and a client elsewhere are refused. The kernel checks the PIN itself and
+never sends it on; codes and PINs stay out of every record. Every machine of the person tells one sign-in with the same
+`card_id`, so a client shows one card. Its action `sign_out_device` is `SetInboxCardState` with `change: {sign_out: {}}`.
+
 `ListNotificationSubscriptions` answers `NotificationSubscriptions{subscriptions, responsibilities}`: one row per
 subscription whose subscriber lives on this kernel (`subscription`, `source` or null when it is gone,
 `subscriber_name`, `prompt`, `options`, `once`, `paused`, `fired`, `last_fired_at_ms`, `loop_stopped_at_ms`,

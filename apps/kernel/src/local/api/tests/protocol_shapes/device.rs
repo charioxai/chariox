@@ -422,3 +422,57 @@ fn location_1047_commands_round_trip_and_reject_individual_grants() {
     )
     .is_err());
 }
+
+#[test]
+fn phone_sign_ins_1084_round_trip() {
+    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1084) };
+    for action in [
+        serde_json::json!({"action":"status"}),
+        serde_json::json!({"action":"show_code","code":"KTRW-4H7M"}),
+        serde_json::json!({"action":"approve","code":"KTRW-4H7M","pin":"2580"}),
+        serde_json::json!({"action":"refuse","code":"KTRW-4H7M"}),
+        serde_json::json!({"action":"allow","pin":"2580"}),
+        serde_json::json!({"action":"disallow"}),
+        serde_json::json!({"action":"sign_out","id":"s1"}),
+    ] {
+        let mut command = action;
+        command["op"] = "sign_ins".into();
+        let wire = serde_json::json!({"Device":{"command":command}});
+        let request: crate::local::LocalDaemonRequest =
+            serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+    }
+    let device = serde_json::json!({
+        "id": "s1", "device": "Firefox on Windows", "place": "Ghent, Belgium", "phone_name": "Sam's phone",
+        "signed_in_at": "2026-12-23T19:21:00.000Z", "expires_at": "2027-01-22T19:21:00.000Z"
+    });
+    let waiting = serde_json::json!({
+        "code": "KTRW-4H7M", "device": "Firefox on Windows", "requested_at": "2026-12-23T19:20:00.000Z",
+        "expires_at": "2026-12-23T19:30:00.000Z", "signed_in_for_days": 30
+    });
+    for sign_ins in [
+        serde_json::json!({"kind":"state","permission":"waiting","pin_configured":true,"devices":[device]}),
+        serde_json::json!({"kind":"waiting","waiting":waiting}),
+        serde_json::json!({"kind":"approved","device":"Firefox on Windows"}),
+        serde_json::json!({"kind":"refused","device":"Firefox on Windows"}),
+        serde_json::json!({"kind":"done"}),
+    ] {
+        let wire = serde_json::json!({"Device":{"result":{"op":"sign_ins","sign_ins":sign_ins}}});
+        let response: LocalDaemonResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), wire);
+    }
+    let sign_out = serde_json::json!({"SetInboxCardState":{"card_ids":["phone-sign-in:signed_in:4000:s1"],"change":{"sign_out":{}}}});
+    let request: crate::local::LocalDaemonRequest =
+        serde_json::from_value(sign_out.clone()).unwrap();
+    assert_eq!(serde_json::to_value(request).unwrap(), sign_out);
+    for invalid in [
+        serde_json::json!({"op":"sign_ins","action":"approve","code":"KTRW-4H7M"}),
+        serde_json::json!({"op":"sign_ins","action":"allow"}),
+        serde_json::json!({"op":"sign_ins","action":"status","extra":true}),
+    ] {
+        assert!(
+            serde_json::from_value::<crate::local::DeviceCommand>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+}

@@ -20,7 +20,7 @@ const phoneSignInsStyles = `
 .terminal-os .phone-sign-ins-sheet { display: grid; gap: calc(var(--density-gap) * 1.5); }
 .terminal-os .phone-sign-ins-sheet :is(p, h3, ol, dl, dd) { margin: 0; overflow-wrap: anywhere; }
 .terminal-os .phone-sign-ins-sheet ol { display: grid; gap: var(--density-gap); padding-left: calc(var(--px) * 20); }
-.terminal-os .phone-sign-ins-code.phone-sign-ins-code { text-align: center; letter-spacing: 0.08em; font-size: calc(var(--px) * 22); font-variant-numeric: tabular-nums; }
+.terminal-os .phone-sign-ins-code.phone-sign-ins-code { text-align: center; letter-spacing: 0.08em; font-weight: 600; font-variant-numeric: tabular-nums; }
 .terminal-os .phone-sign-ins-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--density-gap) calc(var(--px) * 16); }
 .terminal-os .phone-sign-ins-facts dt { color: var(--muted); }
 .terminal-os .phone-sign-ins-facts small { display: block; color: var(--muted); }

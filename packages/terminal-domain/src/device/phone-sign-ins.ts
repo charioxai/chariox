@@ -5,7 +5,7 @@ import type { SignInsCommand, SignInsPermission, SignInsResult, SignedInDevice, 
 import type { OutlineKernel } from "../navigator/outline.js"
 import { deviceRefusal } from "./kernel-device.js"
 
-export const phoneSignInsMinimumProtocolVersion = 1052
+export const phoneSignInsMinimumProtocolVersion = 1084
 
 export function kernelSignsInDevices(kernel: OutlineKernel): boolean {
   return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= phoneSignInsMinimumProtocolVersion
