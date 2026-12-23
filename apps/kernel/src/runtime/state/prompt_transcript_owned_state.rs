@@ -418,10 +418,7 @@ impl KernelRuntimeOwnedState {
             DaemonError::ProviderProtocol { .. }
                 if crate::provider::is_opencode_server_stall_error(adapter_key, error) =>
             {
-                Some(crate::provider::TurnOutcome::provider_failure(
-                    crate::provider::TurnOutcomeKind::ProviderCrashed,
-                    true,
-                ))
+                Some(crate::provider::TurnOutcome::provider_unresponsive())
             }
             _ => None,
         }

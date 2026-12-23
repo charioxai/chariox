@@ -110,6 +110,10 @@ fn stalled_session_status_reports_retryable_provider_crashed_outcome() {
         (TurnOutcomeKind::ProviderCrashed, true),
         "stalled OpenCode server must classify as retryable provider_crashed, got {outcome:?} for `{error}`"
     );
+    assert_eq!(
+        outcome.reason,
+        "The provider no longer answered, so Chariox stopped it."
+    );
 }
 
 #[test]
@@ -161,6 +165,10 @@ fn fresh_run_stalled_before_first_prompt_does_not_loop_redispatch() {
         (outcome.kind, outcome.retryable),
         (TurnOutcomeKind::ProviderCrashed, true),
         "stalled first-prompt dispatch must classify as retryable provider_crashed, got {outcome:?} for `{error}`"
+    );
+    assert_eq!(
+        outcome.reason,
+        "The provider no longer answered, so Chariox stopped it."
     );
 }
 

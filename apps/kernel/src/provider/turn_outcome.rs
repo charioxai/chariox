@@ -283,6 +283,15 @@ impl TurnOutcome {
         Self::of(kind, retryable, reason)
     }
 
+    /// Row 1871: the provider's process ran but answered no request, and the kernel ended it.
+    pub(crate) fn provider_unresponsive() -> Self {
+        Self::of(
+            TurnOutcomeKind::ProviderCrashed,
+            true,
+            "The provider no longer answered, so Chariox stopped it.",
+        )
+    }
+
     /// Types a prompt admission failure (before a turn starts) into a public,
     /// bounded, redacted `TurnOutcome`.
     pub(crate) fn from_admission_error(
@@ -310,7 +319,7 @@ impl TurnOutcome {
             DaemonError::ProviderProtocol { .. }
                 if is_opencode_server_stall_error(adapter_key, error) =>
             {
-                Self::provider_failure(TurnOutcomeKind::ProviderCrashed, true)
+                Self::provider_unresponsive()
             }
             DaemonError::ProviderProtocol { .. } => Self::provider_failure_for_message(
                 TurnOutcomeKind::Other,
@@ -429,7 +438,7 @@ impl TurnOutcome {
         ]) {
             (TurnOutcomeKind::StreamEnded, true)
         } else if is_opencode_local_server_stall(adapter_key, &normalized) {
-            return Self::provider_failure(TurnOutcomeKind::ProviderCrashed, true);
+            return Self::provider_unresponsive();
         } else if has(&[
             "exited before",
             "exited unexpectedly",
@@ -925,6 +934,13 @@ mod tests {
             // The exit status and signal stay in the termination record and the log.
             assert_eq!(failure.reason, "The provider process stopped unexpectedly.");
         }
+        // Such a process did not stop by itself: it was ended because it answered nothing.
+        let unresponsive = ProviderRunTermination::unresponsive_provider("poll timed out", 1);
+        assert_eq!(unresponsive.reason, "poll timed out");
+        assert_eq!(
+            unresponsive.failure,
+            Some(TurnOutcome::provider_unresponsive())
+        );
         // A lost host or an unobserved exit carries a written explanation, which the person and
         // the parent agent need: only a raw exit status or signal is replaced by the calm text.
         let lost = ProviderRunTermination::host_lost("The machine hosting the run was lost", 1)
