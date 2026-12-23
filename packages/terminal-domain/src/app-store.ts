@@ -59,6 +59,34 @@ export interface StoreInstallOperation {
   readonly failure: string | null
 }
 
+const installSteps = ["downloading", "checking", "preparing", "awaiting_approval", "queued", "starting", "installed", "cancelled", "failed"] as const
+export type StoreInstallStep = (typeof installSteps)[number]
+
+/** One Store install as the kernel measured it (`Store { action: "progress" }`). */
+export interface StoreInstallProgress {
+  readonly appId: string
+  readonly requestId: string
+  readonly step: StoreInstallStep
+  readonly receivedBytes: number
+  /** The package's length; null while the Store has not answered the download yet. */
+  readonly totalBytes: number | null
+  readonly failure: string | null
+}
+
+/** The part of the ring the download fills; the kernel's own steps after it share the rest. */
+const downloadShare = 0.8
+/** How many of the kernel's four own steps (check, prepare, approve, start) are done when an install stands at a step. */
+const stepsDone: Partial<Record<StoreInstallStep, number>> = { checking: 0, preparing: 1, awaiting_approval: 2, queued: 3, starting: 3, installed: 4 }
+
+/** How full the install ring is, 0 to 1, from measured bytes and finished steps only; null when there is nothing measured to show. */
+export function storeInstallFraction(install: StoreInstallProgress): number | null {
+  if (install.step === "downloading") {
+    return install.totalBytes ? downloadShare * Math.min(1, install.receivedBytes / install.totalBytes) : null
+  }
+  const done = stepsDone[install.step]
+  return done === undefined ? null : downloadShare + (1 - downloadShare) * (done / 4)
+}
+
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v)
 const str = (v: unknown): string => (typeof v === "string" ? v : "")
 const optStr = (v: unknown): string | null => (typeof v === "string" && v.length > 0 ? v : null)
@@ -193,6 +221,28 @@ export async function getStoreApp(
     throw new Error("Could not load App details from Store")
   }
   return { storeUrl: str(result.store_url), app }
+}
+
+/** The owner's running Store installs on a machine, and those that ended in the last minutes. */
+export async function readStoreInstalls(request: KernelRequester): Promise<readonly StoreInstallProgress[]> {
+  const response = await request({ Store: { action: "progress" } })
+  const store = isRecord(response) && isRecord(response.Store) ? response.Store : null
+  const result = store && isRecord(store.result) ? store.result : null
+  if (!result || result.kind !== "progress" || !Array.isArray(result.installs)) {
+    throw new Error("Unexpected Store install progress response from machine")
+  }
+  return result.installs.flatMap((raw): StoreInstallProgress[] => {
+    if (!isRecord(raw)) return []
+    const appId = optStr(raw.app_id), requestId = optStr(raw.request_id)
+    const step = installSteps.find(known => known === raw.step)
+    if (!appId || !requestId || !step) return []
+    return [{
+      appId, requestId, step,
+      receivedBytes: typeof raw.received_bytes === "number" ? raw.received_bytes : 0,
+      totalBytes: typeof raw.total_bytes === "number" && raw.total_bytes > 0 ? raw.total_bytes : null,
+      failure: optStr(raw.failure),
+    }]
+  })
 }
 
 export async function installStoreApp(

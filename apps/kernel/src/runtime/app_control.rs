@@ -92,6 +92,8 @@ pub(crate) struct AppControlService {
     approved_operations: super::app_approved_operations::ApprovedOperations,
     confirmation_inputs: super::app_tcp::fence::AppConfirmationInputStore,
     oauth_flows: super::app_oauth::AppOAuthFlowRegistry,
+    /// Running Store installs, for the pages that show their progress.
+    store_installs: super::store::progress::StoreInstalls,
     /// Agents with a delayed App catalog refresh pending (at most one each).
     catalog_refreshes: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -216,6 +218,7 @@ impl AppControlService {
             approved_operations: Default::default(),
             confirmation_inputs,
             oauth_flows,
+            store_installs: Default::default(),
             catalog_refreshes: Default::default(),
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             workers,
@@ -280,6 +283,10 @@ impl AppControlService {
 
     pub(crate) fn schedule_maintenance(&self) {
         self.uploads.schedule_maintenance(&self.admission);
+    }
+
+    pub(crate) fn store_installs(&self) -> &super::store::progress::StoreInstalls {
+        &self.store_installs
     }
 
     pub(crate) fn publishers(&self) -> &super::app_publisher_control::AppPublisherControl {

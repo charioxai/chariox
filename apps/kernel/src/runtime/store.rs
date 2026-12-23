@@ -42,6 +42,9 @@ use crate::runtime::command::KernelCommand;
 use crate::runtime::state::KernelRuntimeState;
 use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
 
+pub(crate) mod progress;
+use progress::StoreInstallRun;
+
 const STORE_CATALOG_SCHEMA: &str = "chariox.store.catalog.v1";
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -313,6 +316,7 @@ fn download_package(
     package_bytes: u64,
     max_bytes: usize,
     limits: PackageDownloadLimits,
+    on_received: &dyn Fn(u64),
 ) -> Result<Vec<u8>, DaemonError> {
     download_package_with(
         crate::outbound_dial::agent_builder(),
@@ -321,13 +325,14 @@ fn download_package(
         package_bytes,
         max_bytes,
         limits,
+        on_received,
     )
 }
 
 /// What the download worker reports while it reads.
 enum DownloadEvent {
-    /// The response head or more body bytes arrived.
-    Progress,
+    /// The response head arrived, or more of the body: the body bytes read so far.
+    Progress(u64),
     Done(Result<Vec<u8>, DaemonError>),
 }
 
@@ -344,6 +349,7 @@ fn download_package_with(
     package_bytes: u64,
     max_bytes: usize,
     limits: PackageDownloadLimits,
+    on_received: &dyn Fn(u64),
 ) -> Result<Vec<u8>, DaemonError> {
     download_package_run(
         builder,
@@ -352,6 +358,7 @@ fn download_package_with(
         package_bytes,
         max_bytes,
         limits,
+        on_received,
     )
     .0
 }
@@ -363,6 +370,7 @@ fn download_package_run(
     package_bytes: u64,
     max_bytes: usize,
     limits: PackageDownloadLimits,
+    on_received: &dyn Fn(u64),
 ) -> (
     Result<Vec<u8>, DaemonError>,
     Option<std::thread::JoinHandle<()>>,
@@ -418,7 +426,10 @@ fn download_package_run(
             .saturating_sub(quiet_since.elapsed())
             .min(cap.saturating_sub(started.elapsed()));
         match received.recv_timeout(wait) {
-            Ok(DownloadEvent::Progress) => last_progress = Some(Instant::now()),
+            Ok(DownloadEvent::Progress(received)) => {
+                last_progress = Some(Instant::now());
+                on_received(received);
+            }
             Ok(DownloadEvent::Done(result)) => break result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= cap => {
                 break Err(store_error(
@@ -481,7 +492,7 @@ fn fetch_package_body(
             ));
         }
     };
-    let _ = events.send(DownloadEvent::Progress);
+    let _ = events.send(DownloadEvent::Progress(0));
     if let Some(len) = response
         .header("content-length")
         .and_then(|value| value.parse::<u64>().ok())
@@ -519,7 +530,10 @@ fn fetch_package_body(
             ));
         }
         // The caller may already have given up; a closed channel ends the read early.
-        if events.send(DownloadEvent::Progress).is_err() {
+        if events
+            .send(DownloadEvent::Progress(out.len() as u64))
+            .is_err()
+        {
             return Err(store_error(
                 "store_unavailable",
                 "the Store App package download was abandoned",
@@ -1070,6 +1084,16 @@ pub(crate) async fn execute(
             format!("Store request unauthorized: {code:?}"),
         )
     })?;
+    if matches!(request, StoreRequest::Progress) {
+        let store = runtime.durable_state_store().clone();
+        let installs = runtime.app_control().store_installs().clone();
+        let installs = tokio::task::spawn_blocking(move || installs.read(&store, &owner))
+            .await
+            .map_err(|_| store_error("storage_unavailable", "install progress read failed"))?;
+        return Ok(LocalDaemonResponse::Store {
+            result: StoreResponse::Progress { installs },
+        });
+    }
     let store_config = &config.user_config.store;
     let Some(registry) = resolve_store(store_config)? else {
         return Ok(LocalDaemonResponse::Store {
@@ -1082,6 +1106,7 @@ pub(crate) async fn execute(
     let installed = load_installed_map(runtime, &owner).await?;
 
     match request {
+        StoreRequest::Progress => unreachable!("answered before the catalog is read"),
         StoreRequest::List { query, category } => {
             let query_lc = query
                 .as_deref()
@@ -1245,173 +1270,227 @@ pub(crate) async fn execute(
                 }
             }
 
-            let pkg_endpoint = resolve_package_url(&store_url, &entry.package_url)?;
-            let max_bytes = usize::try_from(MAX_UPLOAD_ARCHIVE_BYTES).unwrap_or(64 * 1024 * 1024);
-            let package_bytes = entry.package_bytes;
-            let archive_bytes =
-                tokio::task::spawn_blocking(move || -> Result<Vec<u8>, DaemonError> {
-                    download_package(
-                        &pkg_endpoint,
-                        package_bytes,
-                        max_bytes,
-                        STORE_PACKAGE_DOWNLOAD,
-                    )
-                })
-                .await
-                .map_err(|_| {
-                    store_error("store_unavailable", "Store package download task failed")
-                })??;
-            let actual_sha = format!("sha256:{:x}", Sha256::digest(&archive_bytes));
-            if actual_sha != entry.package_sha256 {
-                return Err(store_error(
-                    "store_digest_mismatch",
-                    format!(
-                        "downloaded package digest {actual_sha} does not match signed catalog digest {}",
-                        entry.package_sha256
-                    ),
-                ));
-            }
-
-            // Ensure the verified Store publisher key is enrolled for this owner unless explicitly revoked.
-            let enroll_store = runtime.durable_state_store().clone();
-            let enroll_owner = owner.clone();
-            let enroll_key = verified_key.clone();
-            tokio::task::spawn_blocking(move || {
-                ensure_trusted_publisher_enrolled(&enroll_store, &enroll_owner, &enroll_key)
+            // The install outlives this request: closing the page that asked for it (a reload) drops the
+            // request, never the running install.
+            let install = StoreInstall {
+                owner: owner.clone(),
+                package_url: resolve_package_url(&store_url, &entry.package_url)?,
+                package_sha256: entry.package_sha256.clone(),
+                package_bytes: entry.package_bytes,
+                verified_key,
+                existing: installed.get(app_id).cloned(),
+                request_id: request_id.clone(),
+                target_session,
+            };
+            let run = runtime.app_control().store_installs().begin(
+                &owner,
+                app_id,
+                &entry.version,
+                request_id,
+            );
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                let result = install.run(&runtime, &run).await;
+                match &result {
+                    Ok(_) => run.handed_over(),
+                    Err(DaemonError::LocalTransport { operation, .. }) => run.failed(operation),
+                    Err(_) => run.failed("store_install_failed"),
+                }
+                result
             })
             .await
-            .map_err(|_| store_error("storage_unavailable", "publisher trust check failed"))?
-            .map_err(|err| match err {
-                AppPublisherError::Trust(PublisherTrustError::Revoked) => store_error(
-                    "publisher_revoked",
-                    "This publisher was revoked on this machine; re-enroll it in Settings before installing.",
+            .map_err(|_| store_error("store_install_failed", "the App install task failed"))?
+        }
+    }
+}
+
+/// One Store install after its catalog checks: download, verify, hand over to the App install service.
+struct StoreInstall {
+    owner: String,
+    package_url: String,
+    package_sha256: String,
+    package_bytes: u64,
+    verified_key: TrustedPublisher,
+    existing: Option<InstalledAppInfo>,
+    request_id: String,
+    target_session: String,
+}
+
+impl StoreInstall {
+    async fn run(
+        self,
+        runtime: &KernelRuntimeState,
+        run: &StoreInstallRun,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let Self {
+            owner,
+            package_url,
+            package_sha256,
+            package_bytes,
+            verified_key,
+            existing,
+            request_id,
+            target_session,
+        } = self;
+        let max_bytes = usize::try_from(MAX_UPLOAD_ARCHIVE_BYTES).unwrap_or(64 * 1024 * 1024);
+        let on_received = run.meter(package_bytes);
+        let archive_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, DaemonError> {
+            download_package(
+                &package_url,
+                package_bytes,
+                max_bytes,
+                STORE_PACKAGE_DOWNLOAD,
+                &on_received,
+            )
+        })
+        .await
+        .map_err(|_| store_error("store_unavailable", "Store package download task failed"))??;
+        run.checking();
+        let actual_sha = format!("sha256:{:x}", Sha256::digest(&archive_bytes));
+        if actual_sha != package_sha256 {
+            return Err(store_error(
+                "store_digest_mismatch",
+                format!(
+                    "downloaded package digest {actual_sha} does not match signed catalog digest {}",
+                    package_sha256
                 ),
-                other => store_error(
-                    "storage_unavailable",
-                    format!("publisher trust enrollment failed: {other:?}"),
-                ),
-            })?;
-
-            // Feed the verified archive bytes through the single existing chunked upload -> install pipeline.
-            // Derive upload request_id deterministically from (request_id, actual_sha) so even concurrent
-            // identical retries reuse the same upload handle instead of allocating redundant uploads.
-            let upload_req_id = store_upload_request_id(request_id, &actual_sha);
-            let begin_upload =
-                LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
-                    request_id: upload_req_id,
-                    expected_size: archive_bytes.len() as u64,
-                    sha256: actual_sha.clone(),
-                });
-            let mut upload_cmd =
-                KernelCommand::from_local_request("store-upload", None, None, &begin_upload);
-            upload_cmd.caller.user_id = Some(owner.clone());
-            let LocalDaemonResponse::AppPackageUploadStatus { upload } = runtime
-                .app_control()
-                .execute(&upload_cmd, &begin_upload)
-                .await
-                .ok_or_else(|| {
-                    store_error("storage_unavailable", "App upload service unavailable")
-                })?
-            else {
-                return Err(store_error(
-                    "store_upload_failed",
-                    "failed to initialize App package upload",
-                ));
-            };
-
-            if upload.phase == AppPackageUploadPhase::Receiving {
-                const CHUNK_SIZE: usize = 512 * 1024;
-                let mut offset = upload.accepted_bytes;
-                let start = usize::try_from(offset).unwrap_or(archive_bytes.len());
-                if start < archive_bytes.len() {
-                    for chunk in archive_bytes[start..].chunks(CHUNK_SIZE) {
-                        let chunk_sha = format!("sha256:{:x}", Sha256::digest(chunk));
-                        let put_req = LocalDaemonRequest::PutAppPackageUploadChunk(
-                            PutAppPackageUploadChunkRequest {
-                                handle: upload.handle.clone(),
-                                offset,
-                                data_base64: base64::engine::general_purpose::STANDARD
-                                    .encode(chunk),
-                                chunk_sha256: chunk_sha,
-                            },
-                        );
-                        let mut put_cmd = KernelCommand::from_local_request(
-                            "store-upload-chunk",
-                            None,
-                            None,
-                            &put_req,
-                        );
-                        put_cmd.caller.user_id = Some(owner.clone());
-                        match runtime.app_control().execute(&put_cmd, &put_req).await {
-                            Some(LocalDaemonResponse::AppPackageUploadStatus { .. }) => {}
-                            _ => {
-                                return Err(store_error(
-                                    "store_upload_failed",
-                                    "failed while uploading App package chunk",
-                                ));
-                            }
-                        }
-                        offset += chunk.len() as u64;
-                    }
-                }
-            }
-
-            let install_req = if let Some(existing) = installed.get(app_id) {
-                LocalDaemonRequest::BeginAppUpdate(BeginAppUpdateRequest {
-                    request_id: request_id.clone(),
-                    session_id: target_session,
-                    installation_id: existing.installation_id.clone(),
-                    expected_generation: existing.generation.to_string(),
-                    upload_handle: upload.handle,
-                    expected_package_digest: actual_sha,
-                    source: AcquisitionSource::Library,
-                })
-            } else {
-                LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
-                    request_id: request_id.clone(),
-                    session_id: target_session,
-                    upload_handle: upload.handle,
-                    expected_package_digest: actual_sha,
-                    source: AcquisitionSource::Library,
-                })
-            };
-            let mut install_cmd =
-                KernelCommand::from_local_request("store-install", None, None, &install_req);
-            install_cmd.caller.user_id = Some(owner);
-
-            #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-            let response = runtime
-                .app_control()
-                .installs()
-                .execute(runtime, &install_cmd, &install_req)
-                .await
-                .ok_or_else(|| {
-                    store_error("storage_unavailable", "App install service unavailable")
-                })?;
-
-            #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-            let response = return Err(store_error(
-                "unsupported_platform",
-                "App installs are not supported on this platform",
             ));
+        }
 
-            match response {
-                LocalDaemonResponse::AppInstallOperationStatus { operation } => {
-                    Ok(LocalDaemonResponse::Store {
-                        result: StoreResponse::InstallStarted {
-                            operation: Box::new(operation),
+        // Ensure the verified Store publisher key is enrolled for this owner unless explicitly revoked.
+        let enroll_store = runtime.durable_state_store().clone();
+        let enroll_owner = owner.clone();
+        let enroll_key = verified_key.clone();
+        tokio::task::spawn_blocking(move || {
+            ensure_trusted_publisher_enrolled(&enroll_store, &enroll_owner, &enroll_key)
+        })
+        .await
+        .map_err(|_| store_error("storage_unavailable", "publisher trust check failed"))?
+        .map_err(|err| match err {
+            AppPublisherError::Trust(PublisherTrustError::Revoked) => store_error(
+                "publisher_revoked",
+                "This publisher was revoked on this machine; re-enroll it in Settings before installing.",
+            ),
+            other => store_error(
+                "storage_unavailable",
+                format!("publisher trust enrollment failed: {other:?}"),
+            ),
+        })?;
+
+        // Feed the verified archive bytes through the single existing chunked upload -> install pipeline.
+        // Derive upload request_id deterministically from (request_id, actual_sha) so even concurrent
+        // identical retries reuse the same upload handle instead of allocating redundant uploads.
+        let upload_req_id = store_upload_request_id(&request_id, &actual_sha);
+        let begin_upload =
+            LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
+                request_id: upload_req_id,
+                expected_size: archive_bytes.len() as u64,
+                sha256: actual_sha.clone(),
+            });
+        let mut upload_cmd =
+            KernelCommand::from_local_request("store-upload", None, None, &begin_upload);
+        upload_cmd.caller.user_id = Some(owner.clone());
+        let LocalDaemonResponse::AppPackageUploadStatus { upload } = runtime
+            .app_control()
+            .execute(&upload_cmd, &begin_upload)
+            .await
+            .ok_or_else(|| store_error("storage_unavailable", "App upload service unavailable"))?
+        else {
+            return Err(store_error(
+                "store_upload_failed",
+                "failed to initialize App package upload",
+            ));
+        };
+
+        if upload.phase == AppPackageUploadPhase::Receiving {
+            const CHUNK_SIZE: usize = 512 * 1024;
+            let mut offset = upload.accepted_bytes;
+            let start = usize::try_from(offset).unwrap_or(archive_bytes.len());
+            if start < archive_bytes.len() {
+                for chunk in archive_bytes[start..].chunks(CHUNK_SIZE) {
+                    let chunk_sha = format!("sha256:{:x}", Sha256::digest(chunk));
+                    let put_req = LocalDaemonRequest::PutAppPackageUploadChunk(
+                        PutAppPackageUploadChunkRequest {
+                            handle: upload.handle.clone(),
+                            offset,
+                            data_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                            chunk_sha256: chunk_sha,
                         },
-                    })
+                    );
+                    let mut put_cmd = KernelCommand::from_local_request(
+                        "store-upload-chunk",
+                        None,
+                        None,
+                        &put_req,
+                    );
+                    put_cmd.caller.user_id = Some(owner.clone());
+                    match runtime.app_control().execute(&put_cmd, &put_req).await {
+                        Some(LocalDaemonResponse::AppPackageUploadStatus { .. }) => {}
+                        _ => {
+                            return Err(store_error(
+                                "store_upload_failed",
+                                "failed while uploading App package chunk",
+                            ));
+                        }
+                    }
+                    offset += chunk.len() as u64;
                 }
-                LocalDaemonResponse::AppRequestFailed { code } => Err(store_error(
-                    "store_install_failed",
-                    format!("App install rejected ({code:?})"),
-                )),
-                _ => Err(store_error(
-                    "store_install_failed",
-                    "unexpected response from App install controller",
-                )),
             }
+        }
+
+        let install_req = if let Some(existing) = existing {
+            LocalDaemonRequest::BeginAppUpdate(BeginAppUpdateRequest {
+                request_id: request_id.clone(),
+                session_id: target_session,
+                installation_id: existing.installation_id.clone(),
+                expected_generation: existing.generation.to_string(),
+                upload_handle: upload.handle,
+                expected_package_digest: actual_sha,
+                source: AcquisitionSource::Library,
+            })
+        } else {
+            LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+                request_id: request_id.clone(),
+                session_id: target_session,
+                upload_handle: upload.handle,
+                expected_package_digest: actual_sha,
+                source: AcquisitionSource::Library,
+            })
+        };
+        let mut install_cmd =
+            KernelCommand::from_local_request("store-install", None, None, &install_req);
+        install_cmd.caller.user_id = Some(owner);
+
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        let response = runtime
+            .app_control()
+            .installs()
+            .execute(runtime, &install_cmd, &install_req)
+            .await
+            .ok_or_else(|| store_error("storage_unavailable", "App install service unavailable"))?;
+
+        #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+        let response = return Err(store_error(
+            "unsupported_platform",
+            "App installs are not supported on this platform",
+        ));
+
+        match response {
+            LocalDaemonResponse::AppInstallOperationStatus { operation } => {
+                Ok(LocalDaemonResponse::Store {
+                    result: StoreResponse::InstallStarted {
+                        operation: Box::new(operation),
+                    },
+                })
+            }
+            LocalDaemonResponse::AppRequestFailed { code } => Err(store_error(
+                "store_install_failed",
+                format!("App install rejected ({code:?})"),
+            )),
+            _ => Err(store_error(
+                "store_install_failed",
+                "unexpected response from App install controller",
+            )),
         }
     }
 }
@@ -1585,9 +1664,56 @@ pub(crate) async fn dispatch_store_tool(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    pub(super) fn runtime_for(config: &DaemonConfig) -> KernelRuntimeState {
+        let app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
+        let cfg_store = app.config_projection_store();
+        let sessions = app.session_state_store();
+        let agents = app.agents().clone();
+        let attachments = app.attachments().clone();
+        let providers = app.providers().clone();
+        let tracking = app.provider_process_tracking_store();
+        let slices = app.slices();
+        let projection = app.session_state_projection_store();
+        let runs = app.provider_run_projection_store();
+        let history = app.operational_history_store();
+        let durable = app.durable_state_store();
+        let prompts = app.prompt_state_owner();
+        let turns = app.active_turn_store();
+        let activity = app.prompt_activity_store();
+        let claims = app.prompt_workspace_claim_store();
+        let outputs = app.structured_output_record_store();
+        let terminal = app.terminal_stream_store();
+        let workflow = app.workflow_design_event_store();
+        let meta = app.metaagent_event_store();
+        let workspace = app.workspace_coordinator();
+        KernelRuntimeState::new_with_owned_state(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            cfg_store,
+            sessions,
+            agents,
+            attachments,
+            providers,
+            tracking,
+            slices,
+            projection,
+            runs,
+            history,
+            durable,
+            prompts,
+            turns,
+            activity,
+            claims,
+            outputs,
+            terminal,
+            workflow,
+            meta,
+            workspace,
+        )
+    }
 
     /// Serves one package of `len` bytes over loopback HTTP at `bytes_per_sec`, the way a slow phone
     /// link delivers it. With `stall_after`, it stops sending after that many bytes and holds the
@@ -1643,7 +1769,7 @@ mod tests {
         let len = 13_252_608;
         let url = serve_paced(len, 6_000_000 / 8, None, len);
         let started = Instant::now();
-        let bytes = download_package(&url, len as u64, 64 << 20, STORE_PACKAGE_DOWNLOAD)
+        let bytes = download_package(&url, len as u64, 64 << 20, STORE_PACKAGE_DOWNLOAD, &|_| {})
             .expect("a steadily moving 13 MB download completes");
         assert_eq!(bytes.len(), len);
         assert!(
@@ -1662,7 +1788,7 @@ mod tests {
         let len = 1_000_000;
         let url = serve_paced(len, 10_000_000, Some(200_000), len);
         let started = Instant::now();
-        let error = download_package(&url, len as u64, 64 << 20, limits).unwrap_err();
+        let error = download_package(&url, len as u64, 64 << 20, limits, &|_| {}).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -1691,7 +1817,7 @@ mod tests {
         let len = 1_000_000;
         // 250 kB/s moves steadily but would need 4 s; the cap for 1 MB at 1 MB/s is 1 s + 1 s.
         let url = serve_paced(len, 250_000, None, len);
-        let error = download_package(&url, len as u64, 64 << 20, limits).unwrap_err();
+        let error = download_package(&url, len as u64, 64 << 20, limits, &|_| {}).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -1741,6 +1867,7 @@ mod tests {
             1000,
             64 << 20,
             limits,
+            &|_| {},
         )
         .unwrap_err();
         assert!(
@@ -1842,6 +1969,7 @@ mod tests {
             64 * 1024,
             64 << 20,
             limits,
+            &|_| {},
         );
         let error = result.unwrap_err();
         assert!(
@@ -1915,6 +2043,7 @@ mod tests {
             64 * 1024,
             64 << 20,
             limits,
+            &|_| {},
         );
         let error = result.unwrap_err();
         assert!(
@@ -1959,7 +2088,8 @@ mod tests {
     #[test]
     fn a_package_larger_than_its_signed_size_is_refused() {
         let url = serve_paced(300_000, 50_000_000, None, 300_000);
-        let error = download_package(&url, 200_000, 64 << 20, STORE_PACKAGE_DOWNLOAD).unwrap_err();
+        let error =
+            download_package(&url, 200_000, 64 << 20, STORE_PACKAGE_DOWNLOAD, &|_| {}).unwrap_err();
         assert!(
             error.to_string().contains("larger than its signed size"),
             "{error}"
@@ -1969,6 +2099,7 @@ mod tests {
             70 << 20,
             64 << 20,
             STORE_PACKAGE_DOWNLOAD,
+            &|_| {},
         )
         .unwrap_err();
         assert!(
@@ -1997,7 +2128,7 @@ mod tests {
         let len = 96 * 1024;
         let url = serve_paced(len, 48 * 1024, None, len);
         let started = Instant::now();
-        let bytes = download_package(&url, len as u64, 64 << 20, limits)
+        let bytes = download_package(&url, len as u64, 64 << 20, limits, &|_| {})
             .expect("steadily streaming package must succeed past first_byte timeout");
         assert_eq!(bytes.len(), len);
         assert!(started.elapsed() > limits.first_byte);
@@ -2019,6 +2150,7 @@ mod tests {
             1024,
             64 << 20,
             limits,
+            &|_| {},
         )
         .unwrap_err();
         assert!(
@@ -2292,50 +2424,7 @@ mod tests {
 
         assert_eq!(config.user_config.store.configured_url().unwrap(), None);
 
-        let app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
-        let cfg_store = app.config_projection_store();
-        let sessions = app.session_state_store();
-        let agents = app.agents().clone();
-        let attachments = app.attachments().clone();
-        let providers = app.providers().clone();
-        let tracking = app.provider_process_tracking_store();
-        let slices = app.slices();
-        let projection = app.session_state_projection_store();
-        let runs = app.provider_run_projection_store();
-        let history = app.operational_history_store();
-        let durable = app.durable_state_store();
-        let prompts = app.prompt_state_owner();
-        let turns = app.active_turn_store();
-        let activity = app.prompt_activity_store();
-        let claims = app.prompt_workspace_claim_store();
-        let outputs = app.structured_output_record_store();
-        let terminal = app.terminal_stream_store();
-        let workflow = app.workflow_design_event_store();
-        let meta = app.metaagent_event_store();
-        let workspace = app.workspace_coordinator();
-        let runtime = KernelRuntimeState::new_with_owned_state(
-            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
-            cfg_store,
-            sessions,
-            agents,
-            attachments,
-            providers,
-            tracking,
-            slices,
-            projection,
-            runs,
-            history,
-            durable,
-            prompts,
-            turns,
-            activity,
-            claims,
-            outputs,
-            terminal,
-            workflow,
-            meta,
-            workspace,
-        );
+        let runtime = runtime_for(&config);
         let req = LocalDaemonRequest::Store(StoreRequest::List {
             query: None,
             category: None,
