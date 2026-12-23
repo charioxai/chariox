@@ -36,8 +36,11 @@ TOUCH_ACTIVITY_COALESCE_SECS = 0.25
 
 MM = "org.freedesktop.ModemManager1"
 VOICE = MM + ".Modem.Voice"
-# MMCallState: RINGING_IN = 3. Wake on incoming call and keep lit while ringing.
+# MMCallState: DIALING=1, RINGING_OUT=2, RINGING_IN=3, ACTIVE=4, HELD=5, WAITING=6.
+# Wake on incoming ringing call; keep lit while ringing or while any call is active so
+# Hang up and Mute stay reachable on the lock screen (proximity still darkens at the ear).
 MM_CALL_RINGING_IN = 3
+MM_CALL_ACTIVE_STATES = frozenset({1, 2, 4, 5, 6})
 
 WLR_OUTPUT_POWER_MANAGER = "zwlr_output_power_manager_v1"
 WLR_OUTPUT_POWER_OFF = 0
@@ -464,6 +467,7 @@ class ScreenController:
         self.cover_visible = False
         self.cover_committed = False
         self.ringing_in = False
+        self.call_active = False
         # What the page says it has drawn. A page that never reports leaves the cover to the clock, as before row 1617.
         self.page_reports = False
         self.page_lock = False
@@ -484,15 +488,19 @@ class ScreenController:
         self._absorb_until = 0.0
         self._last_touch_reset = -1e9
 
+    @property
+    def in_call(self):
+        return self.ringing_in or self.call_active
+
     def _waits_for_page(self):
         """Whether what lies under the cover may still be the unlocked screen."""
         if not self.locked:
-            return self._lock_pending and not self.ringing_in
+            return self._lock_pending and not self.in_call
         if not self.page_reports:
-            return not self._lock_paint_confirmed and not self.ringing_in
+            return not self._lock_paint_confirmed and not self.in_call
         if self.page_call:
             return False
-        return self.ringing_in or not self._lock_paint_confirmed
+        return self.in_call or not self._lock_paint_confirmed
 
     def _hold_for_page(self, now):
         """Keeps the cover up until the page reports; a page that stays silent leaves a neutral picture, not black."""
@@ -520,7 +528,7 @@ class ScreenController:
 
     def _may_go_dark(self):
         uncovered = not self.cover_visible or self.cover_neutral
-        return self.locked and not self.screen_off and uncovered and not self.ringing_in
+        return self.locked and not self.screen_off and uncovered and not self.in_call
 
     def _disarm_idle(self):
         self._idle_deadline = None
@@ -692,7 +700,7 @@ class ScreenController:
         self._lock_pending = False
         self._locked_at = now if self.locked else None
         self._lock_paint_confirmed = False
-        if self.locked and not self.screen_off and not self.ringing_in:
+        if self.locked and not self.screen_off and not self.in_call:
             self._arm_idle(now)
 
     def on_lock_changed(self, locked, pin_configured, now):
@@ -706,12 +714,14 @@ class ScreenController:
                 self._locked_at = now
             # The page can be quicker than the lock file.
             self._lock_paint_confirmed = self.page_lock and not self._page_lock_is_old
-            if not self.ringing_in and not (was_pending and not self.screen_off):
+            if not self.in_call and not (was_pending and not self.screen_off):
                 if not self.screen_off:
                     self._blanked_by_lock_at = now
                 self._request_blank(now)
-            elif not self.ringing_in and not self.screen_off and not self.cover_visible:
+            elif not self.in_call and not self.screen_off and not self.cover_visible:
                 self._arm_idle(now)
+            elif self.in_call and not self.screen_off and not self.cover_visible:
+                self._uncovered_for_call = not self._lock_paint_confirmed
             if self.page_reports and self.cover_visible and not self.screen_off:
                 if self._waits_for_page():
                     self._hold_for_page(now)
@@ -782,7 +792,7 @@ class ScreenController:
             return None
         if self.cover_visible:
             return None
-        if self.locked and not self.ringing_in:
+        if self.locked and not self.in_call:
             if (now - self._last_touch_reset) >= TOUCH_ACTIVITY_COALESCE_SECS:
                 self._last_touch_reset = now
                 self._arm_idle(now)
@@ -797,10 +807,15 @@ class ScreenController:
         return None
 
     def on_call_ringing(self, ringing_in, now):
+        return self.on_call_state(ringing_in, self.call_active, now)
+
+    def on_call_state(self, ringing_in, call_active, now):
         ringing_in = bool(ringing_in)
-        if ringing_in == self.ringing_in:
+        call_active = bool(call_active)
+        if ringing_in == self.ringing_in and call_active == self.call_active:
             return None
         self.ringing_in = ringing_in
+        self.call_active = call_active
         if ringing_in:
             self._disarm_idle()
             if self.screen_off:
@@ -814,6 +829,14 @@ class ScreenController:
                 return "hold_cover"
             if self.cover_visible:
                 self._hide_cover_now()
+            return "hold_awake"
+        if call_active:
+            self._disarm_idle()
+            if self.cover_neutral:
+                self._show_neutral(False)
+            if self.cover_visible and not self.screen_off and self.page_reports and not self._waits_for_page():
+                self._release_when_drawn(now)
+                return "drawn"
             return "hold_awake"
         if self.cover_neutral:
             self._show_neutral(False)
@@ -1343,12 +1366,14 @@ class ScreenGuard:
             self._update_calls()
 
     def _update_calls(self, *_):
-        ringing = any(
-            self._cached(proxy, "State") == MM_CALL_RINGING_IN
+        states = [
+            self._cached(proxy, "State")
             for proxy in self._calls.values()
             if proxy
-        )
-        self.controller.on_call_ringing(ringing, time.monotonic())
+        ]
+        ringing = MM_CALL_RINGING_IN in states
+        active = any(state in MM_CALL_ACTIVE_STATES for state in states)
+        self.controller.on_call_state(ringing, active, time.monotonic())
 
     def dispose(self):
         self._cancel_idle()
