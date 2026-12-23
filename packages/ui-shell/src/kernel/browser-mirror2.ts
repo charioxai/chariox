@@ -173,6 +173,8 @@ type FocusBoundary = { refusedThrough: number; error?: unknown }
 const unaddressed = (action: Mirror2Input): boolean => action.kind === 'key' || action.kind === 'text' && !action.node_id
 const keyAction = (key: string, shiftKey: boolean): Mirror2Action | null =>
   key === ' ' && shiftKey ? { kind: 'key', key: 'Shift+Space' } : /^[^\p{C}]$/u.test(key) ? { kind: 'key', key } : SPECIAL_KEYS.includes(key) ? { kind: 'key', key: shiftKey && SHIFTED_KEYS.includes(key) ? `Shift+${key}` : key } : null
+// The keys the kernel takes with a Shift; with every other one Shift changes nothing.
+const shiftedKey = (key: string): Mirror2Action => ({ kind: 'key', key: [...SHIFTED_KEYS, 'Space', 'PageUp', 'PageDown'].includes(key) ? `Shift+${key}` : key })
 const touchFirst = (): boolean => globalThis.matchMedia?.('(pointer: coarse)').matches === true
 // Cloud undo/redo go to the kernel's editor as its own (Linux Chromium) chords, Control=2 and Shift=8,
 // as named mirror keys from protocol 530 (before: the document-bound display_input key with 517 modifiers).
@@ -600,7 +602,7 @@ export class BrowserMirror2Renderer {
     // One letter is a key press, as when it is typed on the page: a page without a field of its own hears it too.
     // A key kept with its Shift for the video goes by the name it has here.
     const named = action.kind === 'text' ? keyAction(action.text, false)
-      : 'modifiers' in action && action.modifiers === 8 ? keyAction(action.key === 'Space' ? ' ' : action.key, true) : null
+      : 'modifiers' in action && action.modifiers === 8 ? shiftedKey(action.key) : null
     this.typeAhead.push({ action: named ?? action, at: performance.now(), page: document_id })
     this.flushTypeAhead()
   }
