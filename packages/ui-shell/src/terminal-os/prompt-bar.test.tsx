@@ -21,7 +21,8 @@ test("WT-07 the Prompt bar has a field with plus, mute, microphone and Send icon
 
 test("row 1813: context-window ring lives inside the + menu instead of the prompt bar on desktop and phone", async t => {
   for (const compact of [false, true]) {
-    const shell = await mount(t, {
+    await t.test(compact ? "phone" : "desktop", async sub => {
+      const shell = await mount(sub, {
       compact,
       beforeStart: ({ kernel }) => {
         const send = kernel.send.bind(kernel)
@@ -58,7 +59,8 @@ test("row 1813: context-window ring lives inside the + menu instead of the promp
     const usageItem = shell.doc.querySelector<HTMLButtonElement>(".prompt-plus-menu [data-action='agent-usage']")
     assert.ok(usageItem, `compact=${compact}: usage item must appear inside + menu`)
     assert.ok(usageItem.querySelector(".prompt-context-ring"), `compact=${compact}: usage item renders the context ring`)
-    await act(async () => { usageItem.click(); await new Promise(resolve => setTimeout(resolve, 25)) })
-    assert.ok(shell.doc.querySelector("[data-agent-usage-menu]"), `compact=${compact}: clicking usage item opens AgentUsageMenu`)
+      await act(async () => { usageItem.click(); await new Promise(resolve => setTimeout(resolve, 25)) })
+      assert.ok(shell.doc.querySelector("[data-agent-usage-menu]"), `compact=${compact}: clicking usage item opens AgentUsageMenu`)
+    })
   }
 })
