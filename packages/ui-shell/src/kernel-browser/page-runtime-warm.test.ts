@@ -264,11 +264,11 @@ test("row 1524: only a video that moves in the shown page holds the screen, neve
   assert.equal(moving, false, "a page that ends holds nothing")
 })
 
-for (const [name, busy] of [["failed", false], ["found the display not ready", true]] as const) test(`row 1448 preparing the parked stream comes again after it ${name}, and stops once it is there`, async t => {
+for (const [name, busy, other] of [["failed", false, false], ["found the display not ready", true, false], ["met a page that was just opening", false, true]] as const) test(`row 1448 preparing the parked stream comes again after it ${name}, and stops once it is there`, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const watched = makeWatched(true), displayReady = makeWatched(true)
   const { container, canvas } = makeFakeDom()
-  let displayCalls = 0
+  let displayCalls = 0, closes = 0
   const parks: boolean[] = []
   const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
   const page = startBrowserPage({
@@ -281,7 +281,8 @@ for (const [name, busy] of [["failed", false], ["found the display not ready", t
       return { renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } as never
     },
     display: async () => {
-      if (++displayCalls === 1 && !busy) throw Error("display busy")
+      if (++displayCalls === 1 && other) return { tabDisplay: false, next: () => new Promise(() => {}), close: async () => { closes++ } } as never
+      if (displayCalls === 1 && !busy) throw Error("display busy")
       return { tabDisplay: true, park: async (parked: boolean) => { parks.push(parked) }, next: () => new Promise(() => {}), close: async () => {} } as never
     },
   })
@@ -294,4 +295,27 @@ for (const [name, busy] of [["failed", false], ["found the display not ready", t
   assert.equal(displayCalls, busy ? 1 : 2); assert.deepEqual(parks, [true])
   for (let i = 0; i < 40; i++) { t.mock.timers.tick(1000); await settle() }
   assert.equal(displayCalls, busy ? 1 : 2, "a prepared stream is not asked for again")
+  assert.equal(closes, other ? 1 : 0)
+})
+
+test("row 1448 a page that never gets a parked stream is asked three times, not for ever", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { container, canvas } = makeFakeDom()
+  let displayCalls = 0, closes = 0
+  const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
+  const page = startBrowserPage({
+    client: { localDaemonProtocolVersion: 1100, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-bg", generation: 1, device_scale_factor: 1 }, container, canvas, watched: makeWatched(true), onMode() {}, onError() {}, onMirror() {},
+  }, {
+    mirror: async () => { throw Error("v1 unused") },
+    mirror2: async (_client, _container, _binding, callbacks) => {
+      queueMicrotask(() => callbacks.packet?.(completePacket as never))
+      return { renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } as never
+    },
+    display: async () => { displayCalls++; return { tabDisplay: false, next: () => new Promise(() => {}), close: async () => { closes++ } } as never },
+  })
+  t.after(async () => { await page.close() })
+  await settle()
+  for (let i = 0; i < 60; i++) { t.mock.timers.tick(1000); await settle() }
+  assert.equal(displayCalls, 3); assert.equal(closes, 3)
 })
