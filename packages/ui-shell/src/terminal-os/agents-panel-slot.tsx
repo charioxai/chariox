@@ -85,8 +85,12 @@ export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, com
   useLayoutEffect(() => {
     const element = slot.current, behind = shade.current, host = element?.parentElement
     if (!open || !element || !behind || !host) return
-    const list = element.querySelector<HTMLElement>(".agents-list")
-    leave.current = () => { leaveMoving(behind, { host }); leaveMoving(element, { host, ...(list ? { scroller: list } : {}) }) }
+    leave.current = () => {
+      // The list of the first picture is replaced by the whole one while the panel is open.
+      const list = element.querySelector<HTMLElement>(".agents-list")
+      leaveMoving(behind, { host })
+      leaveMoving(element, { host, ...(list ? { scroller: list } : {}) })
+    }
   }, [open, compact])
   useFastTouchTap(slot, Boolean(compact && open), "[data-start-back], .agents-row, .agents-section-toggle, .agents-new-room", ".agents-list")
   useEffect(() => {

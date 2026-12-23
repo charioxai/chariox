@@ -13,13 +13,14 @@ export function batteryMode(doc: Document): BatteryMode {
   return doc.documentElement.dataset.batteryMode === "saving" ? "saving" : "normal"
 }
 
-const saving = ':root[data-battery-mode="saving"] .terminal-os'
+// A dialog can stand beside the interface, on the page itself (the picture editor), and the keyboard goes into it.
+const root = ':root[data-battery-mode="saving"]', saving = `${root} .terminal-os`
 
 export const batteryModeStyles = `
 .terminal-os { --move-duration: var(--desk-slide-duration); }
 ${saving} .kernel-status-dot:is(.connecting, .reconnecting):empty, ${saving} .kernel-status-dot svg { animation-timing-function: steps(8, end); }
 @media (max-width: 700px) {
-  ${saving} { --move-duration: calc(var(--desk-slide-duration) * 0.18); }
+  ${saving}, ${root} dialog { --move-duration: calc(var(--desk-slide-duration) * 0.18); }
   ${saving} :is(
     .room-card-state.working, .agent-dot.working,
     .files-transfer-spinner, .store-progress-ring[data-indeterminate="true"], .workspace-panel-button-spinner,
@@ -29,6 +30,6 @@ ${saving} .kernel-status-dot:is(.connecting, .reconnecting):empty, ${saving} .ke
     .ap-step.live > .ap-step-row .ap-what, .freeform-blob-title[data-running="true"], .ap-skeleton, .ap-image-loading, .loading-mark-icon,
     .app-view-progress.is-indeterminate .app-view-progress-bar, .kernel-browser-tab-loading-bar
   ), ${saving} .ds-badge[data-animated="true"][data-tone="working"]::before, ${saving} .session-working-meter::before { animation-timing-function: steps(4, end); }
-  ${saving} .phone-inapp-kbd, ${saving} .phone-inapp-kbd[hidden], ${saving} .shell > .prompt-bar[data-phone-typing="true"] { transition: none; }
+  ${root} .phone-inapp-kbd, ${root} .phone-inapp-kbd[hidden], ${saving} .shell > .prompt-bar[data-phone-typing="true"] { transition: none; }
 }
 `

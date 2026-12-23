@@ -13,7 +13,7 @@ import { AgentsPanelSlot, type AgentsPanelState } from "./agents-panel-slot.js"
 function phone(t: TestContext) {
   const before = window.matchMedia, page = document.createElement("div")
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-  window.matchMedia = ((query: string) => ({ matches: true, media: query })) as typeof window.matchMedia
+  window.matchMedia = ((query: string) => ({ matches: !query.includes(": reduce"), media: query })) as typeof window.matchMedia
   Object.assign(window.HTMLElement.prototype, { animate: () => ({}) })
   page.className = "terminal-os"; page.innerHTML = '<div class="shell" data-phone-window="true"></div>'; document.body.append(page)
   const shell = page.firstElementChild as HTMLElement
@@ -104,6 +104,16 @@ test("row 1394: the Start panel moves out above its shade, and only once", async
   await show(true); assert.equal(shell.querySelectorAll("[data-phone-start-panel]:not([data-leaving])").length, 1, "Start opens again while the old one leaves")
   for (const part of left) part.dispatchEvent(new window.Event("animationend"))
   assert.equal(shell.querySelectorAll("[data-leaving]").length, 0); assert.equal(shell.querySelectorAll("[data-phone-start-panel]").length, 1)
+})
+
+test("row 1394: the Start panel leaves with its list where the person had scrolled it, also when that list came later", async t => {
+  const { shell } = phone(t), root = createRoot(shell), places: number[] = []
+  const show = (open: boolean, list: string) => act(async () => root.render(<AgentsPanelSlot compact start={() => null} panel={{ open, controls: { phone: {}, width: "compact", pinned: false, close: () => {} } } as unknown as AgentsPanelState}>{() => <div key={list} className="agents-list" data-list={list} />}</AgentsPanelSlot>))
+  t.after(() => act(async () => root.unmount()))
+  await show(true, "first"); await show(true, "whole")
+  Object.defineProperty(shell.querySelector("[data-list=whole]"), "scrollTop", { get: () => 240, set: (top: number) => { places.push(top) } })
+  await show(false, "whole")
+  assert.deepEqual(places, [240])
 })
 
 test("row 1394: a menu pulled down over a sheet fades its own shade and leaves the one of that sheet", t => {

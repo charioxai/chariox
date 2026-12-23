@@ -4,8 +4,9 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import { readdirSync, readFileSync } from "node:fs"
 import test from "node:test"
-import { setBatteryMode } from "./battery-mode.js"
-import { leaveMoving, stopLeaving } from "./phone-leave.js"
+import { batteryModeStyles, setBatteryMode } from "./battery-mode.js"
+import { afterLeaving, leaveMoving, stopLeaving } from "./phone-leave.js"
+import { phoneKeyboardStyles } from "./phone-keyboard/keyboard-styles.js"
 import { phoneModelSheetStyles } from "./phone-model-sheet.js"
 import { phoneQuickStyles } from "./phone-quick-styles.js"
 import { phoneShellStyles } from "./phone-shell-styles.js"
@@ -24,12 +25,12 @@ function declared(styles: string, element: Element, property: string): string[] 
 }
 
 /** One closed sheet: the owner calls leaveMoving and then takes the layer out, as React does. */
-async function close(mode: "normal" | "saving") {
+async function close(mode: "normal" | "saving", still = false) {
   setBatteryMode(document, mode)
   const host = document.createElement("div"), layer = document.createElement("div"), next = document.createElement("button")
   layer.innerHTML = '<div aria-modal="true" data-phone-sheet></div>'; host.append(layer, next); document.body.append(host)
   const before = window.matchMedia
-  window.matchMedia = ((query: string) => ({ matches: true, media: query })) as typeof window.matchMedia
+  window.matchMedia = ((query: string) => ({ matches: query.includes(": reduce") === still, media: query })) as typeof window.matchMedia
   Object.assign(layer, { animate: () => ({}) })
   leaveMoving(layer); layer.remove()
   await Promise.resolve(); window.matchMedia = before; setBatteryMode(document, "normal")
@@ -50,6 +51,32 @@ test("row 1394: a closed phone sheet moves out without taking a touch, and is go
 test("row 1394: in the battery saving mode a closed phone sheet is just gone", async () => {
   const { host, layer } = await close("saving")
   assert.ok(!host.contains(layer)); host.remove()
+})
+
+test("row 1394: where the person wants no movement a closed surface is just gone, and what it shows is free at once", async () => {
+  const { host, layer } = await close("normal", true)
+  assert.ok(!host.contains(layer)); host.remove()
+  const before = window.matchMedia, freed: string[] = []
+  try {
+    window.matchMedia = ((query: string) => ({ matches: query.includes(": reduce"), media: query })) as typeof window.matchMedia
+    afterLeaving(document, () => freed.push("no movement"))
+    window.matchMedia = ((query: string) => ({ matches: false, media: query })) as typeof window.matchMedia
+    setBatteryMode(document, "saving"); afterLeaving(document, () => freed.push("saving")); setBatteryMode(document, "normal")
+    afterLeaving(document, () => freed.push("moves"))()
+  } finally { window.matchMedia = before; setBatteryMode(document, "normal") }
+  assert.deepEqual(freed, ["no movement", "saving"])
+})
+
+test("row 1394: in the saving mode and without movement the keyboard is gone at once, also above a dialog beside the interface", () => {
+  const dialog = document.createElement("dialog"); dialog.innerHTML = '<div class="phone-inapp-kbd" hidden></div>'; document.body.append(dialog)
+  const keyboard = dialog.firstElementChild!
+  try {
+    setBatteryMode(document, "saving")
+    assert.ok(declared(batteryModeStyles, keyboard, "transition").includes("none")); assert.equal(declared(batteryModeStyles, dialog, "--move-duration").length, 1)
+    setBatteryMode(document, "normal")
+    assert.deepEqual(declared(batteryModeStyles, keyboard, "transition"), []); assert.deepEqual(declared(batteryModeStyles, dialog, "--move-duration"), [])
+    assert.match(phoneKeyboardStyles, /@media \(prefers-reduced-motion: reduce\) \{ \.phone-inapp-kbd, \.phone-inapp-kbd\[hidden\] \{ transition: none; \} \}/)
+  } finally { setBatteryMode(document, "normal"); dialog.remove() }
 })
 
 test("row 1394: no style holds or outranks the way out of a phone surface", () => {
@@ -104,7 +131,7 @@ test("row 1394: quick settings leave below the phone's status bar, where they we
 
 test("row 1394: a sheet its owner only hides moves out too, and comes back whole when it is opened again on the way", async () => {
   const host = document.createElement("div"), layer = document.createElement("div"); host.append(layer); document.body.append(host)
-  const before = window.matchMedia; window.matchMedia = ((query: string) => ({ matches: true, media: query })) as typeof window.matchMedia
+  const before = window.matchMedia; window.matchMedia = ((query: string) => ({ matches: !query.includes(": reduce"), media: query })) as typeof window.matchMedia
   Object.assign(layer, { animate: () => ({}) }); let dressed = 0
   const hide = async () => { leaveMoving(layer, { dress: () => { dressed += 1; return () => { dressed -= 1 } } }); layer.hidden = true; await Promise.resolve() }
   const clean = () => { assert.ok(host.contains(layer)); assert.equal(layer.inert, false); assert.equal(layer.hasAttribute("aria-hidden"), false); assert.equal(layer.dataset.leaving, undefined); assert.equal(dressed, 0) }

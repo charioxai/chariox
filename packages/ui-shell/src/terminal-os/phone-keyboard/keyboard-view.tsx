@@ -364,7 +364,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
       return () => { if (modalHost.dataset.leaving === undefined) delete modalHost.dataset.phoneKbdOpen }
     }
     // It goes down where it stands, above the dialog; outside of it, it would be another element that never was in view.
-    return afterLeaving(() => {
+    return afterLeaving(el.ownerDocument, () => {
       try { el.hidePopover?.() } catch { /* already closed or unsupported */ }
       delete modalHost.dataset.phoneKbdOpen
       setModalHost(null)

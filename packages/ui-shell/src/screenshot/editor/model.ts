@@ -121,5 +121,5 @@ export class ScreenshotEditorModel {
     finally { flat.width = 0; flat.height = 0 }
   }
   /** The picture stays on the canvas while the closed editor moves out. */
-  dispose() { this.disposed = true; afterLeaving(() => { this.canvas.width = 0; this.canvas.height = 0 }) }
+  dispose() { this.disposed = true; afterLeaving(this.canvas.ownerDocument, () => { this.canvas.width = 0; this.canvas.height = 0 }) }
 }

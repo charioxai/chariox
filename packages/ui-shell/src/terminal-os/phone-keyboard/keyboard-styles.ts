@@ -76,6 +76,7 @@ dialog.ds-modal[data-phone-kbd-open="true"] > .ds-modal-inner[data-phone-sheet] 
 @keyframes phone-kbd-leaves { from { transform: translate3d(0, 0, 0); } from, 99.9% { opacity: 1; clip-path: none; } }
 /* At the pace of the dialog, or a gap opens between the two. */
 dialog[data-leaving][data-phone-kbd-open] > .phone-inapp-kbd[hidden] { animation: phone-kbd-leaves var(--move-duration, 260ms) cubic-bezier(0.3, 0.2, 0.6, 0.9); }
+@media (prefers-reduced-motion: reduce) { .phone-inapp-kbd, .phone-inapp-kbd[hidden] { transition: none; } }
 .phone-inapp-kbd-strip {
   display: flex;
   align-items: center;

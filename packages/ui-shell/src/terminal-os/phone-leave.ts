@@ -6,6 +6,9 @@ import { batteryMode } from "./battery-mode.js"
 const latest = 600
 const leaving = new WeakMap<HTMLElement, () => void>()
 
+/** Not in the saving mode, and not where the person wants no movement. */
+const moves = (doc: Document) => batteryMode(doc) !== "saving" && !doc.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+
 interface Leave {
   /** Keeps its place. */
   readonly scroller?: HTMLElement
@@ -24,7 +27,7 @@ interface Leave {
  */
 export function leaveMoving(layer: HTMLElement, { scroller, topLayer = false, host: elsewhere, dress }: Leave = {}): void {
   const doc = layer.ownerDocument, host = elsewhere ?? layer.parentElement
-  if (!host || typeof layer.animate !== "function" || batteryMode(doc) === "saving" || !doc.defaultView?.matchMedia?.("(max-width: 700px) and (prefers-reduced-motion: no-preference)")?.matches) return
+  if (!host || typeof layer.animate !== "function" || !moves(doc) || !doc.defaultView?.matchMedia?.("(max-width: 700px)")?.matches) return
   const top = scroller?.scrollTop ?? 0
   queueMicrotask(() => {
     const kept = layer.isConnected
@@ -54,8 +57,12 @@ export function leaveMoving(layer: HTMLElement, { scroller, topLayer = false, ho
   })
 }
 
-/** Frees what a closed surface still shows, once it has moved out. The answer calls it off. */
-export function afterLeaving(free: () => void): () => void { const timer = setTimeout(free, latest); return () => clearTimeout(timer) }
+/** Frees what a closed surface still shows, once it has moved out; at once where nothing moves. The answer calls it off. */
+export function afterLeaving(doc: Document, free: () => void): () => void {
+  if (!moves(doc)) { free(); return () => {} }
+  const timer = setTimeout(free, latest)
+  return () => clearTimeout(timer)
+}
 
 /** The surface is opened again while it is still on its way out. */
 export function stopLeaving(layer: HTMLElement): void { leaving.get(layer)?.() }

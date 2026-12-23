@@ -227,7 +227,7 @@ test("Row 1167: PhoneModelSheet renders clean display names with zero raw model 
 
   // Row 1394: closed, the sheet moves out from the place it had, above a raised keyboard too.
   const before = window.matchMedia, scrim = host.querySelector<HTMLElement>(".phone-model-sheet-scrim")!
-  window.matchMedia = ((query: string) => ({ matches: true, media: query })) as typeof window.matchMedia
+  window.matchMedia = ((query: string) => ({ matches: !query.includes(": reduce"), media: query })) as typeof window.matchMedia
   Object.assign(scrim, { animate: () => ({}) }); scrim.style.height = "300px"
   try {
     await act(async () => { view.unmount() })
