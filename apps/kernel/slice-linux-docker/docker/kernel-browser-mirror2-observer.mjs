@@ -947,7 +947,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const viewOf = root => (root.ownerDocument ?? root).defaultView;
     const applies = (sheet, root) => !sheet.disabled && Boolean(viewOf(root)?.matchMedia(sheet.media.mediaText).matches);
     // While such a block does not apply, or only to some of the elements, what they show comes from other rules.
-    const showsOthers = (rule, view) => /^CSS(?:Container|Scope|StartingStyle)Rule$/.test(rule.constructor.name)
+    const showsOthers = (rule, view) => /^CSS(?:Container|Page|Scope|StartingStyle)Rule$/.test(rule.constructor.name)
       || rule.media && !view.matchMedia(rule.media.mediaText).matches || rule.constructor.name === 'CSSSupportsRule' && !CSS.supports(rule.conditionText);
     const shownDeclarations = (own, selector, root) => {
       if (!selector || !LOSSY.test(`;${own}`)) return own;
@@ -959,7 +959,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!LOSSY.test(`;${text}`) || showsOthers(rule, viewOf(root))) return text;
       const selector = rule.selectorText && parent ? resolveNestedSelector(parent, rule.selectorText) : rule.selectorText ?? parent;
       const own = rule.style ? shownDeclarations(rule.style.cssText, selector, root) : '';
-      if (rule.style && rule.selectorText === undefined) return selector ? `${own}\n` : text; // declarations after a nested rule; @font-face, @page
+      if (rule.style && rule.selectorText === undefined) return selector ? `${own}\n` : text; // declarations after a nested rule; @font-face
       let inner = ''; for (const child of rule.cssRules ?? []) inner += withShownValues(child, rule.style ? null : keep, root, selector);
       return `${rule.selectorText === undefined ? rule.cssText.slice(0, rule.cssText.indexOf('{')) : rule.selectorText} {${own}\n${inner}}\n`;
     };
@@ -1045,6 +1045,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         listened.add(root);
         if (root.nodeType === 9) for (const type of ['loading', 'loadingdone', 'loadingerror']) root.fonts.addEventListener(type, wake, { signal: listening.signal });
         const listen = (type, fn) => root.addEventListener(type, fn, { capture: true, passive: true, signal: listening.signal });
+        for (const type of ['transitionend', 'transitioncancel']) listen(type, shownSettled);
         if (root.nodeType === 9) { listen('readystatechange', wake); listen('fullscreenchange', wake); listen('webkitfullscreenchange', wake); }
         // Row 486: media events do not bubble; the capture listener sees play, pause and end of every mirrored element.
         for (const type of ['playing', 'pause', 'ended', 'emptied']) listen(type, wake);
@@ -1736,6 +1737,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Values read from the page's elements (see withShownValues) follow a new element, a theme or a new width: read again after
     // such a change, at most five times a second.
     let shownStale = false, shownAt = 0, shownWidth = window.innerWidth, shownTimer = 0;
+    // During a transition an element still shows its old value; what it ends at is read when it is over.
+    const shownSettled = () => { shownStale = true; if (shownOutdated()) wake(); };
     const shownOutdated = () => (shownStale || shownWidth !== window.innerWidth) && [...styleNodes.values()].some(entry => shownSheets.has(entry.node.sheet));
     const shownValuesDue = () => {
       if (adoptedDirty || [dirty.attrs, dirty.children, dirty.replace, dirty.sheets, dirty.cssom].some(set => set.size > 0)) shownStale = true;

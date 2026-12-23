@@ -9,11 +9,12 @@ import test from "node:test";
 import { constants, inflateRawSync } from "node:zlib";
 import { KernelBrowserHost } from "./kernel-browser-host.mjs";
 
-const page = `<!doctype html><html style="--text: italic 700 31px/1.5 serif; --edge: 3px solid rgb(1, 2, 3)"><style id="s"></style><style id="print" media="print"></style>
-<p class="title">a</p><p class="title loud">b</p><p class="title">c</p><p class="note">d</p><p class="narrow twice printed">f</p><div class="outer">g<p class="inner">h</p></div><script>
+const page = `<!doctype html><html style="--text: italic 700 31px/1.5 serif; --edge: 3px solid rgb(1, 2, 3); --back: rgb(255, 0, 0)"><style id="s"></style><style id="print" media="print"></style>
+<p class="title">a</p><p class="title loud">b</p><p class="title">c</p><p class="note">d</p><p class="narrow twice printed">f</p><p class="fade">i</p><div class="outer">g<p class="inner">h</p></div><script>
 const add = (id, rules) => { for (const rule of rules) document.getElementById(id).sheet.insertRule(rule, document.getElementById(id).sheet.cssRules.length); };
 add('s', ['.title{font:var(--text);line-height:2}', '.title.loud{font-size:50px}', '.note::before{content:"x";border-left:var(--edge);border-left-style:dotted}',
   '@media (min-width: 1px){.note{padding:var(--gap, 7px 9px);padding-top:0}}', '@media (max-width: 1px){.narrow{font:var(--text);line-height:9}}', '.late{font:var(--text);line-height:3}',
+  '.fade{transition:background-color .3s;background:var(--back);background-size:cover}', '@page{margin:var(--gap, 3px);margin-top:0}',
   '@supports (display: block){@media (max-width: 1px){.twice{font:var(--text);line-height:4}} .twice{font:var(--text);line-height:4}}',
   '.outer{font:var(--text);line-height:5; .inner{padding:var(--gap, 7px 9px);padding-top:1px} margin:var(--gap, 3px 4px);margin-top:2px}']);
 add('print', ['.printed{font:var(--text);line-height:6}']);
@@ -61,6 +62,7 @@ test("rules added by script keep what Chrome does not tell of them", async t => 
   assert.doesNotMatch(rule(texts.at(-1), ".narrow"), /31px/);
   assert.deepEqual([...texts.at(-1).matchAll(/\.twice\s*\{([^}]*)\}/g)].map(([, own]) => own.includes("font-size: 31px")), [false, true]);
   assert.doesNotMatch(printed.at(-1), /31px/);
+  assert.match(texts.at(-1), /@page\s*\{/);
   // Nested rules, and the declarations before and after them.
   const outer = texts.at(-1).slice(texts.at(-1).indexOf(".outer"));
   assert.match(outer, /^\.outer\s*\{[^{}]*font-size:\s*31px/);
@@ -76,4 +78,8 @@ test("rules added by script keep what Chrome does not tell of them", async t => 
   await evaluate(`document.adoptedStyleSheets = []; document.head.insertAdjacentHTML('beforeend', '<style id="theme">p{}</style>')`);
   await evaluate(`document.getElementById('theme').textContent = ':root{--text:italic 700 37px/1.5 serif !important}'`);
   await until("the variable from an edited sheet", shows(37));
+  const back = color => text => new RegExp(`background-color:\\s*rgb\\(${color}\\)`).test(rule(text, ".fade"));
+  await until("the colour before", back("255, ?0, ?0"));
+  await evaluate(`document.documentElement.style.setProperty('--back', 'rgb(0, 0, 255)')`);
+  await until("the colour a transition ends at", back("0, ?0, ?255"));
 });
