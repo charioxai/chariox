@@ -35,6 +35,16 @@ pub(crate) struct ContactSyncLive {
     wake: tokio::sync::Notify,
     #[cfg(test)]
     test_peers: Mutex<Vec<String>>,
+    #[cfg(test)]
+    test_retry: Mutex<Option<Duration>>,
+}
+
+/// What one round was.
+struct Round {
+    /// Every other machine was to be asked.
+    everyone: bool,
+    /// Everyone who was asked or told answered.
+    answered: bool,
 }
 
 /// Whose contacts are to be read next.
@@ -64,34 +74,70 @@ impl KernelRuntimeState {
         self.ask_everyone_for_contacts();
         // Up to where the others were told of this machine's changes.
         let mut told = None;
-        let mut wait = RETRY;
+        let mut wait = self.contact_retry();
+        // When everyone is asked again. What comes in, such as a photo, wakes the loop for a round that asks nobody;
+        // only a round that asked everyone moves this back.
+        let mut everyone_at = tokio::time::Instant::now() + ASK_AGAIN;
         loop {
             let seen = self.person_contacts_change_sequence();
-            let answered = tokio::select! {
+            let round = tokio::select! {
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
-                answered = self.sync_contacts(&mut told) => answered,
+                round = self.sync_contacts(&mut told) => round,
             };
-            let again = if answered { ASK_AGAIN } else { wait };
-            wait = if answered {
-                RETRY
-            } else {
-                (wait * 2).min(ASK_AGAIN)
-            };
+            let now = tokio::time::Instant::now();
+            match round {
+                Round {
+                    everyone: true,
+                    answered: true,
+                } => {
+                    everyone_at = now + ASK_AGAIN;
+                    wait = self.contact_retry();
+                }
+                Round {
+                    everyone: true,
+                    answered: false,
+                } => {
+                    everyone_at = now + wait;
+                    wait = (wait * 2).min(ASK_AGAIN);
+                }
+                Round {
+                    everyone: false,
+                    answered: false,
+                } => {
+                    everyone_at = everyone_at.min(now + wait);
+                }
+                Round {
+                    everyone: false,
+                    answered: true,
+                } => {}
+            }
             tokio::select! {
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
                 () = self.owned.contact_sync.wake.notified() => {}
                 () = self.wait_for_person_contacts_change_after(seen) => {}
-                () = tokio::time::sleep(again) => self.asked_contacts().everyone = true,
+                () = tokio::time::sleep_until(everyone_at) => self.asked_contacts().everyone = true,
             }
             tokio::time::sleep(BURST).await;
         }
     }
 
-    /// One round. Answers whether everyone who was asked or told answered.
-    async fn sync_contacts(&self, told: &mut Option<u64>) -> bool {
+    fn contact_retry(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(retry) = *self.owned.contact_sync.test_retry.lock().unwrap() {
+            return retry;
+        }
+        RETRY
+    }
+
+    /// One round: reads from who is to be read, and tells the others of this machine's changes.
+    async fn sync_contacts(&self, told: &mut Option<u64>) -> Round {
         let Asked { everyone, kernels } = std::mem::take(&mut *self.asked_contacts());
+        let failed = Round {
+            everyone,
+            answered: false,
+        };
         let Ok(before) = self.durable_state_store().person_contacts_here() else {
-            return false;
+            return failed;
         };
         let changed_here = *told != Some(before.sequence);
         let peers = if everyone || changed_here {
@@ -111,7 +157,7 @@ impl KernelRuntimeState {
         .await;
         let mut answered = read.iter().all(Result::is_ok);
         let Ok(now) = self.durable_state_store().person_contacts_here() else {
-            return false;
+            return failed;
         };
         if everyone || changed_here {
             let sequence = now.sequence;
@@ -132,7 +178,7 @@ impl KernelRuntimeState {
                 *told = Some(now.sequence);
             }
         }
-        answered
+        Round { everyone, answered }
     }
 
     async fn contact_peers(&self) -> Vec<String> {
@@ -144,6 +190,11 @@ impl KernelRuntimeState {
             }
         }
         self.other_home_kernels().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_contact_retry(&self, retry: Duration) {
+        *self.owned.contact_sync.test_retry.lock().unwrap() = Some(retry);
     }
 
     #[cfg(test)]
