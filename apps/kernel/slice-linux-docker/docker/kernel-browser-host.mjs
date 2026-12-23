@@ -1527,7 +1527,7 @@ export class KernelBrowserHost {
     }
     const frame = tab && this.browser?.currentPageFrame?.(tab.target_id);
     const committedDoc = frame?.frame?.loaderId ?? (tab && this.browser?.committedPageDocument?.(tab.target_id)?.document_id);
-    if (tab && (committedDoc || created?.deferredSession) && !this.pendingActive && !this.restoring && !this.webBotAuthRestoreUrls.has(tabId)) {
+    if (tab && (committedDoc || created?.deferredSession || created?.still_loading) && !this.pendingActive && !this.restoring && !this.webBotAuthRestoreUrls.has(tabId)) {
       if (committedDoc) tab.document_id = committedDoc;
       if (!background) {
         const previousTarget = this.activeTarget;
@@ -1540,7 +1540,7 @@ export class KernelBrowserHost {
       const state = this.tabState();
       if (!background && navigationUrl(url) === "about:blank") this.mirror?.v2?.prewarmOpen?.(tab);
       void this.save().catch(() => {});
-      return { ...state, tab_id: tabId, ...(created?.deferredSession ? { deferredSession: true } : {}), ...(loadError ? { load_error: loadError } : {}) };
+      return { ...state, tab_id: tabId, ...(created?.deferredSession ? { deferredSession: true } : {}), ...(created?.still_loading ? { still_loading: true } : {}), ...(loadError ? { load_error: loadError } : {}) };
     }
     const state = await this.reconcile();
     return { ...state, tab_id: tabId, ...(loadError ? { load_error: loadError } : {}) };
@@ -1628,16 +1628,17 @@ export class KernelBrowserHost {
       } else if (this.windowLayout && !this.restoring) {
         layoutDone = this.setLayout(this.tabs.get(tabId), 'resize', this.windowLayout, nativeVp).catch(() => {});
       }
-      const frameDone = !this.restoring && !browser.currentPageFrame?.(targetId) && !browser.committedPageDocument?.(targetId) && browser.seedPageFrame
-        ? connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) browser.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame, tree.frameTree); }, () => {})
-        : null;
-      if (layoutDone || frameDone) await Promise.all([layoutDone, frameDone]);
-      if (browser.webBotAuth?.byTab.has(tabId) === true) await browser.attachWebBotAuth(tabId, targetId, sessionId);
       // Open answers once the Tab exists for human viewers; for agent opens (Row 1462),
       // await Page.navigate and report DNS/connection/HTTP load errors so no agent reports an unreachable page as open.
       let openNavOutcome = canPipelineNavigate && awaitNavigation
         ? (browser.consumeOpenNavigationOutcome?.(targetId) ?? null)
         : null;
+      // A page whose server has not answered yet does not answer for its frames either.
+      const frameDone = !openNavOutcome?.still_loading && !this.restoring && !browser.currentPageFrame?.(targetId) && !browser.committedPageDocument?.(targetId) && browser.seedPageFrame
+        ? connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) browser.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame, tree.frameTree); }, () => {})
+        : null;
+      if (layoutDone || frameDone) await Promise.all([layoutDone, frameDone]);
+      if (browser.webBotAuth?.byTab.has(tabId) === true) await browser.attachWebBotAuth(tabId, targetId, sessionId);
       if (targetUrl !== "about:blank" && !canPipelineNavigate) {
         if (awaitNavigation) {
           try {
@@ -1652,7 +1653,7 @@ export class KernelBrowserHost {
               load_error: loadError,
             };
           } catch (navError) {
-            openNavOutcome = {
+            openNavOutcome = navigationStillLoading(navError) ? { loader_id: null, still_loading: true } : {
               loader_id: null,
               load_error: classifyNavigationLoadError({ errorText: navError?.message || "navigation_failed", url: targetUrl }),
             };
@@ -1666,6 +1667,7 @@ export class KernelBrowserHost {
         if (currentTab && currentTab.target_id === targetId) currentTab.document_id = openNavOutcome.loader_id;
       }
       if (openNavOutcome?.load_error) return { load_error: openNavOutcome.load_error };
+      if (openNavOutcome?.still_loading) return { still_loading: true };
     } catch (error) {
       this.tabs.delete(tabId);
       if (browser.closePageTarget) await browser.closePageTarget(connection, targetId).catch(() => {});
@@ -2197,7 +2199,11 @@ export class KernelBrowserHost {
         }
         const tab = this.tabs.get(opened.tab_id);
         if (agentRequest && tab) this.noteAgentTabActivity(tab);
-        if (background && tab) await this.holdBackground(tab).catch(() => {});
+        if (background && tab) {
+          // A page that has not arrived cannot confirm its hold yet; the answer does not wait for that.
+          const held = this.holdBackground(tab).catch(() => {});
+          if (!opened.still_loading) await held;
+        }
         if (wantInlineMirror && !deferredSession && tab) {
           if (this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab && !signal?.aborted) {
             const totalBudgetMs = Number.isFinite(this.inlineOpenMirrorMs) ? Math.max(0, this.inlineOpenMirrorMs) : 220;
@@ -2373,7 +2379,9 @@ export class KernelBrowserHost {
       && this.tabs.has(command.tab_id)
       && this.browser?.rendererRecovery?.crashed?.has(this.tabs.get(command.tab_id).target_id);
     // A person's address names no page: one typed while the Tab's page is still opening goes ahead, whichever page is there by then.
-    const anyDocument = command.op === "navigate" && !agentRequest && typeof command.document_id !== "string";
+    // An agent's address does the same while the next page is still on its way: no page is there to be named.
+    const arriving = this.browser?.arrivingTargets?.has(this.tabs.get(command.tab_id)?.target_id) === true;
+    const anyDocument = command.op === "navigate" && (!agentRequest || arriving) && typeof command.document_id !== "string";
     let tab = crashedTab
       ? (() => {
           const owned = this.ownedTab(command);
@@ -2391,7 +2399,8 @@ export class KernelBrowserHost {
     if (agentRequest) this.noteAgentTabActivity(tab);
     // Row 1373: skip the background hold on an Assistant foreground `navigate` (matching `open`).
     if (agentRequest && !(command.op === "navigate" && command._bring_to_front === true)) {
-      await this.holdBackground(tab).catch(() => {});
+      const held = this.holdBackground(tab).catch(() => {});
+      if (!arriving) await held;
     }
     if (agentRequest && command.op === "input" && !command._person_idle_checked) await this.personQuiet(tab.tab_id, signal);
     if(command.op==='resize')return resizeBrowserPage(this,tab,command,signal);
@@ -2559,7 +2568,7 @@ export class KernelBrowserHost {
       // Reloading a held-back tab from the client toolbar sends navigate(about:blank); resume its saved URL instead.
       const targetUrl = requestedUrl === "about:blank" ? (this.quarantinedRestoreUrls.get(tab.tab_id) ?? requestedUrl) : requestedUrl;
       const navigated = await this.browser.navigate({ ...binding, url: targetUrl, anyDocument, reportLoadError: Boolean(agentRequest) }, { signal })
-        .catch(error => { if (agentRequest || !navigationStillLoading(error)) throw error; return { still_loading: true }; });
+        .catch(error => { if (!navigationStillLoading(error)) throw error; return { still_loading: true }; });
       const loadError = agentRequest ? (navigated?.load_error ?? null) : null;
       const withLoadError = (observed) => (loadError ? { ...observed, load_failed: true, navigation_error: loadError } : observed);
       // MP-08/MP-10: answer at commit, like a browser's address bar; the page loads

@@ -47,6 +47,7 @@ import {
   BrowserCompatibilityError,
   classifyNavigationLoadError,
   navigateBrowser,
+  navigationStillLoading,
   waitForBrowserState,
 } from "./browser-controller-compatibility.mjs";
 import {
@@ -171,6 +172,8 @@ export class BrowserCdpClient {
     this.pageFramesByTarget = new Map();
     // Records that loading start retired until a same-document navigation proves the document unchanged.
     this.suspendedPageFrames = new Map();
+    // Targets whose next page has been asked for and has not arrived; until it does, reads of the page may not answer.
+    this.arrivingTargets = new Set();
     // Destination URL reported by Page.navigate before Page.frameNavigated seeds pageFramesByTarget.
     this.pendingNavigationByTarget = new Map();
     // Unsent deferred Open session setup (retained across a failed initial attach until Page.navigate is dispatched).
@@ -458,7 +461,7 @@ export class BrowserCdpClient {
     this.downloadCancellationReasons.clear();
     this.downloadDiskCheckPending = false;
     this.downloadDiskCheckRequested = false;
-    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.pendingNavigationByTarget.clear();
+    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.arrivingTargets.clear(); this.pendingNavigationByTarget.clear();
     this.fillTargets.clear();
     this.snapshotStateByTarget.clear();
     this.pagePermissions?.clear();
@@ -647,7 +650,7 @@ export class BrowserCdpClient {
           load_error: loadError,
         });
       } catch (error) {
-        this.openNavigationOutcomesByTarget.set(targetId, {
+        this.openNavigationOutcomesByTarget.set(targetId, navigationStillLoading(error) ? { loader_id: null, still_loading: true } : {
           loader_id: null,
           load_error: classifyNavigationLoadError({
             errorText: error?.message || "navigation_failed",
@@ -802,7 +805,7 @@ export class BrowserCdpClient {
     this.responseBodies.drop(sessionId);
     this.sessionsByTarget.delete(targetId);
     this.viewportByTarget.delete(targetId); this.layoutByTarget.delete(targetId); this.layoutQueue.delete(targetId);
-    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
+    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.arrivingTargets.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
     this.documentHttpStatusByTarget.delete(targetId); this.openNavigationOutcomesByTarget.delete(targetId);
     if (deleteDeferredOpen) this.deferredOpenOptionsByTarget.delete(targetId);
     this.historyEntryDocumentsByTarget?.delete(targetId);
@@ -1900,9 +1903,12 @@ export class BrowserCdpClient {
       const navType = message.params?.navigationType;
       if (navType !== "sameDocument" && navType !== "historySameDocument") {
         const targetId = this.targetsBySession.get(message.sessionId), entry = this.pageFramesByTarget.get(targetId);
+        if (targetId && targetId === message.params?.frameId) this.arrivingTargets.add(targetId);
         if (entry?.frame.id === message.params?.frameId) { this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.set(targetId, entry); }
       }
     }
+    // Without a commit before it (a download, an empty answer, a stop) the page that was there stays.
+    if (message?.method === "Page.frameStoppedLoading") this.arrivingTargets.delete(message.params?.frameId);
     if (message?.method === "Page.navigatedWithinDocument") {
       // A history traversal inside the document starts navigating but never commits one: the record it retired is still current.
       const targetId = this.targetsBySession.get(message.sessionId);
@@ -1926,6 +1932,7 @@ export class BrowserCdpClient {
       if (targetId && typeof documentId === "string" && documentId) {
         this.documentIdsByTarget.set(targetId, documentId);
         this.suspendedPageFrames.delete(targetId);
+        this.arrivingTargets.delete(targetId);
         this.pendingNavigationByTarget.delete(targetId);
         this.navigationHistoryByTarget?.delete(targetId);
         (this.historyRevisionByTarget ??= new Map()).set(targetId, (this.historyRevisionByTarget?.get(targetId) ?? 0) + 1);
