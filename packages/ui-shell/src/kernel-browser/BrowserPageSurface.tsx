@@ -84,6 +84,7 @@ export class SurfacePlayback {
   end():void{if(!this.last)return;this.last=false;this.onPlaying?.(this.view,false)}
 }
 
+const LOST_TYPING_NOTICE_MS=12_000
 export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
   /** "top": the page hangs from the Chrome band above it instead of floating centred in a taller panel. */
   view: BrowserView; anchor?: "center"|"top"
@@ -137,6 +138,8 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   const [videoMoving,setVideoMoving]=useState(false)
   useScreenWake(host,pageHoldsScreen(mode,playing,videoMoving))
   const [failure,setFailure]=useState("")
+  const [lostTyping,setLostTyping]=useState("")
+  useEffect(()=>{if(!lostTyping)return;const timer=setTimeout(()=>setLostTyping(""),LOST_TYPING_NOTICE_MS);return()=>clearTimeout(timer)},[lostTyping])
   const [contextMenu,setContextMenu]=useState<BrowserContextMenuRequest|null>(null)
   // Where the painted page sits in this surface, in px, and how many px one page CSS px takes.
   const [placed,setPlaced]=useState<{left:number;top:number;scale:number}|null>(null)
@@ -301,7 +304,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       onNavigation:(phase,document)=>{if(active){setContextMenu(null);if(phase==="committed")zoom?.reset();root.dispatchEvent(new Event("chariox:browser-navigated",{bubbles:true}));onNavigation?.(phase,view,document)}},
       onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport;paintMode=value;screen.hidden=value!=="video";if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)
         const next=runtime.current?.hasSelection;if(next!==selected){selected=next;notifyNoteSelectionChanged()}
-      }},onError:message=>{if(active){setFailure(message);onError(message,view)}},
+      }},onError:message=>{if(active){setFailure(message);onError(message,view)}},onTypingLost:message=>{if(active)setLostTyping(message)},
       onChanged:()=>{if(active)root.dispatchEvent(new Event("chariox:browser-painted",{bubbles:true}))},
       // Row 487: a video frame at a new page size is placed when it is drawn, not at the next read (never shown squeezed).
       onPresentedSize:()=>{if(active&&paintMode==="video")resize()},
@@ -332,6 +335,8 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     : undefined
   return <div ref={host} className="kernel-browser-page-surface" data-paint-mode={mode??"loading"} data-browser-tab={view.tab.tab_id} data-browser-document={view.tab.document_id} data-browser-url={view.tab.url}>
     {!quiet&&(mode==="unavailable"||mode==="recovering") ? <p className="kernel-browser-recovery" role="status">{failure}</p> : null}
+    {/* Row 1666: also in the quiet Room view, which draws no other failure: nothing else shows that typed letters are gone. */}
+    {lostTyping ? <p className="kernel-browser-notice kernel-browser-typing-lost" role="alert">{lostTyping}</p> : null}
     {mode===null?picture?<img className="kernel-browser-page-picture" alt="" draggable={false} src={picture} ref={element=>{if(element)excludeCaptureNode(element)}} />:<BrowserPagePlaceholder role="status">Loading page…</BrowserPagePlaceholder>:null}
     {/* The registered surface stays interactive on every tab, including agent-opened tabs. */}
     <div ref={inputs} className="kernel-browser-page-inputs" />

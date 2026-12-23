@@ -412,15 +412,15 @@ test("row 1667: the document the person sees is the copy's, and the video's once
   const closing = runtime.close(); for (const resolve of frames) resolve(false); await closing
 })
 
-for (const [name, keyboard, pinned] of [["goes to the video, behind the letters of the switch", "page", false], ["stays with typing that names a place in the copy", "page", true], ["is left alone when it is not in the page", "elsewhere", false]] as const) test(`Row 1448: when the kernel switches a page to video the keyboard ${name}`, async () => {
+for (const [name, keyboard, pinned] of [["goes to the video, behind the letters of the switch", "page", false], ["goes to the video and typing that names a place in the copy is reported", "page", true], ["is left alone when it is not in the page", "elsewhere", false]] as const) test(`Row 1448: when the kernel switches a page to video the keyboard ${name}`, async () => {
   const { doc, container, canvas } = fakeSurface()
-  const frame = { focus() {} }, order: string[] = []
+  const frame = { focus() {} }, order: string[] = [], lost: string[] = []
   Object.assign(canvas, { hidden: true, focus() { order.push("keyboard") } })
   let handlers: any, shown: (changed: boolean) => void = () => {}
   const runtime = startBrowserPage(
     {
       client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
-      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError() {}, onMirror() {},
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError() {}, onMirror() {}, onTypingLost: message => lost.push(message),
     },
     {
       mirror: async () => assert.fail("v2 required"),
@@ -445,6 +445,52 @@ for (const [name, keyboard, pinned] of [["goes to the video, behind the letters 
   assert.deepEqual(order, [], "no video on the screen yet")
   shown(true); await tick(); await tick()
   assert.equal(canvas.hidden, false)
-  assert.deepEqual(order, keyboard === "page" && !pinned ? ["keyboard", "a", "b"] : [])
+  assert.deepEqual(order, keyboard !== "page" ? [] : pinned ? ["keyboard"] : ["keyboard", "a", "b"])
+  assert.equal(lost.length, pinned ? 1 : 0)
+  const closing = runtime.close(); shown(false); await closing
+})
+
+for (const answered of [true, false]) test(`Row 1666: a letter whose answer is still open at the switch ${answered ? "stays in front of the next ones" : "is reported, and nothing comes back later"}`, async () => {
+  const { doc, container, canvas } = fakeSurface()
+  const frame = { focus() {} }, order: string[] = [], lost: string[] = []
+  Object.assign(canvas, { hidden: true, focus() { order.push("keyboard") } })
+  let handlers: any, transport: any, shown: (changed: boolean) => void = () => {}, answer!: () => void, fail!: (error: Error) => void
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>(request: any, sending?: any) => {
+        if (request?.KernelBrowser?.command?.op === "mirror_input") sending?.onWritten?.(), await new Promise<void>((resolve, reject) => { answer = resolve; fail = reject })
+        return {} as T
+      } },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError() {}, onMirror() {}, onTypingLost: message => lost.push(message),
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (t: any, _c: any, _b: any, h: any) => {
+        transport ??= t; handlers ??= h
+        return { renderer: { frame, painted: true, documentId: "d1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
+      }) as any,
+      display: (async () => ({
+        tabDisplay: true, viewport: { width: 910, height: 460 }, documentId: "d1", park: async () => {},
+        next: () => new Promise<boolean>(resolve => { shown = resolve }),
+        input: async (value: { text?: string }) => { order.push(String(value.text)) }, close: async () => {},
+      })) as any,
+    },
+  )
+  await tick()
+  handlers.packet({ wire: 2, sequence: 1, document_id: "d1", reset: true, snapshot_complete: true, css_width: 910, css_height: 460, scroll: [0, 0] })
+  await new Promise(resolve => setTimeout(resolve, 260))
+  ;(doc as { activeElement: unknown }).activeElement = frame
+  const sent = transport.request({ KernelBrowser: { command: { op: "mirror_input", action: { kind: "text", text: "a" } } } })
+  await tick()
+  assert.ok(answer, "the letter went out through the copy")
+  handlers.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+  handlers.heldTyping({ kind: "text", text: "b" })
+  await tick()
+  shown(true); await tick(); await tick()
+  assert.deepEqual(order, [], "b waits for the answer to a")
+  if (answered) answer(); else fail(Error("kernel request timed out"))
+  await sent; await new Promise(resolve => setTimeout(resolve, 60))
+  assert.deepEqual(order, answered ? ["keyboard", "b"] : ["keyboard"])
+  assert.equal(lost.length, answered ? 0 : 1)
   const closing = runtime.close(); shown(false); await closing
 })

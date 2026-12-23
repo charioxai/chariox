@@ -75,6 +75,7 @@ const CANONICAL_PAGE_WIDTH=1280
 const LAYOUT_SETTLE_MS=400
 // Typing waiting for the video's first document: how many keys, and how long, before it is dropped with a notice.
 const HELD_TYPING_LIMIT=256,HELD_TYPING_MS=15_000
+const OPEN_TYPING_MS=1500,TYPING_LOST="Some of what you typed did not reach the page. Check the field and type it again."
 // A Notes selection barrier waits this long for retained input to reach the live mirror.
 const SELECTION_DRAIN_MS=8000
 function displayLayout(container:HTMLElement):{layout_width?:number;layout_height?:number} {
@@ -93,6 +94,8 @@ const RESIZE_APPLIED=Error("resize applied")
 export function startBrowserPage(options: {
   client: UserAppKernelClient; binding: BrowserBinding; container: HTMLElement; canvas: HTMLCanvasElement
   onMode(mode: BrowserPaintMode, preview?: string): void; onError(message: string): void; onMirror(mirror: Mirror, wire: 1 | 2): void
+  /** Something the person typed did not reach the page and never will. Unlike an interruption this is always shown to them. */
+  onTypingLost?(message: string): void
   /** A visible change, excluding empty mirror heartbeats; hosts may retain an idle preview. */
   onChanged?(): void
   /** Row 487: the video put a frame of a new page size on screen. The host places the canvas for it in the same frame: a kept
@@ -188,6 +191,7 @@ export function startBrowserPage(options: {
   let typingWaiting=false
   // A 15 s outage plus mirror reconstruction can exceed the old 20 s limit.
   // Keep a bounded minute of typing; the existing 256-action cap still applies.
+  const typingLost=(message:string)=>{if(!active)return;options.onError(message);options.onTypingLost?.(message)}
   const typing=new MirrorTypingHold({now:()=>performance.now(),maxAgeMs:60_000,max:256,retryMs:500,slowMs:1500,trace:(event,detail)=>diagnostic('typing_'+event,'ok',{detail:String(detail)}),
     page:()=>epoch?.document_id,
     ready:()=>!!(active&&!typingPaused&&displayReady?.value!==false&&mirror2&&epoch&&probe.answering),
@@ -199,6 +203,7 @@ export function startBrowserPage(options: {
     pin:action=>mirror2?.renderer.pin?.(action),resolve:locator=>mirror2?.renderer.resolve?.(locator)??null,
     frame:()=>mirror2?.renderer.painted!==false?mirror2?.renderer.frame:undefined,
     refused:error=>{diagnostic('typing_refused',error,{detail:error.code??'unknown'});options.onError(browserInputRefused(browserFailureReason(error)))},
+    lost:count=>{diagnostic('typing_lost','ok',{detail:String(count)});typingLost(TYPING_LOST)},
     changed:waiting=>{typingWaiting=waiting;if(active&&!parked)options.onError(waiting?"Reconnecting… what you typed is kept and goes out when the page is back":"");if(waiting){if(displayReady?.value!==false)probe.start()}else probe.stop()}})
   // The link is back (the kernel answered after not answering): a retry wait ends now and a stalled mirror subscribes again at once.
   const handOverTyping=(handed:Mirror2)=>handed.renderer.holdPendingTyping?.((action,page,pin)=>typing.hold(action,page,pin),outcome=>typing.awaiting(outcome))
@@ -266,15 +271,20 @@ export function startBrowserPage(options: {
     if(captureOff){captureOff.refocus();return}
     captureOff=frame.ownerDocument&&options.container.ownerDocument?captureRecoveryTyping(frame,options.container,(action,pin)=>typing.hold(action,seenDocument(renderer),pin)):undefined
   }
-  // Row 1448: the kernel switched this page to video while the person was typing in its copy. The copy is inert from here on and
-  // comes back in half a minute at the earliest: the keyboard goes to the video, behind what was typed during the switch.
-  const keyboardToVideo=()=>{
-    const frame=heldMirror?.renderer.frame,active=options.canvas.ownerDocument?.activeElement as HTMLElement|null|undefined
-    if(!frame||!active||options.inputAllowed?.()===false||active!==frame&&active.dataset?.browserRecoveryTyping===undefined)return
-    const waiting=typing.takePlain()
-    if(!waiting){captureKeys(frame);return}
+  // Row 1666: the kernel switched this page to video while the person was typing in its copy. The copy is inert from here on and
+  // comes back in half a minute at the earliest: the keyboard goes to the video, behind what was typed during the switch. A key
+  // whose answer is still open keeps its place in front of the others for a moment; whatever cannot go to the video is reported.
+  const keyboardToVideo=async()=>{
+    const frame=heldMirror?.renderer.frame
+    const mine=()=>{const at=options.canvas.ownerDocument?.activeElement as HTMLElement|null|undefined;return Boolean(frame&&at&&(at===frame||at.dataset?.browserRecoveryTyping!==undefined))}
+    if(typing.open){
+      if(frame&&mine())captureKeys(frame)
+      for(const until=performance.now()+OPEN_TYPING_MS;typing.open&&performance.now()<until;)await new Promise(resolve=>setTimeout(resolve,20))
+      if(!active||!videoPainted)return
+    }
+    const waiting=typing.toVideo(),move=mine()&&options.inputAllowed?.()!==false
     captureOff?.();captureOff=undefined
-    options.canvas.focus({preventScroll:true})
+    if(move)options.canvas.focus({preventScroll:true})
     for(const action of waiting)sendDisplayInput(action)
   }
   function restoreChromeFocus(includeBand=false) {
@@ -462,6 +472,8 @@ export function startBrowserPage(options: {
       if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.hidden=true
       videoPainted=false
       shownPage.document_id=packet.document_id
+      typing.keep()
+      if(heldTyping.length)typingLost(TYPING_LOST)
       dropHeldTyping()
       options.onMode("mirror")
       const position = JSON.stringify([packet.scroll, packet.focused, packet.selection, packet.fragment])
@@ -781,7 +793,7 @@ export function startBrowserPage(options: {
             clearInterruptionNotice()
             if(recovering||warned){recovering=false;warned=false;options.onError("")}
             options.canvas.hidden=false
-            if(!videoPainted&&probeFallbackKind!==null)keyboardToVideo()
+            if(!videoPainted&&probeFallbackKind!==null)void keyboardToVideo() // before the copy turns inert and loses the keyboard
             if(options.container.style)options.container.style.opacity="0"
             options.container.inert=true
             videoPainted=true
@@ -927,9 +939,9 @@ export function startBrowserPage(options: {
     input(value: KernelBrowserInput) {
       if(!active||options.inputAllowed?.()===false)return
       if(active&&(value.kind==="text"||value.kind==="key")&&(heldTyping.length||!videoShowsDocument())){
-        if(heldTyping.length>=HELD_TYPING_LIMIT){options.onError("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
+        if(heldTyping.length>=HELD_TYPING_LIMIT){typingLost("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
         heldTyping.push({value,page:shownPage.document_id})
-        heldTimer??=setTimeout(()=>{dropHeldTyping();if(active)options.onError("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
+        heldTimer??=setTimeout(()=>{dropHeldTyping();typingLost("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
         flushHeldTyping()
         return
       }

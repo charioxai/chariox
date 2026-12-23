@@ -56,6 +56,7 @@ export class MirrorTypingHold {
   private timer: ReturnType<typeof setTimeout> | null = null
   private flushing = false
   private closed = false
+  private video = false
 
   constructor(private readonly options: {
     now(): number
@@ -81,6 +82,8 @@ export class MirrorTypingHold {
     /** Called when typing starts or stops waiting (the view shows it is reconnecting). */
     changed?(waiting: boolean): void
     refused?(error: BrowserKernelRequestError): void
+    /** So many typed keys were thrown away without reaching the page: the person must be told, nobody else knows. */
+    lost?(count: number): void
   }) {}
   private reported = false
   private slow = 0
@@ -165,16 +168,34 @@ export class MirrorTypingHold {
     this.add(action, ++this.ticket, page, undefined, pin)
   }
 
-  /** The page itself is on the screen as video and takes keys in its own focused field. Hands over everything that waits, in
-   * order, when all of it is plain typing nobody has tried to send yet and nothing sent before it is still open; otherwise null. */
-  takePlain(): Extract<TypingAction, { kind: "text" | "key" }>[] | null {
-    if (this.closed || this.inflight.size || this.flushing) return null
-    const plain = this.held.map(entry => entry.retry || entry.pin ? null : entry.action)
-    if (!plain.every((action): action is Extract<TypingAction, { kind: "text" | "key" }> =>
-      action?.kind === 'text' || action?.kind === 'key' && !action.key.includes('+'))) return null
+  /** Something typed is still on its way: its answer decides whether it arrived, so typing that waits must not overtake it. */
+  get open(): boolean { return this.inflight.size > 0 || this.flushing }
+
+  /** The page itself is on the screen as video and takes keys in its own focused field. Hands over what waits, in order, up to the
+   * first entry that names a place in the copy, may already have been applied, or follows something still open. The rest is lost
+   * and reported: kept, it would appear by itself when the copy returns, by then perhaps in another field. Until `keep` nothing
+   * waits any more; what the link gives back late is reported too. */
+  toVideo(): Extract<TypingAction, { kind: "text" | "key" }>[] {
+    if (this.closed) return []
+    const plain: Extract<TypingAction, { kind: "text" | "key" }>[] = []
+    if (!this.open) for (const { action, retry, pin } of this.held) {
+      if (retry || pin || action.kind !== 'text' && (action.kind !== 'key' || action.key.includes('+'))) break
+      plain.push(action)
+    }
+    const lost = this.held.slice(plain.length)
     this.held = []
+    this.video = true
     this.report()
+    this.lose(lost)
     return plain
+  }
+
+  /** The copy is live again: typing the link interrupts waits here as before. */
+  keep(): void { this.video = false }
+
+  private lose(entries: { action: HeldAction }[]): void {
+    const typed = entries.filter(({ action }) => action.kind === 'text' || action.kind === 'key').length
+    if (typed && !this.closed) this.options.lost?.(typed)
   }
 
   /** A click, focus change or range the retiring mirror wrote whose outcome has not come back. The typing handed over after it
@@ -210,12 +231,14 @@ export class MirrorTypingHold {
 
   private add(action: HeldAction, ticket: number, page: string | undefined, retry?: TypingSend, pin?: Pin): void {
     if(this.closed)return
+    if (this.video) { this.lose([{ action }]); return }
     let at = this.held.length
     while (at > 0 && this.held[at - 1]!.ticket > ticket) at--
     this.held.splice(at, 0, { action, at: this.options.now(), ticket, page, retry, pin })
     this.options.trace?.('held', this.held.length)
-    if (this.held.length > this.options.max) this.evict(this.held.length - this.options.max)
+    const evicted = this.held.length > this.options.max ? this.evict(this.held.length - this.options.max) : []
     this.report()
+    this.lose(evicted)
     this.arm()
   }
 
@@ -248,8 +271,8 @@ export class MirrorTypingHold {
   /** Removes the oldest `count` entries. When they carried a focus change or a selection, the typing queued after it was made
    * for that field or range and goes too (up to the next focus change or selection): replayed alone it would land in whatever
    * is focused, or replace whatever the kernel's caret last covered. */
-  private evict(count: number): number {
-    if (count <= 0) return 0
+  private evict(count: number): { action: HeldAction }[] {
+    if (count <= 0) return []
     const boundary = (entry: { action: HeldAction }) => isFocusChange(entry.action) || entry.action.kind === 'selection'
     let end = count
     const limit = count < this.held.length ? count : this.held.length
@@ -260,8 +283,7 @@ export class MirrorTypingHold {
     if (hasBoundary) {
       while (end < this.held.length && !boundary(this.held[end]!)) end++
     }
-    this.held.splice(0, end)
-    return end
+    return this.held.splice(0, end)
   }
 
   private prune(): void {
@@ -271,8 +293,9 @@ export class MirrorTypingHold {
       if (this.held[i]!.at >= oldest) { keep = i; break }
     }
     const dropped = this.evict(keep < 0 ? this.held.length : keep)
-    if (dropped) this.options.trace?.('expired', dropped)
+    if (dropped.length) this.options.trace?.('expired', dropped.length)
     this.report()
+    this.lose(dropped)
   }
 
   private arm(): void {
