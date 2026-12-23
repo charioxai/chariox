@@ -1,5 +1,6 @@
 import { timeline } from './timeline.mjs';
 import { settled } from './drag.mjs';
+import { clock } from './time.mjs';
 import { eventSheet } from './sheet.mjs';
 const el = (id) => document.getElementById(id);
 const invoke = (name, input = {}) => window.chariox.call('calendar_' + name, input);
@@ -15,7 +16,6 @@ function displayDay({ startMs, allDay }) {
 }
 const same = (d, v) => +day(v) === +day(d);
 const format = (d, options) => d.toLocaleDateString(undefined, options);
-const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 const dateLabel = (d) => format(d, { weekday: 'long', month: 'short', day: 'numeric' });
 const grid = el('grid'),
   panel = el('panel');

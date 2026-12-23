@@ -1,4 +1,4 @@
-import { instant, wall, systemZone } from './time.mjs';
+import { instant, moment, wall, systemZone } from './time.mjs';
 const el = (id) => document.getElementById(id);
 const dialog = el('editor');
 const detail = el('detail');
@@ -148,7 +148,7 @@ export function eventSheet(invoke, refresh) {
     const calendar = calendars.find((c) => c.id === event.calendarId);
     summary.replaceChildren();
     const date = (ms) =>
-      event.allDay ? new Date(ms).toISOString().slice(0, 10) : new Date(ms).toLocaleString();
+      event.allDay ? new Date(ms).toISOString().slice(0, 10) : moment(ms);
     const laterSeries = Boolean(!event.readOnly && event.seriesId && event.seriesId !== event.id);
     const alerts = [alertLabel(event.reminderMinutes), alertLabel(event.secondReminderMinutes)].filter(Boolean);
     for (const text of [
