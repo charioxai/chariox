@@ -5996,6 +5996,13 @@ relay error codes `dictation_model_missing`, `dictation_audio_invalid`,
 `dictation_603_snapshot`). Older kernels refuse the request; clients require603 for the expanded contract. See
 `docs/DICTATION.md`.
 
+Allocated 1082 (relay peer unchanged): on a phone the `Dictation` status has `better`, a better speech model beside the
+small one: `model_id`, `size_bytes`, `free_bytes_needed`, `memory_bytes`, `model` (the same states), `in_use` and
+`small_model_ready`. A machine with one model leaves it out. `download_better_model { mobile_data }` starts or resumes it;
+with `mobile_data: false` it is refused off Wi-Fi with `dictation_mobile_data`, and the person decides whether to send
+`true`. `use_better_model { on }` changes between the two. New refusals: `dictation_mobile_data`, `dictation_no_space` and
+`dictation_no_better_model`. The owner's agents may send both.
+
 Allocated 1040 (relay peer unchanged) adds the `Device` request and reply: device services, a phone's
 system controls on the Linux services its shell uses, so the shell's quick settings and Chariox
 always show the same state. `Device { command }` names the area in `op` and the step in `action`;

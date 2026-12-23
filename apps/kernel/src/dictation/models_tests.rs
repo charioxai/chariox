@@ -237,7 +237,7 @@ async fn row_1974_a_stopped_download_says_why_and_goes_on_where_it_was() {
     // Stopped before the first byte: the same check stands before each piece.
     let received = begun.begin(&phone.dir, None).unwrap().unwrap();
     phone.service.stop_better_download("left Wi-Fi");
-    begun.fetch(&phone.dir, &received);
+    begun.fetch(&phone.dir, &received, || panic!("it is not complete"));
     let status = phone.ask(DictationCommand::Status).await.unwrap();
     let reason = "left Wi-Fi".to_owned();
     assert_eq!(
@@ -300,10 +300,85 @@ async fn row_1974_a_language_the_better_model_does_not_know_keeps_the_small_one(
 }
 
 #[test]
-fn row_1974_only_the_person_agrees_to_the_download() {
+fn row_1974_the_owners_agent_may_fetch_and_change_the_model() {
     let open = |command| crate::local::DictationRequest { command }.open_to_agents();
-    assert!(!open(DictationCommand::DownloadBetterModel {
+    assert!(open(DictationCommand::DownloadBetterModel {
         mobile_data: false
     }));
     assert!(open(DictationCommand::UseBetterModel { on: false }));
+}
+
+#[tokio::test]
+async fn row_1974_what_a_stopped_download_left_is_not_asked_for_again() {
+    let phone = phone("better-rest", WORKS);
+    let offer = phone.service.better.as_ref().unwrap();
+    let left = |name: &str, bytes: u64| {
+        let file = std::fs::File::create(phone.dir.join(name)).unwrap();
+        file.set_len(bytes).unwrap();
+    };
+    left("better.bin.part", 40);
+    left("numpy.whl.part", 10);
+    let status = phone.ask(DictationCommand::Status).await.unwrap();
+    assert_eq!(better(&status).free_bytes_needed, 2_459_999_950);
+    assert!(offer.begin(&phone.dir, Some(2_459_999_949)).is_err());
+    // One that is too long is thrown away and saves nothing.
+    left("better.bin.part", 4000);
+    assert!(offer.begin(&phone.dir, Some(2_459_999_989)).is_err());
+    left("better.bin.part", 40);
+    let begun = offer.begin(&phone.dir, Some(2_459_999_950)).unwrap();
+    assert!(begun.is_some());
+}
+
+#[tokio::test]
+async fn row_1974_the_size_of_a_running_download_does_not_change() {
+    let phone = phone("better-total", WORKS);
+    let offer = phone.service.better.as_ref().unwrap();
+    offer.begin(&phone.dir, None).unwrap().unwrap();
+    // The library is complete and in place, the model still comes.
+    std::fs::create_dir(library_in(&phone.dir)).unwrap();
+    let status = phone.ask(DictationCommand::Status).await.unwrap();
+    assert_eq!(
+        better(&status).model,
+        DictationModelState::Downloading {
+            received_bytes: 0,
+            total_bytes: better(&status).size_bytes,
+        }
+    );
+}
+
+#[tokio::test]
+async fn row_1974_a_language_chosen_during_the_download_keeps_the_small_model() {
+    let phone = phone("better-meanwhile", WORKS);
+    let service = phone.service.clone();
+    // As the download begins, but it goes on only below.
+    service.keep_choice(true).unwrap();
+    let offer = service.better.as_ref().unwrap();
+    let received = offer.begin(&phone.dir, None).unwrap().unwrap();
+    let choose = |language: &str| DictationCommand::SetLanguages {
+        languages: vec![language.into()],
+        auto_detect: false,
+    };
+    phone.ask(choose("ja")).await.unwrap();
+    std::thread::scope(|threads| {
+        threads.spawn(|| offer.fetch(&phone.dir, &received, || service.let_better_work()));
+    });
+    let status = phone.ask(DictationCommand::Status).await.unwrap();
+    assert_eq!(better(&status).model, DictationModelState::Ready);
+    assert!(!better(&status).in_use);
+    assert_eq!(phone.hears().await, "heard by the small one");
+    let use_it = || phone.ask(DictationCommand::UseBetterModel { on: true });
+    assert_eq!(use_it().await.unwrap_err(), "dictation_language_invalid");
+    phone.ask(choose("es")).await.unwrap();
+    assert!(better(&use_it().await.unwrap()).in_use);
+}
+
+#[tokio::test]
+async fn row_1974_a_choice_that_cannot_be_saved_leaves_no_download_behind() {
+    let phone = phone("better-unsaved", WORKS);
+    std::fs::create_dir_all(phone.dir.join("settings.json/in-the-way")).unwrap();
+    let refused = phone
+        .ask(DictationCommand::DownloadBetterModel { mobile_data: true })
+        .await;
+    assert_eq!(refused.unwrap_err(), "dictation_settings_failed");
+    assert!(!phone.service.better_model_is_downloading());
 }

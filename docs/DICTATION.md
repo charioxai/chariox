@@ -34,15 +34,16 @@ about half as many mistakes in English and in Spanish.
 - **Where:** on a machine whose hardware description says that it is a phone, with a 64-bit Arm processor and Python 3.13,
   and wherever `CHARIOX_PHONE_STT_RUNTIME` names a speech library the machine came with. Other computers have one model.
 - **What the person sees:** Settings → Dictation shows the size of the whole download (499 MiB), the free space it needs
-  (2.5 GB, of which 1 GB stays free) and its memory (1.2 GB). Nothing is fetched before the person presses the button;
-  an agent cannot start it.
+  (2.5 GB, of which 1 GB stays free; less when a stopped download goes on) and its memory (1.2 GB). Nothing is fetched
+  before the person presses the button or asks an agent for it.
 - **Network:** off Wi-Fi, or on Wi-Fi that counts every byte, the phone asks once more before it uses mobile data. It stops
   when the phone leaves Wi-Fi and when a call comes, says why, and goes on from there the next time.
 - **What is fetched:** the model (488,251,891 bytes) and, where the phone has no speech library, sherpa-onnx 2.0.4
   (Apache-2.0) with NumPy (BSD-3-Clause), 34,635,397 bytes. Each file is checked against its size and SHA-256 in
   `apps/kernel/src/dictation/catalog.rs`. The library is tried before it gets its name. All of it lives in
   `<private runtime state>/dictation/`.
-- **The small one stays:** it works until the better one is complete, and Settings changes back to it at any time.
+- **The small one stays:** it works until the better one is complete, and on when somebody has chosen a language meanwhile
+  that the better one does not know. Settings changes back to it at any time.
 - **Languages:** the better model knows 25 European languages. For anybody who has chosen another one it is not offered
   for use, and says so.
 

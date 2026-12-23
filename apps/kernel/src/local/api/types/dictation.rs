@@ -77,7 +77,7 @@ impl DictationRequest {
             self.command,
             DictationCommand::Status
                 | DictationCommand::DownloadModel
-                // Not the better model's download: only the person agrees to its size.
+                | DictationCommand::DownloadBetterModel { .. }
                 | DictationCommand::UseBetterModel { .. }
                 | DictationCommand::SetService { .. }
                 | DictationCommand::ClearService

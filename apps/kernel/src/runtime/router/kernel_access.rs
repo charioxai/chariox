@@ -902,6 +902,8 @@ mod voice_settings_admission_tests {
         let settings = [
             dictation(DictationCommand::Status),
             dictation(DictationCommand::DownloadModel),
+            dictation(DictationCommand::DownloadBetterModel { mobile_data: false }),
+            dictation(DictationCommand::UseBetterModel { on: true }),
             dictation(DictationCommand::SetService {
                 service: crate::local::DictationProvider::Openai,
             }),

@@ -51,9 +51,11 @@ pub(super) struct Better {
     /// What the library is made of; nothing where the phone came with it.
     wheels: Vec<ModelSpec>,
     download: Mutex<Download>,
+    /// The size of what the last download set out to fetch.
+    total: AtomicU64,
     /// Why the running download has to end.
     stop: Mutex<Option<String>>,
-    /// The person wants the small one although this one is there.
+    /// The small one works although this one is there: the person wants it, or this one does not know somebody's language.
     pub(super) unwanted: AtomicBool,
 }
 
@@ -86,6 +88,7 @@ impl Better {
             library,
             wheels,
             download: Mutex::new(Download::Idle),
+            total: AtomicU64::new(0),
             stop: Mutex::default(),
             unwanted: AtomicBool::new(false),
         }
@@ -125,7 +128,7 @@ impl Better {
         library.into_iter().flatten().chain(model).collect()
     }
 
-    /// How much has to be free before it is fetched.
+    /// How much has to be free before the rest is fetched. What a stopped download left already takes its space.
     fn room(&self, dir: &Path) -> u64 {
         let library = if self.library_ready() {
             0
@@ -133,7 +136,15 @@ impl Better {
             LIBRARY_ROOM
         };
         let model = if self.model.ready(dir) { 0 } else { MODEL_ROOM };
-        library + model + STAYS_FREE
+        let there: u64 = self
+            .missing(dir)
+            .iter()
+            .filter_map(|part| Some((part, std::fs::metadata(part.partial_path(dir)).ok()?.len())))
+            // A longer one is thrown away.
+            .filter(|(part, there)| *there <= part.size_bytes)
+            .map(|(_, there)| there)
+            .sum();
+        (library + model).saturating_sub(there) + STAYS_FREE
     }
 
     pub(super) fn status(
@@ -146,7 +157,7 @@ impl Better {
         let state = if self.ready(dir) {
             DictationModelState::Ready
         } else {
-            self.download().state(self.missing_bytes(dir))
+            self.download().state(self.total.load(Ordering::Relaxed))
         };
         DictationBetterModel {
             model_id: self.model.spec.id.clone(),
@@ -157,10 +168,6 @@ impl Better {
             in_use,
             small_model_ready: small_ready,
         }
-    }
-
-    fn missing_bytes(&self, dir: &Path) -> u64 {
-        self.missing(dir).iter().map(|part| part.size_bytes).sum()
     }
 
     /// `free`: how much is free where the models are, `None` where the machine does not say.
@@ -182,14 +189,19 @@ impl Better {
             ));
         }
         *self.stop() = None;
+        let total = self.missing(dir).iter().map(|part| part.size_bytes).sum();
+        self.total.store(total, Ordering::Relaxed);
         let received = Arc::new(AtomicU64::new(0));
         *download = Download::Running(received.clone());
         Ok(Some(received))
     }
 
-    /// Fetches what is missing and puts it in place. Blocks until it is done.
-    pub(super) fn fetch(&self, dir: &Path, received: &AtomicU64) {
+    /// Fetches what is missing and puts it in place, then `complete` lets it work. Blocks until it is done.
+    pub(super) fn fetch(&self, dir: &Path, received: &AtomicU64, complete: impl FnOnce()) {
         let outcome = self.fetch_missing(dir, received);
+        if outcome.is_ok() {
+            complete();
+        }
         *self.download() = match outcome {
             Ok(()) => Download::Idle,
             Err(reason) => Download::Failed(reason),

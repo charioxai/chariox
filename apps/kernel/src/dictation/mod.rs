@@ -356,28 +356,54 @@ impl DictationService {
         owner: &str,
     ) -> Result<DictationResult, DaemonError> {
         let better = self.better_for(owner)?;
+        if !better.ready(&self.dir) && !better.is_downloading() {
+            // Until it is complete, and has been looked at again.
+            self.keep_choice(true)?;
+        }
         let _ = std::fs::create_dir_all(&self.dir);
         let free = crate::runtime::app_snapshot_broker::free_bytes(&self.dir);
         let begun = better
             .begin(&self.dir, free)
             .map_err(|message| refuse("dictation_no_space", &message, true))?;
         if let Some(received) = begun {
-            // Who asks for it wants to use it.
-            self.keep_choice(false)?;
             let service = self.clone();
             tokio::task::spawn_blocking(move || {
                 let Some(better) = &service.better else {
                     return;
                 };
-                better.fetch(&service.dir, &received);
-                if better.ready(&service.dir) {
-                    service.small.engine.release();
-                }
+                better.fetch(&service.dir, &received, || service.let_better_work());
             });
         }
         Ok(DictationResult::Status {
             status: self.status(owner),
         })
+    }
+
+    /// Who asked for the better model wants to use it. A language it does not know may have been chosen meanwhile; then
+    /// the small one goes on.
+    fn let_better_work(&self) {
+        let mut inner = self.lock();
+        // Without a choice it is the phone's language.
+        let chosen = inner.settings.recognition.values().map(Some);
+        let knows_all =
+            chosen
+                .chain([None])
+                .all(|choice| match languages::RecognitionLanguages::of(choice) {
+                    languages::RecognitionLanguages::Only(codes) => {
+                        parakeet::validate(&codes).is_ok()
+                    }
+                    languages::RecognitionLanguages::Auto => true,
+                });
+        if !knows_all {
+            return;
+        }
+        if let Err(error) = self.set_choice(&mut inner, false) {
+            tracing::warn!(%error, "the better speech model could not take over");
+            return;
+        }
+        // Its sentence may still be worked out.
+        drop(inner);
+        self.small.engine.release();
     }
 
     fn better_for(&self, owner: &str) -> Result<&models::Better, DaemonError> {
@@ -433,7 +459,10 @@ impl DictationService {
     }
 
     fn keep_choice(&self, small_model: bool) -> Result<(), DaemonError> {
-        let mut inner = self.lock();
+        self.set_choice(&mut self.lock(), small_model)
+    }
+
+    fn set_choice(&self, inner: &mut Inner, small_model: bool) -> Result<(), DaemonError> {
         let mut next = inner.settings.clone();
         next.small_model = small_model;
         self.save_settings(&next)?;
