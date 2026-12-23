@@ -238,8 +238,15 @@ impl CallService {
         let mut new_incoming = Vec::new();
         let mut ended = Vec::new();
         let mut agent_answered = Vec::new();
+        let mut unaccepted = Vec::new();
         {
             let mut state = self.lock();
+            let never_accepted: BTreeSet<(String, String)> = state
+                .active_calls
+                .iter()
+                .filter(|(_, active)| active.unaccepted)
+                .map(|(key, _)| key.clone())
+                .collect();
             let tracked_ids: Vec<String> = state.calls.keys().cloned().collect();
             for call_id in tracked_ids {
                 let tracked = state.calls.get_mut(&call_id).expect("listed key");
@@ -249,6 +256,14 @@ impl CallService {
                 let seen = modem_calls.iter().find(|call| {
                     call.modem_id == tracked.modem_id && call.id == tracked.modem_call_id
                 });
+                // Perhaps connected, with nobody to talk (row 1904): it is ended, never taken for the person's own call.
+                if let Some(call) = seen.filter(|call| {
+                    call.state != ModemCallState::Terminated
+                        && never_accepted.contains(&(call.modem_id.clone(), call.id.clone()))
+                }) {
+                    unaccepted.push((call.modem_id.clone(), call.id.clone()));
+                    continue;
+                }
                 let before = tracked.snapshot.clone();
                 match seen.map(|call| (call.state, call.state_reason.as_deref())) {
                     None => {
@@ -364,6 +379,16 @@ impl CallService {
                 state
                     .kernel_ended
                     .insert((modem_id.clone(), modem_call_id.clone()));
+            }
+        }
+        // The modem's own word that they ended closes them and gives the microphone back.
+        for (modem_id, modem_call_id) in unaccepted {
+            if !self.end_unaccepted(&modem_id, &modem_call_id).await {
+                crate::logging::warn_with_fields(
+                    "calls.modem",
+                    "a call that was not accepted did not end yet",
+                    serde_json::json!({ "modem_call_id": modem_call_id }),
+                );
             }
         }
         for (call_id, modem_id, modem_call_id) in ended {
@@ -1199,6 +1224,7 @@ impl CallService {
                 call: call.clone(),
                 bridge: None,
                 started_at_ms: now_ms,
+                unaccepted: false,
             },
         );
         self.start_person_audio(&modem_id, &call.id).await;

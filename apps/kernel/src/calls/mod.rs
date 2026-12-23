@@ -123,6 +123,10 @@ pub struct ActiveCall {
     pub call: ModemCall,
     pub bridge: Option<BridgeHandle>,
     pub started_at_ms: u64,
+    /// The modem never confirmed that it accepted this call for the kernel's voice, nor that it is over (row 1904):
+    /// the phone's microphone stays off, and the call is hung up as soon as the modem answers again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unaccepted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +351,16 @@ impl MachineCallParts {
 
 /// The kernel's voice did not get the call: the phone's microphone would have stayed on the line.
 pub(crate) const MICROPHONE_STAYED_ON: &str = "calls_microphone_stayed_on";
+/// The modem may have accepted the call although "accept" came back with an error.
+const ACCEPT_NOT_CONFIRMED: &str = "calls_accept_not_confirmed";
+/// When a call that was perhaps accepted is hung up, and hung up again, and how long all of that may take.
+const UNACCEPTED_END_DELAYS: &[std::time::Duration] = &[
+    std::time::Duration::ZERO,
+    std::time::Duration::from_millis(200),
+    std::time::Duration::from_millis(600),
+    std::time::Duration::from_millis(1200),
+];
+const UNACCEPTED_END_LIMIT: std::time::Duration = std::time::Duration::from_secs(6);
 const DEFAULT_DECLINE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1800);
 const MMCLI_DECLINE_RETRY_DELAYS: &[std::time::Duration] = &[
     std::time::Duration::from_millis(150),
@@ -870,6 +884,18 @@ impl CallService {
     ) -> Result<(ModemCall, Option<BridgeHandle>), DaemonError> {
         validate_modem_id(modem_id)?;
         validate_call_id(call_id)?;
+        let ending = self
+            .lock()
+            .active_calls
+            .get(&(modem_id.to_string(), call_id.to_string()))
+            .is_some_and(|active| active.unaccepted);
+        if ending {
+            return Err(refuse(
+                "call_ending",
+                "The phone is still ending this call.",
+                true,
+            ));
+        }
 
         let bridge = match audio_use {
             CallAudioUse::Person => None,
@@ -881,7 +907,8 @@ impl CallService {
             Ok(accepted) => accepted,
             Err(error) => {
                 if let Some(bridge) = bridge {
-                    self.give_back_unaccepted(modem_id, call_id, bridge).await;
+                    self.give_back_unaccepted(modem_id, call_id, bridge, &error)
+                        .await;
                 }
                 return Err(error);
             }
@@ -898,6 +925,7 @@ impl CallService {
                 call: accepted.clone(),
                 bridge: bridge.clone(),
                 started_at_ms,
+                unaccepted: false,
             },
         );
         if matches!(audio_use, CallAudioUse::Person) {
@@ -906,36 +934,51 @@ impl CallService {
         Ok((accepted, bridge))
     }
 
-    /// The modem did not confirm that it accepted the call for the kernel's voice. It may have accepted it all the same:
-    /// the call is over before the phone's microphone goes back to it.
-    async fn give_back_unaccepted(&self, modem_id: &str, call_id: &str, bridge: BridgeHandle) {
-        let now = self.backend.read_call(modem_id, call_id).await;
-        let not_connected = matches!(
-            &now,
-            Ok(call) if matches!(
-                call.state,
-                ModemCallState::RingingIn | ModemCallState::Waiting | ModemCallState::Terminated
-            )
+    /// The modem did not confirm that it accepted the call for the kernel's voice. It may have accepted it all the same,
+    /// or do so later: only a refused call that still rings goes on ringing. Any other is ended before the phone's
+    /// microphone goes back to it, and while its end is not known the microphone stays off (`ActiveCall::unaccepted`).
+    async fn give_back_unaccepted(
+        &self,
+        modem_id: &str,
+        call_id: &str,
+        bridge: BridgeHandle,
+        error: &DaemonError,
+    ) {
+        let refused = matches!(
+            error,
+            DaemonError::RelayTransport { code, .. } if code == "calls_modem_command_failed"
         );
-        if !not_connected {
-            if let (Err(error), Ok(call)) = (self.backend.hangup_call(modem_id, call_id).await, now)
-            {
-                crate::logging::warn_with_fields(
-                    "calls.modem",
-                    "a call without its voice did not hang up; the phone's microphone stays off until it ends",
-                    serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
-                );
-                self.lock().active_calls.insert(
-                    (modem_id.to_string(), call_id.to_string()),
-                    ActiveCall {
+        let given_back = is_call_already_gone_error(error)
+            || (refused && self.still_rings(modem_id, call_id).await)
+            || self.end_unaccepted(modem_id, call_id).await;
+        if !given_back {
+            crate::logging::warn_with_fields(
+                "calls.modem",
+                "the end of a call that was not accepted is not known; the phone's microphone stays off until it is",
+                serde_json::json!({ "modem_call_id": call_id }),
+            );
+            self.lock().active_calls.insert(
+                (modem_id.to_string(), call_id.to_string()),
+                ActiveCall {
+                    modem_id: modem_id.to_string(),
+                    call: ModemCall {
+                        id: call_id.to_string(),
                         modem_id: modem_id.to_string(),
-                        started_at_ms: crate::session::unix_epoch_ms(),
-                        call,
-                        bridge: Some(bridge),
+                        dbus_path: String::new(),
+                        number: String::new(),
+                        direction: ModemCallDirection::Incoming,
+                        state: ModemCallState::Unknown,
+                        state_reason: None,
+                        audio_port: None,
+                        audio_format: None,
+                        started_at_ms: None,
                     },
-                );
-                return;
-            }
+                    started_at_ms: crate::session::unix_epoch_ms(),
+                    bridge: Some(bridge),
+                    unaccepted: true,
+                },
+            );
+            return;
         }
         if let Err(error) = self.stop_bridge_blocking(call_id).await {
             crate::logging::warn_with_fields(
@@ -944,6 +987,36 @@ impl CallService {
                 serde_json::json!({ "modem_call_id": call_id, "error": error.to_string() }),
             );
         }
+    }
+
+    async fn still_rings(&self, modem_id: &str, call_id: &str) -> bool {
+        matches!(
+            self.backend.read_call(modem_id, call_id).await,
+            Ok(call) if call.is_declinable_incoming()
+        )
+    }
+
+    /// Hangs up a call the modem may have connected; true once the modem says that it is over.
+    async fn end_unaccepted(&self, modem_id: &str, call_id: &str) -> bool {
+        let ended = async {
+            for delay in UNACCEPTED_END_DELAYS {
+                tokio::time::sleep(*delay).await;
+                if let Err(error) = self.backend.hangup_call(modem_id, call_id).await {
+                    if is_call_already_gone_error(&error) {
+                        return true;
+                    }
+                }
+                match self.backend.read_call(modem_id, call_id).await {
+                    Ok(call) if call.state == ModemCallState::Terminated => return true,
+                    Err(error) if is_call_already_gone_error(&error) => return true,
+                    _ => {}
+                }
+            }
+            false
+        };
+        tokio::time::timeout(UNACCEPTED_END_LIMIT, ended)
+            .await
+            .unwrap_or(false)
     }
 
     /// Starts the audio of the person's call (an entry in `active_calls` without its bridge yet) in the background.
@@ -1061,6 +1134,7 @@ impl CallService {
                         call: call.clone(),
                         bridge: Some(bridge.clone()),
                         started_at_ms,
+                        unaccepted: false,
                     },
                 );
                 Ok(OutboundCallOutcome::Placed {

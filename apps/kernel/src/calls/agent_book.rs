@@ -628,6 +628,7 @@ impl CallService {
                 call: call.clone(),
                 bridge: Some(handle),
                 started_at_ms: now_ms,
+                unaccepted: false,
             },
         );
         let conversation = self.new_conversation(&snapshot.call_id, &binding, &plan);
