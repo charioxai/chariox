@@ -351,7 +351,15 @@ impl CompletedGitTurnSnapshotStore {
             .cloned();
         match (observed, settled) {
             (Some(observed), Some(settled)) if observed.prompt_id == settled.prompt_id => {
+                // The observation names the run the turn began on. A turn that went on in a newer
+                // run ended on that one, and only its settlement knows it.
+                let provider_run_id = if names_a_provider_run(&settled.provider_run_id) {
+                    settled.provider_run_id
+                } else {
+                    observed.provider_run_id.clone()
+                };
                 Some(CompletedGitTurnActionProjection {
+                    provider_run_id,
                     settlement_status: settled.settlement_status,
                     provider_termination: settled.provider_termination,
                     outcome: settled.outcome,
@@ -370,6 +378,14 @@ impl CompletedGitTurnSnapshotStore {
             (None, None) => None,
         }
     }
+}
+
+/// Whether a settlement knew its run; without one it is recorded under a stand-in name.
+fn names_a_provider_run(provider_run_id: &str) -> bool {
+    !matches!(
+        provider_run_id,
+        "provider-run-completed" | "provider-run-cancelled"
+    )
 }
 
 fn completed_turn_projection_is_newer(

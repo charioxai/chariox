@@ -261,3 +261,61 @@ fn completed_turns_keep_digests_of_dirty_files_not_their_contents() {
     assert!(!second.files_unchanged);
     assert_ne!(first.artifact_receipt, second.artifact_receipt);
 }
+
+/// A turn whose model changes goes on in a newer run. The home asks for that run, so the finished
+/// turn must name the run it ended on, whichever of the two records is written first.
+#[test]
+fn a_finished_turn_names_the_run_it_ended_on() {
+    for (settled_run, named_run) in [
+        ("provider-run-2", "provider-run-2"),
+        // The settlement did not know its run: the run the turn began on is the best answer.
+        ("provider-run-completed", "provider-run-1"),
+        ("provider-run-cancelled", "provider-run-1"),
+    ] {
+        for observed_first in [false, true] {
+            let completed = CompletedGitTurnSnapshotStore::default();
+            let prompt = crate::session::PromptQueueItem::new(
+                "prompt-1",
+                "attachment-1",
+                "agent-1",
+                "go on after a new model",
+                crate::session::PromptStatus::Running,
+            );
+            let mut before = tracked_snapshot(false, "");
+            before.started_at_ms = Some(300);
+            let observe = || {
+                completed.record(CompletedGitTurnSnapshot::new(
+                    before.clone(),
+                    before.clone(),
+                    None,
+                    410,
+                ));
+            };
+            if observed_first {
+                observe();
+            }
+            completed.record_prompt_settlement(
+                "session-1",
+                "agent-1",
+                settled_run,
+                &prompt,
+                400,
+                Some(300),
+                CompletedTurnSettlementStatus::Completed,
+            );
+            if !observed_first {
+                observe();
+            }
+
+            let projection = completed
+                .latest_projection_for_agent("session-1", "agent-1")
+                .expect("the finished turn should be projected");
+            assert_eq!(projection.prompt_id, "prompt-1");
+            assert_eq!(
+                projection.provider_run_id, named_run,
+                "settled on {settled_run}, observed first: {observed_first}"
+            );
+            assert!(projection.undo_available);
+        }
+    }
+}

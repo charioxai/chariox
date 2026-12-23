@@ -3018,6 +3018,43 @@ mod explicit_completion_tests {
                 Some(last),
             )
             .unwrap();
+        // The worker also observed the workspace when the turn began, on the admitted run.
+        let began = crate::git_observer::GitTurnSnapshot {
+            session_id: leased.backing_session_id.clone(),
+            agent_id: leased.backing_agent_id.clone(),
+            provider: "managed-dev-stub".to_string(),
+            model: "managed-dev-stub".to_string(),
+            provider_run_id: admitted.clone(),
+            provider_session_id: None,
+            prompt_id: settled.completed.id().to_string(),
+            turn_id: settled.completed.id().to_string(),
+            source_attachment_id: None,
+            prompt_origin: None,
+            external_provider: None,
+            external_provider_session_id: None,
+            external_provider_turn_id: None,
+            started_at_ms: None,
+            machine_id: None,
+            prompt_summary: String::new(),
+            repo_root: "/tmp/repo".to_string(),
+            worktree_path: "/tmp/repo".to_string(),
+            branch: None,
+            head_sha: None,
+            upstream_ref: None,
+            ahead_count: None,
+            status_fingerprint: String::new(),
+            is_dirty: false,
+            workspace_live_sync_tracked: false,
+            workspace_live_sync_file_snapshots: Default::default(),
+        };
+        app.completed_git_turn_snapshot_store().record(
+            crate::git_observer::CompletedGitTurnSnapshot::new(
+                began.clone(),
+                began,
+                None,
+                crate::session::unix_epoch_ms(),
+            ),
+        );
         let (answered, completions) = drain(&mut app, "successor-run");
         assert_eq!(answered, last);
         assert_eq!(completions.len(), 1, "{completions:?}");
