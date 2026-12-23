@@ -528,6 +528,7 @@ async function main() {
     report.resources.push(await resourceSnapshot("before"))
     port = await freePort()
     url = `ws://127.0.0.1:${port}`
+    testIssuer.useRelay(url)
     relay = spawnOwned(options.relayBinary, [], {
       cwd: repoRoot,
       detached: process.platform !== "win32",

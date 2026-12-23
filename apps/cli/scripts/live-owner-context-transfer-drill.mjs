@@ -232,7 +232,7 @@ try {
   workRoot=await mkdtemp('/root/work/agent-byomctx-r5-live-')
   cloud=createServer((req,res)=>{void handleCloud(req,res)})
   await new Promise(r=>cloud.listen(0,'127.0.0.1',r));cloudUrl=`http://127.0.0.1:${cloud.address().port}`
-  const rp=await port();relayUrl=`ws://127.0.0.1:${rp}`
+  const rp=await port();relayUrl=`ws://127.0.0.1:${rp}`;testIssuer.useRelay(relayUrl)
   const relay=start('relay',path.join(binaryDir,'chariox-relay'),[],{...baseEnv,CHARIOX_RELAY_HOST:'127.0.0.1',CHARIOX_RELAY_PORT:String(rp),CHARIOX_RELAY_SCOPED_ISSUER:issuer,...testIssuer.env});relay.stdin.end()
   source=await kernel('source',!legacyLocal);target=await kernel('target')
   await until(()=>presences.get(target.identity.kernelId)?.metadata?.relay_public_key,'target public presence')

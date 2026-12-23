@@ -21,6 +21,7 @@ const clients = []
 const relayPort = await freePort()
 const realm = randomUUID()
 const testIssuer = relayTestIssuer()
+testIssuer.useRelay(`ws://127.0.0.1:${relayPort}`)
 const machineId = "dirconfirm-peer"
 const ownerMachineId = "dirconfirm-owner"
 let directoryMode = "full"

@@ -168,6 +168,7 @@ function printHelp() {
 }
 
 export function makeChildrenEnv(ports, rootDir) {
+  testIssuer.useRelay(`ws://127.0.0.1:${ports.relayPort}`)
   const daemonId = `relay-drill-daemon-${process.pid}-${Date.now()}`
   const daemonAlias = `relay-drill-${process.pid}`
   const machineId = `${daemonId}-machine`

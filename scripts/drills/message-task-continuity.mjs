@@ -132,6 +132,7 @@ async function submit(text) {
 async function main() {
   note("binaries",{kernel_sha256:createHash("sha256").update(readFileSync(binary)).digest("hex"),relay_sha256:createHash("sha256").update(readFileSync(relayBinary)).digest("hex")})
   const relayPort=await freePort()
+  testIssuer.useRelay(`ws://127.0.0.1:${relayPort}`)
   mkdirSync(join(root,'relay'),{recursive:true})
   start(relayBinary,{HOME:root,CHARIOX_HOME:join(root,'relay'),CHARIOX_RELAY_HOST:'127.0.0.1',CHARIOX_RELAY_PORT:String(relayPort),CHARIOX_RELAY_SCOPED_ISSUER:issuer,...testIssuer.env},'relay')
   a=await role('a')

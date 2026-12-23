@@ -171,6 +171,7 @@ async function runVariant(variant) {
   const filesToRemove = []
   try {
     const relayPort = await freePort()
+    testIssuer.useRelay(`ws://127.0.0.1:${relayPort}`)
     mkdirSync(join(root, "relay"), { mode: 0o700 })
     const relay = start(relayBinary, [], { HOME: root, CHARIOX_HOME: join(root, "relay"), CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort),
       CHARIOX_RELAY_SCOPED_ISSUER: issuer, ...testIssuer.env }, "relay")

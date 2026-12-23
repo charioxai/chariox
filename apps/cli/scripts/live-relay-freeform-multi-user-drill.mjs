@@ -146,6 +146,7 @@ function clientToken(userId) {
 }
 
 function makeEnv(ports, rootDir, daemonRuntimeEnv) {
+  testIssuer.useRelay(`ws://127.0.0.1:${ports.relayPort}`)
   const daemonId = `relay-freeform-multi-user-daemon-${process.pid}-${Date.now()}`
   const daemonAlias = `relay-freeform-multi-user-${process.pid}`
   const daemonRelayToken = signRelayToken(relayClaims({
