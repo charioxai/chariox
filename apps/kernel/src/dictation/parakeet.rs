@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use super::engine::{SpeechEngine, Transcription};
 use super::languages::RecognitionLanguages;
+use crate::phone_cores::SpeechCores;
 use crate::runtime::bounded_process::{BoundedChildExt as _, BoundedCommandExt as _};
 
 pub(super) const ID: &str = "parakeet-tdt-0.6b-v3-int8";
@@ -56,6 +57,7 @@ pub(super) fn install(archive: &Path, model: &Path) -> Result<(), String> {
 
 pub(super) struct Parakeet {
     runtime: PathBuf,
+    cores: SpeechCores,
     worker: Mutex<Option<Worker>>,
 }
 
@@ -63,6 +65,7 @@ impl Parakeet {
     pub(super) fn new(runtime: PathBuf) -> Self {
         Self {
             runtime,
+            cores: SpeechCores::default(),
             worker: Mutex::new(None),
         }
     }
@@ -74,7 +77,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(runtime: &Path, model: &Path) -> Result<Self, String> {
+    fn start(runtime: &Path, model: &Path, cores: &SpeechCores) -> Result<Self, String> {
         let mut child = command("serve")
             .arg(model)
             .arg(runtime)
@@ -84,6 +87,7 @@ impl Worker {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Cannot start phone speech recognition. Check Python 3 ({e})."))?;
+        cores.hold(child.id());
         let output = BufReader::new(child.stdout.take().expect("piped output"));
         Ok(Self { child, output })
     }
@@ -154,7 +158,7 @@ impl SpeechEngine for Parakeet {
     fn warm(&self, model: &Path) -> Result<(), String> {
         let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            *slot = Some(Worker::start(&self.runtime, model)?);
+            *slot = Some(Worker::start(&self.runtime, model, &self.cores)?);
         }
         Ok(())
     }
@@ -171,7 +175,7 @@ impl SpeechEngine for Parakeet {
         let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         let mut worker = match slot.take() {
             Some(worker) => worker,
-            None => Worker::start(&self.runtime, model)?,
+            None => Worker::start(&self.runtime, model, &self.cores)?,
         };
         let spans = decode_spans_for_languages(samples, languages);
         let text = decode_spans(&mut worker, samples, &spans).map_err(|_| {

@@ -14,6 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 use serde::Serialize;
 
 use crate::error::DaemonError;
+use crate::phone_cores::SpeechCores;
 use crate::runtime::bounded_process::BoundedChildExt as _;
 use crate::voice::catalog::VoiceSpec;
 use crate::voice::engine::{SynthesizedAudio, TtsEngine, PIPER_MAX_OUTPUT_BYTES, PIPER_TIMEOUT};
@@ -34,10 +35,11 @@ struct RunningPiper {
     finished: Receiver<String>,
     temp_dir: tempfile::TempDir,
     next_seq: u64,
+    cores: SpeechCores,
 }
 
 impl RunningPiper {
-    fn spawn(dir: &Path, voice: &VoiceSpec) -> Result<Self, DaemonError> {
+    fn spawn(dir: &Path, voice: &VoiceSpec, cores: &SpeechCores) -> Result<Self, DaemonError> {
         let lib_dir = dir.join("runtime").join("piper");
         let binary = lib_dir.join("piper");
         let model_path = voice.model_path(dir);
@@ -84,6 +86,8 @@ impl RunningPiper {
                 true,
             )
         })?;
+        cores.hold(child.id());
+        cores.hold_while_loading(child.id());
         let Some(stdin) = child.stdin.take() else {
             terminate_and_reap(&mut child);
             return Err(super::refuse(
@@ -121,6 +125,7 @@ impl RunningPiper {
             finished,
             temp_dir,
             next_seq: 0,
+            cores: cores.clone(),
         })
     }
 
@@ -152,6 +157,8 @@ impl RunningPiper {
             )
         })?;
 
+        // Its threads may have come after the voice was loaded.
+        self.cores.hold(self.child.id());
         writeln!(self.stdin, "{payload}")
             .and_then(|()| self.stdin.flush())
             .map_err(|_| {
@@ -228,6 +235,7 @@ impl RunningPiper {
 #[derive(Default)]
 pub struct PersistentPiperEngine {
     worker: Mutex<Option<RunningPiper>>,
+    cores: SpeechCores,
 }
 
 impl PersistentPiperEngine {
@@ -242,6 +250,7 @@ impl PersistentPiperEngine {
     }
 
     fn load(
+        &self,
         worker: &mut Option<RunningPiper>,
         dir: &Path,
         voice: &VoiceSpec,
@@ -253,7 +262,7 @@ impl PersistentPiperEngine {
             if let Some(old) = worker.take() {
                 old.stop();
             }
-            *worker = Some(RunningPiper::spawn(dir, voice)?);
+            *worker = Some(RunningPiper::spawn(dir, voice, &self.cores)?);
         }
         Ok(())
     }
@@ -267,7 +276,7 @@ impl TtsEngine for PersistentPiperEngine {
         text: &str,
     ) -> Result<SynthesizedAudio, DaemonError> {
         let mut guard = self.lock();
-        Self::load(&mut guard, dir, voice)?;
+        self.load(&mut guard, dir, voice)?;
 
         let attempt = guard
             .as_mut()
@@ -282,7 +291,7 @@ impl TtsEngine for PersistentPiperEngine {
                 if let Some(old) = guard.take() {
                     old.stop();
                 }
-                let mut fresh = RunningPiper::spawn(dir, voice)?;
+                let mut fresh = RunningPiper::spawn(dir, voice, &self.cores)?;
                 let result = fresh.synthesize(text);
                 if result.is_ok() {
                     *guard = Some(fresh);
@@ -303,7 +312,7 @@ impl TtsEngine for PersistentPiperEngine {
     fn prepare(&self, dir: &Path, voice: &VoiceSpec) {
         // Whoever speaks now has it loaded. A failure shows with the first sentence.
         if let Ok(mut worker) = self.worker.try_lock() {
-            let _ = Self::load(&mut worker, dir, voice);
+            let _ = self.load(&mut worker, dir, voice);
         }
     }
 
@@ -470,5 +479,35 @@ done
 
         engine.release();
         assert!(engine.lock().is_none());
+    }
+
+    #[test]
+    fn row_1409_on_a_phone_the_voice_keeps_to_its_cores_though_it_takes_all_by_itself() {
+        let dir = tempfile::tempdir().expect("dir");
+        let voice = VoiceSpec::default_en();
+        install(dir.path(), &voice);
+        let program = dir.path().join("runtime/piper/piper");
+        let script = std::fs::read_to_string(&program)
+            .expect("program")
+            .replace(
+                "while read",
+                "taskset -pc \"$(cat /sys/devices/system/cpu/online)\" $$ > /dev/null\nwhile read",
+            )
+            .replace(
+                "  cp ",
+                "  grep Cpus_allowed_list /proc/$$/status | cut -f 2 >> \"$here/cores\"\n  cp ",
+            );
+        std::fs::write(&program, script).expect("program");
+        let own = crate::phone_cores::first_core();
+        let mut engine = PersistentPiperEngine::new();
+        engine.cores = SpeechCores::only(&[own]);
+
+        for sentence in ["Milk is on your list.", "You have three things to do."] {
+            engine
+                .synthesize(dir.path(), &voice, sentence)
+                .expect("sound");
+        }
+        // The first sentence can meet the program while it still loads; the threads are taken back meanwhile.
+        assert_eq!(lines(dir.path(), "cores")[1], own.to_string());
     }
 }

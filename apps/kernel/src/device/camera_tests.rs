@@ -2980,7 +2980,7 @@ fn single_stream_viewfinder_caps_size_fps_single_scaler_and_threads_without_tran
 
 #[test]
 fn efficiency_cpu_detection_selects_little_cores_on_asymmetric_socs_and_none_on_symmetric() {
-    use super::camera_viewfinder::detect_efficiency_cpus_from_sysfs;
+    use crate::phone_cores::small_cores;
 
     // 1. Asymmetric Snapdragon 845 layout via `cpu_capacity` (cpu0..3 = 407, cpu4..7 = 1024).
     let asym = TestTempDir::new("camera-cpu-asym-cap");
@@ -2990,17 +2990,11 @@ fn efficiency_cpu_detection_selects_little_cores_on_asymmetric_socs_and_none_on_
         let cap = if idx < 4 { "407\n" } else { "1024\n" };
         std::fs::write(dir.join("cpu_capacity"), cap).unwrap();
     }
-    assert_eq!(
-        detect_efficiency_cpus_from_sysfs(asym.path()),
-        Some(vec![0, 1, 2, 3])
-    );
+    assert_eq!(small_cores(asym.path()), Some(vec![0, 1, 2, 3]));
 
     // Offline efficiency core is skipped rather than pinned.
     std::fs::write(asym.path().join("cpu3/online"), "0\n").unwrap();
-    assert_eq!(
-        detect_efficiency_cpus_from_sysfs(asym.path()),
-        Some(vec![0, 1, 2])
-    );
+    assert_eq!(small_cores(asym.path()), Some(vec![0, 1, 2]));
 
     // 2. Fallback to `cpufreq/cpuinfo_max_freq` when `cpu_capacity` is absent.
     let freq = TestTempDir::new("camera-cpu-asym-freq");
@@ -3010,10 +3004,7 @@ fn efficiency_cpu_detection_selects_little_cores_on_asymmetric_socs_and_none_on_
         let khz = if idx < 4 { "1766400\n" } else { "2649600\n" };
         std::fs::write(dir.join("cpuinfo_max_freq"), khz).unwrap();
     }
-    assert_eq!(
-        detect_efficiency_cpus_from_sysfs(freq.path()),
-        Some(vec![0, 1, 2, 3])
-    );
+    assert_eq!(small_cores(freq.path()), Some(vec![0, 1, 2, 3]));
 
     // 3. Symmetric machine: all cores equal -> None (no affinity restriction).
     let sym = TestTempDir::new("camera-cpu-sym");
@@ -3022,7 +3013,7 @@ fn efficiency_cpu_detection_selects_little_cores_on_asymmetric_socs_and_none_on_
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("cpu_capacity"), "1024\n").unwrap();
     }
-    assert_eq!(detect_efficiency_cpus_from_sysfs(sym.path()), None);
+    assert_eq!(small_cores(sym.path()), None);
 }
 
 #[cfg(target_os = "linux")]

@@ -7,6 +7,7 @@ use whisper_rs::{
 };
 
 use super::languages::RecognitionLanguages;
+use crate::phone_cores::SpeechCores;
 
 /// Whisper segments at or above this no-speech probability are dropped as silence hallucinations.
 const WHISPER_NO_SPEECH_PROB_THRESHOLD: f32 = 0.6;
@@ -124,6 +125,7 @@ struct Loaded {
 #[derive(Default)]
 pub(crate) struct WhisperEngine {
     loaded: Mutex<Option<Loaded>>,
+    cores: SpeechCores,
 }
 
 impl WhisperEngine {
@@ -135,6 +137,7 @@ impl WhisperEngine {
         if let Some(current) = loaded.as_ref().filter(|current| current.model == model) {
             return Ok(current.context.clone());
         }
+        let _held = self.cores.hold_this_thread();
         let path = model.to_str().ok_or("the model path is not valid UTF-8")?;
         let context = Arc::new(
             WhisperContext::new_with_params(path, WhisperContextParameters::default())
@@ -176,6 +179,7 @@ impl SpeechEngine for WhisperEngine {
             return None;
         }
         let context = self.context(model).ok()?;
+        let _held = self.cores.hold_this_thread();
         let mut state = context.create_state().ok()?;
         let threads = std::thread::available_parallelism().map_or(2, |count| count.get().min(4));
         most_likely(&mut state, samples, candidates, threads).ok()
@@ -194,6 +198,7 @@ impl SpeechEngine for WhisperEngine {
             });
         }
         let context = self.context(model)?;
+        let _held = self.cores.hold_this_thread();
         let threads = std::thread::available_parallelism().map_or(2, |count| count.get().min(4));
         if languages.allows_multiple() {
             let spans = super::audio::split_pause_segments(samples);

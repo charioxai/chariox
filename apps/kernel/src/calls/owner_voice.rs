@@ -16,6 +16,7 @@ use super::agent_loop::CallFuture;
 use super::caller_voice::{CallerVoiceCheck, VoiceMatch};
 use super::refuse;
 use crate::error::DaemonError;
+use crate::phone_cores::SpeechCores;
 use crate::runtime::bounded_process::BoundedChildExt as _;
 use crate::voice::catalog::FileSpec;
 
@@ -108,6 +109,7 @@ impl OwnerVoice {
             state_root,
             Arc::new(LocalModel {
                 runtime,
+                cores: SpeechCores::default(),
                 worker: Mutex::new(None),
             }),
             model_spec(),
@@ -462,6 +464,7 @@ fn spoken(pcm: &[u8]) -> Zeroizing<Vec<f32>> {
 /// The model in its own process on the phone's speech runtime.
 struct LocalModel {
     runtime: PathBuf,
+    cores: SpeechCores,
     worker: Mutex<Option<Worker>>,
 }
 
@@ -471,7 +474,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(runtime: &Path, model: &Path) -> std::io::Result<Self> {
+    fn start(runtime: &Path, model: &Path, cores: &SpeechCores) -> std::io::Result<Self> {
         let mut command: Command = crate::process_spawn::command("/usr/bin/python3");
         let mut child = command
             .env_clear()
@@ -484,6 +487,7 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
+        cores.hold(child.id());
         let answers = child
             .stdout
             .take()
@@ -529,7 +533,7 @@ impl VoiceModel for LocalModel {
         // Taken out while it works: a worker that failed once is not used again.
         let worker = slot
             .take()
-            .map_or_else(|| Worker::start(&self.runtime, model), Ok);
+            .map_or_else(|| Worker::start(&self.runtime, model, &self.cores), Ok);
         let answered = worker.and_then(|mut worker| {
             let vector = worker.vector(speech, microphone)?;
             Ok((worker, vector))
