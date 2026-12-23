@@ -1415,11 +1415,8 @@ impl PromptQueueItem {
 
     /// When the person last spoke in the turn this prompt began: with the prompt itself, or into the running turn.
     pub(crate) fn person_asked_at_ms(&self) -> Option<u64> {
-        let joined = self
-            .private_metadata
-            .as_deref()
-            .and_then(|metadata| metadata.person_joined_at_ms);
-        joined.max(self.is_the_persons_own().then_some(self.created_at_ms))
+        self.person_joined_at_ms()
+            .max(self.is_the_persons_own().then_some(self.created_at_ms))
     }
 
     pub(crate) fn mark_sent_by_an_agent(&mut self) {
@@ -1428,10 +1425,21 @@ impl PromptQueueItem {
             .sent_by_an_agent = true;
     }
 
-    pub(crate) fn mark_person_joined(&mut self, at_ms: u64) {
+    /// Returns what stood there before.
+    pub(crate) fn mark_person_joined(&mut self, at_ms: Option<u64>) -> Option<u64> {
+        std::mem::replace(
+            &mut self
+                .private_metadata
+                .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
+                .person_joined_at_ms,
+            at_ms,
+        )
+    }
+
+    pub(crate) fn person_joined_at_ms(&self) -> Option<u64> {
         self.private_metadata
-            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
-            .person_joined_at_ms = Some(at_ms);
+            .as_deref()
+            .and_then(|metadata| metadata.person_joined_at_ms)
     }
 
     pub fn is_external(&self) -> bool {
@@ -1616,7 +1624,7 @@ mod tests {
             assert_eq!(other.person_asked_at_ms(), None, "{what}");
             // The person writes into that turn while it runs: from then on they asked. A restart keeps both facts.
             let mut joined = other.clone();
-            joined.mark_person_joined(77);
+            joined.mark_person_joined(Some(77));
             assert_eq!(joined.person_asked_at_ms(), Some(77), "{what}");
             for kept in [&other, &joined] {
                 let Some(private) = DurablePromptPrivateState::from_prompt("room", kept) else {

@@ -98,6 +98,82 @@ async fn an_active_steer_the_provider_rejects_leaves_no_success_effects() {
     );
 }
 
+/// Row 1936: the person's message opens the words of a call only in the turn it reached.
+#[tokio::test]
+async fn row_1936_a_message_that_did_not_reach_the_turn_is_not_the_person_asking_in_it() {
+    let worktree = crate::test_support::TestWorktree::new("refused-steer-asks-nothing");
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should create");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "the-person",
+            ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should attach");
+    let run = launch_test_provider(
+        &mut app,
+        session.id(),
+        agent.id(),
+        "dev-stub",
+        "dev-stub",
+        "steer-model",
+    );
+    install_refusing_structured_run(&app, session.id(), agent.id(), run.id());
+    let mut turn = PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment.id(),
+        agent.id(),
+        "another agent's turn",
+        PromptStatus::Queued,
+    );
+    turn.mark_sent_by_an_agent();
+    let PromptSubmissionOutcome::Started { prompt: active } = app
+        .prompt_owner_submit_prepared_prompt(session.id(), turn, false)
+        .expect("the turn should become active")
+    else {
+        panic!("the turn should start on an idle agent");
+    };
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
+    let state = router.runtime_state();
+    let asked = || state.person_asked_at(&session, agent.id());
+    assert_eq!(asked(), None);
+    for require_exact_turn in [true, false] {
+        let request =
+            LocalDaemonRequest::SteerActivePrompt(crate::local::SteerActivePromptRequest {
+                session_id: session.id().to_string(),
+                attachment_id: attachment.id().to_string(),
+                target_agent_id: agent.id().to_string(),
+                expected_active_prompt_id: active.id().to_string(),
+                require_exact_turn,
+                prompt: "What did Mia say?".into(),
+                attachments: vec![],
+            });
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            format!("refused-steer-{require_exact_turn}"),
+            None,
+            None,
+            &request,
+        );
+        let answer = router.dispatch(command, request).await;
+        assert!(
+            !require_exact_turn || answer.is_err(),
+            "the provider refuses it: {answer:?}"
+        );
+        assert_eq!(asked(), None, "exact turn: {require_exact_turn}");
+    }
+
+    // One that did arrive keeps its mark when a later one is refused.
+    let arrived = state.note_the_person_joins(session.id(), agent.id(), Ok(Some(active.id())));
+    assert!(arrived.is_some() && asked().is_some());
+    let first = asked();
+    let refused = state.note_the_person_joins(session.id(), agent.id(), Ok(None));
+    state.note_the_person_did_not_join(session.id(), agent.id(), refused);
+    assert_eq!(asked(), first);
+}
+
 #[tokio::test]
 async fn a_leased_steer_the_provider_rejects_is_not_recorded_as_accepted() {
     let mut config = DaemonConfig::for_tests();

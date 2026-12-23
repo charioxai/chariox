@@ -67,14 +67,29 @@ impl KernelRuntimeState {
         session_id: &str,
         agent_id: &str,
         turn_or_waiting: Result<Option<&str>, &str>,
+    ) -> Option<crate::runtime::prompt_state::PersonJoined> {
+        let session = self.owned.session_store.get_session(session_id).ok()?;
+        self.owned.prompt_state_owner.mark_person_joins_turn(
+            &session,
+            agent_id,
+            turn_or_waiting,
+            crate::session::unix_epoch_ms(),
+        )
+    }
+
+    /// Their message did not arrive in that turn: it opens nothing there.
+    pub(crate) fn note_the_person_did_not_join(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        joined: Option<crate::runtime::prompt_state::PersonJoined>,
     ) {
-        if let Ok(session) = self.owned.session_store.get_session(session_id) {
-            self.owned.prompt_state_owner.mark_person_joins_turn(
-                &session,
-                agent_id,
-                turn_or_waiting,
-                crate::session::unix_epoch_ms(),
-            );
+        if let (Some(joined), Ok(session)) =
+            (joined, self.owned.session_store.get_session(session_id))
+        {
+            self.owned
+                .prompt_state_owner
+                .take_back_person_joined(&session, agent_id, &joined);
         }
     }
 

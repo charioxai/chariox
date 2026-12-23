@@ -188,9 +188,11 @@ impl AgentPromptCommandService {
         attachment_id: &str,
         prompt_id: &str,
     ) -> Result<KernelQueuedPromptSteer, DaemonError> {
-        self.state
+        let joined = self
+            .state
             .note_the_person_joins(session_id, target_agent_id, Err(prompt_id));
-        self.state
+        let steered = self
+            .state
             .steer_queued_prompt_with_external_authority(
                 session_id,
                 target_agent_id,
@@ -198,7 +200,12 @@ impl AgentPromptCommandService {
                 prompt_id,
                 self.request_authority(),
             )
-            .await
+            .await;
+        if steered.is_err() {
+            self.state
+                .note_the_person_did_not_join(session_id, target_agent_id, joined);
+        }
+        steered
     }
 
     pub(crate) async fn steer_active_prompt(
@@ -206,19 +213,31 @@ impl AgentPromptCommandService {
         request: &crate::local::SteerActivePromptRequest,
     ) -> Result<Option<(String, PromptQueueItem)>, DaemonError> {
         // Before the delivery: the agent may act on the words before the provider confirms them.
-        if !self.from_an_agent {
-            self.state.note_the_person_joins(
-                &request.session_id,
-                &request.target_agent_id,
-                Ok(request
-                    .require_exact_turn
-                    .then_some(request.expected_active_prompt_id.as_str())),
-            );
-        }
-        self.state
+        let joined = (!self.from_an_agent)
+            .then(|| {
+                self.state.note_the_person_joins(
+                    &request.session_id,
+                    &request.target_agent_id,
+                    Ok(request
+                        .require_exact_turn
+                        .then_some(request.expected_active_prompt_id.as_str())),
+                )
+            })
+            .flatten();
+        let steered = self
+            .state
             .with_external_command_authority(self.request_authority())
             .steer_active_prompt(request)
-            .await
+            .await;
+        // Refused, or it waits as the next prompt instead.
+        if !matches!(steered, Ok(Some(_))) {
+            self.state.note_the_person_did_not_join(
+                &request.session_id,
+                &request.target_agent_id,
+                joined,
+            );
+        }
+        steered
     }
 
     pub(crate) async fn cancel_queued_prompt(

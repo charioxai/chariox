@@ -2513,7 +2513,7 @@ impl PromptStateOwner {
         agent_id: &str,
         turn_or_waiting: Result<Option<&str>, &str>,
         at_ms: u64,
-    ) {
+    ) -> Option<PersonJoined> {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2528,8 +2528,29 @@ impl PromptStateOwner {
                 .iter()
                 .any(|queued| queued.id() == waiting && queued.is_the_persons_own()),
         };
-        if let Some(active) = state.active_prompt.as_mut().filter(|_| theirs) {
-            active.mark_person_joined(at_ms);
+        let active = state.active_prompt.as_mut().filter(|_| theirs)?;
+        Some(PersonJoined {
+            before: active.mark_person_joined(Some(at_ms)),
+            turn: active.id().to_owned(),
+            at_ms,
+        })
+    }
+
+    /// The person's message did not reach that turn. A later message of theirs that did keeps its mark.
+    pub(crate) fn take_back_person_joined(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        joined: &PersonJoined,
+    ) {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        if let Some(active) = state.active_prompt.as_mut().filter(|active| {
+            active.id() == joined.turn && active.person_joined_at_ms() == Some(joined.at_ms)
+        }) {
+            active.mark_person_joined(joined.before);
         }
     }
 
@@ -4387,6 +4408,14 @@ mod tests {
             Some("prompt-active")
         );
     }
+}
+
+/// A turn that the person wrote into, and what to put back if their message does not arrive there.
+#[derive(Debug)]
+pub(crate) struct PersonJoined {
+    turn: String,
+    at_ms: u64,
+    before: Option<u64>,
 }
 
 #[cfg(test)]
