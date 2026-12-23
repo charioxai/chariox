@@ -47,6 +47,8 @@ export const lockScreenStyles = `
   pointer-events: none;
   background: linear-gradient(var(--body-glass), transparent 38%, var(--body-glass));
 }
+/* The words are read on the same ground as the passcode page, whatever the wallpaper shows there. */
+.terminal-os .device-lock-screen[data-lock-talk-shown="true"]::before,
 .terminal-os .device-lock-screen[data-lock-stage="pin"]::before,
 .terminal-os .device-lock-screen[data-lock-stage="emergency"]::before {
   background: var(--body-glass);
@@ -404,7 +406,8 @@ export const lockScreenStyles = `
   max-width: 100%;
   overflow-wrap: anywhere;
 }
-.terminal-os .device-lock-talk-status {
+.terminal-os .device-lock-screen .device-lock-talk-status {
+  color: var(--ink);
   min-height: calc(var(--ui-text) * 3);
   font-weight: 600;
 }
@@ -413,6 +416,7 @@ export const lockScreenStyles = `
   height: calc(var(--px) * 24);
 }
 .terminal-os .device-lock-screen .device-lock-talk-words {
+  color: var(--ink);
   align-self: stretch;
   overflow-y: auto;
   line-height: 1.4;
@@ -635,6 +639,7 @@ export const lockScreenStyles = `
     --frost: none;
   }
   .terminal-os .device-lock-screen::before,
+  .terminal-os .device-lock-screen[data-lock-talk-shown="true"]::before,
   .terminal-os .device-lock-screen[data-lock-stage="pin"]::before,
   .terminal-os .device-lock-screen[data-lock-stage="emergency"]::before,
   .terminal-os .device-lock-screen.device-lock-screen .device-lock-shortcut,

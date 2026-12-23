@@ -1423,7 +1423,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
             },
           }}
           onPhone={Boolean(kiosk)}
-          talkAgentName={assistantFocus?.row?.name || (promptWindow?.kind === "room" && agents[promptWindow.room.kernelId]?.[promptWindow.room.sessionId]?.find(agent => agent.id === focusedAgentId)?.name) || ""}
+          talkAgentName={assistantFocus?.row?.name || (promptWindow?.kind === "room" && agents[promptWindow.room.kernelId]?.[promptWindow.room.sessionId]?.find(agent => agent.id === focusedAgentId)?.name) || assistantRows.find(row => row.is_default)?.name || ""}
           onOpenCamera={cameraBuiltIn ? () => actions.openApp(cameraBuiltIn.id) : undefined}
           onEmergencyCallChange={handleLockEmergencyCallChange}
           onUnlocked={({ startTalk: wantsTalk }) => {

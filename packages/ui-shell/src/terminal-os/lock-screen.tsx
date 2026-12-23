@@ -836,6 +836,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       data-lock-stage={stage}
       data-screen-blanked={blanked ? "true" : undefined}
       data-talk-mode={talkMode ? "true" : undefined}
+      data-lock-talk-shown={talk && !blanked ? "true" : undefined}
       data-lock-talk-room={talk && !blanked && (stage !== "cover" || shellOnlyLock) ? "true" : undefined}
       onKeyDown={onKeyDown}
       onPointerDownCapture={onPointerDownCapture}
