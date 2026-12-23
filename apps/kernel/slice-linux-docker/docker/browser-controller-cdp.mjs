@@ -1901,6 +1901,8 @@ export class BrowserCdpClient {
       if (navType !== "sameDocument" && navType !== "historySameDocument") {
         const targetId = this.targetsBySession.get(message.sessionId), entry = this.pageFramesByTarget.get(targetId);
         if (entry?.frame.id === message.params?.frameId) { this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.set(targetId, entry); }
+        // After a load that came to nothing the record is still here: a new one stands for the new navigation (row 1768).
+        else { const left = this.suspendedPageFrames.get(targetId); if (!entry && left?.frame.id === message.params?.frameId) this.suspendedPageFrames.set(targetId, { ...left }); }
       }
     }
     if (message?.method === "Page.navigatedWithinDocument") {

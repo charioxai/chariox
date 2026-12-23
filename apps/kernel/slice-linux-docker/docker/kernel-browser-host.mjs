@@ -91,6 +91,13 @@ export function scheduleHostRequest(request, browser, viewport = hostViewport(),
     ? {kind:'bridge'} : {kind:'barrier'};
 }
 const TAB_LIMIT = 128;
+// Row 1768: how long one question to a page may stay open before the page counts as being left.
+const LEAVING_PROBE_MS = 250;
+const HELD_KINDS = new Set(['text', 'key', 'selection', 'click', 'focus', 'blur']); // what MirrorTypingHold keeps and repeats
+const heldByViewer = command => command.input?.kind === 'mirror' && HELD_KINDS.has(command.input.action?.kind);
+const passingBy = command => command.input?.kind === 'mirror' && ['move', 'leave'].includes(command.input.action?.kind);
+// The one refusal every viewer reads as "not carried out, bring it again": the copy it was aimed at is about to be replaced.
+const leavingRefusal = () => new Error('MP-11: stale mirror protection policy or subscription');
 // A Tab the person types or clicks in is theirs until they have been idle this long (an agent's input to it waits).
 export const PERSON_IDLE_MS = 2000;
 // B3: a viewer's hover move or leave (no button) is the person's pointer, not the person acting in the Tab.
@@ -173,7 +180,8 @@ export class KernelBrowserHost {
     // r55: a Node event loop that stalls delays every request behind it without any step to name: mark the stall itself.
     let tick = timestamp();
     setInterval(() => { const now = timestamp(), late = now - tick - 100; tick = now; if (late > 400) this.timing('node_loop_stall', now - late); }, 100).unref();
-    this.busyInputs = new BusyInputQueue(this.requestNow.bind(this), command => this.parkedState(command.observed_by ?? "adapter"), { lane: command => this.inputLane(command), sameDocument: command => command.generation === this.generation && typeof command.document_id === 'string' && this.tabs.get(command.tab_id)?.document_id === command.document_id, leaving: command => this.leaving(command), event: (name, cause) => this.timing(cause ? hostErrorLabel(cause).replace('host_error', `busy_${name} by`) : `busy_${name}`, timestamp()) });
+    this.leavingProbes = new WeakMap();
+    this.busyInputs = new BusyInputQueue(this.requestNow.bind(this), command => this.parkedState(command.observed_by ?? "adapter"), { lane: command => this.inputLane(command), refusal: command => this.leavingFrame(command) && heldByViewer(command) ? leavingRefusal() : null, sameDocument: command => command.generation === this.generation && typeof command.document_id === 'string' && this.tabs.get(command.tab_id)?.document_id === command.document_id, event: (name, cause) => this.timing(cause ? hostErrorLabel(cause).replace('host_error', `busy_${name} by`) : `busy_${name}`, timestamp()) });
     this.retiredEpochs = new Map();
     this.chromium = chromium;
     // MP-08/MP-10/MP-11 (§2b): the native Chrome window binding and its input arbiter.
@@ -1835,12 +1843,27 @@ export class KernelBrowserHost {
     for (const id of observed.keys()) if (!this.tabs.has(id)) observed.delete(id);
     return result;
   }
-  // Row 1768: a page copy's input whose document is still the tab's while Chrome loads another one in its place. Only a copy's
-  // viewer brings a refused input to the next page. After a cancelled load this may stay true: a busy page's input then waits and arrives.
-  leaving(command) {
-    const target = this.tabs.get(command.tab_id)?.target_id, browser = this.browser;
-    return command.input?.kind === 'mirror' && !browser?.pageFramesByTarget?.has(target)
-      && typeof command.document_id === 'string' && browser?.suspendedPageFrames?.get(target)?.frame?.loaderId === command.document_id;
+  // Row 1768: Chrome answers nothing about a page once it loads another document in its place. The frame record of the
+  // navigation that takes the document this page copy's input was aimed at, or undefined.
+  leavingFrame(command) {
+    if (command.input?.kind !== 'mirror' || typeof command.document_id !== 'string') return undefined;
+    const target = this.tabs.get(command.tab_id)?.target_id, frame = this.browser?.suspendedPageFrames?.get(target);
+    return frame?.frame?.loaderId === command.document_id && !this.browser.pageFramesByTarget.has(target) ? frame : undefined;
+  }
+  // One question per navigation, asked beside the inputs and never waited for longer than LEAVING_PROBE_MS: unanswered, the page
+  // is being left. An answer means that the load came to nothing, and the page takes input again.
+  async leaving(command) {
+    const frame = this.leavingFrame(command);
+    if (!frame) return false;
+    let probe = this.leavingProbes.get(frame);
+    if (!probe) {
+      probe = { until: performance.now() + LEAVING_PROBE_MS, answered: false };
+      probe.done = frame.connection.send('Runtime.evaluate', { expression: '0' }, frame.sessionId, { timeoutMs: null }).then(() => { probe.answered = true; }, () => { this.leavingProbes.delete(frame); });
+      this.leavingProbes.set(frame, probe);
+    }
+    const left = probe.until - performance.now();
+    if (!probe.answered && left > 0) { let timer; await Promise.race([probe.done, new Promise(resolve => { timer = setTimeout(resolve, left); })]); clearTimeout(timer); }
+    return !probe.answered && this.leavingFrame(command) === frame;
   }
   // The surface a person's input acts on: Chrome's own band (no page renderer behind its fences) or the page.
   inputLane(command) {
@@ -1858,6 +1881,12 @@ export class KernelBrowserHost {
     const acting = !person && typeof command.tab_id === 'string' && ['input', 'navigate', 'snapshot', 'screenshot', 'save', 'wait', 'resize'].includes(command.op) ? command.tab_id : null;
     if (acting) this.noteAgentBusy(acting, 1);
     try {
+      // Refused at once, so nothing else waits behind it: its viewer keeps it in order and repeats it, to the next page or to this one.
+      if (command.op === 'input' && person && (heldByViewer(command) || passingBy(command)) && await this.leaving(command)) {
+        this.timing('busy_input_page_leaving', timestamp());
+        if (heldByViewer(command)) throw leavingRefusal();
+        return this.parkedState(command.observed_by ?? "adapter"); // a pointer passing over a page that goes away moves nothing
+      }
       return await (command.op === "input" && person
         ? this.busyInputs.submit(command.observed_by ?? "adapter", command, options) : this.requestNow(command, options));
     } finally {

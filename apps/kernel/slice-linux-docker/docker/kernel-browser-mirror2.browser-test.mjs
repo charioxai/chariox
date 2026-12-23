@@ -7574,23 +7574,36 @@ test('Row 1449: author attribute mutation activating an initially pruned selecto
   );
 });
 
-// Row 1768: Chrome answers nothing for a page that is on its way to a slow next one. What is typed meanwhile was parked, counted
-// as typed for its viewer and dropped with the old page; it is refused now, and its viewer types it into the next page.
+// Row 1768: Chrome answers nothing for a page that is on its way to a slow next one. What was typed meanwhile was parked, counted
+// as typed for its viewer and dropped with the old page. It is refused at once now: its viewer keeps it and brings it again.
 const leavingPage = '<a id="go" href="/slow">go on</a><input id="f" autofocus>';
-const whileLeaving = async ({ next, evaluate, input, host, requested }) => {
+const beginLeaving = async ({ next, evaluate, requested }) => {
   const snapshot = await next(), [field] = elements(snapshot).find(([, tag]) => tag === "input");
   await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)");
   for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);
-  const outcome = await input(snapshot.sequence, { kind: "text", node_id: field, text: "Z" }).then(() => "taken", error => error.code);
-  return { outcome, parked: host.busyInputs.parked("adapter") };
+  return { snapshot, field };
 };
-test("Row 1768: typing while a slow next page loads is refused with the old page, never counted as typed", () => mirrored(leavingPage, async context => {
-  const { outcome, parked } = await whileLeaving(context);
-  assert.notEqual(outcome, "taken", "the viewer learns that the letter reached no page"); assert.equal(parked, 0);
-  assert.equal(await context.evaluate("document.title + '|' + document.querySelector('input').value"), "next|", "nothing leaks into the next page by itself");
-}, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title><input autofocus>", delay_ms: 7000 } }));
-test("Row 1768: typing while a load comes to nothing arrives once in the page that stays", () => mirrored(leavingPage, async context => {
-  const { outcome, parked } = await whileLeaving(context);
-  assert.equal(outcome, "taken"); assert.equal(parked, 0);
-  assert.equal(await context.evaluate("document.querySelector('#f').value"), "Z");
-}, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 7000 } }));
+const timed = async work => { const at = performance.now(); const outcome = await work.then(() => "taken", error => hostFailureMessage(error)); return { outcome, ms: performance.now() - at }; };
+test("Row 1768: while a slow next page loads typing is refused at once, a passing pointer costs nothing and a new address goes at once", () => mirrored(leavingPage, async context => {
+  const { snapshot, field } = await beginLeaving(context), { input, host, tab_id, generation } = context;
+  for (const action of [{ kind: "text", node_id: field, text: "Z" }, { kind: "key", key: "Enter" }, { kind: "click", node_id: field, x: 5, y: 5 }]) {
+    const { outcome, ms } = await timed(input(snapshot.sequence, action));
+    assert.match(outcome, /mirror_policy_stale/, `${action.kind}: the viewer reads that it reached no page`); assert.ok(ms < 1500, `${action.kind} was answered in ${ms} ms`);
+  }
+  const move = await timed(input(snapshot.sequence, { kind: "move", node_id: field, x: 5, y: 5 }));
+  assert.equal(move.outcome, "taken"); assert.ok(move.ms < 1500, `a move was answered in ${move.ms} ms`);
+  assert.equal(host.busyInputs.parked("adapter"), 0);
+  const at = performance.now(), origin = new URL(host.tabs.get(tab_id).url).origin;
+  await host.request({ op: "navigate", tab_id, generation, url: `${origin}/elsewhere` });
+  for (let i = 0; i < 200 && await context.evaluate("location.pathname").catch(() => "") !== "/elsewhere"; i++) await settle(20);
+  assert.ok(performance.now() - at < 3000, `the new address was there after ${performance.now() - at} ms`);
+  assert.equal(await context.evaluate("document.querySelector('input').value"), "", "nothing leaks into the next page by itself");
+}, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title><input autofocus>", delay_ms: 30000 }, "/elsewhere": { type: "text/html", body: "<!doctype html><title>elsewhere</title><input autofocus>" } }));
+test("Row 1768: after a load that comes to nothing the page that stays takes the repeated typing once, and so after a second one", () => mirrored(leavingPage, async context => {
+  const { snapshot, field } = await beginLeaving(context), { input, evaluate, requested } = context;
+  const repeat = async text => { let refusals = 0; for (let i = 0; i < 60; i++) { const { outcome } = await timed(input(snapshot.sequence, { kind: "text", node_id: field, text })); if (outcome === "taken") return refusals; refusals++; await settle(250); } return -1; };
+  assert.ok(await repeat("Z") > 0, "refused while the page may still go away, then taken");
+  assert.equal(await evaluate("document.querySelector('#f').value"), "Z");
+  requested.length = 0; await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);
+  assert.ok(await repeat("q") > 0); assert.equal(await evaluate("document.querySelector('#f').value"), "Zq");
+}, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 4000 } }));
