@@ -46,6 +46,7 @@ export async function startTerminalOs(document: Document, onFailure = showTermin
     if (lost) {
       if ("timedOut" in lost) {
         console.error("[ui] started without waiting for a part it draws on demand (call screen, keyboard, SIM sheet): still loading after 10 s")
+        void onDemand?.then(late => { if (late) console.error("[ui] a part it draws on demand did not load after the start either", late.error) })
       } else {
         if (isFailedLoad(lost.error) && mayReloadForScreens(document.defaultView!)) { askForReload(document); return }
         console.error("[ui] started without a part it draws on demand (call screen, keyboard, SIM sheet): the code did not load", lost.error)
