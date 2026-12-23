@@ -597,7 +597,9 @@ export class BrowserMirror2Renderer {
   typeAheadGate?: () => boolean
   /** Typing for this document from before it was on screen: goes to its focus ahead of what is typed on it. */
   typeFor(document_id: string, action: Mirror2Action): void {
-    this.typeAhead.push({ action, at: performance.now(), page: document_id })
+    // One letter is a key press, as when it is typed on the page: a page without a field of its own hears it too.
+    const letter = action.kind === 'text' ? keyAction(action.text, false) : null
+    this.typeAhead.push({ action: letter ?? action, at: performance.now(), page: document_id })
     this.flushTypeAhead()
   }
   releaseTypeAhead(): void { if (this.typeAhead.length) this.flushTypeAhead() }
