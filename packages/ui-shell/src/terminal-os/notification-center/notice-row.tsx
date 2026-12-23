@@ -18,8 +18,13 @@ import { useSettingsCommands } from "../ui-actions/settings-commands.js"
 
 const webLink = (link: string | null): string | null => link && /^https?:\/\//i.test(link) ? link : null
 
+function stripInternalTypePrefix(title: string): string {
+  const match = /^(?:agent[_\s]+notice|notice)\s*:\s+(.+)$/i.exec(title.trim())
+  return match?.[1]?.trim() ? match[1].trim() : title
+}
+
 function stripRedundantNotifiedPrefix(title: string, agentName: string | null): string {
-  const trimmed = title.trim()
+  const trimmed = stripInternalTypePrefix(title).trim()
   const candidates = [agentName?.trim(), "An agent"].filter((value): value is string => Boolean(value))
   for (const name of candidates) {
     const prefix = `${name} notified you:`
@@ -28,7 +33,7 @@ function stripRedundantNotifiedPrefix(title: string, agentName: string | null): 
       if (rest) return rest
     }
   }
-  return title
+  return trimmed || title
 }
 
 export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held, menu, onOpenLink, onDismiss, onMarkRead, onAction, onOpenTarget }: {
@@ -71,21 +76,22 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
   if (!registered) return null
   const noisy = notice.folded > 0
   const fromKernel = notice.origin === "kernel"
-  const paneWords = noisy || fromKernel ? notice.title : `${notice.agentName ?? "An agent"} notified you: ${notice.title}`
+  const cleanTitle = stripInternalTypePrefix(notice.title)
+  const paneWords = noisy || fromKernel ? cleanTitle : `${notice.agentName ?? "An agent"} notified you: ${cleanTitle}`
   // In Notification Center, the card header already displays the source + status dot + machine, so omit the redundant "<source> notified you:" prefix.
-  const centerWords = noisy || fromKernel ? notice.title : stripRedundantNotifiedPrefix(notice.title, notice.agentName)
+  const centerWords = noisy || fromKernel ? cleanTitle : stripRedundantNotifiedPrefix(notice.title, notice.agentName)
   const time = formatRecentTimestamp(notice.createdAtMs, now)
   const link = webLink(notice.link)
-  const paneKind = noisy ? "Noisy"
+  const paneKind = noisy ? "Repeated"
     : notice.action?.kind === "open_phone" ? "Missed call"
       : notice.action?.kind === "open_messages" ? "Message"
         : notice.action?.kind === "open_app" ? (kindLabel ?? "App")
           : notice.action ? "Sign in"
-            : "Notice"
+            : "Update"
   const actionLabel = notice.action?.kind === "open_phone"
     ? runtimeCardCopy.missed_call_notice_origin_app.call_back_label
     : notice.action?.label
-  const detail = reading && notice.body ? <Overlay label={notice.title} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setReading(false)}>
+  const detail = reading && notice.body ? <Overlay label={cleanTitle} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setReading(false)}>
     <div data-notice-detail={cardId}><div className="app-popup-body"><p className="interaction-message">{notice.body}</p></div></div>
   </Overlay> : null
 
@@ -113,7 +119,8 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
   const tapOpensAction = Boolean((onOpenTarget || (showAction && notice.action?.kind !== "provider_sign_in")) && !held)
   const onTapBody = onOpenTarget ?? onAction
 
-  return <article ref={root} className={`center-card${notice.read ? " is-read" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-card-id={cardId} data-notice-card-id={cardId} aria-label={centerWords}>
+  const bodylessNonTap = !tapOpensAction && !notice.body
+  return <article ref={root} className={`center-card${notice.read ? " is-read" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-card-id={cardId} data-notice-card-id={cardId} data-body-empty={bodylessNonTap ? "true" : undefined} aria-label={centerWords}>
     <div className="center-card-head">
       <div className="center-card-top">
         <span className="center-card-kind">
@@ -125,18 +132,24 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
         </span>
       </div>
     </div>
-    {tapOpensAction
-      ? <ActionControl action="notifications.card"><button type="button" className="center-card-body center-card-title" data-action="open-notice-target" aria-label={centerWords} onClick={onTapBody}>
-          <span>{centerWords}</span>
-        </button></ActionControl>
-      : notice.body
-        ? <ActionControl action="notifications.card"><button type="button" className="center-card-body center-card-title" data-action="read-notice" aria-label={`${centerWords}. Read it`} onClick={() => setReading(true)}>
-            <span>{centerWords}</span>
-          </button></ActionControl>
-        : <div className="center-card-body center-card-title"><span>{centerWords}</span></div>}
-    <ScrollableMessage contentKey={notice.body}>
-      {notice.body ? <span className="center-card-note">{notice.body}</span> : null}
-    </ScrollableMessage>
+    {bodylessNonTap ? (
+      <ScrollableMessage contentKey={centerWords}>
+        <span className="center-card-body center-card-note">{centerWords}</span>
+      </ScrollableMessage>
+    ) : (
+      <>
+        {tapOpensAction
+          ? <ActionControl action="notifications.card"><button type="button" className="center-card-body center-card-title" data-action="open-notice-target" aria-label={centerWords} onClick={onTapBody}>
+              <span>{centerWords}</span>
+            </button></ActionControl>
+          : <ActionControl action="notifications.card"><button type="button" className="center-card-body center-card-title" data-action="read-notice" aria-label={`${centerWords}. Read it`} onClick={() => setReading(true)}>
+              <span>{centerWords}</span>
+            </button></ActionControl>}
+        <ScrollableMessage contentKey={notice.body}>
+          {notice.body ? <span className="center-card-note">{notice.body}</span> : null}
+        </ScrollableMessage>
+      </>
+    )}
     <div className={`center-card-foot${hasFooter ? "" : " is-empty"}`}>
       {hasFooter ? <div className="center-card-actions">
         {showAction ? <ActionControl action="settings.open"><button type="button" className="work-icon-action work-choice primary" data-action="notice-action" disabled={held} onClick={onAction}>{actionLabel}</button></ActionControl> : null}

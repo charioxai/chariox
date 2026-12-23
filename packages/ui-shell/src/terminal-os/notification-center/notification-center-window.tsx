@@ -170,7 +170,7 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
     ? resolveAccessCardCopy(rawInteraction.title ?? undefined, rawInteraction.message, entry.kernel.name)
     : null
   const interaction = resolvedCopy
-    ? { ...rawInteraction, title: "", message: resolvedCopy.message }
+    ? { ...rawInteraction, title: resolvedCopy.title ?? rawInteraction.title, message: resolvedCopy.message }
     : rawInteraction
   const menu = (_interaction: unknown, overflowActions: readonly ((close: () => void) => ReactNode)[] = []) => rowMenu([
     ...overflowActions,
