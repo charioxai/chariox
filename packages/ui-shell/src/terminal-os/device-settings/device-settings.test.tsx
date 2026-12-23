@@ -33,7 +33,7 @@ import { phoneSettingsSections, settingsSections, type ShellState } from "@chari
 import { DataProvider } from "../data/data-context.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { SelectedMachineContext, type SelectedMachine } from "../selected-machine.js"
-import { SettingsWindow, type SettingsServices } from "../settings-window.js"
+import { customizeChunk, SettingsWindow, type SettingsServices } from "../settings-window.js"
 import { captureUiErrors } from "../test-ui-errors.js"
 
 // Settings draws here without its chunk, which loads the window resources' decoders before the window's first read.
@@ -476,6 +476,21 @@ test("the code of Customize comes with the Appearance section, before the first 
   await harness.render()
   for (let i = 0; i < 100 && !loaded(); i++) await flush()
   assert.equal(loaded(), true)
+})
+
+test("Customize whose code did not load says so and offers the reload, instead of a press that does nothing", async t => {
+  captureUiErrors(t)
+  const harness = makeHarness(t, { kernels: [], areasByKernel: {} })
+  await harness.render()
+  for (let i = 0; i < 100 && !harness.shell.querySelector("[data-action='customize']"); i++) await flush()
+  t.mock.method(customizeChunk, "state", () => "failed")
+  t.mock.method(customizeChunk, "load", () => Promise.reject(new Error("Failed to fetch dynamically imported module")))
+  await act(async () => { harness.shell.querySelector<HTMLElement>("[data-action='customize']")!.click() })
+  assert.equal(harness.shell.querySelector("[data-chunk-load-failed]")?.textContent, "Customize did not load.")
+  assert.ok(harness.shell.querySelector("[data-action='reload-after-failed-chunk']"))
+  await act(async () => { harness.shell.querySelector<HTMLElement>("[data-settings-section='appearance']")!.click() })
+  await flush()
+  assert.ok(harness.shell.querySelector("[data-action='customize']"), "Appearance itself is one press away")
 })
 
 test("C1041-1 & C1041-2: sidebar shows no machine name/label + names-only rows, Back reads 'Settings', Wi-Fi delegates to row 1040 slot", async t => {

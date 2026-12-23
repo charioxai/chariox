@@ -8,6 +8,8 @@ warmHeadStyle("settings-device", settingsDeviceStyles)
 // rows to pick a section and open machine setup.
 import type { KernelAccessGrantsService } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
+import { ChunkLoadFailed } from "./chunk-load-failed.js"
+import { deferredChunk } from "./deferred-chunk.js"
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { KioskWifiContext } from "./shell-link.js"
 import { LocalWifiButton } from "./local-wifi.js"
@@ -132,7 +134,7 @@ const sections = [...settingsSections.slice(0, dictationIndex + 1), "archived" a
 const LazySettingsSectionPage = lazy(() => import("./settings-pages.js"))
 
 type CustomizeModule = typeof import("./appearance/customize.js")
-const loadCustomize = () => import("./appearance/customize.js")
+export const customizeChunk = deferredChunk<CustomizeModule>("appearance.customize", () => import("./appearance/customize.js"))
 const LazyWifiSettings = lazy(() => import("./wifi-settings.js").then(module => ({ default: module.WifiSettingsPage })))
 type DeviceSettingsModule = typeof import("./device-settings/device-settings-page.js")
 
@@ -207,14 +209,14 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   const detail = showDetail && (isValidSection(rawSection) || !!mode || !!activeExtensionSection)
   const section = isValidSection(rawSection) && (rawSection !== "lock" || supportsLock) ? rawSection : "appearance"
   // Customize replaces this window's section list with its tree and the section with its page; its code loads while Appearance is shown, so the first press answers at once.
-  const [customize, setCustomize] = useState<CustomizeModule | null>(null)
+  const customize = useSyncExternalStore(customizeChunk.subscribe, customizeChunk.state, customizeChunk.state)
   const [customizing, setCustomizing] = useState(false)
   const [nodeDetail, setNodeDetail] = useState(false)
   const [node, setNode] = useState("everything")
   const openCustomize = () => {
     setNodeDetail(false)
-    if (customize) { setCustomizing(true); return }
-    loadCustomize().then(module => { setCustomize(() => module); setCustomizing(true) }, error => reportUiError("appearance.customize", error))
+    setCustomizing(true)
+    if (typeof customize === "string") customizeChunk.load().catch(() => {})
   }
   const kernels = services.kernels
   // Every section here shows the machine the top-bar chip selected; Settings has no machine picker or machine heading of its own.
@@ -233,10 +235,11 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
       ? !selectedKernel ? "appearance" : deviceHost.sections.includes(section) ? section : "about"
       : section
   const [deviceModule, setDeviceModule] = useState<DeviceSettingsModule | null>(null)
-  const editor = customizing && effectiveSection === "appearance" ? customize : null
+  const editor = customizing && effectiveSection === "appearance" && typeof customize === "object" ? customize : null
+  // Chrome keeps a failed load for the life of the page: the press that needs it offers the reload.
+  const customizeFailed = customizing && effectiveSection === "appearance" && customize === "failed"
   const appearanceShown = effectiveSection === "appearance" && (!phone || detail)
-  // A failed load is reported by the press that needs it.
-  useEffect(() => { if (appearanceShown) loadCustomize().catch(() => {}) }, [appearanceShown])
+  useEffect(() => { if (appearanceShown) customizeChunk.load().catch(() => {}) }, [appearanceShown])
   const exitCustomize = () => { returned.current = "appearance"; setNodeDetail(false); setCustomizing(false) }
   const selectNode = (next: string) => { setNode(next); setNodeDetail(true) }
   const backToTree = () => { returned.current = "tree"; setNodeDetail(false) }
@@ -245,6 +248,7 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   const updateRequest = selection.request?.section === "updates" ? selection.request : null
   const voice = useMemo(() => services.voice ?? (services.voiceNavigator ? kernelVoiceFor(services.voiceNavigator) : undefined), [services.voice, services.voiceNavigator])
   const chooseSection = (next: SettingsPage) => {
+    if (customizeFailed) setCustomizing(false)
     entered.current = true
     returned.current = null
     setDetail(true)
@@ -403,7 +407,7 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
             {!mode && effectiveSection === "appearance" ? <span hidden data-phone-service-subtitle>Appearance</span> : null}
             <PhoneLocalButton data-phone-local="settings-back" type="button" className="nav-row" ref={back} data-phone-page-back onClick={() => { entered.current = false; returned.current = "sections"; setDetail(false) }}><Icon name="chevron" />Settings</PhoneLocalButton>
           </>)}
-        {showWorkspace ? <section className="workspace-surface settings-view"><Suspense fallback={<LoadingMark />}>{editor ? <editor.CustomizePage look={services.look} node={node} onNode={selectNode} Chooser={OptionChooser} phone={phone} PhoneBack={phoneBack} /> : activeExtensionSection ? activeExtensionSection.render(settingsSlotContext) : mode && phoneKernel ? <PhoneModePage key={mode.id} mode={mode} enabled={mode.enabled} navigator={programs.navigator} kernel={phoneKernel} /> : isDeviceSettingsSection(effectiveSection) && selectedKernel ? (deviceModule ? <deviceModule.DeviceSettingsPage section={effectiveSection} navigator={programs.navigator} host={deviceHost} renderWifi={services.renderWifi ?? (context => (
+        {showWorkspace ? <section className="workspace-surface settings-view"><Suspense fallback={<LoadingMark />}>{editor ? <editor.CustomizePage look={services.look} node={node} onNode={selectNode} Chooser={OptionChooser} phone={phone} PhoneBack={phoneBack} /> : customizeFailed ? <ChunkLoadFailed message="Customize did not load." /> : activeExtensionSection ? activeExtensionSection.render(settingsSlotContext) : mode && phoneKernel ? <PhoneModePage key={mode.id} mode={mode} enabled={mode.enabled} navigator={programs.navigator} kernel={phoneKernel} /> : isDeviceSettingsSection(effectiveSection) && selectedKernel ? (deviceModule ? <deviceModule.DeviceSettingsPage section={effectiveSection} navigator={programs.navigator} host={deviceHost} renderWifi={services.renderWifi ?? (context => (
           <Suspense fallback={<div className="settings-window" data-wifi-settings role="status"><LoadingMark /></div>}>
             <LazyWifiSettings key={context.kernelId} {...context} active={programs.current && (!phone || detail)} openVault={() => services.accounts.openVault(selectedKernel)} />
           </Suspense>
