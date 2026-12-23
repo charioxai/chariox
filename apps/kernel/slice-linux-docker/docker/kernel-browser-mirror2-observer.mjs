@@ -586,7 +586,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const SHADOW_HOSTS = new Set('article aside blockquote body div footer h1 h2 h3 h4 h5 h6 header main nav p section span'.split(' '));
     const SVG_TAGS = new Set('svg g path circle ellipse rect line polyline polygon text tspan textPath use defs symbol clipPath mask marker pattern linearGradient radialGradient stop title desc a image switch view filter feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence style'.split(' '));
     const MATH_TAGS = new Set('math mi mo mn ms mtext mrow mfrac msqrt mroot msub msup msubsup munder mover munderover mtable mtr mtd mspace mstyle mpadded mphantom menclose semantics annotation merror'.split(' '));
-    const DENY_ATTR = new Set('src srcset href xlink:href action formaction srcdoc ping data codebase nonce integrity poster background lowsrc dynsrc manifest autofocus target download http-equiv is sizes imagesrcset imagesizes chariox-target chariox-undefined chariox-href chariox-src chariox-density chariox-intrinsic chariox-wheel'.split(' '));
+    const DENY_ATTR = new Set('src srcset href xlink:href action formaction srcdoc ping data codebase nonce integrity poster background lowsrc dynsrc manifest autofocus target download http-equiv is sizes imagesrcset imagesizes chariox-target chariox-undefined chariox-href chariox-src chariox-density chariox-intrinsic chariox-sizes chariox-wheel'.split(' '));
     // Attribute denylist (audit 2026-10-10): every other attribute travels. Names the UA renders or
     // exposes keep values up to 64 KB; any other value up to 1 KB. Credential-like names never travel.
     const RENDERED = new Set('class id style title lang dir hidden tabindex role alt for placeholder width height colspan rowspan span type value checked selected disabled readonly multiple open start reversed size rows cols wrap label popover inert contenteditable slot part exportparts href align valign bgcolor border cellpadding cellspacing color face nowrap hspace vspace clear noshade frame rules text link vlink alink compact abbr scope summary datetime cite min max low high optimum media headers'.split(' '));
@@ -1373,6 +1373,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // For an attribute read that needs no image: choosing a candidate can be costly.
     const NO_IMAGE_CHOICE = Object.freeze({ url: '', density: 1, intrinsic: null });
     const imageKey = (node, choice) => choice.url ? resource(choice.url, node.baseURI, 'image') : null;
+    // `sizes="auto"` (WordPress writes it on every lazy image) is a layout rule too: Chrome sizes such an image without its picture
+    // (contain: size), and pages style it by the attribute. The start those selectors read travels as inert `chariox-sizes`.
+    const autoSizes = node => /^auto(?:,|$)/i.exec(node.getAttribute('sizes') ?? '')?.[0] ?? null;
     // The `chariox-density` and `chariox-intrinsic` values each image record last sent.
     const densityOf = new Map(), intrinsicOf = new Map();
     const densityOp = (id, attrs, ops) => { const value = attrs['chariox-density'] ?? null; if (value === (densityOf.get(id) ?? null)) return; if (value) densityOf.set(id, value); else densityOf.delete(id); ops.push({ op: 'attr', id, name: 'chariox-density', value }); };
@@ -1552,7 +1555,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       const src = valueNames.has('src') ? node.getAttribute('src') : null;
       if (src !== null && src.length <= 1024 && !/javascript:|url\s*\(/i.test(src)) attrs['chariox-src'] = src;
-      if (html && node.localName === 'img') { const { density, intrinsic } = imgChoice ?? imageChoice(node); if (density !== 1) attrs['chariox-density'] = String(density); if (intrinsic) attrs['chariox-intrinsic'] = intrinsic; }
+      if (html && node.localName === 'img') { const { density, intrinsic } = imgChoice ?? imageChoice(node); if (density !== 1) attrs['chariox-density'] = String(density); if (intrinsic) attrs['chariox-intrinsic'] = intrinsic; const auto = autoSizes(node); if (auto) attrs['chariox-sizes'] = auto; }
       if (html && node.localName === 'input' && attrs.type !== undefined) {
         // Keep password inputs as type="text" (never emit type=password to the viewer, while preserving
         // login form input[type=text] rules); drop unknown types (e.g. type="query") instead of fabricating
@@ -2359,7 +2362,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if ((node.localName === 'input' && names.has('type') || node.localName === 'select' && names.has('multiple')) && controlShape(node) !== controlShapes.get(id)) { dirty.replace.add(node); continue; }
         if (node.namespaceURI === HTML && node.localName === 'input' && node.type === 'image' && names.has('src')) imageOp(node, id, ops, inputImageKey(node));
         const attrs = attributes(node, node.baseURI, imgChoice);
-        if (image) { densityOp(id, attrs, ops); intrinsicOp(id, attrs, ops); }
+        if (image) { densityOp(id, attrs, ops); intrinsicOp(id, attrs, ops); if (names.has('sizes')) ops.push({ op: 'attr', id, name: 'chariox-sizes', value: attrs['chariox-sizes'] ?? null }); }
         for (const name of names) {
           if (name === 'href' || name === 'xlink:href') {
             // An SVG image's external URL travels as a resource key (the viewer sets href to the bytes); a

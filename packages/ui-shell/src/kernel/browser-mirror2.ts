@@ -2998,7 +2998,7 @@ export class BrowserMirror2Renderer {
     }
     if (record.state) this.states.push(element)
     if (record.kind === 'element' && record.tag === 'style') this.setStyled(record.id, { kind: 'css', raw: record.css ?? '', node: element, keys: [] })
-    if (record.res !== undefined) this.image(record.id, element, record.res)
+    if (record.res !== undefined || record.attrs?.['chariox-sizes']) this.image(record.id, element, record.res ?? null)
     this.opaqueLayout(record, element)
     // A video the page adds later may never open a region surface (a kernel browser with no display refuses them all), and an
     // audio never opens one.
@@ -3120,8 +3120,13 @@ export class BrowserMirror2Renderer {
   private showImage(id: string, element: Element, key: string | null, url: string | null): void {
     // A candidate at another density (`chariox-density`, the kernel's pick for this viewer) keeps that intrinsic size.
     if (element.localName === 'img') {
-      const attrs = this.records.get(id)?.attrs, density = Number(attrs?.['chariox-density'] ?? 1)
-      if (url && Number.isFinite(density) && density > 0 && density !== 1) {
+      const attrs = this.records.get(id)?.attrs, density = Number(attrs?.['chariox-density'] ?? 1), auto = attrs?.['chariox-sizes']
+      if (auto) {
+        // `sizes="auto"` sizes the box without the picture (contain: size, also by the page's own rules), so an `x` density will do.
+        element.setAttribute('sizes', auto)
+        if (url && density > 0 && density !== 1) element.setAttribute('srcset', `${url} ${density}x`); else element.removeAttribute('srcset')
+        if (url || key) element.setAttribute('src', url ?? pendingImageUrl(attrs?.['chariox-intrinsic'])); else element.removeAttribute('src')
+      } else if (url && Number.isFinite(density) && density > 0 && density !== 1) {
         // Width descriptors (`w` + `sizes`) omit `src` from HTML srcset candidate selection, so keeping `src`
         // satisfies `:not([src])` / `[src=""]` selectors (e.g. wired.com) while preserving exact density at any DPR.
         const w = Math.min(1e7, Math.max(1, Math.round(10000 * density)))
@@ -3907,6 +3912,7 @@ export class BrowserMirror2Renderer {
         if (op.name === 'style' && op.value === null) { this.opaqueLayout(record, element); keepRegionSurfaceLayout(element as HTMLElement) }
         if (op.name === 'style' && element === element.ownerDocument.documentElement) (element as HTMLElement).style.setProperty('overflow-anchor', 'none', 'important')
         if (op.name === 'href' && record.res !== undefined && element.localName === 'use') this.image(op.id, element, record.res) // its sprite file + the new fragment
+        if (op.name === 'chariox-sizes' && element.localName === 'img') this.image(op.id, element, record.res ?? null)
         if (op.name === 'chariox-density' && record.res !== undefined && element.localName === 'img') this.image(op.id, element, record.res)
         if (op.name === 'chariox-intrinsic' && record.res !== undefined && element.localName === 'img' && !this.resources.has(record.res)) this.image(op.id, element, record.res)
         if (op.name !== 'style' && record.kind === 'tile' && this.tileUrls.has(op.id)) this.paintTile(op.id, element as HTMLElement)

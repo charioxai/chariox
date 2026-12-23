@@ -5034,6 +5034,16 @@ test('Row 1449: <link rel="preload" as="style"> and alternate stylesheet links m
   },
 ));
 
+test('Row 1449: sizes="auto" travels as the layout rule it is, also when a script sets or removes it', () => mirrored(
+  '<img id="wp" loading="lazy" sizes="auto, 600px" src="/a.svg" width="668" height="375"><img id="fixed" loading="lazy" sizes="600px" src="/a.svg"><img id="later" loading="lazy" src="/a.svg" chariox-sizes="auto">', async ({ next, evaluate }) => {
+    const images = rows((await next()).nodes).filter(row => row.tag === 'img'), ids = new Map(images.map(row => [row.id, row.attrs.id]));
+    const sizes = Object.fromEntries(images.map(row => [row.attrs.id, row.attrs['chariox-sizes'] ?? null]));
+    assert.deepEqual(sizes, { wp: 'auto,', fixed: null, later: null }, 'the start the selectors read; a page cannot write the inert name itself');
+    await evaluate("document.querySelector('#wp').sizes = '300px'; document.querySelector('#later').sizes = 'auto'");
+    for (let i = 0; i < 20 && (sizes.wp !== null || sizes.later === null); i++) for (const op of (await next(200)).ops) if (op.op === 'attr' && op.name === 'chariox-sizes') sizes[ids.get(op.id)] = op.value;
+    assert.deepEqual(sizes, { wp: null, fixed: null, later: 'auto' });
+  }, { '/a.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="674"/>' } }));
+
 test('Row 1449: sizes="auto" resolves DPR 2 candidates and chariox-density per HTML spec (eager fallback, case-insensitive AUTO, media-conditioned auto, border-box & transformed content-box)', () => mirrored(
   '<img id="eAuto" width="100" height="50" style="width:100px" sizes="auto, (max-width: 800px) 100vw, 400px" srcset="/e-100.svg 100w, /e-1280.svg 1280w, /e-2560.svg 2560w">' +
   '<img id="eBefore" width="100" height="50" style="width:100px" sizes="(min-width: 1px) 300px, auto" srcset="/p-100.svg 100w, /p-300.svg 300w, /p-600.svg 600w">' +
