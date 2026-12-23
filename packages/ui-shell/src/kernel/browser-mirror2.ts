@@ -2266,23 +2266,37 @@ export class BrowserMirror2Renderer {
       clearMousePress()
       activePointerId = null; this.releasePointer(); origin = null; nativePress = null; this.pointerFocus = null; pressed = null; dragged = false
     })
+    // B3: a pointer with no button held hovers the kernel's page where the viewer's pointer is.
+    // Briefly coalesce hover moves so a click that follows immediately is not serialized behind a hover move on the kernel.
+    const hover = (e: PointerEvent, hit: ReturnType<typeof element>): void => {
+      if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
+      if (e.buttons || !hit || e.pointerType === 'touch') return
+      this.pendingMove = { kind: 'move', node_id: hit.id, ...offset(hit.el, e) }
+      if (this.moveTimer === undefined) this.moveTimer = setTimeout(() => {
+        this.moveTimer = undefined
+        const move = this.pendingMove; this.pendingMove = null
+        if (!move || this.disposed || this.pointerDown) return
+        // The scroll that brought this element under the pointer goes first: the kernel ignores a move to one out of its view.
+        if (this.scrollTargets.size) this.flushScrollTargets()
+        this.enqueue(move)
+      }, 12)
+    }
+    const frameCursor = (e: PointerEvent, hit: ReturnType<typeof element>): void => {
+      if (this.frameCursor) this.pointFrameCursor(hit && this.records.get(hit.id)?.tag === 'iframe' ? hit.el as HTMLElement : null, doc, e)
+    }
     on('pointermove', event => {
       const e = event as PointerEvent, pid = e.pointerId ?? 0, hit = element(event)
-      if (this.frameCursor) this.pointFrameCursor(hit && this.records.get(hit.id)?.tag === 'iframe' ? hit.el as HTMLElement : null, doc, e)
+      frameCursor(e, hit)
       // Mouse button chord: releasing the primary button while another button stays held emits pointermove with buttons & 1 === 0.
       if (activePointerId !== null && pid === activePointerId && e.pointerType !== 'touch' && (e.buttons & 1) === 0) { finishPrimary(e); return }
       if (activePointerId !== null && pid === activePointerId && origin && (e.buttons & 1) && Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > dragSlop(e)) dragged = true
-      // B3: a pointer with no button held hovers the kernel's page where the viewer's pointer is.
-      // Briefly coalesce hover moves so a click that follows immediately is not serialized behind a hover move on the kernel.
-      if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
-      if (!e.buttons && hit && e.pointerType !== 'touch') {
-        this.pendingMove = { kind: 'move', node_id: hit.id, ...offset(hit.el, e) }
-        if (this.moveTimer === undefined) this.moveTimer = setTimeout(() => {
-          this.moveTimer = undefined
-          const move = this.pendingMove; this.pendingMove = null
-          if (move && !this.disposed && !this.pointerDown) this.enqueue(move)
-        }, 12)
-      }
+      hover(e, hit)
+    })
+    // The page moved under a pointer that rests (a scroll): Chrome then reports what is under it now, without a move.
+    on('pointerover', event => {
+      const e = event as PointerEvent, hit = element(event)
+      frameCursor(e, hit)
+      hover(e, hit)
     })
     // B3: the pointer left this document with no button held: the kernel's mouse leaves the page too (mouseleave runs, :hover
     // ends), unless a move inside the copy follows in the same input (from a nested document back to its parent).
