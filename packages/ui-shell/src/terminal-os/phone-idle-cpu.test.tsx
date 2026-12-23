@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import "./test-dom.js"
 import assert from "node:assert/strict"
+import { readdirSync, readFileSync } from "node:fs"
+import { join, relative } from "node:path"
 import test from "node:test"
+import { fileURLToPath } from "node:url"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 
 import { stylesheet } from "../styles.js"
+import { designSystemStyles } from "../styles/design-system.js"
+import { batteryMode, batteryModeStyles, setBatteryMode } from "./battery-mode.js"
 import { KernelStatus } from "./kernel-status.js"
 import { lockScreenStyles } from "./lock-screen-styles.js"
 import { paneStyles } from "./pane-styles.js"
@@ -31,7 +36,7 @@ function compareSpecificity(a: [number, number, number], b: [number, number, num
   return a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
 }
 
-test("row 1433: KernelStatus SVG and empty connecting/reconnecting dots both use discrete 8-step rotation", async () => {
+test("row 1433: KernelStatus SVG and empty connecting/reconnecting dots turn as one compositor rotation", async () => {
   const host = document.createElement("div")
   document.body.append(host)
   const root = createRoot(host)
@@ -48,8 +53,8 @@ test("row 1433: KernelStatus SVG and empty connecting/reconnecting dots both use
     }
     assert.match(
       terminalOsStyles,
-      /\.terminal-os \.kernel-status-dot svg\s*\{[^}]*animation:\s*kernel-dot-spin[^}]*steps\(8,\s*end\)/,
-      "single SVG rotates in 8 discrete steps",
+      /\.terminal-os \.kernel-status-dot svg\s*\{[^}]*will-change:\s*transform[^}]*animation:\s*kernel-dot-spin[^}]*linear infinite/,
+      "the whole SVG rotates on its own layer",
     )
     assert.doesNotMatch(
       terminalOsStyles,
@@ -58,8 +63,8 @@ test("row 1433: KernelStatus SVG and empty connecting/reconnecting dots both use
     )
     assert.match(
       terminalOsStyles,
-      /\.terminal-os \.kernel-status-dot:is\(\.connecting,\s*\.reconnecting\):empty\s*\{[^}]*animation:\s*kernel-dot-spin[^}]*steps\(8,\s*end\)/,
-      "empty route status dots must also rotate in 8 discrete steps instead of 60fps linear",
+      /\.terminal-os \.kernel-status-dot:is\(\.connecting,\s*\.reconnecting\):empty\s*\{[^}]*will-change:\s*transform[^}]*animation:\s*kernel-dot-spin[^}]*linear infinite/,
+      "empty route status dots rotate on their own layer",
     )
   } finally {
     await act(async () => { root.unmount() })
@@ -103,8 +108,7 @@ test("row 1433: hidden phone dock, hidden retained AppViews, inert surfaces, and
     '.desktop[data-desk-active="false"]',
     ".desktop-home[inert]",
     '.shell[data-shell-locked="true"]',
-    "[hidden]",
-    "[inert]",
+    ":is([hidden], [inert]):not([data-leaving])",
     '.shell[data-phone-window="true"] > .dock',
     '.shell[data-phone-switcher="true"] > .desktop',
     '.shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)',
@@ -116,28 +120,34 @@ test("row 1433: hidden phone dock, hidden retained AppViews, inert surfaces, and
   }
 })
 
-test("row 1433: phone stylesheet steps live shimmer, spinners, and pulses at low discrete cadence and disables lock-screen blur", () => {
-  assert.match(
-    phoneShellStyles,
-    /\.room-card-state\.working[^}]*steps\(8,\s*end\)/,
-    "phone working spinner uses stepped transform animation",
-  )
-  assert.match(
-    phoneShellStyles,
-    /\.ap-step\.live\s*>\s*\.ap-step-row\s+\.ap-what[\s\S]*?\.freeform-blob-title\[data-running="true"\][^{]*\{[^}]*animation-timing-function:\s*steps\(4,\s*end\)/,
-    "phone steps ap-shimmer and freeform-title-shimmer to discrete low-cadence opacity steps",
-  )
-  assert.match(
-    phoneShellStyles,
-    /\.carry-token\.working::before[\s\S]*?\.files-transfer-spinner[\s\S]*?\.store-progress-ring\[data-indeterminate="true"\][^{]*\{[^}]*animation-timing-function:\s*steps\(8,\s*end\)/,
-    "phone steps secondary spinners (carry token, files transfer, store ring) at 8-step cadence",
-  )
-  assert.match(
-    phoneShellStyles,
-    /\.ap-skeleton[\s\S]*?\.app-view-progress\.is-indeterminate\s+\.app-view-progress-bar[\s\S]*?\.session-working-meter::before[^{]*\{[^}]*animation-timing-function:\s*steps\(4,\s*end\)/,
-    "phone steps skeleton, progress bar, and working-meter pulses at discrete low cadence",
-  )
+test("row 1394: no movement is stepped or cut short outside the battery saving mode", () => {
+  const src = fileURLToPath(new URL("../../src", import.meta.url)), found: string[] = []
+  for (const entry of readdirSync(src, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || !/\.tsx?$/.test(entry.name) || /\.test\.|test-support/.test(entry.name) || entry.name === "battery-mode.ts") continue
+    const file = join(entry.parentPath, entry.name)
+    readFileSync(file, "utf8").split("\n").forEach((line, at) => {
+      if (/\bsteps\(\s*\d|\bstep-(start|end)\b/.test(line) || [...line.matchAll(/-(?:slide|move)-duration\)\s*\*\s*(0?\.\d+)/g)].some(([, part]) => Number(part) < 0.5)) found.push(`${relative(src, file)}:${at + 1}`)
+    })
+  }
+  assert.deepEqual(found, [], "a coarser or shorter movement belongs into battery-mode.ts, which alone holds the saving mode")
+  for (const [, selector] of batteryModeStyles.matchAll(/([^{}]+)\{[^{}]*(?:steps\(|\* 0\.|transition: none)[^{}]*\}/g)) {
+    for (const one of selector!.replace(/:is\((?:[^()]|\([^()]*\))*\)/g, "").split(",")) assert.match(one, /:root\[data-battery-mode="saving"\] \.terminal-os/, `${one.trim()} also changes the normal mode`)
+  }
+  assert.equal(batteryMode(document), "normal")
+  setBatteryMode(document, "saving"); assert.equal(document.documentElement.dataset.batteryMode, "saving"); assert.equal(batteryMode(document), "saving")
+  setBatteryMode(document, "normal"); assert.equal(batteryMode(document), "normal")
+})
 
+test("row 1394: endless phone indicators never jump and animate only what the compositor draws alone", () => {
+  const css = [stylesheet, designSystemStyles, terminalOsStyles, phoneShellStyles].join("\n")
+  for (const name of ["kernel-browser-tab-loading-bar", "kernel-browser-tab-loading-spin", "room-card-spin", "kernel-dot-spin", "app-view-progress-slide", "store-progress-spin", "freeform-spin", "freeformWorkingSweep", "freeformBadgeWorkingSweep", "loading-mark-shine", "ap-breathe"]) {
+    const at = css.indexOf(`@keyframes ${name}`); if (at < 0) continue
+    let depth = 0, end = css.indexOf("{", at); do { depth += css[end] === "{" ? 1 : css[end] === "}" ? -1 : 0; end++ } while (depth)
+    for (const [, property] of css.slice(css.indexOf("{", at) + 1, end - 1).matchAll(/[{;]\s*([a-z-]+)\s*:/g)) assert.match(property!, /^(transform|opacity)$/, `${name} animates ${property}`)
+  }
+})
+
+test("row 1433: the phone lock screen has no blur", () => {
   assert.match(
     lockScreenStyles,
     /@media \(max-width: 700px\)\s*\{[\s\S]*\.terminal-os \.device-lock-screen,\s*\.terminal-os \.phone-status-bar\[data-locked="true"\]\s*\{\s*--frost:\s*none;\s*\}/,

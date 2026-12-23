@@ -174,12 +174,12 @@ const phoneModelSheetStyles = `
 @media (prefers-reduced-motion: no-preference) {
   .terminal-os .phone-model-sheet { will-change: transform; }
   .terminal-os .phone-model-sheet:not([data-sheet-dragging]) {
-    transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1);
     @starting-style { transform: translate3d(0, 100%, 0); }
   }
   .terminal-os .phone-model-sheet-backdrop { will-change: opacity; }
   .terminal-os .phone-model-sheet-backdrop:not([data-sheet-dragging]) {
-    transition: opacity calc(var(--desk-slide-duration) * 0.18) ease-out;
+    transition: opacity var(--move-duration) ease-out;
     @starting-style { opacity: 0; }
   }
 }

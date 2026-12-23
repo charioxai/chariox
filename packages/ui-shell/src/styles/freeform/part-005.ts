@@ -49,9 +49,9 @@ to {transform: rotate(-9deg) translate3d(var(--ap-kind), calc(var(--px)*-8), 0);
 @keyframes freeformWorkingSweep {0% {transform: translateX(-175%);}
 82% {transform: translateX(300%);}
 100% {transform: translateX(300%);}}
-@keyframes freeformBadgeWorkingSweep {0% {left: calc(-1 * var(--freeform-working-sweep-width, calc(var(--px)*54)));}
-82% {left: calc(100% + var(--freeform-working-sweep-width, calc(var(--px)*54)));}
-100% {left: calc(100% + var(--freeform-working-sweep-width, calc(var(--px)*54)));}}
+@keyframes freeformBadgeWorkingSweep {0% {transform: translateX(calc(-50% - var(--ds-badge-sweep-width, calc(var(--px)*54)) / 2));}
+82% {transform: translateX(calc(50% + var(--ds-badge-sweep-width, calc(var(--px)*54)) / 2));}
+100% {transform: translateX(calc(50% + var(--ds-badge-sweep-width, calc(var(--px)*54)) / 2));}}
 @media (prefers-reduced-motion: reduce) {.session-working-meter::before {animation: none;}}
 @media (max-width: 980px) {.site-header {grid-template-columns: auto minmax(0, 1fr);gap: calc(var(--px)*16);}
 .top-actions {justify-self: end;min-width: 0;}

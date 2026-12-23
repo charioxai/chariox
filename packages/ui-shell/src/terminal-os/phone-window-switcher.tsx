@@ -9,6 +9,7 @@ import { Overlay } from "./overlay.js"
 import { StartButton } from "./start-button.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
+import { leaveMoving } from "./phone-leave.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 import { isDeliberateSwipeUp, isUpwardSwipeLock, SWIPE_CANCEL_X_PX, useOverviewSwipeClose } from "./use-overview-swipe-close.js"
@@ -174,6 +175,11 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
       setSelected(centered()?.card.dataset.phoneCard ?? null)
     }
   }, [windows, selected, prewarm])
+  // A chosen card has already moved into its window.
+  useLayoutEffect(() => {
+    const layer = prewarm ? null : surface.current?.closest<HTMLElement>(".phone-switcher-layer")
+    return () => { if (layer && !closingRef.current) leaveMoving(layer) }
+  }, [prewarm])
 
   const swallowed = useRef(false)
 

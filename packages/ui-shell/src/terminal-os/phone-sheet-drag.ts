@@ -53,7 +53,13 @@ export function createSheetDrag(getTargets: () => SheetDragTargets, onDismiss: (
     settling = null
   }
 
+  /** A sheet without a scrim of its own lies in a layer that is the shade. */
+  const shadeOf = (sheet: HTMLElement) => sheet.parentElement?.matches(".shell-overlay") ? sheet.parentElement : null
+
   const clearInline = (sheet: HTMLElement, scrim: HTMLElement | null) => {
+    const shade = shadeOf(sheet)
+    shade?.style.removeProperty("transition")
+    shade?.style.removeProperty("background-color")
     sheet.style.removeProperty("transition")
     sheet.style.removeProperty("transform")
     delete sheet.dataset.sheetDragging
@@ -124,6 +130,7 @@ export function createSheetDrag(getTargets: () => SheetDragTargets, onDismiss: (
         dismissing = false
         clearSettle()
         clearInline(sheet, scrim)
+        sheet.dataset.sheetGone = ""
         onDismiss()
       }
       const onEnd = (e: TransitionEvent) => { if (e.target === sheet && e.propertyName === "transform") done() }
@@ -135,6 +142,11 @@ export function createSheetDrag(getTargets: () => SheetDragTargets, onDismiss: (
       if (scrim) {
         scrim.style.transition = `opacity ${OUT_MS}ms linear`
         scrim.style.opacity = "0"
+      }
+      const shade = shadeOf(sheet)
+      if (shade) {
+        shade.style.transition = `background-color ${OUT_MS}ms linear`
+        shade.style.backgroundColor = "transparent"
       }
       return
     }
