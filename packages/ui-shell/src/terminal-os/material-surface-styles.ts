@@ -24,15 +24,18 @@ ${shell} :is(.provider-menu,.session-flyout-panel)[data-phone-sheet] {
   box-shadow: var(--lift) !important;
   backdrop-filter: var(--frost);
 }
-/* A menu that holds a second list beside it must not blur by itself: a filter makes it the frame its fixed list is placed in and cut off by. A layer behind its rows blurs instead. */
-${shell} :is(.provider-menu,.session-flyout-panel)[data-has-list]:not([data-phone-sheet]) { backdrop-filter: none; }
-${shell} :is(.provider-menu,.session-flyout-panel)[data-has-list]:not([data-phone-sheet])::before {
+/* A menu that holds a second list beside it must not blur by itself: a filter makes it the frame its fixed list is placed in and cut off by.
+   A layer behind its rows blurs instead, and draws the bright line at the top, which it would blur away otherwise. */
+${shell} :is(.provider-menu,.session-flyout-panel[role="menu"])[data-has-list]:not([data-phone-sheet]) { backdrop-filter: none; }
+${shell} .provider-menu[data-has-list]:not([data-phone-sheet]) { box-shadow: var(--window-shadow) !important; }
+${shell} :is(.provider-menu,.session-flyout-panel[role="menu"])[data-has-list]:not([data-phone-sheet])::before {
   content: "";
   position: absolute;
   z-index: calc(var(--z-raised) * -1);
   inset: 0;
-  border-radius: inherit;
+  border-radius: calc(var(--pane-curve) - var(--px));
   corner-shape: inherit;
+  box-shadow: var(--glass-shine-top) !important;
   backdrop-filter: var(--frost);
 }
 ${shell} dialog.call-layer.incoming-call-screen[open] { border-radius: 0; border: 0; box-shadow: none !important; }

@@ -95,7 +95,7 @@ test("a menu's second list is placed on the screen, not inside the menu", { time
   const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
-  for (const menu of ["provider-menu agent-options-menu agent-row-options-menu", "provider-menu prompt-plus-menu", "session-flyout-panel"]) {
+  for (const menu of ["provider-menu agent-options-menu agent-row-options-menu", "provider-menu agent-options-menu prompt-options-menu", "provider-menu prompt-plus-menu", "session-flyout-panel room-window-settings-menu"]) {
     await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}</style><div class="terminal-os" data-look="" style="--glass-frost: blur(20px)"><div class="shell variant-a">
       <div class="${menu}" role="menu" data-has-list style="position: fixed; left: 1172px; top: 112px; right: auto; bottom: auto; width: 260px; height: 255px"><button class="agent-option-row">Provider</button>
         <div class="provider-menu agent-option-submenu" role="menu" style="left: 990px; top: 117px; width: 172px"><div class="agent-option-choices"><button id="choice" class="agent-option-choice">Local</button></div></div></div></div></div></html>`)
@@ -103,9 +103,10 @@ test("a menu's second list is placed on the screen, not inside the menu", { time
     const seen = await page.locator(".agent-option-submenu").evaluate(list => {
       const box = list.getBoundingClientRect(), choice = document.getElementById("choice").getBoundingClientRect(), parent = list.parentElement
       return { left: Math.round(box.left), top: Math.round(box.top), onTop: document.elementFromPoint(choice.left + 10, choice.top + 5)?.closest("#choice") !== null,
-        blurred: [getComputedStyle(parent), getComputedStyle(parent, "::before")].filter(style => style.backdropFilter.includes("blur")).length }
+        blurred: [getComputedStyle(parent), getComputedStyle(parent, "::before")].filter(style => style.backdropFilter.includes("blur")).length,
+        topLine: getComputedStyle(parent, "::before").boxShadow.includes("inset") }
     })
-    assert.deepEqual(seen, { left: 990, top: 117, onTop: true, blurred: 1 }, menu)
+    assert.deepEqual(seen, { left: 990, top: 117, onTop: true, blurred: 1, topLine: true }, menu)
   }
 })
 
