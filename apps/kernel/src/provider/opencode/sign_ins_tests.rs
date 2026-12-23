@@ -268,7 +268,7 @@ fn a_new_account_is_set_up_before_two_programs_start_in_it() {
 }
 
 #[test]
-fn an_account_check_with_an_old_opencode_says_how_to_update() {
+fn an_account_check_and_a_first_sign_in_with_an_old_opencode_say_how_to_update() {
     use std::os::unix::fs::PermissionsExt as _;
     crate::test_support::isolated_env_test!();
     let _guard = crate::env_lock::lock();
@@ -281,11 +281,14 @@ fn an_account_check_with_an_old_opencode_says_how_to_update() {
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::env::set_var("CHARIOX_OPENCODE_BIN", &program);
-    let told = refresh_opencode_sign_ins(&home.environment)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        told.contains("needs OpenCode 2, and this machine has OpenCode 1.19.6. Update it with"),
-        "{told}"
-    );
+    for told in [
+        refresh_opencode_sign_ins(&home.environment),
+        hand_over_opencode_sign_ins(&home.environment),
+    ] {
+        let told = told.unwrap_err().to_string();
+        assert!(
+            told.contains("needs OpenCode 2, and this machine has OpenCode 1.19.6. Update it with"),
+            "{told}"
+        );
+    }
 }

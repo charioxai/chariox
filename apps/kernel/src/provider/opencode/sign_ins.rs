@@ -240,6 +240,10 @@ pub(crate) fn hand_over_opencode_sign_ins(
     if is_up_to_date(data_home) {
         return Ok(());
     }
+    // Version 1 would show the person its own sign-in instead of the way to update.
+    if let Ok(executable) = super::resolve_opencode_executable() {
+        super::require_opencode_2(&executable)?;
+    }
     let waiting = data_home.join(SIGN_INS_FILE).exists();
     let done = with_account(environment, |account| {
         // Another start may have done it while this one waited.
