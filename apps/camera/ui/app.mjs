@@ -400,6 +400,17 @@ function renderGallery(items) {
   flushGalleryMedia(renderToken);
 }
 
+function makeLightboxNote(title, detail) {
+  const note = document.createElement('div');
+  note.className = 'lightbox-video-box';
+  const heading = document.createElement('strong');
+  heading.textContent = title;
+  const text = document.createElement('span');
+  text.textContent = detail;
+  note.append(heading, text);
+  return note;
+}
+
 async function openLightbox(item) {
   state.selectedMedia = item;
   el('lightbox-name').textContent = item.name;
@@ -433,21 +444,11 @@ async function openLightbox(item) {
       img.src = url;
       body.appendChild(img);
     } else {
-      const box = document.createElement('div');
-      box.className = 'lightbox-video-box';
-      const title = document.createElement('strong');
-      title.textContent = 'Photo saved to Files';
-      const sub = document.createElement('span');
-      sub.textContent = item.name;
-      box.append(title, sub);
-      body.appendChild(box);
+      body.appendChild(makeLightboxNote('Photo saved to Files', item.name));
     }
   } else {
-    const box = document.createElement('div');
-    box.className = 'lightbox-video-box';
     const secs = Math.max(1, Math.round((item.duration_ms || 3000) / 1000));
-    box.innerHTML = `<strong>Video clip (${secs}s)</strong><span>Saved to Files: ${item.name}</span>`;
-    body.appendChild(box);
+    body.appendChild(makeLightboxNote(`Video clip (${secs}s)`, `Saved to Files: ${item.name}`));
   }
 }
 
