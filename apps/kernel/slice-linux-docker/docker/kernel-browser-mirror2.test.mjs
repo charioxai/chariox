@@ -892,6 +892,23 @@ test('Row 342 F2: a first-paint sheet the viewer retains is not sent to the page
  assert(!seen.find(e=>e.includes('.usedSelectors(')).includes('color:blue'),'the prune call carries selectors, not declarations');
 });
 
+// A loading page answers between long pieces of work: two questions one after the other wait for two of them.
+test('a first-paint sheet asks for its keys and its used selectors in one gap of the page',async()=>{
+ const sheet=`.in{background:url(a.png)}\n.out{color:red}\n`.repeat(2000);
+ const run=async retainedSheets=>{
+  const mirror=new Mirror2({host:{browser:{responseBodies:{async read(){return Buffer.from(sheet)}}}}}),answer=pageSheets([],undefined,undefined,selector=>selector==='.in'),waiting=[];
+  mirror.evaluate=(world,expression)=>/sheetKeys|usedSelectors/.test(expression)?new Promise(resolve=>waiting.push(()=>resolve(answer(world,expression)))):answer(world,expression);
+  const world={connection:{async send(method){throw Error(`unexpected ${method}`)}},sessionId:'S',frame:{id:'F',url:'https://site.example/'},ref:'observer',retainedSheets};
+  let result,gaps=0;mirror.crossOriginSheet(world,'https://cdn.example/a.css','n1').then(value=>{result=value});
+  while(!result&&gaps<9){await new Promise(resolve=>setTimeout(resolve,5));if(waiting.length){gaps++;for(const reply of waiting.splice(0))reply();}}
+  return {gaps,result};
+ };
+ const first=await run(new Set());
+ assert.equal(first.gaps,1);assert.match(first.result[0],/url\("mr:r1"\)/);assert.match(first.result[1],/\.in\{background: ?url\("mr:r1"\)/);
+ assert.doesNotMatch(first.result[1],/\.out/,'the shortened sheet has the resource keys and only the rules in use');
+ assert.equal((await run(new Set(['a sheet of another site']))).gaps,1);
+});
+
 test('Row 342 (b): a sheet prunes from its selector list exactly as usedCss walks its rules',()=>{
  const css=['@charset "utf-8";','@layer base, theme;','.keep { content: "a { b; } c"; }','.drop { color: red; }',
   '@media (max-width: 600px) {\n  .keep { color: blue; }\n  .drop { color: green; }\n}',

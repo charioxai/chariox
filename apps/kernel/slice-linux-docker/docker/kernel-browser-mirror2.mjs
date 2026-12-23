@@ -2044,15 +2044,21 @@ export class Mirror2 {
     // last pass requires) until its key is known.
     const drafts = sheets.map((sheet, i) => { const urls = []; return { urls, css: sanitizeMirrorCss(bodies[i], sheet.url, (value, base, kind, face) => { urls.push(face ? [value, base, kind, face] : [value, base, kind]); return `r${urls.length}`; }) }; });
     const parts = drafts.map(({ urls, css }) => { const densityMedia = densityMediaCss(css); return { urls, imageSets: imageSetSpans(css).map(({ start, end }) => css.slice(start, end)).join(' '), ...(densityMedia ? { densityMedia } : {}), values: ['href', 'src'].filter(name => VALUE_SELECTOR[name].test(css)) }; });
+    // The selectors are the same with and without the resource keys, so both questions go out together. A viewer may
+    // retain a sheet that was prepared before and need no pruning: only the finished text tells, so there the question waits.
+    const draft = drafts.map(({ css }) => css).join('');
+    const askUsed = async text => { const selectors = [...ruleSelectors(cssRules(text))]; return selectors.length ? { selectors, flags: await this.evaluate(world, `${world.ref}.usedSelectors(${JSON.stringify(usedBy)},${JSON.stringify(selectors)})`) } : null; };
+    const mayBeRetained = world.retainedSheets?.size && (!misses.length || world.retainedSheets.has(sheetDigest(draft)));
+    const prunes = usedBy !== null && draft.length >= FIRST_PAINT_SHEET, early = prunes && !mayBeRetained ? askUsed(draft) : null;
+    early?.catch(() => {}); // reported where it is used
     const resourceKeys = await this.evaluate(world, `${world.ref}.sheetKeys(${JSON.stringify(parts)})`);
     const css = drafts.map(({ css }, i) => css.replace(/url\("mr:r(\d+)"\)/g, (_, n) => resourceKeys[i][n - 1] ? `url("mr:${resourceKeys[i][n - 1]}")` : 'none')).join('');
     // A first paint prunes the rules no element uses. The page answers only which selectors are in use (usedSelectors, the
     // same matcher as usedCss); the kernel keeps the rules, so the page never re-parses the sheet behind its own work.
     let used = null;
-    if (usedBy !== null && css.length >= FIRST_PAINT_SHEET && !world.retainedSheets?.has(sheetDigest(css))) {
-      const rules = cssRules(css), selectors = [...ruleSelectors(rules)];
-      const flags = selectors.length ? await this.evaluate(world, `${world.ref}.usedSelectors(${JSON.stringify(usedBy)},${JSON.stringify(selectors)})`) : null;
-      if (typeof flags === 'string' && flags.length === selectors.length) { const keep = new Map(selectors.map((selector, n) => [selector, flags[n] === '1'])); used = prunedCss(rules, selector => keep.get(selector)); }
+    if (prunes && !world.retainedSheets?.has(sheetDigest(css))) {
+      const { selectors, flags } = await (early ?? askUsed(css)) ?? {};
+      if (typeof flags === 'string' && flags.length === selectors.length) { const keep = new Map(selectors.map((selector, n) => [selector, flags[n] === '1'])); used = prunedCss(cssRules(css), selector => keep.get(selector)); }
     }
     return used === null ? css : [css, used];
   }
