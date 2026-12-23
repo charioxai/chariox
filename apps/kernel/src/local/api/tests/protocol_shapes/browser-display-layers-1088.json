@@ -1,0 +1,66 @@
+{
+  "items": [
+    "MP-08",
+    "MP-10"
+  ],
+  "local_protocol": 1088,
+  "peer_protocol": 469,
+  "allocation": "Local 1088 (relay peer unchanged): additive `layers_included` in the answer to a region's display_subscribe: its pixels are cut out of the screen, so what the page draws over the region is in them",
+  "request": {
+    "KernelBrowser": {
+      "command": {
+        "op": "display_subscribe",
+        "tab_id": "t",
+        "generation": 2,
+        "codecs": [
+          "png",
+          "avc1.420033"
+        ],
+        "bitrate": 2000000,
+        "device_scale_factor": 2,
+        "target": {
+          "kind": "region",
+          "mirror_subscription_id": "m",
+          "document_id": "d",
+          "sequence": 3,
+          "region_id": "n1"
+        }
+      }
+    }
+  },
+  "cut_out_of_the_screen": {
+    "generation": 2,
+    "subscription_id": "s",
+    "codec": "avc1.420033",
+    "bitrate": 2000000,
+    "device_scale_factor": 2,
+    "source_kind": "region",
+    "binding_id": "r",
+    "document_id": "d",
+    "sequence": 3,
+    "css_width": 100,
+    "css_height": 50,
+    "region_offset": {
+      "x": 10.5,
+      "y": 5.25
+    },
+    "layers_included": true
+  },
+  "own_pixels_of_the_video": {
+    "generation": 2,
+    "subscription_id": "s",
+    "codec": "avc1.420033",
+    "bitrate": 2000000,
+    "device_scale_factor": 1,
+    "source_kind": "region",
+    "binding_id": "r",
+    "document_id": "d",
+    "sequence": 3,
+    "css_width": 100,
+    "css_height": 50,
+    "region_offset": {
+      "x": 0,
+      "y": 0
+    }
+  }
+}

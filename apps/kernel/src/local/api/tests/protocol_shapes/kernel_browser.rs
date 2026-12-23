@@ -561,7 +561,7 @@ fn mp08_browser_state_wait_unchanged_1008_snapshot() {
     let bytes = include_bytes!("browser-state-wait-unchanged-1008.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "a6de1c1bedc1bf8db264ac14737d87f31c110b3aadfce4a7e1b4857f6aebf814"
+        "c359ca65476db9810718e232e7b88c62edab9396e98cc26cf05a8312f33db8a8"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(snapshot["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -605,13 +605,36 @@ fn mp08_mp10_mp11_browser_display_placement_529_snapshot() {
     );
 }
 
+#[test]
+fn browser_display_layers_1088_shape_is_pinned() {
+    // Local 1088: a live region says that its pixels are cut out of the screen, so the viewer does not darken them again.
+    let bytes = include_bytes!("browser-display-layers-1088.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "79ec5799b7502f122344876f3330aedaaecc19d3637683666f9173b87f803548"
+    );
+    let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
+    assert_eq!(
+        fixture["peer_protocol"],
+        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION
+    );
+    let request: LocalDaemonRequest = serde_json::from_value(fixture["request"].clone()).unwrap();
+    assert_eq!(serde_json::to_value(request).unwrap(), fixture["request"]);
+    for name in ["cut_out_of_the_screen", "own_pixels_of_the_video"] {
+        let wire = serde_json::json!({"KernelBrowser": {"result": fixture[name]}});
+        let typed: LocalDaemonResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(typed).unwrap(), wire);
+    }
+}
+
 // MP-08/MP-10/MP-11: opaque mirror bodies are carried by the ordinary kernel response.
 #[test]
 fn mp08_mp10_mp11_mirror_completion_550_158_snapshot_hash() {
     let bytes = include_bytes!("browser-mirror2-completion-550.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "3d955b395ce9a2305b4bdffc49541e3d399e015bde2655e6a62be0b9304271d2"
+        "a34252f8a56272557b4c1ff1d5dbfcfc22586f3d0c20ec2aa654f25103c6d663"
     );
     let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(value["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -772,7 +795,7 @@ fn mp08_mp10_browser_favicon_cache_1012_shape_and_hash() {
     let bytes = include_bytes!("browser-favicon-cache-1012.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "d43dd42c9283f1c20a0eabc851ec32897d87956ae2161e40e24d8cf6035ea88c"
+        "59486f8fe332d915710df07abecbbc571a6e31d54beb0a7e03d817a5b842a64e"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let request: LocalDaemonRequest = serde_json::from_value(fixture["request"].clone()).unwrap();
@@ -799,7 +822,7 @@ fn mp08_mp11_vault_fill_941_shape_and_hash() {
     let bytes = include_bytes!("kernel-browser-vault-fill-941.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "5f71f46f302cbc4050113c7055f0efd140fb1adcffda6c0751693d61bc7f07d8"
+        "eff9bb102337f160cbd58e83be2c5363ad1931466393b4998eeca64feaa66a46"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let request: LocalDaemonRequest = serde_json::from_value(fixture["request"].clone()).unwrap();

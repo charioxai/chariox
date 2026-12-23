@@ -7194,6 +7194,14 @@ without the capability, or with deferred boxes open, still re-snapshots as befor
 so the web asks only kernels at 1015 or later. `browser-mirror2-layout-delta-1015.json` pins the shape (Rust hash test
 `browser_mirror2_layout_delta_1015_shape_is_pinned`).
 
+### Row 1449: a live region cut out of the screen (local 1088)
+
+Local 1088 (relay peer unchanged) adds `layers_included: true` to the answer of a `display_subscribe` for a region. It says that
+the region's pixels are cut out of the screen: what the page draws over the region (a dark see-through layer over a video) is in
+them. The viewer draws that layer again above the video, so it takes the share of every even see-through layer out of the live
+picture. Without the field the pixels are the element's own and stay as they are; an older kernel sends none, and its viewer
+behaves as before. `browser-display-layers-1088.json` pins the shape (Rust hash test `browser_display_layers_1088_shape_is_pinned`).
+
 ### MP-08 / MP-10 / MP-11: visible-page video follows a resize (local 1015)
 
 Local 1015 (relay peer unchanged) adds the opt-in `display_subscribe` field `resize_rebind:true` for a default visible-page

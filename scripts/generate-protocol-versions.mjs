@@ -30,6 +30,7 @@ const currentSnapshots = [
   "apps/kernel/src/local/api/tests/protocol_shapes/browser-mirror2-continued-build-1051.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/browser-mirror2-layout-delta-1015.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/browser-display-resize-rebind-1015.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/browser-display-layers-1088.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/agent-finished-cleanup-1040.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/agent-release-notes.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/component-updates-1040.json",
