@@ -97,7 +97,9 @@ export interface KernelMessagesClient {
 }
 
 function normalizeFailure(error: unknown): Error {
-  return new Error(plainFailureText(error, "The Messages request failed."))
+  const failure = new Error(plainFailureText(error, "The Messages request failed."))
+  const code = isRecord(error) ? error.code : undefined
+  return typeof code === "string" ? Object.assign(failure, { code }) : failure
 }
 
 export function createKernelMessagesClient(kernelId: KernelId, link: Pick<KernelLink, "send">): KernelMessagesClient {

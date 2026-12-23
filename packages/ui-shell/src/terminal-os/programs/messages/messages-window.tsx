@@ -27,6 +27,7 @@ import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useDictation } from "../../use-dictation.js"
 import { PlaceholderView } from "../program-window.js"
 import { MessagesRulesPanel, type AgentChoice } from "./messages-rules-panel.js"
+import { MessageBubble } from "./message-bubble.js"
 import { ThreadActions } from "./thread-actions.js"
 import { DictationBanner } from "../../dictation-banner.js"
 import { DictationInlineControls } from "../../dictation-waveform.js"
@@ -112,6 +113,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
     selectedThreadId,
     selectThread,
     sendMessage,
+    deleteMessage,
     deleteThread,
     saveRules,
     clearError,
@@ -660,14 +662,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                       {startsCluster(messages[index - 1]?.timestamp_ms, msg.timestamp_ms) && (
                         <time className="messages-time">{formatShortTime(msg.timestamp_ms, nowMs)}</time>
                       )}
-                      <div
-                        className="messages-bubble-wrap"
-                        data-message-id={msg.message_id}
-                        data-direction={msg.direction}
-                        data-state={msg.state}
-                        data-sent-by={msg.sent_by}
-                      >
-                        <div className="messages-bubble">{msg.body}</div>
+                      <MessageBubble message={msg} newest={index === messages.length - 1} disabled={!client} remove={deleteMessage}>
                         {msg.sent_by === "agent" && (
                           <span className="messages-bubble-meta" data-agent-attribution>Sent by Agent</span>
                         )}
@@ -685,7 +680,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                             </button>
                           </div>
                         ) : null}
-                      </div>
+                      </MessageBubble>
                     </Fragment>
                   ))
                 )}

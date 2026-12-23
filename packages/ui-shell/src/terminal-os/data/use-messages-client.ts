@@ -27,6 +27,11 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** The conversation is gone: its last text was deleted, here or by an agent. */
+function threadGone(error: unknown): boolean {
+  return (error as { readonly code?: unknown } | null)?.code === "messages_thread_not_found"
+}
+
 export function useMessagesClient(
   navigator: Pick<Navigator, "openViewLink"> | undefined,
   initial: KernelId | null,
@@ -145,7 +150,9 @@ export function useMessagesData(
       setActiveThread(detail.thread)
       setMessages(detail.messages)
     } catch (err) {
-      if (request === detailRequest.current) setError(errorMessage(err))
+      if (request !== detailRequest.current) return
+      if (threadGone(err)) setSelectedThreadId(current => current === threadId ? null : current)
+      else setError(errorMessage(err))
     } finally {
       if (request === detailRequest.current) setLoadingMessages(false)
     }
@@ -253,10 +260,12 @@ export function useMessagesData(
       setStatus(prev => prev ? { ...prev, unread_count: deleted.unread_count } : prev)
       setMessages(prev => prev.filter(m => m.message_id !== messageId))
       void loadThreads(client)
+      // The last text takes the conversation with it: the machine says so.
+      if (selectedRef.current) void loadThread(client, selectedRef.current)
     } catch (err) {
       setError(errorMessage(err))
     }
-  }, [client, loadThreads])
+  }, [client, loadThreads, loadThread])
 
   const deleteThread = useCallback(async (threadId: string) => {
     if (!client) return

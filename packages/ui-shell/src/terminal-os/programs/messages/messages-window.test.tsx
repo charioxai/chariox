@@ -6,7 +6,7 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
-import type { KernelId, OutlineKernel } from "@chariox/terminal-domain"
+import type { KernelId, KernelMessagesClient, OutlineKernel, SmsMessageRecord } from "@chariox/terminal-domain"
 import { useAppVisibility } from "../../data/use-messages-unread.js"
 import { MachineServicesContext } from "../../data/use-machine-services.js"
 import { SelectedMachineContext } from "../../selected-machine.js"
@@ -92,5 +92,113 @@ test("Messages and Phone follow the selected machine's advertised services while
     }
   } finally {
     cleanup()
+  }
+})
+
+// Row 1983: one text can go, not only the whole conversation.
+async function openConversation(bodies: readonly string[]) {
+  const { MessagesWindow } = await import("./messages-window.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  const { DataProvider } = await import("../../data/data-context.js")
+  const page = setupDom()
+  let kept: SmsMessageRecord[] = bodies.map((body, index) => ({
+    seq: index + 1, message_id: `m${index + 1}`, thread_id: "t1", peer: "+15550000101", direction: "inbound", state: "received",
+    body, timestamp_ms: 1_700_000_000_000 + index, read_at_ms: 1_700_000_000_000 + index, sent_by: "peer",
+  }))
+  const thread = () => ({
+    thread_id: "t1", peer: "+15550000101", contact_name: "Mira", can_reply: true, last_message_preview: kept.at(-1)?.body ?? "",
+    last_message_at_ms: 1_700_000_000_000, unread_count: 0, last_message_direction: "inbound" as const,
+  })
+  const deleted: string[] = []
+  const rules = { default_rule: { mode: "off", instruction: "" }, contact_rules: [], default_agent: null }
+  const client = {
+    kernelId: phoneKernel.id,
+    status: async () => ({ sms_capable: true, unread_count: 0, threads_revision: 1, rules }),
+    listThreads: async () => ({ threads: kept.length ? [thread()] : [], unread_count: 0 }),
+    getThread: async () => {
+      if (!kept.length) throw Object.assign(new Error("That message thread was not found."), { code: "messages_thread_not_found" })
+      return { thread: thread(), messages: kept }
+    },
+    listContacts: async () => [],
+    deleteMessage: async (id: string) => {
+      deleted.push(id)
+      kept = kept.filter(message => message.message_id !== id)
+      return { id, unread_count: 0 }
+    },
+  } as unknown as KernelMessagesClient
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  await act(async () => {
+    page.root.render(
+      <DataProvider store={store}>
+        <MessagesWindow client={client} initial={phoneKernel.id} initialThreadId="t1" kernels={[phoneKernel]} />
+      </DataProvider>,
+    )
+  })
+  const doc = page.dom.window.document
+  const bubble = (words: string) => [...doc.querySelectorAll<HTMLElement>(".messages-bubble")].find(node => node.textContent === words)!
+  const pointer = (target: HTMLElement, type: string, y: number) => act(async () => {
+    const event = new page.dom.window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: 40, clientY: y })
+    Object.assign(event, { pointerType: "touch", pointerId: 1 })
+    target.dispatchEvent(event)
+  })
+  const wait = (ms: number) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
+  const click = (action: string) => act(async () => {
+    const button = doc.querySelector<HTMLButtonElement>(`[data-action="${action}"]`)
+    assert.ok(button, `${action} is on the page`)
+    button.click()
+  })
+  return { ...page, doc, deleted, bubble, pointer, wait, click, bodies: () => [...doc.querySelectorAll(".messages-bubble")].map(node => node.textContent) }
+}
+
+test("row 1983: a long press on one text deletes that text alone, after a question", async () => {
+  const page = await openConversation(["Birnbaum am Zaun", "Kirschkern im Schuh"])
+  try {
+    // A finger that moves is scrolling.
+    await page.pointer(page.bubble("Birnbaum am Zaun"), "pointerdown", 100)
+    await page.pointer(page.bubble("Birnbaum am Zaun"), "pointermove", 140)
+    await page.wait(500)
+    assert.equal(page.doc.querySelector('[role="menu"]'), null)
+    await page.pointer(page.bubble("Birnbaum am Zaun"), "pointerup", 140)
+
+    await page.pointer(page.bubble("Birnbaum am Zaun"), "pointerdown", 100)
+    await page.wait(500)
+    await page.pointer(page.bubble("Birnbaum am Zaun"), "pointerup", 100)
+    assert.ok(page.doc.querySelector('[role="menu"][aria-label="Message actions"]'))
+    await page.click("messages-delete-message")
+    assert.match(page.doc.querySelector('[role="dialog"]')?.textContent ?? "", /Delete this message\? This can’t be undone\./)
+    await page.click("messages-cancel-delete-message")
+    assert.deepEqual(page.deleted, [], "Cancel deletes nothing")
+
+    await act(async () => { page.bubble("Birnbaum am Zaun").dispatchEvent(new page.dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })) })
+    await page.click("messages-delete-message")
+    await page.click("messages-confirm-delete-message")
+    assert.deepEqual(page.deleted, ["m1"])
+    assert.deepEqual(page.bodies(), ["Kirschkern im Schuh"])
+  } finally {
+    page.cleanup()
+  }
+})
+
+test("row 1983: the keyboard reaches each text, and the last one closes the conversation without an error", async () => {
+  const page = await openConversation(["Birnbaum am Zaun", "Kirschkern im Schuh"])
+  const key = (target: HTMLElement, name: string) => act(async () => {
+    target.dispatchEvent(new page.dom.window.KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }))
+  })
+  try {
+    assert.equal(page.bubble("Kirschkern im Schuh").tabIndex, 0)
+    assert.equal(page.bubble("Birnbaum am Zaun").tabIndex, -1)
+    await act(async () => page.bubble("Kirschkern im Schuh").focus())
+    await key(page.bubble("Kirschkern im Schuh"), "ArrowUp")
+    assert.equal(page.doc.activeElement, page.bubble("Birnbaum am Zaun"))
+    for (const words of ["Birnbaum am Zaun", "Kirschkern im Schuh"]) {
+      await key(page.bubble(words), "Enter")
+      await page.click("messages-delete-message")
+      await page.click("messages-confirm-delete-message")
+    }
+    assert.deepEqual(page.deleted, ["m1", "m2"])
+    assert.equal(page.doc.querySelector("[data-messages-thread-view]"), null, "nothing is left to show")
+    assert.equal(page.doc.querySelector(".messages-error-bar"), null)
+  } finally {
+    page.cleanup()
   }
 })
