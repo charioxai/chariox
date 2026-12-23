@@ -199,6 +199,16 @@ export const TextPane = memo(function TextPane({ paged, info, name, language, li
     }
     syncPosition(element)
   }, [pages, first, lastLoaded, error, revealTick])
+  // A wrapped page changes its height with the pane's width (a turned phone, a resized window), so the heights kept for pages that
+  // leave the top later are read again. Unwrapped code keeps its height.
+  const empty = pages.length === 0
+  useLayoutEffect(() => {
+    const element = scroller.current, Observer = element?.ownerDocument.defaultView?.ResizeObserver
+    if (!wraps || !element || typeof Observer !== "function") return
+    const observer = new Observer(() => { if (layout.current && element.clientWidth > 0) layout.current = { first: layout.current.first, heights: heightsOf(element) } })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [wraps, empty])
   // The line a reference named goes a third of the way down the pane, once per request, when a held page has it. Otherwise the pane
   // stays where it is and offers "Go to line N": the person's own paging, which reads on page by page until the line is held and
   // ends at any other action of theirs. Unwrapped code uses uniform line height; wrapped text measures the line's rendered offset.

@@ -275,3 +275,33 @@ test("Row 1662: wrapped Markdown and plain-text line references scroll to the li
     RangeProto.getBoundingClientRect = origGetBoundingClientRect
   }
 })
+
+test("Row 1662: after the pane got narrower, dropping the first page of a wrapped text keeps the reading position", () => {
+  const view = document.defaultView as unknown as { ResizeObserver?: unknown }
+  const original = view.ResizeObserver
+  const resized: Array<() => void> = []
+  view.ResizeObserver = class { constructor(changed: () => void) { resized.push(changed) } observe() {} disconnect() {} }
+  try {
+    const page = (index: number) => ({ index, pages: 4, text: `page ${index}\n`, startOffset: index * 10, endOffset: index * 10 + 7 })
+    const paged = (indexes: readonly number[]) => ({
+      pages: indexes.map(page), total: 4, error: null, startOf: (index: number) => ({ lineEnds: index, continued: false }), previous: () => false, next: () => false, first: () => {}, last: () => {}, clearError: () => {}, state: "ready",
+    }) as unknown as Parameters<typeof TextPane>[0]["paged"]
+    const info = { path: "/var/tmp/long.txt", size: 40 } as unknown as Parameters<typeof TextPane>[0]["info"]
+    const pane = (indexes: readonly number[]) => <TextPane paged={paged(indexes)} info={info} name="long.txt" language={null} line={null} />
+    let height = 400
+    const { container, rerender } = render(pane([0, 1, 2]))
+    const scroller = container.querySelector<HTMLElement>("[data-files-text]")!
+    Object.defineProperty(scroller, "clientWidth", { configurable: true, value: 390 })
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 300 })
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 5000 })
+    for (const each of container.querySelectorAll("[data-files-text-page]")) Object.defineProperty(each, "offsetHeight", { configurable: true, get: () => height })
+
+    height = 900
+    for (const changed of resized) changed()
+    scroller.scrollTop = 1500
+    rerender(pane([1, 2]))
+    assert.equal(scroller.scrollTop, 600, "the dropped page counts with the height it had when it left")
+  } finally {
+    view.ResizeObserver = original
+  }
+})
