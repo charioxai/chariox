@@ -4,12 +4,14 @@
 // An agent row under the pointer, focused or with its menu open hides its state for the ⋮ and stops a working spinner there: one turning while
 // hidden leaves the compositor and re-layers the whole page every frame (a pinned agents panel keeps the clicked row focused, which put Room
 // switches over their budget).
+// The strip, its panes and the small overview move in one time, over within 200 ms of the press.
+const slideTime = "min(var(--desk-slide-duration), calc(var(--ms) * 140))"
 export const paneStripStyles = `
 .terminal-os .workspace-surface > .room-strip { width: 100%; height: 100%; }
 .terminal-os .room-strip { position: relative; overflow: hidden; background: var(--desktop); overscroll-behavior: contain; touch-action: pan-y; }
-.terminal-os .strip-inner { position: relative; width: 100%; height: 100%; transform-origin: 0 0; will-change: transform; transition: transform var(--desk-slide-duration) cubic-bezier(.2, 0, 0, 1); }
+.terminal-os .strip-inner { position: relative; width: 100%; height: 100%; transform-origin: 0 0; will-change: transform; transition: transform ${slideTime} cubic-bezier(.2, 0, 0, 1); }
 .terminal-os .strip-still .strip-inner { transition: none; }
-.terminal-os .strip-pane { position: absolute; display: grid; min-width: 0; min-height: 0; transition: left calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1), top calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1), width calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1), height calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1), opacity calc(var(--ms) * 160) ease; }
+.terminal-os .strip-pane { position: absolute; display: grid; min-width: 0; min-height: 0; transition: left ${slideTime} cubic-bezier(.2, 0, 0, 1), top ${slideTime} cubic-bezier(.2, 0, 0, 1), width ${slideTime} cubic-bezier(.2, 0, 0, 1), height ${slideTime} cubic-bezier(.2, 0, 0, 1), opacity calc(var(--ms) * 160) ease; }
 .terminal-os .strip-still .strip-pane { transition: none; }
 /* Skip style/layout/paint for off-screen inert panes during initial Room open (strip-still) and continuously on phone viewports. */
 .terminal-os .room-strip.strip-still:not(.strip-over) > .strip-inner > .strip-pane[inert] { content-visibility: hidden; }
@@ -48,10 +50,10 @@ export const paneStripStyles = `
 .terminal-os .room-footer-step[data-action="room-panes-previous"] .icon { transform: scaleX(-1); }
 .terminal-os .room-minimap { position: relative; flex: 0 0 var(--prompt-h); width: var(--prompt-h); height: calc(var(--density-gap) * 2); margin-inline: var(--density-gap); border-radius: calc(var(--density-radius) / 2); background: color-mix(in srgb, var(--ink) 5%, transparent); cursor: var(--cursor-pointer); touch-action: none; user-select: none; }
 @container room-footer (max-width: 560px) { .terminal-os .room-footer-field[data-room-name] { display: none; } .terminal-os .room-minimap { margin-inline: var(--density-pad-block); } }
-.terminal-os .mm-col { position: absolute; top: calc(var(--px) * 3); bottom: calc(var(--px) * 3); display: flex; flex-direction: column; gap: calc(var(--density-pad-block) / 2); transition: left calc(var(--ms) * 160) ease, width calc(var(--ms) * 160) ease; }
+.terminal-os .mm-col { position: absolute; top: calc(var(--px) * 3); bottom: calc(var(--px) * 3); display: flex; flex-direction: column; gap: calc(var(--density-pad-block) / 2); transition: left ${slideTime} ease, width ${slideTime} ease; }
 .terminal-os .mm-pane { flex: 1 1 0; min-height: calc(var(--px) * 2); border-radius: calc(var(--px) * 2); background: color-mix(in srgb, var(--muted) 56%, transparent); }
 .terminal-os .mm-pane.focus { background: var(--accent); }
-.terminal-os .mm-view { position: absolute; top: 0; bottom: 0; border: calc(var(--px) * 1.5) solid color-mix(in srgb, var(--ink) 56%, var(--line)); border-radius: calc(var(--density-radius) / 2); background: color-mix(in srgb, var(--accent) 12%, transparent); pointer-events: none; transition: left calc(var(--ms) * 160) ease, width calc(var(--ms) * 160) ease; }
+.terminal-os .mm-view { position: absolute; top: 0; bottom: 0; border: calc(var(--px) * 1.5) solid color-mix(in srgb, var(--ink) 56%, var(--line)); border-radius: calc(var(--density-radius) / 2); background: color-mix(in srgb, var(--accent) 12%, transparent); pointer-events: none; transition: left ${slideTime} ease, width ${slideTime} ease; }
 .terminal-os .mm-edge { position: absolute; top: calc(50% - var(--px) * 12); height: calc(var(--px) * 24); width: calc(var(--px) * 24); cursor: var(--cursor-col-resize); pointer-events: auto; touch-action: none; outline: none; }
 .terminal-os .mm-edge.left { left: calc(var(--px) * -12); }
 .terminal-os .mm-edge.right { right: calc(var(--px) * -12); }
