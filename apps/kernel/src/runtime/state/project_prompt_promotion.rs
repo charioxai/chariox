@@ -24,6 +24,34 @@ impl KernelRuntimeOwnedState {
             Ok(None)
         )
     }
+
+    /// A run that becomes ready looks into its agent's queue once. The record says what it saw
+    /// there, so a prompt queued just afterwards can be told from one that was waiting.
+    pub(super) fn log_ready_run_queue_look(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+        agent_id: &str,
+    ) {
+        let Ok(session) = self.session_store.get_session(run.session_id()) else {
+            return;
+        };
+        crate::logging::info_with_fields(
+            "daemon.provider",
+            "ready provider run looks into its agent's queue",
+            serde_json::json!({
+                "session_id": run.session_id(),
+                "agent_id": agent_id,
+                "provider_run_id": run.id(),
+                "queued_prompts": self
+                    .prompt_state_owner
+                    .queued_prompt_count_for_agent(&session, agent_id),
+                "turn_active": self
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, agent_id)
+                    .is_some(),
+            }),
+        );
+    }
 }
 
 impl KernelRuntimeState {

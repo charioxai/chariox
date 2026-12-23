@@ -668,6 +668,7 @@ impl KernelRuntimeState {
                         retry_metaagent_event_dispatches
                             .project_queue_promotions
                             .push((run.session_id().to_string(), agent_id.to_string()));
+                        owned.log_ready_run_queue_look(&run, agent_id);
                         let _ = owned.session_snapshot(run.session_id());
                     }
                 }

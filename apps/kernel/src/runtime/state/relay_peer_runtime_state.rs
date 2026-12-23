@@ -1179,19 +1179,35 @@ impl KernelRuntimeState {
         #[cfg(test)]
         admission_cut::at(admission_cut::Point::TurnStarted).await?;
         if let crate::session::PromptSubmissionOutcome::Queued { prompt } = &outcome {
-            self.settle_leased_queue_of_started_run(&run, prompt.target_agent_id())
-                .await;
+            self.settle_leased_queue_of_started_run(&run, prompt).await;
         }
         Ok((run, outcome))
     }
 
     /// The admission queues a prompt for a run it saw starting. A run that became ready or failed
     /// before the prompt was in the queue has looked there already and does not look again.
-    async fn settle_leased_queue_of_started_run(&self, provider_run_id: &str, agent_id: &str) {
+    async fn settle_leased_queue_of_started_run(
+        &self,
+        provider_run_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+    ) {
         let settled = match self.owned.provider_store.get_run(provider_run_id) {
             Ok(run) => match run.state() {
                 crate::provider::ProviderRunState::Running => {
-                    self.spawn_idle_local_prompt_queue_promotion(run.session_id(), agent_id)
+                    crate::logging::info_with_fields(
+                        "daemon.provider",
+                        "leased prompt was queued for a run that is ready already",
+                        serde_json::json!({
+                            "session_id": run.session_id(),
+                            "agent_id": prompt.target_agent_id(),
+                            "provider_run_id": provider_run_id,
+                            "prompt_id": prompt.id(),
+                        }),
+                    );
+                    self.spawn_idle_local_prompt_queue_promotion(
+                        run.session_id(),
+                        prompt.target_agent_id(),
+                    )
                 }
                 crate::provider::ProviderRunState::Ended if run.terminal_diagnostic().is_some() => {
                     self.drop_leased_prompt_of_failed_start(&run).await;
