@@ -15,7 +15,7 @@ import { worldContext } from './browser-focus-world.mjs';
 // mask inputs change; staleness still follows the live protection policy's identity.
 const OWNER_VIEW = Object.freeze({ unknown: false, values: Object.freeze([]), targets: Object.freeze([]) });
 export const maskPolicy = (stream, policy) => stream.audience === 'owner' ? OWNER_VIEW : policy;
-import { decodePng, encodePng, halvePixels, maskPixels, regionPixels } from './kernel-browser-pixels.mjs';
+import { decodePng, encodePng, halvePixels, maskPixels, regionPixels, withoutLayers } from './kernel-browser-pixels.mjs';
 // YM-C1: one transparent pixel, stretched over a canvas whose own pixels read clear.
 const CLEAR_STILL = encodePng(1, 1, Buffer.alloc(4));
 import { MirrorFrames, slotOf, localId, rebaseId } from './kernel-browser-mirror2-frames.mjs';
@@ -2173,6 +2173,7 @@ export class Mirror2 {
       const w = Math.min(frame.width, Math.ceil((right - x0) * scale)) - x, h = Math.min(frame.height, Math.ceil((bottom - y0) * scale)) - y;
       if (w <= 0 || h <= 0) continue;
       let still = regionPixels(frame, x, y, w, h), data;
+      if (b.layers) still = withoutLayers(still, b.layers);
       while ((data = encodePng(still.width, still.height, still.pixels)).length > budget && (still.width > 1 || still.height > 1)) still = halvePixels(still);
       if (data.length <= budget) send(id, { x: x / scale + x0 - box[0], y: y / scale + y0 - box[1], width: w / scale, height: h / scale, data_base64: data });
     }

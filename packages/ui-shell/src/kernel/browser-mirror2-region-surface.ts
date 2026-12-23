@@ -3,6 +3,7 @@
 import type { Mirror2RegionGeometry, Mirror2RegionSurface } from './browser-mirror2-regions.js'
 import {regionVideoWriter} from './browser-mirror2-region-video.js'
 import {browserDisplayTiming} from '@chariox/kernel-transport/browser-room-display-timing'
+import { withoutLayersFilter } from './browser-mirror2-region-layers.js'
 import { ancestorClipRect, rootRect, type RegionClipBounds } from './browser-mirror2-region-composite.js'
 import { keepTileInkLayout, paddingOrigin, registerTileInkPositionGuard, tileInkSlot } from './browser-mirror2-tile-ink.js'
 
@@ -285,6 +286,21 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (wantCrisp) video.style.setProperty('image-rendering', 'pixelated', 'important')
     else restoreImageRendering(video)
   }
+  // Inside the page the mirrored layers above the video are drawn over it again: a picture that already holds them loses their share.
+  const previousFilter = originalVideo?.style?.getPropertyValue ? { value: originalVideo.style.getPropertyValue('filter'), priority: originalVideo.style.getPropertyPriority('filter') } : undefined
+  let layersAt = -Infinity, layersFilter: string | null = null
+  const takeLayersOut = (layered: boolean | undefined) => {
+    if (overlay || !originalVideo || !previousFilter || video.readyState < 2 || performance.now() - layersAt < 120) return
+    layersAt = performance.now()
+    const next = layered ? withoutLayersFilter(originalVideo) : null
+    if (next) { if (next !== layersFilter || originalVideo.style.getPropertyValue('filter') === '') originalVideo.style.setProperty('filter', next, 'important') }
+    else if (layersFilter) putFilterBack()
+    layersFilter = next
+  }
+  const putFilterBack = () => {
+    if (previousFilter?.value) originalVideo!.style.setProperty('filter', previousFilter.value, previousFilter.priority)
+    else originalVideo!.style.removeProperty('filter')
+  }
   if (overlay) {
     // The patch is a child of the mirror's root document at the element's on-screen rect, never of the transformed element.
     video = rootRect(element, owner).doc.createElement('video')
@@ -546,6 +562,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (originalVideo) {
       Object.assign(originalVideo, previous)
       if (crispRendering) { crispRendering = false; restoreImageRendering(originalVideo) }
+      if (layersFilter) { layersFilter = null; putFilterBack() }
     }
     if (video !== element) video.remove()
     lastVideoFrame = undefined; lastSnapshot = undefined
@@ -635,6 +652,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
         lastOffsetX = g.x * g.scale
         lastOffsetY = g.y * g.scale
       }
+      takeLayersOut(g.layered)
       syncImageRendering(presentation?.exact ?? (presentation?.writtenAt === undefined && presentation?.videoFrame === undefined), g.scale)
       if (workerTrack) {
         if (!overlay && !fitsUnclippedVideo(g, width, height)) {

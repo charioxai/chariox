@@ -187,7 +187,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   if(host.protection!==policy||!await lease.isCurrent())refuse();
   const result={source_kind:'region',binding_id:lease.binding_id,document_id:lease.document_id,sequence:lease.sequence,generation,
    subscription_id:`host-display-${randomUUID()}`,codec,bitrate:command.bitrate,device_scale_factor:scale,
-   css_width:source.region.css_width,css_height:source.region.css_height,region_offset:placement};
+   css_width:source.region.css_width,css_height:source.region.css_height,region_offset:placement,...(usedDirect?{}:{layers_included:true})};
   stream=new DisplayStream({...result,tab_id:tab.tab_id,observed_by:scope,relay_binary:command.codecs.includes('chariox-relay-binary-v96'),
    dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:false},{timing:host.timing,encoder});
   stream.viewFocused = command.focused !== false;

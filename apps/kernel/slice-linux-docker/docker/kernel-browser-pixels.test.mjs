@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { inflateSync, deflateSync, crc32 } from "node:zlib";
 import { randomBytes } from "node:crypto";
 import { MAX_BROWSER_ARTIFACT_BYTES } from "./browser-controller-artifacts.mjs";
-import { decodePng, encodePng, maskPng, captureProtectedPage, cropProtectedPng, wholeFrameMask } from "./kernel-browser-pixels.mjs";
+import { decodePng, encodePng, maskPng, captureProtectedPage, cropProtectedPng, wholeFrameMask, withoutLayers } from "./kernel-browser-pixels.mjs";
 
 function decoded(data) {
   const png = Buffer.from(data, "base64"), parts = [];
@@ -153,4 +153,12 @@ test('MP-08/MP-11: cropProtectedPng uses actual PNG dimensions on resized viewpo
   assert.throws(() => cropProtectedPng(Buffer.from('not-a-png-at-all-0123456789').toString('base64'), null, 1), /unsupported frame/);
   assert.throws(() => cropProtectedPng('AAAA', null, 1), /unsupported frame/);
   assert.throws(() => cropProtectedPng(resized, null, 0), /bounds/);
+});
+
+test("Row 1449: withoutLayers takes see-through layers out of a picture, the topmost first, and keeps its alpha", () => {
+  const layers = [[20, 20, 19, 0.3], [255, 0, 0, 0.5]], own = [200, 90, 10], over = layers.reduce((colour, [r, g, b, a]) => colour.map((v, i) => v * (1 - a) + [r, g, b][i] * a), own);
+  const picture = { width: 1, height: 1, pixels: Buffer.from([...over.map(Math.round), 128]) }, below = withoutLayers(picture, layers);
+  assert(own.every((v, i) => Math.abs(below.pixels[i] - v) <= 2), `${[...below.pixels]}`);
+  assert.equal(below.pixels[3], 128);
+  assert.deepEqual([...picture.pixels.subarray(0, 3)], over.map(Math.round), "the picture itself stays as it is");
 });
