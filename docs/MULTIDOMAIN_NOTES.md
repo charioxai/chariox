@@ -13,7 +13,9 @@ inside the field attaches the note to the prompt as a chip, like an image; Esc o
 a click outside cancels. Clicking the chip reopens the composer; the chip's remove
 button removes it. The transcript shows the chips; history replay keeps them.
 A double or triple click selects a word or paragraph in the page and shows the button
-like a drag does. A message with chips and no text is admitted with the fixed request
+like a drag does. The button is offered on content only: never on a text field (the
+Browser's address too), a button or another control, a window's bar or a sheet's grip,
+and not while a sheet or dialog is open. A message with chips and no text is admitted with the fixed request
 "Please read the attached notes." so every provider starts a turn and the task has an
 objective for its completion check.
 
