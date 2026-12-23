@@ -473,9 +473,9 @@ test('R1c: a protected page gets no screencast region video',async()=>{
  for(const stream of [...g.host.displays.values()])await stream.close();
 });
 
-// Row 1524: the policy names every password the profile ever saved or filled, also after a restart. On the phone one saved password
+// Row 1729: the policy names every password the profile ever saved or filled, also after a restart. On the phone one saved password
 // kept all page video at a still a second, and the phone locked during a film.
-test('row 1524: a password saved or filled on another page does not stop this page\'s video',async()=>{
+test('row 1729: a password saved or filled on another page does not stop this page\'s video',async()=>{
  const {ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
  const start=async protection=>{
   const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};

@@ -13,7 +13,7 @@ const refuse=()=>{throw new UserDomainRefusal('stale_reference');};
 // Whether this page's screencast must stay away from its viewers. Agents never get it: their pictures and page text are masked where
 // they are taken. The owner alone sees the page as it is, like every other display (`display_masked` false). With a guest watching, a
 // Vault-filled field on this page stops it. The policy also names each value and fill of other pages and earlier runs: one saved
-// password stopped all page video for good (row 1524).
+// password stopped all page video for good (row 1729).
 export function screencastProtected(host,tab,policy){
  if(policy.unknown)return true;
  if(policy.display_masked===false)return false;
