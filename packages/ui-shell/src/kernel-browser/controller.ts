@@ -93,6 +93,10 @@ export class KernelBrowserController {
     if (key === undefined || playing === this.playing.has(key)) return
     if (playing) this.playing.add(key); else this.playing.delete(key)
   }
+  /** Whether the shown Tab plays video or audio now. */
+  get currentPlays(): boolean {
+    return this.current?.attachmentRevision !== undefined && this.playing.has(this.current.attachmentRevision)
+  }
   private warm(recentFirst: BrowserView[], deviceScaleFactor: 1 | 2): BrowserView[] {
     const kept = keepWarm(recentFirst, warmBudget(deviceScaleFactor), view => view.attachmentRevision !== undefined && this.playing.has(view.attachmentRevision))
     const keptSet = new Set(kept)

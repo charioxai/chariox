@@ -82,7 +82,7 @@ test("Row 1484: useEnforcedScreenBlanked reflects only enforced local kiosk blan
   }
 })
 
-test("Row 1484: RoomBrowser suspends surfaces when ScreenBlankedContext is true even when unlocked and document is visible", async () => {
+test("Row 1484: RoomBrowser suspends surfaces when ScreenBlankedContext is true even when unlocked and document is visible, and a put-away window only after a minute", async t => {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>")
   const prevWindow = globalThis.window
   const prevDoc = globalThis.document
@@ -123,7 +123,7 @@ test("Row 1484: RoomBrowser suspends surfaces when ScreenBlankedContext is true 
   } as unknown as RoomBrowserHost
 
   const root = createRoot(dom.window.document.getElementById("root")!)
-  const renderWithBlanked = async (blanked: boolean) => {
+  const renderWithBlanked = async (blanked: boolean, visible = true) => {
     await act(async () => {
       root.render(
         <ScreenLockedContext.Provider value={false}>
@@ -136,7 +136,7 @@ test("Row 1484: RoomBrowser suspends surfaces when ScreenBlankedContext is true 
               name="Browser"
               agents={[]}
               focused={true}
-              visible={true}
+              visible={visible}
               suspendWhenHidden={true}
             />
           </ScreenBlankedContext.Provider>
@@ -159,8 +159,29 @@ test("Row 1484: RoomBrowser suspends surfaces when ScreenBlankedContext is true 
     await renderWithBlanked(false)
     const winAwake = dom.window.document.querySelector(".kernel-browser-window")
     assert.equal(winAwake?.getAttribute("data-suspended"), null, "browser surfaces resume immediately when screen wakes")
+
+    const suspended = () => dom.window.document.querySelector(".kernel-browser-window")?.getAttribute("data-suspended") ?? null
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    await renderWithBlanked(false, false)
+    await act(async () => { t.mock.timers.tick(30_000) })
+    assert.equal(suspended(), null, "going home and back finds the page as it was")
+    await renderWithBlanked(false, true)
+    await renderWithBlanked(false, false)
+    await act(async () => { t.mock.timers.tick(59_000) })
+    assert.equal(suspended(), null, "each hide has its own minute")
+    await act(async () => { t.mock.timers.tick(1_000) })
+    assert.equal(suspended(), "true", "a window put away for a minute gives its page up")
+    await renderWithBlanked(false, true)
+    assert.equal(suspended(), null, "it comes back at once when it is shown")
+    dom.window.document.documentElement.dataset.batteryMode = "saving"
+    await renderWithBlanked(false, false)
+    await act(async () => { t.mock.timers.tick(1) })
+    assert.equal(suspended(), "true", "battery saving gives the page up with the window")
   } finally {
     await act(async () => { root.unmount() })
+    t.mock.timers.reset()
+    // The controller's last question answers before its page is taken away.
+    await new Promise(resolve => setTimeout(resolve, 20))
     dom.window.close()
     ;(globalThis as { window?: unknown }).window = prevWindow
     ;(globalThis as { document?: unknown }).document = prevDoc
