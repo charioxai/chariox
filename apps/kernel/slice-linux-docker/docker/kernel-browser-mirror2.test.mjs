@@ -1442,6 +1442,34 @@ test('a first copy follows a page that grows while it is read; only a page of an
  assert.equal((await run({width:1024,height:842},{complete:true})).reads,1,'a complete copy has no boxes to keep');
 });
 
+test('the first copy built at registration is handed out when the page grew before the viewer asked for it', async () => {
+ const run=async(resized,when)=>{
+  const policy={targets:[],values:[]},tab={tab_id:'t',target_id:'T',document_id:'D1'};
+  const connection={isOpen:()=>true,send:async()=>({})},world={connection,sessionId:'S',frame:{loaderId:'D1'},ref:'m'};
+  const stream={id:'s',wire:2,chain:Promise.resolve(),tab_id:'t',world,issued:0,document_id:null,policy:null,fallback:null,header:{},resources:new Map(),attrSequence:new Map(),ownScrolls:new Map(),frames:new Map(),frameSlots:new Map(),frameSlot:0,tileKeys:'',layoutDelta:true};
+  let size={width:768,height:796},revision=0,reads=0;const resize=()=>{size=resized;revision++;};
+  const host={protection:policy,generation:1,pageSize:()=>({...size}),layoutRevision:()=>revision,scales:new Map(),tabs:new Map([['t',tab]]),displayTarget:async()=>tab,mirrorTarget:async()=>tab,browser:{connection,documentIdsByTarget:new Map([['T','D1']]),sessionsByTarget:new Map([['T','S']])}};
+  const mirror=new Mirror2({host,streams:new Map([['s',stream]]),require:()=>stream}),state={sheets:[],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:false};
+  mirror.evaluate=async(_,expression)=>{
+   if(expression!=='m.snapshot()')return {...state,ops:[],changed:[]};
+   if(!reads++&&when==='read')resize();
+   return {...state,root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'div',attrs:{}}]};
+  };
+  mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.markClosedHosts=async()=>{};mirror.tiles=async()=>[];
+  mirror.begin(stream,'scope',1);await stream.early;
+  if(when==='wait')resize();
+  const credit=after=>mirror.next(stream,{subscription_id:'s',generation:1,command_id:`c${after}`,after_sequence:after,wait_ms:0},'scope');
+  const first=await credit(0),second=await credit(first.sequence);
+  return {reads,first,second};
+ };
+ for(const when of ['read','wait']){
+  const taller=await run({width:768,height:842},when);
+  assert.equal(taller.reads,1,`${when}: the page is read once`);assert.equal(taller.first.reset,true);
+  assert.equal(when==='read'?taller.first.css_height:taller.second.css_height,842,`${when}: the viewer learns the new size`);assert.notEqual(taller.second.reset,true);
+ }
+ assert.equal((await run({width:1024,height:842},'wait')).reads,2,'a copy with open boxes of another width is read again');
+});
+
 test('Row 487 #1718 review P2: a resize during the region still capture stays due, so the next delta takes the stills again', async () => {
  const policy={targets:[],values:[]},tab={tab_id:'t',target_id:'T',document_id:'D1'};
  const connection={isOpen:()=>true,send:async()=>({})};

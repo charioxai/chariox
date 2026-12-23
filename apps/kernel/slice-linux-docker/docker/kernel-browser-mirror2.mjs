@@ -764,6 +764,8 @@ export class Mirror2 {
     stream.early = early; stream.earlyPolicy = this.host.protection; stream.earlyLayout = this.layoutKey(stream.tab_id);
     early.catch(() => { if (stream.early === early) stream.early = null; });
   }
+  // The copy built at registration names its own size: a page that grew since is followed by the next delta, not read again.
+  earlyHolds(stream) { return stream.earlyPolicy === this.host.protection && (stream.earlyLayout === this.layoutKey(stream.tab_id) || this.followsLayout(stream, undefined, stream.earlyLayout)); }
   async next(stream, command, scope, { signal } = {}) {
     if (command.known_sheets !== undefined && (!Array.isArray(command.known_sheets) || command.known_sheets.length > 128 || command.known_sheets.some(digest => typeof digest !== 'string' || !/^[a-f0-9]{24}$/.test(digest)))) throw new Error('MP-11: invalid mirror sheet dictionary');
     // A viewer lists its retained sheets with a reset credit and again only when the list changes: a reset the kernel starts itself uses the last list.
@@ -792,7 +794,7 @@ export class Mirror2 {
     const lost = this.lost(stream, command, scope, resend);
     if (lost) return lost;
     // MP-11: a packet built before a protection change never reaches the viewer.
-    if (stream.early && (stream.earlyPolicy !== this.host.protection || stream.earlyLayout !== this.layoutKey(stream.tab_id))) stream.early = null;
+    if (stream.early && !this.earlyHolds(stream)) stream.early = null;
     if (!command._early && stream.early && command.after_sequence === 0 && command.resend === undefined) {
       const run = stream.early; stream.early = null;
       if (replayKey) { const entry = { run, done: false }; run.finally(() => { entry.done = true; }).catch(() => {}); (stream.replies ??= new Map()).set(replayKey, entry); }
@@ -1482,8 +1484,9 @@ export class Mirror2 {
   }
   empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !this.inputTilesDue(stream) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
   // Protocol 1015: a stream whose viewer asked for `layout_delta` follows page size changes by delta: the viewer lays its
-  // copy out itself. Deferred boxes (an incomplete copy) keep the old layout's geometry, which holds while the page stays
-  // as wide. A packet's size and layout key are read together.
+  // copy out itself. Deferred boxes (an incomplete copy) keep the old layout's geometry. Another width moves nearly every
+  // box, so such a copy is read again; another height moves only what is sized or placed by the window's height, and the
+  // viewer waits for the whole copy where its visible part then does not match. A packet's size and layout key are read together.
   followsLayout(stream, complete = stream.header?.snapshot_complete === 'true', layoutKey = stream.layoutKey) {
     return stream.layoutDelta === true && (complete || Number.parseInt(layoutKey) === this.host.pageSize?.(stream.tab_id)?.width);
   }

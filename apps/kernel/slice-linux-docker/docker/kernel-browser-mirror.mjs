@@ -121,7 +121,7 @@ export class MirrorService {
         const settled=inlineWaitMs>0?await Promise.race([early.catch(()=>null),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),inlineWaitMs);})]):null;
         clearTimeout(timer);
         if(this.streams.get(subscription_id)!==stream)throw new UserDomainRefusal('stale_reference','mirror_retired');
-        if(settled&&stream.early===early&&stream.earlyPolicy===this.host.protection&&stream.earlyLayout===this.v2.layoutKey(stream.tab_id)){
+        if(settled&&stream.early===early&&this.v2.earlyHolds(stream)){
           stream.early=null;
           initial_packet=settled;
         }

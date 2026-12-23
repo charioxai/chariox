@@ -488,6 +488,24 @@ test('V2/V3: v2 subscribe marks activeTarget knownVisible and honors 500ms inlin
   }
 });
 
+test('the inline first copy is returned when only the height of the page changed while it was built', async () => {
+  for (const [resized, inline] of [[{ width: 1280, height: 846 }, 1], [{ width: 1400, height: 846 }, undefined]]) {
+    const { service, host } = fixture();
+    let size = { width: 1280, height: 800 };
+    host.pageSize = () => size;
+    host.browser.documentIdsByTarget = new Map([['target', 'd']]);
+    host.browser.inputCapture = { async hold() { return async () => {}; } };
+    service.v2.begin = stream => {
+      stream.earlyPolicy = host.protection; stream.earlyLayout = service.v2.layoutKey(stream.tab_id);
+      stream.early = Promise.resolve().then(() => { size = resized; return { wire: 2, sequence: 1, reset: true }; });
+    };
+    try {
+      const sub = await service.subscribe({ tab_id: 't', generation: 1, device_scale_factor: 1, wire: 2, layout_delta: true, inline_initial_packet: true }, 'a');
+      assert.equal(sub.initial_packet?.sequence, inline);
+    } finally { clearInterval(service.expiry); service.clear(); }
+  }
+});
+
 // Row 1066: cold uncached tab snapshots on heavier pages often settle between 250ms and 600ms;
 // the default inlineWaitMs waits up to 600ms so mirror_subscribe returns initial_packet in one RTT.
 test('Row 1066: inline_initial_packet default wait captures a 320ms cold v2 snapshot in one RTT', async () => {
