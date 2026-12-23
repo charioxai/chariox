@@ -138,10 +138,16 @@ function tcpAccessLine(tcp: unknown): string | null {
     }
   }
   const ports = Array.from(portSet).sort((a, b) => a - b)
-  if (!dynamic && ports.length === 0) return null
-  const target = dynamic ? "any server you choose" : "network servers"
-  if (ports.length === 0) return `Connects to ${target}`
-  return `Connects to ${target} (${ports.length === 1 ? `port ${ports[0]}` : `ports ${ports.join(", ")}`})`
+  if (dynamic) {
+    if (ports.length === 0) return "Looks up DNS records for any server"
+    return `Connects to any server (${ports.length === 1 ? `port ${ports[0]}` : `ports ${ports.join(", ")}`})`
+  }
+  const rawPrefixes = tcp["dnsSrvPrefixes"]
+  const prefixes = Array.isArray(rawPrefixes)
+    ? Array.from(new Set(rawPrefixes.filter(text).map((prefix) => prefix.trim())))
+    : []
+  if (prefixes.length > 0) return `Looks up DNS SRV records (${prefixes.join(", ")})`
+  return null
 }
 
 /** The review's capabilities as the lines the owner reads before approving. */
@@ -154,6 +160,7 @@ export function appInstallSummary(install: AppInstallPrompt): AppInstallSummary 
   if (capabilities) {
     const tcpLine = tcpAccessLine(capabilities["tcp"])
     if (tcpLine) access.push(tcpLine)
+    if (capabilities["deviceCamera"] === true) access.push("Use this machine's camera")
     const clipboard = capabilities["clipboard"]
     if (Array.isArray(clipboard)) {
       for (let i = 0; i < clipboard.length; i++) {

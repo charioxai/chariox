@@ -200,7 +200,7 @@ test("supports unsigned mac-sign staging and rejects active SVG icons", () => {
   }
 });
 
-test("summarizeManifestAccess names capabilities.tcp server reachability and ports", () => {
+test("summarizeManifestAccess names capabilities.tcp and capabilities.deviceCamera accurately", () => {
   assert.deepEqual(
     summarizeManifestAccess({
       appId: "com.chariox.mail",
@@ -216,7 +216,7 @@ test("summarizeManifestAccess names capabilities.tcp server reachability and por
     }),
     [
       "Isolated App data stored on the chosen machine",
-      "Connects to any server you choose (ports 143, 443, 465, 587, 993, 2525)",
+      "Connects to any server (ports 143, 443, 465, 587, 993, 2525)",
     ],
   );
   assert.deepEqual(
@@ -233,23 +233,50 @@ test("summarizeManifestAccess names capabilities.tcp server reachability and por
     }),
     [
       "Isolated App data stored on the chosen machine",
-      "Connects to any server you choose (port 443)",
+      "Connects to any server (port 443)",
     ],
   );
   assert.deepEqual(
     summarizeManifestAccess({
-      appId: "com.example.tcp",
+      appId: "com.example.tcp-disabled",
       version: "1.0.0",
       capabilities: {
         tcp: {
-          allowedPorts: [8443, 443, 443],
+          allowedPorts: [8443, 443],
           allowDynamicHosts: false,
+        },
+      },
+    }),
+    ["Isolated App data stored on the chosen machine"],
+  );
+  assert.deepEqual(
+    summarizeManifestAccess({
+      appId: "com.example.tcp-srv",
+      version: "1.0.0",
+      capabilities: {
+        tcp: {
+          allowedPorts: [443],
+          allowDynamicHosts: false,
+          dnsSrvPrefixes: ["_imaps._tcp"],
         },
       },
     }),
     [
       "Isolated App data stored on the chosen machine",
-      "Connects to network servers (ports 443, 8443)",
+      "Looks up DNS SRV records (_imaps._tcp)",
+    ],
+  );
+  assert.deepEqual(
+    summarizeManifestAccess({
+      appId: "com.chariox.camera",
+      version: "0.1.1",
+      capabilities: {
+        deviceCamera: true,
+      },
+    }),
+    [
+      "Isolated App data stored on the chosen machine",
+      "Use this machine's camera",
     ],
   );
 });

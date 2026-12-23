@@ -189,6 +189,7 @@ interface ParsedManifest {
     connections?: Array<{ generator?: string; actions?: string[] }>;
     eventRouting?: { generator?: string; incoming?: string[] };
     workspace?: { credential?: string };
+    deviceCamera?: boolean;
   };
 }
 
@@ -226,11 +227,28 @@ export function summarizeManifestAccess(manifest: ParsedManifest): string[] {
         ),
       ),
     ).sort((a, b) => a - b);
-    if (dynamic || ports.length > 0) {
-      const target = dynamic ? "any server you choose" : "network servers";
-      const suffix = ports.length === 0 ? "" : ` (${ports.length === 1 ? `port ${ports[0]}` : `ports ${ports.join(", ")}`})`;
-      lines.push(`Connects to ${target}${suffix}`);
+    if (dynamic) {
+      if (ports.length === 0) {
+        lines.push("Looks up DNS records for any server");
+      } else {
+        const suffix = ports.length === 1 ? `port ${ports[0]}` : `ports ${ports.join(", ")}`;
+        lines.push(`Connects to any server (${suffix})`);
+      }
+    } else {
+      const prefixes = Array.from(
+        new Set(
+          (Array.isArray(caps.tcp.dnsSrvPrefixes) ? caps.tcp.dnsSrvPrefixes : [])
+            .filter((prefix): prefix is string => typeof prefix === "string" && prefix.trim().length > 0)
+            .map(prefix => prefix.trim()),
+        ),
+      );
+      if (prefixes.length > 0) {
+        lines.push(`Looks up DNS SRV records (${prefixes.join(", ")})`);
+      }
     }
+  }
+  if (caps.deviceCamera === true) {
+    lines.push("Use this machine's camera");
   }
   if (Array.isArray(caps.connections) && caps.connections.length > 0) {
     const names = caps.connections
