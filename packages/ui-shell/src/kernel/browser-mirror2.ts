@@ -567,7 +567,7 @@ export class BrowserMirror2Renderer {
   }
   // Keys typed while a navigation holds the previous page (inert, or waiting for the next one: nothing takes them) wait
   // for the new copy and go to its focus in order, as typing ahead of a page load does natively.
-  private typeAhead: Array<{ action: Mirror2Action; at: number; page: string | undefined }> = []
+  private typeAhead: Array<{ action: Mirror2Action | Chord; at: number; page: string | undefined }> = []
   private paintedAt = -Infinity
   private typedAhead(event: KeyboardEvent): boolean {
     if (this.disposed || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return false
@@ -596,10 +596,12 @@ export class BrowserMirror2Renderer {
   /** A click kept on the previous page goes to the new copy first: the keys typed after it wait until it is replayed or dropped. */
   typeAheadGate?: () => boolean
   /** Typing for this document from before it was on screen: goes to its focus ahead of what is typed on it. */
-  typeFor(document_id: string, action: Mirror2Action): void {
+  typeFor(document_id: string, action: Mirror2Action | Chord): void {
     // One letter is a key press, as when it is typed on the page: a page without a field of its own hears it too.
-    const letter = action.kind === 'text' ? keyAction(action.text, false) : null
-    this.typeAhead.push({ action: letter ?? action, at: performance.now(), page: document_id })
+    // A key kept with its Shift for the video goes by the name it has here.
+    const named = action.kind === 'text' ? keyAction(action.text, false)
+      : 'modifiers' in action && action.modifiers === 8 ? keyAction(action.key === 'Space' ? ' ' : action.key, true) : null
+    this.typeAhead.push({ action: named ?? action, at: performance.now(), page: document_id })
     this.flushTypeAhead()
   }
   releaseTypeAhead(): void { if (this.typeAhead.length) this.flushTypeAhead() }

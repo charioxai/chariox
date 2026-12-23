@@ -20,7 +20,7 @@ async function browser(name: string, kind: "copy" | "video", first: string | und
   canvas.hidden = true
   const tab_id = `address-${name}`, got: string[] = [], lost: string[] = [], frames: ((changed: boolean) => void)[] = []
   let sequence = 0, handlers: any, video: string | undefined, refusing = false, copy: any
-  const note = (page: string | undefined, action: { text?: string; key?: string }) => { got.push(`${page} ${action.text ?? action.key}`) }
+  const note = (page: string | undefined, action: { text?: string; key?: string; modifiers?: number }) => { got.push(`${page} ${action.modifiers === 8 ? "Shift+" : ""}${action.text ?? action.key}`) }
   const frame = document.createElement("iframe"); container.append(frame)
   const renderer = { frame, painted: true, acceptsInput: true, documentId: first, typeFor: note, readyForHandover: async () => true, handover() {} }
   const runtime = startBrowserPage(
@@ -44,6 +44,7 @@ async function browser(name: string, kind: "copy" | "video", first: string | und
   const end = typeAfterAddress(section, new Promise<OpenedPage | undefined>(resolve => { answer = resolve }))
   return {
     got, lost, show, end, tab_id, document,
+    press: (key: string, shiftKey: boolean) => { section.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true })) },
     type: (text: string, target: Element = section) => { for (const key of text) target.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })) },
     answer: async (document_id: string | undefined) => { answer(document_id ? { tab_id, document_id } : undefined); await settle() },
     answerNewTab: async (document_id?: string, url?: string, left?: string) => { answer({ tab_id, document_id, url, left }); await settle() },
@@ -68,6 +69,14 @@ for (const kind of ["copy", "video"] as const) {
       assert.deepEqual(b.got, [], "the old page gets none of them")
       await b.show("new")
       assert.deepEqual(b.got, ["new a", "new b", "new c", "new d", "new e"]); assert.deepEqual(b.lost, [])
+    } finally { await b.close() }
+  })
+  test(`row 1698, page shown as ${kind}: a waiting key keeps its Shift, so Shift+Enter does not send the form`, async () => {
+    const b = await browser(`${kind}-shift`, kind, "old")
+    try {
+      b.type("a"); b.press("Enter", true); b.press("B", true); b.press("ArrowLeft", true); b.press("Enter", false)
+      await b.answer("new"); await b.show("new")
+      assert.deepEqual(b.got, ["new a", "new Shift+Enter", "new B", "new Shift+ArrowLeft", "new Enter"]); assert.deepEqual(b.lost, [])
     } finally { await b.close() }
   })
   test(`row 1698, page shown as ${kind}: the page may show before the address is answered`, async () => {
@@ -188,6 +197,6 @@ for (const [what, holder] of [["the Browser window", "section"], ["the video", "
 
 test("row 1698: a letter that waited reaches the copy as a key press, so a page without a field of its own hears it", () => {
   const copy = { typeAhead: [] as { action: object; page: string }[], flushTypeAhead() {} }
-  for (const action of [{ kind: "text", text: "c" }, { kind: "key", key: "Enter" }, { kind: "text", text: "pasted words" }] as const) BrowserMirror2Renderer.prototype.typeFor.call(copy as never, "new", action)
-  assert.deepEqual(copy.typeAhead.map(({ action, page }) => ({ action, page })), [{ kind: "key", key: "c" }, { kind: "key", key: "Enter" }, { kind: "text", text: "pasted words" }].map(action => ({ action, page: "new" })))
+  for (const action of [{ kind: "text", text: "c" }, { kind: "key", key: "Enter" }, { kind: "key", key: "Enter", modifiers: 8 }, { kind: "key", key: "ArrowLeft", modifiers: 8 }, { kind: "text", text: "pasted words" }] as const) BrowserMirror2Renderer.prototype.typeFor.call(copy as never, "new", action)
+  assert.deepEqual(copy.typeAhead.map(({ action, page }) => ({ action, page })), [{ kind: "key", key: "c" }, { kind: "key", key: "Enter" }, { kind: "key", key: "Shift+Enter" }, { kind: "key", key: "Shift+ArrowLeft" }, { kind: "text", text: "pasted words" }].map(action => ({ action, page: "new" })))
 })
