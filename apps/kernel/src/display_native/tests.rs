@@ -473,10 +473,17 @@ fn mp08_native_retina_sparse_damage_scales_physical_tiles_and_rejects_dense_moti
     assert_eq!(motion_height, 1600);
 }
 
-#[test]
-fn mp08_native_recovery_keys_fit_the_paced_link_before_any_rate_feedback() {
-    let (w, h) = (1920, 1080);
-    let mut source = vec![0u8; w * h * 4];
+/// The largest full picture an encoder may send (codec.c): 45,000 bytes, and with the shipped OpenH264 five frames of
+/// the rate plus a quarter for its estimate, where that is more. x264 (CI) keeps to 45,000 at every rate.
+fn largest_key(codec: &Codec, bitrate: usize) -> usize {
+    match unsafe { ffi::cx_codec_openh264(codec.0) } {
+        1 => (bitrate * 5 / 60 * 5 / 4 / 8).max(45_000),
+        _ => 45_000,
+    }
+}
+
+fn full_hd_noise() -> Vec<u8> {
+    let mut source = vec![0u8; 1920 * 1080 * 4];
     let mut noise = 17u32;
     for pixel in source.chunks_exact_mut(4) {
         noise ^= noise << 13;
@@ -484,8 +491,46 @@ fn mp08_native_recovery_keys_fit_the_paced_link_before_any_rate_feedback() {
         noise ^= noise << 5;
         pixel.copy_from_slice(&[noise as u8, (noise >> 8) as u8, (noise >> 16) as u8, 255]);
     }
+    source
+}
+
+#[test]
+fn row1707_a_weak_links_first_picture_stays_within_45_000_bytes() {
+    let source = full_hd_noise();
+    for (bitrate, opened) in [(2_000_000, 2_000_000), (2_000_000, 8_000_000)] {
+        // The second pair: opened before the link was known to be weak, slowed down before the first picture.
+        let codec = Codec(unsafe { ffi::cx_codec_open(1920, 1080, opened, 1, 0) });
+        assert!(!codec.0.is_null());
+        assert_eq!(unsafe { ffi::cx_codec_rate(codec.0, bitrate) }, 0);
+        assert_eq!(largest_key(&codec, bitrate as usize), 45_000);
+        let mut rows = [RowResult::default(); 8];
+        let made = unsafe {
+            ffi::cx_codec_encode(
+                codec.0,
+                source.as_ptr(),
+                255,
+                std::ptr::null(),
+                0,
+                rows.as_mut_ptr(),
+            )
+        };
+        // Refused (-2): the page's exact picture goes instead.
+        assert!(made == 1 || made == -2, "{made}");
+        assert!(
+            made != 1 || rows[0].key != 0 && rows[0].length <= 45_000,
+            "row 1707: first picture on a weak link: {}",
+            rows[0].length
+        );
+    }
+}
+
+#[test]
+fn mp08_native_recovery_keys_fit_the_paced_link_before_any_rate_feedback() {
+    let (w, h) = (1920, 1080);
+    let source = full_hd_noise();
     let codec = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 8000000, 1, 0) });
     assert!(!codec.0.is_null());
+    let largest = largest_key(&codec, 8_000_000);
     for cycle in 0..3 {
         let mut rows = [RowResult::default(); 8];
         assert_eq!(
@@ -509,9 +554,10 @@ fn mp08_native_recovery_keys_fit_the_paced_link_before_any_rate_feedback() {
             if reduced { (1280, 720) } else { (1920, 1088) },
             "MP-08/MP-10: only admitted motion geometry"
         );
-        // Twice the 50ms VBV budget leaves headers room without a 300ms key.
+        // x264: twice the 50ms VBV budget leaves headers room without a 300ms key. OpenH264 spends more on a page's first
+        // picture, which could not be read otherwise, and slows down with the link (row 1707).
         assert!(
-            rows[0].length <= 45000,
+            rows[0].length <= largest,
             "MP-08/MP-10: unpaced recovery key: {}",
             rows[0].length
         );
