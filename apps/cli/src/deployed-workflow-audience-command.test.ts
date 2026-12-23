@@ -239,7 +239,7 @@ test("deployed workflow audience command rejects unsafe or ambiguous credentials
 })
 
 test("deployment audience formatting exposes prefixes and policy state but no credential material", () => {
-  const formatted = formatDeploymentAudience(audience)
+  const formatted = formatDeploymentAudience({ audience })
   assert.match(formatted, /prefix chariox_app_prefix/)
   assert.match(formatted, /default_roles invoke/)
   assert.match(formatted, /jwt_issuer jwt-1 active/)
@@ -324,16 +324,21 @@ function jsonResponse(body: unknown, status = 200): Response {
   })
 }
 
-test("formatDeploymentAudience prints owner Claude account warnings without blocking access changes", () => {
-  const warningMessage =
-    "This deployed workflow uses your Claude account. People and callers with access to this deployment will run it on your Claude account."
-  const withWarning = formatDeploymentAudience({
-    ...audience,
-    warnings: [{ code: "owner_claude_account_shared", message: warningMessage }],
-  })
-  assert.match(
-    withWarning,
-    new RegExp(`warning owner_claude_account_shared: ${warningMessage.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
-  )
-  assert.doesNotMatch(formatDeploymentAudience(audience), /^warning /m)
+test("audience commands print the warnings Cloud sends beside the audience", async () => {
+  const originalFetch = globalThis.fetch
+  const message = "This deployed workflow uses your Claude account. People and callers with access to this deployment will run it on your Claude account."
+  let warnings: readonly { readonly code: string; readonly message: string }[] | undefined = [{ code: "owner_claude_account_shared", message }]
+  globalThis.fetch = async () => jsonResponse(warnings ? { audience, warnings } : { audience })
+  const run = (...argv: readonly string[]) => executeDeployedWorkflowCommand(profile, ["audience", ...argv])
+  try {
+    for (const output of [
+      await run("show", "project/one", "environment/one"),
+      await run("policy", "project/one", "environment/one", "public", "--roles", "invoke"),
+      await run("grant", "add", "project/one", "environment/one", "email", "person@example.test", "--roles", "invoke"),
+    ]) assert.ok(output.notice.split("\n").includes(`warning owner_claude_account_shared: ${message}`), output.notice)
+    warnings = undefined
+    assert.doesNotMatch((await run("show", "project/one", "environment/one")).notice, /^warning /m)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })

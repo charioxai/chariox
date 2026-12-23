@@ -622,13 +622,13 @@ export interface DeploymentAudiencePolicySummary {
   readonly apiKeys: readonly DeploymentAudienceApiKeySummary[]
   readonly jwtIssuers: readonly DeploymentAudienceJwtIssuerSummary[]
   readonly webhookKeys: readonly DeploymentAudienceWebhookKeySummary[]
-  readonly warnings?: readonly DeploymentAudienceWarning[]
   readonly createdAt: string
   readonly updatedAt: string
 }
 
 export interface DeploymentAudienceResult {
   readonly audience: DeploymentAudiencePolicySummary
+  readonly warnings?: readonly DeploymentAudienceWarning[]
 }
 
 export interface UpsertDeploymentAudienceGrantResult extends DeploymentAudienceResult {
