@@ -246,7 +246,7 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk: cur
     if (scrollRafRef.current) return
     scrollRafRef.current = { view, id: view.requestAnimationFrame(sync) }
   }
-  return <Overlay label="All windows" className="phone-switcher" layer="phone-switcher-layer" deferFocus="after-transition" prewarm={prewarm} onClose={dismiss}>
+  return <Overlay label="All windows" className="phone-switcher" layer="phone-switcher-layer" deferFocus="after-transition" prewarm={prewarm} leaving={leaving} onClose={dismiss}>
     <div className="phone-switcher-surface" ref={surface} onClick={onSurfaceClick}>
       <ActionControl action="app.open"><button type="button" className="phone-switch-desk" onClick={onDesk}><Icon name="desktop" />{name}</button></ActionControl>
       <div className="phone-cards" ref={track} onScroll={onTrackScroll}
