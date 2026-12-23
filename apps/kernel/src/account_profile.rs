@@ -10272,7 +10272,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_context_round_trips_only_claude_refresh_credentials() {
+    fn managed_context_refuses_claude_sign_in_files_on_export_and_import() {
         let (source_root, source) = fixture();
         let profile = source
             .create_managed("owner-a", "claude", "Work")
