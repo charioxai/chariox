@@ -328,7 +328,14 @@ impl KernelRuntimeState {
             && (meta_tools || provider_runs.len() == 1)
             && self.messages_service().sms_capable_cached()
         {
-            specs.extend(crate::transport::runtime_tools::messages_tool_specs());
+            let may_text = !self.agent_texts_are_off();
+            specs.extend(
+                crate::transport::runtime_tools::messages_tool_specs()
+                    .into_iter()
+                    .filter(|spec| {
+                        may_text || !crate::transport::runtime_tools::sends_a_text(&spec.name)
+                    }),
+            );
         }
         if meta_tools {
             specs.extend(

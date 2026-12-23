@@ -54,8 +54,8 @@ test("row 1163: reopening Settings > Apps renders remembered installations on th
 
   let watchCalls = 0
   const navigator = {
-    watchKernelResource: () => {
-      watchCalls++
+    watchKernelResource: (_kernel: KernelId, resource: { readonly name: string }) => {
+      if (resource.name === appInstallationsResource.name) watchCalls++
       return () => {}
     },
     // An older kernel: it refuses the App agent-permission list (row 1473) as unknown.

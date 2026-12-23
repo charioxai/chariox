@@ -9,7 +9,7 @@ import { useAppAgentRules } from "./data/use-app-agent-rules.js"
 import { Overlay } from "./overlay.js"
 import { useCompact } from "./use-compact.js"
 
-const switches: readonly { readonly value: AppAgentSwitch; readonly label: string }[] = [{ value: "allow", label: "Allow" }, { value: "ask", label: "Ask" }, { value: "off", label: "Off" }]
+export const agentSwitchOptions: readonly { readonly value: AppAgentSwitch; readonly label: string }[] = [{ value: "allow", label: "Allow" }, { value: "ask", label: "Ask" }, { value: "off", label: "Off" }]
 const facts: Readonly<Record<AppActionLabel, string>> = { private: "Private content", reaches_people: "Goes out to other people", spends: "Costs money", permanent: "Cannot be undone", security: "Accounts and access" }
 
 /** What the App's row in the list says about its switches. */
@@ -42,7 +42,7 @@ export const AppAgentRulesPopup = memo(function AppAgentRulesPopup({ navigator, 
         <div className="settings-kernels">
           {app.agentGroups.map(group => (
             <div key={group.id} data-agent-group={group.id}>
-              <ChoiceRow label={group.name} detail={(group.labels ?? []).map(label => facts[label]).join(" · ")} value={group.value} options={switches} disabled={false} change={value => { void setSwitch(group.id, value as AppAgentSwitch) }} />
+              <ChoiceRow label={group.name} detail={(group.labels ?? []).map(label => facts[label]).join(" · ")} value={group.value} options={agentSwitchOptions} disabled={false} change={value => { void setSwitch(group.id, value as AppAgentSwitch) }} />
               {exceptions.filter(exception => exception.group === group.id).map(exception => (
                 <div key={exception.exception_id} className="status-row settings-kernel settings-kernel-management-row settings-app-row" data-agent-exception={exception.exception_id}>
                   <span className="settings-app-identity">

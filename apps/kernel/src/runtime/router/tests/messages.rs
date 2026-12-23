@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::durable_state::app_agent_rules::AgentSwitch;
 use crate::local::test_support::LocalRouterTestHarness;
 use crate::local::{
     GetPersonInboxRequest, LocalDaemonRequest, LocalDaemonResponse, MessagesAgentRef,
@@ -8,6 +9,7 @@ use crate::local::{
     SmsRule, SmsSenderKind,
 };
 use crate::messages::sms_backend::MockSmsBackend;
+use crate::runtime::state::agent_texts::AGENT_TEXTS_ID;
 use crate::transport::runtime_tools::{
     MESSAGES_GET_RULES, MESSAGES_LIST_THREADS, MESSAGES_PROPOSE_REPLY, MESSAGES_READ_THREAD,
     MESSAGES_SEND, MESSAGES_SET_RULES,
@@ -66,7 +68,7 @@ fn check_sms_inbox(harness: LocalRouterTestHarness) {
     assert_eq!(status.unread_count, 0);
 
     // Receive an incoming SMS via the modem backend and feed it through handle_incoming_sms_event.
-    let item = backend.push_incoming("+15550000101", "Are you free at 6?", 1_700_000_010_000);
+    let item = backend.push_incoming("+12025550101", "Are you free at 6?", 1_700_000_010_000);
     let event = harness.block_on_test_task(async {
         let state = harness.runtime_state();
         let ev = state
@@ -185,8 +187,8 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
         (session, owner_agent, guest_agent)
     });
 
-    // Seed an incoming SMS from +15550000202.
-    let item = backend.push_incoming("+15550000202", "Can you make lunch?", 1_700_000_020_000);
+    // Seed an incoming SMS from +12025550202.
+    let item = backend.push_incoming("+12025550202", "Can you make lunch?", 1_700_000_020_000);
     let thread_id = harness.block_on_test_task(async {
         harness
             .runtime_state()
@@ -258,7 +260,7 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
                     MESSAGES_SET_RULES,
                     serde_json::json!({
                         "default_rule": { "mode": "ask_me", "instruction": "Say I am busy" },
-                        "contact_rules": [{ "peer": "+15550000202", "mode": "ask_me", "instruction": "Say yes" }],
+                        "contact_rules": [{ "peer": "+12025550202", "mode": "ask_me", "instruction": "Say yes" }],
                         "default_agent": { "session_id": session.id(), "agent_id": owner_agent.id() }
                     }),
                 )
@@ -290,7 +292,7 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
                 instruction: "Say I am busy".into(),
             },
             contact_rules: vec![SmsContactRule {
-                peer: "+15550000202".into(),
+                peer: "+12025550202".into(),
                 mode: SmsAutoReplyMode::AskMe,
                 instruction: "Say yes".into(),
             }],
@@ -409,7 +411,7 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
 fn messages_command_payload_redacts_body_and_phone_number() {
     let request = LocalDaemonRequest::Messages(MessagesRequest {
         command: MessagesCommand::Send {
-            to: "+15550000999".into(),
+            to: "+12025550999".into(),
             body: "Secret verification 482910".into(),
         },
     });
@@ -560,7 +562,7 @@ fn messages_resource_feed_notifies_on_inbound_and_mark_read_without_polling() {
     let initial = signal.sequence();
 
     // Incoming SMS bumps the messages change signal.
-    let item = backend.push_incoming("+15550000303", "Ping over feed", 1_700_000_030_000);
+    let item = backend.push_incoming("+12025550303", "Ping over feed", 1_700_000_030_000);
     let thread_id = harness.block_on_test_task(async {
         let state = harness.runtime_state();
         let ev = state
@@ -638,7 +640,7 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
         &run,
         owner,
         MessagesCommand::Send {
-            to: "+15550000101".into(),
+            to: "+12025550101".into(),
             body: "On my way".into(),
         },
     )
@@ -654,7 +656,7 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
             rules: MessagesRules {
                 default_rule: SmsRule::default(),
                 contact_rules: vec![SmsContactRule {
-                    peer: "+15550000101".into(),
+                    peer: "+12025550101".into(),
                     mode: SmsAutoReplyMode::AutoReply,
                     instruction: String::new(),
                 }],
@@ -671,7 +673,7 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
         &run,
         owner,
         MessagesCommand::Send {
-            to: "+15550000101".into(),
+            to: "+12025550101".into(),
             body: "On my way".into(),
         },
     )
@@ -910,6 +912,32 @@ impl SendPreviewRig {
         self.settled_event(card_id).payload
     }
 
+    /// The person's own switch, from their Settings.
+    fn set_agent_texts(&self, value: AgentSwitch) {
+        let answer = self
+            .harness
+            .dispatch_as_user(&self.owner, agent_texts_change(value))
+            .expect("the person sets the switch");
+        assert_eq!(switch_in(&answer), Ok(value));
+    }
+
+    fn agent_texts(&self) -> AgentSwitch {
+        let list = LocalDaemonRequest::ListAppAgentRules(crate::local::AppWorkerRequest {
+            installation_id: AGENT_TEXTS_ID.into(),
+        });
+        let answer = self.harness.dispatch_as_user(&self.owner, list).unwrap();
+        switch_in(&answer).expect("the switch is listed")
+    }
+
+    fn text(&self, to: &str) -> Result<serde_json::Value, String> {
+        self.tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": to, "body": "Hello" }),
+        )
+        .map(|result| result.payload)
+        .map_err(|error| error.to_string())
+    }
+
     fn launch_agent(&self, agent_id: &str) -> (String, String) {
         self.harness
             .launch_workflow_test_provider(&self.session, agent_id);
@@ -942,6 +970,373 @@ impl SendPreviewRig {
     }
 }
 
+fn agent_texts_change(value: AgentSwitch) -> LocalDaemonRequest {
+    LocalDaemonRequest::SetAppAgentRule(crate::local::SetAppAgentRuleRequest {
+        installation_id: AGENT_TEXTS_ID.into(),
+        change: crate::local::AppAgentRuleChange::Switch {
+            group: "send".into(),
+            value,
+        },
+    })
+}
+
+fn switch_in(
+    answer: &LocalDaemonResponse,
+) -> Result<AgentSwitch, crate::local::AppRequestErrorCode> {
+    match answer {
+        LocalDaemonResponse::AppAgentRules { groups, .. } => Ok(groups[0].value),
+        LocalDaemonResponse::AppRequestFailed { code } => Err(code.clone()),
+        other => panic!("not an answer about the switch: {other:?}"),
+    }
+}
+
+#[test]
+fn row_1628_the_persons_switch_decides_what_an_agents_text_does() {
+    let rig = SendPreviewRig::new_local();
+    let (_, token) = rig.launch_agent(&rig.agent);
+    let state = rig.harness.runtime_state();
+    let offered = || {
+        state
+            .runtime_tool_specs_for_auth_token(&token)
+            .into_iter()
+            .map(|spec| spec.name)
+            .filter(|name| [MESSAGES_SEND, MESSAGES_PROPOSE_REPLY].contains(&name.as_str()))
+            .count()
+    };
+    let sent = || rig.backend.sent_messages().len();
+    // Every wall is looked at, also after one that gave way.
+    let mut gave_way: Vec<&str> = Vec::new();
+    let asked = |to: &str| {
+        let before = sent();
+        rig.text(to).unwrap()["kind"] == "approval_requested" && sent() == before
+    };
+
+    // Nobody set anything: the person is asked.
+    assert_eq!(rig.agent_texts(), AgentSwitch::Ask);
+    assert_eq!(offered(), 2);
+    assert_eq!(
+        rig.text("+12025550601").unwrap()["kind"],
+        "approval_requested"
+    );
+    assert_eq!(sent(), 0);
+
+    rig.set_agent_texts(AgentSwitch::Allow);
+    assert_eq!(rig.text("+12025550601").unwrap()["kind"], "sent");
+    assert_eq!(sent(), 1);
+    if !asked("+18765550100") {
+        gave_way.push("a number that costs extra keeps the person's card under Allow");
+    }
+    rig.harness
+        .block_on_test_task(async {
+            state
+                .device_services()
+                .handle(crate::local::DeviceCommand::Lock(
+                    crate::local::LockCommand::Lock,
+                ))
+                .await
+        })
+        .expect("the phone locks");
+    if !asked("+12025550601") {
+        gave_way.push("a locked phone asks under Allow");
+    }
+
+    rig.set_agent_texts(AgentSwitch::Off);
+    let before = sent();
+    if offered() != 0 {
+        gave_way.push("Off: the agent is not offered to send");
+    }
+    let says_who = |answer: Result<serde_json::Value, String>| {
+        answer.is_err_and(|refused| refused.contains("Turned off by the person: Send texts"))
+    };
+    if !says_who(rig.text("+12025550601")) {
+        gave_way.push("Off: a text is refused with who turned it off");
+    }
+    let thread_id = state
+        .messages_service()
+        .list_threads(&rig.owner, None, None)
+        .unwrap()
+        .0[0]
+        .thread_id
+        .clone();
+    let reply = rig
+        .tool(
+            MESSAGES_PROPOSE_REPLY,
+            serde_json::json!({ "thread_id": thread_id, "body": "Hello" }),
+        )
+        .map(|result| result.payload)
+        .map_err(|error| error.to_string());
+    if !says_who(reply) {
+        gave_way.push("Off: a proposed reply is refused with who turned it off");
+    }
+    assert_eq!(gave_way, Vec::<&str>::new());
+    assert_eq!(sent(), before);
+
+    // The person's own texts never depend on it.
+    let own = messages(
+        &rig.harness,
+        &rig.owner,
+        MessagesCommand::Send {
+            to: "+12025550601".into(),
+            body: "From me".into(),
+        },
+    );
+    assert!(matches!(own, MessagesResult::Sent { .. }));
+}
+
+/// Every way an agent can send a change of the switch, none of which may loosen it.
+#[test]
+fn row_1628_no_agent_loosens_the_switch_whichever_way_it_asks() {
+    use crate::local::{AppRequestErrorCode, KernelConnectionClass};
+    use crate::runtime::command::KernelCaller;
+    use crate::transport::relay_client::forwarded_answer;
+
+    let rig = SendPreviewRig::new_local();
+    let sub_agent = rig.harness.with_app_mut(|app| {
+        crate::app::KernelSessionService::new(app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&rig.session, "dev-stub")
+                    .with_owner_user_id(&rig.owner)
+                    .with_alias("helper"),
+            )
+            .unwrap()
+            .id()
+            .to_string()
+    });
+    let (run, token) = rig.launch_agent(&rig.agent);
+    let (sub_run, sub_token) = rig.launch_agent(&sub_agent);
+    let grant = rig
+        .harness
+        .runtime_state()
+        .insert_access_grant_for_test(&rig.session);
+
+    let caller = |class, id: String, agent: Option<&str>| {
+        let mut caller = KernelCaller::default().with_connection_class(class);
+        caller.caller_id = id;
+        caller.user_id = Some(rig.owner.clone());
+        caller.metaagent_id = agent.map(str::to_owned);
+        caller
+    };
+    use KernelConnectionClass::{ExternalAgent, KernelAgent, Terminal};
+    let here = [
+        (
+            "its request",
+            caller(KernelAgent, format!("reach:{run}"), None),
+        ),
+        (
+            "its shell",
+            caller(KernelAgent, format!("agent-cli:{run}"), Some(&rig.agent)),
+        ),
+        (
+            "a sub-agent",
+            caller(KernelAgent, format!("reach:{sub_run}"), None),
+        ),
+        (
+            "an Assistant",
+            caller(Terminal, "assistant".into(), Some(&rig.agent)),
+        ),
+        (
+            "an outside agent",
+            caller(ExternalAgent, grant.clone(), None),
+        ),
+    ];
+
+    // Every way is tried, also after one that got through.
+    let mut got_through: Vec<String> = Vec::new();
+    let mut check = |who: &str, from, looser, refused: bool| {
+        if !refused || rig.agent_texts() != from {
+            got_through.push(format!("{who}: {from:?} to {looser:?}"));
+            rig.set_agent_texts(from);
+        }
+    };
+    for from in [AgentSwitch::Ask, AgentSwitch::Off] {
+        rig.set_agent_texts(from);
+        for looser in [AgentSwitch::Allow, AgentSwitch::Ask] {
+            if looser >= from {
+                continue;
+            }
+            for (who, caller) in &here {
+                let answer = rig
+                    .harness
+                    .dispatch_with_caller(agent_texts_change(looser), caller.clone());
+                let refused = answer.map_or(true, |answer| {
+                    switch_in(&answer) == Err(AppRequestErrorCode::PersonOnly)
+                });
+                check(who, from, looser, refused);
+            }
+            for (who, token) in [
+                ("a typed command", &token),
+                ("a sub-agent's typed command", &sub_token),
+            ] {
+                let word = if looser == AgentSwitch::Ask {
+                    "ask"
+                } else {
+                    "allow"
+                };
+                let typed =
+                    rig.room_command(token, &format!("app agents {word} {AGENT_TEXTS_ID} send"));
+                check(who, from, looser, !typed.ok);
+            }
+            for (index, forwarded_as) in ["reach:remote-run", "sudo:remote-window", "outside-grant"]
+                .into_iter()
+                .enumerate()
+            {
+                let router = rig.harness.router_for_test();
+                let command = format!("loosen-{from:?}-{looser:?}-{index}");
+                let owner = rig.owner.clone();
+                let answer = rig.harness.block_on_test_task(async move {
+                    forwarded_answer(
+                        &router,
+                        &owner,
+                        forwarded_as,
+                        &command,
+                        agent_texts_change(looser),
+                    )
+                    .await
+                });
+                let refused = answer.map_or(true, |answer| {
+                    answer["AppRequestFailed"]["code"] == "person_only"
+                });
+                let who = format!("another machine as {forwarded_as}");
+                check(&who, from, looser, refused);
+            }
+        }
+    }
+
+    assert_eq!(got_through, Vec::<String>::new());
+
+    // An agent may make it stricter.
+    rig.set_agent_texts(AgentSwitch::Ask);
+    let answer = rig
+        .harness
+        .dispatch_with_caller(agent_texts_change(AgentSwitch::Off), here[0].1.clone())
+        .unwrap();
+    assert_eq!(switch_in(&answer), Ok(AgentSwitch::Off));
+}
+
+/// The text itself, not the switch: an outside agent and one on another machine are asked about too.
+#[test]
+fn row_1628_an_outside_agents_text_waits_for_the_person_unless_they_let_agents_text() {
+    use crate::local::KernelConnectionClass;
+    use crate::runtime::command::KernelCaller;
+    use crate::transport::relay_client::forwarded_answer;
+
+    let rig = SendPreviewRig::new_local();
+    let grant = rig
+        .harness
+        .runtime_state()
+        .insert_access_grant_for_test(&rig.session);
+    let send = || {
+        LocalDaemonRequest::Messages(MessagesRequest {
+            command: MessagesCommand::Send {
+                to: "+12025550602".into(),
+                body: "Hello".into(),
+            },
+        })
+    };
+    let here = || {
+        let mut caller =
+            KernelCaller::default().with_connection_class(KernelConnectionClass::ExternalAgent);
+        caller.caller_id = grant.clone();
+        caller.user_id = Some(rig.owner.clone());
+        rig.harness
+            .dispatch_with_caller(send(), caller)
+            .map(|answer| serde_json::to_value(answer).unwrap())
+            .map_err(|error| error.to_string())
+    };
+    let elsewhere = |command: &'static str| {
+        let (router, owner) = (rig.harness.router_for_test(), rig.owner.clone());
+        rig.harness.block_on_test_task(async move {
+            forwarded_answer(&router, &owner, "outside-grant", command, send()).await
+        })
+    };
+    for (switch, wanted) in [
+        (AgentSwitch::Ask, "approval_requested"),
+        (AgentSwitch::Allow, "sent"),
+    ] {
+        rig.set_agent_texts(switch);
+        let command = if wanted == "sent" {
+            "text-allow"
+        } else {
+            "text-ask"
+        };
+        for answer in [here().unwrap(), elsewhere(command).unwrap()] {
+            assert_eq!(answer["Messages"]["result"]["kind"], wanted, "{answer}");
+        }
+    }
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+    rig.set_agent_texts(AgentSwitch::Off);
+    assert!(here().unwrap_err().contains("Turned off by the person"));
+    assert_eq!(elsewhere("text-off").unwrap_err(), "TURNED_OFF");
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+}
+
+/// An outside agent has no Room of its own. The person's agent for texts may stand in a Room that
+/// was closed since: the card then appears in an open one.
+#[test]
+fn row_1628_an_outside_agents_card_needs_no_closed_room() {
+    let rig = SendPreviewRig::new_local();
+    let grant = rig
+        .harness
+        .runtime_state()
+        .insert_access_grant_for_test(&rig.session);
+    let request = rig
+        .harness
+        .fixture_session_request("messages-closed-room")
+        .with_owner_user_id(&rig.owner);
+    let (closed, agent) = rig.harness.with_app_mut(|app| {
+        crate::app::KernelSessionService::new(app)
+            .create_session(request)
+            .unwrap()
+    });
+    let state = rig.harness.runtime_state();
+    let mut rules = state.messages_service().get_rules(&rig.owner).unwrap();
+    rules.default_agent = Some(MessagesAgentRef {
+        session_id: closed.id().to_string(),
+        agent_id: agent.id().to_string(),
+    });
+    state
+        .messages_service()
+        .set_rules(&rig.owner, rules)
+        .unwrap();
+    let send = || {
+        let mut caller = crate::runtime::command::KernelCaller::default()
+            .with_connection_class(crate::local::KernelConnectionClass::ExternalAgent);
+        caller.caller_id = grant.clone();
+        caller.user_id = Some(rig.owner.clone());
+        let answer = rig
+            .harness
+            .dispatch_with_caller(
+                LocalDaemonRequest::Messages(MessagesRequest {
+                    command: MessagesCommand::Send {
+                        to: "+12025550603".into(),
+                        body: "Hello".into(),
+                    },
+                }),
+                caller,
+            )
+            .unwrap();
+        serde_json::to_value(answer).unwrap()["Messages"]["result"].clone()
+    };
+    let room_of = |answer: &serde_json::Value| {
+        assert_eq!(answer["kind"], "approval_requested", "{answer}");
+        let card = answer["card_id"].as_str().unwrap();
+        state
+            .list_session_health_snapshots()
+            .into_iter()
+            .find(|room| {
+                room.active_interactions()
+                    .iter()
+                    .any(|open| open.id() == card)
+            })
+            .map(|room| room.id().to_string())
+    };
+    assert_eq!(room_of(&send()).as_deref(), Some(closed.id()));
+    rig.harness
+        .block_on_test_task(async { state.end_session(closed.id()).await })
+        .unwrap();
+    assert_eq!(room_of(&send()).as_deref(), Some(rig.session.as_str()));
+}
+
 #[test]
 fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send() {
     let rig = SendPreviewRig::new();
@@ -950,7 +1345,7 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
     let waiting = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000303", "body": "Hi, this is Alice's agent." }),
+            serde_json::json!({ "to": "+12025550303", "body": "Hi, this is Alice's agent." }),
         )
         .expect("the send is held for the person");
     assert_eq!(waiting.payload["kind"], "approval_requested");
@@ -969,7 +1364,7 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
     let card = rig.card(&card_id);
     assert!(
         card.title()
-            .is_some_and(|title| title.contains("+15550000303")),
+            .is_some_and(|title| title.contains("+12025550303")),
         "{:?}",
         card.title()
     );
@@ -999,14 +1394,14 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
     let waiting = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000303", "body": "Second thoughts" }),
+            serde_json::json!({ "to": "+12025550303", "body": "Second thoughts" }),
         )
         .expect("the reply is held for the person too");
     let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
     assert!(rig
         .card(&card_id)
         .title()
-        .is_some_and(|title| title.contains("+15550000303")));
+        .is_some_and(|title| title.contains("+12025550303")));
     rig.answer(&card_id, "cancel");
     let told = rig.settled(&card_id);
     assert_eq!(told["status"], "cancelled", "{told}");
@@ -1026,7 +1421,7 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
             rules: MessagesRules {
                 default_rule: SmsRule::default(),
                 contact_rules: vec![SmsContactRule {
-                    peer: "+15550000404".into(),
+                    peer: "+12025550404".into(),
                     mode: SmsAutoReplyMode::AutoReply,
                     instruction: String::new(),
                 }],
@@ -1040,7 +1435,7 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
     let sent = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000404", "body": "Standing send" }),
+            serde_json::json!({ "to": "+12025550404", "body": "Standing send" }),
         )
         .expect("standing send goes out");
     assert_eq!(sent.payload["kind"], "sent");
@@ -1051,7 +1446,7 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
         &rig.harness,
         "alice",
         MessagesCommand::Send {
-            to: "+15550000505".into(),
+            to: "+12025550505".into(),
             body: "From me".into(),
         },
     ) else {
@@ -1069,14 +1464,14 @@ fn messages_agent_cannot_grant_itself_standing_send() {
             MESSAGES_SET_RULES,
             serde_json::json!({
                 "default_rule": { "mode": "off" },
-                "contact_rules": [{ "peer": "+15550000606", "mode": "auto_reply" }],
+                "contact_rules": [{ "peer": "+12025550606", "mode": "auto_reply" }],
                 "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
             }),
         )
         .expect_err("only the person grants standing send");
     let text = refused.to_string();
     assert!(
-        text.contains("set auto_reply for +15550000606 in Messages rules"),
+        text.contains("set auto_reply for +12025550606 in Messages rules"),
         "{text}"
     );
 
@@ -1084,7 +1479,7 @@ fn messages_agent_cannot_grant_itself_standing_send() {
     let waiting = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000606", "body": "Hello" }),
+            serde_json::json!({ "to": "+12025550606", "body": "Hello" }),
         )
         .expect("held for the person");
     assert_eq!(waiting.payload["kind"], "approval_requested");
@@ -1138,7 +1533,7 @@ fn messages_sms_send_preview_card_is_person_only_across_all_agent_paths() {
     let waiting = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000701", "body": "Only the person may send this." }),
+            serde_json::json!({ "to": "+12025550701", "body": "Only the person may send this." }),
         )
         .expect("held on send-preview card");
     assert_eq!(waiting.payload["kind"], "approval_requested");
@@ -1241,20 +1636,21 @@ fn messages_sms_send_preview_card_is_person_only_across_all_agent_paths() {
     );
 }
 
-/// Row 1336: the person's approved access grant is their OK to text, so the external agent's SMS
-/// goes out with no Send card, recorded as an agent's. It ends with the grant.
+/// Row 1336: an external agent with the person's approved access grant texts under their switch as
+/// every agent does (row 1628), recorded as an agent's. It ends with the grant.
 #[test]
-fn an_approved_external_agent_texts_without_a_send_card_until_its_grant_ends() {
+fn an_approved_external_agent_texts_under_the_persons_switch_until_its_grant_ends() {
     use crate::local::KernelConnectionClass;
     use crate::runtime::command::KernelCaller;
 
     let rig = SendPreviewRig::new_local();
+    rig.set_agent_texts(AgentSwitch::Allow);
     let state = rig.harness.runtime_state();
     let grant = state.insert_access_grant_for_test(&rig.session);
     let send = |body: &str| {
         LocalDaemonRequest::Messages(MessagesRequest {
             command: MessagesCommand::Send {
-                to: "+15550000336".into(),
+                to: "+12025550336".into(),
                 body: body.into(),
             },
         })
@@ -1327,7 +1723,7 @@ fn an_approved_external_agent_texts_without_a_send_card_until_its_grant_ends() {
 fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
     let rig = SendPreviewRig::new();
     // Create existing threads with two opted-out numbers and one non-opted-out number.
-    for number in ["+15550000707", "+15550000708", "+15550000710"] {
+    for number in ["+12025550707", "+12025550708", "+12025550710"] {
         let _ = messages(
             &rig.harness,
             "alice",
@@ -1351,12 +1747,12 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
                 },
                 contact_rules: vec![
                     SmsContactRule {
-                        peer: "+15550000707".into(),
+                        peer: "+12025550707".into(),
                         mode: SmsAutoReplyMode::Off,
                         instruction: String::new(),
                     },
                     SmsContactRule {
-                        peer: "+15550000708".into(),
+                        peer: "+12025550708".into(),
                         mode: SmsAutoReplyMode::AskMe,
                         instruction: String::new(),
                     },
@@ -1375,12 +1771,12 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
             MESSAGES_SET_RULES,
             serde_json::json!({
                 "default_rule": { "mode": "auto_reply" },
-                "contact_rules": [{ "peer": "+15550000708", "mode": "ask_me" }],
+                "contact_rules": [{ "peer": "+12025550708", "mode": "ask_me" }],
                 "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
             }),
         )
         .expect_err("deleting Off opt-out under AutoReply default must be refused");
-    assert!(drop_off.to_string().contains("+15550000707"), "{drop_off}");
+    assert!(drop_off.to_string().contains("+12025550707"), "{drop_off}");
 
     // Agent cannot omit the AskMe opt-out while keeping default_rule = AutoReply.
     let drop_ask = rig
@@ -1388,18 +1784,18 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
             MESSAGES_SET_RULES,
             serde_json::json!({
                 "default_rule": { "mode": "auto_reply" },
-                "contact_rules": [{ "peer": "+15550000707", "mode": "off" }],
+                "contact_rules": [{ "peer": "+12025550707", "mode": "off" }],
                 "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
             }),
         )
         .expect_err("deleting AskMe opt-out under AutoReply default must be refused");
-    assert!(drop_ask.to_string().contains("+15550000708"), "{drop_ask}");
+    assert!(drop_ask.to_string().contains("+12025550708"), "{drop_ask}");
 
     // Opted-out contact still waits for confirmation; non-opted-out existing thread sends; new number waits.
     let held_opt_out = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000707", "body": "Still opted out" }),
+            serde_json::json!({ "to": "+12025550707", "body": "Still opted out" }),
         )
         .expect("opted-out contact waits");
     assert_eq!(held_opt_out.payload["kind"], "approval_requested");
@@ -1407,7 +1803,7 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
     let held_new = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000709", "body": "Brand new number" }),
+            serde_json::json!({ "to": "+12025550709", "body": "Brand new number" }),
         )
         .expect("new number waits even under AutoReply default");
     assert_eq!(held_new.payload["kind"], "approval_requested");
@@ -1415,7 +1811,7 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
     let sent_existing = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000710", "body": "Existing thread under default" }),
+            serde_json::json!({ "to": "+12025550710", "body": "Existing thread under default" }),
         )
         .expect("existing non-opted-out thread sends");
     assert_eq!(sent_existing.payload["kind"], "sent");
@@ -1428,8 +1824,8 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
             serde_json::json!({
                 "default_rule": { "mode": "auto_reply" },
                 "contact_rules": [
-                    { "peer": "+15550000707", "mode": "off", "instruction": "Never auto-reply" },
-                    { "peer": "+15550000708", "mode": "ask_me", "instruction": "Always confirm" }
+                    { "peer": "+12025550707", "mode": "off", "instruction": "Never auto-reply" },
+                    { "peer": "+12025550708", "mode": "ask_me", "instruction": "Always confirm" }
                 ],
                 "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
             }),
@@ -1490,7 +1886,7 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
         let waiting = rig
             .tool(
                 MESSAGES_SEND,
-                serde_json::json!({ "to": "+15550000801", "body": "Immediate wake on send" }),
+                serde_json::json!({ "to": "+12025550801", "body": "Immediate wake on send" }),
             )
             .expect("held");
         let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
@@ -1510,7 +1906,7 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
         let waiting = rig
             .tool(
                 MESSAGES_SEND,
-                serde_json::json!({ "to": "+15550000802", "body": "Immediate wake on cancel" }),
+                serde_json::json!({ "to": "+12025550802", "body": "Immediate wake on cancel" }),
             )
             .expect("held");
         let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
@@ -1531,7 +1927,7 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
         let waiting = rig
             .tool(
                 MESSAGES_SEND,
-                serde_json::json!({ "to": "+15550000803", "body": "Immediate wake on fail" }),
+                serde_json::json!({ "to": "+12025550803", "body": "Immediate wake on fail" }),
             )
             .expect("held");
         let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
@@ -1552,7 +1948,7 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
             &rig.harness,
             &rig.owner,
             MessagesCommand::Send {
-                to: "+15550000804".into(),
+                to: "+12025550804".into(),
                 body: "Seed thread".into(),
             },
         ) else {

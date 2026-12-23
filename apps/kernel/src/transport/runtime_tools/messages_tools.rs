@@ -12,6 +12,11 @@ pub fn is_messages_tool(name: &str) -> bool {
     name.starts_with("chariox.messages.")
 }
 
+/// The tools that are gone while the person has agents' texts turned off.
+pub fn sends_a_text(name: &str) -> bool {
+    matches!(name, MESSAGES_SEND | MESSAGES_PROPOSE_REPLY)
+}
+
 pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
     vec![
         RuntimeToolSpec {
@@ -42,7 +47,7 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: MESSAGES_SEND.into(),
-            description: "Text an E.164 phone number or an existing thread_id. The person sees the recipient and exact text on a Send/Cancel card and nothing goes out before Send, unless /sudo or an auto_reply rule covers it (then it sends at once). Returns approval_requested with the card_id while it waits; your inbox gets sms_send_answered when they answer.".into(),
+            description: "Text an E.164 phone number or an existing thread_id. The person sees the recipient and exact text on a Send/Cancel card and nothing goes out before Send, unless the person lets agents text, or /sudo or an auto_reply rule covers it (then it sends at once). Returns approval_requested with the card_id while it waits; your inbox gets sms_send_answered when they answer.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["to", "body"],

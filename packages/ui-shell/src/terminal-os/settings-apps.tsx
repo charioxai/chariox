@@ -7,6 +7,7 @@ import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { appDisplayName, isSystemAppId, kernelSupportsBrowserH264, kernelSupportsBrowserRestart, kernelSupportsBrowserSignedInSites, type AppInstallationRecord, type KernelBrowserH264, type KernelId, type Navigator, type OutlineKernel, type RoomApp } from "@chariox/terminal-domain"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
+import { AgentTextsSetting } from "./agent-texts-setting.js"
 import { AppAgentRulesPopup, agentGroupsSummary } from "./app-agent-rules-popup.js"
 import { useAppAgentPermissions } from "./data/use-app-agent-permissions.js"
 import { useResource } from "./data/use-resource.js"
@@ -239,6 +240,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
           })}
         {navigator ? selectedKernels.filter(kernelSupportsBrowserH264).map(kernel => <BrowserVideoSetting key={`video:${kernel.id}`} kernel={kernel} service={navigator.browserH264} />) : null}
       </div>
+      {navigator ? selectedKernels.map(kernel => <AgentTextsSetting key={`texts:${kernel.id}`} navigator={navigator} kernelId={kernel.id} />) : null}
     </div>
   )
 })

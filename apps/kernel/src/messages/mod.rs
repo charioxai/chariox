@@ -2,6 +2,7 @@
 //! `DurableKernelStateStore`, ModemManager D-Bus backend with post-commit SIM cleanup,
 //! and incoming-text rules (`off` / `ask_me` / `auto_reply`).
 pub mod normalize;
+pub(crate) mod paid;
 pub mod sms_backend;
 
 #[cfg(test)]
@@ -523,19 +524,37 @@ impl MessagesService {
     /// Standing send: the person let agents text this contact without confirming each text. A
     /// contact rule decides for its peer; the default `auto_reply` covers replies in threads that
     /// exist, never a first text to a new number.
-    pub fn has_standing_send(
+    pub fn standing_send(
         &self,
         owner_user_id: &str,
         target: &OutboundTarget,
-    ) -> Result<bool, DaemonError> {
+    ) -> Result<StandingSend, DaemonError> {
         let rules = self.store.sms_rules(owner_user_id)?;
-        let mode = match rules.contact_rules.iter().find(|r| r.peer == target.peer) {
-            Some(contact) => contact.mode,
-            None if target.existing_thread => rules.default_rule.mode,
-            None => SmsAutoReplyMode::Off,
+        let auto_reply = |mode, standing| match mode {
+            SmsAutoReplyMode::AutoReply => standing,
+            _ => StandingSend::No,
         };
-        Ok(mode == SmsAutoReplyMode::AutoReply)
+        Ok(
+            match rules.contact_rules.iter().find(|r| r.peer == target.peer) {
+                Some(contact) => auto_reply(contact.mode, StandingSend::ThisContact),
+                None if target.existing_thread => {
+                    auto_reply(rules.default_rule.mode, StandingSend::Everyone)
+                }
+                None => StandingSend::No,
+            },
+        )
     }
+}
+
+/// Whose texts the person lets agents answer without confirming each one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StandingSend {
+    #[default]
+    No,
+    /// Everyone who wrote, by the default rule: the person did not choose this number.
+    Everyone,
+    /// A rule for this contact.
+    ThisContact,
 }
 
 #[derive(Clone, PartialEq, Eq)]

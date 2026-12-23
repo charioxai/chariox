@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url"
 import { projectEnvironmentResource } from "../environment/remembered-environment.js"
 import { appDevModeResource, appInstallationsResource } from "./app-dev-mode-resource.js"
 import { appAgentPermissionsResource } from "./app-agent-permissions-resource.js"
-import { appAgentExceptionsResource } from "./app-agent-rules-resource.js"
+import { agentTextsSwitchResource, appAgentExceptionsResource } from "./app-agent-rules-resource.js"
 import { appFolderGrantsResource } from "./app-folder-grants-resource.js"
 import { filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource } from "./files-resources.js"
 import { resources as eagerResources } from "./resources.js"
@@ -19,7 +19,7 @@ import { archivedRoomsResource } from "../room/archived-rooms.js"
 
 await decodeWindowResources()
 
-const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, appAgentPermissionsResource, appAgentExceptionsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, projectEnvironmentResource, archivedRoomsResource]
+const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, appAgentPermissionsResource, agentTextsSwitchResource, appAgentExceptionsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, projectEnvironmentResource, archivedRoomsResource]
 
 const secret = "SECRET-VALUE-that-must-never-be-stored"
 const snapshot = { schema_version: 14, inventory_version: "i", structural_version: "s", activity_revision: "r", sessions: [{ id: "room-1", title: "Room", api_token: secret, agents: [{ id: "a", private_key: secret }] }], projects: [{ id: "p", name: "Main", relay_token: secret }], access_token: secret }
@@ -58,6 +58,7 @@ const fixtures: Readonly<Record<string, unknown>> = {
   "agents.assistant_tool_loading": "on_demand",
   "agents.room_agent_tool_loading": "upfront",
   "browser.video_codec": false,
+  "messages.agent_texts": "ask", // one word: a secret has no place to stand
   "notification.sources": { watchers: [{ watcher_id: "w1", source_id: "watcher_w1", manifest: { name: "Price", sentence: "Tells you when it drops.", api_key: secret }, health: { state: "ok" }, token: secret }], subscriptions: [{ subscription_id: "s1", source_id: "watcher_w1", target_kind: "agent", authorization: secret }] },
   "kernel_access.grants": [{ grantId: "access-1", holderPid: 42, holderExecutable: "/opt/agy", holderHarness: "antigravity", term: "until_holder_exits", expiresAtMs: null, covered: [{ pid: 99, start: 123, executable: "/usr/bin/dash", token: secret }], api_key: secret }],
   "vault.status": { status: { path: secret, unlocked: true, expires_at_ms: Date.now() + 60_000, passphrase: secret }, unlock: { durations: [{ kind: "once" }], default: { kind: "once" } } },

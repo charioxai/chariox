@@ -1,6 +1,7 @@
 //! Runtime wiring for cellular SMS Messages (row 1039): request handling, memory-only contact
 //! name enrichment via `Device.Contacts` (o#2105), `PersonInbox` notification sync, and the
 //! `sms_reply_approval` send-preview card every agent text waits on (row 1336).
+use super::agent_texts::{SaidBefore, Text};
 use super::*;
 use crate::local::{
     ContactsCommand, DeviceCommand, DeviceResult, MessagesCommand, MessagesResult, SmsSenderKind,
@@ -128,8 +129,8 @@ impl KernelRuntimeState {
         self.messages_agent_request(&session, &agent, command).await
     }
 
-    /// Messages under authority the person already gave: a /sudo window acts as its agent, an
-    /// approved external agent as itself. Neither needs a Send card (row 1336).
+    /// Messages under a grant: a /sudo window acts as its agent, an approved external agent as
+    /// itself. The grant lets it ask to text; the person's switch says whether it may (row 1628).
     async fn messages_for_grant(
         &self,
         user: &str,
@@ -157,7 +158,9 @@ impl KernelRuntimeState {
             return Err(not_granted);
         }
         let MessagesCommand::Send { to, body } = &command else {
-            return self.messages_for_approved_agent(user, command).await;
+            return self
+                .messages_for_approved_agent(user, grant_id, command)
+                .await;
         };
         let send =
             self.messages_service()
@@ -166,17 +169,22 @@ impl KernelRuntimeState {
         if let Some(result) = sent.as_ref() {
             return Ok(result.clone());
         }
-        let result = self.messages_for_approved_agent(user, command).await?;
+        let result = self
+            .messages_for_approved_agent(user, grant_id, command)
+            .await?;
         *sent = Some(result.clone());
         Ok(result)
     }
 
     /// An agent the person approved, here or on the kernel that forwarded its request, which has
     /// already been admitted (`authorize_external_request`, `authorize_on_behalf_of_request`).
-    /// Its texts are recorded as an agent's, never as the person's.
+    /// Its texts are recorded as an agent's, never as the person's, and go through the person's
+    /// switch like every agent's. `grant_id` says how it was admitted: under a live /sudo window
+    /// of its own kernel, or as the owner's agent there without one.
     pub(crate) async fn messages_for_approved_agent(
         &self,
         user: &str,
+        grant_id: &str,
         command: MessagesCommand,
     ) -> Result<MessagesResult, DaemonError> {
         // The phone and its texts are the kernel owner's.
@@ -186,6 +194,22 @@ impl KernelRuntimeState {
                 "Only the phone owner's agents can access cellular SMS messages.",
                 false,
             ));
+        }
+        if let MessagesCommand::Send { to, body } = &command {
+            let target = self.messages_service().outbound_target(user, to)?;
+            let said = SaidBefore {
+                sudo: grant_id.starts_with("sudo:"),
+                standing: self.messages_service().standing_send(user, &target)?,
+                ..Default::default()
+            };
+            if self.agent_text(&target, said)? == Text::Ask {
+                if grant_id.starts_with(super::reach::REACH_PREFIX) {
+                    return Err(crate::runtime::kernel_access::Refusal::TextNeedsApproval.error());
+                }
+                return self
+                    .request_sms_send_preview(user, target, body, None, None)
+                    .await;
+            }
         }
         self.messages_request(user, command, SmsSenderKind::Agent, None, None)
             .await
@@ -231,26 +255,30 @@ impl KernelRuntimeState {
         let session_id = Some(session.id().to_string());
         match &command {
             MessagesCommand::Send { to, body } => {
-                // Every agent text waits for the person's Send unless the turn is inside a live
-                // owner-authorized /sudo window or the person granted standing send (auto_reply)
-                // for that contact. An Ask me prompt keeps the owner's choice at its delivery.
+                // An Ask me prompt keeps the owner's choice at its delivery.
                 let ask_me = self
                     .owned
                     .prompt_state_owner
                     .active_prompt_for_agent(session, agent.id())
                     .is_some_and(|prompt| prompt.id().starts_with(SMS_ASK_PROMPT_PREFIX));
-                let sudo_authorized = self
+                let sudo = self
                     .sudo_task_authorizes_agent(session.id(), agent.id())
                     .await;
                 let service = self.messages_service();
                 let target = service.outbound_target(owner, to)?;
-                if !sudo_authorized && (ask_me || !service.has_standing_send(owner, &target)?) {
+                let said = SaidBefore {
+                    sudo,
+                    ask_me,
+                    standing: service.standing_send(owner, &target)?,
+                };
+                if self.agent_text(&target, said)? == Text::Ask {
                     return self
                         .request_sms_send_preview(owner, target, body, agent_id, session_id)
                         .await;
                 }
             }
             MessagesCommand::ProposeAgentReply { thread_id, body } => {
+                self.refuse_agent_texts_when_off()?;
                 let target = self.messages_service().outbound_target(owner, thread_id)?;
                 return self
                     .request_sms_send_preview(owner, target, body, agent_id, session_id)
@@ -413,6 +441,10 @@ impl KernelRuntimeState {
         message: &crate::local::SmsMessageRecord,
         rule: &crate::local::SmsRule,
     ) {
+        // The rule asks an agent for an answer, and agents may not send one.
+        if self.agent_texts_are_off() {
+            return;
+        }
         let Ok(rules) = self.messages_service().get_rules(owner_user_id) else {
             return;
         };
@@ -531,19 +563,27 @@ impl KernelRuntimeState {
         };
         let title = copy(title_key, &[("recipient", &recipient)]);
 
+        // Without a Room of its own: the one of the person's agent for texts while it is open, else any open one.
+        let shows_cards = |room: &crate::session::RuntimeSession| {
+            room.status() != crate::session::SessionStatus::Ended
+                && self.acts_for_room_owner(room, owner_user_id)
+        };
         let target_session_id = session_id
             .clone()
             .or_else(|| {
-                service
-                    .get_rules(owner_user_id)
+                let agent = service.get_rules(owner_user_id).ok()?.default_agent?;
+                self.owned
+                    .session_store
+                    .get_session(&agent.session_id)
                     .ok()
-                    .and_then(|r| r.default_agent.map(|a| a.session_id))
+                    .filter(|room| shows_cards(room))
+                    .map(|room| room.id().to_string())
             })
             .or_else(|| {
                 self.list_session_health_snapshots()
                     .into_iter()
-                    .find(|s| self.acts_for_room_owner(s, owner_user_id))
-                    .map(|s| s.id().to_string())
+                    .find(|room| shows_cards(room))
+                    .map(|room| room.id().to_string())
             })
             .ok_or_else(|| {
                 crate::messages::refuse(

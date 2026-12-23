@@ -3938,6 +3938,8 @@ Workflow trigger and deployment direction:
   `cancel`. An action the person turned off answers `TURNED_OFF`. `GrantAppStanding`, `RevokeAppStanding`,
   `ListAppStanding`, `standing_permissions`, `AppViewAction.effect` and the camera's `policy` with `set_policy` are gone:
   the camera's commands follow the switches of the Camera App.
+  The reserved `installation_id` `chariox:texts` carries one group, `send`: whether agents may send texts from this
+  machine (`docs/KERNEL_ACCESS.md`). Same requests and answers, no new shape.
 - protocol 1011 / relay peer 448: `app_confirmation.preview` (`[{label, value}]`, 1 to 12 rows of plain text) carries the
   rows a backend-served App answered.
 - protocol 1012: sign in to a provider from a Vault entry. `SendProviderLoginVaultEntry {login_id, credential_id}`

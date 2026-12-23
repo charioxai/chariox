@@ -918,6 +918,8 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
         "post-sudo send must not bypass approval"
     );
     assert_eq!(f.state.forwarding_grant_id(&reach, &text), reach);
+    // It still leaves this machine: the one with the phone decides by the person's switch there.
+    f.state.authorize_gateway_request(&reach, &text).unwrap();
     assert_eq!(f.state.forwarding_grant_id(&reach, &photo), reach);
     assert!(!f.state.sudo_covers_call(&call, &here.agent_id).await);
 }

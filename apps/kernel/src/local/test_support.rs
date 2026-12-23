@@ -218,6 +218,10 @@ impl LocalRouterTestHarness {
         f(&mut app)
     }
 
+    pub(crate) fn router_for_test(&self) -> CommandRouter {
+        self.router.clone()
+    }
+
     pub(crate) fn runtime_state(&self) -> crate::runtime::state::KernelRuntimeState {
         self.router.runtime_state()
     }

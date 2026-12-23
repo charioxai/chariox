@@ -256,6 +256,8 @@ deliberate contract change (`CHARIOX_UPDATE_VECTORS=1`) and review the diff.
     the owner's consent to the work, so it raises none.
   - The switches hold for the App only: they say nothing about a website where
     the agent is signed in.
+  - Sending a text belongs to no App and has the same switch under the reserved id
+    `chariox:texts` (`docs/KERNEL_ACCESS.md`).
   - An update never loosens a switch: a group keeps the strictest value its
     actions had before.
 - **The card (`app-confirm-*`, 300 s, No on timeout).** The kernel holds the

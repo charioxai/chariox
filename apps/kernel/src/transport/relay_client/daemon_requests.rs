@@ -1247,7 +1247,7 @@ async fn dispatch_on_behalf_of(
                     Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
                 }
             } else if !from_the_person && crate::runtime::state::is_sms_send(&request) {
-                approved_agent_text_outcome(router, &command, request).await
+                approved_agent_text_outcome(router, &command, &on_behalf_of.grant_id, request).await
             } else {
                 dispatch_relay_client_request(
                     router,
@@ -1296,11 +1296,12 @@ async fn dispatch_on_behalf_of(
     }
 }
 
-/// A text an agent on another kernel sends under the person's approval there (row 1336):
-/// recorded as the agent's, with no Send card.
+/// A text an agent on another kernel sends (row 1336):
+/// recorded as the agent's. This phone's own switch for agents' texts decides (row 1628).
 async fn approved_agent_text_outcome(
     router: &CommandRouter,
     command: &KernelCommand,
+    grant_id: &str,
     request: LocalDaemonRequest,
 ) -> RelayDispatchOutcome {
     let LocalDaemonRequest::Messages(request) = request else {
@@ -1309,7 +1310,7 @@ async fn approved_agent_text_outcome(
     let owner = crate::runtime::command::command_caller_user_id(command);
     match router
         .runtime_state()
-        .messages_for_approved_agent(&owner, request.command)
+        .messages_for_approved_agent(&owner, grant_id, request.command)
         .await
     {
         Ok(result) => RelayDispatchOutcome::Response(

@@ -4,7 +4,7 @@
 // installation record (app-dev-mode-resource.ts), so the list and its popup never differ.
 import type { AppActionLabel, AppAgentException, AppAgentGroup, AppAgentSwitch } from "@chariox/kernel-client/kernel-types"
 import { mergeValue } from "./merge.js"
-import { defineResource, installationParams } from "./resource.js"
+import { defineResource, installationParams, noParams } from "./resource.js"
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0
@@ -47,5 +47,21 @@ export const appAgentExceptionsResource = defineResource<readonly AppAgentExcept
   name: "app.agent_exceptions", scope: "kernel", params: installationParams, cache: "memory", maxBytes: 64 * 1024, schema: 1, revision: "kernel-request", feed: null,
   owners: ["settings"],
   sanitize: readExceptions,
+  merge: mergeValue,
+})
+
+/** Row 1628: what agents' texts stand under in place of an App; no installation can have this id. */
+export const agentTextsId = "chariox:texts"
+
+/** Whether agents may send texts from this machine, from the same answer an App's switches come in. */
+export function agentTextsSwitchFromReply(reply: unknown): AppAgentSwitch | undefined {
+  if (!isRecord(reply) || !isRecord(reply.AppAgentRules) || reply.AppAgentRules.installation_id !== agentTextsId) return undefined
+  return readAppAgentGroups(reply.AppAgentRules.groups).find(group => group.id === "send")?.value
+}
+
+export const agentTextsSwitchResource = defineResource<AppAgentSwitch, undefined>({
+  name: "messages.agent_texts", scope: "kernel", params: noParams, cache: "memory", maxBytes: 64, schema: 1, revision: "kernel-request", feed: null,
+  owners: ["settings"],
+  sanitize: value => isSwitch(value) ? value : undefined,
   merge: mergeValue,
 })

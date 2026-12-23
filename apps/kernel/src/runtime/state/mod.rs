@@ -62,6 +62,7 @@ pub(crate) use agent_settings_change::{SettingsContext, SettingsOrigin};
 pub(crate) use agent_settings_swap_runtime::HeldSettingsSwap;
 use context_handoff::PendingAgentContextHandoff;
 pub(crate) use context_handoff::PendingAgentContextHandoffStore;
+pub(crate) mod agent_texts;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_account_runtime;
 pub(crate) mod app_agent_prompt_card;

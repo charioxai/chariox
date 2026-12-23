@@ -31,12 +31,16 @@ pub(crate) fn current_rules(
     owner: &str,
     installation: &str,
 ) -> Result<(Vec<AgentActionGroup>, AgentRules), &'static str> {
-    let groups = store
-        .active_app_event_catalog(owner, installation)
-        .map_err(|_| "NOT_FOUND")?
-        .app_catalog()
-        .agent_actions()
-        .to_vec();
+    let groups = if installation == super::agent_texts::AGENT_TEXTS_ID {
+        super::agent_texts::groups()
+    } else {
+        store
+            .active_app_event_catalog(owner, installation)
+            .map_err(|_| "NOT_FOUND")?
+            .app_catalog()
+            .agent_actions()
+            .to_vec()
+    };
     let rules = store.app_agent_rules(owner, installation, &groups)?;
     Ok((groups, rules))
 }
@@ -133,6 +137,14 @@ impl KernelRuntimeState {
             LocalDaemonRequest::SetAppAgentRule(request) => Some(request.change),
             LocalDaemonRequest::ListAppAgentRules(_) => None,
             _ => return Err(AppRequestErrorCode::InvalidRequest),
+        };
+        // The phone's texts are the machine owner's, whichever name they had before signing in.
+        let owner = match installation == super::agent_texts::AGENT_TEXTS_ID {
+            true if !self.is_gateway_owner(&owner) => {
+                return Err(AppRequestErrorCode::Unauthorized)
+            }
+            true => self.kernel_owner_user_id(),
+            false => owner,
         };
         let changes_a_list = change.is_some();
         let store = self.owned.durable_state_store.clone();

@@ -2099,7 +2099,7 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
 
     let send_req = LocalDaemonRequest::Messages(MessagesRequest {
         command: MessagesCommand::Send {
-            to: "+15550000999".into(),
+            to: "+12025550999".into(),
             body: "Spoofed over gateway".into(),
         },
     });
@@ -2111,7 +2111,7 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
                     instruction: String::new(),
                 },
                 contact_rules: vec![SmsContactRule {
-                    peer: "+15550000999".into(),
+                    peer: "+12025550999".into(),
                     mode: SmsAutoReplyMode::AutoReply,
                     instruction: String::new(),
                 }],
@@ -2129,8 +2129,8 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
         },
     });
 
-    // Target half (dispatch_on_behalf_of): an owner's agent without /sudo sends nothing, and no
-    // forwarded agent proposes a text or changes the rules.
+    // Target half (dispatch_on_behalf_of): while the person is asked, an owner's agent without
+    // /sudo sends nothing, and no forwarded agent proposes a text or changes the rules.
     for grant_id in [
         "reach:remote-run-1",
         "sudo:remote-window-1",
@@ -2191,8 +2191,9 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
         "a forwarded text without approval must send 0 SMS"
     );
 
-    // Row 1336: /sudo or an approved grant on the origin kernel is the person's approval. The
-    // text goes out once, as the agent's, and a retried delivery is answered from its receipt.
+    // Row 1336: /sudo on the origin kernel is the person's approval; an outside agent there sends
+    // once the person lets agents text (row 1628). The text goes out once, as the agent's, and a
+    // retried delivery is answered from its receipt.
     for (index, grant_id) in ["sudo:remote-window-1", "grant-that-lives-at-the-origin"]
         .into_iter()
         .enumerate()
@@ -2204,6 +2205,12 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
             harness: "claude".into(),
             assistant: false,
         };
+        if index == 1 {
+            crate::runtime::state::agent_texts::set_for_test(
+                &state,
+                crate::durable_state::app_agent_rules::AgentSwitch::Allow,
+            );
+        }
         for attempt in ["first", "retry"] {
             let outcome = dispatch_on_behalf_of(
                 &router,
@@ -2234,6 +2241,44 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
             );
         }
     }
+
+    // The owner's own agent without /sudo follows this phone's switch too: Allow sends its text,
+    // Off says who turned it off.
+    use crate::durable_state::app_agent_rules::AgentSwitch;
+    let own_agent = crate::local::OnBehalfOf {
+        origin_kernel: "origin-kernel".into(),
+        origin_name: None,
+        grant_id: "reach:remote-run-1".into(),
+        harness: "claude".into(),
+        assistant: false,
+    };
+    for switch in [AgentSwitch::Allow, AgentSwitch::Off] {
+        crate::runtime::state::agent_texts::set_for_test(&state, switch);
+        let outcome = dispatch_on_behalf_of(
+            &router,
+            &AtomicU64::new(1),
+            KernelCaller::for_relay_request(Some(caller(&owner)))
+                .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+            send_req.clone(),
+            Some(format!("gw-own-agent-{switch:?}")),
+            &CommandResultCache::default(),
+            &own_agent,
+            "paired-gateway-key",
+        )
+        .await;
+        match (switch, outcome) {
+            (AgentSwitch::Allow, RelayDispatchOutcome::Response(value)) => {
+                assert_eq!(value["Messages"]["result"]["kind"], "sent", "{value}");
+            }
+            (AgentSwitch::Off, RelayDispatchOutcome::RelayError(error)) => {
+                assert_eq!(error.code, "TURNED_OFF", "{error:?}");
+            }
+            (_, RelayDispatchOutcome::Response(value)) => panic!("{switch:?}: {value}"),
+            (_, RelayDispatchOutcome::RelayError(error)) => panic!("{switch:?}: {error:?}"),
+        }
+        assert_eq!(backend.sent_messages().len(), 3, "{switch:?}");
+    }
+
     let saved_rules = state.messages_service().get_rules(&owner).unwrap();
     assert_eq!(saved_rules.default_rule.mode, SmsAutoReplyMode::Off);
     assert!(saved_rules.contact_rules.is_empty());

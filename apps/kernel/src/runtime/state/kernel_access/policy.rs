@@ -489,18 +489,13 @@ fn is_messages_rule_write(request: &LocalDaemonRequest) -> bool {
     is_agent_messages_write(request) && !is_sms_send(request)
 }
 
-/// Why a Messages write forwarded under `grant_id` is refused, if it is. An approved grant or a
-/// live /sudo window is the person's OK to text. An owner's agent without one still needs their
-/// Send card, which only its own Room on the sending kernel can show.
+/// Why a Messages write forwarded under `grant_id` is refused, if it is. A text itself is decided
+/// by the kernel with the phone, from the person's switch there (row 1628).
 fn messages_write_refusal(grant_id: &str, request: &LocalDaemonRequest) -> Option<Refusal> {
     if grant_id.starts_with(super::reach::OWNER_GRANT_PREFIX) {
         return None;
     }
-    if is_messages_rule_write(request) {
-        return Some(Refusal::HumanOnly);
-    }
-    (is_sms_send(request) && grant_id.starts_with(super::reach::REACH_PREFIX))
-        .then_some(Refusal::TextNeedsApproval)
+    is_messages_rule_write(request).then_some(Refusal::HumanOnly)
 }
 
 /// Messages requests that act rather than read: sending a text, proposing one, and changing the

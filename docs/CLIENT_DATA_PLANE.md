@@ -57,6 +57,7 @@ The feed column names the subscription that supplies new data. A dash means the 
 | `kernels` | cloud | persist | cloud-directory | — | sidebar, new-room, machine-chip, assistants |
 | `launch.catalog` | kernel | persist | kernel-feed | provider_catalog | new-room |
 | `machine.room_resources` | room | memory | kernel-feed | machine_room_resources | machines |
+| `messages.agent_texts` | kernel | memory | kernel-request | — | settings |
 | `messages.status` | kernel | memory | kernel-feed | messages | messages |
 | `notification.sources` | kernel | memory | kernel-poll | — | notifications |
 | `owner_view` | kernel | memory | kernel-feed | owner_view | sidebar |
