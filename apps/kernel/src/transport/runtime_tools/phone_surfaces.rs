@@ -548,11 +548,14 @@ fn parse_settings(rest: &[String]) -> Result<Value, DaemonError> {
     if matches!(
         cmd,
         DeviceCommand::Lock(
-            LockCommand::Unlock { .. } | LockCommand::SetPin { .. } | LockCommand::ClearPin { .. }
+            LockCommand::Unlock { .. }
+                | LockCommand::SetPin { .. }
+                | LockCommand::ClearPin { .. }
+                | LockCommand::Talk { .. }
         )
     ) {
         return Err(invalid(
-            "Screen-lock PIN unlock, set_pin, and clear_pin are human-only.",
+            "Screen-lock PIN unlock, set_pin, clear_pin and talk are human-only.",
         ));
     }
     wrap_kernel_request(

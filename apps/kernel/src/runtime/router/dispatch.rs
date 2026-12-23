@@ -181,7 +181,8 @@ impl CommandRouter {
                     | crate::local::DeviceCommand::Lock(
                         crate::local::LockCommand::Status
                         | crate::local::LockCommand::Lock
-                        | crate::local::LockCommand::Unlock { .. },
+                        | crate::local::LockCommand::Unlock { .. }
+                        | crate::local::LockCommand::Talk { .. },
                     )
                     | crate::local::DeviceCommand::Power(crate::local::PowerCommand::Status)
                     | crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::Status)

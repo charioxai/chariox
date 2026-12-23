@@ -129,6 +129,18 @@ impl CommandRouter {
             LocalDaemonRequest::Device(request) => boxed_handler(|| async move {
                 let from_device_screen =
                     self.is_device_screen_caller(&command.caller, command.same_computer);
+                // Only the person in front of the locked screen turns its microphone on or off there.
+                if matches!(
+                    request.command,
+                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::Talk { .. })
+                ) && !self.is_device_screen_locked(&command.caller, command.same_computer)
+                {
+                    return Err(crate::voice::refuse(
+                        "device_not_locked",
+                        "Talking to the locked device starts on its own locked screen.",
+                        false,
+                    ));
+                }
                 let mut result = self
                     .runtime_state
                     .device_request_for_caller_arc(

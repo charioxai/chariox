@@ -1422,6 +1422,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
               setPendingLockCard({ kernelId, cardId, cardKind, deadlineMs: Date.now() + 5_000 })
             },
           }}
+          onPhone={Boolean(kiosk)}
           talkAgentName={assistantFocus?.row?.name || (promptWindow?.kind === "room" && agents[promptWindow.room.kernelId]?.[promptWindow.room.sessionId]?.find(agent => agent.id === focusedAgentId)?.name) || ""}
           onOpenCamera={cameraBuiltIn ? () => actions.openApp(cameraBuiltIn.id) : undefined}
           onEmergencyCallChange={handleLockEmergencyCallChange}

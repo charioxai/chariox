@@ -4,6 +4,8 @@ export type DeviceLockCommand =
   | { readonly action: "status" }
   | { readonly action: "lock" }
   | { readonly action: "unlock"; readonly pin: string }
+  /** Starts or stops listening on this device's own locked screen. */
+  | { readonly action: "talk"; readonly on: boolean }
   | { readonly action: "set_pin"; readonly current_pin?: string; readonly new_pin: string }
   | { readonly action: "clear_pin"; readonly current_pin: string }
   | { readonly action: "set_auto_lock"; readonly seconds?: number }
@@ -66,6 +68,8 @@ export type LockTalkState =
 export interface LockTalk {
   readonly state: LockTalkState
   readonly words?: string
+  /** How loud it was, 0 to 100, the newest last. Absent in silence and when the microphone is off. */
+  readonly levels?: readonly number[]
 }
 
 export interface DeviceLockResponse {

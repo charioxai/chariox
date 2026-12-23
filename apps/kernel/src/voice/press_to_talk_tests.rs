@@ -124,6 +124,33 @@ async fn the_log_has_the_times_and_never_the_words() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_level_sign_answers_a_voice_within_100_ms_and_rests_in_silence() {
+    let (reader, _) = microphone(&[(ROOM, 600), (VOICE, 1500), (ROOM, 5000)]);
+    let shown = Mutex::new(Vec::new());
+    let started = Instant::now();
+    let last = listen(reader, Arc::new(Words), |talk| {
+        shown.lock().unwrap().push((talk, started.elapsed()));
+    })
+    .await;
+    let shown = shown.into_inner().unwrap();
+    let voice_at = Duration::from_millis(600);
+    assert!(
+        shown
+            .iter()
+            .all(|(talk, at)| *at >= voice_at || talk.levels.is_empty()),
+        "silence moves nothing"
+    );
+    let (first, at) = shown
+        .iter()
+        .find(|(talk, _)| !talk.levels.is_empty())
+        .expect("the sign moves");
+    assert!(*at <= voice_at + Duration::from_millis(100), "{at:?}");
+    assert_eq!(first.levels.len(), BARS);
+    assert!(first.levels[BARS - 1] > 0 && first.levels[..BARS - 1].iter().all(|level| *level == 0));
+    assert!(last.levels.is_empty(), "the microphone is off");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_press_in_a_pocket_turns_the_microphone_off_again() {
     let (last, _, took) = hear(&[(ROOM, 60_000)], Arc::new(Words)).await;
     assert_eq!(last.state, LockTalkState::NothingHeard);

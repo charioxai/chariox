@@ -73,7 +73,11 @@ export type DeviceLockState = Omit<DeviceLockWireState, "cards"> & { readonly ca
 function parseTalk(value: unknown): LockTalk | undefined {
   if (!isRecord(value) || typeof value.state !== "string") return undefined
   // A state this page does not know still says that the phone was asked to listen.
-  return { state: value.state as LockTalk["state"], ...(typeof value.words === "string" ? { words: value.words } : {}) }
+  return {
+    state: value.state as LockTalk["state"],
+    ...(typeof value.words === "string" ? { words: value.words } : {}),
+    ...(Array.isArray(value.levels) ? { levels: value.levels.filter(level => typeof level === "number") } : {}),
+  }
 }
 
 export function parseDeviceLockState(value: unknown): DeviceLockState | null {
@@ -191,6 +195,7 @@ export interface KernelDeviceLock {
   status(): Promise<DeviceLockState>
   lock(): Promise<DeviceLockState>
   unlock(pin: string): Promise<DeviceLockState>
+  talk(on: boolean): Promise<DeviceLockState>
   setPin(params: { readonly currentPin?: string; readonly newPin: string }): Promise<DeviceLockState>
   clearPin(currentPin: string): Promise<DeviceLockState>
   setAutoLock(seconds: number | null): Promise<DeviceLockState>
@@ -207,6 +212,7 @@ export function startKernelDeviceLock(send: DeviceLockSender): KernelDeviceLock 
     status: () => call({ action: "status" }),
     lock: () => call({ action: "lock" }),
     unlock: pin => call({ action: "unlock", pin }),
+    talk: on => call({ action: "talk", on }),
     setPin: ({ currentPin, newPin }) => call({
       action: "set_pin",
       ...(currentPin !== undefined ? { current_pin: currentPin } : {}),

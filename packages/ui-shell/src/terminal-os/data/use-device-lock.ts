@@ -40,6 +40,8 @@ export interface DeviceLockController {
   readonly refresh: () => Promise<void>
   readonly lock: () => Promise<DeviceLockMutationResult>
   readonly unlock: (pin: string) => Promise<DeviceLockMutationResult>
+  /** Starts or stops listening on the locked screen. It never makes the PIN field wait. */
+  readonly talk: (on: boolean) => Promise<DeviceLockMutationResult>
   readonly setPin: (params: { readonly currentPin?: string; readonly newPin: string }) => Promise<DeviceLockMutationResult>
   readonly clearPin: (currentPin: string) => Promise<DeviceLockMutationResult>
   readonly setAutoLock: (seconds: number | null) => Promise<DeviceLockMutationResult>
@@ -108,6 +110,7 @@ export function useDeviceLock(
   const view = useResource(deviceLockResource, kernelId, undefined)
   const [error, setError] = useState<string | null>(null)
   const latestResult = useRef<DeviceLockMutationResult>({ ok: false })
+  const latestTalk = useRef<DeviceLockMutationResult>({ ok: false })
 
   useEffect(() => {
     if (!active || !kernelId) return
@@ -154,6 +157,9 @@ export function useDeviceLock(
   const unlockAction = useAction("device.lock.unlock", async (pin: string) => {
     latestResult.current = await runMutation(api => api.unlock(pin))
   })
+  const talkAction = useAction("device.lock.talk", async (on: boolean) => {
+    latestTalk.current = await runMutation(api => api.talk(on))
+  })
   const setPinAction = useAction("device.lock.set_pin", async (params: { readonly currentPin?: string; readonly newPin: string }) => {
     latestResult.current = await runMutation(api => api.setPin(params))
   })
@@ -183,6 +189,11 @@ export function useDeviceLock(
       latestResult.current = { ok: false }
       await unlockAction.run(pin)
       return latestResult.current
+    },
+    talk: async on => {
+      latestTalk.current = { ok: false }
+      await talkAction.run(on)
+      return latestTalk.current
     },
     setPin: async params => {
       latestResult.current = { ok: false }

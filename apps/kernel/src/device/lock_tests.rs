@@ -1847,6 +1847,40 @@ async fn row_1409_a_double_press_reaches_the_machine_and_is_taken_back() {
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test]
+async fn row_1409_a_tap_makes_the_phone_listen_and_a_tap_or_a_dark_screen_ends_it() {
+    let temp = TestTempDir::new("device-lock-talk-tap");
+    let phone = KioskPhone::start(temp.path(), 60).await;
+    let presses = phone.services.subscribe_talk_press();
+    let kiosk = |dark: bool, uses: u64| serde_json::json!({ "screen_blanked": dark, "pid": std::process::id(), "in_use": !dark, "uses": uses });
+    let tap = async |on: bool| {
+        phone
+            .services
+            .handle(DeviceCommand::Lock(LockCommand::Talk { on }))
+            .await
+            .unwrap();
+    };
+    phone.kiosk_says(kiosk(false, 1)).await;
+    tap(true).await;
+    let pressed = presses.borrow().expect("a tap counts as a press");
+    assert!(crate::device_interface::since_boot_ms().unwrap() - pressed < 2_000);
+
+    // The key handler knows nothing of the tap: what else it writes does not end the listening.
+    phone.kiosk_says(kiosk(false, 2)).await;
+    assert_eq!(*presses.borrow(), Some(pressed));
+    tap(false).await;
+    assert_eq!(*presses.borrow(), None);
+
+    tap(true).await;
+    phone.kiosk_says(kiosk(true, 2)).await;
+    assert_eq!(
+        *presses.borrow(),
+        None,
+        "one press of the power key makes it dark"
+    );
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
 async fn row_1524_every_use_of_the_kiosk_screen_starts_the_full_auto_lock_time_again() {
     let temp = TestTempDir::new("device-lock-use");
     let phone = KioskPhone::start(temp.path(), 60).await;

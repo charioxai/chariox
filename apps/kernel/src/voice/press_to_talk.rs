@@ -1,6 +1,7 @@
 //! Row 1409: a double press of the power key makes a phone listen, also while it is locked. The machine records the
 //! sound itself, so that listening does not wait for the page. The sound stays in memory: it is never written to a
 //! file, and it is gone when listening ends.
+use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -24,6 +25,10 @@ pub(crate) const LONGEST: Duration = Duration::from_secs(30);
 const SECOND_OF_SOUND: usize = 16_000 * 2;
 /// Sound before the detector's onset that still belongs to the sentence.
 const PRE_ROLL: usize = SECOND_OF_SOUND * 2 / 5;
+/// One bar of the level sign, short enough that it answers a voice within 100 ms.
+const BAR: usize = VAD_FRAME_BYTES * 3;
+/// As many bars as the level sign of dictation has.
+const BARS: usize = 36;
 
 /// PipeWire's recorder, writing raw sound to its output. The process ends when this is dropped.
 pub(crate) struct Recorder {
@@ -94,6 +99,52 @@ fn talk(state: LockTalkState, words: &str) -> LockTalk {
     LockTalk {
         state,
         words: words.to_owned(),
+        levels: Vec::new(),
+    }
+}
+
+/// The level sign: how loud the last two seconds were.
+struct Levels {
+    bars: VecDeque<u8>,
+    energy: f64,
+    bytes: usize,
+}
+
+impl Levels {
+    fn new() -> Self {
+        Self {
+            bars: VecDeque::from([0; BARS]),
+            energy: 0.0,
+            bytes: 0,
+        }
+    }
+
+    /// Returns whether the sign changed.
+    fn feed(&mut self, sound: &[u8]) -> bool {
+        let (samples, _) = sound.as_chunks::<2>();
+        self.energy += samples
+            .iter()
+            .map(|sample| (f64::from(i16::from_le_bytes(*sample)) / 32_768.0).powi(2))
+            .sum::<f64>();
+        self.bytes += sound.len();
+        if self.bytes < BAR {
+            return false;
+        }
+        // The scale of the page's own level sign: from -48 dB to -10 dB.
+        let decibels = 10.0 * (self.energy / (self.bytes / 2) as f64).log10();
+        let level = ((decibels + 48.0) / 38.0).clamp(0.0, 1.0).powf(0.75);
+        (self.energy, self.bytes) = (0.0, 0);
+        let before = self.shown();
+        self.bars.pop_front();
+        self.bars.push_back((level * 100.0).round() as u8);
+        self.shown() != before
+    }
+
+    fn shown(&self) -> Vec<u8> {
+        if self.bars.iter().all(|level| *level == 0) {
+            return Vec::new();
+        }
+        self.bars.iter().copied().collect()
     }
 }
 
@@ -113,7 +164,14 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     let mut words = String::new();
     let mut decode: Option<Decode> = None;
     let (mut first_sound, mut voiced_at) = (None, started);
-    show(talk(Listening, ""));
+    let mut levels = Levels::new();
+    let listening = |words: &str, levels: &Levels| {
+        show(LockTalk {
+            levels: levels.shown(),
+            ..talk(Listening, words)
+        });
+    };
+    listening("", &levels);
     let spoke = loop {
         let Some(microphone) = recorder.as_mut() else {
             break true;
@@ -127,7 +185,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
                 if let Ok(so_far) = result {
                     if so_far != words {
                         words = so_far;
-                        show(talk(Listening, &words));
+                        listening(&words, &levels);
                     }
                 }
                 continue;
@@ -141,6 +199,9 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         microphone_works |= sound.iter().any(|byte| *byte != 0);
         first_sound.get_or_insert_with(|| started.elapsed());
         heard.extend_from_slice(sound);
+        if levels.feed(sound) {
+            listening(&words, &levels);
+        }
         for event in detector.feed_pcm_events(sound) {
             // A cough or a knock is no sentence.
             let long_enough = || {
@@ -159,7 +220,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
                 decode = None;
                 if !words.is_empty() {
                     words.clear();
-                    show(talk(Listening, ""));
+                    listening("", &levels);
                 }
             }
             continue;

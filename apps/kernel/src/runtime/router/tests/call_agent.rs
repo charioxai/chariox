@@ -3161,12 +3161,16 @@ fn locked_device_screen_answers_incoming_call_by_agent_with_default_instruction_
         let talk = crate::local::LockTalk {
             state: crate::local::LockTalkState::Listening,
             words: "what is on today".into(),
+            levels: vec![0, 40],
         };
         let devices = rig.harness.runtime_state().device_services();
         devices.show_talk(Some(talk.clone()));
-        let mut remote = phone_screen.clone();
-        remote.public_key_thumbprint = Some("another-screen".into());
-        for (caller, sees) in [(phone_screen.clone(), Some(talk)), (remote, None)] {
+        let mut another_screen = phone_screen.clone();
+        another_screen.public_key_thumbprint = Some("another-screen".into());
+        for (caller, sees) in [
+            (phone_screen.clone(), Some(talk)),
+            (another_screen.clone(), None),
+        ] {
             let status = rig
                 .harness
                 .dispatch_with_caller(
@@ -3187,6 +3191,19 @@ fn locked_device_screen_answers_incoming_call_by_agent_with_default_instruction_
             assert_eq!(lock.talk, sees);
         }
         devices.show_talk(None);
+
+        // Its own locked screen can start and stop the listening; another screen of the same person cannot.
+        for (caller, allowed) in [(phone_screen.clone(), true), (another_screen, false)] {
+            let answer = rig.harness.dispatch_with_caller(
+                LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Talk {
+                        on: false,
+                    }),
+                }),
+                caller,
+            );
+            assert_eq!(answer.is_ok(), allowed, "{answer:?}");
+        }
     }
 
     // Custom instruction on direct Call.Answer(Agent) remains refused while locked.

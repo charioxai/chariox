@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { phoneMediaQuery } from "@chariox/terminal-os-model"
+import { phoneTypeScale } from "./phone-type-styles.js"
 
 // Styles for the iOS-style phone & desktop-preview lock screen (Row 1156).
 // Lazy-loaded with lock-screen.tsx so the shell's initial bundle stays unchanged.
@@ -342,35 +343,56 @@ export const lockScreenStyles = `
   background: color-mix(in srgb, var(--ink) 72%, transparent);
 }
 
-/* After a double press of the power key: who listens, the words, nothing else of the phone. */
+/* After a double press of the power key: that the phone is locked, who listens, the words, nothing else of the phone. */
 .terminal-os .device-lock-talk {
   width: 100%;
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-rows: auto auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto auto auto auto minmax(0, 1fr) auto;
   justify-items: center;
   gap: var(--density-gap);
-  padding-top: calc(var(--density-gap) * 5);
   text-align: center;
 }
-.terminal-os .device-lock-talk-mic {
+.terminal-os .device-lock-talk-top {
+  display: flex;
+  align-items: center;
+  gap: var(--density-gap);
+  margin-bottom: calc(var(--density-gap) * 3);
+}
+.terminal-os .device-lock-talk-top .device-lock-glyph {
+  margin: 0;
+}
+.terminal-os .device-lock-screen.device-lock-screen :is(.device-lock-talk-time, .device-lock-talk-agent, .device-lock-talk-words) {
+  font-size: ${phoneTypeScale.title} !important;
+}
+.terminal-os .device-lock-talk-time {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.terminal-os .device-lock-screen .device-lock-talk-mic {
   width: calc(var(--px) * 72);
   height: calc(var(--px) * 72);
   display: grid;
   place-items: center;
+  padding: 0;
   border-radius: 50%;
   background: var(--card-glass);
   border: var(--rule);
+  color: var(--ink);
+  touch-action: manipulation;
 }
-.terminal-os .device-lock-talk[data-lock-talk="listening"] .device-lock-talk-mic {
+.terminal-os .device-lock-screen .device-lock-talk-mic:enabled {
   background: var(--ink);
   color: var(--paper);
+  cursor: var(--cursor-pointer);
+}
+.terminal-os .device-lock-screen .device-lock-talk-mic:enabled:active {
+  background: color-mix(in srgb, var(--ink) 72%, var(--paper));
 }
 .terminal-os .device-lock-screen.device-lock-screen .device-lock-talk-agent {
   margin: 0;
   max-width: 100%;
-  font-size: calc(var(--px) * 22) !important;
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -386,20 +408,27 @@ export const lockScreenStyles = `
   min-height: calc(var(--ui-text) * 3);
   font-weight: 600;
 }
-.terminal-os .device-lock-screen.device-lock-screen .device-lock-talk-words {
+.terminal-os .device-lock-talk-level {
+  display: flex;
+  height: calc(var(--px) * 24);
+}
+.terminal-os .device-lock-screen .device-lock-talk-words {
   align-self: stretch;
   overflow-y: auto;
-  font-size: calc(var(--px) * 20) !important;
   line-height: 1.4;
 }
 .terminal-os .device-lock-talk-hint {
   min-height: calc(var(--ui-text) * 1.5);
 }
-/* The PIN pad and the emergency dialer can be opened meanwhile: the phone still says that it records. */
+/* The PIN pad and the emergency dialer can be opened meanwhile: the phone still says that it records. Their own space
+   above them stays until they close, so that nothing moves when the listening ends. */
+.terminal-os .device-lock-screen[data-lock-talk-room="true"] {
+  padding-top: calc(var(--density-gap) * 7.5 + env(safe-area-inset-top));
+}
 .terminal-os .device-lock-screen > .device-lock-talk-strip {
   position: absolute;
-  inset-block-start: calc(var(--density-gap) + env(safe-area-inset-top));
-  inset-inline: var(--density-gap);
+  inset-block-start: calc(var(--density-gap) * 2.5 + env(safe-area-inset-top));
+  inset-inline: calc(var(--density-gap) * 2.5);
   display: flex;
   align-items: center;
   justify-content: center;

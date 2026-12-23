@@ -561,6 +561,8 @@ pub enum LockCommand {
     },
     /// Clears the Chariox screen-lock PIN after verifying `current_pin`.
     ClearPin { current_pin: DevicePin },
+    /// Starts or stops listening on this device's own locked screen, as a double press of its power key does.
+    Talk { on: bool },
     /// Sets the idle/screen-off auto-lock delay in seconds (`None` = manual lock only).
     SetAutoLock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1233,6 +1235,9 @@ pub struct LockTalk {
     /// The words understood so far.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub words: String,
+    /// How loud it was, 0 to 100, the newest last. Empty in silence, and when the microphone is off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

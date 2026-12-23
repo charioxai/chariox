@@ -11,26 +11,13 @@ use crate::local::{LockTalk, LockTalkState};
 const FRESH_MS: u64 = 2_000;
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-fn since_boot_ms() -> Option<u64> {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: clock_gettime only writes the timespec it is given.
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
-        return None;
-    }
-    Some(u64::try_from(now.tv_sec).ok()? * 1000 + u64::try_from(now.tv_nsec).ok()? / 1_000_000)
-}
-
-#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 fn is_fresh(pressed_ms: u64) -> bool {
-    let age_ms = since_boot_ms().map(|now| now.saturating_sub(pressed_ms));
+    let age_ms = crate::device_interface::since_boot_ms().map(|now| now.saturating_sub(pressed_ms));
     let fresh = age_ms.is_some_and(|age| age <= FRESH_MS);
     if fresh {
         crate::logging::info_with_fields(
             "voice.press_to_talk",
-            "the power key was pressed twice",
+            "the phone was asked to listen",
             serde_json::json!({ "seen_after_ms": age_ms }),
         );
     }
@@ -38,8 +25,8 @@ fn is_fresh(pressed_ms: u64) -> bool {
 }
 
 impl KernelRuntimeState {
-    /// The phone stops listening when the key handler takes the press back (one more press, a dark screen), when a
-    /// call comes, and when the phone is unlocked: outside the lock screen nothing would say that it records.
+    /// The phone stops listening when the key handler takes the press back (one more press, a dark screen), on a
+    /// tap, when a call comes, and when the phone is unlocked: outside the lock screen nothing would say that it records.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(super) async fn run_press_to_talk(&self) {
         let device = self.device_services();
@@ -88,6 +75,7 @@ impl KernelRuntimeState {
             Some(LockTalk {
                 state,
                 words: String::new(),
+                levels: Vec::new(),
             })
         };
         let dictation = self.dictation_service();

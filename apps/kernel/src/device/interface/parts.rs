@@ -180,6 +180,20 @@ impl KioskScreenState {
     }
 }
 
+/// `CLOCK_BOOTTIME` in milliseconds, the clock of the key handler's `talk_pressed_ms`.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub fn since_boot_ms() -> Option<u64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime only writes the timespec it is given.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
+        return None;
+    }
+    Some(u64::try_from(now.tv_sec).ok()? * 1000 + u64::try_from(now.tv_nsec).ok()? / 1_000_000)
+}
+
 /// Whether a person uses the kiosk's screen (row 1524). The kiosk session learns it from its compositor, which sees
 /// every touch and key wherever it lands, and from the videos that ask to keep the screen on.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -225,12 +239,16 @@ impl KioskScreenFile {
     }
 
     /// The moment (`CLOCK_BOOTTIME` in milliseconds) of the double press the phone listens after, or `None` once it is
-    /// over.
+    /// over, and whether the screen is dark.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    pub fn read_talk_press(runtime_dir: Option<&Path>) -> Option<u64> {
-        let bytes = std::fs::read(runtime_dir?.join(KIOSK_SCREEN_STATE_FILE)).ok()?;
-        let state = serde_json::from_slice::<KioskScreenState>(&bytes).ok()?;
-        state.talk_pressed_ms.filter(|_| state.writer_lives())
+    pub fn read_talk_press(runtime_dir: &Path) -> (Option<u64>, bool) {
+        let state = std::fs::read(runtime_dir.join(KIOSK_SCREEN_STATE_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<KioskScreenState>(&bytes).ok())
+            .filter(KioskScreenState::writer_lives);
+        state.map_or((None, false), |state| {
+            (state.talk_pressed_ms, state.screen_blanked)
+        })
     }
 
     /// Whether a person uses the screen. Only a live writer that says so counts as use.

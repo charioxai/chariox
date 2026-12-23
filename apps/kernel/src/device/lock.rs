@@ -356,6 +356,17 @@ impl LockController {
         }
         match command {
             LockCommand::Status => Ok(self.snapshot()),
+            LockCommand::Talk { on } => {
+                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                self.set_talk_press(if on {
+                    crate::device_interface::since_boot_ms()
+                } else {
+                    None
+                });
+                #[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
+                let _ = on;
+                Ok(self.snapshot())
+            }
             LockCommand::Lock => {
                 let to_save = {
                     let mut guard = self.lock_runtime();
@@ -1302,10 +1313,16 @@ pub(super) mod linux {
         let said = tell.clone();
         let (presses, state_dir) = (controller.clone(), dir.to_path_buf());
         // Read here, not after the slower question to the desktop: a person talks at once after the double press.
+        // Only what the key handler changes counts: listening can also have begun with a tap, which it does not know.
+        let handler = std::sync::Mutex::new((None, false));
         let read_press = move || {
-            presses.set_talk_press(crate::device_interface::KioskScreenFile::read_talk_press(
-                Some(&state_dir),
-            ));
+            let now = crate::device_interface::KioskScreenFile::read_talk_press(&state_dir);
+            let mut before = handler.lock().unwrap_or_else(|error| error.into_inner());
+            let went_dark = now.1 && !before.1;
+            if now.0 != before.0 || went_dark {
+                presses.set_talk_press(now.0);
+            }
+            *before = now;
         };
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let relevant =
