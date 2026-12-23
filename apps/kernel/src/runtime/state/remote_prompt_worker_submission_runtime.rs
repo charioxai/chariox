@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const REMOTE_PROMPT_TRANSPORT_RETRY_WINDOW: std::time::Duration =
     std::time::Duration::from_secs(30);
+/// A worker without room for another request has room again when its records expire.
+const REMOTE_PROMPT_NO_ROOM_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(330);
 const REMOTE_PROMPT_RECEIPT_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug)]
@@ -152,9 +154,11 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
             {
                 clear_reconciliation_pending_or_defer(state, dispatch)?;
                 attempt = attempt.saturating_add(1);
-                if remote_prompt_transport_retry_window_expired(
-                    transport_retry_started_at.elapsed(),
-                ) {
+                let waited = transport_retry_started_at.elapsed();
+                if remote_prompt_transport_retry_window_expired(waited)
+                    && !(remote_prompt_error_is_no_room(&error)
+                        && waited < REMOTE_PROMPT_NO_ROOM_RETRY_WINDOW)
+                {
                     return Err(error);
                 }
                 if attempt == 1 || attempt % 12 == 0 {
@@ -746,7 +750,18 @@ pub(super) fn remote_prompt_error_is_known_pre_admission_rejection(error: &Daemo
                 | "target_not_connected"
                 | "target_not_allowed"
                 | "action_not_allowed"
-        ))
+        )
+        || remote_prompt_error_is_no_room(error))
+}
+
+/// The worker refused the request before running any of it, because it had no room to remember
+/// another one.
+fn remote_prompt_error_is_no_room(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::RelayTransport { code, .. }
+            if code == crate::transport::relay_client::peer_replay::PEER_REPLAY_FULL_CODE
+    )
 }
 
 pub(super) fn remote_prompt_error_is_definitely_pre_send_after_transport_start(

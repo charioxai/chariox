@@ -19,7 +19,6 @@ use chariox_relay::protocol::{
 use chariox_relay::stun;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use str0m::change::SdpOffer;
 use str0m::channel::ChannelId;
 use str0m::net::{Protocol, Receive};
@@ -38,6 +37,7 @@ use super::daemon_requests::RelayRequestOutcome;
 use super::direct_signal::{self, Pairing};
 use super::local_browser::rtc::{crypto_provider, host_addresses};
 use super::peer_client::RelayPeerResponseEnvelope;
+use super::peer_replay::{Begin, PeerReplayKey, PeerReplayRecords, PEER_REPLAY_TTL};
 use super::request_errors::relay_error;
 use super::rtc_dial::{self, IcePhase, RtcDialOptions, RtcDialSender};
 
@@ -157,33 +157,10 @@ struct PeerDirectLink {
     in_flight_requests: Arc<Mutex<Vec<String>>>,
 }
 
-pub(super) const PEER_DEDUP_TTL: Duration = Duration::from_secs(300);
+/// How long after sending a request it may be sent again over the relay. The other kernel
+/// remembers it longer than this, so it never runs twice.
 pub(super) const PEER_DIRECT_REPLAY_WINDOW: Duration = Duration::from_secs(240);
-const PEER_DEDUP_MAX_ENTRIES: usize = 2048;
-
-#[allow(clippy::large_enum_variant)]
-enum PeerDedupEntry {
-    InFlight(watch::Receiver<Option<RelayRequestOutcome>>),
-    Completed {
-        outcome: RelayRequestOutcome,
-        expires_at: Instant,
-    },
-}
-
-pub(super) fn peer_request_dedup_key(
-    stable_sender_id: &str,
-    encrypted_request: &EncryptedRelayPayload,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(stable_sender_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(encrypted_request.sender_public_key.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(encrypted_request.nonce.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(encrypted_request.ciphertext.as_bytes());
-    format!("{:x}", hasher.finalize())
-}
+const _: () = assert!(PEER_REPLAY_TTL.as_secs() > PEER_DIRECT_REPLAY_WINDOW.as_secs());
 
 struct Dial {
     started: Instant,
@@ -197,12 +174,12 @@ struct PeerDirectInner {
     links: HashMap<String, PeerDirectLink>,
     dialing: HashMap<String, Dial>,
     cooldowns: HashMap<String, Instant>,
-    request_dedup: HashMap<String, PeerDedupEntry>,
 }
 
 /// Manages authenticated, speed-checked WebRTC direct channels between kernels.
 pub(crate) struct PeerDirectManager {
     inner: Mutex<PeerDirectInner>,
+    replays: Mutex<PeerReplayRecords>,
     relay_identity_epoch: watch::Sender<u64>,
     dial_changed: watch::Sender<()>,
 }
@@ -212,6 +189,7 @@ impl Default for PeerDirectManager {
         let (relay_identity_epoch, _) = watch::channel(0);
         Self {
             inner: Mutex::new(PeerDirectInner::default()),
+            replays: Mutex::default(),
             relay_identity_epoch,
             dial_changed: watch::channel(()).0,
         }
@@ -226,58 +204,47 @@ pub(crate) fn is_expired_relay_identity_error(error: &RelayError) -> bool {
             .contains("identity has expired")
 }
 
-struct DedupInFlightGuard<'a> {
+/// Frees the record of a request whose handler was cancelled before it had an outcome.
+struct RunningReplay<'a> {
     manager: &'a PeerDirectManager,
-    key: String,
+    key: PeerReplayKey,
     finished: bool,
 }
 
-impl Drop for DedupInFlightGuard<'_> {
+impl Drop for RunningReplay<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            if let Ok(mut guard) = self.manager.inner.lock() {
-                if matches!(
-                    guard.request_dedup.get(&self.key),
-                    Some(PeerDedupEntry::InFlight(_))
-                ) {
-                    guard.request_dedup.remove(&self.key);
-                }
-            }
+            self.manager.replays().abandon(&self.key);
         }
     }
 }
 
 impl PeerDirectManager {
-    /// Executes an authorized peer operation at most once per unique encrypted
-    /// request key so mid-flight direct->relay fallback replays never double-execute
-    /// mutations.
-    ///
-    /// - `check_auth` runs BEFORE every lookup AND again before returning a
-    ///   coalesced in-flight result so revoked/expired resource access never
-    ///   receives a cached or coalesced response.
-    /// - Unexpired replay records are never evicted before `PEER_DEDUP_TTL`;
-    ///   if capacity is exhausted, retryable backpressure is returned before
-    ///   executing the operation so no mutation runs without a reserved record.
-    pub(super) async fn dedup_run_checked<A, AFut, F, Fut>(
-        &self,
-        key: String,
-        check_auth: A,
-        f: F,
-    ) -> RelayRequestOutcome
-    where
-        A: Fn() -> AFut,
-        AFut: std::future::Future<Output = Result<(), RelayRequestOutcome>>,
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = RelayRequestOutcome>,
-    {
-        self.dedup_run_checked_with_limit(key, PEER_DEDUP_MAX_ENTRIES, check_auth, f)
-            .await
+    fn replays(&self) -> std::sync::MutexGuard<'_, PeerReplayRecords> {
+        self.replays.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    async fn dedup_run_checked_with_limit<A, AFut, F, Fut>(
+    #[cfg(test)]
+    pub(super) fn with_replay_limits(max_records: usize, max_answer_bytes: usize) -> Self {
+        Self {
+            replays: Mutex::new(PeerReplayRecords::with_limits(
+                max_records,
+                max_answer_bytes,
+            )),
+            ..Self::default()
+        }
+    }
+
+    /// Executes an authorized peer operation at most once per unique encrypted
+    /// request key so mid-flight direct->relay fallback replays never double-execute
+    /// mutations (see `peer_replay` for what is remembered and for how long).
+    ///
+    /// `check_auth` runs BEFORE every lookup AND again before returning a
+    /// coalesced in-flight result so revoked/expired resource access never
+    /// receives a cached or coalesced response.
+    pub(super) async fn dedup_run_checked<A, AFut, F, Fut>(
         &self,
-        key: String,
-        max_entries: usize,
+        key: PeerReplayKey,
         check_auth: A,
         f: F,
     ) -> RelayRequestOutcome
@@ -291,52 +258,10 @@ impl PeerDirectManager {
             if let Err(denied) = check_auth().await {
                 return denied;
             }
-            #[allow(clippy::large_enum_variant)]
-            enum Action {
-                Cached(RelayRequestOutcome),
-                Wait(watch::Receiver<Option<RelayRequestOutcome>>),
-                Backpressure,
-                Run(watch::Sender<Option<RelayRequestOutcome>>),
-            }
-            let action = {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let now = Instant::now();
-                guard.request_dedup.retain(|_, entry| match entry {
-                    PeerDedupEntry::InFlight(_) => true,
-                    PeerDedupEntry::Completed { expires_at, .. } => *expires_at > now,
-                });
-                match guard.request_dedup.get(&key) {
-                    Some(PeerDedupEntry::Completed { outcome, .. }) => {
-                        Action::Cached(outcome.clone())
-                    }
-                    Some(PeerDedupEntry::InFlight(rx)) => Action::Wait(rx.clone()),
-                    None => {
-                        if guard.request_dedup.len() >= max_entries {
-                            Action::Backpressure
-                        } else {
-                            let (tx, rx) = watch::channel(None);
-                            guard
-                                .request_dedup
-                                .insert(key.clone(), PeerDedupEntry::InFlight(rx));
-                            Action::Run(tx)
-                        }
-                    }
-                }
-            };
-            match action {
-                Action::Cached(outcome) => return outcome,
-                Action::Backpressure => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(relay_error(
-                            "peer_dedup_capacity_exhausted",
-                            "peer replay window is at capacity; retry shortly",
-                            true,
-                        )),
-                    };
-                }
-                Action::Wait(mut rx) => {
+            let begin = self.replays().begin(&key, Instant::now());
+            match begin {
+                Begin::Answer(outcome) => return outcome,
+                Begin::Wait(mut rx) => {
                     let already = rx.borrow().clone();
                     let waited = if let Some(outcome) = already {
                         Some(outcome)
@@ -356,24 +281,16 @@ impl PeerDirectManager {
                     // Original executor cancelled without completing; loop to re-check/execute.
                     continue;
                 }
-                Action::Run(tx) => {
-                    let mut cleanup = DedupInFlightGuard {
+                Begin::Run(tx) => {
+                    let mut running = RunningReplay {
                         manager: self,
-                        key: key.clone(),
+                        key,
                         finished: false,
                     };
                     let outcome = f().await;
-                    {
-                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.request_dedup.insert(
-                            key,
-                            PeerDedupEntry::Completed {
-                                outcome: outcome.clone(),
-                                expires_at: Instant::now() + PEER_DEDUP_TTL,
-                            },
-                        );
-                    }
-                    cleanup.finished = true;
+                    self.replays()
+                        .finish(&running.key, &outcome, Instant::now());
+                    running.finished = true;
                     let _ = tx.send(Some(outcome.clone()));
                     return outcome;
                 }
@@ -2008,7 +1925,7 @@ mod tests {
             nonce: "nonce-1234567890".into(),
             ciphertext: "ciphertext-mutation-1".into(),
         };
-        let key = peer_request_dedup_key("kernel-home", &payload);
+        let key = PeerReplayKey::new("kernel-home", &payload);
         let executions = Arc::new(AtomicUsize::new(0));
         let (release_tx, release_rx) = oneshot::channel::<()>();
 
@@ -2091,86 +2008,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dedup_run_never_evicts_unexpired_records_and_applies_backpressure() {
-        let manager = PeerDirectManager::default();
-        let mk_key = |nonce: &str| {
-            peer_request_dedup_key(
-                "kernel-home",
-                &EncryptedRelayPayload {
-                    sender_public_key: "pk-sender".into(),
-                    nonce: nonce.into(),
-                    ciphertext: "mutation".into(),
-                },
-            )
-        };
-        let mk_ok = |tag: &str| RelayRequestOutcome {
-            display_event: None,
-            encrypted_response: Some(EncryptedRelayPayload {
-                sender_public_key: "pk-worker".into(),
-                nonce: "r".into(),
-                ciphertext: tag.into(),
-            }),
-            error: None,
-        };
-        let k1 = mk_key("n1");
-        let k2 = mk_key("n2");
-        let k3 = mk_key("n3");
-
-        let r1 = manager
-            .dedup_run_checked_with_limit(
-                k1.clone(),
-                2,
-                || async { Ok(()) },
-                || async { mk_ok("ok-1") },
-            )
-            .await;
-        assert_eq!(r1.encrypted_response.unwrap().ciphertext, "ok-1");
-        let r2 = manager
-            .dedup_run_checked_with_limit(
-                k2.clone(),
-                2,
-                || async { Ok(()) },
-                || async { mk_ok("ok-2") },
-            )
-            .await;
-        assert_eq!(r2.encrypted_response.unwrap().ciphertext, "ok-2");
-
-        // 3rd distinct request hits capacity limit -> retryable backpressure, never executes and never evicts k1/k2
-        let exec3 = AtomicUsize::new(0);
-        let r3 = manager
-            .dedup_run_checked_with_limit(
-                k3,
-                2,
-                || async { Ok(()) },
-                || async {
-                    exec3.fetch_add(1, Ordering::SeqCst);
-                    mk_ok("should-not-run")
-                },
-            )
-            .await;
-        assert_eq!(exec3.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            r3.error.as_ref().map(|e| (e.code.as_str(), e.retryable)),
-            Some(("peer_dedup_capacity_exhausted", true))
-        );
-
-        // Both k1 and k2 replay records MUST still be intact!
-        let replay1 = manager
-            .dedup_run_checked_with_limit(
-                k1,
-                2,
-                || async { Ok(()) },
-                || async { unreachable!("k1 record must not have been evicted") },
-            )
-            .await;
-        assert_eq!(replay1.encrypted_response.unwrap().ciphertext, "ok-1");
-    }
-
-    #[tokio::test]
     async fn dedup_run_rechecks_authorization_on_cached_and_coalesced_replay() {
         let manager = Arc::new(PeerDirectManager::default());
         let authorized = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let key = peer_request_dedup_key(
+        let key = PeerReplayKey::new(
             "kernel-home",
             &EncryptedRelayPayload {
                 sender_public_key: "pk-sender".into(),
