@@ -10,6 +10,8 @@ pub(super) enum RemotePromptDispatchSettlement {
     Settled(crate::session::PromptQueueItem),
     /// The refused prompt is gone; the record carries the rest of its ending.
     Rejected(Box<crate::durable_state::remote_prompt_settlements::RemotePromptSettlement>),
+    /// The refused prompt was already being stopped: it stays for the Stop's own ending.
+    Stopped(crate::session::PromptQueueItem),
     Superseded,
     BindingChanged(crate::session::PromptQueueItem),
 }
@@ -65,6 +67,7 @@ impl KernelRuntimeOwnedState {
         let session = sessions.get_session(&dispatch.session_id)?;
         let mut binding_changed = None;
         let mut rejected = None;
+        let mut stopped = None;
         let settled = self
             .prompt_state_owner
             .settle_active_remote_dispatch_if_matches(
@@ -85,6 +88,12 @@ impl KernelRuntimeOwnedState {
                             && binding.leased_agent_id == dispatch.leased_agent_id
                     }) {
                         binding_changed = Some(previous.clone());
+                        return Ok(false);
+                    }
+                    if rejection.is_some()
+                        && previous.status() == crate::session::PromptStatus::Cancelling
+                    {
+                        stopped = Some(previous.clone());
                         return Ok(false);
                     }
                     let mirrored = sessions.mirror_agent_prompt_state(
@@ -175,6 +184,9 @@ impl KernelRuntimeOwnedState {
                 // Receipt reconciliation reaches this same durable acknowledgement path.
                 self.clear_accepted_remote_lease_context(dispatch);
             }
+        }
+        if let Some(prompt) = stopped {
+            return Ok(RemotePromptDispatchSettlement::Stopped(prompt));
         }
         Ok(match (settled, rejected, binding_changed) {
             (Some(_), Some(record), _) => {

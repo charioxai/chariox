@@ -58,7 +58,8 @@ impl KernelRuntimeState {
                     let _ = self.owned.session_snapshot(&dispatch.session_id)?;
                 }
                 RemotePromptDispatchSettlement::Superseded
-                | RemotePromptDispatchSettlement::Rejected(_) => {}
+                | RemotePromptDispatchSettlement::Rejected(_)
+                | RemotePromptDispatchSettlement::Stopped(_) => {}
                 RemotePromptDispatchSettlement::BindingChanged(_) => {
                     return Err(DaemonError::LocalTransport {
                         operation: "wait for provider memory",
@@ -117,6 +118,31 @@ impl KernelRuntimeState {
                     .await;
                 // The refusal stays this dispatch's result.
                 return result.map(|_| ());
+            }
+            // The person's Stop came first: the turn ends stopped, and what waits goes on. A card
+            // about the failed start would hold the queue for an answer already given.
+            (RemotePromptDispatchSettlement::Stopped(prompt), result) => {
+                self.record_leased_event_receipt(&dispatch, None, "rejected");
+                if let Err(error) = &result {
+                    self.owned
+                        .update_metaagent_event_prompt_delivery_for_prompt(
+                        &dispatch.prompt_id,
+                        crate::runtime::metaagent_event::MetaagentEventPromptDeliveryStatus::Failed,
+                        Some(
+                            remote_dispatch_failure_outcome(error, &dispatch.worker_kernel_id)
+                                .reason,
+                        ),
+                    );
+                }
+                // Another path may have ended it since: its successor is not what was stopped.
+                if self.remote_prompt_receipt_prompt_is_current(&dispatch)? {
+                    self.finalize_remote_prompt_cancellation_and_advance(
+                        &dispatch.session_id,
+                        &dispatch.agent_id,
+                        prompt.source_attachment_id(),
+                    )?;
+                }
+                return Ok(());
             }
             (RemotePromptDispatchSettlement::Settled(_), Err(error)) => return Err(error),
             (RemotePromptDispatchSettlement::Superseded, _) => return Ok(()),

@@ -1280,7 +1280,8 @@ impl KernelRuntimeState {
             }
             // The successor already ended or was cancelled; that path carries it.
             RemotePromptDispatchSettlement::Superseded
-            | RemotePromptDispatchSettlement::Rejected(_) => {}
+            | RemotePromptDispatchSettlement::Rejected(_)
+            | RemotePromptDispatchSettlement::Stopped(_) => {}
         }
         Ok(())
     }
