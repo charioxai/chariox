@@ -11,7 +11,7 @@ import { requireGoalProtocol } from "./goal-protocol.js"
 import { waitsForKernelAuthorization } from "./kernel-authorization-request-policy.js"
 import { kernelAccessMinimumProtocolVersion, kernelAccessRequestMinimum, requireKernelAccessProtocol } from "./kernel-access-protocol.js"
 import { BrowserKernelDisplayEvents } from "./browser-kernel-display-events.js"
-import { BrowserKernelDisplayTransport } from "./browser-kernel-display-transport.js"
+import { BrowserKernelDisplayTransport, browserDisplayLane, isDisplayStreamRequest } from "./browser-kernel-display-transport.js"
 import type { RoomTerminalTarget } from "@chariox/kernel-client/room-terminal"
 import type { RoomTerminalFollow, RoomTerminalStreamHandlers } from "./room-terminal-stream.js"
 import { BrowserKernelRoomTerminalStreams, roomTerminalStreamProtocolVersion } from "./browser-kernel-room-terminal-streams.js"
@@ -141,6 +141,7 @@ export class BrowserKernelClient {
   // A resource watch belongs to the channel of its subscription (the inventory lane): a direct carrier admits
   // each lane as its own channel and the kernel answers a watch only where the subscription lives.
   private readonly resourceWatchSender: BrowserKernelRequestSender
+  private readonly displaySender: BrowserKernelRequestSender
   private readonly controlReplaySupervisor: BrowserKernelControlReplaySupervisor
   private readonly controlLiveness: BrowserKernelControlLiveness
   private readonly reconnectController: BrowserKernelReconnectController
@@ -340,8 +341,8 @@ export class BrowserKernelClient {
     })
     this.displayTransport = new BrowserKernelDisplayTransport({
       ...(options.relayKeypair ? {createRelayKeypair:options.relayKeypair} : {}),
-      ensureSocket:()=>this.socketLifecycle.ensure("control"),
-      daemonPublicKey:()=>this.socketLifecycle.daemonPublicKey("control"),
+      ensureSocket:()=>this.socketLifecycle.ensure(browserDisplayLane),
+      daemonPublicKey:()=>this.socketLifecycle.daemonPublicKey(browserDisplayLane),
       target:()=>this.requireRelayTarget(),pending:this.pendingRequests,
       handleEvent:(frame,peer,key,isCurrent)=>this.displayEvents.handle(frame,peer,key,this.localDaemonProtocolVersion,isCurrent),
       released:id=>this.displayEvents.retire(id),
@@ -357,7 +358,6 @@ export class BrowserKernelClient {
       return {keypair, payload:await encryptRelayPayloadWithKeypair(peer, keypair, text)}
     }} : {}
     this.requestSender = new BrowserKernelRequestSender({
-      prepareRequestKeypair:(request,socket,beforeWrite)=>this.displayTransport.keyForRequest(request,socket,beforeWrite),
       requestPrepared: (request,key) => this.displayEvents.prepared(request,key),
       initialBinding: request => this.initialRequest?.claim(request,()=>this.ensureSocket("control")) ?? Promise.resolve(null),
       ...relayEncryption,
@@ -375,6 +375,19 @@ export class BrowserKernelClient {
       ...relayEncryption,
       ensureControlSocket: () => this.ensureSocket("inventory_event"),
       controlDaemonPublicKey: () => this.socketLifecycle.daemonPublicKey("inventory_event"),
+      requireRelayTarget: () => this.requireRelayTarget(),
+      supportsCommandEnvelope: () => this.supportsCommandEnvelope(),
+      localDaemonProtocolVersion: () => this.localDaemonProtocolVersion,
+      pendingRequests: this.pendingRequests,
+      logTransport: (level, event, fields) => this.logTransport(level, event, fields),
+    })
+    this.displaySender = new BrowserKernelRequestSender({
+      lane: browserDisplayLane,
+      prepareRequestKeypair:(request,socket,beforeWrite)=>this.displayTransport.keyForRequest(request,socket,beforeWrite),
+      requestPrepared: (request,key) => this.displayEvents.prepared(request,key),
+      ...relayEncryption,
+      ensureControlSocket: () => this.ensureSocket(browserDisplayLane),
+      controlDaemonPublicKey: () => this.socketLifecycle.daemonPublicKey(browserDisplayLane),
       requireRelayTarget: () => this.requireRelayTarget(),
       supportsCommandEnvelope: () => this.supportsCommandEnvelope(),
       localDaemonProtocolVersion: () => this.localDaemonProtocolVersion,
@@ -408,8 +421,10 @@ export class BrowserKernelClient {
       handleRelayEvent: (frame, lane) => lane === "control"
         ? this.roomTerminalStreams.owns(frame.subscription_id)
           ? this.roomTerminalStreams.handle(frame,this.socketLifecycle.daemonPublicKey("control"))
-          : this.displayTransport.handle(frame,this.socketLifecycle.daemonPublicKey("control"))
-        : this.relayEventHandler.handle(frame, lane),
+          : Promise.resolve()
+        : lane === browserDisplayLane && this.displayTransport.owns(frame.subscription_id)
+          ? this.displayTransport.handle(frame,this.socketLifecycle.daemonPublicKey(lane))
+          : this.relayEventHandler.handle(frame, lane),
       handleRelayResponse: (frame) => this.relayResponseHandler.handle(frame),
       handleRelayConnected: (frame, lane) => this.socketLifecycle.handleRenewalAcknowledgement(frame, lane),
       handleSocketClosed: (lane, message, diagnostic) => {
@@ -1244,6 +1259,7 @@ export class BrowserKernelClient {
   }
 
   private async sendCommand<TResponse>(request: unknown, options: BrowserKernelRequestOptions): Promise<TResponse> {
+    if (isDisplayStreamRequest(request)) return this.sendOnDisplayLane<TResponse>(request, options)
     const commandIdentity = options.commandIdentity ?? this.requestSender.createCommandIdentity()
     const commandEnvelopeAttempt = this.commandEnvelopeAttempt()
     try {
@@ -1264,6 +1280,18 @@ export class BrowserKernelClient {
         ...options,
         retryOnTimeout: false,
       }, commandIdentity)
+    }
+  }
+
+  /** Acks and credits are safe to repeat: when their socket is gone, one more try registers the display on the next one. */
+  private async sendOnDisplayLane<TResponse>(request: unknown, options: BrowserKernelRequestOptions): Promise<TResponse> {
+    await this.ensureSocket(browserDisplayLane)
+    const socket = this.socketLifecycle.activeSocket(browserDisplayLane)
+    try {
+      return await this.displaySender.send<TResponse>(request, options)
+    } catch (error) {
+      if (this.disposed || options.signal?.aborted || this.socketLifecycle.activeSocket(browserDisplayLane) === socket) throw error
+      return this.displaySender.send<TResponse>(request, options)
     }
   }
 
@@ -1733,7 +1761,7 @@ export class BrowserKernelClient {
   }
 
   private handleSocketClosed(lane: KernelSocketLane, message: string, diagnostic: SocketCloseDiagnostic = {}): void {
-    const displayDisconnected = lane === "control" && this.displayTransport.disconnected()
+    const displayDisconnected = lane === browserDisplayLane && this.displayTransport.disconnected()
     if (lane === "control") this.roomTerminalStreams.disconnected()
     if (lane === "event" || lane === "inventory_event") {
       // A real socket close already starts the reconnect flow. Disarm the
@@ -1764,7 +1792,7 @@ export class BrowserKernelClient {
         for (const listener of this.controlLossListeners) listener()
       })
     }
-    // display delivery uses control without a session cursor.
+    // display delivery uses its lane without a session cursor.
     // Wake shared resumption immediately, after retiring the old socket. A
     // display-only event: the session event lane is intact (review c#368 P2-1).
     if (displayDisconnected) this.emitKernelEvent({ event: "display_transport_lost", message })
@@ -1980,8 +2008,10 @@ export class BrowserKernelClient {
     // generation so its own onclose does not re-enter, so schedule the
     // reconnect explicitly here.
     void this.socketLifecycle.close(lane)
+    const displayDisconnected = lane === browserDisplayLane && this.displayTransport.disconnected()
     // Its requests were written to the dead socket: they end now, as on any close.
     this.rejectPending(message, lane)
+    if (displayDisconnected) this.emitKernelEvent({ event: "display_transport_lost", message })
     this.reconnectController.handleEventSocketClosed({
       lane,
       message,
