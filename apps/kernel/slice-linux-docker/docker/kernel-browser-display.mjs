@@ -103,7 +103,7 @@ export class PortableEncoder {
           if(!rekeyed){raw.nativeRetireState?.(this.nativeSession);return this.nativeEncode(raw,bitrate,true,stripes,true);}
           throw Object.assign(Error('MD-DISPLAY: native chain gap'),{busy:true});}
         this.chainSequence=row.sequence;
-        if(unprotected&&raw.nativeArm){const now=performance.timeOrigin+performance.now();if(fromAuto||!record||record.encoder!==this.nativeSession||record.bitrate!==bitrate||record.reduced!==reduced||record.until_ms-now<125)raw.nativeArm({encoder:this.nativeSession,bitrate,reduced,until_ms:now+250});}this.nativeRevision=reply.revision;return {key:reply.stripes[0].key,packet:reply.packet,...(fromAuto&&unprotected&&raw.nativeGrant?{lease:this.leaseOffer(raw,row.sequence,bitrate,reduced)}:{}),native_revision:reply.revision,native_deliver:raw.nativeDelivered,reduced:reply.reduced===true};}
+        if(unprotected&&raw.nativeArm&&!this.aheadPaused?.()){const now=performance.timeOrigin+performance.now();if(fromAuto||!record||record.encoder!==this.nativeSession||record.bitrate!==bitrate||record.reduced!==reduced||record.until_ms-now<125)raw.nativeArm({encoder:this.nativeSession,bitrate,reduced,until_ms:now+250});}this.nativeRevision=reply.revision;return {key:reply.stripes[0].key,packet:reply.packet,...(fromAuto&&unprotected&&raw.nativeGrant?{lease:this.leaseOffer(raw,row.sequence,bitrate,reduced)}:{}),native_revision:reply.revision,native_deliver:raw.nativeDelivered,reduced:reply.reduced===true};}
       this.nativeRevision=reply.revision;return {stripes:reply.stripes,native_revision:reply.revision,native_deliver:raw.nativeDelivered,...(reply.packet?{packet:reply.packet}:{})};
     }
   async hash(png) { return this.exchange({png,operation:'fingerprint'}); }
@@ -272,6 +272,7 @@ export class DisplayStream {
     this.expires = Date.now() + 60_000;
     this.timing = timing;
     this.encoder.timing = timing;
+    this.encoder.aheadPaused = () => this.parked;
   }
   canPatchNative(sample) {
     // Row 341 (A): page-density patches never land on a viewer-density canvas; the next video frame restores it.
@@ -578,6 +579,9 @@ export class DisplayStream {
     if (watch && parked) this.endStandby(); // nobody watches: nothing is kept current
     if (this.parked === was) return;
     this.standbyOpen = false; this.standbyDueAt = undefined;
+    // A parked stream takes single pictures and leaves others out. The worker must not encode one ahead then: the picture
+    // after an unused one refers to it, and the switch back to video would need a key.
+    if (this.parked) this.encoder?.nativeRetireState?.(this.encoder.nativeSession);
     // Keep the continuous H.264 reference chain across viewer park/unpark on an unprotected Tab display
     // when no encoded frame is discarded (same DPB as the live viewer VideoDecoder).
     if (this.keepsChain && !watch && (!this.producer.holdsVideo || standby)) {

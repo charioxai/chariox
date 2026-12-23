@@ -105,3 +105,8 @@ test('row 1448 a click that needs no video costs a few late pictures and no key'
   assert(sent >= 2 && sent <= 3, `${sent} pictures`); assert.equal(r.log.at(-1), 'pause'); assert.deepEqual(r.invalidated, []); assert(r.keys.every(key => !key));
   r.stream.armForInput(); assert.equal(r.log.at(-1), 'run', 'the next click arms again');
 });
+
+test('row 1448 parking stops the worker from encoding ahead, before any picture is left out', () => {
+  const r = rig(), retired = []; Object.assign(r.stream.encoder, { nativeSession: 'n', nativeRetireState: encoder => retired.push(encoder) });
+  r.stream.park(true); assert.deepEqual(retired, ['n']); r.stream.park(false); assert.deepEqual(retired, ['n']); assert.deepEqual(r.invalidated, []);
+});
