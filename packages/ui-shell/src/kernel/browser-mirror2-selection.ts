@@ -37,6 +37,8 @@ export function restoreMirror2Range(doc: Document, saved: Mirror2Range | null, i
   range.setStart(backwards ? focus : anchor, backwards ? saved.focus.offset : saved.anchor.offset)
   range.setEnd(backwards ? anchor : focus, backwards ? saved.anchor.offset : saved.focus.offset)
   if (range.toString() !== saved.text) return false
+  // The walk below sees what the range crosses, not what it lies in.
+  for (let at = range.commonAncestorContainer.parentNode; at; at = at.parentNode) if (protectedNode(at)) return false
   const walk = doc.createTreeWalker(range.commonAncestorContainer, NodeFilter.SHOW_ELEMENT)
   let node: Node | null = walk.currentNode
   do { if (protectedNode(node) && range.intersectsNode(node)) return false } while ((node = walk.nextNode()))

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { validateMirror2Css } from './browser-mirror2-security.js'
+import { decodeMirror2Packet, resolveMirror2Sheets, validateMirror2Css, validateMirror2Packet, validateMirror2Record } from './browser-mirror2-security.js'
+import type { Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
 
 test('Row 1449: validateMirror2Css rejects every forbidden CSS construct and CSS-escaped call while allowing safe mirror resources and Tailwind escapes', () => {
   const allowed = [
@@ -58,4 +59,39 @@ test('Row 1449: validateMirror2Css stays linear (no quadratic backtracking) on l
   }
   const elapsedMs = performance.now() - t0
   assert.ok(elapsedMs < 250, `expected linear validation without quadratic backtracking, took ${elapsedMs.toFixed(1)}ms`)
+})
+
+// The page view gives up at once on a packet it names unsafe; any other error is asked for again until its time runs out.
+test('a malformed packet is refused by name, never with a program error', () => {
+  const root = { id: 'n1', parent: null, kind: 'document' }
+  const packet = (change: Record<string, unknown> = {}) => ({
+    wire: 2, sequence: 1, base_sequence: 0, document_id: 'd', reset: true, root: 'n1', nodes: [root], ops: [], resources: [], tiles: [],
+    css_width: 1280, css_height: 800, device_scale_factor: 1, scroll: [0, 0], focused: null, selection: null, ...change,
+  }) as unknown as Mirror2Packet
+  const receive = (value: Mirror2Packet) => validateMirror2Packet(resolveMirror2Sheets(value, new Map()), new Map())
+  assert.doesNotThrow(() => receive(packet()))
+  assert.doesNotThrow(() => receive(packet({ ops: undefined, selection: undefined })))
+
+  const refused: Array<[string, Record<string, unknown>]> = [
+    ['nodes', { nodes: 'bad' }], ['nodes', { nodes: null }], ['node', { nodes: [null] }],
+    ['adopted sheets of a node', { nodes: [{ ...root, adopted: 'bad' }] }],
+    ['ops', { ops: 'bad' }], ['ops', { ops: null }], ['op', { ops: [null] }],
+    ['children of an op', { ops: [{ op: 'children', id: 'n1', children: [], nodes: 'bad' }] }],
+    ['sheets of an op', { ops: [{ op: 'adopted', id: 'n1', sheets: 'bad' }] }],
+    ['resource', { resources: [null] }], ['tile', { tiles: [null] }],
+    ['selection', { selection: 'bad' }], ['selection', { selection: [] }], ['selection', { selection: false }],
+  ]
+  const clear = /^(unsafe mirror |mirror packet bounds$|executable\/oversized mirror resource$|invalid mirror tile$)/
+  for (const [part, change] of refused) assert.throws(() => receive(packet(change)), { message: clear }, `${part}: ${JSON.stringify(change)}`)
+  for (const value of [null, undefined, 'bad', []]) {
+    const wire = value as unknown as Mirror2Packet
+    assert.throws(() => decodeMirror2Packet(wire), { message: clear })
+    assert.throws(() => resolveMirror2Sheets(wire, new Map()), { message: clear })
+    assert.throws(() => validateMirror2Packet(wire, new Map()), { message: clear })
+  }
+  const element = { id: 'n3', parent: 'n1', kind: 'element', tag: 'input' }
+  assert.doesNotThrow(() => validateMirror2Record(element as Mirror2Record))
+  for (const change of [{ attrs: null }, { attrs: 3 }, { attrs: [] }, { form: null }, { form: 'bad' }]) {
+    assert.throws(() => validateMirror2Record({ ...element, ...change } as unknown as Mirror2Record), { message: clear }, JSON.stringify(change))
+  }
 })
