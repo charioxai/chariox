@@ -299,6 +299,12 @@ export class BrowserKernelReconnectController {
                   lane: subscriptionSocketLane(subscription),
                   recoverable: false,
                 }, subscriptionEventContext(subscription))
+              } else {
+                this.dependencies.emitKernelEvent({
+                  event: "transport_subscription_dropped",
+                  session_id: subscription.sessionId,
+                  message,
+                }, subscriptionEventContext(subscription))
               }
               continue
             }
