@@ -15,31 +15,54 @@ const compositing = (style: CSSStyleDeclaration, filter: string): boolean =>
   filter !== 'none' || !translation(style.transform) || style.rotate !== 'none' || style.scale !== 'none' || Number(style.opacity) < 1 || style.mixBlendMode !== 'normal' || hasMask(style.maskImage) || hasMask((style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage)
 
 // The filter a live surface puts on a `<video>` in the page to take the page's layers out of its picture
-// (browser-mirror2-region-layers.ts), who put it there, and the author's own inline one.
-type LayersFilter = { css: string; owner: object; author: { value: string; priority: string } }
+// (browser-mirror2-region-layers.ts), who put it there, the inline style as it then reads, and the author's own inline values.
+type Inline = Array<[name: string, value: string, priority: string]>
+type LayersFilter = { css: string; owner: object; written: string; filter: Inline; transition: Inline; quiet: string }
 const layersFilters = new WeakMap<Element, LayersFilter>()
-const writeFilter = (style: CSSStyleDeclaration, value: string, priority: string) => { if (value) style.setProperty('filter', value, priority); else style.removeProperty('filter') }
+const TRANSITION = ['transition-property', 'transition-duration', 'transition-delay']
+const inlineOf = (style: CSSStyleDeclaration, names: string[]): Inline => names.map(name => [name, style.getPropertyValue(name), style.getPropertyPriority(name)])
+const writeInline = (style: CSSStyleDeclaration, values: Inline) => { for (const [name, value, priority] of values) if (value) style.setProperty(name, value, priority); else style.removeProperty(name) }
+const computed = (element: Element): CSSStyleDeclaration => element.ownerDocument.defaultView!.getComputedStyle(element)
+// A page's transition that covers `filter` (`all`) would let the picture change its brightness slowly: `filter` alone changes at
+// once while the surface's own stands, the last entry of the list decides. Returns the author's inline values, to put back.
+const filterAtOnce = (video: HTMLVideoElement): Inline => {
+  const style = computed(video), names = (style.transitionProperty || '').split(', '), author = inlineOf(video.style, TRANSITION)
+  if (!names.some(name => name === 'all' || name === 'filter')) return []
+  const list = (value: string, zero: string) => { const all = value.split(', '); return [...names.map((_, i) => all[i % all.length]), zero].join(', ') }
+  const quiet = [[...names, 'filter'].join(', '), list(style.transitionDuration, '0s'), list(style.transitionDelay, '0s')]
+  writeInline(video.style, TRANSITION.map((name, i) => [name, quiet[i]!, 'important']))
+  return author
+}
+// The author's inline transition back, unless the page wrote its own since.
+const restoreTransition = (video: HTMLVideoElement, own: LayersFilter): void => {
+  if (own.transition.length && JSON.stringify(inlineOf(video.style, TRANSITION)) === own.quiet) writeInline(video.style, own.transition)
+}
 export function putLayersFilter(video: HTMLVideoElement, owner: object, css: string): void {
-  const old = layersFilters.get(video), style = video.style
-  const author = old?.author ?? { value: style.getPropertyValue('filter'), priority: style.getPropertyPriority('filter') }
-  layersFilters.set(video, { css, owner, author })
-  if (css !== old?.css || style.getPropertyValue('filter') === '') writeFilter(style, css, 'important')
+  let old = layersFilters.get(video)
+  // The page wrote the element's style again since: what stands there now is the author's.
+  if (old && video.style.getPropertyValue('filter') !== old.written) { restoreTransition(video, old); old = undefined }
+  if (old && old.css === css) { old.owner = owner; return }
+  const filter = old?.filter ?? inlineOf(video.style, ['filter']), transition = old?.transition ?? filterAtOnce(video)
+  const quiet = old?.quiet ?? JSON.stringify(inlineOf(video.style, TRANSITION))
+  video.style.setProperty('filter', css, 'important')
+  layersFilters.set(video, { css, owner, written: video.style.getPropertyValue('filter'), filter, transition, quiet })
 }
 /** With `owner`, only a filter that owner put there: a surface that opened since keeps its own. */
 export function dropLayersFilter(video: HTMLVideoElement, owner?: object): void {
   const old = layersFilters.get(video)
   if (!old || owner && old.owner !== owner) return
   layersFilters.delete(video)
-  writeFilter(video.style, old.author.value, old.author.priority)
+  if (video.style.getPropertyValue('filter') === old.written) writeInline(video.style, old.filter)
+  // Read once, so that the change is done before the page's transitions count again.
+  if (computed(video).filter) restoreTransition(video, old)
 }
 /** The filter the page gives the element: the one a surface added is no compositing of the page. */
 const pageFilter = (element: Element, style: CSSStyleDeclaration): string => {
-  const own = layersFilters.get(element)
-  if (!own) return style.filter
-  const inline = (element as HTMLElement).style
-  writeFilter(inline, own.author.value, own.author.priority)
+  const own = layersFilters.get(element), inline = (element as HTMLElement).style
+  if (!own || inline.getPropertyValue('filter') !== own.written) return style.filter
+  writeInline(inline, own.filter)
   const filter = style.filter
-  writeFilter(inline, own.css, 'important')
+  inline.setProperty('filter', own.css, 'important')
   return filter
 }
 

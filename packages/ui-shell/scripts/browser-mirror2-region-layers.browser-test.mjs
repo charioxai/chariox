@@ -87,9 +87,9 @@ test('Row 1449: a live region cut from the screen shows a layer of the page once
     })
     assert.match(filter, /^brightness\(2\)/); await page.close()
   })
-  await t.test('the filter does not make the video a patch: a change of the page keeps the same slot, a filter of the page does not', async () => {
+  for (const transition of ['', 'transition:all .3s', 'transition:opacity .4s,filter 1s .2s']) await t.test(`the filter does not make the video a patch: a change of the page keeps the same slot, a filter of the page does not (${transition || 'no transition'})`, async () => {
     const page = await browser.newPage({ viewport: { width: 500, height: 400 }, deviceScaleFactor: 1 })
-    await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><style>body{margin:0}.grey video{filter:grayscale(1)}</style><div id="main" style="position:relative;width:320px;height:180px"><video style="position:absolute;inset:0;width:320px;height:180px"></video>${CASES.dark.over}</div>` }))
+    await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><style>body{margin:0}.grey video{filter:grayscale(1)}video{${transition}}</style><div id="main" style="position:relative;width:320px;height:180px"><video style="position:absolute;inset:0;width:320px;height:180px"></video>${CASES.dark.over}</div>` }))
     await page.goto('https://viewer.invalid/')
     await page.addScriptTag({ content: bundle.outputFiles[0].text })
     const got = await page.evaluate(async () => {
@@ -103,13 +103,20 @@ test('Row 1449: a live region cut from the screen shows a layer of the page once
       const source = document.createElement('canvas'); source.width = 320; source.height = 180; source.getContext('2d').fillRect(0, 0, 320, 180)
       const writer = surface.sinkFactory?.().getWriter(), writeFrame = writer && (image => { void writer.write(image) })
       for (let i = 0; i < 12; i += 1) { surface.present(source, { x: 0, y: 0, width: 320, height: 180, scale: 1, layered: true }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) }); await new Promise(done => setTimeout(done, 40)) }
-      const on = video.style.filter, same = await change([{ op: 'attr', id: 'n1', name: 'class', value: 'x' }]) === first, still = video.style.filter === on
+      const on = video.style.filter, atOnce = getComputedStyle(video).filter === on, same = await change([{ op: 'attr', id: 'n1', name: 'class', value: 'x' }]) === first, still = video.style.filter === on
       main.className = 'grey'
       const other = await change([{ op: 'attr', id: 'n1', name: 'class', value: 'grey' }]) !== first
+      // The page writes the element's own style, with a filter: that one is the author's from now on.
+      main.className = ''; video.style.filter = 'sepia(1)'
       surface.close()
-      return { on: on !== '', same, still, other, left: video.style.filter }
+      const author = video.style.filter
+      video.style.filter = ''; const second = await RegionSurface.openMirror2RegionSurface(video, [320, 180], document, () => () => {}, undefined, false)
+      const writer2 = second.sinkFactory?.().getWriter(), writeFrame2 = writer2 && (image => { void writer2.write(image) })
+      for (let i = 0; i < 12; i += 1) { second.present(source, { x: 0, y: 0, width: 320, height: 180, scale: 1, layered: true }, { sequence: i + 1, stream: 1, ...(writeFrame2 ? { writeFrame: writeFrame2 } : {}) }); await new Promise(done => setTimeout(done, 40)) }
+      const again = video.style.filter !== ''; second.close()
+      return { on: on !== '', atOnce, same, still, other, author, again, left: video.style.filter, after: getComputedStyle(video).filter, transition: video.style.transition }
     })
-    assert.deepEqual(got, { on: true, same: true, still: true, other: true, left: '' }); await page.close()
+    assert.deepEqual(got, { on: true, atOnce: true, same: true, still: true, other: true, author: 'sepia(1)', again: true, left: '', after: 'none', transition: '' }); await page.close()
   })
   await t.test('own pixels of the video, and layers that are not even, stay as they were', async () => {
     const own = await run(CASES.dark.over, '', [136, 153, 170], false)
