@@ -199,13 +199,6 @@ impl KernelRuntimeState {
         else {
             return Ok(None);
         };
-        if !remote_execution.relay_peer_protocol_compatible() {
-            return Err(DaemonError::LocalTransport {
-                operation: "cancel remote prompt",
-                message: "worker relay peer protocol does not support run-scoped cancellation"
-                    .to_string(),
-            });
-        }
         let delivered_run_id = active_prompt.durable_delivery_provider_run_id();
         if active_prompt.durable_delivery_phase()
             != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
