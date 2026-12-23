@@ -69,7 +69,8 @@ pub trait CallAudioBridge: Send + Sync {
         Ok(())
     }
     /// Moves the call between the person and the agent with the mute of the part that starts: the person's muted
-    /// microphone and a muted agent are two things, neither carries over to the other (row 1845).
+    /// microphone and a muted agent are two things, neither carries over to the other (row 1845). When the agent cannot
+    /// have the call's sound, the person keeps it as it was.
     fn hand_over(&self, call_id: &str, to: CallAudioUse, muted: bool) -> Result<(), DaemonError> {
         let route = self.audio_route(call_id);
         let settle = |wanted: bool| match route {
@@ -79,18 +80,38 @@ pub trait CallAudioBridge: Send + Sync {
             _ => Ok(()),
         };
         // Silence first, sound last: nobody is heard for a moment in between.
-        if muted {
-            settle(true)?;
+        let moved = (|| {
+            if muted {
+                settle(true)?;
+            }
+            match to {
+                CallAudioUse::Person => self.hand_to_person(call_id)?,
+                CallAudioUse::KernelVoice => self.hand_to_kernel_voice(call_id)?,
+            }
+            if muted {
+                Ok(())
+            } else {
+                settle(false)
+            }
+        })();
+        if moved.is_err() && to == CallAudioUse::KernelVoice {
+            let back = self.hand_to_person(call_id).and_then(|()| {
+                match (route, self.audio_route(call_id)) {
+                    (Some(was), Some(now)) if was.muted != now.muted => {
+                        self.set_audio_route(call_id, was.muted, now.speaker)
+                    }
+                    _ => Ok(()),
+                }
+            });
+            if let Err(error) = back {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the person's microphone did not come back after a refused hand-over",
+                    serde_json::json!({ "modem_call_id": call_id, "error": error.to_string() }),
+                );
+            }
         }
-        match to {
-            CallAudioUse::Person => self.hand_to_person(call_id)?,
-            CallAudioUse::KernelVoice => self.hand_to_kernel_voice(call_id)?,
-        }
-        if muted {
-            Ok(())
-        } else {
-            settle(false)
-        }
+        moved
     }
     /// The phone's own output during the agent's part: the person hears the agent there beside the caller, at the
     /// ear or on the loudspeaker. `None` when this device cannot do it. It ends with [`Self::hand_to_person`] and

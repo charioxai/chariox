@@ -794,7 +794,10 @@ impl CallAudioBridge for DspCallBridge {
         let mut active = self.lock();
         let current = active
             .as_mut()
-            .filter(|current| current.call_id == handle.call_id)?;
+            // The person may have taken the call over while the agent's voice was opening.
+            .filter(|current| {
+                current.call_id == handle.call_id && current.audio_use == CallAudioUse::KernelVoice
+            })?;
         self.close_person_output(current);
         let opened = self.mixer.read().and_then(|now| {
             let mut saved = MixerValues::new();

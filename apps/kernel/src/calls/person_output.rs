@@ -95,6 +95,13 @@ impl PersonCallOutput {
         }
     }
 
+    /// The player ends here on purpose: the next words start a new one at once, that is no failure.
+    fn between_words(&self) -> Option<Arc<AlsaCallAudioSink>> {
+        let mut state = self.lock();
+        state.last_spawn = None;
+        state.sink.clone()
+    }
+
     fn warn(&self, message: &str, error: Option<&DaemonError>) {
         crate::logging::warn_with_fields(
             "calls.audio",
@@ -144,13 +151,13 @@ impl CallAudioSink for PersonCallOutput {
     }
 
     fn stop_playback(&self) -> Result<(), DaemonError> {
-        let sink = {
-            let mut state = self.lock();
-            // The next words start a new player at once; that is no failure.
-            state.last_spawn = None;
-            state.sink.clone()
-        };
-        sink.map_or(Ok(()), |sink| sink.stop_playback())
+        self.between_words()
+            .map_or(Ok(()), |sink| sink.stop_playback())
+    }
+
+    fn finish_turn_playback(&self) -> Result<(), DaemonError> {
+        self.between_words()
+            .map_or(Ok(()), |sink| sink.finish_turn_playback())
     }
 }
 

@@ -1081,6 +1081,14 @@ impl CallAudioSink for AgentVoiceSink {
         stopped
     }
 
+    /// The person's player closes between two replies instead of running dry. The line's stays open, as before.
+    fn finish_turn_playback(&self) -> Result<(), DaemonError> {
+        if let Some(person) = &self.person {
+            let _ = person.finish_turn_playback();
+        }
+        Ok(())
+    }
+
     fn silence_line(&self) -> Result<(), DaemonError> {
         self.line.stop_playback()
     }

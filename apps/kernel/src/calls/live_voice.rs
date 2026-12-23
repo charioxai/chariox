@@ -517,7 +517,7 @@ pub async fn run_live_voice(
     };
     // The opening line is under way: `open` asked for it.
     let mut response_active = true;
-    let mut reply_on_line = false;
+    let mut reply = ReplyProgress::default();
     let mut spoke = false;
     // A reply on the line that has not finished playing: a caller who starts now interrupts it.
     let mut reply_playing = false;
@@ -579,7 +579,7 @@ pub async fn run_live_voice(
                 let caller_speaking =
                     caller_turn_open || caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
                 let pause = if conversation.farewell_queued() { FAREWELL_SETTLE } else { GUIDANCE_PAUSE };
-                // A mute takes the voice from the caller at the sink; the person hears the sentence out.
+                // A mute takes the voice from the caller at the sink; the person hears the reply out that is on the line.
                 let muted = conversation.is_muted();
                 if muted || response_active || !outbound.is_empty() || caller_speaking {
                     line_quiet_since = Instant::now();
@@ -600,7 +600,7 @@ pub async fn run_live_voice(
                         sink.as_ref(),
                         &conversation,
                         &mut spoke,
-                        &mut reply_on_line,
+                        &mut reply,
                         &mut reply_playing,
                         audio_verbose,
                         &mut verbose_tick_counter,
@@ -608,17 +608,19 @@ pub async fn run_live_voice(
                     ) {
                         break 'voice None;
                     }
-                } else if !response_active {
-                    pacer.reset_burst();
-                    if reply_playing {
-                        reply_playing = false;
-                        let _ = sink.finish_turn_playback();
-                        conversation.time(|timer| timer.reply_finished());
-                    }
-                } else {
+                } else if response_active {
                     pacer.note_tick(Instant::now());
+                } else {
+                    pacer.reset_burst();
                 }
-                conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), None);
+                let waits = reply.waits(conversation.is_muted());
+                if reply_playing && (waits || (outbound.is_empty() && !response_active)) {
+                    reply_playing = false;
+                    let _ = sink.finish_turn_playback();
+                    conversation.time(|timer| timer.reply_finished());
+                }
+                let talks = !waits && (response_active || !outbound.is_empty());
+                conversation.set_speaking(talks || held.is_some(), None);
             }
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
@@ -655,14 +657,14 @@ pub async fn run_live_voice(
                     }
                     // Flush the first due frames immediately on burst start rather than waiting up
                     // to 20 ms for the next pacer tick (row 1334).
-                    if !reply_on_line && outbound.len() >= VAD_FRAME_BYTES {
+                    if !reply.begun && outbound.len() >= VAD_FRAME_BYTES {
                         if !write_due_playback(
                             &mut outbound,
                             &mut pacer,
                             sink.as_ref(),
                             &conversation,
                             &mut spoke,
-                            &mut reply_on_line,
+                            &mut reply,
                             &mut reply_playing,
                             audio_verbose,
                             &mut verbose_tick_counter,
@@ -670,16 +672,20 @@ pub async fn run_live_voice(
                         ) {
                             break 'voice None;
                         }
-                        conversation.set_speaking(true, None);
+                        if reply.begun {
+                            conversation.set_speaking(true, None);
+                        }
                     }
                 }
                 Ok(DuplexAction::StopPlayback) => {
                     // The service stops its reply whenever the caller starts; it is an interruption only when the
-                    // caller talked over a reply that was still playing.
+                    // caller talked over a reply that was still playing, not over one that waits for the unmute.
+                    let muted = conversation.is_muted();
                     let was_playing = response_active || !outbound.is_empty() || reply_playing;
-                    if response_active || !outbound.is_empty() {
+                    if !reply.waits(muted) && (response_active || !outbound.is_empty()) {
                         conversation.barged_in();
                     }
+                    reply.interrupted(muted);
                     outbound.clear();
                     pacer.reset_burst();
                     if let Some(resampler) = downlink_resampler.as_mut() {
@@ -699,27 +705,28 @@ pub async fn run_live_voice(
                     if role.eq_ignore_ascii_case("user") {
                         conversation.caller_said_live(text);
                     } else {
-                        conversation.voice_said(&text);
+                        reply.said(text, &conversation);
                     }
                 }
                 Ok(DuplexAction::Mark(mark)) => {
                     let now = Instant::now();
+                    let talks = !reply.waits(conversation.is_muted()) && (response_active || !outbound.is_empty());
                     match mark {
                         DuplexMark::CallerSpeechStarted => {
                             caller_turn_open = true;
                             conversation.time(|timer| timer.caller_started());
-                            conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(true));
+                            conversation.set_speaking(talks || held.is_some(), Some(true));
                         }
                         DuplexMark::CallerSpeechStopped => {
                             caller_turn_open = false;
                             conversation.time(|timer| timer.endpoint(now));
-                            conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(false));
+                            conversation.set_speaking(talks || held.is_some(), Some(false));
                         }
                         DuplexMark::ResponseStarted => {
                             // An answer means the caller's turn is over, also for a service that never marks its end.
                             caller_turn_open = false;
                             response_active = true;
-                            reply_on_line = false;
+                            reply.started(outbound.len());
                             if outbound.is_empty() {
                                 pacer.reset_burst();
                             }
@@ -813,6 +820,80 @@ fn schedule_warm_sink(
     }));
 }
 
+/// Where the voice's current reply stands between the service and the line. A reply that begins while the agent is
+/// muted waits whole for the unmute, as the cascade's words do; one that is on the line then is heard out by the
+/// person (row 1845).
+#[derive(Default)]
+struct ReplyProgress {
+    /// Its first frame was played.
+    begun: bool,
+    /// What still plays of the reply before it, in bytes at the head of the queue.
+    earlier: usize,
+    /// It waited for an unmute: its time to the line says nothing about the voice.
+    waited: bool,
+    /// The caller spoke before anybody heard it.
+    dropped: bool,
+    /// Its words, for the transcript once it begins.
+    words: Vec<String>,
+}
+
+impl ReplyProgress {
+    fn waits(&self, muted: bool) -> bool {
+        muted && !self.begun && self.earlier == 0
+    }
+
+    /// The service starts a reply while `queued` bytes still wait to be played. It joins a reply that nobody heard yet.
+    fn started(&mut self, queued: usize) {
+        self.dropped = false;
+        if self.begun || queued == 0 {
+            *self = Self {
+                earlier: queued,
+                ..Self::default()
+            };
+        }
+    }
+
+    fn interrupted(&mut self, muted: bool) {
+        *self = Self {
+            begun: self.begun,
+            dropped: self.dropped || (muted && !self.begun),
+            ..Self::default()
+        };
+    }
+
+    /// The voice's words for one reply: in the transcript when they are heard, never when they were not.
+    fn said(&mut self, text: String, conversation: &AgentConversation) {
+        if self.dropped {
+            return;
+        }
+        if !self.words.is_empty() || (conversation.is_muted() && !self.begun) {
+            self.words.push(text);
+        } else {
+            conversation.voice_said(&text);
+        }
+    }
+
+    /// `bytes` were played.
+    fn played(&mut self, bytes: usize, conversation: &AgentConversation) {
+        if self.earlier > 0 {
+            self.earlier = self.earlier.saturating_sub(bytes);
+            return;
+        }
+        if std::mem::replace(&mut self.begun, true) {
+            return;
+        }
+        if std::mem::take(&mut self.waited) {
+            conversation.time(|timer| timer.set_aside());
+        } else {
+            conversation.time(|timer| timer.mark(CallVoiceStage::FirstAudioOut, Instant::now()));
+            conversation.log_reply_timing();
+        }
+        for text in std::mem::take(&mut self.words) {
+            conversation.voice_said(&text);
+        }
+    }
+}
+
 /// Writes due 20 ms frames from `outbound` to `sink`, updating `PlaybackPacer` and `TurnTimer`.
 /// Returns `false` if the sink failed so the caller terminates the voice loop cleanly.
 #[allow(clippy::too_many_arguments)]
@@ -822,34 +903,38 @@ fn write_due_playback(
     sink: &dyn CallAudioSink,
     conversation: &AgentConversation,
     spoke: &mut bool,
-    reply_on_line: &mut bool,
+    reply: &mut ReplyProgress,
     reply_playing: &mut bool,
     audio_verbose: bool,
     verbose_tick_counter: &mut u64,
     downlink_in_hz: u32,
 ) -> bool {
+    if reply.waits(conversation.is_muted()) {
+        reply.waited = true;
+        pacer.reset_burst();
+        return true;
+    }
     let before_underruns = pacer.stats().underruns;
     let due = pacer.frames_due(Instant::now());
     let mut written_this_tick = 0usize;
     for _ in 0..due {
-        if outbound.is_empty() {
+        let muted = conversation.is_muted();
+        if outbound.is_empty() || reply.waits(muted) {
             break;
         }
-        let frame: Vec<u8> = outbound
-            .drain(..VAD_FRAME_BYTES.min(outbound.len()))
-            .collect();
+        let mut len = VAD_FRAME_BYTES.min(outbound.len());
+        if muted && !reply.begun {
+            len = len.min(reply.earlier);
+        }
+        let frame: Vec<u8> = outbound.drain(..len).collect();
         if sink.write_16khz_pcm(&frame).is_err() {
             return false;
         }
         pacer.record_frame_written();
         written_this_tick += 1;
         *spoke = true;
-        if !*reply_on_line {
-            *reply_on_line = true;
-            *reply_playing = true;
-            conversation.time(|timer| timer.mark(CallVoiceStage::FirstAudioOut, Instant::now()));
-            conversation.log_reply_timing();
-        }
+        *reply_playing = true;
+        reply.played(len, conversation);
     }
     if audio_verbose {
         *verbose_tick_counter += 1;

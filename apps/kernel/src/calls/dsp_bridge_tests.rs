@@ -44,6 +44,7 @@ cset)
 	want=$3
 	echo "$name=$want" >> "$dir/cset.log"
     if [ "$want" = ZERO ] && [ -f "$dir/ignore-cut" ]; then exit 0; fi
+    if grep -qxF "$name=$want" "$dir/fail-cset" 2>/dev/null; then echo "amixer: Input/output error" >&2; exit 1; fi
 	found=0
 	: > "$dir/controls.new"
 	while IFS=$'\t' read -r cname type value items; do
@@ -1449,4 +1450,92 @@ fn row_1845_a_phone_output_that_fails_leaves_the_call_alone_and_is_not_started_i
     bridge.set_audio_route("8", false, true).unwrap();
     bridge.stop_bridge("8").unwrap();
     assert_eq!(stock.mixer(), before);
+}
+
+/// The agent cannot have the call's sound: the person keeps the call with their microphone as it was, and muting and
+/// unmuting it goes on working (row 1845).
+#[test]
+fn row_1845_a_refused_hand_over_gives_the_person_their_microphone_back() {
+    for muted in [true, false] {
+        let phone = Phone::new(
+            "q6-hand-over-refused",
+            &card_with_person_output("off"),
+            "b true\n",
+        );
+        let before = phone.mixer();
+        let bridge = agent_bridge(&phone);
+        bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+        bridge.set_audio_route("7", muted, false).unwrap();
+        let fails = phone.dir.path().join("fail-cset");
+        std::fs::write(&fails, format!("{PLAYBACK_MIXER}=on\n")).unwrap();
+
+        assert!(bridge
+            .hand_over("7", CallAudioUse::KernelVoice, false)
+            .is_err());
+        let microphone = |muted: bool| {
+            if muted {
+                "ZERO"
+            } else {
+                before[MIC_MUX].as_str()
+            }
+        };
+        assert_eq!(phone.mixer()[MIC_MUX], microphone(muted), "muted {muted}");
+        assert_eq!(bridge.audio_route("7").unwrap().muted, muted);
+        for muted in [false, true, false] {
+            bridge.set_audio_route("7", muted, false).unwrap();
+            assert_eq!(phone.mixer()[MIC_MUX], microphone(muted));
+        }
+
+        std::fs::remove_file(fails).unwrap();
+        bridge
+            .hand_over("7", CallAudioUse::KernelVoice, false)
+            .expect("the next press works");
+        assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+        assert_eq!(phone.mixer()[PLAYBACK_MIXER], "on");
+        bridge.stop_bridge("7").unwrap();
+        assert_eq!(phone.mixer(), before);
+    }
+}
+
+/// The person takes the call over while the agent's voice still opens: nothing of the agent opens on the phone.
+#[test]
+fn row_1845_no_agent_sound_opens_on_a_call_the_person_has_taken_over() {
+    let phone = Phone::new(
+        "q6-person-took-over",
+        &card_with_person_output("off"),
+        "b true\n",
+    );
+    let before = phone.mixer();
+    let bridge = agent_bridge(&phone);
+    let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+    bridge.hand_over("7", CallAudioUse::Person, false).unwrap();
+    assert!(bridge.open_person_output(&handle).is_none());
+    assert_eq!(phone.mixer()[PERSON_EARPIECE], "off");
+    assert_eq!(phone.mixer()[PERSON_SPEAKER], "off");
+    bridge.stop_bridge("7").unwrap();
+    assert_eq!(phone.mixer(), before);
+}
+
+/// Between two replies the person's player closes; the next reply starts it again at once and loses nothing.
+#[test]
+fn row_1845_the_persons_player_closes_between_two_replies() {
+    let phone = Phone::new(
+        "q6-person-turns",
+        &card_with_person_output("off"),
+        "b true\n",
+    );
+    let bridge = agent_bridge(&phone);
+    let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+    let person = bridge.open_person_output(&handle).unwrap();
+    for reply in 1..=3 {
+        for _ in 0..2 {
+            person.write_16khz_pcm(&[1; 640]).unwrap();
+        }
+        person.finish_turn_playback().unwrap();
+        wait_until("the reply plays whole", || {
+            heard(&phone, "hw:0,2").len() == reply * 1280
+        });
+        assert_eq!(phone.log("aplay.log").len(), reply, "one player per reply");
+    }
+    bridge.stop_bridge("7").unwrap();
 }
