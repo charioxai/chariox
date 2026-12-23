@@ -81,10 +81,6 @@ pub(super) fn location_query(directory: &Path) -> String {
 }
 
 impl OpenCodeClient {
-    pub(in crate::provider) fn is_version_2(&self) -> bool {
-        crate::provider::opencode::server_access::is_version_2(&self.base_url)
-    }
-
     pub(super) fn v2_data<T: DeserializeOwned>(&self, path: &str) -> Result<T, DaemonError> {
         self.send_json_request::<Answer<T>>("GET", path, None)
             .map(|answer| answer.data)
@@ -148,7 +144,7 @@ impl OpenCodeClient {
         ))
     }
 
-    /// The skills and agents of `directory`, in the form of the version 1 listing.
+    /// The skills and agents of `directory`, in the form the kernel reads.
     pub(super) fn v2_skill_listing(&self, directory: &Path) -> Result<(Value, Value), DaemonError> {
         let query = location_query(directory);
         let skills: Vec<Value> = self.v2_data(&format!("/api/skill?{query}"))?;
@@ -184,7 +180,7 @@ impl OpenCodeClient {
         Ok(true)
     }
 
-    /// Name, state and error of each tool server, in the form of the version 1 answer.
+    /// Name, state and error of each tool server.
     pub(super) fn v2_mcp_status(&self) -> Result<Value, DaemonError> {
         let servers: Vec<McpServer> = self.v2_data("/api/mcp")?;
         Ok(Value::Object(

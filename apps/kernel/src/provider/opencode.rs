@@ -49,8 +49,56 @@ pub fn resolve_opencode_executable() -> Result<PathBuf, DaemonError> {
     resolve_opencode_executable_unlocked()
 }
 
-/// The number in what `opencode --version` prints: `1.19.0`, or `opencode v2.6.7` from version 2.
-pub(crate) fn opencode_version_number(printed: &str) -> Option<&str> {
+/// What `opencode --version` of this program prints, asked once per installed file.
+pub(crate) fn installed_opencode_version(executable: &Path) -> Option<String> {
+    crate::provider::cached_provider_version_probe(
+        "opencode:version",
+        executable,
+        || {
+            let command = crate::provider::managed_isolated_utility_command(
+                executable.display().to_string(),
+                vec!["--version".into()],
+                BTreeMap::new(),
+                None,
+                "opencode:version",
+            )
+            .map_err(|error| error.to_string())?;
+            let output = crate::runtime::bounded_process::capture::capture(
+                command,
+                std::time::Duration::from_secs(5),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            std::str::from_utf8(&output.stdout)
+                .ok()
+                .filter(|_| output.status.success())
+                .and_then(opencode_version_number)
+                .map(str::to_string)
+                .ok_or_else(|| "OpenCode printed no version".to_string())
+        },
+        std::convert::identity,
+    )
+    .ok()
+}
+
+/// Says how to update an OpenCode this kernel cannot talk to, before an agent waits for it.
+fn require_opencode_2(executable: &Path) -> Result<(), DaemonError> {
+    let Some(version) = installed_opencode_version(executable) else {
+        return Ok(());
+    };
+    if version.split('.').next() != Some("1") && !version.starts_with("0.") {
+        return Ok(());
+    }
+    let command = crate::provider_updates::opencode_2_command(executable);
+    Err(DaemonError::LocalTransport {
+        operation: OPENCODE_CATALOG_START,
+        message: format!(
+            "Chariox needs OpenCode 2, and this machine has OpenCode {version}. Update it with `{command}`, then try again."
+        ),
+    })
+}
+
+/// The number in `opencode v2.6.7`; version 1 prints the number alone.
+fn opencode_version_number(printed: &str) -> Option<&str> {
     let number = printed.split_whitespace().last()?.trim_start_matches('v');
     (number.len() <= 32
         && number.split('.').count() == 3
@@ -170,6 +218,7 @@ fn plan_opencode_request_with_port(
     port: u16,
 ) -> Result<ProviderLaunchResult, DaemonError> {
     let executable = resolve_opencode_executable_for_launch(Some(request))?;
+    require_opencode_2(&executable)?;
     hand_over_opencode_sign_ins(&request.provider_account_env)?;
     let base_url = (port > 0).then(|| format!("http://127.0.0.1:{port}"));
     let mut environment = runtime_mcp_env(Some(request))?;
@@ -324,6 +373,28 @@ mod tests {
             .local_addr()
             .expect("listener should expose a local address")
             .port()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_opencode_is_refused_with_the_way_to_update() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = env_guard();
+        let folder = crate::test_support::TestTempDir::new("opencode-1-sentence");
+        for (printed, refused) in [("1.19.6", true), ("opencode v2.6.7", false), ("x", false)] {
+            let program = folder.path().join(format!("opencode-{}", printed.len()));
+            fs::write(&program, format!("#!/bin/sh\necho {printed}\n")).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            let told = super::require_opencode_2(&program).map_err(|error| error.to_string());
+            assert_eq!(told.is_err(), refused, "{printed}: {told:?}");
+            if let Err(told) = told {
+                assert!(
+                    told.contains("needs OpenCode 2, and this machine has OpenCode 1.19.6")
+                        && told.contains("`curl -fsSL https://opencode.ai/install | bash`"),
+                    "{told}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -532,7 +603,7 @@ mod tests {
         assert!(config.contains("http://127.0.0.1:43120/mcp"));
         assert!(config.contains("Bearer token-123"));
         assert!(config.contains("\"oauth\":false"));
-        assert!(config.contains("\"timeout\":300000"));
+        assert!(config.contains("\"timeout\":{\"execution\":300000}"));
     }
 
     #[test]
@@ -698,7 +769,7 @@ mod tests {
         assert!(config.contains("http://127.0.0.1:43120/mcp/proxy/browser"));
         assert!(config.contains("Bearer token-123"));
         assert!(config.contains("\"oauth\":false"));
-        assert!(config.contains("\"timeout\":45000"));
+        assert!(config.contains("\"timeout\":{\"execution\":45000}"));
         assert!(!config.contains("@playwright/mcp@latest"));
     }
 

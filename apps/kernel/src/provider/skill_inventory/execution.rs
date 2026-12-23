@@ -101,8 +101,7 @@ pub struct ProviderListing<'a> {
 }
 
 /// The inventory of one binding through the provider's documented listing:
-/// Codex skills/list, OpenCode's /skill (files when its server does not list
-/// skills), Claude's skill folders.
+/// Codex skills/list, OpenCode's skill list, Claude's skill folders.
 pub fn inventory_for_binding(
     binding: &SkillInventoryBinding,
     cache: &mut NativeSkillInventoryCache,
@@ -131,15 +130,13 @@ pub fn inventory_for_binding(
                         .ok_or_else(|| failure("OpenCode has no official server endpoint"))?,
                 )?;
                 let agent = listing.opencode_agent;
-                match client.native_skill_candidates(cwd, agent)? {
+                let listed = client.native_skill_candidates(cwd, agent)?;
+                match filesystem() {
+                    Ok(on_disk) if client.reload_stale_skills(cwd, &listed, &on_disk)? => {
+                        client.native_skill_candidates(cwd, agent)
+                    }
                     // A failed skill-root scan leaves the official listing as it is.
-                    Some(listed) => match filesystem() {
-                        Ok(on_disk) if client.reload_stale_skills(cwd, &listed, &on_disk)? => client
-                            .native_skill_candidates(cwd, agent)?
-                            .ok_or_else(|| failure("OpenCode stopped advertising its skill inventory after a reload")),
-                        _ => Ok(listed),
-                    },
-                    None => filesystem(),
+                    _ => Ok(listed),
                 }
             }
             _ if crate::provider::provider_descriptor(binding.provider.as_str()).is_some_and(

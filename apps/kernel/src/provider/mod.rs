@@ -224,10 +224,10 @@ pub(crate) use mcp_proxy::{
 pub(crate) use opencode::OPENCODE_CATALOG_START;
 pub(crate) use opencode::{
     add_opencode_key, apply_opencode_discovery_environment, ensure_opencode_account_endpoint,
-    get_cached_opencode_skills, hand_over_opencode_sign_ins, invalidate_opencode_account_endpoint,
-    isolate_opencode_discovery_configuration, load_or_fetch_opencode_catalog,
-    opencode_cache_profile_generation, opencode_names_no_sign_in, opencode_sign_ins,
-    opencode_sign_ins_of_home, opencode_version_number, refresh_opencode_sign_ins,
+    get_cached_opencode_skills, hand_over_opencode_sign_ins, installed_opencode_version,
+    invalidate_opencode_account_endpoint, isolate_opencode_discovery_configuration,
+    load_or_fetch_opencode_catalog, opencode_cache_profile_generation, opencode_names_no_sign_in,
+    opencode_sign_ins, opencode_sign_ins_of_home, refresh_opencode_sign_ins,
     refresh_used_opencode_sign_ins, shutdown_opencode_account_endpoints,
     store_cached_opencode_skills, CachedOpenCodeSkills, OpenCodeDiscoveryConfigDirectory,
     OPENCODE_SIGN_INS_FILE,

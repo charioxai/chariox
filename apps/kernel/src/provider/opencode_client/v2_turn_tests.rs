@@ -250,3 +250,85 @@ fn unknown_and_unreadable_events_are_passed_over() {
         assert!(translation.translate(payload).is_empty(), "{payload}");
     }
 }
+
+/// A failure before any reply keeps OpenCode's own words and gets its kind from the HTTP status,
+/// the type of the error or its text.
+#[test]
+fn a_failure_without_a_reply_is_typed_and_keeps_its_words() {
+    use crate::provider::{TurnOutcome, TurnOutcomeKind::*};
+    for (kind, status, message, expected, retryable) in [
+        (
+            "api_error",
+            Some(401),
+            "Request rejected",
+            SignInRequired,
+            false,
+        ),
+        (
+            "api_error",
+            Some(403),
+            "Invalid API key",
+            SignInRequired,
+            false,
+        ),
+        (
+            "api_error",
+            Some(403),
+            "permission_error: model access denied",
+            ModelRefused,
+            false,
+        ),
+        (
+            "api_error",
+            Some(429),
+            "Rate limit exceeded",
+            UsageLimit,
+            true,
+        ),
+        ("api_error", Some(529), "Overloaded", Overloaded, true),
+        ("api_error", Some(500), "Internal Server Error", Other, true),
+        ("context_overflow", None, "Request rejected", Other, false),
+        ("aborted", None, "Request rejected", Cancelled, false),
+        (
+            "unknown",
+            None,
+            "Model not found: opencode/glm-5.3-flash. Did you mean: glm-5.3-flash-free?",
+            ModelRefused,
+            false,
+        ),
+        (
+            "unknown",
+            None,
+            "Unable to connect. Is the computer able to access the url?",
+            Network,
+            true,
+        ),
+    ] {
+        let mut error = serde_json::json!({"type": kind, "message": message});
+        if let Some(status) = status {
+            error["status"] = status.into();
+        }
+        let event = serde_json::json!({"type": "session.execution.failed", "created": 1,
+            "data": {"sessionID": "s", "error": error}});
+        let events = EventTranslation::default().translate(&event.to_string());
+        let OpenCodeEvent::SessionError { message: told, .. } = &events[0] else {
+            panic!("a failure without a reply is one of the conversation: {events:?}");
+        };
+        assert_eq!(
+            TurnOutcome::classify("opencode", told),
+            TurnOutcome::new(expected, retryable, message),
+            "{kind} {status:?}"
+        );
+    }
+}
+
+#[test]
+fn a_failure_without_words_gets_the_kernels_own() {
+    let events = EventTranslation::default().translate(
+        r#"{"type":"session.execution.failed","created":1,"data":{"sessionID":"s","error":{"type":"unknown"}}}"#,
+    );
+    let OpenCodeEvent::SessionError { message, .. } = &events[0] else {
+        panic!("a failure without a reply is one of the conversation: {events:?}");
+    };
+    assert_eq!(message, "OpenCode could not finish this request.");
+}

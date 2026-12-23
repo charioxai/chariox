@@ -49,30 +49,7 @@ pub(super) struct OpenCodeAgentInfo {
 
 impl OpenCodeClient {
     pub fn configured_defaults(&self) -> Result<OpenCodeConfiguredDefaults, DaemonError> {
-        if self.is_version_2() {
-            let (config, agents) = self.v2_defaults_sources()?;
-            return Ok(resolve_configured_defaults(&config, &agents));
-        }
-        let config: OpenCodeConfig = match self.send_json_request("GET", "/config", None) {
-            Ok(config) => config,
-            Err(DaemonError::ProviderProtocol {
-                operation: "configuration_read",
-                message,
-                ..
-            }) if message == "OpenCode returned HTTP 404" => {
-                return Ok(OpenCodeConfiguredDefaults::default());
-            }
-            Err(error) => return Err(error),
-        };
-        let agents = match self.send_json_request("GET", "/agent", None) {
-            Ok::<serde_json::Value, _>(value) => parse_agent_infos(value),
-            Err(DaemonError::ProviderProtocol {
-                operation: "agent_catalog",
-                message,
-                ..
-            }) if message == "OpenCode returned HTTP 404" => Vec::new(),
-            Err(error) => return Err(error),
-        };
+        let (config, agents) = self.v2_defaults_sources()?;
         Ok(resolve_configured_defaults(&config, &agents))
     }
 }
@@ -130,78 +107,4 @@ pub(super) fn resolve_configured_defaults(
         agent_variant,
         top_level_model,
     }
-}
-
-pub(super) fn parse_agent_infos(value: serde_json::Value) -> Vec<OpenCodeAgentInfo> {
-    value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(parse_agent_info)
-        .collect()
-}
-
-fn parse_agent_info(value: &serde_json::Value) -> Option<OpenCodeAgentInfo> {
-    let object = value.as_object()?;
-    let name = object.get("name")?.as_str()?.trim();
-    if name.is_empty() {
-        return None;
-    }
-
-    let mode = object
-        .get("mode")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("primary")
-        .to_string();
-    let hidden = object.get("hidden").and_then(|value| value.as_bool());
-    let model = parse_agent_model(object.get("model"));
-    let variant = object
-        .get("variant")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-
-    Some(OpenCodeAgentInfo {
-        name: name.to_string(),
-        mode,
-        hidden,
-        model,
-        variant,
-    })
-}
-
-fn parse_agent_model(value: Option<&serde_json::Value>) -> Option<OpenCodeSelectedModel> {
-    let value = value?;
-    if let Some(model) = value.as_object() {
-        let provider_id = model
-            .get("providerID")
-            .and_then(|value| value.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())?;
-        let model_id = model
-            .get("modelID")
-            .and_then(|value| value.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())?;
-        return Some(OpenCodeSelectedModel {
-            provider_id: provider_id.to_string(),
-            model_id: model_id.to_string(),
-        });
-    }
-
-    let raw = value.as_str()?.trim();
-    let (provider_id, model_id) = raw.split_once('/')?;
-    let provider_id = provider_id.trim();
-    let model_id = model_id.trim();
-    if provider_id.is_empty() || model_id.is_empty() {
-        return None;
-    }
-
-    Some(OpenCodeSelectedModel {
-        provider_id: provider_id.to_string(),
-        model_id: model_id.to_string(),
-    })
 }

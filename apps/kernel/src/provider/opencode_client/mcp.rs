@@ -7,27 +7,14 @@ use crate::error::DaemonError;
 use super::OpenCodeClient;
 
 impl OpenCodeClient {
-    pub fn add_mcp_server(&self, name: &str, config: serde_json::Value) -> Result<(), DaemonError> {
-        let _: serde_json::Value = self.send_json_request(
-            "POST",
-            "/mcp",
-            Some(&serde_json::json!({ "name": name, "config": config })),
-        )?;
-        Ok(())
-    }
-
     pub fn connect_mcp_server(&self, name: &str) -> Result<(), DaemonError> {
-        if self.is_version_2() {
-            let name = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
-            return self.v2_send(
-                "POST",
-                &format!("/api/experimental/mcp/{name}/connect"),
-                None,
-                "mcp_connect",
-            );
-        }
-        let _: bool = self.send_json_request("POST", &format!("/mcp/{name}/connect"), None)?;
-        Ok(())
+        let name = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
+        self.v2_send(
+            "POST",
+            &format!("/api/experimental/mcp/{name}/connect"),
+            None,
+            "mcp_connect",
+        )
     }
 
     pub fn connect_mcp_server_with_retry(
@@ -60,12 +47,7 @@ impl OpenCodeClient {
         let deadline = Instant::now() + timeout;
 
         loop {
-            let answer = if self.is_version_2() {
-                self.v2_mcp_status()
-            } else {
-                self.send_json_request("GET", "/mcp", None)
-            };
-            let statuses: serde_json::Value = match answer {
+            let statuses: serde_json::Value = match self.v2_mcp_status() {
                 Ok(statuses) => statuses,
                 Err(_) if Instant::now() < deadline => {
                     std::thread::sleep(retry_interval);
@@ -122,13 +104,13 @@ mod tests {
             .port();
         let server = thread::spawn(move || {
             for body in [
-                r#"{"chariox":{"status":"disabled"}}"#,
-                r#"{"chariox":{"status":"connected"}}"#,
+                r#"{"data":[{"name":"chariox","status":{"status":"pending"}}]}"#,
+                r#"{"data":[{"name":"chariox","status":{"status":"connected"}}]}"#,
             ] {
                 let (mut stream, _) = listener.accept().expect("client should connect");
                 let mut request = [0_u8; 1024];
                 let size = stream.read(&mut request).expect("request should read");
-                assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /mcp "));
+                assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /api/mcp "));
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),

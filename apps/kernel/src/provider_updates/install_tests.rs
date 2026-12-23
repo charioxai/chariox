@@ -133,12 +133,59 @@ fn claude_and_opencode_npm_installs_read_their_official_package() {
         }
     );
 
-    let opencode = temp.path().join("node_modules/opencode-ai");
-    package(&opencode, "opencode-ai", "1.19.0");
-    let executable = file(&opencode.join("bin/opencode.exe"), "");
-    let install = install_of(ComponentId::Opencode, &executable);
-    assert_eq!(install.root, canonical(&opencode));
-    assert_eq!(install.installed_version.as_deref(), Some("1.19.0"));
+    let opencode = temp.path().join("node_modules/@opencode/cli");
+    package(&opencode, "@opencode/cli", "2.6.7");
+    let platform = temp.path().join("node_modules/@opencode/cli-linux-x64");
+    package(&platform, "@opencode/cli-linux-x64", "2.6.7");
+    for executable in [
+        file(&opencode.join("bin/opencode.exe"), ""),
+        file(&platform.join("bin/opencode"), ""),
+    ] {
+        let install = install_of(ComponentId::Opencode, &executable);
+        assert_eq!(install.root, canonical(&opencode));
+        assert_eq!(install.installed_version.as_deref(), Some("2.6.7"));
+    }
+}
+
+/// Version 2 is another npm package with the same command.
+#[test]
+fn opencode_1_gets_the_command_that_brings_it_to_version_2() {
+    let temp = TestTempDir::new("provider-install-opencode-1");
+    let root = temp.path().join("lib/node_modules/opencode-ai");
+    package(&root, "opencode-ai", "1.19.6");
+    let npm = file(&root.join("bin/opencode.exe"), "");
+    let install = install_of(ComponentId::Opencode, &npm);
+    assert_eq!(install.installed_version.as_deref(), Some("1.19.6"));
+    assert_eq!(
+        install.ownership,
+        Ownership::Npm {
+            package: "@opencode/cli"
+        },
+        "newer releases are looked up where version 2 is published"
+    );
+    assert_eq!(
+        install.update_path("2.6.7"),
+        UpdatePath::Person(Some(
+            "npm uninstall -g opencode-ai && npm install -g @opencode/cli@2.6.7".into()
+        ))
+    );
+    let brew = file(
+        &temp
+            .path()
+            .join("homebrew/Cellar/opencode/1.19.0/bin/opencode"),
+        "",
+    );
+    let own = file(&temp.path().join(".opencode/bin/opencode"), "");
+    for (executable, command) in [
+        (
+            npm,
+            "npm uninstall -g opencode-ai && npm install -g @opencode/cli@latest",
+        ),
+        (brew, "brew upgrade opencode"),
+        (own, "curl -fsSL https://opencode.ai/install | bash"),
+    ] {
+        assert_eq!(super::opencode_2_command(&executable), command);
+    }
 }
 
 #[test]
@@ -147,12 +194,12 @@ fn homebrew_receipt_paths_win_over_a_bundled_npm_tree() {
     let keg = temp.path().join("homebrew/Cellar/opencode/1.19.0_1");
     // A formula may bundle the npm package; Homebrew still owns the install.
     package(
-        &keg.join("libexec/lib/node_modules/opencode-ai"),
-        "opencode-ai",
+        &keg.join("libexec/lib/node_modules/@opencode/cli"),
+        "@opencode/cli",
         "1.19.0",
     );
     let binary = file(
-        &keg.join("libexec/lib/node_modules/opencode-ai/bin/opencode"),
+        &keg.join("libexec/lib/node_modules/@opencode/cli/bin/opencode"),
         "",
     );
     let on_path = link(&binary, &temp.path().join("homebrew/bin/opencode"));
@@ -170,7 +217,7 @@ fn homebrew_receipt_paths_win_over_a_bundled_npm_tree() {
         }
     );
     assert_eq!(
-        install.update_path("1.19.6"),
+        install.update_path("2.6.7"),
         UpdatePath::Kernel(Installer::OpencodeOfficial {
             executable: canonical(&binary),
             method: "brew",

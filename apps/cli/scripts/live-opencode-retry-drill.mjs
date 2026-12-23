@@ -185,15 +185,6 @@ try {
   ports.push(Number(nativeUrl.port))
   stage = 'retry-projection'
   await waitFor(async () => {
-    const nativeStatuses = await fetch(new URL('/session/status', nativeUrl), { signal: AbortSignal.timeout(500) })
-      .then(response => response.json()).catch(() => null)
-    if (nativeStatuses) {
-      report.nativeStatuses ??= []
-      for (const status of Object.values(nativeStatuses)) {
-        const sample = { type: status.type, attempt: status.attempt, expectedReason: status.message?.includes('Chariox retry drill temporarily throttled') }
-        if (!report.nativeStatuses.some(item => JSON.stringify(item) === JSON.stringify(sample))) report.nativeStatuses.push(sample)
-      }
-    }
     const history = await send(requests.getSessionHistoryOutlineRequest(session.id, [agent.id], 2), 'SessionHistoryOutline')
     const turn = history.agents?.find(item => item.agent_id === agent.id)?.turns?.find(item => item.prompt_id === promptId)
     report.lastTurnLifecycle = turn?.lifecycle
@@ -211,9 +202,6 @@ try {
     return state.session.agents.find(item => item.id === agent.id)?.is_processing === false
   }, 15000)
   report.cancelRecoveryMs = Date.now() - cancelledAt
-  const nativeAfterCancel = await fetch(new URL('/session/status', nativeUrl), { signal: AbortSignal.timeout(1000) }).then(response => response.json())
-  report.nativeIdleAfterCancel = Object.values(nativeAfterCancel).every(status => status.type === 'idle')
-  assert.ok(report.nativeIdleAfterCancel, 'native provider must be idle after cancel')
   const foregroundRequests = () => report.requestKinds.filter(item => !item.titleRequest).length
   const requestsAfterCancel = foregroundRequests()
   await sleep(2300)

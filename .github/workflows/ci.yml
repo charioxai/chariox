@@ -302,12 +302,12 @@ jobs:
         run: |
           if [ "$(claude --version 2>/dev/null || true)" != "2.1.296 (Claude Code)" ] || \
              [ "$(codex --version 2>/dev/null || true)" != "codex-cli 0.159.3" ] || \
-             [ "$(opencode --version 2>/dev/null || true)" != "1.18.23" ]; then
-            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 opencode-ai@1.18.23
+             [ "$(opencode --version 2>/dev/null || true)" != "opencode v2.6.7" ]; then
+            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 @opencode/cli@2.6.7
           fi
           test "$(claude --version)" = "2.1.296 (Claude Code)"
           test "$(codex --version)" = "codex-cli 0.159.3"
-          test "$(opencode --version)" = "1.18.23"
+          test "$(opencode --version)" = "opencode v2.6.7"
 
       - name: Download kernel library test binaries
         uses: actions/download-artifact@v4
@@ -496,12 +496,12 @@ jobs:
         run: |
           if [ "$(claude --version 2>/dev/null || true)" != "2.1.296 (Claude Code)" ] || \
              [ "$(codex --version 2>/dev/null || true)" != "codex-cli 0.159.3" ] || \
-             [ "$(opencode --version 2>/dev/null || true)" != "1.18.23" ]; then
-            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 opencode-ai@1.18.23
+             [ "$(opencode --version 2>/dev/null || true)" != "opencode v2.6.7" ]; then
+            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 @opencode/cli@2.6.7
           fi
           test "$(claude --version)" = "2.1.296 (Claude Code)"
           test "$(codex --version)" = "codex-cli 0.159.3"
-          test "$(opencode --version)" = "1.18.23"
+          test "$(opencode --version)" = "opencode v2.6.7"
 
       - name: Test workspace packages and kernel integration
         if: matrix.suite == 'workspace' && matrix.part == 'tests'

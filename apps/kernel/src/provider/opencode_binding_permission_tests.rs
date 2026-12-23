@@ -51,16 +51,14 @@ fn server(
             let request = headers.lines().next().unwrap().to_string();
             let body = serde_json::from_str(body).unwrap_or(Value::Null);
             let patch = request.starts_with("PATCH ");
-            let post = request.starts_with("POST ");
+            let post = request.starts_with("POST ") && request.contains("/prompt ");
             requests.push((request, body));
             let (status, payload) = if patch && reject_permission {
                 ("500 Internal Server Error", "{}")
-            } else if post {
-                ("204 No Content", "")
-            } else if patch {
-                ("200 OK", "{}")
+            } else if requests.last().unwrap().0.starts_with("GET ") {
+                ("200 OK", r#"{"data":[]}"#)
             } else {
-                ("200 OK", "[]")
+                ("204 No Content", "")
             };
             write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
             if post {
@@ -106,7 +104,7 @@ fn resumed_session_permission_changes_before_next_native_prompt() {
     let requests = received.join().unwrap();
     let updates = requests
         .iter()
-        .filter(|(line, _)| line.starts_with("PATCH /session/existing-session "))
+        .filter(|(line, _)| line.starts_with("PATCH /api/session/existing-session "))
         .collect::<Vec<_>>();
     assert_eq!(
         updates.len(),
@@ -114,9 +112,9 @@ fn resumed_session_permission_changes_before_next_native_prompt() {
         "each native turn must sync its kernel-owned permission policy"
     );
     for (update, action) in updates.iter().zip(["allow", "ask"]) {
-        let rules = update.1["permission"].as_array().unwrap();
+        let rules = update.1["permissions"].as_array().unwrap();
         assert_eq!(
-            rules.iter().find(|r| r["permission"] == "bash").unwrap()["action"],
+            rules.iter().find(|r| r["action"] == "shell").unwrap()["effect"],
             json!(action)
         );
     }

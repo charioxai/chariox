@@ -641,7 +641,7 @@ mod tests {
         let prev_bin = std::env::var_os("CHARIOX_OPENCODE_BIN");
         let temp = crate::test_support::TestTempDir::new("opencode-catalog-cache");
         let state_root = temp.path().join("state");
-        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho 1.19.0\n");
+        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho opencode v2.6.7\n");
         std::env::set_var("CHARIOX_OPENCODE_BIN", &bin);
 
         let data_home = temp.path().join("xdg-data");
@@ -724,7 +724,7 @@ mod tests {
         let state_root = temp.path().join("state");
         let project_dir = temp.path().join("project");
         std::fs::create_dir_all(&project_dir).unwrap();
-        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho 1.19.0\n");
+        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho opencode v2.6.7\n");
         std::env::set_var("CHARIOX_OPENCODE_BIN", &bin);
 
         let config_home = temp.path().join("xdg-config");
@@ -733,7 +733,7 @@ mod tests {
         env.insert("XDG_CONFIG_HOME".into(), config_home.display().to_string());
 
         let snapshot = CachedOpenCodeSkills {
-            provider_version: "1.19.0".into(),
+            provider_version: "2.6.7".into(),
             candidates: vec![NativeSkillCandidate {
                 name: "demo".into(),
                 description: "Demo skill".into(),
@@ -846,7 +846,7 @@ mod tests {
         let prev_bin = std::env::var_os("CHARIOX_OPENCODE_BIN");
         let temp = crate::test_support::TestTempDir::new("opencode-catalog-race-ttl");
         let state_root = temp.path().join("state");
-        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho 1.19.0\n");
+        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho opencode v2.6.7\n");
         std::env::set_var("CHARIOX_OPENCODE_BIN", &bin);
 
         let config_home = temp.path().join("xdg-config");

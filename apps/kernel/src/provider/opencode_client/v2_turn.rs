@@ -47,7 +47,7 @@ fn tool_input(name: &str, input: &Value) -> Value {
     input
 }
 
-/// An error in the form of version 1, whose names and codes the kernel classifies.
+/// An error in the form whose names and codes the kernel classifies.
 fn error_value(error: &Value) -> Value {
     let name = match error["type"].as_str().unwrap_or_default() {
         "aborted" => "MessageAbortedError",
@@ -569,7 +569,7 @@ impl OpenCodeClient {
     /// are set before it, because a message no longer carries them.
     #[allow(
         clippy::too_many_arguments,
-        reason = "The values of one submitted prompt, as its version 1 counterpart takes them"
+        reason = "The values of one submitted prompt"
     )]
     pub(super) fn v2_submit_prompt(
         &self,

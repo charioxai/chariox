@@ -94,7 +94,7 @@ fn clearing_runtime_during_slow_opencode_submit_does_not_restore_state() {
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let mock_server = MockOpenCodeServer::start(Duration::from_millis(50));
-    mock_server.set_prompt_async_response_delay(Duration::from_millis(500));
+    mock_server.set_prompt_response_delay(Duration::from_millis(500));
     let endpoint = format!("http://127.0.0.1:{}", mock_server.port());
 
     let mut app =
@@ -154,7 +154,7 @@ fn clearing_runtime_during_slow_opencode_abort_does_not_restore_state() {
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let mock_server = MockOpenCodeServer::start(Duration::from_millis(1_000));
-    mock_server.set_prompt_async_response_delay(Duration::from_millis(100));
+    mock_server.set_prompt_response_delay(Duration::from_millis(100));
     mock_server.set_abort_response_delay(Duration::from_millis(500));
     let endpoint = format!("http://127.0.0.1:{}", mock_server.port());
 
@@ -214,7 +214,7 @@ fn clearing_runtime_during_slow_opencode_output_poll_does_not_restore_state() {
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let mock_server = MockOpenCodeServer::start(Duration::from_millis(50));
-    mock_server.set_prompt_async_response_delay(Duration::from_millis(100));
+    mock_server.set_prompt_response_delay(Duration::from_millis(100));
     let endpoint = format!("http://127.0.0.1:{}", mock_server.port());
 
     let mut app =

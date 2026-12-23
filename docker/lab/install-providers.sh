@@ -22,7 +22,7 @@ docker_exec+=("$worker" sh -lc)
 
 "${docker_exec[@]}" '
   set -eu
-  npm install -g @openai/codex opencode-ai
+  npm install -g @openai/codex @opencode/cli
   echo "installed provider CLIs:"
   command -v codex && codex --version || true
   command -v opencode && opencode --version || true
@@ -34,7 +34,7 @@ Provider CLIs are installed in $worker.
 Next manual steps inside the worker:
   docker exec -it $worker zsh
   codex login
-  opencode auth login
+  opencode auth login --standalone
 
 If a provider prints a browser URL, open it in the host browser.
 If it uses a localhost callback, use the mapped lab port ranges or provider-specific fixed-port options.

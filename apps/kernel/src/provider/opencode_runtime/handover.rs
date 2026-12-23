@@ -1,7 +1,7 @@
 //! Live hot-reload handover for an in-flight OpenCode turn.
 //! The OpenCode HTTP server stays running in its handed-over PTY across `exec`;
 //! the next kernel reconnects to `base_url` and continues draining `session_id`
-//! without calling `abort_session` or re-submitting `prompt_async`.
+//! without stopping the turn or submitting its prompt again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,8 +34,6 @@ pub(crate) struct OpenCodeHandover {
     active_prompt_usage_dirty: bool,
     #[serde(default)]
     session_allowed: Vec<serde_json::Value>,
-    #[serde(default)]
-    version_2: bool,
     // The server's password. Passed through memory, never through the handover file.
     #[serde(skip)]
     credentials: crate::provider::ProviderCredentialEnvironment,
@@ -48,11 +46,6 @@ impl OpenCodeHandover {
 
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
-    }
-
-    /// Whether the server speaks the interface of OpenCode 2.
-    pub(crate) fn version_2(&self) -> bool {
-        self.version_2
     }
 
     /// The password the running server was started with.
@@ -97,7 +90,6 @@ pub(crate) fn hand_over_opencode_turn(
         active_prompt_message_usage: std::mem::take(&mut state.active_prompt_message_usage),
         active_prompt_usage_dirty: state.active_prompt_usage_dirty,
         session_allowed: std::mem::take(&mut state.session_allowed),
-        version_2: crate::provider::opencode::server_access::is_version_2(&state.base_url),
         credentials: crate::provider::opencode::server_access::credentials(&state.base_url),
     };
     // Close only the old SSE client reader; never abort the OpenCode server session.
@@ -192,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_kernel_reads_the_events_of_the_version_2_server_it_takes_over() {
+    fn a_replaced_kernel_reads_the_events_of_the_server_it_takes_over() {
         use crate::provider::opencode::server_access;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -208,7 +200,6 @@ mod tests {
             String::from_utf8_lossy(&request[..length]).into_owned()
         });
         server_access::remember_password(&base_url, "made-up");
-        server_access::note_version_2(&base_url, true);
         let (_tx, rx) = std::sync::mpsc::channel();
         let mut before = OpenCodeRuntimeState::new(
             base_url.clone(),
@@ -269,7 +260,7 @@ mod tests {
                         let first_line = req.lines().next().unwrap_or_default().to_string();
                         server_paths.lock().unwrap().push(first_line.clone());
 
-                        if first_line.starts_with("GET /event ") {
+                        if first_line.starts_with("GET /api/event ") {
                             let _ = write!(
                                 stream,
                                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n: ok\n\n"
@@ -280,33 +271,27 @@ mod tests {
                         }
 
                         let cur_phase = server_phase.load(Ordering::Acquire);
-                        let body = if first_line.starts_with("GET /session/status ") {
-                            if cur_phase == 0 {
-                                r#"{"sess-1":{"type":"busy"}}"#.to_string()
-                            } else {
-                                r#"{"sess-1":{"type":"idle"}}"#.to_string()
-                            }
-                        } else if first_line.starts_with("GET /session/sess-1/message") {
-                            if cur_phase == 0 {
-                                serde_json::json!([
-                                    {"info":{"id":"user-1","sessionID":"sess-1","role":"user","time":{}},"parts":[]},
-                                    {
-                                        "info":{"id":"asst-1","sessionID":"sess-1","parentID":"user-1","role":"assistant","time":{}},
-                                        "parts":[{"id":"part-1","sessionID":"sess-1","messageID":"asst-1","type":"text","text":"BEFORE_SWAP DURING_SWAP"}]
-                                    }
-                                ]).to_string()
-                            } else {
-                                serde_json::json!([
-                                    {"info":{"id":"user-1","sessionID":"sess-1","role":"user","time":{}},"parts":[]},
-                                    {
-                                        "info":{"id":"asst-1","sessionID":"sess-1","parentID":"user-1","role":"assistant","finish":"stop","time":{"completed":1700000001}},
-                                        "parts":[{"id":"part-1","sessionID":"sess-1","messageID":"asst-1","type":"text","text":"BEFORE_SWAP DURING_SWAP AFTER_SWAP"}]
-                                    }
-                                ]).to_string()
-                            }
+                        let (status, text) = if cur_phase == 0 {
+                            ("busy", "BEFORE_SWAP DURING_SWAP")
                         } else {
-                            "{}".to_string()
+                            ("idle", "BEFORE_SWAP DURING_SWAP AFTER_SWAP")
                         };
+                        let mut reply = serde_json::json!({
+                            "info": {"id": "asst-1", "sessionID": "sess-1", "parentID": "user-1",
+                                "role": "assistant", "time": {}},
+                            "parts": [{"type": "text", "text": text}]
+                        });
+                        if cur_phase != 0 {
+                            reply["info"]["finish"] = "stop".into();
+                            reply["info"]["time"]["completed"] = 1_700_000_001.into();
+                        }
+                        let body = crate::provider::opencode_client::wire_fixture::answer(
+                            &first_line,
+                            &serde_json::json!({"sess-1": {"type": status}}),
+                            &serde_json::json!([{"info": {"id": "user-1", "sessionID": "sess-1",
+                                "role": "user", "time": {}}, "parts": []}, reply]),
+                        )
+                        .unwrap_or_else(|| "{}".to_string());
                         let _ = write!(
                             stream,
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -333,7 +318,7 @@ mod tests {
         before.note_prompt_submitted("user-1".into());
         before
             .emitted_text_by_part
-            .insert("part-1".into(), "BEFORE_SWAP ".into());
+            .insert("asst-1:text:0".into(), "BEFORE_SWAP ".into());
 
         let handover = hand_over_opencode_turn(before).expect("active turn hands over");
         let round_tripped: OpenCodeHandover =
@@ -346,7 +331,7 @@ mod tests {
         let mut binding = initialize_opencode_runtime(&run).expect("adopt opencode runtime");
         let envelope = PromptEnvelope::new("turn one", "", Vec::new(), Default::default());
         submit_opencode_prompt(&run, &mut binding.state, &envelope)
-            .expect("submit adopts without prompt_async");
+            .expect("submit adopts without another prompt");
 
         // Poll 1: catches up text emitted during exec without duplicating BEFORE_SWAP.
         let first = drain_opencode_events(&run, &mut binding.state, None).expect("first drain");
@@ -378,12 +363,12 @@ mod tests {
 
         let paths = seen_paths.lock().unwrap();
         assert!(
-            !paths.iter().any(|p| p.contains("/abort")),
-            "hot reload must never call OpenCode abort_session: {paths:?}"
+            !paths.iter().any(|p| p.contains("/interrupt")),
+            "hot reload must never stop the turn: {paths:?}"
         );
         assert!(
-            !paths.iter().any(|p| p.contains("prompt_async")),
-            "adopted OpenCode turn must never re-submit prompt_async: {paths:?}"
+            !paths.iter().any(|p| p.contains("/prompt ")),
+            "adopted OpenCode turn must never submit its prompt again: {paths:?}"
         );
     }
 }

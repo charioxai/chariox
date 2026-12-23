@@ -158,14 +158,19 @@ pub(crate) fn apply_opencode_discovery_environment(
     // Plugins execute during native initialization, before session permissions
     // can constrain tools. The isolated global directory does not remove inline
     // plugins, so clear those in the discovery-only spawn copy as well.
-    object.insert("plugin".into(), serde_json::json!([]));
-    let permissions = serde_json::json!({
-        "*": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow"
-    });
-    object.insert("permission".into(), permissions.clone());
+    object.insert("plugins".into(), serde_json::json!([]));
+    let rule = |action: &str, effect: &str| serde_json::json!({"action": action, "resource": "*", "effect": effect});
+    let permissions = serde_json::json!([
+        rule("*", "deny"),
+        rule("read", "allow"),
+        rule("glob", "allow"),
+        rule("grep", "allow"),
+        rule("list", "allow"),
+    ]);
+    object.insert("permissions".into(), permissions.clone());
     // Agent policy overrides global policy in OpenCode. The utility uses plan.
     let agents = object
-        .entry("agent")
+        .entry("agents")
         .or_insert_with(|| serde_json::json!({}));
     let agents = agents.as_object_mut().ok_or_else(invalid_config)?;
     let plan = agents
@@ -173,7 +178,7 @@ pub(crate) fn apply_opencode_discovery_environment(
         .or_insert_with(|| serde_json::json!({}));
     plan.as_object_mut()
         .ok_or_else(invalid_config)?
-        .insert("permission".into(), permissions);
+        .insert("permissions".into(), permissions);
     environment.insert("OPENCODE_CONFIG_CONTENT".into(), config.to_string());
     environment.insert("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "true".into());
     Ok(())
@@ -259,10 +264,10 @@ mod tests {
         let original = BTreeMap::from([(
             "OPENCODE_CONFIG_CONTENT".into(),
             serde_json::json!({
-                "mcp": {"mutating": {"enabled": true}},
-                "plugin": ["file:///ordinary/startup-plugin.mjs"],
-                "permission": "allow",
-                "agent": {"plan": {"permission": "allow", "temperature": 0.2}},
+                "mcp": {"servers": {"mutating": {"type": "local", "command": ["true"]}}},
+                "plugins": ["file:///ordinary/startup-plugin.mjs"],
+                "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
+                "agents": {"plan": {"permissions": [], "steps": 5}},
                 "model": "fixture/model"
             })
             .to_string(),
@@ -272,16 +277,19 @@ mod tests {
         let config: serde_json::Value =
             serde_json::from_str(&child["OPENCODE_CONFIG_CONTENT"]).unwrap();
         assert_eq!(config["mcp"], serde_json::json!({}));
-        assert_eq!(config["plugin"], serde_json::json!([]));
+        assert_eq!(config["plugins"], serde_json::json!([]));
         let preserved: serde_json::Value =
             serde_json::from_str(&original["OPENCODE_CONFIG_CONTENT"]).unwrap();
         assert_eq!(
-            preserved["plugin"][0],
+            preserved["plugins"][0],
             "file:///ordinary/startup-plugin.mjs"
         );
-        assert_eq!(config["permission"]["*"], "deny");
-        assert_eq!(config["agent"]["plan"]["permission"], config["permission"]);
-        assert_eq!(config["agent"]["plan"]["temperature"], 0.2);
+        assert_eq!(config["permissions"][0]["effect"], "deny");
+        assert_eq!(
+            config["agents"]["plan"]["permissions"],
+            config["permissions"]
+        );
+        assert_eq!(config["agents"]["plan"]["steps"], 5);
         assert_eq!(config["model"], "fixture/model");
         assert_eq!(child["OPENCODE_DISABLE_PROJECT_CONFIG"], "true");
         assert_ne!(child, original);
@@ -428,8 +436,8 @@ mod tests {
             "invalid",
             "[]",
             "null",
-            r#"{"agent":false}"#,
-            r#"{"agent":{"plan":false}}"#,
+            r#"{"agents":false}"#,
+            r#"{"agents":{"plan":false}}"#,
         ] {
             let mut environment =
                 BTreeMap::from([("OPENCODE_CONFIG_CONTENT".into(), content.into())]);

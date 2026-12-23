@@ -51446,7 +51446,7 @@ JavaScript packages
 
 Look under /usr/local/lib/node_modules and /opt/chariox-toolchain/node_modules,
 including nested node_modules directories. The provider commands are claude
-(@anthropic-ai/claude-code), codex (@openai/codex) and opencode (opencode-ai).
+(@anthropic-ai/claude-code), codex (@openai/codex) and opencode (@opencode/cli).
 Claude Code has separate terms at https://code.claude.com/docs/en/legal-and-compliance.
 The Linux x64 package installed as @openai/codex-linux-x64 declares its name
 as @openai/codex. It includes ripgrep, Bubblewrap, Zsh and voice components
@@ -51475,6 +51475,11 @@ including GStreamer, GLib and Opus.
 @npmcli/run-script 9.1.0 · ISC
 @openai/codex 0.159.3 · Apache-2.0 (no separate licence file found)
 @openai/codex 0.159.3-linux-x64 · Apache-2.0 (no separate licence file found)
+@opencode/cli 2.6.7 · MIT
+@opencode/cli-linux-x64 2.6.7 · see @opencode/cli (no separate licence file found)
+@opencode/cli-linux-x64-baseline 2.6.7 · see @opencode/cli (no separate licence file found)
+@opencode/cli-linux-x64-baseline-musl 2.6.7 · see @opencode/cli (no separate licence file found)
+@opencode/cli-linux-x64-musl 2.6.7 · see @opencode/cli (no separate licence file found)
 @pkgjs/parseargs 0.11.0 · MIT
 @reflink/reflink 0.1.19 · MIT (no separate licence file found)
 @reflink/reflink-darwin-arm64 0.1.19 · MIT (no separate licence file found)
@@ -51593,11 +51598,6 @@ npm-pick-manifest 10.0.0 · ISC
 npm-profile 11.0.1 · ISC
 npm-registry-fetch 18.0.2 · ISC
 npm-user-validate 3.0.0 · BSD-2-Clause
-opencode-ai 1.19.0 · MIT
-opencode-linux-x64 1.19.0 · see opencode-ai (no separate licence file found)
-opencode-linux-x64-baseline 1.19.0 · see opencode-ai (no separate licence file found)
-opencode-linux-x64-baseline-musl 1.19.0 · see opencode-ai (no separate licence file found)
-opencode-linux-x64-musl 1.19.0 · see opencode-ai (no separate licence file found)
 p-map 7.0.4 · MIT
 package-json-from-dist 1.0.1 · BlueOak-1.0.0
 pacote 19.0.2 · ISC

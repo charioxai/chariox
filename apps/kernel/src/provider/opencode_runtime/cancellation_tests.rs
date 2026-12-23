@@ -1,8 +1,11 @@
 use super::*;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+use crate::provider::opencode_client::wire_fixture;
 
 #[test]
 fn a_session_error_fails_only_its_own_prompt() {
@@ -22,7 +25,7 @@ fn check_session_error(current_error: bool) {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(2);
-        for _ in 0..if current_error { 1 } else { 2 } {
+        for _ in 0..if current_error { 1 } else { 3 } {
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
@@ -45,16 +48,25 @@ fn check_session_error(current_error: bool) {
                 assert!(size > 0);
                 request.push_str(std::str::from_utf8(&buf[..size]).unwrap());
             }
-            let response = if request.starts_with("GET /session/status ") {
-                serde_json::json!({"session-1": {"type": "busy"}})
+            let user = if current_error {
+                "user-next"
             } else {
-                assert!(request.starts_with("GET /session/session-1/message?limit=100 "));
-                serde_json::json!([{"info": {
+                "user-cancelled"
+            };
+            let message = if current_error {
+                "Current turn failed"
+            } else {
+                "Aborted"
+            };
+            let response = wire_fixture::answer(
+                &request,
+                &serde_json::json!({"session-1": {"type": "busy"}}),
+                &serde_json::json!([{"info": {
                     "id": "assistant-error", "sessionID": "session-1", "role": "assistant",
-                    "parentID": if current_error { "user-next" } else { "user-cancelled" },
-                    "error": {"name": "APIError", "data": {"message": if current_error { "Current turn failed" } else { "Aborted" }}}
-                }, "parts": []}])
-            }.to_string();
+                    "parentID": user, "error": {"name": "APIError", "data": {"message": message}}
+                }, "parts": []}]),
+            )
+            .unwrap_or_else(|| panic!("unexpected request: {request}"));
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
         }
     });
@@ -111,14 +123,18 @@ fn check_error_without_assistant(user_id: &str, status: &str, expect_failure: bo
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let user_id = user_id.to_string();
     let status = status.to_string();
+    let done = Arc::new(AtomicBool::new(false));
+    let settled = Arc::clone(&done);
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
-        // One account catalog lookup validates the selected model before admission.
-        for _ in 0..if status == "idle" { 7 } else { 5 } {
+        while !settled.load(Ordering::Acquire) {
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if settled.load(Ordering::Acquire) {
+                            return;
+                        }
                         assert!(Instant::now() < deadline, "missing fixture request");
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -135,33 +151,20 @@ fn check_error_without_assistant(user_id: &str, status: &str, expect_failure: bo
                 assert!(size > 0);
                 request.push_str(std::str::from_utf8(&buf[..size]).unwrap());
             }
-            let (code, response) = if request.starts_with("POST /session/session-1/prompt_async ") {
-                (202, serde_json::json!({}))
-            } else if request.starts_with("GET /provider ") {
-                // The catalog still lists the model; OpenCode fails it only
-                // after admission, which is the asynchronous error under test.
-                (
-                    200,
-                    serde_json::json!({"all": [{"id": "missing", "name": "Missing",
-                        "models": {"model": {"id": "model", "name": "Stale model"}}}],
-                        "default": {}, "connected": ["missing"]}),
-                )
-            } else if request.starts_with("GET /session/status ") {
-                (200, serde_json::json!({"session-1": {"type": status}}))
-            } else {
-                assert!(request.starts_with("GET /session/session-1/message?limit=100 "));
-                (
-                    200,
-                    serde_json::json!([{"info": {
-                    "id": user_id, "sessionID": "session-1", "role": "user"
-                }, "parts": []}]),
-                )
-            };
-            let response = if code == 202 {
-                String::new()
-            } else {
-                response.to_string()
-            };
+            // The list still holds the model; OpenCode refuses it only after it has taken the
+            // prompt, which is the later error under test.
+            let response = wire_fixture::models(&request, &[("missing", &["model"])])
+                .or_else(|| {
+                    wire_fixture::answer(
+                        &request,
+                        &serde_json::json!({"session-1": {"type": status}}),
+                        &serde_json::json!([{"info": {
+                            "id": user_id, "sessionID": "session-1", "role": "user"
+                        }, "parts": []}]),
+                    )
+                })
+                .unwrap_or_default();
+            let code = if response.is_empty() { 204 } else { 200 };
             write!(stream, "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
         }
     });
@@ -185,8 +188,6 @@ fn check_error_without_assistant(user_id: &str, status: &str, expect_failure: bo
             None,
             crate::provider::AgentExecutionMode::Build,
             false,
-            true,
-            false,
         )
         .unwrap();
     state.note_prompt_submitted("user-next".to_string());
@@ -202,6 +203,7 @@ fn check_error_without_assistant(user_id: &str, status: &str, expect_failure: bo
     );
     std::thread::sleep(Duration::from_millis(5050));
     let settled = drain_opencode_events(&tests::test_run(), &mut state, None).unwrap();
+    done.store(true, Ordering::Release);
     server.join().unwrap();
     if expect_failure {
         assert!(

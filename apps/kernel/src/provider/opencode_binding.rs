@@ -55,7 +55,6 @@ pub(crate) fn initialize_opencode_runtime(
         for (_, password) in handover.credentials().iter() {
             super::opencode::server_access::remember_password(&base_url, password);
         }
-        super::opencode::server_access::note_version_2(&base_url, handover.version_2());
         let client = OpenCodeClient::new(run.id(), &base_url)?;
         let event_subscription = client.subscribe_events_with_retry(
             OPENCODE_EVENT_SUBSCRIBE_TIMEOUT,
@@ -318,14 +317,6 @@ fn opencode_workspace_live_sync_native_writes_allowed(run: &RuntimeProviderRun) 
     run.tracks_workspace_live_sync() || workspace_write_fence_active(run)
 }
 
-fn opencode_prompt_should_disable_native_writes(_run: &RuntimeProviderRun) -> bool {
-    false
-}
-
-fn opencode_prompt_should_allow_native_bash(run: &RuntimeProviderRun) -> bool {
-    run.requires_workspace_live_sync() || workspace_write_fence_active(run)
-}
-
 fn opencode_permission_rules(
     permission_level: crate::provider::AgentPermissionLevel,
 ) -> serde_json::Value {
@@ -567,12 +558,7 @@ pub(super) fn submit_opencode_prompt(
         }
         return Err(error);
     }
-    submit_opencode_prompt_with_policy(
-        run,
-        state,
-        envelope,
-        ProviderUtilityExecutionPolicy::ExistingRun,
-    )
+    send_opencode_prompt(run, state, envelope)
 }
 
 fn can_redispatch_idle_managed_opencode_run(
@@ -588,11 +574,10 @@ fn can_redispatch_idle_managed_opencode_run(
         && super::is_opencode_idle_prewrite_transport_error(error)
 }
 
-fn submit_opencode_prompt_with_policy(
+fn send_opencode_prompt(
     run: &RuntimeProviderRun,
     state: &mut OpenCodeRuntimeState,
     envelope: &crate::prompt_assembly::PromptEnvelope,
-    policy: ProviderUtilityExecutionPolicy,
 ) -> Result<(), DaemonError> {
     let client = match &state.prompt_client {
         Some(client) => client.clone(),
@@ -617,8 +602,6 @@ fn submit_opencode_prompt_with_policy(
         (!super::is_structured_fixture(run.adapter_key(), run.model())).then(|| run.model()),
         run.variant(),
         run.execution_mode(),
-        policy.is_read_only_discovery() || opencode_prompt_should_disable_native_writes(run),
-        !policy.is_read_only_discovery() && opencode_prompt_should_allow_native_bash(run),
         envelope.steering,
     )?;
     if envelope.steering {
@@ -680,7 +663,7 @@ pub(crate) fn run_opencode_utility_prompt(
         Vec::new(),
         crate::prompt_assembly::PromptManifest::default(),
     );
-    if let Err(error) = submit_opencode_prompt_with_policy(run, &mut state, &envelope, policy) {
+    if let Err(error) = send_opencode_prompt(run, &mut state, &envelope) {
         state.stop();
         return Err(error);
     }
@@ -840,10 +823,11 @@ mod tests {
 
     use serde_json::json;
 
+    use crate::provider::opencode_client::wire_fixture;
+
     use super::{
-        next_opencode_message_id, opencode_permission_rules,
-        opencode_prompt_should_allow_native_bash, opencode_prompt_should_disable_native_writes,
-        opencode_read_only_permission_rules, opencode_workspace_live_sync_native_writes_allowed,
+        next_opencode_message_id, opencode_permission_rules, opencode_read_only_permission_rules,
+        opencode_workspace_live_sync_native_writes_allowed,
         opencode_workspace_live_sync_permission_rules, resolve_sync_selection,
         submit_opencode_prompt, OpenCodeConfiguredDefaults, OpenCodeMessage, OpenCodeRuntimeState,
     };
@@ -1157,7 +1141,6 @@ mod tests {
         );
 
         assert!(opencode_workspace_live_sync_native_writes_allowed(&run));
-        assert!(!opencode_prompt_should_disable_native_writes(&run));
     }
 
     #[test]
@@ -1169,7 +1152,6 @@ mod tests {
         );
 
         assert!(opencode_workspace_live_sync_native_writes_allowed(&run));
-        assert!(!opencode_prompt_should_disable_native_writes(&run));
     }
 
     #[test]
@@ -1181,8 +1163,6 @@ mod tests {
         );
 
         assert!(!opencode_workspace_live_sync_native_writes_allowed(&run));
-        assert!(!opencode_prompt_should_disable_native_writes(&run));
-        assert!(opencode_prompt_should_allow_native_bash(&run));
     }
 
     #[test]
@@ -1296,6 +1276,7 @@ mod tests {
                     code: 204,
                     body: "",
                 },
+                "{}",
                 DEEPSEEK_HISTORY,
             );
             let selection = super::sync_opencode_run_selection_for_session(
@@ -1319,6 +1300,7 @@ mod tests {
                     code: 204,
                     body: "",
                 },
+                "{}",
                 DEEPSEEK_HISTORY,
             );
             let selection = super::sync_opencode_run_selection_for_session(
@@ -1373,21 +1355,10 @@ mod tests {
                 }
                 let text = String::from_utf8_lossy(&request);
                 let path = text.lines().next().unwrap().to_string();
-                let response = if path.contains("/prompt_async ") {
-                    ""
-                } else if path.starts_with("POST /session ") {
-                    r#"{"id":"session-new"}"#
-                } else if path.contains("/session/status ") {
-                    "{}"
-                } else if path.contains("/abort ") {
-                    "true"
-                } else if path.contains("/message?limit=100 ") {
-                    "[]"
-                } else {
-                    "{}"
-                };
+                let response = wire_fixture::answer(&path, &json!({}), &json!([]))
+                    .unwrap_or_else(|| "{}".to_string());
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
-                let done = path.contains("/prompt_async ");
+                let done = path.contains("/prompt ");
                 paths.push(path);
                 if done {
                     return paths;
@@ -1423,11 +1394,13 @@ mod tests {
             "session-original",
             "user cancellation must preserve the conversation"
         );
-        assert!(!paths.iter().any(|path| path.starts_with("POST /session ")));
+        assert!(!paths
+            .iter()
+            .any(|path| path.starts_with("POST /api/session ")));
         assert!(paths
             .last()
             .unwrap()
-            .contains("/session/session-original/prompt_async "));
+            .contains("/api/session/session-original/prompt "));
     }
 
     #[test]
@@ -1472,40 +1445,41 @@ mod tests {
                         }
                     }
                 };
-                if path.starts_with("GET /event ") {
+                if path.starts_with("GET /api/event ") {
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: ready\n\n").unwrap();
                     subscriptions.push(stream);
                     continue;
                 }
-                let response = if path.starts_with("GET /global/health ") {
-                    json!({"healthy":true})
-                } else if path.starts_with("POST /session ") {
-                    json!({"id":"session-1"})
-                } else if path.contains("/prompt_async ") {
-                    user = serde_json::from_str::<serde_json::Value>(&body).unwrap()["messageID"]
-                        .as_str()
-                        .unwrap()
-                        .into();
-                    json!({})
-                } else if path.starts_with("GET /session/status ") {
-                    json!({"session-1":{"type":"idle"}})
-                } else if path.contains("/message?limit=100 ") {
-                    if user.is_empty() {
-                        json!([])
-                    } else {
-                        serde_json::to_value([("progress", "Creating the repository."), ("final", "PUBLISHED https://github.com/me/project")]
-                            .map(|(id, text)| json!({
-                                "info":{"id":id,"sessionID":"session-1","role":"assistant","parentID":user,"finish":"stop","time":{"completed":1}},
-                                "parts":[{"id":format!("text-{id}"),"sessionID":"session-1","messageID":id,"type":"text","text":text}]
-                            }))).unwrap()
-                    }
+                let messages = if user.is_empty() {
+                    json!([])
                 } else {
-                    panic!("unexpected request {path}")
+                    serde_json::to_value([("progress", "Creating the repository."), ("final", "PUBLISHED https://github.com/me/project")]
+                        .map(|(id, text)| json!({
+                            "info":{"id":id,"sessionID":"session-1","role":"assistant","parentID":user,"finish":"stop","time":{"completed":1}},
+                            "parts":[{"type":"text","text":text}]
+                        }))).unwrap()
                 };
-                let body = if path.contains("/prompt_async ") {
-                    String::new()
+                let body = if let Some(read) = wire_fixture::answer(&path, &json!({}), &messages) {
+                    read
+                } else if path.starts_with("GET /api/info ") {
+                    r#"{"version":"2.6.7","pid":1}"#.to_string()
+                } else if path.starts_with("POST /api/session ") {
+                    r#"{"data":{"id":"session-1"}}"#.to_string()
                 } else {
-                    response.to_string()
+                    if path.contains("/prompt ") {
+                        user = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+                            .as_str()
+                            .unwrap()
+                            .into();
+                    } else {
+                        // What is set before the prompt.
+                        assert!(
+                            path.contains("/api/session/session-1")
+                                || path.contains("/instructions/"),
+                            "unexpected request {path}"
+                        );
+                    }
+                    String::new()
                 };
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }
@@ -1539,7 +1513,8 @@ mod tests {
             .expect("test listener should expose a local address")
             .port();
         let handle = thread::spawn(move || {
-            for request_index in 0..3 {
+            let mut paths = Vec::new();
+            loop {
                 let (mut stream, _) = listener.accept().expect("client should connect");
                 stream
                     .set_read_timeout(Some(Duration::from_secs(1)))
@@ -1563,19 +1538,17 @@ mod tests {
                     }
                 }
                 let request_text = String::from_utf8_lossy(&request).into_owned();
-                if request_index == 0 {
-                    assert!(request_text.starts_with("PATCH /session/opencode-session-1 "));
-                    stream
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                        .expect("server should acknowledge session permission update");
-                    continue;
+                let path = request_text.lines().next().unwrap().to_string();
+                if paths.is_empty() {
+                    assert!(path.starts_with("PATCH /api/session/opencode-session-1 "));
                 }
-                if request_index == 1 {
-                    let response =
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
-                    stream
-                        .write_all(response.as_bytes())
-                        .expect("server should write message baseline");
+                let done = path.contains("/prompt ");
+                let answer =
+                    wire_fixture::answer(&path, &json!({}), &json!([])).unwrap_or_default();
+                paths.push(path);
+                if !done {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len())
+                        .expect("server should answer what stands before the prompt");
                     continue;
                 }
                 let (_, body) = request_text
@@ -1589,7 +1562,6 @@ mod tests {
                     .expect("server should write response");
                 return body;
             }
-            unreachable!("prompt server must receive a prompt request")
         });
         (format!("http://127.0.0.1:{port}"), handle)
     }

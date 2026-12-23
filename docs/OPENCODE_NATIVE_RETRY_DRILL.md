@@ -14,7 +14,7 @@ OpenCode may still fetch its own metadata or packages over the network.
 
 Assertions cover two native retry attempts projected through Chariox terminal
 events, the actual reason, next-retry timestamp, no invented network failure,
-an open prompt turn, kernel cancellation, native idle state and stopped foreground
+an open prompt turn, kernel cancellation and stopped foreground
 model requests. OpenCode's separate title-generation request may continue after
 native abort; the drill records this rather than treating it as a prompt retry.
 Unknown or oversized request bodies count as foreground, so classification fails

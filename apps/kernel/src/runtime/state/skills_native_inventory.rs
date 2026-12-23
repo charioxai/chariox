@@ -235,7 +235,7 @@ mod tests {
         let body = "# Customizing opencode\n";
         let binding = SkillInventoryBinding {
             provider: "opencode".into(),
-            provider_version: "1.19.0".into(),
+            provider_version: "2.6.7".into(),
             account_profile: "default".into(),
             execution_id: "exec-1".into(),
             cwd: std::env::temp_dir(),
@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(details.provenance.locator.as_deref(), Some("built-in"));
         assert_eq!(
             details.provenance.provider_version.as_deref(),
-            Some("1.19.0")
+            Some("2.6.7")
         );
         assert_eq!(details.unavailable_reason, None);
         assert_eq!(details.files.len(), 1);

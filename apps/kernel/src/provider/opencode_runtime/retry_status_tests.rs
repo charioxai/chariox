@@ -3,35 +3,21 @@ use std::net::TcpListener;
 use std::sync::mpsc;
 use std::thread;
 
-use crate::provider::opencode_client::OpenCodeEventSubscription;
+use crate::provider::opencode_client::{wire_fixture, OpenCodeEventSubscription};
 use crate::terminal::TerminalOutputKind;
 
 use super::{drain_opencode_events, tests::test_run, OpenCodeRuntimeState};
 
 #[test]
 fn polling_retains_native_retry_reason_without_ending_the_turn() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
-        let mut request = [0; 2048];
-        let count = stream.read(&mut request).unwrap();
-        assert!(String::from_utf8_lossy(&request[..count]).starts_with("GET /session/status "));
-        let body = r#"{"session-1":{"type":"retry","message":"Monthly subscription usage limit reached.","attempt":1,"next":1788528000000}}"#;
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        )
-        .unwrap();
-    });
+    let (address, server) = serve(reads(
+        serde_json::json!({"session-1": {"type": "retry", "attempt": 1, "next": 1788528000000u64,
+            "message": "Monthly subscription usage limit reached."}}),
+        None,
+    ));
     let (_sender, receiver) = mpsc::channel();
     let mut state = OpenCodeRuntimeState::new(
-        format!("http://{address}"),
+        address,
         "session-1".into(),
         OpenCodeEventSubscription::for_tests(receiver),
     );
@@ -56,6 +42,29 @@ fn polling_retains_native_retry_reason_without_ending_the_turn() {
     assert!(text.contains("Next retry: 2026-09-04 13:20:00 UTC."));
     assert!(!result.prompt_completed);
     assert!(result.terminal_failure.is_none());
+}
+
+/// The reads of one look at the conversation, in order, with what OpenCode answers.
+fn reads(
+    statuses: serde_json::Value,
+    messages: Option<serde_json::Value>,
+) -> Vec<(&'static str, &'static str, String)> {
+    let mut routes = vec!["/api/session/active"];
+    if ["busy", "retry"].contains(&statuses["session-1"]["type"].as_str().unwrap_or("idle")) {
+        routes.push("/api/session/session-1/message?limit=1&order=desc");
+    }
+    if messages.is_some() {
+        routes.push("/api/session/session-1/message?limit=100&order=desc");
+    }
+    let messages = messages.unwrap_or_else(|| serde_json::json!([]));
+    routes
+        .into_iter()
+        .map(|route| {
+            let line = format!("GET {route} HTTP/1.1");
+            let body = wire_fixture::answer(&line, &statuses, &messages).unwrap();
+            (route, "application/json", body)
+        })
+        .collect()
 }
 
 fn serve(responses: Vec<(&'static str, &'static str, String)>) -> (String, thread::JoinHandle<()>) {
@@ -98,11 +107,12 @@ fn serve(responses: Vec<(&'static str, &'static str, String)>) -> (String, threa
 #[test]
 fn live_event_retains_the_same_retry_details_as_polling() {
     use crate::provider::opencode_client::{OpenCodeClient, OpenCodeEvent};
-    let event = serde_json::json!({"type":"session.status","properties":{
-        "sessionID":"session-1", "status":{"type":"retry","message":"Monthly subscription usage limit reached.","attempt":1,"next":1788528000000u64}
+    let event = serde_json::json!({"type": "session.retry.scheduled", "data": {
+        "sessionID": "session-1", "attempt": 1, "at": 1788528000000u64,
+        "error": {"type": "api_error", "message": "Monthly subscription usage limit reached."}
     }});
     let (address, server) = serve(vec![(
-        "/event",
+        "/api/event",
         "text/event-stream",
         format!("data: {event}\n\n"),
     )]);
@@ -129,14 +139,7 @@ fn live_event_retains_the_same_retry_details_as_polling() {
 fn reconnect_snapshot_preserves_retry_details() {
     use crate::provider::opencode_client::OpenCodeClient;
     let status = serde_json::json!({"session-1":{"type":"retry","message":"Temporarily unavailable.","attempt":2,"next":1788528000000u64}});
-    let (address, server) = serve(vec![
-        ("/session/status", "application/json", status.to_string()),
-        (
-            "/session/session-1/message?limit=100",
-            "application/json",
-            "[]".into(),
-        ),
-    ]);
+    let (address, server) = serve(reads(status, Some(serde_json::json!([]))));
     let snapshot = OpenCodeClient::new("provider-run-1", address)
         .unwrap()
         .snapshot("session-1")
@@ -154,13 +157,14 @@ fn reconnect_snapshot_preserves_retry_details() {
 
 #[test]
 fn changed_retry_details_update_the_shared_status_without_duplicate_output() {
-    let first = serde_json::json!({"session-1":{"type":"retry","message":"Waiting for provider.","attempt":1}}).to_string();
-    let next = serde_json::json!({"session-1":{"type":"retry","message":"Monthly subscription usage limit reached.","attempt":2}}).to_string();
-    let (address, server) = serve(vec![
-        ("/session/status", "application/json", first.clone()),
-        ("/session/status", "application/json", first),
-        ("/session/status", "application/json", next),
-    ]);
+    let first = serde_json::json!({"session-1":{"type":"retry","message":"Waiting for provider.","attempt":1}});
+    let next = serde_json::json!({"session-1":{"type":"retry","message":"Monthly subscription usage limit reached.","attempt":2}});
+    let (address, server) = serve(
+        [first.clone(), first, next]
+            .into_iter()
+            .flat_map(|status| reads(status, None))
+            .collect(),
+    );
     let (_sender, receiver) = mpsc::channel();
     let mut state = OpenCodeRuntimeState::new(
         address,
@@ -190,11 +194,7 @@ fn changed_retry_details_update_the_shared_status_without_duplicate_output() {
 fn retry_messages_are_bounded_and_invalid_dates_do_not_panic() {
     use crate::provider::opencode_client::OpenCodeClient;
     let status = serde_json::json!({"session-1":{"type":"retry","message":"\u{1b}\n\r".to_owned() + &"界".repeat(2000),"next":u64::MAX}});
-    let (address, server) = serve(vec![(
-        "/session/status",
-        "application/json",
-        status.to_string(),
-    )]);
+    let (address, server) = serve(reads(status, None));
     let status = OpenCodeClient::new("provider-run-1", address)
         .unwrap()
         .session_status("session-1")
@@ -246,8 +246,8 @@ fn status_failure_preserves_drained_text_and_tool_output_through_http_recovery()
     let message: OpenCodeMessage = serde_json::from_value(serde_json::json!({
         "info": {"id":"assistant-1", "sessionID":"session-1", "role":"assistant", "parentID":"message-user", "finish":"stop", "time":{"completed":1}},
         "parts": [
-            {"id":"text-1", "sessionID":"session-1", "messageID":"assistant-1", "type":"text", "text":"already streamed answer"},
-            {"id":"tool-1", "sessionID":"session-1", "messageID":"assistant-1", "type":"tool", "tool":"bash", "state":{"status":"completed", "input":{"command":"git status"}, "output":"already streamed tool result"}}
+            {"id":"assistant-1:text:0", "sessionID":"session-1", "messageID":"assistant-1", "type":"text", "text":"already streamed answer"},
+            {"id":"assistant-1:tool:tool-1", "sessionID":"session-1", "messageID":"assistant-1", "type":"tool", "tool":"bash", "state":{"status":"completed", "input":{"command":"git status"}, "output":"already streamed tool result"}}
         ]
     })).unwrap();
     sender
@@ -314,22 +314,11 @@ fn status_failure_preserves_drained_text_and_tool_output_through_http_recovery()
     let body = serde_json::json!([{
         "info": {"id":"assistant-1", "sessionID":"session-1", "role":"assistant", "parentID":"message-user", "finish":"stop", "time":{"completed":1}},
         "parts": [
-            {"id":"text-1", "sessionID":"session-1", "messageID":"assistant-1", "type":"text", "text":"already streamed answer"},
-            {"id":"tool-1", "sessionID":"session-1", "messageID":"assistant-1", "type":"tool", "tool":"bash", "state":{"status":"completed", "input":{"command":"git status"}, "output":"already streamed tool result"}}
+            {"id":"assistant-1:text:0", "sessionID":"session-1", "messageID":"assistant-1", "type":"text", "text":"already streamed answer"},
+            {"id":"assistant-1:tool:tool-1", "sessionID":"session-1", "messageID":"assistant-1", "type":"tool", "tool":"bash", "state":{"status":"completed", "input":{"command":"git status"}, "output":"already streamed tool result"}}
         ]
-    }]).to_string();
-    let (recovered, server) = serve(vec![
-        (
-            "/session/status",
-            "application/json",
-            r#"{"session-1":{"type":"idle"}}"#.into(),
-        ),
-        (
-            "/session/session-1/message?limit=100",
-            "application/json",
-            body,
-        ),
-    ]);
+    }]);
+    let (recovered, server) = serve(reads(serde_json::json!({}), Some(body)));
     state.base_url = recovered;
     let next = drain_opencode_events(&test_run(), &mut state, None).unwrap();
     server.join().unwrap();
@@ -378,14 +367,7 @@ fn idle_permission_rejection_settles_only_the_current_turn() {
                 "parentID": "user-1", "time": {"completed": 3}, "finish": "stop"
             }}));
         }
-        let (endpoint, server) = serve(vec![
-            ("/session/status", "application/json", "{}".into()),
-            (
-                "/session/session-1/message?limit=100",
-                "application/json",
-                serde_json::to_string(&messages).unwrap(),
-            ),
-        ]);
+        let (endpoint, server) = serve(reads(serde_json::json!({}), Some(messages.into())));
         let (_sender, receiver) = mpsc::channel();
         let mut state = OpenCodeRuntimeState::new(
             endpoint,
@@ -412,7 +394,7 @@ fn idle_permission_rejection_settles_only_the_current_turn() {
 }
 
 #[test]
-fn a_command_refused_in_version_2_ends_the_turn_as_cancelled() {
+fn a_refused_command_ends_the_turn_as_cancelled() {
     let messages = serde_json::json!({"data": [
         {"id": "assistant-1", "type": "assistant", "time": {"created": 3},
             "error": {"type": "aborted", "message": "Step interrupted"},
@@ -434,7 +416,6 @@ fn a_command_refused_in_version_2_ends_the_turn_as_cancelled() {
             messages.to_string(),
         ),
     ]);
-    crate::provider::opencode::server_access::note_version_2(&endpoint, true);
     let (_sender, receiver) = mpsc::channel();
     let mut state = OpenCodeRuntimeState::new(
         endpoint,

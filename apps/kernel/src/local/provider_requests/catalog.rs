@@ -1175,7 +1175,7 @@ fn opencode_auth_status(
                 "Use Provider Accounts to run `opencode auth login` for this account.".to_string()
             },
         ),
-        detected_version: opencode_installed_version(&executable),
+        detected_version: crate::provider::installed_opencode_version(&executable),
     })
 }
 
@@ -1732,11 +1732,6 @@ fn remove_account_auth_environment(command: &mut Command, provider: &str) {
     for name in crate::account_profile::provider_auth_env_vars(provider) {
         command.env_remove(name);
     }
-}
-
-fn opencode_installed_version(executable: &std::path::Path) -> Option<String> {
-    let printed = command_version(executable).ok()?;
-    crate::provider::opencode_version_number(&printed).map(str::to_string)
 }
 
 fn command_version(executable: &std::path::Path) -> Result<String, DaemonError> {
@@ -3597,7 +3592,7 @@ exit 2
         assert_eq!(check_copied_opencode_login(&environment), Ok(()));
 
         assert_eq!(
-            opencode_installed_version(&ok_cli).as_deref(),
+            crate::provider::installed_opencode_version(&ok_cli).as_deref(),
             Some("2.6.7")
         );
 

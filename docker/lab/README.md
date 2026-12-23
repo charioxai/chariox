@@ -39,7 +39,7 @@ Then enter each worker and complete provider-native login manually:
 ```sh
 docker exec -it chariox-worker-a zsh
 codex login
-opencode auth login
+opencode auth login --standalone
 ```
 
 ```sh

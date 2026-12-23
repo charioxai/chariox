@@ -15,7 +15,7 @@ RUN . ./provider-versions.env \
   && npm sbom --sbom-format cyclonedx | node canonicalize-sbom.mjs > toolchain-sbom.cdx.json \
   && test "$(node_modules/.bin/pnpm --version)" = "9.15.0" \
   && test "$(node_modules/.bin/codex --version)" = "codex-cli ${CHARIOX_CODEX_VERSION}" \
-  && test "$(node_modules/.bin/opencode --version)" = "${CHARIOX_OPENCODE_VERSION}" \
+  && test "$(node_modules/.bin/opencode --version)" = "opencode v${CHARIOX_OPENCODE_VERSION}" \
   && test "$(node_modules/.bin/claude --version)" = "${CHARIOX_CLAUDE_VERSION} (Claude Code)"
 
 FROM js-toolchain AS js-builder
@@ -85,7 +85,7 @@ LABEL org.opencontainers.image.description="Standalone Chariox kernel plus workf
 LABEL dev.chariox.debian-snapshot="20250701T000000Z"
 
 ARG CHARIOX_CODEX_VERSION=0.159.3
-ARG CHARIOX_OPENCODE_VERSION=1.19.0
+ARG CHARIOX_OPENCODE_VERSION=2.6.7
 ARG CHARIOX_CLAUDE_VERSION=2.1.296
 ARG CHARIOX_LOCAL_DAEMON_PROTOCOL_VERSION=1051
 LABEL dev.chariox.provider.codex.version="${CHARIOX_CODEX_VERSION}"
@@ -112,7 +112,7 @@ RUN node /usr/local/lib/chariox/check-process-sampler.mjs
 COPY --from=js-toolchain /opt/chariox-toolchain /opt/chariox-toolchain
 ENV PATH=/opt/chariox-toolchain/node_modules/.bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
 RUN test "$(codex --version)" = "codex-cli ${CHARIOX_CODEX_VERSION}" \
-  && test "$(opencode --version)" = "${CHARIOX_OPENCODE_VERSION}" \
+  && test "$(opencode --version)" = "opencode v${CHARIOX_OPENCODE_VERSION}" \
   && test "$(claude --version)" = "${CHARIOX_CLAUDE_VERSION} (Claude Code)"
 
 RUN useradd --create-home --uid 1001 --shell /bin/bash chariox \

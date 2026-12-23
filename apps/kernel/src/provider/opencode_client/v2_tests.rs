@@ -143,7 +143,6 @@ impl Server {
     fn healthy_client(&self) -> OpenCodeClient {
         let client = OpenCodeClient::new("run", &self.endpoint).unwrap();
         client.check_health().unwrap();
-        assert!(client.is_version_2());
         client
     }
 
@@ -158,7 +157,7 @@ impl Server {
 }
 
 #[test]
-fn a_version_2_server_is_recognized_and_needs_its_password() {
+fn the_server_names_its_version_and_needs_its_password() {
     let server = Server::start();
     assert_eq!(
         server
@@ -174,7 +173,6 @@ fn a_version_2_server_is_recognized_and_needs_its_password() {
         .unwrap_err()
         .to_string()
         .contains("401"));
-    assert!(!client.is_version_2());
 }
 
 #[test]
@@ -217,7 +215,6 @@ fn skills_keep_their_exposure_and_a_working_conversation_keeps_them_loaded() {
     let client = server.healthy_client();
     let skills = client
         .native_skill_candidates(Path::new("/w"), "build")
-        .unwrap()
         .unwrap();
     let exposure = |name: &str| {
         let skill = skills.iter().find(|skill| skill.name == name).unwrap();

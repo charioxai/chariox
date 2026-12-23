@@ -8,7 +8,7 @@ const policy = Object.fromEntries((await readFile(new URL('deploy/runtime-releas
   .trim().split('\n').map(line => line.split('=')))
 const providers = {
   '@openai/codex': 'CHARIOX_CODEX_VERSION',
-  'opencode-ai': 'CHARIOX_OPENCODE_VERSION',
+  '@opencode/cli': 'CHARIOX_OPENCODE_VERSION',
   '@anthropic-ai/claude-code': 'CHARIOX_CLAUDE_VERSION',
 }
 assert.deepEqual(Object.keys(policy).sort(), Object.values(providers).sort())
@@ -32,7 +32,7 @@ for (const [name, directory, dockerfilePath] of [
     assert.match(dockerfile, /\. \.\/provider-versions\.env/)
     for (const [cli, key, prefix, suffix] of [
       ['codex', 'CHARIOX_CODEX_VERSION', 'codex-cli ', ''],
-      ['opencode', 'CHARIOX_OPENCODE_VERSION', '', ''],
+      ['opencode', 'CHARIOX_OPENCODE_VERSION', 'opencode v', ''],
       ['claude', 'CHARIOX_CLAUDE_VERSION', '', ' (Claude Code)'],
     ]) {
       assert.ok(dockerfile.includes(`test "$(node_modules/.bin/${cli} --version)" = "${prefix}\${${key}}${suffix}"`), `${name} ${cli} build must verify the policy version`)

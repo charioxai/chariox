@@ -698,14 +698,8 @@ fn spawn_opencode_mock(
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let doc = serde_json::json!({
-        "paths": {
-            "/skill": { "get": { "operationId": "app.skills" } },
-            "/agent": { "get": { "operationId": "app.agents" } }
-        }
-    });
     let server = std::thread::spawn(move || {
-        for _ in 0..3 {
+        for _ in 0..2 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
@@ -717,12 +711,10 @@ fn spawn_opencode_mock(
                 .next()
                 .and_then(|line| line.split_whitespace().nth(1))
                 .unwrap_or("");
-            let body = if path.starts_with("/doc") {
-                doc.to_string()
-            } else if path.starts_with("/skill") {
-                skills.to_string()
-            } else if path.starts_with("/agent") {
-                agents.to_string()
+            let body = if path.starts_with("/api/skill") {
+                serde_json::json!({ "data": skills }).to_string()
+            } else if path.starts_with("/api/agent") {
+                serde_json::json!({ "data": agents }).to_string()
             } else {
                 "{}".to_string()
             };
@@ -745,16 +737,17 @@ fn opencode_built_in_skill_verifies_from_official_inventory_with_manifest_and_de
     let skills = serde_json::json!([{
         "name": "customize-opencode",
         "description": description,
-        "location": "<built-in>",
+        "path": "skill://customize-opencode/SKILL.md",
         "content": built_in_body,
     }]);
     let agents = serde_json::json!([{
-        "name": "build",
-        "permission": [{"permission": "*", "pattern": "*", "action": "allow"}]
+        "id": "build",
+        "mode": "primary",
+        "permissions": [{"action": "*", "resource": "*", "effect": "allow"}]
     }]);
     let (endpoint, server) = spawn_opencode_mock(skills, agents);
     let mut binding = scratch.binding("opencode");
-    binding.provider_version = "1.19.0".into();
+    binding.provider_version = "2.6.7".into();
     let inventory = inventory_for_binding(
         &binding,
         &mut NativeSkillInventoryCache { cached: None },

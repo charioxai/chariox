@@ -338,7 +338,7 @@ COPY deploy/runtime-release/provider-versions.env ./
 RUN . ./provider-versions.env \
   && npm_config_cache=/tmp/chariox-npm-cache npm ci --omit=dev \
   && test "$(node_modules/.bin/codex --version)" = "codex-cli ${CHARIOX_CODEX_VERSION}" \
-  && test "$(node_modules/.bin/opencode --version)" = "${CHARIOX_OPENCODE_VERSION}" \
+  && test "$(node_modules/.bin/opencode --version)" = "opencode v${CHARIOX_OPENCODE_VERSION}" \
   && test "$(node_modules/.bin/claude --version)" = "${CHARIOX_CLAUDE_VERSION} (Claude Code)" \
   && test "$(node_modules/.bin/pnpm --version)" = "11.22.0" \
   && rm -rf /tmp/chariox-npm-cache /root/.npm

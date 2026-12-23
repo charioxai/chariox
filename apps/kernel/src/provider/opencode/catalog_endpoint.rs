@@ -62,7 +62,7 @@ impl OpenCodeCatalogStartup {
             "OpenCode catalog helper failed to start",
             serde_json::json!({
                 "provider": "opencode",
-                "version": self.version(),
+                "version": super::installed_opencode_version(std::path::Path::new(&self.executable)),
                 "port": self.port,
                 "exit_status": status.map(|status| status.to_string()),
                 "diagnostic_class": if address_in_use { "address_in_use" } else if recognized.is_some() { "recognized" } else { "unclassified" },
@@ -87,36 +87,6 @@ impl OpenCodeCatalogStartup {
             operation: OPENCODE_CATALOG_START,
             message,
         }
-    }
-
-    fn version(&self) -> Option<String> {
-        crate::provider::cached_provider_version_probe(
-            "opencode:catalog-version",
-            std::path::Path::new(&self.executable),
-            || {
-                let command = crate::provider::managed_isolated_utility_command(
-                    self.executable.clone(),
-                    vec!["--version".into()],
-                    BTreeMap::new(),
-                    None,
-                    "opencode:version",
-                )
-                .map_err(|error| error.to_string())?;
-                let output = crate::runtime::bounded_process::capture::capture(
-                    command,
-                    Duration::from_secs(2),
-                )
-                .map_err(|error| format!("{error:?}"))?;
-                std::str::from_utf8(&output.stdout)
-                    .ok()
-                    .filter(|_| output.status.success())
-                    .and_then(super::opencode_version_number)
-                    .map(str::to_string)
-                    .ok_or_else(|| "invalid opencode version".to_string())
-            },
-            std::convert::identity,
-        )
-        .ok()
     }
 }
 
@@ -333,9 +303,7 @@ const MAX_ANNOUNCEMENT_LINE_BYTES: usize = 512;
 
 fn parse_announced_opencode_endpoint(line: &str) -> Option<String> {
     let line = line.trim();
-    let rest = line
-        .strip_prefix("server listening on ")
-        .or_else(|| line.strip_prefix("opencode server listening on "))?;
+    let rest = line.strip_prefix("server listening on ")?;
     let rest = rest.strip_prefix("http://")?;
     let (host, port_str) = rest.rsplit_once(':')?;
     let port_str = port_str.trim_end_matches('/');
@@ -713,32 +681,25 @@ mod tests {
     #[test]
     fn row1427_parse_announced_opencode_endpoint_accepts_loopback_and_rejects_external() {
         assert_eq!(
-            parse_announced_opencode_endpoint(
-                "opencode server listening on http://127.0.0.1:43210\n"
-            )
-            .as_deref(),
+            parse_announced_opencode_endpoint("server listening on http://127.0.0.1:43210\n")
+                .as_deref(),
             Some("http://127.0.0.1:43210")
         );
         assert_eq!(
-            parse_announced_opencode_endpoint(
-                "opencode server listening on http://localhost:4096\r\n"
-            )
-            .as_deref(),
+            parse_announced_opencode_endpoint("server listening on http://localhost:4096\r\n")
+                .as_deref(),
             Some("http://127.0.0.1:4096")
         );
         assert_eq!(
-            parse_announced_opencode_endpoint("opencode server listening on http://[::1]:4096")
-                .as_deref(),
+            parse_announced_opencode_endpoint("server listening on http://[::1]:4096").as_deref(),
             Some("http://[::1]:4096")
         );
         assert_eq!(
-            parse_announced_opencode_endpoint("opencode server listening on http://127.0.0.1:0"),
+            parse_announced_opencode_endpoint("server listening on http://127.0.0.1:0"),
             None
         );
         assert_eq!(
-            parse_announced_opencode_endpoint(
-                "opencode server listening on http://evil.example:4096"
-            ),
+            parse_announced_opencode_endpoint("server listening on http://evil.example:4096"),
             None
         );
         assert_eq!(
@@ -796,7 +757,7 @@ mod tests {
     fn row1427_account_endpoints_discovers_announced_port_and_drains_large_stdout() {
         use std::io::Write as _;
 
-        // Local stub server answering GET /global/health with {"healthy":true}.
+        // A local stand-in that answers GET /api/info.
         let health_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let health_port = health_listener.local_addr().unwrap().port();
         let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -812,7 +773,7 @@ mod tests {
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                         let mut buf = [0_u8; 512];
                         let _ = stream.read(&mut buf);
-                        let body = r#"{"healthy":true,"version":"1.19.0"}"#;
+                        let body = r#"{"version":"2.6.7","pid":1}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -840,7 +801,7 @@ mod tests {
                             "-c",
                             &format!(
                                 "printf 'Warning: OPENCODE_SERVER_PASSWORD is not set; server is unsecured.\\n'; \
-                                 printf 'opencode server listening on http://127.0.0.1:{health_port}\\n'; \
+                                 printf 'server listening on http://127.0.0.1:{health_port}\\n'; \
                                  head -c 131072 /dev/zero | tr '\\0' 'x'; \
                                  sleep 30"
                             ),

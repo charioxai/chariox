@@ -15,7 +15,7 @@ struct MockOpenCodeState {
     fail_next_event_stream_attempts: u64,
     event_subscribers: Vec<mpsc::Sender<String>>,
     next_prompt_error: Option<String>,
-    prompt_async_response_delay: Duration,
+    prompt_response_delay: Duration,
     abort_response_delay: Duration,
     connected_mcp_servers: BTreeSet<String>,
     message_response_delay: Duration,
@@ -53,7 +53,7 @@ impl MockOpenCodeServer {
             fail_next_event_stream_attempts: 0,
             event_subscribers: Vec::new(),
             next_prompt_error: None,
-            prompt_async_response_delay: Duration::ZERO,
+            prompt_response_delay: Duration::ZERO,
             abort_response_delay: Duration::ZERO,
             connected_mcp_servers: BTreeSet::new(),
             message_response_delay: Duration::ZERO,
@@ -132,12 +132,10 @@ impl MockOpenCodeServer {
                 let responses = session
                     .messages
                     .iter()
-                    .filter(|message| {
-                        message.pointer("/info/role").and_then(Value::as_str) == Some("assistant")
-                    })
+                    .filter(|message| message["type"] == "assistant")
                     .flat_map(|message| {
                         message
-                            .get("parts")
+                            .get("content")
                             .and_then(Value::as_array)
                             .into_iter()
                             .flatten()
@@ -163,11 +161,11 @@ impl MockOpenCodeServer {
             .emit_tool_call_before_completion = emit_tool_call_before_completion;
     }
 
-    pub fn set_prompt_async_response_delay(&self, delay: Duration) {
+    pub fn set_prompt_response_delay(&self, delay: Duration) {
         self.state
             .lock()
             .expect("mock state should not be poisoned")
-            .prompt_async_response_delay = delay;
+            .prompt_response_delay = delay;
     }
 
     pub fn set_abort_response_delay(&self, delay: Duration) {
@@ -228,15 +226,16 @@ fn handle_mock_opencode_request(
     let Some(request) = request else {
         return;
     };
+    let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
 
-    if request.method == "GET" && request.path == "/event" {
+    if request.method == "GET" && path == "/api/event" {
         handle_mock_opencode_event_stream(stream, state, stop);
         return;
     }
 
-    let response = match (request.method.as_str(), request.path.as_str()) {
-        ("GET", "/global/health") => json!({ "healthy": true, "version": "test" }),
-        ("POST", "/session") => {
+    let response = match (request.method.as_str(), path) {
+        ("GET", "/api/info") => json!({ "version": "2.6.7", "pid": 1 }),
+        ("POST", "/api/session") => {
             let session_id = {
                 let mut state = state.lock().expect("mock state should not be poisoned");
                 state.next_session_number += 1;
@@ -251,14 +250,14 @@ fn handle_mock_opencode_request(
                 );
                 session_id
             };
-            json!({ "id": session_id })
+            json!({ "data": { "id": session_id } })
         }
-        ("PATCH", path) if path.starts_with("/session/") && !path[9..].contains('/') => {
-            let session_id = path.strip_prefix("/session/").unwrap();
+        ("PATCH", path) if session_action(path).is_some_and(|(_, action)| action.is_empty()) => {
+            let session_id = session_action(path).unwrap().0;
             let payload: Value = serde_json::from_slice(&request.body)
                 .expect("session permission patch should be JSON");
             assert!(
-                payload["permission"].is_array(),
+                payload["permissions"].is_array(),
                 "permission rules must be an array"
             );
             let mut state = state.lock().expect("mock state should not be poisoned");
@@ -266,32 +265,26 @@ fn handle_mock_opencode_request(
                 .sessions
                 .get_mut(session_id)
                 .expect("permission patch must target an existing native session");
-            session.permission = Some(payload["permission"].clone());
-            json!({ "id": session_id, "permission": session.permission })
+            session.permission = Some(payload["permissions"].clone());
+            drop(state);
+            write_http_empty_response(&mut stream, 204);
+            return;
         }
-        ("GET", "/session/status") => {
+        ("GET", "/api/session/active") => {
             let state = state.lock().expect("mock state should not be poisoned");
-            if state.omit_session_status {
-                json!({})
-            } else {
-                let status_map = state
-                    .sessions
-                    .iter()
-                    .map(|(session_id, session_state)| {
-                        (
-                            session_id.clone(),
-                            json!({
-                                "type": session_state.status,
-                            }),
-                        )
-                    })
-                    .collect::<serde_json::Map<String, Value>>();
-                Value::Object(status_map)
-            }
+            let active = state
+                .sessions
+                .iter()
+                .filter(|(_, session)| session.status != "idle" && !state.omit_session_status)
+                .map(|(session_id, _)| (session_id.clone(), json!({ "type": "running" })))
+                .collect::<serde_json::Map<String, Value>>();
+            json!({ "data": active })
         }
-        ("POST", path) if path.starts_with("/mcp/") && path.ends_with("/connect") => {
+        ("POST", path)
+            if path.starts_with("/api/experimental/mcp/") && path.ends_with("/connect") =>
+        {
             let name = path
-                .strip_prefix("/mcp/")
+                .strip_prefix("/api/experimental/mcp/")
                 .and_then(|value| value.strip_suffix("/connect"))
                 .expect("MCP connect path should include a server name");
             state
@@ -299,62 +292,64 @@ fn handle_mock_opencode_request(
                 .expect("mock state should not be poisoned")
                 .connected_mcp_servers
                 .insert(name.to_string());
-            json!(true)
+            write_http_empty_response(&mut stream, 204);
+            return;
         }
-        ("GET", "/mcp") => {
+        ("GET", "/api/mcp") => {
             let state = state.lock().expect("mock state should not be poisoned");
-            Value::Object(
-                state
-                    .connected_mcp_servers
-                    .iter()
-                    .map(|name| {
-                        (
-                            name.clone(),
-                            json!({
-                                "status": "connected",
-                            }),
-                        )
-                    })
-                    .collect(),
-            )
+            let servers = state
+                .connected_mcp_servers
+                .iter()
+                .map(|name| json!({ "name": name, "status": { "status": "connected" } }))
+                .collect::<Vec<_>>();
+            json!({ "data": servers })
         }
-        ("GET", path) if path.starts_with("/session/") && path.contains("/message?limit=") => {
+        ("GET", path) if session_action(path).is_some_and(|(_, action)| action == "message") => {
             let response_delay = state
                 .lock()
                 .expect("mock state should not be poisoned")
                 .message_response_delay;
             thread::sleep(response_delay);
             let state = state.lock().expect("mock state should not be poisoned");
-            let (session_id, limit) = path
-                .strip_prefix("/session/")
-                .and_then(|value| value.split_once("/message?limit="))
-                .expect("history requests name a session and a limit");
-            let limit = limit.parse::<usize>().expect("history limit is a number");
-            // Like OpenCode, a bounded history read returns the newest messages.
+            let (session_id, _) = session_action(path).unwrap();
+            let limit = query
+                .strip_prefix("limit=")
+                .and_then(|query| query.strip_suffix("&order=desc"))
+                .and_then(|limit| limit.parse::<usize>().ok())
+                .expect("history requests name a limit and want the newest first");
             let messages = state
                 .sessions
                 .get(session_id)
                 .map(|session| session.messages.clone())
                 .unwrap_or_default();
-            Value::Array(messages[messages.len().saturating_sub(limit)..].to_vec())
+            let newest = messages.into_iter().rev().take(limit).collect::<Vec<_>>();
+            json!({ "data": newest })
         }
-        ("POST", path) if path.starts_with("/session/") && path.ends_with("/prompt_async") => {
+        // What is set before a prompt: the agent, the model and the hidden context.
+        ("POST", path)
+            if session_action(path)
+                .is_some_and(|(_, action)| action == "agent" || action == "model") =>
+        {
+            write_http_empty_response(&mut stream, 204);
+            return;
+        }
+        ("PUT" | "DELETE", path) if path.starts_with("/api/experimental/session/") => {
+            write_http_empty_response(&mut stream, 204);
+            return;
+        }
+        ("POST", path) if session_action(path).is_some_and(|(_, action)| action == "prompt") => {
             let payload: Value =
                 serde_json::from_slice(&request.body).expect("prompt body should parse");
-            let prompt = payload["parts"][0]["text"]
+            let prompt = payload["text"]
                 .as_str()
-                .expect("prompt should include a text part")
+                .expect("prompt should have a text")
                 .trim_end_matches('\n')
                 .to_string();
-            let user_message_id = payload["messageID"]
+            let user_message_id = payload["id"]
                 .as_str()
                 .expect("prompt should include a user message id")
                 .to_string();
-            let session_id = path
-                .strip_prefix("/session/")
-                .and_then(|value| value.strip_suffix("/prompt_async"))
-                .expect("prompt path should include a session id")
-                .to_string();
+            let session_id = session_action(path).unwrap().0.to_string();
             assert!(
                 state
                     .lock()
@@ -370,16 +365,16 @@ fn handle_mock_opencode_request(
                 .expect("mock state should not be poisoned")
                 .prompt_requests
                 .push((session_id.clone(), prompt.clone()));
+            let response = json!({ "data": { "id": user_message_id } });
             schedule_mock_response(state.clone(), session_id, user_message_id, prompt);
             let response_delay = state
                 .lock()
                 .expect("mock state should not be poisoned")
-                .prompt_async_response_delay;
+                .prompt_response_delay;
             thread::sleep(response_delay);
-            write_http_empty_response(&mut stream, 204);
-            return;
+            response
         }
-        ("POST", path) if path.starts_with("/session/") && path.ends_with("/abort") => {
+        ("POST", path) if session_action(path).is_some_and(|(_, action)| action == "interrupt") => {
             let response_delay = {
                 let mut state = state.lock().expect("mock state should not be poisoned");
                 state.abort_count += 1;
@@ -387,27 +382,16 @@ fn handle_mock_opencode_request(
             };
             thread::sleep(response_delay);
             let mut state = state.lock().expect("mock state should not be poisoned");
-            let session_id = path
-                .strip_prefix("/session/")
-                .and_then(|value| value.strip_suffix("/abort"))
-                .expect("abort path should include a session id")
-                .to_string();
+            let session_id = session_action(path).unwrap().0.to_string();
             if let Some(session_state) = state.sessions.get_mut(&session_id) {
                 session_state.status = "idle".to_string();
                 publish_mock_event(
                     &mut state,
-                    json!({
-                        "type": "session.status",
-                        "properties": {
-                            "sessionID": session_id,
-                            "status": {
-                                "type": "idle"
-                            }
-                        }
-                    }),
+                    "session.execution.interrupted",
+                    json!({ "sessionID": session_id }),
                 );
             }
-            json!(true)
+            json!({ "data": null })
         }
         _ => {
             write_http_response(&mut stream, 404, json!({ "error": "not found" }));
@@ -465,8 +449,14 @@ fn handle_mock_opencode_event_stream(
     }
 }
 
-fn publish_mock_event(state: &mut MockOpenCodeState, payload: Value) {
-    let payload = payload.to_string();
+/// The conversation a path names and what it asks of it: `/api/session/<id>[/<action>]`.
+fn session_action(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/api/session/")?;
+    Some(rest.split_once('/').unwrap_or((rest, "")))
+}
+
+fn publish_mock_event(state: &mut MockOpenCodeState, kind: &str, data: Value) {
+    let payload = json!({ "type": kind, "created": 1, "data": data }).to_string();
     state
         .event_subscribers
         .retain(|subscriber| subscriber.send(payload.clone()).is_ok());
@@ -486,7 +476,7 @@ fn write_sse_connected_response(
 ) -> std::io::Result<()> {
     let connected = json!({
         "type": "server.connected",
-        "properties": {}
+        "data": {}
     })
     .to_string();
     if include_event_with_headers {
@@ -525,18 +515,19 @@ fn schedule_mock_response(
         let mut state = state.lock().expect("mock state should not be poisoned");
         if let Some(session_state) = state.sessions.get_mut(&session_id) {
             session_state.status = "busy".to_string();
+            session_state
+                .messages
+                .push(json!({ "id": user_message_id, "type": "user", "time": { "created": 1 } }));
         }
         publish_mock_event(
             &mut state,
-            json!({
-                "type": "session.status",
-                "properties": {
-                    "sessionID": session_id,
-                    "status": {
-                        "type": "busy"
-                    }
-                }
-            }),
+            "session.inbox.delivered",
+            json!({ "sessionID": session_id, "inboxID": user_message_id }),
+        );
+        publish_mock_event(
+            &mut state,
+            "session.execution.started",
+            json!({ "sessionID": session_id }),
         );
     }
 
@@ -555,79 +546,39 @@ fn schedule_mock_response(
             let mut state = state.lock().expect("mock state should not be poisoned");
             state.next_message_number += 1;
             let message_id = format!("assistant-tool-message-{}", state.next_message_number);
-            let part_id = format!("assistant-tool-part-{}", state.next_message_number);
+            let call = json!({ "sessionID": session_id, "assistantMessageID": message_id, "id": "call-1" });
+            let input = json!({ "filePath": "./.chariox/mock-instructions.md" });
+            let output = json!([{ "type": "text", "text": "<content>mock tool output</content>" }]);
+            let with = |fields: Value| {
+                let mut data = call.clone();
+                for (name, value) in fields.as_object().unwrap() {
+                    data[name] = value.clone();
+                }
+                data
+            };
             if let Some(session_state) = state.sessions.get_mut(&session_id) {
                 session_state.messages.push(json!({
-                    "info": {
-                        "id": message_id.clone(),
-                        "sessionID": session_id.clone(),
-                        "role": "assistant",
-                        "parentID": user_message_id.clone(),
-                        "finish": "tool-calls",
-                        "time": {
-                            "completed": 1,
-                        }
-                    },
-                    "parts": [
-                        {
-                            "id": part_id.clone(),
-                            "sessionID": session_id.clone(),
-                            "messageID": message_id.clone(),
-                            "type": "tool",
-                            "tool": "read",
-                            "state": {
-                                "status": "completed",
-                                "input": {
-                                    "filePath": "./.chariox/mock-instructions.md"
-                                },
-                                "output": "<content>mock tool output</content>",
-                                "title": "mock read"
-                            }
-                        }
-                    ]
+                    "id": message_id, "type": "assistant", "finish": "tool-calls",
+                    "time": { "created": 1, "completed": 1 },
+                    "content": [{ "type": "tool", "id": "call-1", "name": "read",
+                        "state": { "status": "completed", "input": input, "content": output } }]
                 }));
             }
-            publish_mock_event(
-                &mut state,
-                json!({
-                    "type": "message.updated",
-                    "properties": {
-                        "info": {
-                            "id": message_id.clone(),
-                            "sessionID": session_id.clone(),
-                            "role": "assistant",
-                            "parentID": user_message_id.clone(),
-                            "finish": "tool-calls",
-                            "time": {
-                                "completed": 1
-                            }
-                        }
-                    }
-                }),
-            );
-            publish_mock_event(
-                &mut state,
-                json!({
-                    "type": "message.part.updated",
-                    "properties": {
-                        "part": {
-                            "id": part_id,
-                            "sessionID": session_id.clone(),
-                            "messageID": message_id,
-                            "type": "tool",
-                            "tool": "read",
-                            "state": {
-                                "status": "completed",
-                                "input": {
-                                    "filePath": "./.chariox/mock-instructions.md"
-                                },
-                                "output": "<content>mock tool output</content>",
-                                "title": "mock read"
-                            }
-                        }
-                    }
-                }),
-            );
+            for (kind, data) in [
+                ("session.step.started", with(json!({}))),
+                (
+                    "session.tool.input.started",
+                    with(json!({ "name": "read" })),
+                ),
+                ("session.tool.called", with(json!({ "input": input }))),
+                ("session.tool.success", with(json!({ "content": output }))),
+                (
+                    "session.step.ended",
+                    with(json!({ "finish": "tool-calls" })),
+                ),
+            ] {
+                publish_mock_event(&mut state, kind, data);
+            }
             drop(state);
             thread::sleep(response_delay);
         }
@@ -639,15 +590,8 @@ fn schedule_mock_response(
             }
             publish_mock_event(
                 &mut state,
-                json!({
-                    "type": "session.status",
-                    "properties": {
-                        "sessionID": session_id.clone(),
-                        "status": {
-                            "type": "idle"
-                        }
-                    }
-                }),
+                "session.execution.succeeded",
+                json!({ "sessionID": session_id }),
             );
             drop(state);
             thread::sleep(response_delay);
@@ -660,105 +604,38 @@ fn schedule_mock_response(
             }
             publish_mock_event(
                 &mut state,
-                json!({
-                    "type": "session.error",
-                    "properties": {
-                        "sessionID": session_id.clone(),
-                        "error": {
-                            "message": error_message
-                        }
-                    }
-                }),
-            );
-            publish_mock_event(
-                &mut state,
-                json!({
-                    "type": "session.status",
-                    "properties": {
-                        "sessionID": session_id,
-                        "status": {
-                            "type": "idle"
-                        }
-                    }
-                }),
+                "session.execution.failed",
+                json!({ "sessionID": session_id,
+                    "error": { "type": "unknown", "message": error_message } }),
             );
             return;
         }
 
         state.next_message_number += 1;
         let message_id = format!("assistant-message-{}", state.next_message_number);
-        let part_id = format!("assistant-part-{}", state.next_message_number);
         let response_text = format!("fixture response: {}\n", mock_user_prompt_text(&prompt));
         if let Some(session_state) = state.sessions.get_mut(&session_id) {
             session_state.messages.push(json!({
-                "info": {
-                    "id": message_id.clone(),
-                    "sessionID": session_id.clone(),
-                    "role": "assistant",
-                    "parentID": user_message_id.clone(),
-                    "finish": "stop",
-                    "time": {
-                        "completed": 1,
-                    }
-                },
-                "parts": [
-                    {
-                        "id": part_id.clone(),
-                        "sessionID": session_id.clone(),
-                        "messageID": message_id.clone(),
-                        "type": "text",
-                        "text": response_text.clone(),
-                        "time": {
-                            "end": 1
-                        }
-                    }
-                ]
+                "id": message_id, "type": "assistant", "finish": "stop",
+                "time": { "created": 1, "completed": 1 },
+                "content": [{ "type": "text", "text": response_text }]
             }));
             session_state.status = "idle".to_string();
         }
-        publish_mock_event(
-            &mut state,
-            json!({
-                "type": "message.part.delta",
-                "properties": {
-                    "sessionID": session_id.clone(),
-                    "messageID": message_id.clone(),
-                    "partID": part_id.clone(),
-                    "field": "text",
-                    "delta": response_text.clone(),
-                }
-            }),
-        );
-        publish_mock_event(
-            &mut state,
-            json!({
-                "type": "message.updated",
-                "properties": {
-                    "info": {
-                        "id": message_id.clone(),
-                        "sessionID": session_id.clone(),
-                        "role": "assistant",
-                        "parentID": user_message_id.clone(),
-                        "finish": "stop",
-                        "time": {
-                            "completed": 1
-                        }
-                    }
-                }
-            }),
-        );
-        publish_mock_event(
-            &mut state,
-            json!({
-                "type": "session.status",
-                "properties": {
-                    "sessionID": session_id,
-                    "status": {
-                        "type": "idle"
-                    }
-                }
-            }),
-        );
+        let reply =
+            json!({ "sessionID": session_id, "assistantMessageID": message_id, "ordinal": 0 });
+        for (kind, name, value) in [
+            ("session.step.started", "ordinal", json!(0)),
+            ("session.text.started", "text", json!("")),
+            ("session.text.delta", "delta", json!(response_text)),
+            ("session.text.ended", "text", json!(response_text)),
+            ("session.step.ended", "finish", json!("stop")),
+            ("session.execution.succeeded", "ordinal", json!(0)),
+        ] {
+            let mut data = reply.clone();
+            data[name] = value;
+            publish_mock_event(&mut state, kind, data);
+        }
     });
 }
 

@@ -21,6 +21,11 @@ use install::{Install, Installer, UpdatePath};
 use machine_records::{Applying, InstallRecord, MachineRecords, Records};
 pub(crate) use release::Registries;
 
+/// The command that brings the OpenCode of `executable` to version 2.
+pub(crate) fn opencode_2_command(executable: &Path) -> String {
+    install::opencode_2_command(executable)
+}
+
 /// The rows this kernel last reported, followed by its owner's feeds, and the wake-up of its
 /// release check.
 pub(crate) struct ProviderUpdates {

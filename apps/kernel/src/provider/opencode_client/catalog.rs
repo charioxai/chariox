@@ -66,9 +66,6 @@ pub struct OpenCodeProviderModelLimit {
 
 impl OpenCodeClient {
     pub fn provider_catalog(&self) -> Result<OpenCodeProviderCatalog, DaemonError> {
-        if self.is_version_2() {
-            return self.v2_provider_catalog();
-        }
-        self.send_json_request("GET", "/provider", None)
+        self.v2_provider_catalog()
     }
 }

@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use crate::error::DaemonError;
 
-use super::events::parse_sse_event;
 use super::http::read_http_headers;
 use super::{OpenCodeClient, OpenCodeEvent};
 
@@ -59,15 +58,10 @@ impl OpenCodeClient {
             .set_write_timeout(Some(Duration::from_secs(2)))
             .map_err(|error| self.protocol_error("event_subscribe", error.to_string()))?;
 
-        let path = if self.is_version_2() {
-            "/api/event"
-        } else {
-            "/event"
-        };
         let authorization =
             crate::provider::opencode::server_access::authorization_header(&self.base_url);
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {address}\r\nAccept: text/event-stream\r\nX-Chariox-Provider-Client: kernel\r\n{authorization}Connection: close\r\n\r\n"
+            "GET /api/event HTTP/1.1\r\nHost: {address}\r\nAccept: text/event-stream\r\nX-Chariox-Provider-Client: kernel\r\n{authorization}Connection: close\r\n\r\n"
         );
         stream
             .write_all(request.as_bytes())
@@ -89,9 +83,7 @@ impl OpenCodeClient {
 
         let output_notifier = crate::provider::output_ready::ProviderEventNotifier::default();
         let notifier = output_notifier.clone();
-        let mut version_2 = self
-            .is_version_2()
-            .then(super::v2_turn::EventTranslation::default);
+        let mut translation = super::v2_turn::EventTranslation::default();
         thread::spawn(move || {
             let mut reader = BufReader::new(Cursor::new(buffered_body).chain(stream));
             let mut data_lines = Vec::new();
@@ -116,13 +108,7 @@ impl OpenCodeClient {
 
                             let payload = data_lines.join("\n");
                             data_lines.clear();
-                            let events = match version_2.as_mut() {
-                                Some(translation) => translation.translate(&payload),
-                                None => parse_sse_event(&payload, &provider_run_id)
-                                    .into_iter()
-                                    .collect(),
-                            };
-                            for event in events {
+                            for event in translation.translate(&payload) {
                                 // MP-08 / MP-10: reasoning parts also use a `text`
                                 // delta field. Classify from native part metadata,
                                 // with bounded diagnostic state and no content.

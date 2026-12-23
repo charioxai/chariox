@@ -46,7 +46,7 @@ pub(super) fn handle_permission_request(
         }),
     );
     let client = OpenCodeClient::new(provider_run_id, state.base_url())?;
-    if response == "always" && client.is_version_2() {
+    if response == "always" {
         // The rules come first: the answer lets the turn go on to its next question.
         state
             .session_allowed
@@ -508,17 +508,18 @@ mod tests {
                         let size = stream.read(&mut buffer).unwrap();
                         assert!(size > 0, "the provider sent a partial request: {text}");
                         text.push_str(std::str::from_utf8(&buffer[..size]).unwrap());
-                        if text.starts_with("POST /session/opencode-session-1/permissions/") {
-                            if text.contains("\"response\"") {
+                        if text.starts_with("POST /api/session/opencode-session-1/permission/") {
+                            if text.contains("\"decision\"") {
                                 *captured.lock().unwrap() = text.clone();
-                                break "true";
+                                break "{}".to_string();
                             }
                         } else if text.contains("\r\n\r\n") {
-                            break if text.starts_with("GET /session/status ") {
-                                "{\"opencode-session-1\":{\"type\":\"busy\"}}"
-                            } else {
-                                "[]"
-                            };
+                            break crate::provider::opencode_client::wire_fixture::answer(
+                                &text,
+                                &serde_json::json!({"opencode-session-1": {"type": "busy"}}),
+                                &serde_json::json!([]),
+                            )
+                            .unwrap_or_else(|| "{}".to_string());
                         }
                     };
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
@@ -561,7 +562,7 @@ mod tests {
     fn a_setup_turn_asks_the_person_and_runs_the_command_they_allow() {
         let bridge = std::sync::Arc::new(AnsweringBridge(Default::default(), "allow_once"));
         let reply = permission_reply_of_a_setup_turn(Some(bridge.clone()));
-        assert!(reply.contains("\"response\":\"once\""), "{reply}");
+        assert!(reply.contains("\"decision\":\"once\""), "{reply}");
         let asked = bridge.0.lock().unwrap();
         assert_eq!(asked.len(), 1);
         assert!(asked[0]
@@ -580,11 +581,10 @@ mod tests {
     /// OpenCode 2 keeps its own "always" for every later conversation of the project; the person
     /// allowed it for this one.
     #[test]
-    fn allowing_for_the_session_on_version_2_stays_in_the_session() {
+    fn allowing_for_the_session_stays_in_the_session() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        crate::provider::opencode::server_access::note_version_2(&endpoint, true);
         let server = std::thread::spawn(move || {
             let mut requests = Vec::new();
             for _ in 0..2 {

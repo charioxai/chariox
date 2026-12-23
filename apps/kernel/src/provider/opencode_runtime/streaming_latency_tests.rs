@@ -4,6 +4,7 @@ use std::net::TcpListener;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use crate::provider::opencode_client::wire_fixture;
 use crate::provider::{OpenCodeEvent, OpenCodeEventSubscription};
 use crate::terminal::TerminalOutputKind;
 
@@ -42,12 +43,12 @@ fn check_ready_text(busy_before_text: bool) {
                         .next()
                         .unwrap()
                         .to_string();
-                    let body = if line.starts_with("GET /session/status ") {
-                        r#"{"session-1":{"type":"busy"}}"#
-                    } else {
-                        assert!(line.starts_with("GET /session/session-1/message?limit=100 "));
-                        "[]"
-                    };
+                    let body = wire_fixture::answer(
+                        &line,
+                        &serde_json::json!({"session-1": {"type": "busy"}}),
+                        &serde_json::json!([]),
+                    )
+                    .unwrap();
                     seen.lock().unwrap().push(line);
                     // Reproduce a slow official-server reconciliation response.
                     std::thread::sleep(Duration::from_millis(350));
@@ -224,16 +225,22 @@ fn reused_session_error_after_idle_overrides_completion_in_the_same_drain() {
                         .unwrap();
                     let mut request = [0; 4096];
                     let size = stream.read(&mut request).unwrap();
-                    assert!(String::from_utf8_lossy(&request[..size])
-                        .starts_with("GET /session/session-1/message?limit=100 "));
+                    let request = String::from_utf8_lossy(&request[..size]).into_owned();
+                    assert!(request
+                        .starts_with("GET /api/session/session-1/message?limit=100&order=desc "));
                     requests += 1;
                     // Only the final reconciliation exposes the correlated
                     // sibling error. Earlier completion/idle snapshots are empty.
-                    let body = if requests == 3 {
-                        r#"[{"info":{"id":"sibling-error","sessionID":"session-1","role":"assistant","parentID":"user-2","error":{"name":"APIError","data":{"message":"same-turn failure"}}},"parts":[]}]"#
+                    let messages = if requests == 3 {
+                        serde_json::json!([{"info": {"id": "sibling-error", "sessionID": "session-1",
+                            "role": "assistant", "parentID": "user-2",
+                            "error": {"name": "APIError", "data": {"message": "same-turn failure"}}},
+                            "parts": []}])
                     } else {
-                        "[]"
+                        serde_json::json!([])
                     };
+                    let body =
+                        wire_fixture::answer(&request, &serde_json::json!({}), &messages).unwrap();
                     write!(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
