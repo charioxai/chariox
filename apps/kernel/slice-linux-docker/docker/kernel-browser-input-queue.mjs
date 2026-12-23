@@ -30,12 +30,13 @@ export class BusyInputQueue {
     Object.assign(this, { run, reply, retryMs, limit, ttlMs, staleMs, sameDocument, refusal, away, event, lane }); this.queues = new Map(); this.attempts = new Set(); this.stopped = false;
   }
 
-  /** How many inputs of `key` (an observer) wait, across its lanes. */
-  parked(key) { let count = 0; for (const queue of this.queues.values()) if (queue.key === key) count += queue.entries.length; return count; }
+  /** How many inputs of `key` (an observer) wait, across its lanes. One held for a page that is being left holds nothing else up: not counted. */
+  parked(key) { let count = 0; for (const queue of this.queues.values()) if (queue.key === key) count += queue.entries.filter(entry => !this.away(entry.command)).length; return count; }
 
   async submit(key, command, options) {
     const slot = `${key}\0${this.lane(command)}`, queue = this.queues.get(slot);
-    if (queue) return this.park(queue, command, options);
+    // Behind inputs that only wait for a page that is being left, nothing has to queue: Back leaves that page at once.
+    if (queue && (queue.active || !queue.entries.every(entry => this.away(entry.command)))) return this.park(queue, command, options);
     // The first attempt is in no queue yet: a retirement that lands while its fence waits aborts it here and keeps it from parking.
     const attempt = { key, command, abort: new AbortController() };
     this.attempts.add(attempt);
@@ -46,6 +47,8 @@ export class BusyInputQueue {
       // Row 1768: parked, it would count as done and then be dropped with the page that is being left.
       const refused = this.refusal(command);
       if (refused) throw refused;
+      const waiting = this.queues.get(slot);
+      if (waiting) return this.park(waiting, command, options, error);
       const created = { key, slot, entries: [], draining: false };
       this.queues.set(slot, created);
       try { return this.park(created, command, options, error); } catch (refused) { this.queues.delete(slot); throw refused; }

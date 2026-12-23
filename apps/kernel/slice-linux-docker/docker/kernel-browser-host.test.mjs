@@ -2406,6 +2406,10 @@ test('MP-08/MP-10/MP-11 inputLane separates Chrome band input from page input', 
   assert.equal(host.inputLane({ op: 'input', binding_id: 'b3', input: { kind: 'scroll' } }), 'wheel', 'r67: a parked wheel does not hold the keys behind it');
   assert.equal(host.inputLane({ op: 'input', binding_id: 'b3', input: { kind: 'key' } }), 'page');
   assert.equal(host.inputLane({ op: 'input', binding_id: 'b1', input: { kind: 'scroll' } }), 'band');
+  // Row 1835: a page copy scrolls in the scroll queue, and one Tab never waits for another.
+  const lane = (tab_id, kind) => host.inputLane({ op: 'input', tab_id, input: { kind: 'mirror', action: { kind } } });
+  assert.equal(lane('a', 'scroll'), lane('a', 'scroll_to')); assert.notEqual(lane('a', 'scroll_to'), lane('a', 'click')); assert.equal(lane('a', 'set'), lane('a', 'click'));
+  assert.notEqual(lane('a', 'click'), lane('b', 'click')); assert.notEqual(lane('a', 'scroll_to'), lane('b', 'scroll_to'));
   host.displays.clear();
 }));
 

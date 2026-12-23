@@ -1874,7 +1874,9 @@ export class KernelBrowserHost {
     const stream = typeof command.binding_id === 'string' ? [...this.displays.values()].find(s => s.binding_id === command.binding_id) : null;
     if (['browser_chrome', 'browser_auxiliary'].includes(stream?.regionTarget?.kind)) return 'band';
     // A wheel parked behind a busy renderer is not what a key waits for: it scrolls, the key types where focus already is.
-    return command.input?.kind === 'scroll' ? 'wheel' : 'page';
+    // One Tab's page never holds back the input of another Tab.
+    const kind = command.input?.kind === 'mirror' ? command.input.action?.kind : command.input?.kind;
+    return `${kind === 'scroll' || kind === 'scroll_to' ? 'wheel' : 'page'}${typeof command.tab_id === 'string' ? `\0${command.tab_id}` : ''}`;
   }
   // A person's input queues in order while a busy renderer cannot answer the fences; agents keep awaiting their ack.
   async request(command, options) {

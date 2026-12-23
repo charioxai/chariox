@@ -161,8 +161,20 @@ test('Row 1835: a scroll for a page that is being left waits unasked, only its n
  const queue = new BusyInputQueue(async command => { ran.push(command.input.action); return {}; }, () => ({ parked: true }), { retryMs: 5, away: () => away, event: name => events.push(name) });
  for (const command of [at(null, 10), at(null, 20), at(null, 30), at('list', 5)]) assert.deepEqual(queue.hold('terminal:a', command), { parked: true });
  await new Promise(resolve => setTimeout(resolve, 40));
- assert.deepEqual(ran, [], 'that page is not asked'); assert.equal(queue.parked('terminal:a'), 2);
+ assert.deepEqual(ran, [], 'that page is not asked'); assert.equal([...queue.queues.values()][0].entries.length, 2);
+ assert.equal(queue.parked('terminal:a'), 0, 'they hold nothing up, so nobody has to wait for them');
  away = false; queue.wake(); await new Promise(resolve => setTimeout(resolve, 20));
  assert.deepEqual(ran.map(({ node_id, y }) => [node_id, y]), [[null, 30], ['list', 5]]); assert.equal(queue.parked('terminal:a'), 0);
  queue.stop();
+});
+test('Row 1835: Back does not queue behind a form choice for a page that is being left; if it has to wait itself, it keeps its place', async () => {
+ const ran = []; let away = true, slow = false;
+ const queue = new BusyInputQueue(async command => { ran.push(command.id); if (slow && command.id !== 'choice') throw Object.assign(Error('slow'), { code: 'browser_cdp_timeout' }); return { done: command.id }; }, () => ({ parked: true }), { retryMs: 5, away: command => away && command.id === 'choice' });
+ queue.hold('terminal:a', { id: 'choice' });
+ assert.deepEqual(await queue.submit('terminal:a', { id: 'back' }), { done: 'back' }); assert.deepEqual(ran, ['back']);
+ slow = true; assert.deepEqual(await queue.submit('terminal:a', { id: 'later' }), { parked: true });
+ assert.equal(queue.queues.size, 1, 'the choice is not lost'); assert.equal(queue.parked('terminal:a'), 1);
+ assert.deepEqual(await queue.submit('terminal:a', { id: 'last' }), { parked: true }, 'what waits for its own page keeps its order');
+ ran.length = 0; slow = away = false; queue.wake(); await new Promise(resolve => setTimeout(resolve, 60));
+ assert.deepEqual(ran, ['choice', 'later', 'last']); queue.stop();
 });

@@ -192,7 +192,11 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         const currentUrl = currentEntry?.url ?? tab.url;
         recordHistoryEntryDocument(browser, tab.target_id, currentEntry?.id, tab.document_id);
         const sendHistoryInput = async (method, params, beforeDispatch) => {
-          await admitInput();
+          // Row 1835: a page that is being left answers nothing for as long as the next one loads, and Back is no input to
+          // it. The ordered navigation events still show this document as the one on screen, so nobody is asked.
+          const left = browser.pageFramesByTarget?.has?.(tab.target_id) ? null : browser.suspendedPageFrames?.get?.(tab.target_id);
+          if (left && left.connection === connection && left.sessionId === sessionId && left.frame?.loaderId === tab.document_id) await mirrorGuard?.();
+          else await admitInput();
           if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
             throw RETRY_HISTORY_READ;
           }
