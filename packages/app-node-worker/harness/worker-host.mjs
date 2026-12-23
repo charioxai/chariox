@@ -1893,6 +1893,18 @@ const deviceCamera = Object.freeze({
   },
 });
 
+const deviceSound = Object.freeze({
+  async call(command) {
+    return brokerCall('device.sound', { command });
+  },
+  async waitChange(sinceRevision, timeoutMs = 25000) {
+    return brokerCall('device.sound', {
+      waitChangeSince: Number(sinceRevision) || 0,
+      timeoutMs: Number(timeoutMs) || 25000,
+    });
+  },
+});
+
 const agents = Object.freeze({
   async list() {
     const res = await brokerCall('agents.list', {});
@@ -1940,6 +1952,7 @@ const broker = Object.freeze({
   tcp,
   dns,
   deviceCamera,
+  deviceSound,
   fetch: brokeredFetch,
 });
 
@@ -2028,6 +2041,10 @@ const VIRTUAL_MODULES_1_2 = {
   'chariox:app/device-camera@1.2.0': {
     prop: 'deviceCamera',
     exports: ['call', 'previewFrame', 'readMediaPreview', 'waitChange'],
+  },
+  'chariox:app/device-sound@1.2.0': {
+    prop: 'deviceSound',
+    exports: ['call', 'waitChange'],
   },
 };
 

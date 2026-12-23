@@ -20,6 +20,7 @@ pub(crate) mod app_control;
 mod app_dev_push;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_device_camera_broker;
+pub(crate) mod app_device_sound_broker;
 pub(crate) mod app_event_pump;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_event_routing_broker;
@@ -56,6 +57,7 @@ pub(crate) mod app_schedules_broker;
 pub(crate) mod app_snapshot_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_snapshot_restore;
+pub(crate) mod app_sound;
 pub(crate) mod app_state_broker;
 pub(crate) mod app_tcp;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]

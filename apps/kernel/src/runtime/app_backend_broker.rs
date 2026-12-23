@@ -183,6 +183,13 @@ fn build(
                 && package.signer().publisher_id == "com.chariox",
             routing_host.clone(),
         ),
+        device_sound: super::app_device_sound_broker::AppDeviceSoundBroker::new(
+            package.manifest().capabilities.device_sound
+                && package.signer().publisher_id == "com.chariox",
+            owner.clone(),
+            catalog.installation_id().to_owned(),
+            routing_host.clone(),
+        ),
         state: AppStorageBroker::new(
             store.clone(),
             owner.clone(),
@@ -297,6 +304,7 @@ struct BackendBroker {
     agents: super::app_agents_broker::AppAgentsBroker,
     workspace: super::app_workspace_broker::AppWorkspaceBroker,
     device_camera: super::app_device_camera_broker::AppDeviceCameraBroker,
+    device_sound: super::app_device_sound_broker::AppDeviceSoundBroker,
     publish_store: DurableKernelStateStore,
     publish_owner: String,
     publish_installation: String,
@@ -415,6 +423,7 @@ impl Broker for BackendBroker {
                     delegate.workspace.dispatch(request).await
                 }
                 "device.camera" => delegate.device_camera.dispatch(request).await,
+                "device.sound" => delegate.device_sound.dispatch(request).await,
                 "host.pick_file"
                 | "host.pick_file_status"
                 | "host.pick_file_cancel"

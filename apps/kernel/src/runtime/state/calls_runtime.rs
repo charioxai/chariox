@@ -1477,6 +1477,7 @@ impl KernelRuntimeState {
         if changed.is_empty() {
             return;
         }
+        self.app_sound_for_calls();
         for call in &changed {
             let mut call = call.clone();
             if call.contact_name.is_none() {

@@ -90,6 +90,7 @@ export class AppSoundPlayer {
     this.sound = null; // { id, source, file, page, volume, state, reason, position_ms, duration_ms, since }
     this.attempt = null; // the newest start; `done` resolves when it plays, failed or was given up
     this.turns = Promise.resolve();
+    this.run = 0; // the newest command so far, as the kernel counts them
   }
 
   /** A sound that runs or is about to keeps the browser alive. */
@@ -103,13 +104,20 @@ export class AppSoundPlayer {
 
   // Commands come over a lane that does not order them. Each has its turn, so none overtakes another between two
   // steps; a start keeps its turn only until the page was told, so Pause and Stop need not wait for a silent station.
-  #turn(work, signal) {
-    const turn = this.turns.then(() => { assertNotCancelled(signal); return work(); });
+  // The kernel counts what the person asked (`run`): what arrives late, after something newer, changes nothing.
+  #turn(work, { run = this.run, signal, late = () => this.status() } = {}) {
+    if (!Number.isSafeInteger(run)) throw refused("a run is a whole number");
+    const turn = this.turns.then(() => {
+      assertNotCancelled(signal);
+      if (run < this.run) return late();
+      this.run = run;
+      return work();
+    });
     this.turns = turn.catch(() => {});
     return turn;
   }
 
-  async play({ source, position_ms = 0, volume = 1 }, signal) {
+  async play({ source, position_ms = 0, volume = 1, run }, signal) {
     checkSource(source); checkVolume(volume); checkPosition(position_ms);
     const attempt = await this.#turn(async () => {
       await this.ready(signal);
@@ -119,12 +127,12 @@ export class AppSoundPlayer {
       this.signal.notify();
       await this.#close(old); // only now: a start this ends is no failure of the new sound
       return this.#start(this.sound);
-    }, signal);
+    }, { run, signal, late: () => null });
     return this.#started(attempt, signal);
   }
 
   /** A live station has nothing to hold: its stream ends here and starts again, live, on resume. */
-  pause() { return this.#turn(() => this.#pause()); }
+  async pause({ run } = {}) { return this.#turn(() => this.#pause(), { run }); }
   async #pause() {
     const sound = this.#current();
     if (!this.busy) return this.status();
@@ -137,7 +145,7 @@ export class AppSoundPlayer {
     return this.status();
   }
 
-  async resume(_, signal) {
+  async resume({ run } = {}, signal) {
     const attempt = await this.#turn(async () => {
       const sound = this.#current();
       if (this.busy) return null;
@@ -149,11 +157,11 @@ export class AppSoundPlayer {
       }
       this.#update(sound, { state: "starting", reason: null, ...(sound.state === "ended" ? { position_ms: 0 } : {}) });
       return this.#start(sound);
-    }, signal);
+    }, { run, signal, late: () => null });
     return this.#started(attempt, signal);
   }
 
-  async seek({ position_ms }) {
+  async seek({ position_ms, run }) {
     checkPosition(position_ms);
     return this.#turn(async () => {
       const sound = this.#current();
@@ -163,10 +171,10 @@ export class AppSoundPlayer {
       if (!told) sound.page = null;
       this.#update(sound, told ? position(told) : { position_ms: Math.min(position_ms, sound.duration_ms ?? position_ms), ...(sound.state === "ended" ? { state: "paused" } : {}) });
       return this.status();
-    });
+    }, { run });
   }
 
-  async volume({ volume }) {
+  async volume({ volume, run }) {
     checkVolume(volume);
     return this.#turn(async () => {
       const sound = this.#current();
@@ -174,16 +182,16 @@ export class AppSoundPlayer {
       const told = await this.#tell(sound, `volume(${volume})`);
       if (told) this.#update(sound, position(told));
       return this.status();
-    });
+    }, { run });
   }
 
-  stop() {
+  async stop({ run } = {}) {
     return this.#turn(async () => {
       const sound = this.sound;
       this.sound = null;
       if (sound) { await this.#close(sound); this.signal.notify(); }
       return this.status();
-    });
+    }, { run });
   }
 
   /** The browser is going away, or its keepalive window is another one now. */
@@ -225,8 +233,10 @@ export class AppSoundPlayer {
   async #open(source) {
     let file;
     try { file = await this.openFile(source.path); } catch { throw new BrowserActionError("sound_file_missing", "the song file cannot be opened"); }
-    const info = await file.stat();
-    if (info.isFile() && info.size > 0) return { handle: file, size: info.size };
+    const info = await file.stat({ bigint: true });
+    // The kernel names the very file it checked: another one put in its place is not played.
+    const same = ["device", "inode"].every((name, i) => source[name] === undefined || source[name] === String([info.dev, info.ino][i]));
+    if (info.isFile() && info.size > 0 && same) return { handle: file, size: Number(info.size) };
     await file.close();
     throw new BrowserActionError("sound_file_missing", "the song is not a file with content");
   }
@@ -342,7 +352,7 @@ const position = ({ position_ms, duration_ms }) => ({
 function checkVolume(value) { if (!(Number.isFinite(value) && value >= 0 && value <= 1)) throw refused("volume goes from 0 to 1"); }
 function checkPosition(value) { if (!Number.isSafeInteger(value) || value < 0) throw refused("a position is a whole number of milliseconds"); }
 function checkSource(source) {
-  if (source?.kind === "file" && typeof source.path === "string" && source.path.startsWith("/") && FILE_TYPES.has(source.type)) return;
+  if (source?.kind === "file" && [source.device, source.inode].every(id => id === undefined || /^\d{1,20}$/.test(id)) && typeof source.path === "string" && source.path.startsWith("/") && FILE_TYPES.has(source.type)) return;
   if (source?.kind === "stream" && typeof source.url === "string" && URL.canParse(source.url)) {
     const url = new URL(source.url);
     if (url.protocol === "https:" && !url.username && !url.password) return;

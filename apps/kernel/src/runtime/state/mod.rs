@@ -73,6 +73,7 @@ mod app_dev_runtime;
 mod app_event_delivery_owned_state;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_event_routing_runtime;
+mod app_sound_runtime;
 mod app_standing_runtime;
 pub(crate) mod appearance_tools;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -445,6 +446,7 @@ struct KernelRuntimeOwnedState {
     attached_provider_transcript_cursors: AttachedProviderTranscriptCursorStore,
     slice_store: crate::slice::SliceStore,
     kernel_browser_host: crate::runtime::kernel_browser_host::KernelBrowserHost,
+    app_sounds: crate::runtime::app_sound::AppSounds,
     dictation: Arc<crate::dictation::DictationService>,
     device: Arc<crate::device::DeviceServices>,
     calls: Arc<crate::calls::CallService>,
@@ -1537,6 +1539,7 @@ impl KernelRuntimeState {
                 attached_provider_transcript_cursors,
                 slice_store,
                 kernel_browser_host,
+                app_sounds: crate::runtime::app_sound::AppSounds::default(),
                 dictation,
                 // Conversations talk on the same live voice engine as calls.
                 voice_conversations: crate::voice::conversation::VoiceConversations::new(

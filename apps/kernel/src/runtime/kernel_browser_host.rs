@@ -1575,6 +1575,36 @@ impl KernelBrowserHost {
         let _ = pending.wait(&signal);
         Ok(())
     }
+    /// Row 1764: one request about the sound of an App. `None`: no browser runs; the caller starts it the ordinary way.
+    /// A sound that runs keeps a browser without Tabs from being stopped as idle.
+    pub(crate) fn sound(&self, user: &str, params: &Value) -> Result<Option<Value>, String> {
+        let browser = self.backend(user)?;
+        let signal = Arc::new(BrowserCancellation::default());
+        let pending = {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if !backend.host_is_live()? {
+                return Ok(None);
+            }
+            backend.begin_cancellable_mutation("host.sound", params, &signal)?
+        };
+        let told = pending.wait(&signal).and_then(|response| {
+            response
+                .into_host_result("host.sound")
+                .map_err(|error| error.to_string())
+        })?;
+        if matches!(
+            told["state"].as_str(),
+            Some("starting" | "playing" | "waiting")
+        ) {
+            self.inner
+                .lock()
+                .map_err(|_| "MD-2: browser host lock poisoned")?
+                .touch_activity(user, std::time::Instant::now());
+        }
+        Ok(Some(told))
+    }
     pub(crate) fn downloads_wait(
         &self,
         user: &str,

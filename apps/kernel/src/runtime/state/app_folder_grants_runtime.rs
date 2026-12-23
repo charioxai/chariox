@@ -52,6 +52,7 @@ impl KernelRuntimeState {
         owner: &str,
         installation: &str,
     ) -> Result<(), AppRequestErrorCode> {
+        self.stop_app_sound(owner, installation).await;
         let folder_grants = self.app_control().folder_grants().clone();
         let fg_owner = owner.to_owned();
         let fg_inst = installation.to_owned();

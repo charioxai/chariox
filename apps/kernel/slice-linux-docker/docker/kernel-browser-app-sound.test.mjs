@@ -1,7 +1,7 @@
 // Row 1764: what the sound of an App reports, without a browser. The real one is in the .browser-test file.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { AppSoundPlayer, SOUND_ORIGIN, soundRange } from "./kernel-browser-app-sound.mjs";
@@ -129,6 +129,10 @@ test("the page gets the bytes of the song that plays and of nothing else", async
   assert.deepEqual([chrome.starts.at(-1).position_ms, chrome.starts.at(-1).volume], [4_000, 0.2]);
   await sound.stop();
   assert.deepEqual(await ask(`${SOUND_ORIGIN}/${sound_id}`), [404, null, null]);
+  const { dev, ino } = await stat(path.join(root, "song.wav"), { bigint: true });
+  const same = { kind: "file", path: path.join(root, "song.wav"), type: "audio/wav", device: String(dev), inode: String(ino) };
+  assert.equal((await sound.play({ source: same })).state, "playing");
+  await assert.rejects(sound.play({ source: { ...same, inode: String(ino + 1n) } }), { code: "sound_file_missing" }, "another file in its place");
   await assert.rejects(sound.play({ source: { kind: "file", path: path.join(root, "gone.wav"), type: "audio/wav" } }), { code: "sound_file_missing" });
 });
 
@@ -257,4 +261,20 @@ test("the position goes on between two reports, not in a pause and not past the 
   assert.deepEqual([back.state, back.position_ms], ["paused", 20_000], "back from the end: Play goes on there");
   await sound.resume();
   assert.equal(chrome.starts[2].position_ms, 20_000);
+});
+
+test("what arrives late, after something newer, changes nothing", async () => {
+  const chrome = browser(), { open, openFile } = files(), sound = player(chrome, { openFile });
+  await sound.play({ source: { ...song, path: "/songs/second.mp3" }, run: 12 });
+  // The first choice took longer on its way.
+  assert.equal((await sound.play({ source: song, run: 11 })).state, "playing");
+  assert.deepEqual([...open].map(({ path }) => path), ["/songs/second.mp3"]);
+  assert.equal((await sound.pause({ run: 13 })).state, "paused");
+  assert.equal((await sound.play({ source: song, run: 12 })).state, "paused", "a Pause that came first holds");
+  await sound.volume({ volume: 0.9, run: 11 });
+  assert.equal(sound.status().volume, 1);
+  assert.equal((await sound.volume({ volume: 0.15, run: 13 })).volume, 0.15);
+  assert.deepEqual(chrome.calls, ["start", "pause", "volume"]);
+  assert.equal((await sound.stop({ run: 14 })).state, "stopped");
+  await assert.rejects(sound.pause({ run: "15" }), { code: "invalid_request" });
 });

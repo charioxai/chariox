@@ -19,7 +19,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 pub use fs_broker::{
-    open_verified_root, FolderEntry, FolderEntryKind, FolderQuotas, PinnedRootDir,
+    open_verified_root, FolderEntry, FolderEntryKind, FolderQuotas, HostFile, PinnedRootDir,
 };
 pub use store::{
     create_table_sql, FolderAccessMode, FolderGrantRecord, FolderGrantStatus, FolderGrantSummary,
@@ -1004,6 +1004,37 @@ pub(crate) use fs_broker::set_inject_post_publish_sync_failure_for_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_file_names_the_very_file_and_never_one_behind_a_link() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("chariox-host-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let songs = dir.join("songs");
+        std::fs::create_dir_all(songs.join("album")).unwrap();
+        std::fs::write(songs.join("album/one.mp3"), b"tone").unwrap();
+        std::fs::write(dir.join("private.mp3"), b"other").unwrap();
+        std::os::unix::fs::symlink(dir.join("private.mp3"), songs.join("link.mp3")).unwrap();
+        let store = FolderGrantStore::open(&dir.join("grants.sqlite")).unwrap();
+        let grant = store
+            .create_grant(CreateFolderGrant {
+                owner_id: "owner-1".into(),
+                installation_id: "inst-1".into(),
+                label: "Songs".into(),
+                root_path: songs.clone(),
+                access_mode: FolderAccessMode::ReadOnly,
+            })
+            .unwrap();
+        let root = open_verified_root(&grant).unwrap();
+        let file = root.host_file("album/one.mp3").unwrap();
+        let there = std::fs::metadata(songs.join("album/one.mp3")).unwrap();
+        assert_eq!((file.device, file.inode), (there.dev(), there.ino()));
+        assert!(file.path.ends_with("songs/album/one.mp3"));
+        for wrong in ["link.mp3", "album", "../private.mp3", "gone.mp3"] {
+            assert!(root.host_file(wrong).is_err(), "{wrong}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn post_publish_sync_failure_returns_distinct_uncertain_error() {

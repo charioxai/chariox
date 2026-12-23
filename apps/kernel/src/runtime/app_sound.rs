@@ -1,0 +1,683 @@
+//! Row 1764: what an App plays for a person. One list per person: the App hands over its songs or stations once, and
+//! the machine goes from one to the next, also when the App's window and its worker are gone. This file holds the list
+//! and its rules; `state/app_sound_runtime.rs` moves the browser host that makes the sound.
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
+
+pub(crate) const MAX_ITEMS: usize = 500;
+const MAX_ID_BYTES: usize = 256;
+const MAX_TEXT_CHARS: usize = 200;
+const MAX_PATH_BYTES: usize = 4096;
+/// A sound that ran and stopped on its own is tried again after these waits, then given up.
+const RETRIES: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
+/// Only a sound that ran this long gets all its tries again: one that breaks off at once is given up.
+const STEADY: Duration = Duration::from_secs(30);
+/// The page moves the position with the clock itself; only a larger difference is a change.
+const DRIFT_MS: u64 = 1_500;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum SoundSource {
+    /// A file of a folder the person gave this App.
+    Song {
+        grant_id: String,
+        path: String,
+    },
+    Station {
+        url: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SoundItem {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) line: String,
+    pub(crate) source: SoundSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SoundList {
+    pub(crate) items: Vec<SoundItem>,
+    #[serde(default)]
+    pub(crate) index: usize,
+    #[serde(default)]
+    pub(crate) position_ms: u64,
+    #[serde(default)]
+    pub(crate) volume: Option<f64>,
+}
+
+impl SoundList {
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
+        if self.items.is_empty() || self.items.len() > MAX_ITEMS {
+            return Err("a list has 1 to 500 songs or stations");
+        }
+        if self.index >= self.items.len() {
+            return Err("index is not in the list");
+        }
+        if self.volume.is_some_and(|volume| !is_volume(volume)) {
+            return Err("volume goes from 0 to 1");
+        }
+        for item in &self.items {
+            if item.id.is_empty() || item.id.len() > MAX_ID_BYTES {
+                return Err("id has 1 to 256 bytes");
+            }
+            if item.title.trim().is_empty()
+                || item.title.chars().count() > MAX_TEXT_CHARS
+                || item.line.chars().count() > MAX_TEXT_CHARS
+            {
+                return Err("title is needed; title and line have at most 200 characters");
+            }
+            match &item.source {
+                SoundSource::Song { path, .. } => {
+                    if path.len() > MAX_PATH_BYTES || file_type(path).is_none() {
+                        return Err("a song is an mp3, m4a, flac, ogg, opus or wav file");
+                    }
+                }
+                SoundSource::Station { url } => {
+                    station_url(url)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn is_volume(value: f64) -> bool {
+    (0.0..=1.0).contains(&value)
+}
+
+pub(crate) fn file_type(path: &str) -> Option<&'static str> {
+    let ending = path.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match ending.as_str() {
+        "mp3" => "audio/mpeg",
+        "m4a" | "m4b" | "mp4" => "audio/mp4",
+        "flac" => "audio/flac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        _ => return None,
+    })
+}
+
+/// Only a secure address without a name and password. Where it leads is checked when it plays.
+pub(crate) fn station_url(raw: &str) -> Result<url::Url, &'static str> {
+    const WRONG: &str = "a station needs a secure address (https)";
+    let url = url::Url::parse(raw).map_err(|_| WRONG)?;
+    if raw.len() > 8 * 1024
+        || url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(WRONG);
+    }
+    Ok(url)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SoundState {
+    Starting,
+    Playing,
+    Waiting,
+    Paused,
+    Ended,
+    Failed,
+    Stopped,
+}
+
+impl SoundState {
+    pub(crate) fn runs(self) -> bool {
+        matches!(self, Self::Starting | Self::Playing | Self::Waiting)
+    }
+}
+
+/// What the browser host reports.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct HostSound {
+    pub(crate) state: SoundState,
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+    #[serde(default)]
+    pub(crate) position_ms: u64,
+    #[serde(default)]
+    pub(crate) duration_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) signal: u64,
+}
+
+impl HostSound {
+    pub(crate) fn failed(reason: &str) -> Self {
+        Self {
+            state: SoundState::Failed,
+            reason: Some(reason.into()),
+            position_ms: 0,
+            duration_ms: None,
+            signal: 0,
+        }
+    }
+}
+
+/// What the task that follows a sound does next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Next {
+    Watch,
+    Start,
+    Retry(Duration),
+    Finished,
+    /// The person or another App did something else meanwhile; a newer task has it.
+    Superseded,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Begin {
+    pub(crate) item: SoundItem,
+    pub(crate) installation: String,
+    pub(crate) position_ms: u64,
+    pub(crate) volume: f64,
+}
+
+#[derive(Debug)]
+struct Session {
+    installation: String,
+    items: Vec<SoundItem>,
+    index: usize,
+    volume: f64,
+    state: SoundState,
+    reason: Option<String>,
+    position_ms: u64,
+    at: Instant,
+    duration_ms: Option<u64>,
+    /// Counts what was asked; a task of an older count ends.
+    run: u64,
+    /// This item has sounded: what stops now is worth another try.
+    sounded: bool,
+    /// Since when it sounds without a break.
+    steady: Option<Instant>,
+    retries: usize,
+    /// Songs in a row that could not play.
+    skipped: usize,
+    /// Paused for a call only: goes on after it.
+    held: bool,
+}
+
+impl Session {
+    fn position(&self, now: Instant) -> u64 {
+        let position = if self.state == SoundState::Playing {
+            self.position_ms + now.saturating_duration_since(self.at).as_millis() as u64
+        } else {
+            self.position_ms
+        };
+        self.duration_ms.map_or(position, |end| position.min(end))
+    }
+
+    fn set(&mut self, state: SoundState, reason: Option<String>) {
+        self.position_ms = self.position(Instant::now());
+        self.at = Instant::now();
+        self.state = state;
+        self.reason = reason;
+    }
+
+    fn at_item(&mut self, index: usize) {
+        self.index = index;
+        self.position_ms = 0;
+        self.at = Instant::now();
+        self.duration_ms = None;
+        self.sounded = false;
+        self.steady = None;
+        self.retries = 0;
+        self.state = SoundState::Starting;
+        self.reason = None;
+    }
+
+    fn begins(&mut self) -> u64 {
+        self.run = next_run();
+        self.run
+    }
+
+    fn station(&self) -> bool {
+        matches!(self.items[self.index].source, SoundSource::Station { .. })
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    sessions: BTreeMap<String, Session>,
+    in_call: bool,
+}
+
+/// Later is larger, also after a restart of the machine's program: the browser host leaves out what is older than
+/// the newest it was told, in whatever order the two arrive.
+fn next_run() -> u64 {
+    static RUNS: LazyLock<AtomicU64> =
+        LazyLock::new(|| AtomicU64::new(crate::session::unix_epoch_ms()));
+    RUNS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Which way `Next` and `Previous` go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Next,
+    Previous,
+}
+
+/// A song that ran longer than this starts again on Previous, as on every player.
+const RESTART_AFTER_MS: u64 = 3_000;
+
+#[derive(Clone)]
+pub(crate) struct AppSounds {
+    inner: Arc<Mutex<Inner>>,
+    changes: Arc<watch::Sender<u64>>,
+}
+
+impl Default for AppSounds {
+    fn default() -> Self {
+        Self {
+            inner: Arc::default(),
+            changes: Arc::new(watch::Sender::new(1)),
+        }
+    }
+}
+
+impl AppSounds {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn changed(&self) {
+        self.changes.send_modify(|revision| *revision += 1);
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        *self.changes.borrow()
+    }
+
+    /// Returns once something changed after `since`, or when `wait` is over.
+    pub(crate) async fn wait_change(&self, since: u64, wait: Duration) {
+        let mut changes = self.changes.subscribe();
+        let _ = tokio::time::timeout(wait, changes.wait_for(|revision| *revision > since)).await;
+    }
+
+    /// A new list. `None`: it begins after the call that goes on now.
+    pub(crate) fn play(&self, user: &str, installation: &str, list: SoundList) -> Option<u64> {
+        let run = {
+            let mut inner = self.lock();
+            let (run, held) = (next_run(), inner.in_call);
+            let volume = list
+                .volume
+                .or_else(|| {
+                    let before = inner.sessions.get(user)?;
+                    (before.installation == installation).then_some(before.volume)
+                })
+                .unwrap_or(1.0);
+            let mut session = Session {
+                installation: installation.into(),
+                items: list.items,
+                index: 0,
+                volume,
+                state: SoundState::Starting,
+                reason: None,
+                position_ms: 0,
+                at: Instant::now(),
+                duration_ms: None,
+                run,
+                sounded: false,
+                steady: None,
+                retries: 0,
+                skipped: 0,
+                held,
+            };
+            session.at_item(list.index);
+            session.position_ms = list.position_ms;
+            if held {
+                session.set(SoundState::Paused, Some("in_call".into()));
+            }
+            inner.sessions.insert(user.into(), session);
+            (!held).then_some(run)
+        };
+        self.changed();
+        run
+    }
+
+    fn change<T>(
+        &self,
+        user: &str,
+        installation: &str,
+        change: impl FnOnce(&mut Session, bool) -> T,
+    ) -> Option<T> {
+        let result = {
+            let mut inner = self.lock();
+            let in_call = inner.in_call;
+            let session = inner
+                .sessions
+                .get_mut(user)
+                .filter(|session| session.installation == installation)?;
+            change(session, in_call)
+        };
+        self.changed();
+        Some(result)
+    }
+
+    /// The run to tell the host, or `Some(None)`: it plays nothing now. `None`: this App plays nothing.
+    pub(crate) fn pause(&self, user: &str, installation: &str) -> Option<Option<u64>> {
+        self.change(user, installation, |session, _| {
+            session.held = false;
+            if !session.state.runs() {
+                session.reason = session
+                    .reason
+                    .take()
+                    .filter(|_| session.state != SoundState::Paused);
+                return None;
+            }
+            session.set(SoundState::Paused, None);
+            Some(session.begins())
+        })
+    }
+
+    /// The task to start. `Some(None)`: it runs already, or it goes on after the call.
+    pub(crate) fn resume(&self, user: &str, installation: &str) -> Option<Option<u64>> {
+        self.change(user, installation, |session, in_call| {
+            if session.state.runs() {
+                return None;
+            }
+            if in_call {
+                session.held = true;
+                session.set(SoundState::Paused, Some("in_call".into()));
+                return None;
+            }
+            if session.state == SoundState::Ended {
+                session.at_item(0);
+            }
+            session.skipped = 0;
+            session.retries = 0;
+            session.set(SoundState::Starting, None);
+            Some(session.begins())
+        })
+    }
+
+    pub(crate) fn step(
+        &self,
+        user: &str,
+        installation: &str,
+        direction: Direction,
+    ) -> Option<Option<u64>> {
+        self.change(user, installation, |session, in_call| {
+            let last = session.items.len() - 1;
+            let restart = session.position(Instant::now()) > RESTART_AFTER_MS && !session.station();
+            // A list of stations goes round, a list of songs has a first and a last one.
+            let index = match (direction, session.station()) {
+                (Direction::Next, true) => (session.index + 1) % session.items.len(),
+                (Direction::Next, false) => (session.index + 1).min(last),
+                (Direction::Previous, true) => session.index.checked_sub(1).unwrap_or(last),
+                (Direction::Previous, false) if restart => session.index,
+                (Direction::Previous, false) => session.index.saturating_sub(1),
+            };
+            session.at_item(index);
+            session.skipped = 0;
+            let run = session.begins();
+            if in_call {
+                session.held = true;
+                session.set(SoundState::Paused, Some("in_call".into()));
+                return None;
+            }
+            Some(run)
+        })
+    }
+
+    pub(crate) fn volume(
+        &self,
+        user: &str,
+        installation: &str,
+        volume: f64,
+    ) -> Option<Option<u64>> {
+        self.change(user, installation, |session, _| {
+            session.volume = volume;
+            session.state.runs().then_some(session.run)
+        })
+    }
+
+    /// The volume of a run, when it was changed while its sound was still on the way to the host.
+    pub(crate) fn volume_since(&self, user: &str, run: u64, sent: f64) -> Option<f64> {
+        self.lock()
+            .sessions
+            .get(user)
+            .filter(|session| session.run == run && session.volume != sent)
+            .map(|session| session.volume)
+    }
+
+    /// The run whose song moves in the host. `Some(Ok(None))`: it begins there on resume.
+    pub(crate) fn seek(
+        &self,
+        user: &str,
+        installation: &str,
+        position_ms: u64,
+    ) -> Option<Result<Option<u64>, &'static str>> {
+        self.change(user, installation, |session, _| {
+            if session.station() {
+                return Err("a station has no position");
+            }
+            session.position_ms = session
+                .duration_ms
+                .map_or(position_ms, |end| position_ms.min(end));
+            session.at = Instant::now();
+            let moves = matches!(session.state, SoundState::Playing | SoundState::Waiting);
+            Ok(moves.then_some(session.run))
+        })
+    }
+
+    /// Ends what this App plays. The run to tell the host, which may still hold a paused song.
+    pub(crate) fn stop(&self, user: &str, installation: &str) -> Option<u64> {
+        let run = {
+            let mut inner = self.lock();
+            match inner.sessions.get(user) {
+                Some(session) if session.installation == installation => {}
+                _ => return None,
+            }
+            inner.sessions.remove(user);
+            next_run()
+        };
+        self.changed();
+        Some(run)
+    }
+
+    /// A call began or ended. Returns whose sound to pause, or the tasks to start.
+    pub(crate) fn call(&self, in_call: bool) -> CallChange {
+        let change = {
+            let mut inner = self.lock();
+            if inner.in_call == in_call {
+                return CallChange::default();
+            }
+            inner.in_call = in_call;
+            let mut change = CallChange::default();
+            for (user, session) in &mut inner.sessions {
+                if in_call && session.state.runs() {
+                    session.held = true;
+                    session.set(SoundState::Paused, Some("in_call".into()));
+                    change.pause.push((user.clone(), session.begins()));
+                } else if !in_call && std::mem::take(&mut session.held) {
+                    session.set(SoundState::Starting, None);
+                    change.start.push((user.clone(), session.begins()));
+                }
+            }
+            change
+        };
+        self.changed();
+        change
+    }
+
+    /// What the task of `run` starts now; `None` once something else was asked.
+    pub(crate) fn begin(&self, user: &str, run: u64) -> Option<Begin> {
+        let inner = self.lock();
+        let session = inner.sessions.get(user).filter(|s| s.run == run)?;
+        Some(Begin {
+            item: session.items[session.index].clone(),
+            installation: session.installation.clone(),
+            position_ms: session.position_ms,
+            volume: session.volume,
+        })
+    }
+
+    pub(crate) fn told(&self, user: &str, run: u64, told: HostSound) -> Next {
+        let (next, changed) = {
+            let mut inner = self.lock();
+            let Some(session) = inner.sessions.get_mut(user).filter(|s| s.run == run) else {
+                return Next::Superseded;
+            };
+            let seen = |s: &Session| (s.state, s.reason.clone(), s.index, s.duration_ms);
+            let (before, position) = (seen(session), session.position(Instant::now()));
+            let next = follow(session, told);
+            let moved = session.position(Instant::now()).abs_diff(position) > DRIFT_MS;
+            (next, moved || before != seen(session))
+        };
+        // The host answers every ten seconds, also when nothing happened: nobody is woken for that.
+        if changed {
+            self.changed();
+        }
+        next
+    }
+
+    /// Whether the sound of `run` is still on its way.
+    pub(crate) fn starts(&self, user: &str, run: u64) -> bool {
+        self.lock()
+            .sessions
+            .get(user)
+            .is_some_and(|s| s.run == run && s.state == SoundState::Starting)
+    }
+
+    /// What a sound that began in the host too late has to hear: nothing when a newer one runs.
+    pub(crate) fn quiet(&self, user: &str) -> Option<(&'static str, u64)> {
+        match self.lock().sessions.get(user) {
+            Some(session) if session.state.runs() => None,
+            Some(session) => Some(("pause", session.run)),
+            None => Some(("stop", next_run())),
+        }
+    }
+
+    pub(crate) fn status(&self, user: &str, installation: &str) -> Value {
+        let revision = self.revision();
+        let inner = self.lock();
+        let Some(session) = inner
+            .sessions
+            .get(user)
+            .filter(|session| session.installation == installation)
+        else {
+            return json!({ "revision": revision, "state": SoundState::Stopped, "inCall": inner.in_call });
+        };
+        let item = &session.items[session.index];
+        json!({
+            "revision": revision,
+            "state": session.state,
+            "reason": session.reason,
+            "item": { "id": item.id, "title": item.title, "line": item.line,
+                "kind": if session.station() { "station" } else { "song" } },
+            "index": session.index,
+            "count": session.items.len(),
+            "positionMs": session.position(Instant::now()),
+            "durationMs": session.duration_ms,
+            "volume": session.volume,
+            "inCall": inner.in_call,
+        })
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CallChange {
+    pub(crate) pause: Vec<(String, u64)>,
+    pub(crate) start: Vec<(String, u64)>,
+}
+
+fn follow(session: &mut Session, told: HostSound) -> Next {
+    let runs = told.state.runs();
+    if runs || told.state == SoundState::Paused {
+        session.position_ms = told.position_ms;
+        session.at = Instant::now();
+        session.duration_ms = told.duration_ms.or(session.duration_ms);
+    }
+    match told.state {
+        SoundState::Starting | SoundState::Playing | SoundState::Waiting => {
+            if told.state == SoundState::Playing {
+                session.sounded = true;
+                session.steady.get_or_insert_with(Instant::now);
+                session.skipped = 0;
+            }
+            session.state = told.state;
+            session.reason = None;
+            Next::Watch
+        }
+        SoundState::Paused => {
+            session.state = SoundState::Paused;
+            session.reason = None;
+            Next::Finished
+        }
+        SoundState::Ended => {
+            if session.station() {
+                return again(session, "connection_lost".into());
+            }
+            if session.index + 1 < session.items.len() {
+                session.at_item(session.index + 1);
+                return Next::Start;
+            }
+            session.set(SoundState::Ended, None);
+            Next::Finished
+        }
+        SoundState::Failed | SoundState::Stopped => {
+            let reason = told.reason.unwrap_or_else(|| "browser_stopped".into());
+            if reason == "browser_stopped" || (session.station() && session.sounded) {
+                return again(session, reason);
+            }
+            session.skipped += 1;
+            if session.station()
+                || session.index + 1 >= session.items.len()
+                || session.skipped >= session.items.len()
+            {
+                session.set(SoundState::Failed, Some(reason));
+                return Next::Finished;
+            }
+            // One song that cannot play does not end the music.
+            session.at_item(session.index + 1);
+            Next::Start
+        }
+    }
+}
+
+fn again(session: &mut Session, reason: String) -> Next {
+    if session
+        .steady
+        .take()
+        .is_some_and(|since| since.elapsed() >= STEADY)
+    {
+        session.retries = 0;
+    }
+    let Some(wait) = RETRIES.get(session.retries).copied() else {
+        session.set(SoundState::Failed, Some(reason));
+        return Next::Finished;
+    };
+    session.retries += 1;
+    session.set(SoundState::Waiting, Some(reason));
+    Next::Retry(wait)
+}
+
+#[cfg(test)]
+#[path = "app_sound_tests.rs"]
+mod tests;

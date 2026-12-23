@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,13 @@ pub(super) enum ExpectedBase {
     PresentHash([u8; 32]),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostFile {
+    pub path: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+}
+
 /// A verified, pinned directory descriptor bound to a grant's `(st_dev, st_ino, stable_identity)`.
 /// All brokered operations anchor exclusively at `fd` via `openat`/`fstatat`/`renameat`/`unlinkat`.
 pub struct PinnedRootDir {
@@ -137,6 +144,38 @@ impl PinnedRootDir {
         let (parent_parts, leaf) = parse_file_components(rel_path)?;
         let parent_fd = self.open_subdir(&parent_parts)?;
         read_file_at(parent_fd.as_raw_fd(), &leaf, max_bytes)
+    }
+
+    /// Where a regular file of this folder lies on the host and which file it is, for a part of Chariox that reads it
+    /// itself: whoever opens the path compares the identity. Never an answer to an App.
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "st_dev and st_ino have other widths off Linux"
+    )]
+    pub fn host_file(&self, rel_path: &str) -> Result<HostFile> {
+        let (parent_parts, leaf) = parse_file_components(rel_path)?;
+        let parent_fd = self.open_subdir(&parent_parts)?;
+        let leaf_c = cstring_name(&leaf)?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let raw = unsafe { libc::openat(parent_fd.as_raw_fd(), leaf_c.as_ptr(), flags) };
+        if raw < 0 {
+            return Err(map_open_nofollow_errno(std::io::Error::last_os_error()));
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let stat = fstat_fd(fd.as_raw_fd())?;
+        if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(FolderGrantError::UnsafeEntry(
+                "target is not a regular file".to_string(),
+            ));
+        }
+        let mut path = self.record.root_path.clone();
+        path.extend(&parent_parts);
+        path.push(&leaf);
+        Ok(HostFile {
+            path,
+            device: stat.st_dev as u64,
+            inode: stat.st_ino as u64,
+        })
     }
 
     /// Stages and `sync_all`s file bytes into a hidden temp file in the deepest existing

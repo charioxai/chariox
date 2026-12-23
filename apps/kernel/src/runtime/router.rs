@@ -308,6 +308,7 @@ mod tests {
     mod user_app_views;
     // Kernel resource telemetry reads /proc; other platforms report it as unsupported.
     mod agent_workflow;
+    mod app_sound;
     // Device services are Linux services; other platforms answer every area as absent.
     mod archived_rooms;
     mod call_agent;

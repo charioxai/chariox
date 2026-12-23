@@ -53,6 +53,12 @@ impl SkillSourceAccess<'_> {
             .map_err(|_| refused())
     }
 }
+/// Row 1764: whether this address leads to the open internet, not to the home machine or its network.
+pub(crate) fn leads_to_public_host(url: &url::Url) -> bool {
+    url.socket_addrs(|| Some(443)).is_ok_and(|addresses| {
+        validate_public_addresses(addresses.into_iter().take(33).collect()).is_ok()
+    })
+}
 fn resolve_public_addresses(netloc: &str) -> io::Result<Vec<SocketAddr>> {
     let addresses = netloc.to_socket_addrs()?.take(33).collect();
     validate_public_addresses(addresses)

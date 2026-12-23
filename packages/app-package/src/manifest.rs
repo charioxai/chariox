@@ -171,6 +171,9 @@ pub struct Capabilities {
     /// Access to this machine's kernel Camera device service (built-in Camera App).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_camera: bool,
+    /// Plays songs of a chosen folder and internet stations on this machine (built-in Music App).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_sound: bool,
 }
 
 /// Orthogonal voice capabilities a provider can advertise and an App can require.
