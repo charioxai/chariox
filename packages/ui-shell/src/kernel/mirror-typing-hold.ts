@@ -165,6 +165,18 @@ export class MirrorTypingHold {
     this.add(action, ++this.ticket, page, undefined, pin)
   }
 
+  /** The page itself is on the screen as video and takes keys in its own focused field. Hands over everything that waits, in
+   * order, when all of it is plain typing nobody has tried to send yet and nothing sent before it is still open; otherwise null. */
+  takePlain(): Extract<TypingAction, { kind: "text" | "key" }>[] | null {
+    if (this.closed || this.inflight.size || this.flushing) return null
+    const plain = this.held.map(entry => entry.retry || entry.pin ? null : entry.action)
+    if (!plain.every((action): action is Extract<TypingAction, { kind: "text" | "key" }> =>
+      action?.kind === 'text' || action?.kind === 'key' && !action.key.includes('+'))) return null
+    this.held = []
+    this.report()
+    return plain
+  }
+
   /** A click, focus change or range the retiring mirror wrote whose outcome has not come back. The typing handed over after it
    * waits for that outcome: released when it is accepted, discarded (up to the next focus change or selection) when it is
    * refused, since sent alone it would land in the field or range that is still focused. It is never sent again.

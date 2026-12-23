@@ -265,6 +265,17 @@ export function startBrowserPage(options: {
     if(captureOff){captureOff.refocus();return}
     captureOff=frame.ownerDocument&&options.container.ownerDocument?captureRecoveryTyping(frame,options.container,(action,pin)=>typing.hold(action,seenDocument(renderer),pin)):undefined
   }
+  // Row 1448: the kernel switched this page to video while the person was typing in its copy. The copy is inert from here on and
+  // comes back in half a minute at the earliest: the keyboard goes to the video, behind what was typed during the switch.
+  const keyboardToVideo=()=>{
+    const frame=heldMirror?.renderer.frame,active=options.canvas.ownerDocument?.activeElement as HTMLElement|null|undefined
+    if(!frame||!active||options.inputAllowed?.()===false||active!==frame&&active.dataset?.browserRecoveryTyping===undefined)return
+    const waiting=typing.takePlain()
+    if(!waiting){captureKeys(frame);return}
+    captureOff?.();captureOff=undefined
+    options.canvas.focus({preventScroll:true})
+    for(const action of waiting)sendDisplayInput(action)
+  }
   function restoreChromeFocus(includeBand=false) {
     if(!active||!watched.value||options.inputAllowed?.()===false)return
     const chrome=browserChromeFocus(options.canvas,true,includeBand)
@@ -760,9 +771,10 @@ export function startBrowserPage(options: {
             releaseHeld(true)
             clearInterruptionNotice()
             if(recovering||warned){recovering=false;warned=false;options.onError("")}
+            options.canvas.hidden=false
+            if(!videoPainted&&probeFallbackKind!==null)keyboardToVideo()
             if(options.container.style)options.container.style.opacity="0"
             options.container.inert=true
-            options.canvas.hidden=false
             videoPainted=true
             options.onMode("video")
             flushHeldTyping()

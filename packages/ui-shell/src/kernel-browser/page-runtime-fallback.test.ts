@@ -408,3 +408,40 @@ test("row 1667: the document the person sees is the copy's, and the video's once
   assert.equal(renderer.seenDocument!(), "seen-video")
   const closing = runtime.close(); for (const resolve of frames) resolve(false); await closing
 })
+
+for (const [name, keyboard, pinned] of [["goes to the video, behind the letters of the switch", "page", false], ["stays with typing that names a place in the copy", "page", true], ["is left alone when it is not in the page", "elsewhere", false]] as const) test(`Row 1448: when the kernel switches a page to video the keyboard ${name}`, async () => {
+  const { doc, container, canvas } = fakeSurface()
+  const frame = { focus() {} }, order: string[] = []
+  Object.assign(canvas, { hidden: true, focus() { order.push("keyboard") } })
+  let handlers: any, shown: (changed: boolean) => void = () => {}
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError() {}, onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        handlers ??= h
+        return { renderer: { frame, painted: true, documentId: "d1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
+      }) as any,
+      display: (async () => ({
+        tabDisplay: true, viewport: { width: 910, height: 460 }, documentId: "d1", park: async () => {},
+        next: () => new Promise<boolean>(resolve => { shown = resolve }),
+        input: async (value: { text?: string }) => { order.push(String(value.text)) }, close: async () => {},
+      })) as any,
+    },
+  )
+  await tick()
+  handlers.packet({ wire: 2, sequence: 1, document_id: "d1", reset: true, snapshot_complete: true, css_width: 910, css_height: 460, scroll: [0, 0] })
+  await new Promise(resolve => setTimeout(resolve, 260))
+  ;(doc as { activeElement: unknown }).activeElement = keyboard === "page" ? frame : { dataset: {} }
+  handlers.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+  if (keyboard === "page") for (const text of ["a", "b"]) handlers.heldTyping({ kind: "text", text }, pinned ? () => null : undefined)
+  await tick()
+  assert.deepEqual(order, [], "no video on the screen yet")
+  shown(true); await tick(); await tick()
+  assert.equal(canvas.hidden, false)
+  assert.deepEqual(order, keyboard === "page" && !pinned ? ["keyboard", "a", "b"] : [])
+  const closing = runtime.close(); shown(false); await closing
+})
