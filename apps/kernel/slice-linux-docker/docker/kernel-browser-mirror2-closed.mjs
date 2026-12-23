@@ -10,7 +10,7 @@ const NAMES_AND_ROOTS = { serialization: 'deep', maxDepth: 1, additionalParamete
 
 export function askClosedCandidates(world) {
   const objectGroup = `chariox-mirror2-closed:${randomUUID()}`;
-  return { objectGroup, reply: world.connection.send('Runtime.evaluate', { expression: `${world.ref}.customCandidates()`, ...worldContext(world), objectGroup, serializationOptions: NAMES_AND_ROOTS }, world.sessionId) };
+  return { objectGroup, reply: world.connection.send('Runtime.evaluate', { expression: `${world.ref}.customCandidates()`, ...worldContext(world), objectGroup, serializationOptions: NAMES_AND_ROOTS }, world.sessionId, { timeoutMs: world.patience?.() }) };
 }
 export function releaseClosedCandidates(world, { objectGroup }) { world.connection.send('Runtime.releaseObjectGroup', { objectGroup }, world.sessionId).catch(() => {}); }
 
@@ -37,7 +37,7 @@ export async function discoverClosedHosts(mirror, world, source) {
         if (ids.exceptionDetails || !Array.isArray(ids.result?.value) || ids.result.value.length !== hosts.length) throw new Error('MP-11: closed-root candidate identities unavailable');
         const inspected = await Promise.allSettled(closedEntries.map(async ({ index, host, root }) => {
           // The host and the root itself, in this world: the region's still covers what the root's content paints.
-          const [hostNode, rootNode] = await Promise.all([host, root.backendNodeId].map(backendNodeId => send('DOM.resolveNode', { backendNodeId, executionContextId: world.contextId, objectGroup })));
+          const [hostNode, rootNode] = await Promise.all([host, root.backendNodeId].map(backendNodeId => send('DOM.resolveNode', { backendNodeId, executionContextId: world.contextId, objectGroup }, { timeoutMs: world.patience?.() })));
           if (!hostNode.object?.objectId || !rootNode.object?.objectId) throw new Error('MP-11: closed root unavailable');
           const value = await send('Runtime.callFunctionOn', { objectId: hostNode.object.objectId, functionDeclaration: `function(fresh,root){return ${world.ref}.markClosedHost.call(this,fresh,root)}`, arguments: [{ value: freshIds().has(ids.result.value[index]) }, { objectId: rootNode.object.objectId }], returnByValue: true }, { timeoutMs: world.patience?.() });
           if (value.exceptionDetails || !value.result?.value) throw new Error('MP-11: closed-root marking unavailable');

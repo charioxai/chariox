@@ -2,7 +2,7 @@
 // per document, then pushed deltas: each `mirror_next` credit with `wait_ms`
 // is answered when the page changes (credit-gated long poll, at most a few in
 // flight per viewer). Resources are hash-addressed and follow the packet.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createDeflateRaw, constants as zlib } from 'node:zlib';
 import { mirrorExceptionReason } from './kernel-browser-error-label.mjs';
 import { timestamp } from './kernel-browser-timing.mjs';
@@ -67,7 +67,7 @@ const sameIdSet = (a, b) => a.size === b.size && [...a].every(id => b.has(id));
 // viewer forwards wheel only over those subtrees while keeping local 60fps scroll on the rest of the page.
 async function pageWheelTargets(world) {
   const send = (method, params) => world.connection.send(method, params, world.sessionId, { timeoutMs: world.patience?.() });
-  const objectGroup = 'chariox-mirror-wheel';
+  const objectGroup = `chariox-mirror-wheel:${randomUUID()}`; // a second question may start before the first has its answer
   try {
     // Check globalThis first so pages with window-level wheel listeners (e.g. Lenis/smooth-scroll
     // on dropbox.com) short-circuit before running the expensive depth:-1 full-DOM walk.
@@ -700,7 +700,7 @@ export class Mirror2 {
     if (world.asked?.closed) releaseClosedCandidates(world, world.asked.closed);
     world.asked = null;
   }
-  resourceTree(world) { return world.asked?.tree ?? world.connection.send('Page.getResourceTree', {}, world.sessionId); }
+  resourceTree(world) { return world.asked?.tree ?? world.connection.send('Page.getResourceTree', {}, world.sessionId, { timeoutMs: world.patience?.() }); }
   // A closed subscription's observers stop (best effort: a gone world has none).
   // MP-11: nothing built under the old protection (early packet, cached replies, resend history) reaches the viewer.
   // Protocol 560/168: the page size a packet describes (and the layout changes seen, so A->B->A differs); a stream whose last packet described another one resets.

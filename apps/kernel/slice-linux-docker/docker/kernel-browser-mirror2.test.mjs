@@ -2589,6 +2589,20 @@ test('Row 1449: discoverClosedHosts releases objectGroup on evaluate failure and
  assert.equal(evalBatches, 64);
 });
 
+test('the question for closed roots waits as long for a busy page as the read before it', async () => {
+ const { discoverClosedHosts } = await import('./kernel-browser-mirror2-closed.mjs');
+ const waits = {};
+ const connection = { async send(method, params, _session, options) {
+  if (method === 'Runtime.releaseObjectGroup') return {};
+  waits[method] = options?.timeoutMs;
+  if (method === 'Runtime.evaluate') return hostsReply('arr', ['closed']);
+  if (method === 'DOM.resolveNode') return { object: { objectId: 'o' } };
+  return { result: { value: params.functionDeclaration.includes('idOfNode') ? ['n1'] : params.functionDeclaration.includes('markClosedHost') ? { removed: [] } : true } };
+ } };
+ await discoverClosedHosts({}, { connection, sessionId: 's', contextId: 1, ref: 'm', patience: () => 14_000 }, { nodes: [{ id: 'n1' }], closed_candidates: true });
+ assert.deepEqual(waits, { 'Runtime.evaluate': 14_000, 'Runtime.callFunctionOn': 14_000, 'DOM.resolveNode': 14_000 });
+});
+
 test('discoverClosedHosts skips scanning and cloning source.nodes and source.ops when no closed shadow roots exist', async () => {
  const { discoverClosedHosts } = await import('./kernel-browser-mirror2-closed.mjs');
  const connection = {
