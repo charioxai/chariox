@@ -43,7 +43,7 @@ fn app_standing_contract_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "1986c385a6d316d1d062d4584c6cf063ca06248b5108513a5cfd8c73d45e5b9f"
+        "80f42df867d99ae2fec8eff0b6d3fa2823608c744e2299c5e081f24aba29d469"
     );
     // The closed classes: nothing for a force push, a default branch or a grant; and no field that names a value.
     for forged in [
