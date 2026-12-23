@@ -2355,6 +2355,134 @@ async fn revoked_remote_workflow_interrupt(discovery: bool, pause: bool) {
     ));
 }
 
+/// Row 1915: while the stop of a run still waits for one agent's worker, the turn of the run's
+/// other agent ends by itself and that agent goes on with a message that is not the run's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_stop_never_stops_the_turn_that_follows_one_of_its_own() {
+    use crate::runtime::state::kernel_access::test_support::worker_spy::WorkerSpy;
+    let worker = WorkerSpy::new(true);
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.relay_url = Some(worker.url.clone());
+    config.relay_token = Some("workflow-successor-fixture".into());
+    let fixture = interrupt_fixture_with_config(
+        crate::test_support::TestWorktree::new("workflow-stop-successor"),
+        config,
+    );
+    let owned = &fixture.runtime.owned;
+    let session = owned
+        .session_store
+        .get_session(&fixture.session_id)
+        .unwrap();
+    // The second agent works on the run as well.
+    owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, &fixture.second_target_agent_id)
+        .expect("its unrelated turn should end");
+    owned
+        .prompt_state_owner
+        .activate_next_queued_prompt_for_dispatch(&session, &fixture.second_target_agent_id, None)
+        .unwrap()
+        .expect("its turn of the run should start");
+    owned
+        .mirror_prompt_owner_agent_state(&fixture.session_id, &fixture.second_target_agent_id)
+        .unwrap();
+    // The run's agents are stopped one after the other: the first one waits for its worker.
+    let mut agents = owned
+        .agent_store
+        .get_session_agents(&fixture.session_id)
+        .into_iter()
+        .map(|agent| agent.id().to_string())
+        .filter(|agent| {
+            [&fixture.target_agent_id, &fixture.second_target_agent_id].contains(&agent)
+        });
+    let (first, other) = (agents.next().unwrap(), agents.next().unwrap());
+    let turn_of = |agent: &str| {
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .expect("the agent should have a turn")
+    };
+    for agent in [&first, &other] {
+        assert_eq!(
+            turn_of(agent).workflow_run_id(),
+            Some(fixture.workflow_run_id.as_str())
+        );
+    }
+    owned
+        .agent_store
+        .bind_remote_execution(
+            &first,
+            crate::agent::RemoteAgentBinding {
+                worker_kernel_id: worker.id.clone(),
+                worker_machine_id: "fixture-machine".into(),
+                execution_lease_id: "lease".into(),
+                leased_agent_id: "leased-agent".into(),
+                active_worker_provider_run_id: Some("worker-run".into()),
+                relay_url: None,
+                relay_token: None,
+                relay_peer_protocol_version: Some(
+                    crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                ),
+                worker_worktree_id: None,
+            },
+        )
+        .unwrap();
+    owned
+        .mark_active_prompt_delivery(
+            &fixture.session_id,
+            &first,
+            turn_of(&first).id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some("worker-run".into()),
+            None,
+        )
+        .unwrap();
+    let (runtime, request) = (
+        fixture.runtime.clone(),
+        crate::local::CancelWorkflowRunRequest {
+            session_id: fixture.session_id.clone(),
+            workflow_run_ref: fixture.workflow_run_id.clone(),
+        },
+    );
+    let stop =
+        tokio::spawn(async move { runtime.execute_workflow_cancel_run_request(request).await.0 });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        worker.discovery_started.notified(),
+    )
+    .await
+    .expect("the first agent's stop should be on its way");
+
+    let session = owned
+        .session_store
+        .get_session(&fixture.session_id)
+        .unwrap();
+    owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, &other)
+        .expect("the other turn of the run should end by itself");
+    let following = owned
+        .prompt_state_owner
+        .activate_next_queued_prompt_for_dispatch(&session, &other, None)
+        .unwrap()
+        .expect("a message that is not the run's should start");
+    assert_eq!(following.workflow_run_id(), None);
+    worker.release_discovery.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), stop)
+        .await
+        .expect("the stop should end")
+        .unwrap()
+        .expect("the stop should be taken");
+
+    let after = turn_of(&other);
+    assert_eq!(after.id(), following.id());
+    assert_ne!(after.status(), crate::session::PromptStatus::Cancelling);
+}
+
 // MP-08 / MP-09 / MP-10 / MP-11 R1: canonical spelling retains the creator fence.
 #[tokio::test]
 async fn a03_creator_task_rejects_foreign_canonical_workflow_cancellation() {

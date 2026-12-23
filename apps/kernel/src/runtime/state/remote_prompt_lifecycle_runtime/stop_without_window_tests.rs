@@ -141,8 +141,7 @@ impl Room {
         }
     }
 
-    fn start_goal(&self, agent_id: &str) {
-        let now = crate::session::unix_epoch_ms();
+    fn start_goal(&self, agent_id: &str, now: u64) {
         for operation in [
             Operation::Begin {
                 owner: self.owner.clone(),
@@ -234,7 +233,7 @@ impl Room {
 async fn pausing_a_goal_stops_its_turn_whose_window_is_gone() {
     let room = Room::with_led_agents(1).await;
     let agent = room.led[0].clone();
-    room.start_goal(&agent);
+    room.start_goal(&agent, crate::session::unix_epoch_ms());
 
     room.pause_goal()
         .await
@@ -248,62 +247,52 @@ async fn pausing_a_goal_stops_its_turn_whose_window_is_gone() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pausing_a_goal_takes_back_its_waiting_check_whose_window_is_gone() {
-    let room = Room::with_led_agents(1).await;
-    let agent = room.led[0].clone();
+/// The goal's own turn is over: the person's other message runs, and the goal's check waits behind
+/// it. Gives the check and the running message.
+fn check_waits_behind_another_message(room: &Room, now: u64) -> (String, String) {
+    let agent = &room.led[0];
     let window = room
-        .prompts(&agent)
+        .prompts(agent)
         .0
         .unwrap()
         .source_attachment_id()
         .to_string();
-    room.start_goal(&agent);
-    room.runtime
-        .owned
+    room.start_goal(agent, now);
+    let owned = &room.runtime.owned;
+    owned
         .durable_state_store
         .agent_lifecycle(Operation::Settle {
             room: room.session_id.clone(),
             agent: agent.clone(),
-            prompt: turn_of(&agent),
+            prompt: turn_of(agent),
             run: "goal-run".into(),
             has_answer: true,
             cancelled: false,
-            now: crate::session::unix_epoch_ms(),
+            now,
         })
         .expect("the goal's work should end");
     let check = completion::evaluation(&room.goal_task())
         .expect("the goal is checked next")
         .prompt_id
         .clone();
-    // The goal's own turn is over: another message runs, and the check waits behind it.
-    let session = room
-        .runtime
-        .owned
-        .session_store
-        .get_session(&room.session_id)
-        .unwrap();
-    room.runtime
-        .owned
+    let session = owned.session_store.get_session(&room.session_id).unwrap();
+    owned
         .prompt_state_owner
-        .complete_active_prompt_only(&session, &agent)
+        .complete_active_prompt_only(&session, agent)
         .expect("the goal's turn should end");
-    let running = room
-        .runtime
-        .owned
+    let running = owned
         .prompt_state_owner
-        .activate_next_queued_prompt_for_dispatch(&session, &agent, None)
+        .activate_next_queued_prompt_for_dispatch(&session, agent, None)
         .expect("the queue should be readable")
         .expect("the other message should run");
-    room.runtime
-        .owned
+    owned
         .prompt_state_owner
         .submit_prepared_prompt_with_queue_policy(
             &session,
             PromptQueueItem::new(
                 &check,
                 &window,
-                &agent,
+                agent,
                 "Check completion",
                 PromptStatus::Queued,
             )
@@ -312,11 +301,18 @@ async fn pausing_a_goal_takes_back_its_waiting_check_whose_window_is_gone() {
             true,
         )
         .expect("the check should wait");
-    room.runtime
-        .owned
-        .mirror_prompt_owner_agent_state(&room.session_id, &agent)
+    owned
+        .mirror_prompt_owner_agent_state(&room.session_id, agent)
         .unwrap();
-    assert_eq!(room.prompts(&agent).1, [check]);
+    assert_eq!(room.prompts(agent).1, [check.clone()]);
+    (check, running.id().to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pausing_a_goal_takes_back_its_waiting_check_whose_window_is_gone() {
+    let room = Room::with_led_agents(1).await;
+    let agent = room.led[0].clone();
+    let (_, running) = check_waits_behind_another_message(&room, crate::session::unix_epoch_ms());
 
     room.pause_goal()
         .await
@@ -325,9 +321,60 @@ async fn pausing_a_goal_takes_back_its_waiting_check_whose_window_is_gone() {
     let (active, queued) = room.prompts(&agent);
     assert!(queued.is_empty(), "the check still waits: {queued:?}");
     let active = active.expect("the other message goes on");
-    assert_eq!(active.id(), running.id());
+    assert_eq!(active.id(), running);
     assert_ne!(active.status(), PromptStatus::Cancelling);
     assert_ne!(room.goal_task().state, ExecutionState::Working);
+}
+
+/// The worker restarted while the goal's check waited, and the time of the check ran out: it is
+/// asked once more, and the old one leaves the queue although its window is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_whose_time_ran_out_leaves_the_queue_although_its_window_is_gone() {
+    let room = Room::with_led_agents(1).await;
+    let agent = room.led[0].clone();
+    let started = crate::session::unix_epoch_ms() - 3_600_000;
+    let (check, running) = check_waits_behind_another_message(&room, started);
+    let owned = &room.runtime.owned;
+    let task = room.goal_task();
+    owned
+        .durable_state_store
+        .agent_lifecycle(Operation::BindGoalCheckLease {
+            task: task.task_id.clone(),
+            prompt: check.clone(),
+            lease: room.runtime.check_lease(&agent).unwrap(),
+        })
+        .expect("the check should be bound to its worker");
+    let mut binding = owned
+        .agent_store
+        .get_agent(&agent)
+        .unwrap()
+        .remote_execution()
+        .cloned()
+        .unwrap();
+    binding.execution_lease_id = "worker-lease-after-restart".into();
+    owned
+        .agent_store
+        .bind_remote_execution(&agent, binding)
+        .unwrap();
+
+    let expiry = room
+        .runtime
+        .expire_goal_check(&room.goal_task(), &check, crate::session::unix_epoch_ms())
+        .await
+        .expect("the end of the check's time should be taken without an error");
+
+    assert!(matches!(
+        expiry,
+        super::super::super::agent_goal_runtime::CheckExpiry::Retried
+    ));
+    let (active, queued) = room.prompts(&agent);
+    assert!(
+        !queued.contains(&check),
+        "the old check still waits: {queued:?}"
+    );
+    let active = active.expect("the other message goes on");
+    assert_eq!(active.id(), running);
+    assert_ne!(active.status(), PromptStatus::Cancelling);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
