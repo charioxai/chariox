@@ -328,6 +328,70 @@ async fn a_rejection_whose_node_failure_write_failed_is_finished_by_the_receipt_
 }
 
 /// The retry's effects commit in separate writes; the record goes last.
+// Row 1766: the person pressed Stop while the message was still being sent, and then it turned out
+// that it never reached the worker. Stop already answered that: the turn ends stopped, no new
+// card holds the queue, and the message behind it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_message_that_never_started_lets_the_waiting_one_go() {
+    use crate::durable_state::agent_lifecycle::ExecutionState;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake relay listener should bind");
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let fixture = make_receipt_reconciliation_fixture(&relay_url, "stopped-unsent").await;
+    let (session_id, agent_id) = (&fixture.session_id, &fixture.agent_id);
+    let prompt_id = fixture.dispatch.prompt_id.clone();
+    begin_working_task(&fixture.runtime, session_id, agent_id, &prompt_id);
+    let owned = &fixture.runtime.owned;
+    let session = owned
+        .session_store
+        .get_session(session_id)
+        .expect("home session should exist");
+    owned
+        .prompt_state_owner
+        .begin_cancelling_prompt_if_matches(&session, agent_id, Some(&prompt_id))
+        .expect("Stop should reach the message being sent");
+
+    fixture
+        .runtime
+        .settle_verified_remote_prompt_rejection(
+            &fixture.dispatch,
+            DaemonError::RemotePromptRejected {
+                reason: crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
+            },
+        )
+        .await
+        .expect("the stopped turn should end");
+
+    let limit = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let session = owned
+            .session_store
+            .get_session(session_id)
+            .expect("home session should remain available");
+        let (active, queued) = owned.prompt_state_owner.state_parts(&session, agent_id);
+        let task = owned
+            .durable_state_store
+            .agent_task(&prompt_id)
+            .expect("the task should load")
+            .expect("the stopped turn keeps its task");
+        if task.state == ExecutionState::Cancelled
+            && active.is_some_and(|prompt| prompt.id() == fixture.successor_prompt_id)
+        {
+            assert!(queued.is_empty(), "nothing else waits: {queued:?}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < limit,
+            "Stop left the waiting message behind: task {:?} ({}), waiting {queued:?}",
+            task.state,
+            task.reason
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 async fn wait_for_the_record_to_finish(
     runtime: &KernelRuntimeState,
     session_id: &str,
