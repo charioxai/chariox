@@ -280,7 +280,7 @@ const CONFIG: &str = r#"[{"type":"directory","path":"/home/a/.config/opencode"},
     {"type":"document","info":{"model":"made/m1","providers":{"made":{"settings":{"apiKey":"key-1"}}}}},
     {"type":"document","info":{"mcp":{"servers":{"chariox":{"headers":{"Authorization":"Bearer key-2"}}}}}}]"#;
 const PROVIDERS: &str = r#"{"data":[{"id":"made","name":"Made","settings":{"apiKey":"key-3"},
-    "headers":{"x-key":"key-4"},"body":{"key":"key-5"}}]}"#;
+    "headers":{"x-key":"key-4"},"body":{"key":"key-5"}},{"id":"chariox-model-list-end","name":"Chariox"}]}"#;
 const MODELS: &str = r#"{"data":[{"id":"m1","providerID":"made","settings":{"apiKey":"key-6"},
     "variants":[{"id":"high","settings":{"reasoningEffort":"high"},"headers":{"x-key":"key-7"}}]}]}"#;
 

@@ -6,6 +6,7 @@ use crate::error::DaemonError;
 use crate::provider::{AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult};
 
 use self::mcp_config::runtime_mcp_env;
+pub(super) use self::mcp_config::MODEL_LIST_END;
 use self::ports::{resolve_opencode_launch_port, resolve_opencode_port_range_override};
 use super::executable_resolution::ExecutableResolutionState;
 

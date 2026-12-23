@@ -31,7 +31,7 @@ fn answer(line: &str, look: usize) -> (u16, String) {
         ),
         "GET /api/provider" => (
             200,
-            r#"{"data":[{"id":"opencode","name":"OpenCode"},{"id":"anthropic","name":"Anthropic"}]}"#,
+            r#"{"data":[{"id":"opencode","name":"OpenCode"},{"id":"anthropic","name":"Anthropic"},{"id":"chariox-model-list-end"}]}"#,
         ),
         "GET /api/config" => (
             200,
@@ -86,6 +86,10 @@ fn answer(line: &str, look: usize) -> (u16, String) {
 
 impl Server {
     fn start() -> Self {
+        Self::start_with(answer)
+    }
+
+    fn start_with(answer: fn(&str, usize) -> (u16, String)) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         server_access::remember_password(&endpoint, "made-up");
@@ -191,6 +195,48 @@ fn the_model_list_waits_until_it_is_loaded_and_leaves_out_switched_off_models() 
     let model = &opencode.models["big-pickle"];
     assert_eq!(model.limit.as_ref().unwrap().context, 200_000);
     assert_eq!(model.variants.keys().collect::<Vec<_>>(), ["high", "low"]);
+}
+
+/// OpenCode 2.6.7 with a key and a provider in its settings: one model, the same one again for
+/// 1 s, then all three.
+fn in_steps(line: &str, look: usize) -> (u16, String) {
+    let first =
+        r#"{"data":[{"id":"sonnet","providerID":"anthropic","name":"Sonnet","enabled":true}]}"#;
+    match line {
+        "GET /api/model" if look < 5 => (200, first.to_string()),
+        "GET /api/model" => (200, MODELS.to_string()),
+        "GET /api/provider" if look < 5 => (200, r#"{"data":[{"id":"anthropic"}]}"#.to_string()),
+        _ => answer(line, look),
+    }
+}
+
+/// The same from a server whose settings allow no other provider, so it never shows the end mark.
+fn in_steps_without_an_end(line: &str, look: usize) -> (u16, String) {
+    match line {
+        "GET /api/provider" => (200, r#"{"data":[{"id":"anthropic"}]}"#.to_string()),
+        _ => in_steps(line, look),
+    }
+}
+
+#[test]
+fn a_model_list_that_stands_still_for_a_moment_is_not_taken_for_whole() {
+    for (answer, looks) in [
+        (in_steps as fn(&str, usize) -> (u16, String), 6..=6),
+        (in_steps_without_an_end, 7..=30),
+    ] {
+        let server = Server::start_with(answer);
+        let catalog = server.healthy_client().provider_catalog().unwrap();
+        assert_eq!(catalog.connected, ["anthropic", "opencode"]);
+        assert!(
+            catalog
+                .all
+                .iter()
+                .all(|provider| provider.id != crate::provider::opencode::MODEL_LIST_END),
+            "the end mark is no provider to choose"
+        );
+        let asked = server.sent("GET /api/model").len();
+        assert!(looks.contains(&asked), "{asked} looks");
+    }
 }
 
 #[test]
