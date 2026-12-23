@@ -149,13 +149,15 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
   const paths = folder === null ? [] : [...new Set([...columns, ...tree, folder])]
   const reads = useFolders(files, paths)
   const current = (folder === null ? undefined : reads.get(folder)) ?? pendingFolder
-  // The cached rows can belong to any of the columns or the expanded folders in the tree.
-  const drawn = folder !== null ? paths.every(path => !folderLoading(reads.get(path)!)) : startRefusal !== null
+  // Only the columns wait for the first picture of the window.
+  const rowsShown = columns.length === 0 || rowsDrawn
+  // The cached rows can belong to any of the columns or the expanded folders in the tree. The window kept from before a reload stays over this one until they are drawn.
+  const drawn = folder !== null ? rowsShown && paths.every(path => !folderLoading(reads.get(path)!)) : startRefusal !== null
   useEffect(() => {
-    if (!request?.view || request.nonce !== state.request || !current.listing) return
+    if (!request?.view || request.nonce !== state.request || !current.listing || !rowsShown) return
     const entries = root.current?.querySelectorAll<HTMLElement>("[data-files-entry][aria-selected=true]")
     Array.from(entries ?? []).find(entry => entry.dataset.filesEntry === request.path)?.scrollIntoView?.({ block: "nearest" })
-  }, [request, state.request, current.listing])
+  }, [request, state.request, current.listing, rowsShown])
   const entriesByPath = useMemo(() => {
     const entries = current.listing?.entries
     if (!entries?.length) return null
