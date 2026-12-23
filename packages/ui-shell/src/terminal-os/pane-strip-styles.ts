@@ -4,7 +4,7 @@
 // An agent row under the pointer, focused or with its menu open hides its state for the ⋮ and stops a working spinner there: one turning while
 // hidden leaves the compositor and re-layers the whole page every frame (a pinned agents panel keeps the clicked row focused, which put Room
 // switches over their budget).
-// The strip, its panes and the small overview move in one time, over within 200 ms of the press.
+// The strip, its panes, their frames in the Room's Overview and the small overview move in one time, over within 200 ms of the press.
 const slideTime = "min(var(--desk-slide-duration), calc(var(--ms) * 140))"
 export const paneStripStyles = `
 .terminal-os .workspace-surface > .room-strip { width: 100%; height: 100%; }
@@ -37,12 +37,12 @@ export const paneStripStyles = `
 .terminal-os .drop-ind.column { width: var(--density-pad-block); margin-left: calc(var(--density-pad-block) / -2); background: var(--accent); border-radius: calc(var(--px) * 2); }
 .drag-ghost { position: fixed; z-index: calc(var(--z-toast) * 5); display: flex; align-items: center; height: var(--density-row); padding: 0 calc(var(--density-gap) * 1.5); border: var(--rule); border-color: var(--accent, currentColor); border-radius: var(--density-radius); background: var(--panel, Canvas); color: var(--ink, CanvasText); white-space: nowrap; pointer-events: none; }
 .terminal-os .strip-overview-layer { position: absolute; inset: 0; z-index: calc(var(--z-sidebar) + 2); }
-.terminal-os .ov-tile { position: absolute; box-sizing: border-box; border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: var(--density-radius); box-shadow: var(--window-shadow) !important; cursor: var(--cursor-pointer); touch-action: none; transition: left var(--desk-slide-duration) cubic-bezier(.2, 0, 0, 1), width var(--desk-slide-duration) cubic-bezier(.2, 0, 0, 1), border-color calc(var(--ms) * 120) ease, transform calc(var(--ms) * 120) ease; }
+.terminal-os .ov-tile { position: absolute; box-sizing: border-box; border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: var(--density-radius); box-shadow: var(--window-shadow) !important; cursor: var(--cursor-pointer); touch-action: none; transition: left ${slideTime} cubic-bezier(.2, 0, 0, 1), width ${slideTime} cubic-bezier(.2, 0, 0, 1), border-color calc(var(--ms) * 120) ease, transform calc(var(--ms) * 120) ease; }
 .terminal-os .ov-tile:hover { border-color: color-mix(in srgb, var(--ink) 40%, var(--line)); transform: translateY(calc(var(--px) * -2)); }
 .terminal-os .ov-tile.cur { border: calc(var(--px) * 2) solid var(--accent); box-shadow: var(--window-shadow) !important; }
 .terminal-os .ov-tile.cur.stacked { border-color: transparent; box-shadow: none !important; }
-.terminal-os .ov-focus { position: absolute; box-sizing: border-box; border: calc(var(--px) * 2) solid var(--accent); border-radius: var(--density-radius); background: color-mix(in srgb, var(--accent) 6%, transparent); pointer-events: none; transition: left calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1), width calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1); }
-.terminal-os .ov-label { position: absolute; display: flex; align-items: center; gap: var(--density-pad-block); height: calc(var(--px) * 20); overflow: hidden; color: var(--muted); font-weight: 500; white-space: nowrap; pointer-events: none; transition: left calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1); }
+.terminal-os .ov-focus { position: absolute; box-sizing: border-box; border: calc(var(--px) * 2) solid var(--accent); border-radius: var(--density-radius); background: color-mix(in srgb, var(--accent) 6%, transparent); pointer-events: none; transition: left ${slideTime} cubic-bezier(.2, 0, 0, 1), width ${slideTime} cubic-bezier(.2, 0, 0, 1); }
+.terminal-os .ov-label { position: absolute; display: flex; align-items: center; gap: var(--density-pad-block); height: calc(var(--px) * 20); overflow: hidden; color: var(--muted); font-weight: 500; white-space: nowrap; pointer-events: none; transition: left ${slideTime} cubic-bezier(.2, 0, 0, 1); }
 .terminal-os .ov-label .provider-icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); flex: none; }
 .terminal-os .ov-label.cur { color: var(--ink); font-weight: 600; }
 .terminal-os .room-footer-panes { display: flex; flex: 0 0 auto; align-items: center; gap: calc(var(--density-pad-block) / 2); min-width: 0; }
