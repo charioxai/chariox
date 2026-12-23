@@ -660,6 +660,54 @@ fn row_1794_a_second_call_during_an_answer_by_command_rings_once_the_first_is_an
     assert_the_second_call_rings(&harness, &first);
 }
 
+fn ended_calls(harness: &LocalRouterTestHarness, reason: CallEndReason) -> Vec<CallSnapshot> {
+    let CallResult::History { calls } = call(
+        harness,
+        "phone",
+        CallCommand::History {
+            before_ms: None,
+            limit: 10,
+        },
+    ) else {
+        panic!("history");
+    };
+    calls
+        .into_iter()
+        .filter(|call| call.state == CallState::Ended { reason })
+        .collect()
+}
+
+#[test]
+fn row_1794_a_second_call_the_policy_declines_is_not_listed_as_missed() {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    call(
+        &harness,
+        "phone",
+        CallCommand::SetPolicy {
+            policy: crate::calls::CallPolicy {
+                inbound_mode: crate::calls::InboundCallMode::AutoAnswerAllowed,
+                allowed_numbers: vec![ANNA.into()],
+                ..Default::default()
+            },
+        },
+    );
+    // Without a call agent the allowed caller rings for the person; one without a number is declined.
+    let (_, scope, card) = ring(&harness, ANNA);
+    refuse_answers(&harness, 1);
+
+    tap(&harness, &scope, &card, "answer");
+    let second = ring_during_the_answer(&harness);
+    modem.remote_hangup("0", &second).unwrap();
+
+    wait_until(&harness, "the declined call", || {
+        ended_calls(&harness, CallEndReason::DeclinedByPolicy).len() == 1
+    });
+    assert!(ended_calls(&harness, CallEndReason::Missed).is_empty());
+    assert_eq!(open_calls(&harness).len(), 1);
+}
+
 #[test]
 fn row_1794_a_second_call_that_ended_during_an_answer_is_listed_as_missed() {
     let harness = LocalRouterTestHarness::new();
@@ -674,27 +722,7 @@ fn row_1794_a_second_call_that_ended_during_an_answer_is_listed_as_missed() {
     modem.remote_hangup("0", &second).unwrap();
     signal(&harness, ModemSignal::Calls);
 
-    let missed = || {
-        let CallResult::History { calls } = call(
-            &harness,
-            "phone",
-            CallCommand::History {
-                before_ms: None,
-                limit: 10,
-            },
-        ) else {
-            panic!("history");
-        };
-        calls
-            .into_iter()
-            .filter(|call| {
-                call.state
-                    == CallState::Ended {
-                        reason: CallEndReason::Missed,
-                    }
-            })
-            .collect::<Vec<_>>()
-    };
+    let missed = || ended_calls(&harness, CallEndReason::Missed);
     wait_until(&harness, "the missed call", || missed().len() == 1);
     assert_ne!(missed()[0].call_id, first);
     settle(&harness);

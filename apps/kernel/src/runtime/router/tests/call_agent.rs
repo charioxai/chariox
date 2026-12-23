@@ -665,8 +665,12 @@ fn policy_answer_starts_the_assigned_agent_and_the_owner_can_take_over() {
     assert_eq!(call.handler, CallHandler::Person);
 }
 
-/// The modem refuses the agent's first try and lists the call again; before the second try another caller rings.
-fn another_caller_rings_during_the_answer(rig: &Rig, number: &str) -> tokio::task::JoinHandle<()> {
+/// The modem refuses the agent's first try and lists the call again; before the second try `second` rings.
+fn another_call_rings_during_the_answer(
+    rig: &Rig,
+    number: &str,
+    second: &'static str,
+) -> tokio::task::JoinHandle<()> {
     let state = rig.harness.runtime_state();
     let (modem, _) = state.calls().test_parts();
     modem.refuse_accepts([crate::calls::modem::AcceptRefusal {
@@ -674,10 +678,17 @@ fn another_caller_rings_during_the_answer(rig: &Rig, number: &str) -> tokio::tas
         lists: vec![number.into()],
     }]);
     rig.harness.spawn_test_task(async move {
-        while modem.accept_history().is_empty() {
+        // Until the first call goes by its new entry: two of one number before that could not be told apart.
+        let taken_again = |call: &CallSnapshot| {
+            let now = state.calls().modem_identity(&call.call_id);
+            now.map(|(_, id)| id) != modem.accept_history().first().cloned()
+        };
+        while modem.accept_history().is_empty()
+            || !state.calls().open_calls().iter().all(taken_again)
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        modem.simulate_incoming_call("0", "").unwrap();
+        modem.simulate_incoming_call("0", second).unwrap();
         state.reconcile_calls(ModemSignal::Calls).await;
         assert!(state.calls().has_held_back());
     })
@@ -709,7 +720,9 @@ fn row_1794_a_second_call_while_the_policy_answers_rings_for_the_person() {
     crate::test_support::isolated_env_test!();
     let rig = Rig::new("policy-agent-second-call");
     let caller = allow_automatic_answer(&rig, true);
-    let second = another_caller_rings_during_the_answer(&rig, &caller);
+    // The same caller once more: the policy declines a caller without a number.
+    assert_eq!(caller, "+1111111");
+    let second = another_call_rings_during_the_answer(&rig, &caller, "+1111111");
     assert_eq!(rig.ring(&caller).state, CallState::Active);
     rig.harness.block_on_test_task(second).unwrap();
     assert_the_agent_has_the_first_call_and_the_second_rings(&rig);
@@ -722,7 +735,7 @@ fn row_1794_a_second_call_while_the_agents_tool_answers_rings_for_the_person() {
     let caller = "+491701234567";
     let first = rig.ring(caller);
     rig.person_prompt("Answer the call and take a message.");
-    let second = another_caller_rings_during_the_answer(&rig, caller);
+    let second = another_call_rings_during_the_answer(&rig, caller, "");
     let asked = rig.tool(
         "chariox.call.answer",
         serde_json::json!({"call_id": first.call_id, "instruction": "Take a message."}),

@@ -242,6 +242,7 @@ impl CallService {
         let mut new_incoming = Vec::new();
         let mut ended = Vec::new();
         let mut agent_answered = Vec::new();
+        let policy = self.policy();
         {
             let mut state = self.lock();
             let tracked_ids: Vec<String> = state.calls.keys().cloned().collect();
@@ -313,6 +314,14 @@ impl CallService {
                 }
             }
             for call in state.take_held_back_and_over(&modem_calls) {
+                let decision = policy.evaluate_inbound(&call.number, minute_of_day);
+                if matches!(decision, InboundDecision::Decline { .. }) {
+                    // The policy would not have let it ring.
+                    let key = (call.modem_id.clone(), call.id.clone());
+                    state.kernel_ended.insert(key);
+                    changed.push(self.track_incoming(call, &decision, now_ms));
+                    continue;
+                }
                 // It rang and ended while another call was being answered: nobody saw it.
                 let mut snapshot = new_snapshot(&call, CallDirection::Incoming, now_ms);
                 end(&mut snapshot, CallEndReason::Missed, None, now_ms);
