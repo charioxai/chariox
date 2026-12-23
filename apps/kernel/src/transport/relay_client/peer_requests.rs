@@ -244,10 +244,11 @@ pub(super) async fn handle_daemon_peer_request_inner(
         };
     }
     let peer_direct = Arc::clone(&state.read().await.peer_direct);
-    let dedup_key = super::peer_direct::peer_request_dedup_key(
+    let dedup_key = super::peer_replay::PeerReplayKey::new(
         stable_peer_daemon_id(from_daemon_id),
         &encrypted_request,
-    );
+    )
+    .for_request(&request);
     if let RelayPeerRequest::RequestProviderAccountCopy { request } = request {
         let identity = match require_bound_managed_context_sender(
             caller_identity.as_ref(),
@@ -593,12 +594,14 @@ pub(super) async fn handle_daemon_peer_request_inner(
             if let Err(error) = authorization {
                 // Caller identity/enrollment was authenticated above. When a
                 // restart lost both the resource and its caller map, report its
-                // absence only for cleanup. Existing/mismatched owners remain
+                // absence only for cleanup, and for a stop: a home that gave the
+                // turn up waits for that answer. Existing/mismatched owners remain
                 // unauthorized, and other operations retain their auth gating.
                 let absent_cleanup = matches!(
                     (&request, &error),
                     (
-                        RelayPeerRequest::DestroyLeasedAgent { .. },
+                        RelayPeerRequest::DestroyLeasedAgent { .. }
+                            | RelayPeerRequest::CancelLeasedPrompt { .. },
                         DaemonError::LeasedAgentNotFound { .. }
                     ) | (
                         RelayPeerRequest::DestroyExecutionLease { .. },
@@ -3347,6 +3350,7 @@ mod tests {
     mod agent_move;
     mod environment_setup_worker;
     mod file_slice_wire;
+    mod replay_list;
     mod signed_slice;
 
     use super::*;
@@ -3627,7 +3631,7 @@ mod tests {
 
         // Seed the dedup cache with an encrypted HomeCredentialSecretResolved reply
         // under the exact dedup key for this request (simulating a prior authorized run).
-        let dedup_key = super::super::peer_direct::peer_request_dedup_key(
+        let dedup_key = super::super::peer_replay::PeerReplayKey::new(
             stable_peer_daemon_id(&worker.daemon_id),
             &encrypted_request,
         );

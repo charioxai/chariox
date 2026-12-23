@@ -137,9 +137,10 @@ fn observe_selected_history_tail_for_test(job: &HistoryJob) {
             .unwrap()
             .as_ref()
             .is_some_and(|pump| pump.task_id == task_id && pump.flushing);
+        // The finisher may select the tail a moment before the writer reaches its gate: the write
+        // is not done either way, and a finisher selects only once.
         if (expected_task == Some(task_id) || bound_pump_is_finishing)
             && waits_on_blocked_writer
-            && probe.entered.load(std::sync::atomic::Ordering::Acquire)
             && !probe.released.load(std::sync::atomic::Ordering::Acquire)
         {
             *probe.selected_tail.lock().unwrap() = Some((task_id, job.id()));

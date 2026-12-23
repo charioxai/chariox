@@ -273,7 +273,42 @@ impl SkillDispatchService {
         else {
             return Ok(());
         };
-        self.send_leased_acknowledgement(context.clone(), acknowledgement)
+        let context = context.clone();
+        let service = self.clone();
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| failure("skill delivery runtime unavailable"))?;
+        // A receipt the home refuses or never answers costs only the skill's Loaded mark (row
+        // 787), so nothing of the turn waits for it here.
+        self.receipts
+            .send(&runtime, &context.leased_agent_id.clone(), async move {
+                let sent = service
+                    .deliver_leased_acknowledgement(&context, acknowledgement)
+                    .await;
+                if let Err(error) = sent {
+                    crate::logging::warn_with_fields(
+                        "daemon.prompt_delivery",
+                        "the home did not record a skill delivery receipt; the turn goes on",
+                        serde_json::json!({
+                            "leased_agent_id": context.leased_agent_id,
+                            "provider_run_id": context.worker_provider_run_id,
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+            });
+        Ok(())
+    }
+
+    async fn deliver_leased_acknowledgement(
+        &self,
+        context: &RemoteWorkspaceLiveSyncContext,
+        acknowledgement: LeasedSkillAcknowledgement,
+    ) -> Result<(), DaemonError> {
+        let arguments = serde_json::to_value(acknowledgement)
+            .map_err(|_| failure("cannot encode skill delivery"))?;
+        self.request_home_skill_tool(context, LEASED_SKILL_DELIVERY_ACK, arguments)
+            .await
+            .map(drop)
     }
 
     fn send_leased_acknowledgement(
@@ -300,32 +335,47 @@ impl SkillDispatchService {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
-        let config = self.config.snapshot();
-        let request = RelayPeerRequest::ForwardCapabilityRuntimeTool {
-            context: context.clone(),
-            tool_name: tool_name.into(),
-            arguments,
-        };
         // The home returns packages in its preparation reply rather than calling
         // this worker back while the native hook holds its app mutation lane.
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|_| failure("skill delivery runtime unavailable"))?;
-        let response = std::thread::scope(|scope| {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            // The answer arrives over this runtime, so its thread goes on with other work.
+            return tokio::task::block_in_place(|| {
+                handle.block_on(self.request_home_skill_tool(&context, tool_name, arguments))
+            });
+        }
+        std::thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    handle.block_on(super::super::tool_dispatch::send_worker_home_request(
-                        &config,
-                        &self.relay_state,
-                        &context.home_kernel_id,
-                        request,
-                        Some(std::time::Duration::from_millis(
-                            config.relay_request_timeout_ms,
-                        )),
-                    ))
+                    handle.block_on(self.request_home_skill_tool(&context, tool_name, arguments))
                 })
                 .join()
         })
-        .map_err(|_| failure("skill delivery acknowledgement interrupted"))??;
+        .map_err(|_| failure("skill delivery acknowledgement interrupted"))?
+    }
+
+    async fn request_home_skill_tool(
+        &self,
+        context: &RemoteWorkspaceLiveSyncContext,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        let config = self.config.snapshot();
+        let response = super::super::tool_dispatch::send_worker_home_request(
+            &config,
+            &self.relay_state,
+            &context.home_kernel_id,
+            RelayPeerRequest::ForwardCapabilityRuntimeTool {
+                context: context.clone(),
+                tool_name: tool_name.into(),
+                arguments,
+            },
+            Some(std::time::Duration::from_millis(
+                config.relay_request_timeout_ms,
+            )),
+        )
+        .await?;
         match response {
             RelayPeerResponse::CapabilityRuntimeToolHandled { result, .. } if result.ok => {
                 Ok(result)

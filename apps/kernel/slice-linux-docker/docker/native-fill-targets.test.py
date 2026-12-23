@@ -13,6 +13,15 @@ fill = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fill)
 
 class FillTests(unittest.TestCase):
+    def test_a_field_of_a_process_whose_name_is_not_utf8_is_identified(self):
+        read_text = Path.read_text
+        with tempfile.NamedTemporaryFile() as stat:
+            stat.write(b'42 (a) \xff) S ' + b'1 ' * 18 + b'987654 0')
+            stat.flush()
+            with patch.object(fill.Path, 'read_text', lambda path, **options: read_text(Path(stat.name), **options)):
+                self.assertEqual(fill.identity(SimpleNamespace(get_process_id=lambda: 42, path='/field')),
+                                 {'pid': 42, 'started': '987654', 'path': '/field'})
+
     def test_mp11_room_worker_registers_without_host_runtime_environment(self):
         # Real Docker workers have neither host CHARIOX_HOME nor XDG_RUNTIME_DIR.
         for managed in (False, True):

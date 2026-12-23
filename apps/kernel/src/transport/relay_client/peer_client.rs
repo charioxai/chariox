@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
 
 use super::connection_state::PeerReply;
+use super::peer_replay::PEER_REPLAY_FULL_CODE;
 use super::*;
 
 static TEMPORARY_PEER_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -105,6 +106,7 @@ pub(super) fn elapsed_ms_u64(started_at: Instant) -> u64 {
 }
 
 const RELAY_IDENTITY_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+const NO_ROOM_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 struct RelayIdentityRetryContext {
     router: Arc<crate::runtime::router::CommandRouter>,
@@ -183,6 +185,44 @@ async fn refresh_cloud_relay_identity_and_replay(
     {
         peer_direct.notify_relay_identity_refreshed();
         return Some(new_rx);
+    }
+    state.write().await.pending_peer_requests.remove(request_id);
+    None
+}
+
+/// Waits a moment and sends a refused request again over the relay. `None` when the caller's
+/// time does not allow another try or the relay is gone.
+async fn resend_when_there_is_room(
+    state: &Arc<RwLock<RelayClientState>>,
+    request_id: &str,
+    (target, encrypted_request): &(ClientTarget, EncryptedRelayPayload),
+    deadline: Option<tokio::time::Instant>,
+) -> Option<oneshot::Receiver<RelayPeerResponseEnvelope>> {
+    let again_at = tokio::time::Instant::now() + NO_ROOM_RETRY_DELAY;
+    if deadline.is_some_and(|deadline| again_at >= deadline) {
+        return None;
+    }
+    tokio::time::sleep_until(again_at).await;
+    let (outgoing, answer) = {
+        let mut guard = state.write().await;
+        let outgoing = guard.outgoing_tx.clone()?;
+        let (sender, answer) = oneshot::channel();
+        guard.pending_peer_requests.insert(
+            request_id.to_string(),
+            PeerReply {
+                direct: false,
+                sender,
+            },
+        );
+        (outgoing, answer)
+    };
+    let envelope = RelayEnvelope::DaemonPeerRequest {
+        request_id: request_id.to_string(),
+        target: target.clone(),
+        encrypted_request: encrypted_request.clone(),
+    };
+    if send_outgoing_envelope(&outgoing, envelope).is_ok() {
+        return Some(answer);
     }
     state.write().await.pending_peer_requests.remove(request_id);
     None
@@ -419,6 +459,9 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         target: target.clone(),
         encrypted_request: encrypted_request.clone(),
     });
+    // A prompt is not among them: its own loop sends it again and looks in between whether it still counts.
+    let resend = (!matches!(request, RelayPeerRequest::SubmitLeasedPrompt { .. }))
+        .then(|| (target.clone(), encrypted_request.clone()));
     if !sent_direct {
         let outgoing_tx = outgoing_tx.expect("relay sender checked at enqueue");
         if !is_peer_direct_signaling && router_opt.is_some() {
@@ -564,6 +607,25 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
                             continue;
                         }
                     }
+                }
+            }
+            // The other kernel refused the request before running it: ask again until the
+            // caller's time is up.
+            let no_room = envelope
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == PEER_REPLAY_FULL_CODE);
+            if let Some(resend) = resend.as_ref().filter(|_| no_room) {
+                if let Some(new_rx) = resend_when_there_is_room(
+                    &state,
+                    &fallback_request_id,
+                    resend,
+                    response_deadline,
+                )
+                .await
+                {
+                    active_rx = new_rx;
+                    continue;
                 }
             }
             break envelope;

@@ -86,24 +86,21 @@ impl KernelRuntimeState {
                 let Some(context) = leased_workflow_context else {
                     return Err(local_error);
                 };
-                let response = self
-                    .with_app_side_effect(|app| {
-                        app.block_on_relay_future(
-                            crate::transport::relay_client::send_peer_request_via_temporary_connection(
-                                app.config(),
-                                ClientTarget {
-                                    daemon_id: Some(context.home_kernel_id.clone()),
-                                    daemon_alias: None,
-                                },
-                                RelayPeerRequest::ForwardWorkflowRuntimeTool {
-                                    context: context.clone(),
-                                    tool_name: canonical_tool_name.to_string(),
-                                    arguments: arguments.clone(),
-                                },
-                            ),
-                        )
-                    })
-                    .await?;
+                let response = Box::pin(
+                    crate::transport::relay_client::send_peer_request_via_temporary_connection(
+                        &self.owned.config_projection.snapshot(),
+                        ClientTarget {
+                            daemon_id: Some(context.home_kernel_id.clone()),
+                            daemon_alias: None,
+                        },
+                        RelayPeerRequest::ForwardWorkflowRuntimeTool {
+                            context: context.clone(),
+                            tool_name: canonical_tool_name.to_string(),
+                            arguments: arguments.clone(),
+                        },
+                    ),
+                )
+                .await?;
                 match response {
                     RelayPeerResponse::WorkflowRuntimeToolHandled { result } => {
                         if leased_workflow_tool_result_should_complete_turn(

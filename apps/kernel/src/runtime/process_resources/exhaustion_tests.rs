@@ -4,7 +4,7 @@
 //! they are told are real. The wait-event queue is global and other tests
 //! drain it, so what the room and the agent hear is checked where the events
 //! are delivered (state/outside_events/process_wait_tests.rs) and in the drill.
-use super::pressure_tests::{domain, settle, Workload};
+use super::pressure_tests::{domain, settle, until, Workload};
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -47,13 +47,20 @@ fn pool_reading(hot: Arc<AtomicBool>) -> Arc<pool::Pool> {
 fn the_runaway_is_throttled_paused_and_stopped_and_told_while_others_run_on() {
     let hot = Arc::new(AtomicBool::new(true));
     let pool = pool_reading(hot);
+    let began = std::time::Instant::now();
     let mut a = Workload::start(
         domain(&pool, "agent-a", false),
         &[("grow", 100, 160, 3000), ("steady", 300, 0, 0)],
     );
     let mut b = Workload::start(domain(&pool, "agent-b", false), &[("other", 400, 0, 0)]);
     // 5 s of pressure, then throttled.
-    settle(7);
+    until("the runaway was not throttled", || {
+        a.told("grow").contains("was throttled")
+    });
+    assert!(
+        began.elapsed() >= exhaustion::PSI_SUSTAIN,
+        "throttled before the pressure had lasted"
+    );
     let told = a.told("grow");
     assert!(
         told.contains("was throttled") && told.contains("out of memory") && told.contains("-j"),
@@ -64,17 +71,14 @@ fn the_runaway_is_throttled_paused_and_stopped_and_told_while_others_run_on() {
         "throttle is not a pause"
     );
     // 3 s after the throttle: paused.
-    settle(4);
-    assert!(a.waiting("grow"), "the runaway was not paused");
-    assert!(
-        a.told("grow").contains("was paused"),
-        "{:?}",
-        a.told("grow")
-    );
+    until("the runaway was not paused and told so", || {
+        a.waiting("grow") && a.told("grow").contains("was paused")
+    });
     assert!(a.alive("steady") && b.alive("other"));
     // 13 s after the throttle: stopped, with the reason as its result.
-    settle(10);
-    assert!(!a.alive("grow"), "the runaway was not stopped");
+    until("the runaway was not stopped and told so", || {
+        !a.alive("grow") && a.told("grow").contains("was stopped")
+    });
     let told = a.told("grow");
     for part in ["was stopped", "ran out of memory", "grew", "Run it again"] {
         assert!(told.contains(part), "{part}: {told:?}");

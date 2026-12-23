@@ -297,7 +297,46 @@ impl<'a> KernelSessionService<'a> {
                 &mut request,
             )?;
         }
-        let obligation = if self.app.config().room_agent_tools && !request.stall_recovery {
+        let obligation = self.register_spawn_obligation(&request)?;
+        if let Some(kernel_ref) = request.kernel_ref.take() {
+            if !self.app.kernel_ref_is_local(&kernel_ref) {
+                // It waits for another machine, which this caller's app lock would then wait
+                // for too: `KernelRuntimeState::spawn_agent` places it without the lock.
+                #[cfg(not(test))]
+                let placed = Err(DaemonError::InternalInvariant {
+                    operation: "agent.spawn",
+                    message: "an agent on another kernel is placed by the runtime".to_string(),
+                });
+                #[cfg(test)]
+                let placed = self.app.spawn_worker_agent(request, &kernel_ref, authorize);
+                return self.finish_remote_spawn(obligation.as_deref(), &kernel_ref, placed);
+            }
+        }
+        let session_store = self.app.session_state_store();
+        let mut sessions = session_store.write();
+        let created = self.app.agents.create_agent(request, &mut sessions);
+        drop(sessions);
+        let agent = match created {
+            Ok(agent) => agent,
+            Err(error) => {
+                crate::runtime::room_dispatch_registration::receipt(
+                    &self.app.durable_state_store(),
+                    obligation.as_deref(),
+                    false,
+                    None,
+                )?;
+                return Err(error);
+            }
+        };
+        self.record_spawned_agent(obligation.as_deref(), &agent)?;
+        Ok(agent)
+    }
+
+    fn register_spawn_obligation(
+        &self,
+        request: &CreateAgentRequest,
+    ) -> Result<Option<String>, DaemonError> {
+        if self.app.config().room_agent_tools && !request.stall_recovery {
             request
                 .parent_agent_id
                 .as_ref()
@@ -320,88 +359,80 @@ impl<'a> KernelSessionService<'a> {
                         None,
                     )
                 })
-                .transpose()?
+                .transpose()
         } else {
-            None
-        };
-        if let Some(kernel_ref) = request.kernel_ref.clone() {
-            if self.app.kernel_ref_is_local(&kernel_ref) {
-                request.kernel_ref = None;
-            } else {
-                let agent = match self.app.spawn_worker_agent(request, &kernel_ref, authorize) {
-                    Ok(agent) => agent,
-                    Err(error) => {
-                        return Err(settle_remote_spawn_failure(
-                            &self.app.durable_state_store(),
-                            obligation.as_deref(),
-                            &kernel_ref,
-                            error,
-                        ))
-                    }
-                };
-                self.app
-                    .durable_state_store()
-                    .append_event(
-                        "agent.created",
-                        Some(agent.id().to_string()),
-                        serde_json::json!({
-                            "agent": &agent,
-                        }),
-                    )
-                    .map_err(|error| {
-                        crate::runtime::room_dispatch_registration::dispatch_error(
-                            obligation.as_deref(),
-                            Some(true),
-                            Some(agent.id()),
-                            error,
-                        )
-                    })?;
-                let _ = KernelSessionReadService::new(self.app)
-                    .session_snapshot(agent.session_id())
-                    .map_err(|error| {
-                        crate::runtime::room_dispatch_registration::dispatch_error(
-                            obligation.as_deref(),
-                            Some(true),
-                            Some(agent.id()),
-                            error,
-                        )
-                    })?;
-                crate::runtime::room_dispatch_registration::spawn_receipt(
-                    &self.app.durable_state_store(),
-                    obligation.as_deref(),
-                    &agent,
-                )?;
-                return Ok(agent);
-            }
+            Ok(None)
         }
-        let session_store = self.app.session_state_store();
-        let mut sessions = session_store.write();
-        let created = self.app.agents.create_agent(request, &mut sessions);
-        drop(sessions);
-        let agent = match created {
-            Ok(agent) => agent,
-            Err(error) => {
-                crate::runtime::room_dispatch_registration::receipt(
-                    &self.app.durable_state_store(),
-                    obligation.as_deref(),
-                    false,
-                    None,
-                )?;
-                return Err(error);
-            }
-        };
+    }
+
+    /// Admits an agent for another kernel. The plan waits for that kernel, so it runs without
+    /// the app lock; `finish_remote_spawn` settles the obligation with what came of it.
+    pub(crate) fn begin_remote_spawn(
+        &mut self,
+        request: CreateAgentRequest,
+        kernel_ref: &str,
+    ) -> Result<(Option<String>, crate::app::RemoteAgentSpawnPlan), DaemonError> {
+        let obligation = self.register_spawn_obligation(&request)?;
+        match self.app.prepare_remote_agent_spawn(request, kernel_ref) {
+            Ok(plan) => Ok((obligation, plan)),
+            // Nothing has left this kernel yet.
+            Err(error) => crate::runtime::room_dispatch_registration::reject_if_failed(
+                &self.app.durable_state_store(),
+                obligation.as_deref(),
+                Err(error),
+            ),
+        }
+    }
+
+    pub(crate) fn finish_remote_spawn(
+        &mut self,
+        obligation: Option<&str>,
+        kernel_ref: &str,
+        placed: Result<AgentInstance, DaemonError>,
+    ) -> Result<AgentInstance, DaemonError> {
+        let agent = placed.map_err(|error| {
+            settle_remote_spawn_failure(
+                &self.app.durable_state_store(),
+                obligation,
+                kernel_ref,
+                error,
+            )
+        })?;
+        self.record_spawned_agent(obligation, &agent)?;
+        Ok(agent)
+    }
+
+    /// The worker set the agent up, but this kernel did not take it: the Room has no agent and
+    /// the caller releases the worker's copy, so nothing is left that could settle the obligation.
+    pub(crate) fn refuse_placed_spawn(
+        &self,
+        obligation: Option<&str>,
+        refusal: DaemonError,
+    ) -> Result<AgentInstance, DaemonError> {
+        crate::runtime::room_dispatch_registration::reject_if_failed(
+            &self.app.durable_state_store(),
+            obligation,
+            Err(refusal),
+        )
+    }
+
+    fn record_spawned_agent(
+        &self,
+        obligation: Option<&str>,
+        agent: &AgentInstance,
+    ) -> Result<(), DaemonError> {
         self.app
             .durable_state_store()
             .append_event(
                 "agent.created",
                 Some(agent.id().to_string()),
                 serde_json::json!({
-                    "agent": &agent,
+                    "agent": agent,
                 }),
             )
             .map_err(|error| {
                 crate::runtime::room_dispatch_registration::dispatch_error(
-                    obligation.as_deref(),
+                    obligation,
                     Some(true),
                     Some(agent.id()),
                     error,
@@ -411,7 +442,7 @@ impl<'a> KernelSessionService<'a> {
             .session_snapshot(agent.session_id())
             .map_err(|error| {
                 crate::runtime::room_dispatch_registration::dispatch_error(
-                    obligation.as_deref(),
+                    obligation,
                     Some(true),
                     Some(agent.id()),
                     error,
@@ -419,10 +450,9 @@ impl<'a> KernelSessionService<'a> {
             })?;
         crate::runtime::room_dispatch_registration::spawn_receipt(
             &self.app.durable_state_store(),
-            obligation.as_deref(),
-            &agent,
-        )?;
-        Ok(agent)
+            obligation,
+            agent,
+        )
     }
 
     pub(crate) fn apply_workflow_code_definition(

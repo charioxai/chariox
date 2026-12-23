@@ -461,11 +461,11 @@ impl KernelRuntimeState {
             let _claim = claim?;
             let config = self.owned.config_projection.snapshot();
             let (target_kernel_id, target_public_key) = if let Some(reference) = &target_ref {
-                let (target, _) = self
-                    .with_app_side_effect(|app| {
-                        app.resolve_agent_move_destination(&agent, reference)
-                    })
-                    .await?;
+                let route = self
+                    .with_app_side_effect(|app| app.remote_worker_route())
+                    .await;
+                let (target, _) =
+                    Box::pin(route.resolve_agent_move_destination(&agent, reference)).await?;
                 (target.kernel_id, target.public_key)
             } else {
                 (config.daemon_id.clone(), config.relay_public_key.clone())
@@ -477,11 +477,12 @@ impl KernelRuntimeState {
             }
             let source_remote = agent.remote_execution().cloned();
             let (source_kernel_id, source_key) = if let Some(remote) = &source_remote {
-                let (source, _) = self
-                    .with_app_side_effect(|app| {
-                        app.resolve_agent_move_kernel(&agent, &remote.worker_kernel_id)
-                    })
-                    .await?;
+                let route = self
+                    .with_app_side_effect(|app| app.remote_worker_route())
+                    .await;
+                let (source, _) =
+                    Box::pin(route.resolve_agent_move_kernel(&agent, &remote.worker_kernel_id))
+                        .await?;
                 let key = source.public_key;
                 (remote.worker_kernel_id.clone(), key)
             } else {
@@ -701,7 +702,7 @@ impl KernelRuntimeState {
                         let rebound = match current.remote_execution() {
                             Some(binding) if binding.worker_kernel_id == operation.identity.target_kernel_id => current,
                             Some(_) => return Err(move_error("Agent execution changed during Move; reconcile the durable operation before retrying")),
-                            None => self.with_app_side_effect(|app| app.bind_materialized_agent_move(&current, &operation.identity, receipt.primary_path()?, &|| self.authorize_current_external_command())).await?,
+                            None => self.bind_moved_agent(&current, &operation.identity, receipt.primary_path()?).await?,
                         };
                         let primary = receipt.primary_path()?.display().to_string();
                         if rebound.worktree_id() != Some(primary.as_str()) {
@@ -752,8 +753,8 @@ impl KernelRuntimeState {
                         if response == Response::AttachmentMissing {
                             // A worker restart before Attach was acknowledged loses only
                             // its uncommitted empty lease, never a user provider turn.
+                            self.end_worker_execution(remote, &|| Ok(())).await?;
                             self.with_app_side_effect(|app| {
-                                app.destroy_remote_execution_binding(remote, &|| Ok(()))?;
                                 let mut agent =
                                     app.agents().get_agent(&operation.identity.home_agent_id)?;
                                 agent.set_remote_execution(None);
@@ -889,10 +890,7 @@ impl KernelRuntimeState {
                     self.release_agent_move_source(&operation, true, false)
                         .await?;
                     if let Some(source) = &operation.source_remote {
-                        self.with_app_side_effect(|app| {
-                            app.destroy_remote_execution_binding(source, &|| Ok(()))
-                        })
-                        .await?;
+                        self.end_worker_execution(source, &|| Ok(())).await?;
                     }
                     self.finish_agent_move_slice_membership(&operation).await?;
                     let agent_id = operation.identity.home_agent_id.clone();

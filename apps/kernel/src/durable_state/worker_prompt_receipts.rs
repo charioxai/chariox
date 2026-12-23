@@ -378,7 +378,15 @@ fn validate_receipt_transition(
         WorkerPromptReceiptPhase::Dispatching => {
             next.receipt.phase != WorkerPromptReceiptPhase::WaitingForMemory
         }
-        WorkerPromptReceiptPhase::Accepted | WorkerPromptReceiptPhase::Rejected(_) => false,
+        // Accepted is final but for one case: a stop took the prompt out of the worker's queue
+        // before it started, so no completion can follow.
+        WorkerPromptReceiptPhase::Accepted => {
+            next.receipt.phase
+                == WorkerPromptReceiptPhase::Rejected(
+                    crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
+                )
+        }
+        WorkerPromptReceiptPhase::Rejected(_) => false,
     };
     let run_identity_is_monotonic = match (
         previous.receipt.worker_provider_run_id.as_deref(),
@@ -486,6 +494,24 @@ mod tests {
         assert!(restored
             .persist(receipt(WorkerPromptReceiptPhase::Dispatching))
             .is_err());
+        let mut withdrawn = accepted.clone();
+        withdrawn.receipt.phase = WorkerPromptReceiptPhase::Rejected(
+            crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
+        );
+        let mut on_another_run = withdrawn.clone();
+        on_another_run.receipt.worker_provider_run_id = Some("worker-run-2".to_string());
+        assert!(restored.persist(on_another_run).is_err());
+        restored
+            .persist(withdrawn.clone())
+            .expect("an accepted prompt stopped before it started should end");
+        assert!(restored.persist(accepted).is_err());
+        drop(restored);
+        let restored = WorkerPromptReceiptStore::restore(reopened.clone())
+            .expect("a withdrawn prompt should restore");
+        assert_eq!(
+            restored.get("leased-agent-1", "home-prompt-1"),
+            Some(&withdrawn)
+        );
         drop(restored);
         drop(reopened);
         let _ = std::fs::remove_dir_all(root);

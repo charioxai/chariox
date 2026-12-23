@@ -113,14 +113,7 @@ impl KernelRuntimeOwnedState {
         quiet_for: std::time::Duration,
     ) -> bool {
         self.prompt_activity
-            .read()
-            .get(provider_run_id)
-            .is_some_and(|state| {
-                state.saw_response_content
-                    && state
-                        .last_output_at
-                        .is_some_and(|last_output_at| last_output_at.elapsed() >= quiet_for)
-            })
+            .output_quiet_after_response(provider_run_id, quiet_for)
     }
 
     pub(super) fn mark_prompt_completion_recorded(&self, provider_run_id: &str) {

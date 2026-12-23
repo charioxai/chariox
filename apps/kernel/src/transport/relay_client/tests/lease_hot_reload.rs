@@ -5,7 +5,11 @@
 //! the worker's program is replaced in process: its kernel stops under a prepared hot reload and
 //! the next kernel starts from the handover it left.
 use super::support::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+/// Worker programs started so far.
+static PROGRAMS: AtomicU64 = AtomicU64::new(0);
 
 #[test]
 fn a_worker_hot_reload_keeps_the_leased_agent_and_its_lease() {
@@ -17,14 +21,32 @@ struct Worker {
     app: Arc<Mutex<DaemonApp>>,
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
-    // Restart recovery, which ends with the worker.
+    // Restart recovery and the output pump, which end with the worker.
     _recovery: Box<dyn std::any::Any + Send + Sync>,
 }
 
-/// The worker kernel as `run` starts it: handed-over clients first, then restart recovery and
-/// the relay connector on one router.
-fn start_worker(config: &DaemonConfig) -> Worker {
-    let app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The worker kernel as `run` starts it: handed-over clients first, then the output pump, restart
+/// recovery and the relay connector on one router. The pump also finishes the end of a turn that
+/// could not be published at once; until then the agent's queue waits. In this test both programs
+/// share one process, so the next one waits for the background tasks of the stopped one to let go
+/// of the durable state.
+async fn start_worker(config: &DaemonConfig) -> Worker {
+    let app = crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await;
+    // A program counts its prompts on from the last one's, which it reads from a file. A test build
+    // starts at 1 each time: the next program would give a new prompt the id of the turn it
+    // recovers, and end both.
+    app.prompt_id_allocator().observe_prompt_id(&format!(
+        "prompt-{}",
+        PROGRAMS.fetch_add(1, Ordering::Relaxed) * 100
+    ));
     app.adopt_handed_over_clients();
     let app = Arc::new(Mutex::new(app));
     let router = Arc::new(
@@ -33,6 +55,10 @@ fn start_worker(config: &DaemonConfig) -> Worker {
             crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
         ),
     );
+    let output = router.runtime_state();
+    let output = AbortOnDrop(tokio::spawn(async move {
+        output.run_provider_output_pump().await
+    }));
     let recovery = router.runtime_state().spawn_durable_restart_recovery();
     let (stop, stop_rx) = watch::channel(false);
     let task = tokio::spawn({
@@ -49,7 +75,7 @@ fn start_worker(config: &DaemonConfig) -> Worker {
         app,
         stop,
         task,
-        _recovery: Box::new(recovery),
+        _recovery: Box::new((recovery, output)),
     }
 }
 
@@ -84,7 +110,7 @@ async fn submit(
     attachment_id: &str,
     agent_id: &str,
     text: &str,
-) -> String {
+) -> crate::session::PromptSubmissionOutcome<crate::local::PromptReceipt> {
     let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
         session_id: session_id.to_string(),
         attachment_id: attachment_id.to_string(),
@@ -100,10 +126,25 @@ async fn submit(
     else {
         panic!("the home answers a prompt submission with its state");
     };
-    let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
-        panic!("the prompt starts on the idle remote agent: {outcome:?}");
+    outcome
+}
+
+/// What the worker holds of the leased agent: its record, its turn and its provider run.
+async fn worker_turn_state(worker: &Worker, leased_agent_id: &str) -> String {
+    let mut app = worker.app.lock().await;
+    let Some(leased) =
+        RemoteLeaseRuntime::new(&mut app).leased_agent_snapshot_for_test(leased_agent_id)
+    else {
+        return "no such leased agent".to_string();
     };
-    prompt.id().to_string()
+    let (room, agent) = (&leased.backing_session_id, &leased.backing_agent_id);
+    let turn = app.prompt_owner_active_prompt_for_agent(room, agent);
+    let next = app.prompt_owner_peek_next_queued_prompt(room, agent);
+    let run = app
+        .providers
+        .get_run_for_agent(room, agent)
+        .map(|run| (run.id().to_string(), run.state()));
+    format!("turn {turn:?}; next in line {next:?}; run {run:?}; {leased:?}")
 }
 
 /// Waits until the worker runs `home_prompt_id` on the leased agent.
@@ -131,10 +172,10 @@ async fn wait_for_worker_turn(worker: &Worker, leased_agent_id: &str, home_promp
                 }
             }
         }
-        assert!(
-            Instant::now() < deadline,
-            "the worker runs home prompt `{home_prompt_id}` on leased agent `{leased_agent_id}`"
-        );
+        if Instant::now() >= deadline {
+            let state = worker_turn_state(worker, leased_agent_id).await;
+            panic!("the worker runs home prompt `{home_prompt_id}`: {state}");
+        }
         sleep(Duration::from_millis(25)).await;
     }
 }
@@ -167,7 +208,7 @@ async fn worker_hot_reload_keeps_lease_async() {
     worker_config.relay_token = Some("lease-hot-reload".into());
     worker_config.relay_heartbeat_ms = 50;
     worker_config.accept_remote_leases = true;
-    let worker = start_worker(&worker_config);
+    let worker = start_worker(&worker_config).await;
     wait_for_daemon_registration(registry.clone(), &worker_config.daemon_id).await;
 
     let mut home_config = DaemonConfig::for_tests();
@@ -229,7 +270,7 @@ async fn worker_hot_reload_keeps_lease_async() {
         .clone();
 
     // A turn is running on the worker when its program is replaced.
-    let first = submit(
+    let outcome = submit(
         &router,
         &session_id,
         &attachment_id,
@@ -237,6 +278,10 @@ async fn worker_hot_reload_keeps_lease_async() {
         "first turn",
     )
     .await;
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
+        panic!("the prompt starts on the idle remote agent: {outcome:?}");
+    };
+    let first = prompt.id().to_string();
     wait_for_worker_turn(&worker, &binding.leased_agent_id, &first).await;
     let (lease_count, leased_before, backing_before) =
         worker_lease_view(&worker, &binding.leased_agent_id).await;
@@ -254,7 +299,7 @@ async fn worker_hot_reload_keeps_lease_async() {
     drop(worker.app);
     drop(worker._recovery);
     crate::hot_reload::pass_prepared_to_next_program_for_tests(prepared);
-    let worker = start_worker(&worker_config);
+    let worker = start_worker(&worker_config).await;
     {
         let app = worker.app.lock().await;
         let backing = app
@@ -304,7 +349,7 @@ async fn worker_hot_reload_keeps_lease_async() {
     );
 
     // The next prompt runs on the same lease, leased agent and provider thread.
-    let second = submit(
+    submit(
         &router,
         &session_id,
         &attachment_id,
@@ -312,6 +357,7 @@ async fn worker_hot_reload_keeps_lease_async() {
         "second turn",
     )
     .await;
+    let second = next_home_turn(&home, &session_id, &child_id, "second turn").await;
     wait_for_worker_turn(&worker, &binding.leased_agent_id, &second).await;
     let (lease_count, leased_after, backing_after) =
         worker_lease_view(&worker, &binding.leased_agent_id).await;
