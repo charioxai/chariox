@@ -7,6 +7,7 @@ pub(crate) mod app_event;
 mod app_event_tests;
 mod completion;
 mod enrollment;
+pub(super) use enrollment::enroll_owner_in;
 pub(crate) mod naming;
 pub(crate) mod outside_agent;
 #[cfg(test)]
@@ -488,10 +489,6 @@ pub(crate) enum NotificationOperation {
         payload: serde_json::Value,
         now_ms: u64,
     },
-    EnrollOwner {
-        old: String,
-        new: String,
-    },
 }
 #[derive(Debug)]
 pub(crate) enum NotificationOutcome {
@@ -539,18 +536,6 @@ impl std::fmt::Debug for NotificationRequest {
     }
 }
 impl DurableKernelStateStore {
-    pub(crate) fn enroll_notification_owner(
-        &self,
-        old: &str,
-        new: &str,
-    ) -> Result<(), DaemonError> {
-        self.notify(NotificationOperation::EnrollOwner {
-            old: old.into(),
-            new: new.into(),
-        })
-        .map(|_| ())
-    }
-
     pub(crate) fn notify(
         &self,
         operation: NotificationOperation,
@@ -727,9 +712,6 @@ fn apply(
 ) -> Result<NotificationOutcome, DaemonError> {
     match op {
         NotificationOperation::Watcher(operation) => watcher::apply(tx, operation),
-        NotificationOperation::EnrollOwner { old, new } => {
-            enrollment::enroll_owner_in(tx, &old, &new)
-        }
         NotificationOperation::PublishOutgoingAppEvent {
             owner_id,
             installation_id,

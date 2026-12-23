@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::durable_state::local_ui_state::LocalUiStateSaveError;
+use crate::durable_state::local_ui_state::{paired_scope, unpaired_scope, LocalUiStateSaveError};
 use crate::error::DaemonError;
 use crate::local::{
     LocalDaemonResponse, LocalUiStatePayload, SaveLocalUiStateRequest,
@@ -54,12 +54,9 @@ impl CommandRouter {
         let scope = if let Some(profile) =
             crate::runtime::cloud_relay_control::active_cloud_profile(&config)
         {
-            format!(
-                "paired:{}:{}:{}",
-                profile.realm_id, profile.account_id, profile.user_id
-            )
+            paired_scope(profile)
         } else {
-            format!("unpaired:{local_owner}")
+            unpaired_scope(&local_owner)
         };
         Ok((scope, config.daemon_id))
     }

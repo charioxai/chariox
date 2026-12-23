@@ -967,7 +967,9 @@ fn an_idle_app_stays_discoverable_and_starts_on_demand_after_enrollment() {
     control.seed_dormant("alice", "installed");
     assert!(control.is_app_dormant("alice", "installed"));
 
-    store.enroll_app_owner("alice", "bob").unwrap();
+    store
+        .enroll_owner(crate::durable_state::owner_enrollment::OwnerEnrollment::new("alice", "bob"))
+        .unwrap();
     control.enroll_owner("alice", "bob").unwrap();
 
     assert!(control.is_app_dormant("bob", "installed"));

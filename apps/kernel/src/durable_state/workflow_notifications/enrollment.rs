@@ -4,13 +4,13 @@
 //! and subscriptions keep delivering after pairing.
 use super::*;
 
-pub(super) fn enroll_owner_in(
+pub(in crate::durable_state) fn enroll_owner_in(
     tx: &Transaction<'_>,
     old: &str,
     new: &str,
-) -> Result<NotificationOutcome, DaemonError> {
+) -> Result<(), DaemonError> {
     if old.is_empty() || new.is_empty() || old == new {
-        return Ok(NotificationOutcome::Swept);
+        return Ok(());
     }
 
     // 1. Notification sources (`workflow_notification_exit_sources`): move owner_id and
@@ -66,7 +66,7 @@ pub(super) fn enroll_owner_in(
     }
 
     // 2. Notification subscriptions (`app_automations` with source_kind = 'workflow_completion'):
-    // `enroll_app_owner` may already have moved the SQL `owner_id` column, leaving
+    // the App records moved first, with the SQL `owner_id` column, leaving
     // `notification_json` carrying `old`. Rewrite both column and JSON idempotently while
     // preserving a collaborator's `created_by_user_id`.
     let subscriptions: Vec<(String, String, String, Option<String>)> = {
@@ -242,7 +242,7 @@ pub(super) fn enroll_owner_in(
         }
     }
 
-    Ok(NotificationOutcome::Swept)
+    Ok(())
 }
 
 fn enroll_subscription_json(

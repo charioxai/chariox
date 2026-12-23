@@ -46,7 +46,6 @@ pub(crate) mod app_inbox;
 pub(crate) mod app_installation_operations;
 pub(crate) mod app_installation_staging;
 pub(crate) mod app_logs;
-pub(crate) mod app_owner_enrollment;
 pub(crate) mod app_publisher_operations;
 pub(crate) mod app_publishers;
 pub(crate) mod app_snapshot_restore;
@@ -66,6 +65,7 @@ pub(crate) mod browser_import;
 mod created_resources;
 mod decision_holders;
 pub(crate) mod local_ui_state;
+pub(crate) mod owner_enrollment;
 mod owner_view;
 pub(crate) mod person_doc;
 mod person_inbox;
@@ -342,7 +342,7 @@ enum DurableWriterRequest {
     AppLog(Box<app_logs::AppLogRequest>),
     UsageAlert(Box<usage_alerts::UsageAlertRequest>),
     AppKernelEntries(Box<app_logs::AppKernelEntriesRequest>),
-    AppOwnerEnrollment(Box<app_owner_enrollment::AppOwnerEnrollmentRequest>),
+    OwnerEnrollment(Box<owner_enrollment::OwnerEnrollmentRequest>),
     LocalUiState(Box<local_ui_state::LocalUiStateRequest>),
     PersonDoc(Box<person_doc::PersonDocRequest>),
     AppValidation(Box<app_validations::ValidationRequest>),
@@ -2162,8 +2162,14 @@ fn run_durable_writer_with(
                 app_logs::execute_kernel_entries(&mut connection, *request);
                 continue;
             }
-            DurableWriterRequest::AppOwnerEnrollment(request) => {
-                app_owner_enrollment::execute(&mut connection, *request);
+            DurableWriterRequest::OwnerEnrollment(request) => {
+                if matches!(
+                    owner_enrollment::execute(&mut connection, *request, &event_writes),
+                    app_event_delivery::WriterDisposition::Stop
+                ) {
+                    health.stop_uncertain("owner_enrollment");
+                    break;
+                }
                 continue;
             }
             DurableWriterRequest::LocalUiState(request) => {
@@ -2415,82 +2421,14 @@ fn commit_durable_write_batch(
                 subject_id,
                 timestamp_ms,
                 payload_json,
-            } => transaction
-                .execute(
-                    "INSERT INTO durable_state_events (
-                        event_id, kind, subject_id, timestamp_ms, payload_json
-                    ) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        event_id,
-                        kind,
-                        subject_id,
-                        *timestamp_ms as i64,
-                        payload_json
-                    ],
-                )
-                .and_then(|_| {
-                    let sequence = transaction.last_insert_rowid().max(0) as u64;
-                    retired_sessions::apply_event(&transaction, kind, payload_json)?;
-                    created_resources::apply_event(&transaction, kind, payload_json)?;
-                    event_connection_imports::apply_event(&transaction, kind, payload_json)?;
-                    decision_holders::apply_event(&transaction, kind, payload_json)?;
-                    owner_view::apply_event(&transaction, kind, payload_json)?;
-                    person_inbox::apply_event(&transaction, kind, payload_json)?;
-                    messages::apply_event(&transaction, kind, payload_json)?;
-                    if kind == crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND {
-                        let prompt_state =
-                            crate::durable_prompt_state::DurablePromptStateEventPayload::decode(
-                                payload_json,
-                            )
-                            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                        agent_lifecycle::record_prompt_state_in(&transaction, &prompt_state)?;
-                        workflow_notifications::agent_lineage::record_prompt_state_in(
-                            &transaction,
-                            &prompt_state,
-                        )?;
-                        workflow_notifications::agent_steer::record_prompt_state_in(
-                            &transaction,
-                            &prompt_state,
-                        )?;
-                        workflow_dispatch_intents::record_prompt_state_in(
-                            &transaction,
-                            &prompt_state,
-                        )?;
-                        trigger_resends::record_prompt_state_in(&transaction, &prompt_state)?;
-                        remote_prompt_settlements::record_prompt_state_in(
-                            &transaction,
-                            &prompt_state,
-                        )?;
-                        app_event_maintenance::agent::record_prompt_state_in(
-                            &transaction,
-                            &prompt_state,
-                        )?;
-                    }
-                    if kind == remote_prompt_settlements::FINISHED_EVENT_KIND {
-                        remote_prompt_settlements::finish_in(
-                            &transaction,
-                            subject_id.as_deref(),
-                            payload_json,
-                        )?;
-                    }
-                    if kind == steered_prompts::EVENT_KIND {
-                        steered_prompts::record_in(
-                            &transaction,
-                            subject_id.as_deref(),
-                            payload_json,
-                        )?;
-                    }
-                    if kind == "session.updated"
-                        && payload_json.contains("\"settled_trigger_prompt_id\"")
-                    {
-                        trigger_firings::record_settlement_in(
-                            &transaction,
-                            subject_id.as_deref(),
-                            payload_json,
-                        )?;
-                    }
-                    Ok(sequence)
-                }),
+            } => insert_event_in(
+                &transaction,
+                event_id,
+                kind,
+                subject_id.as_deref(),
+                *timestamp_ms,
+                payload_json,
+            ),
             DurableWriteOperation::QuiescenceSnapshotEvent {
                 event_id,
                 subject_id,
@@ -2658,6 +2596,59 @@ fn commit_durable_write_batch(
         }
         let _ = request.response.send(Ok(sequence));
     }
+}
+
+/// Stores one event and everything the kernel keeps from it.
+fn insert_event_in(
+    transaction: &rusqlite::Transaction<'_>,
+    event_id: &str,
+    kind: &str,
+    subject_id: Option<&str>,
+    timestamp_ms: u64,
+    payload_json: &str,
+) -> Result<u64, rusqlite::Error> {
+    transaction.execute(
+        "INSERT INTO durable_state_events (
+            event_id, kind, subject_id, timestamp_ms, payload_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            event_id,
+            kind,
+            subject_id,
+            timestamp_ms as i64,
+            payload_json
+        ],
+    )?;
+    let sequence = transaction.last_insert_rowid().max(0) as u64;
+    retired_sessions::apply_event(transaction, kind, payload_json)?;
+    created_resources::apply_event(transaction, kind, payload_json)?;
+    event_connection_imports::apply_event(transaction, kind, payload_json)?;
+    decision_holders::apply_event(transaction, kind, payload_json)?;
+    owner_view::apply_event(transaction, kind, payload_json)?;
+    person_inbox::apply_event(transaction, kind, payload_json)?;
+    messages::apply_event(transaction, kind, payload_json)?;
+    if kind == crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND {
+        let prompt_state =
+            crate::durable_prompt_state::DurablePromptStateEventPayload::decode(payload_json)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        agent_lifecycle::record_prompt_state_in(transaction, &prompt_state)?;
+        workflow_notifications::agent_lineage::record_prompt_state_in(transaction, &prompt_state)?;
+        workflow_notifications::agent_steer::record_prompt_state_in(transaction, &prompt_state)?;
+        workflow_dispatch_intents::record_prompt_state_in(transaction, &prompt_state)?;
+        trigger_resends::record_prompt_state_in(transaction, &prompt_state)?;
+        remote_prompt_settlements::record_prompt_state_in(transaction, &prompt_state)?;
+        app_event_maintenance::agent::record_prompt_state_in(transaction, &prompt_state)?;
+    }
+    if kind == remote_prompt_settlements::FINISHED_EVENT_KIND {
+        remote_prompt_settlements::finish_in(transaction, subject_id, payload_json)?;
+    }
+    if kind == steered_prompts::EVENT_KIND {
+        steered_prompts::record_in(transaction, subject_id, payload_json)?;
+    }
+    if kind == "session.updated" && payload_json.contains("\"settled_trigger_prompt_id\"") {
+        trigger_firings::record_settlement_in(transaction, subject_id, payload_json)?;
+    }
+    Ok(sequence)
 }
 
 fn send_durable_batch_error(batch: Vec<DurableWriteRequest>, error: DurableWriteError) {

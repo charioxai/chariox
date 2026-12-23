@@ -388,3 +388,50 @@ fn row1902_notifications_from_before_the_first_sign_in_stay_visible() {
         "row 1902: a Room's notification from before the first sign-in is hidden after it"
     );
 }
+
+/// Opening the notification leads to the text, and reading the text clears it.
+#[test]
+fn row1902_a_text_notification_from_before_the_first_sign_in_opens_its_text_and_clears() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let computer = Computer::never_signed_in("row1902-text-notification");
+    let modem = Arc::new(MockSmsBackend::capable("mock-modem"));
+    computer
+        .harness
+        .runtime_state()
+        .set_messages_backend(Arc::clone(&modem) as _);
+    computer.receive_text(&modem, "+15550000101", "before", 1_700_000_010_000);
+    assert_eq!(computer.notice_titles().len(), 1);
+
+    computer.sign_in();
+    let LocalDaemonResponse::PersonInbox { cards, .. } =
+        computer.ask(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+    else {
+        panic!("expected the notifications");
+    };
+    let opened = cards
+        .into_iter()
+        .find_map(|card| match card.body {
+            PersonInboxCardBody::Notice(notice) => match notice.action {
+                Some(crate::local::PersonInboxNoticeAction::OpenMessages { thread_id, .. }) => {
+                    Some(thread_id)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the text's notification is still there");
+    let ask =
+        |command| computer.ask_json(LocalDaemonRequest::Messages(MessagesRequest { command }));
+    let thread = ask(MessagesCommand::GetThread {
+        thread_id: opened.clone(),
+        limit: None,
+        before_seq: None,
+    });
+    assert!(thread.to_string().contains("before"), "{thread}");
+    ask(MessagesCommand::MarkRead {
+        thread_id: opened,
+        up_to_seq: None,
+    });
+    assert!(computer.notice_titles().is_empty());
+}

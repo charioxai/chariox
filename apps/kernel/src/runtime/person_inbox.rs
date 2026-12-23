@@ -29,6 +29,7 @@ pub(crate) mod listing;
 pub(crate) mod phone;
 mod provider_account;
 mod sms;
+pub(crate) use sms::text_link_for_thread;
 
 /// What an agent sends with `chariox.notify_person`.
 pub(crate) struct PersonNotice {

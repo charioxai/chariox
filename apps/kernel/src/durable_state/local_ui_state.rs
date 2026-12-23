@@ -27,6 +27,19 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The key of a person's desks while this kernel has no active Cloud profile.
+pub(crate) fn unpaired_scope(owner: &str) -> String {
+    format!("unpaired:{owner}")
+}
+
+/// The key of a person's desks under their Cloud profile.
+pub(crate) fn paired_scope(profile: &crate::config::PersistedCloudRelayProfile) -> String {
+    format!(
+        "paired:{}:{}:{}",
+        profile.realm_id, profile.account_id, profile.user_id
+    )
+}
+
 #[derive(Debug)]
 pub(crate) struct LocalUiStateSnapshot {
     pub(crate) revision: u64,

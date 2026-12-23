@@ -38,6 +38,7 @@ const REMOVE_NOTICE_PREFIX: &str = "person_inbox.notice_prefix_removed";
 pub(crate) const PHONE_NOTICE_PREFIX: &str = "phone:";
 /// Origin prefix of generic installed-App notifications (row 1225, e.g. Mail).
 pub(crate) const APP_NOTICE_PREFIX: &str = "app:";
+const SMS_NOTICE_PREFIX: &str = "sms:";
 const SMS_NOTICE_PATTERN: &str = "sms:*";
 const PHONE_NOTICE_PATTERN: &str = "phone:*";
 const APP_NOTICE_PATTERN: &str = "app:*";
@@ -415,6 +416,92 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
         }
         _ => Ok(()),
     }
+}
+
+/// Moves what `old` was told about their own Rooms, texts, calls and Apps to the new
+/// owner. Notices about this machine and its provider accounts stay with the machine.
+pub(super) fn enroll_owner_in(
+    tx: &Transaction<'_>,
+    enrollment: &super::owner_enrollment::OwnerEnrollment,
+    threads: &[(String, String)],
+) -> rusqlite::Result<()> {
+    let (old, new) = (&enrollment.old, &enrollment.new);
+    let notices = tx
+        .prepare(
+            "SELECT card_id, session_id, agent_id, link FROM person_inbox_notices
+             WHERE owner_user_id = ?1",
+        )?
+        .query_map([old], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<(String, String, String, Option<String>)>>>()?;
+    for (card, room, mut agent, mut link) in notices {
+        let mut own_card = card.clone();
+        if !room.is_empty() {
+            if agent == WORKFLOW_RELINK_ORIGIN || !enrollment.owned_rooms.contains(&room) {
+                continue;
+            }
+        } else if let Some(thread) = card.strip_prefix(&format!("{SMS_NOTICE_PREFIX}{old}:")) {
+            let thread = threads
+                .iter()
+                .find(|(before, _)| before == thread)
+                .map_or(thread, |(_, after)| after);
+            own_card = format!("{SMS_NOTICE_PREFIX}{new}:{thread}");
+            agent = format!("{SMS_NOTICE_PREFIX}{thread}");
+            link = link.map(|link| {
+                crate::runtime::person_inbox::text_link_for_thread(&link, thread).unwrap_or(link)
+            });
+        } else if let Some((prefix, rest)) = [PHONE_NOTICE_PREFIX, APP_NOTICE_PREFIX]
+            .into_iter()
+            .find_map(|prefix| Some((prefix, card.strip_prefix(&format!("{prefix}{old}:"))?)))
+        {
+            own_card = format!("{prefix}{new}:{rest}");
+        } else if !card.starts_with(APP_NOTIFY_NOTICE_PREFIX) {
+            continue;
+        }
+        tx.execute(
+            "UPDATE OR IGNORE person_inbox_notices
+             SET card_id = ?1, owner_user_id = ?2, agent_id = ?3, link = ?4
+             WHERE card_id = ?5",
+            params![own_card, new, agent, link, card],
+        )?;
+        // The person already has this very card: one is enough.
+        tx.execute(
+            "DELETE FROM person_inbox_notices WHERE card_id = ?1 AND owner_user_id = ?2",
+            params![card, old],
+        )?;
+        move_snooze(tx, (old, &card), (new, &own_card))?;
+    }
+    for card in &enrollment.room_cards {
+        move_snooze(tx, (old, card), (new, card))?;
+    }
+    let muted_rooms = tx
+        .prepare("SELECT DISTINCT session_id FROM person_inbox_mutes WHERE owner_user_id = ?1")?
+        .query_map([old], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    for room in muted_rooms {
+        if enrollment.owned_rooms.contains(&room) {
+            tx.execute(
+                "UPDATE OR IGNORE person_inbox_mutes SET owner_user_id = ?1
+                 WHERE owner_user_id = ?2 AND session_id = ?3",
+                params![new, old, room],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn move_snooze(
+    tx: &Transaction<'_>,
+    (old, card): (&str, &str),
+    (new, own_card): (&str, &str),
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE OR IGNORE person_inbox_snoozes SET owner_user_id = ?1, card_id = ?2
+         WHERE owner_user_id = ?3 AND card_id = ?4",
+        params![new, own_card, old, card],
+    )?;
+    Ok(())
 }
 
 /// Drops expired and excess notices. Seen notices expire after 24 hours; unseen notices expire

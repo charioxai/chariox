@@ -297,6 +297,42 @@ fn recompute_thread(
     Ok(())
 }
 
+/// Moves every text of `old` to `new` and answers the threads that got a new id. The
+/// id is made from the owner and the other number, so a later text from the same
+/// number lands in the same thread; a thread both people have becomes one.
+pub(super) fn enroll_owner_in(
+    tx: &Transaction<'_>,
+    old: &str,
+    new: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let threads = tx
+        .prepare("SELECT thread_id, peer, can_reply FROM sms_threads WHERE owner_user_id = ?1")?
+        .query_map([old], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? != 0))
+        })?
+        .collect::<rusqlite::Result<Vec<(String, String, bool)>>>()?;
+    let mut moved = Vec::with_capacity(threads.len());
+    for (thread, peer, can_reply) in threads {
+        let own_id = crate::messages::normalize::thread_id_for_peer(new, &peer);
+        tx.execute(
+            "UPDATE sms_messages SET owner_user_id = ?1, thread_id = ?2
+             WHERE owner_user_id = ?3 AND thread_id = ?4",
+            params![new, own_id, old, thread],
+        )?;
+        tx.execute(
+            "DELETE FROM sms_threads WHERE owner_user_id = ?1 AND thread_id = ?2",
+            params![old, thread],
+        )?;
+        recompute_thread(tx, new, &own_id, Some((&peer, can_reply)))?;
+        moved.push((thread, own_id));
+    }
+    tx.execute(
+        "UPDATE OR IGNORE sms_rules SET owner_user_id = ?1 WHERE owner_user_id = ?2",
+        params![new, old],
+    )?;
+    Ok(moved)
+}
+
 fn preview_snippet(body: &str) -> String {
     let single_line = body.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = single_line.chars();

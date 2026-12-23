@@ -218,6 +218,38 @@ fn execute_inner(
     Ok(result)
 }
 
+/// A Room's alerts follow the Room. Alerts on a provider account stay with the machine,
+/// as the account does.
+pub(super) fn enroll_owner_in(
+    tx: &rusqlite::Transaction<'_>,
+    old: &str,
+    new: &str,
+    owned_rooms: &std::collections::BTreeSet<String>,
+) -> rusqlite::Result<()> {
+    let rules = tx
+        .prepare(
+            "SELECT rule_id, session_id, agent_id FROM usage_alert_rules
+             WHERE owner_user_id = ?1 AND scope = 'agent'",
+        )?
+        .query_map([old], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String, String)>>>()?;
+    for (rule_id, session_id, agent_id) in rules {
+        if !owned_rooms.contains(&session_id) {
+            continue;
+        }
+        let target = UsageAlertTarget::Agent {
+            session_id,
+            agent_id,
+        };
+        tx.execute(
+            "UPDATE OR IGNORE usage_alert_rules SET rule_id = ?1, owner_user_id = ?2
+             WHERE rule_id = ?3",
+            params![rule_id_for_target(new, &target), new, rule_id],
+        )?;
+    }
+    Ok(())
+}
+
 fn unit_to_str(unit: UsageAlertUnit) -> &'static str {
     match unit {
         UsageAlertUnit::PercentPerHour => "percent_per_hour",
