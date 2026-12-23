@@ -73,17 +73,26 @@ impl KernelBrowserHost {
                 errors.push(error);
             }
         }
+        let mut effective_next = next.clone();
         if !next.corrupt {
-            account_owner::write_account_owner(&self.root, &next).map_err(|error| {
-                format!("Row 1547: failed to persist browser account owner: {error}")
-            })?;
+            if let Err(error) = account_owner::write_account_owner(&self.root, &next) {
+                errors.push(format!(
+                    "Row 1547: failed to persist browser account owner: {error}"
+                ));
+                if current.local_owner.is_none() && next.local_owner.is_some() {
+                    // Fail closed if the initial "local" claim could not be recorded durably so
+                    // this account uses its own isolated namespace instead of unclaimed "local".
+                    effective_next.local_owner = None;
+                    effective_next.corrupt = true;
+                }
+            }
         }
         {
             let mut state = self
                 .inner
                 .lock()
                 .map_err(|_| "MD-2: browser host lock poisoned")?;
-            state.account_owner = next;
+            state.account_owner = effective_next;
         }
         if errors.is_empty() {
             Ok(())
@@ -737,6 +746,56 @@ done
         assert_eq!(
             std::fs::read(outside.join("tree/keep.txt")).unwrap(),
             b"keep"
+        );
+    }
+
+    #[test]
+    fn row_1547_owner_sync_write_failure_never_serves_previous_account_profile() {
+        let dir = TestTempDir::new("row1547-sync-write-failure");
+        let state_root = dir.join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+
+        // Account A links first and owns the pre-link "local" profile.
+        let host = KernelBrowserHost::new(state_root.clone());
+        host.sync_cloud_owner(Some("user-a")).unwrap();
+        let profile_a = host.profile_root("local");
+
+        // Block persisting account-owner.json by replacing it with a directory so atomic rename
+        // fails (EISDIR) even when tests run as root.
+        let owner_file = account_owner::owner_file_path(&host.root);
+        std::fs::remove_file(&owner_file).unwrap();
+        std::fs::create_dir(&owner_file).unwrap();
+
+        // Switching to Account B returns an error because persistence failed, yet MUST NOT leave
+        // the in-memory host bound to Account A's retained "local" profile.
+        let err = host.sync_cloud_owner(Some("user-b")).unwrap_err();
+        assert!(
+            err.contains("failed to persist browser account owner"),
+            "{err}"
+        );
+        let profile_b = host.profile_root("local");
+        assert_ne!(
+            profile_b, profile_a,
+            "Account B must get its isolated profile even when owner-record persistence fails"
+        );
+
+        // Likewise, if the initial owner claim on a fresh machine fails to persist, fail closed to
+        // an account-scoped profile instead of polluting unclaimed "local".
+        let fresh_dir = TestTempDir::new("row1547-initial-claim-write-failure");
+        let fresh_root = fresh_dir.join("state");
+        std::fs::create_dir_all(&fresh_root).unwrap();
+        let fresh_host = KernelBrowserHost::new(fresh_root.clone());
+        let pre_link_local = fresh_host.profile_root("local");
+        std::fs::create_dir_all(account_owner::owner_file_path(&fresh_host.root)).unwrap();
+        let err = fresh_host.sync_cloud_owner(Some("user-a")).unwrap_err();
+        assert!(
+            err.contains("failed to persist browser account owner"),
+            "{err}"
+        );
+        assert_ne!(
+            fresh_host.profile_root("local"),
+            pre_link_local,
+            "initial Cloud link must fail closed when owner record cannot be persisted"
         );
     }
 }
