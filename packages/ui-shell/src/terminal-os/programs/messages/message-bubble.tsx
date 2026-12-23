@@ -46,7 +46,8 @@ export const MessageBubble = memo(function MessageBubble({ message, newest, disa
     data-state={message.state} data-sent-by={message.sent_by}>
     <div className="messages-bubble" ref={bubble} role="group" tabIndex={newest ? 0 : -1} data-menu-open={panel === "menu" || undefined}
       onPointerDown={press.onPointerDown} onPointerMove={press.onPointerMove} onPointerUp={press.onPointerUp}
-      onPointerCancel={press.onPointerCancel} onPointerLeave={press.onPointerLeave} onContextMenu={onContextMenu} onKeyDown={onKeyDown}
+      onPointerCancel={press.onPointerCancel} onPointerLeave={press.onPointerLeave} onTouchEnd={press.onTouchEnd}
+      onContextMenu={onContextMenu} onKeyDown={onKeyDown}
     >{message.body}</div>
     {children}
     {panel === "menu" && bubble.current && <DictationMenu trigger={bubble.current} label="Message actions" below

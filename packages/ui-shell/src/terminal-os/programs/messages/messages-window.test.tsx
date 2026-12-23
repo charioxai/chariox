@@ -141,13 +141,20 @@ async function openConversation(bodies: readonly string[]) {
     Object.assign(event, { pointerType: "touch", pointerId: 1 })
     target.dispatchEvent(event)
   })
+  // True when the browser may still turn the lifted finger into a click.
+  const lift = async (target: HTMLElement, y: number) => {
+    await pointer(target, "pointerup", y)
+    let clicks = true
+    await act(async () => { clicks = target.dispatchEvent(new page.dom.window.Event("touchend", { bubbles: true, cancelable: true })) })
+    return clicks
+  }
   const wait = (ms: number) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
   const click = (action: string) => act(async () => {
     const button = doc.querySelector<HTMLButtonElement>(`[data-action="${action}"]`)
     assert.ok(button, `${action} is on the page`)
     button.click()
   })
-  return { ...page, doc, deleted, bubble, pointer, wait, click, bodies: () => [...doc.querySelectorAll(".messages-bubble")].map(node => node.textContent) }
+  return { ...page, doc, deleted, bubble, pointer, lift, wait, click, bodies: () => [...doc.querySelectorAll(".messages-bubble")].map(node => node.textContent) }
 }
 
 test("row 1983: a long press on one text deletes that text alone, after a question", async () => {
@@ -158,11 +165,11 @@ test("row 1983: a long press on one text deletes that text alone, after a questi
     await page.pointer(page.bubble("Birnbaum am Zaun"), "pointermove", 140)
     await page.wait(500)
     assert.equal(page.doc.querySelector('[role="menu"]'), null)
-    await page.pointer(page.bubble("Birnbaum am Zaun"), "pointerup", 140)
+    assert.equal(await page.lift(page.bubble("Birnbaum am Zaun"), 140), true)
 
     await page.pointer(page.bubble("Birnbaum am Zaun"), "pointerdown", 100)
     await page.wait(500)
-    await page.pointer(page.bubble("Birnbaum am Zaun"), "pointerup", 100)
+    assert.equal(await page.lift(page.bubble("Birnbaum am Zaun"), 100), false, "a click would close the sheet the press opened")
     assert.ok(page.doc.querySelector('[role="menu"][aria-label="Message actions"]'))
     await page.click("messages-delete-message")
     assert.match(page.doc.querySelector('[role="dialog"]')?.textContent ?? "", /Delete this message\? This can’t be undone\./)
