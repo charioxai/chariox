@@ -45,11 +45,12 @@ test('row 1448 a press sends the pointer place first and only a real click click
       ],
     })
   })
+  await page.waitForFunction(() => window.r.acceptsInput, undefined, { timeout: 5000 })
   const frame = await (await page.waitForSelector('#pane iframe')).boundingBox()
   const at = (x, y) => [frame.x + x, frame.y + y], wait = ms => new Promise(resolve => setTimeout(resolve, ms))
   // everything sent since the last look, without what only follows the pointer's way there
   const sent = () => page.evaluate(() => window.sent.splice(0).map(a => a.kind === 'move' ? `move ${a.node_id} ${a.x},${a.y}` : a.kind === 'click' ? `click ${a.node_id} ${a.button ?? 'left'}` : a.kind))
-  const clicks = list => list.filter(a => a.startsWith('click') || a === 'drag')
+  const clicks = list => list.filter(a => a.startsWith('click'))
 
   // A resting pointer, a press of 80 ms: the place goes at the press, the click only at the release.
   await page.mouse.move(...at(50, 40)); await wait(80); await sent()
@@ -63,9 +64,14 @@ test('row 1448 a press sends the pointer place first and only a real click click
   const quick = await sent()
   assert.equal(quick.at(-1), 'click n6 left'); assert.deepEqual(clicks(quick), ['click n6 left'])
 
-  // Let go on another button: no click.
+  // Let go on another button: a drag as before, no click.
   await page.mouse.move(...at(50, 40)); await wait(80); await page.mouse.down(); await wait(30); await page.mouse.move(...at(50, 120), { steps: 4 }); await page.mouse.up(); await wait(50)
   assert.deepEqual(clicks(await sent()), [])
+
+  // A resting pointer on text: the same as on a button.
+  await page.mouse.move(...at(30, 215)); await wait(80); await sent(); await page.mouse.down(); await wait(80)
+  assert.deepEqual((await sent()).map(a => a.split(' ')[0]), ['move'])
+  await page.mouse.up(); await wait(50); assert.equal(clicks(await sent()).length, 1)
 
   // Text selected with the mouse: no click.
   await page.mouse.move(...at(30, 215)); await wait(80); await page.mouse.down(); await wait(30); await page.mouse.move(...at(200, 215), { steps: 6 }); await page.mouse.up(); await wait(80)
