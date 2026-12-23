@@ -59,6 +59,36 @@ test("a button that is off while it works has the keyboard again afterwards, and
   assert.ok(shell.doc.activeElement !== save)
 })
 
+test("a button that is off for longer has the keyboard again when it is back, unless the person went on", async t => {
+  const shell = await mount(t)
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 572 }) })
+  await shell.click("[data-dock-item='files']")
+  const body = shell.doc.querySelector("[data-window-feature='files'] .window-body")!, save = shell.doc.createElement("button"), other = shell.doc.createElement("input")
+  save.addEventListener("click", () => { save.blur(); save.disabled = true; setTimeout(() => { save.disabled = false }, 250) })
+  body.append(save, other)
+  save.focus()
+  await act(async () => { save.click(); await new Promise(done => setTimeout(done, 180)) })
+  assert.equal(shell.doc.activeElement?.closest(".window-frame")?.getAttribute("data-window-feature"), "files", "the window has the keyboard while the button is off")
+  await act(async () => { await new Promise(done => setTimeout(done, 300)) })
+  assert.ok(shell.doc.activeElement === save, `the keyboard is on ${shell.doc.activeElement?.className}`)
+  await act(async () => { save.click(); await new Promise(done => setTimeout(done, 180)); other.focus(); await new Promise(done => setTimeout(done, 300)) })
+  assert.ok(shell.doc.activeElement === other, "the person had gone on")
+})
+
+test("a button inside an App whose tab was moved into another window has the keyboard again afterwards", async t => {
+  const shell = await mount(t)
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 572 }) })
+  await shell.click("[data-dock-item='files']")
+  // An App carries the id of its tab, and the window has its own.
+  const app = shell.doc.createElement("section"), connect = shell.doc.createElement("button")
+  app.dataset.windowId = "tab-of-the-app"; app.tabIndex = -1; app.append(connect)
+  connect.addEventListener("click", () => { connect.blur(); connect.disabled = true; setTimeout(() => { connect.disabled = false }, 20) })
+  shell.doc.querySelector("[data-window-feature='files'] .window-body")!.append(app)
+  connect.focus()
+  await act(async () => { connect.click(); await new Promise(done => setTimeout(done, 200)) })
+  assert.ok(shell.doc.activeElement === connect, `the keyboard is on ${shell.doc.activeElement?.className}`)
+})
+
 test("a finger on the dock or on a tab puts the keyboard nowhere, so the window takes it", async t => {
   const shell = await mount(t)
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 572 }) })

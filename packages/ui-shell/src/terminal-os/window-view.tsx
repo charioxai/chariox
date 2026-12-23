@@ -138,7 +138,7 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
     if (!revealed || !control?.isConnected) return
     const restoreFocus = () => {
       if (!control.isConnected || control.closest("[inert]")) return
-      const frame = control.closest("[data-window-id]"), at = control.ownerDocument.activeElement
+      const frame = control.closest(".window-frame"), at = control.ownerDocument.activeElement
       // The frame alone only keeps the keyboard in the window until the control the person was in has it again.
       if (at === frame || !frame?.contains(at)) control.focus({ preventScroll: true })
     }
