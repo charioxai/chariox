@@ -92,8 +92,8 @@ test("a notice that only knows an internal id of its removed App shows no id", a
 })
 
 test("an installed App without a window is not called removed", async () => {
-  const answer = [...onlyNotes, installed("inst-watcher", "com.example.watcher", { hasView: false })]
-  for (const appId of ["com.example.watcher", "install:inst-watcher"]) {
+  const answer = [...onlyNotes, installed("inst-7c1e", "com.example.watcher", { hasView: false })]
+  for (const appId of ["com.example.watcher", "install:inst-7c1e"]) {
     const { result, said } = await tap(notice({ appId, appName: "Watcher" }), { answer })
     assert.equal(result, false)
     assert.deepEqual(said, ["Watcher has no window to open. It is installed on Home server."])
