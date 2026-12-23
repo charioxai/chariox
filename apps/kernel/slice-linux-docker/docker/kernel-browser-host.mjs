@@ -57,6 +57,7 @@ import { MirrorService, MirrorInputEpochRefusal } from "./kernel-browser-mirror.
 import { VisitedLinks } from "./kernel-browser-visited-links.mjs";
 import { WindowForeground } from './kernel-browser-foreground.mjs';
 import { BrowserAudioHub } from './kernel-browser-audio.mjs';
+import { AppSoundPlayer } from './kernel-browser-app-sound.mjs';
 import { SampleLane } from './kernel-browser-sample-lane.mjs';
 import { DisplaySessions } from './kernel-display-resumption.mjs';
 import { DisplayDocuments } from './kernel-browser-display-document.mjs';
@@ -78,7 +79,7 @@ export function scheduleHostRequest(request, browser, viewport = hostViewport(),
   // it only observes, so input does not queue behind it.
   // Ending a person's parked input never waits behind a browser operation: its authority is already gone.
   // Ending the viewers' waits makes room for an operation, so it never queues behind one either.
-  return ['host.end_waits','host.browser.retire_input','host.browser.retire_observer','host.downloads.wait'].includes(request.method) || request.method === 'host.browser' && request.params?.op === 'dialog' ||
+  return ['host.end_waits','host.browser.retire_input','host.browser.retire_observer','host.downloads.wait','host.sound'].includes(request.method) || request.method === 'host.browser' && request.params?.op === 'dialog' ||
     request.method === 'host.secret' && ['peek_password_save', 'discard_password_save'].includes(request.params?.op) ||
     ['host.browser','host.computer'].includes(request.method) && (request.params?.op === 'screenshot' &&
     typeof request.params.display_subscription_id === 'string' || request.params?.op === 'mirror_next' && typeof request.params.subscription_id === 'string' ||
@@ -253,6 +254,7 @@ export class KernelBrowserHost {
       },
       stopCapture: target => this.tabGroups?.stopAudioCapture?.(target),
     });
+    this.sound = new AppSoundPlayer({ target: () => ({ connection: this.browser?.connection, targetId: this.keepaliveTarget }) });
     this.protection = { values: [], targets: [], unknown: false };
     // MP-08/MP-11: desktop consumers place CDP protection regions on X11 pixels.
     if (this.chromium.desktop) this.chromium.desktop.browser = () => this.browser;
@@ -422,7 +424,7 @@ export class KernelBrowserHost {
     catch { preserveDesktop = false; } // a failed physical release still resets the owned display
     finally { await this.chromium.stop(undefined, { preserveDesktop }); this.nativeAccessibility.clear(); }
     this.mirror.clear();
-    await this.audio.retireAll("browser_stopped");
+    await this.audio.retireAll("browser_stopped"); this.sound.lost();
     this.displays.clear(); this.scales.clear(); this.inputEpochs.clear();
     this.tabGroups?.close?.();this.tabGroups=null;
     await this.browser?.close();
@@ -1187,7 +1189,7 @@ export class KernelBrowserHost {
       await this.nativeComputer.close().catch(() => { preserveDesktop = false; });
       await this.chromium.stop(this.browser?.connection, { preserveDesktop });
       this.mirror.clear();
-      await this.audio.retireAll("browser_stopped");
+      await this.audio.retireAll("browser_stopped"); this.sound.lost();
       this.displays.clear(); this.scales.clear();
       this.tabGroups?.close?.();this.tabGroups=null;
       await this.browser?.close();
@@ -1350,7 +1352,7 @@ export class KernelBrowserHost {
         if (browser !== this.browser || generation !== this.generation) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
         const replacement = await this.replaceKeepalive(connection);
         if (browser !== this.browser || generation !== this.generation) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
-        if (this.keepaliveTarget === keepaliveTarget) this.keepaliveTarget = replacement;
+        if (this.keepaliveTarget === keepaliveTarget) { this.sound.lost(); this.keepaliveTarget = replacement; }
         return replacement;
       })().finally(() => {
         if (this.replacingKeepalive === pending) this.replacingKeepalive = null;
@@ -2838,10 +2840,19 @@ export class KernelBrowserHost {
       node_ref: params.node_ref, reveal_node_ref: params.reveal_node_ref ?? null, read: params.read ?? "node",
       expected_document_url: params.expected_document_url }, { signal }));
   }
+  async playSound({ action, after, wait_ms, ...params } = {}, signal) {
+    if (action === "wait") {
+      await this.sound.signal.wait(Number.isSafeInteger(after) ? after : null, Math.min(Number(wait_ms) || 0, 10_000), signal);
+      return this.sound.status();
+    }
+    if (!["play", "pause", "resume", "seek", "volume", "stop"].includes(action)) throw new BrowserActionError("invalid_request", "unknown sound action");
+    if (action === "play" || action === "resume") await this.start({ signal });
+    return this.sound[action](params);
+  }
   // Every request but a parked state read or an unwatched park is a use: it wakes the shown Tab before it runs, and
   // the linger starts again when the last one ends.
   async handle(request, options) {
-    const use = request.method !== 'health' && request.method !== 'host.downloads.wait' && !(request.method === 'host.browser' && (request.params?.op === 'state_signal'
+    const use = request.method !== 'health' && request.method !== 'host.downloads.wait' && request.method !== 'host.sound' && !(request.method === 'host.browser' && (request.params?.op === 'state_signal'
       || request.params?.op === 'display_park' && request.params.parked === true));
     if (!use) return this.handleNow(request, options);
     this.running++;
@@ -2871,6 +2882,8 @@ export class KernelBrowserHost {
       if (request.method === "health") return { id: request.id, ok: true, result: { state: "ready", process_id: process.pid, diagnostic_code: null } };
       if (request.method === "shutdown") return { id: request.id, ok: true, result: await this.stop() };
       if (request.method === "host.protect") return { id: request.id, ok: true, result: await this.protect(request.params) };
+      // Row 1764: what an App plays. It uses no Tab, so it neither wakes the shown one nor waits for a page operation.
+      if (request.method === "host.sound") return { id: request.id, ok: true, result: await this.playSound(request.params, signal) };
       if (request.method === "host.end_waits") {
         this.mirror.endWaits();
         return { id: request.id, ok: true, result: {} };
@@ -3096,9 +3109,9 @@ export class KernelBrowserHost {
       if (isTrustedStaleReferenceError(error)) return {id:request.id,ok:false,error:{code:"user_domain_stale_reference",message:"User-domain request refused"}};
       // A cancelled request that may have dispatched input stops the browser (no held keys/buttons). A
       // cancelled non-input request (a viewer's credit on a huge page, a Settings site list) must not stop every Tab (MP-08/MP-10).
-      if (error?.code === "browser_action_cancelled" && request.method !== "host.computer" && !request.params?.display_subscription_id
+      if (error?.code === "browser_action_cancelled" && !["host.computer", "host.sound"].includes(request.method) && !request.params?.display_subscription_id
         && this.browser === browserAtEntry && !(request.method === "host.browser" && NON_INPUT_OPS.has(request.params?.op))) { await this.resetBrowser(browserAtEntry, 'browser_reset after cancelled request'); }
-      if (["browser_unavailable"].includes(error?.code)) {
+      if (["browser_unavailable", "sound_file_missing"].includes(error?.code)) {
         return { id: request.id, ok: false, error: { code: error.code, message: error.message } };
       }
       if (error?.code === "browser_dialog_invalid") return { id: request.id, ok: false, error: {

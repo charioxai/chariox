@@ -7042,3 +7042,37 @@ test("row 1462: agent open and navigate report DNS, connection, and HTTP load fa
   assert.ok(pageNavigateCount >= 4);
   releaseSlowHumanNavigate?.();
 }));
+
+test("Row 1764: an App's sound starts the browser, plays in its keepalive window and uses no Tab", () => using(async ({ host, connection }) => {
+  const started = [], send = connection.send;
+  connection.send = async (method, params, session) => {
+    if (method === "Runtime.evaluate" && params.expression.startsWith("charioxSound.")) { started.push([session, params.expression.split("(")[0]]); return { result: { value: { state: "playing", position_ms: 0, duration_ms: null } } }; }
+    return send(method, params, session);
+  };
+  let id = 0;
+  const ask = params => host.handle({ id: ++id, method: "host.sound", params });
+  const source = { kind: "stream", url: "https://radio.example.test/live" };
+  assert.deepEqual((await ask({ action: "wait", after: null, wait_ms: 0 })).result.state, "stopped", "asking starts no browser");
+  assert.equal(host.browser, null);
+  const usedAt = host.usedAt, played = await ask({ action: "play", source, volume: 0.15 });
+  assert.equal(played.ok, true, JSON.stringify(played));
+  assert.equal(played.result.state, "playing");
+  assert.deepEqual(started, [[`session-${host.keepaliveTarget}`, "charioxSound.start"]]);
+  assert.equal(host.tabState().tabs.length, 0);
+  assert.equal(host.usedAt, usedAt, "sound does not keep the shown Tab awake");
+  assert.equal(host.watched(), false);
+  assert.deepEqual(scheduleHostRequest({ method: "host.sound", params: { action: "play" } }), { kind: "bridge" });
+
+  const waiting = ask({ action: "wait", after: played.result.signal, wait_ms: 5_000 });
+  await host.request({ op: "stop" });
+  const { result } = await waiting;
+  assert.deepEqual([result.state, result.reason], ["failed", "browser_stopped"], "a stopped browser is told at once");
+  assert.equal((await ask({ action: "resume" })).result.state, "playing", "and Play starts it again");
+
+  assert.equal((await ask({ action: "play", source: { kind: "file", path: "/nonexistent/song.mp3", type: "audio/mpeg" } })).error.code, "sound_file_missing");
+  assert.equal((await ask({ action: "open" })).ok, false);
+  const cancelled = new AbortController(), browser = host.browser;
+  cancelled.abort();
+  assert.equal((await host.handle({ id: ++id, method: "host.sound", params: { action: "play", source } }, { signal: cancelled.signal })).ok, false);
+  assert.equal(host.browser, browser, "a cancelled Play leaves the browser alone");
+}));
