@@ -631,7 +631,8 @@ async fn leased_agent_room_run_command_routes_phone_surfaces_for_owner_and_forei
     );
 }
 
-/// Row 1936: a call with words in every place that can hold them.
+/// Row 1936: a call with words in every place that can hold them, and the Room's agent in a turn the person did not
+/// begin.
 async fn keep_a_call_with_words(room: &PhoneSurfaceRoom) {
     let call: crate::local::CallSnapshot = serde_json::from_value(serde_json::json!({
         "call_id": "call-1936", "direction": "incoming", "number": "+15550100142", "contact_name": "Mia Berg",
@@ -655,7 +656,10 @@ async fn keep_a_call_with_words(room: &PhoneSurfaceRoom) {
     };
     let store = room.app.lock().await.durable_state_store();
     store.save_call(&call, &[line]).unwrap();
+    starts_a_turn(room, Some(ANOTHER_AGENT), "Nobody asks about a call").await;
 }
+
+const ANOTHER_AGENT: &str = "reach:another-agent";
 
 const GUEST: &str = "guest";
 
@@ -690,7 +694,7 @@ async fn attach(room: &PhoneSurfaceRoom, who: Option<&str>) -> String {
         who.filter(|who| *who == GUEST),
         LocalDaemonRequest::AttachToSession(crate::local::AttachToSessionRequest {
             session_id: room.session_id.clone(),
-            client_id: "the-person".into(),
+            client_id: who.unwrap_or("the-person").into(),
             capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
         }),
     )
@@ -701,8 +705,10 @@ async fn attach(room: &PhoneSurfaceRoom, who: Option<&str>) -> String {
     attachment.id().to_string()
 }
 
-/// Starts a turn of the Room's agent with a message from the person, or from another agent; its prompt id.
+/// Starts a turn of the Room's agent with a message from the person, or from another agent; its prompt id. The turn
+/// that runs, such as the one the test provider's launch begins as the Room's owner, ends first.
 async fn starts_a_turn(room: &PhoneSurfaceRoom, agent: Option<&str>, text: &str) -> String {
+    the_turn_ends(room).await;
     let submitted = send_as(
         room,
         agent,
@@ -725,11 +731,18 @@ async fn starts_a_turn(room: &PhoneSurfaceRoom, agent: Option<&str>, text: &str)
     prompt.id().to_string()
 }
 
+/// Without a turn there is nothing to end, and the answer says so.
 async fn the_turn_ends(room: &PhoneSurfaceRoom) {
     let request = LocalDaemonRequest::CompletePrompt(crate::local::CompletePromptRequest {
         session_id: room.session_id.clone(),
     });
-    send_as(room, None, request).await;
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        format!("ended-{}", rand::random::<u64>()),
+        None,
+        None,
+        &request,
+    );
+    let _ = room.router.dispatch(command, request).await;
 }
 
 /// Row 1936: what the person says next about the call counts as much as their first question.
@@ -756,7 +769,7 @@ async fn row_1936_a_natural_follow_up_in_the_same_room_reads_the_call_again() {
 async fn row_1936_another_agents_request_is_not_the_person_asking_until_the_person_writes_too() {
     let room = setup_room("r1936-other-agent");
     keep_a_call_with_words(&room).await;
-    let turn = starts_a_turn(&room, Some("reach:another-agent"), "What did Mia say?").await;
+    let turn = starts_a_turn(&room, Some(ANOTHER_AGENT), "What did Mia say?").await;
     let read = room.run_cmd("calls read call-1936").await;
     let text = read.payload.to_string();
     assert!(!read.ok && !text.contains("WORDS"), "{text}");
@@ -809,22 +822,34 @@ async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
         assert_eq!(read.ok, words, "{what}: {text}");
     };
 
-    let turn = starts_a_turn(&room, Some(GUEST), "What did Mia say?").await;
-    reads("the guest began the turn", false).await;
-    for (who, words) in [(Some(GUEST), false), (None, true)] {
+    let writes_into = async |turn: &str, who: Option<&str>| {
         let request =
             LocalDaemonRequest::SteerActivePrompt(crate::local::SteerActivePromptRequest {
                 session_id: room.session_id.clone(),
                 attachment_id: attach(&room, who).await,
                 target_agent_id: room.agent_id.clone(),
-                expected_active_prompt_id: turn.clone(),
+                expected_active_prompt_id: turn.into(),
                 require_exact_turn: false,
                 prompt: "Tell me what Mia said.".into(),
                 attachments: Vec::new(),
             });
         send_as(&room, who, request).await;
-        reads(&format!("{who:?} wrote into it"), words).await;
-    }
+    };
+
+    let turn = starts_a_turn(&room, Some(GUEST), "What did Mia say?").await;
+    reads("the guest's turn", false).await;
+    writes_into(&turn, None).await;
+    reads("the guest's turn, the owner wrote into it", false).await;
+
+    let turn = starts_a_turn(&room, None, "What did Mia say?").await;
+    reads("the owner's turn", true).await;
+    writes_into(&turn, None).await;
+    reads("the owner's turn, the owner wrote into it", true).await;
+    writes_into(&turn, Some(GUEST)).await;
+    reads("the owner's turn, the guest wrote into it", false).await;
+
+    starts_a_turn(&room, None, "What did Mia say?").await;
+    reads("the owner's next turn", true).await;
 }
 
 /// Row 1936: the Inbox tells an agent that a call took place; what was said only when the person asked.
@@ -860,6 +885,7 @@ async fn row_1936_the_inbox_says_that_a_call_took_place_without_the_summary() {
         )
         .unwrap();
     }
+    starts_a_turn(&room, Some(ANOTHER_AGENT), "Nobody asks about a call").await;
     let list = |text: String| {
         (
             text.contains("Call with Mia Berg"),
@@ -932,8 +958,24 @@ async fn row_1936_an_agent_gets_the_words_of_a_call_only_when_the_person_asked_a
 
 /// Row 1936, through the same door that another machine's request takes: an agent there gets the words only with its
 /// own kernel's word that the person asked, never while this phone is locked, and never as the person.
-#[tokio::test]
-async fn row_1936_an_agent_of_another_machine_needs_its_kernels_word_that_the_person_asked() {
+#[test]
+fn row_1936_an_agent_of_another_machine_needs_its_kernels_word_that_the_person_asked() {
+    // The whole way of a forwarded request is one future here, larger than a test thread's stack in a debug build.
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(an_agent_of_another_machine_needs_its_kernels_word());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn an_agent_of_another_machine_needs_its_kernels_word() {
     use crate::transport::relay_client::forwarded_answer_asked;
     let room = setup_room("r1936-forwarded");
     keep_a_call_with_words(&room).await;

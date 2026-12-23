@@ -274,6 +274,9 @@ pub(crate) struct DurablePromptPrivateState {
     /// When the person wrote into this turn while it ran, once per message that is on its way or arrived.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     person_joined_at_ms: Vec<u64>,
+    /// When a guest of the Room wrote this message, changed it or wrote into its turn, in the same way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guest_wrote_at_ms: Vec<u64>,
     /// The goal this queued `/goal` prompt starts when its turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_goal: Option<PendingGoal>,
@@ -312,7 +315,26 @@ struct PromptPrivateMetadata {
     queued_text_edited: bool,
     not_the_persons: bool,
     person_joined_at_ms: Vec<u64>,
+    guest_wrote_at_ms: Vec<u64>,
     pending_goal: Option<PendingGoal>,
+}
+
+/// Who wrote in a turn, as far as the words of a call are concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptWriter {
+    /// The person whose kernel this is.
+    Person,
+    /// A guest of the Room, or an agent of theirs.
+    Guest,
+}
+
+impl PromptPrivateMetadata {
+    fn written_by(&mut self, writer: PromptWriter) -> &mut Vec<u64> {
+        match writer {
+            PromptWriter::Person => &mut self.person_joined_at_ms,
+            PromptWriter::Guest => &mut self.guest_wrote_at_ms,
+        }
+    }
 }
 
 /// A `/goal` the owner sent while the agent was busy: it starts when its turn starts, so the goal
@@ -397,6 +419,7 @@ impl DurablePromptPrivateState {
             queued_text_edited: metadata.queued_text_edited,
             not_the_persons: metadata.not_the_persons,
             person_joined_at_ms: metadata.person_joined_at_ms,
+            guest_wrote_at_ms: metadata.guest_wrote_at_ms,
             pending_goal: metadata.pending_goal,
         })
     }
@@ -630,6 +653,7 @@ impl PromptQueueItem {
                     && metadata.source_user_id.is_none()
                     && !metadata.not_the_persons
                     && metadata.person_joined_at_ms.is_empty()
+                    && metadata.guest_wrote_at_ms.is_empty()
                 {
                     self.private_metadata = None;
                 }
@@ -1336,6 +1360,7 @@ impl PromptQueueItem {
             && !private.question_wait_stopped
             && !private.not_the_persons
             && private.person_joined_at_ms.is_empty()
+            && private.guest_wrote_at_ms.is_empty()
             && private.pending_goal.is_none()
         {
             self.private_metadata = None;
@@ -1374,6 +1399,7 @@ impl PromptQueueItem {
             queued_text_edited: private.queued_text_edited,
             not_the_persons: private.not_the_persons,
             person_joined_at_ms: private.person_joined_at_ms.clone(),
+            guest_wrote_at_ms: private.guest_wrote_at_ms.clone(),
             pending_goal: private.pending_goal.clone(),
         }));
         self.restore_remote_steer_outcome_uncertainty(private.remote_steer_uncertainty.clone());
@@ -1398,8 +1424,8 @@ impl PromptQueueItem {
 
     /// The person wrote this message themselves. `PromptOrigin::Chariox` alone does not say so: a turn that another
     /// agent's message or an outside event began, a spawning agent's first prompt, a workflow's step and a prompt an
-    /// agent sent through a kernel request or a guest of the Room wrote carry it too, and so do the turns the kernel starts for a phone call or
-    /// an App (`KERNEL_PROMPT_CLIENT_PREFIX`).
+    /// agent sent through a kernel request or a guest of the Room wrote carry it too, and so do the turns the kernel
+    /// starts for a phone call or an App (`KERNEL_PROMPT_CLIENT_PREFIX`).
     pub(crate) fn is_the_persons_own(&self) -> bool {
         let private = self.private_metadata.as_deref();
         self.prompt_origin == PromptOrigin::Chariox
@@ -1415,7 +1441,11 @@ impl PromptQueueItem {
     }
 
     /// When the person last spoke in the turn this prompt began: with the prompt itself, or into the running turn.
+    /// Never in a turn that a guest wrote in too: the answer would be for the guest as well (decision 221).
     pub(crate) fn person_asked_at_ms(&self) -> Option<u64> {
+        if self.a_guest_wrote() {
+            return None;
+        }
         self.person_joined_at_ms()
             .max(self.is_the_persons_own().then_some(self.created_at_ms))
     }
@@ -1426,21 +1456,37 @@ impl PromptQueueItem {
             .not_the_persons = true;
     }
 
-    pub(crate) fn mark_person_joined(&mut self, at_ms: u64) {
+    /// Someone writes into the turn this prompt began, or a guest writes or changes the prompt itself.
+    pub(crate) fn mark_written_by(&mut self, writer: PromptWriter, at_ms: u64) {
         self.private_metadata
             .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
-            .person_joined_at_ms
+            .written_by(writer)
             .push(at_ms);
     }
 
-    /// That one message of the person did not arrive; the marks of their other messages stay.
-    pub(crate) fn take_back_person_joined(&mut self, at_ms: u64) {
+    /// That one message did not arrive; the marks of the other messages stay.
+    pub(crate) fn take_back_written_by(&mut self, writer: PromptWriter, at_ms: u64) {
         if let Some(metadata) = self.private_metadata.as_deref_mut() {
-            let joined = &mut metadata.person_joined_at_ms;
+            let joined = metadata.written_by(writer);
             if let Some(index) = joined.iter().position(|joined_at| *joined_at == at_ms) {
                 joined.remove(index);
             }
         }
+    }
+
+    /// Whose message this is: `None` for an agent's, an event's or the kernel's own.
+    pub(crate) fn writer(&self) -> Option<PromptWriter> {
+        if self.a_guest_wrote() {
+            Some(PromptWriter::Guest)
+        } else {
+            self.is_the_persons_own().then_some(PromptWriter::Person)
+        }
+    }
+
+    pub(crate) fn a_guest_wrote(&self) -> bool {
+        self.private_metadata
+            .as_deref()
+            .is_some_and(|metadata| !metadata.guest_wrote_at_ms.is_empty())
     }
 
     pub(crate) fn person_joined_at_ms(&self) -> Option<u64> {
@@ -1631,9 +1677,13 @@ mod tests {
             assert_eq!(other.person_asked_at_ms(), None, "{what}");
             // The person writes into that turn while it runs: from then on they asked. A restart keeps both facts.
             let mut joined = other.clone();
-            joined.mark_person_joined(77);
+            joined.mark_written_by(PromptWriter::Person, 77);
             assert_eq!(joined.person_asked_at_ms(), Some(77), "{what}");
-            for kept in [&other, &joined] {
+            // Decision 221: a guest wrote in it too, so it opens nothing, whoever else wrote.
+            let mut shared = joined.clone();
+            shared.mark_written_by(PromptWriter::Guest, 78);
+            assert_eq!(shared.person_asked_at_ms(), None, "{what}");
+            for kept in [&other, &joined, &shared] {
                 let Some(private) = DurablePromptPrivateState::from_prompt("room", kept) else {
                     continue;
                 };

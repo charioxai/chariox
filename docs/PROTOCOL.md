@@ -3216,7 +3216,8 @@ Rules:
   refused with `call_agent_unavailable`, and the person keeps the call.
   Local 1075: an agent gets the words of a call only when the person's own message started its turn or
   came into it. The person is the owner of the phone's kernel: a message that a guest of the Room wrote or
-  changed is not theirs. Otherwise
+  changed is not theirs, and a turn that a guest began or wrote in has no words, also when the owner wrote in
+  it. Otherwise
   `read` answers `call_text_not_asked` and `history` leaves the words out. While the phone is locked an agent's
   `read` and `history` answer `call_text_locked`. An agent outside Chariox gets no words at all: `read` answers
   `call_text_only_in_chariox`. The same agent's `person_inbox` says that a call took place, without
