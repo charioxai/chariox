@@ -1309,6 +1309,37 @@ test('MP-08/MP-10 navigate answers at commit without all-tab reconciles', () => 
   assert.equal(tab.document_id, 'doc-next'); assert.equal(tab.url, 'https://example.com/next');
 }));
 
+// The person types an address right after opening the Browser: the home page commits just before the address goes out.
+test('MP-08/MP-10 an address typed while the home page opens is not refused when that page commits', () => using(async ({ host, pages, connection, sent }) => {
+  const opened = await host.request({ op: 'open', url: 'about:blank' });
+  const target = host.tabs.get(opened.tab_id).target_id, send = connection.send, displayTarget = host.displayTarget;
+  connection.send = async (method, params, session) => {
+    const reply = await send(method, params, session);
+    if (method !== 'Page.navigate') return reply;
+    pages.set(target, { url: params.url, document_id: 'doc-typed' });
+    return { ...reply, loaderId: 'doc-typed' };
+  };
+  let commits = 0;
+  host.displayTarget = async function (...args) {
+    const tab = await displayTarget.apply(this, args);
+    if (commits < 2) pages.set(target, { url: 'https://home.example/', document_id: `doc-home-${++commits}` });
+    return tab;
+  };
+  const address = { op: 'navigate', tab_id: opened.tab_id, generation: opened.generation, url: 'https://example.com/typed' };
+  // Whoever names the page it read is refused once another page is there.
+  await assert.rejects(host.request({ ...address, document_id: host.tabs.get(opened.tab_id).document_id }), error => error.code === 'stale_document_reference');
+  assert.ok(!sent.some(call => call.method === 'Page.navigate'));
+  await host.request(address);
+  assert.equal(pages.get(target).url, address.url);
+}, { realCdp: true }));
+test('MP-08/MP-10 an address typed while the home page commits during the page read is sent', () => using(async ({ host, pages }) => {
+  const opened = await host.request({ op: 'open', url: 'about:blank' }), displayTarget = host.displayTarget;
+  let reads = 0;
+  host.displayTarget = async function (...args) { if (++reads === 1) throw Object.assign(new Error('retired'), { code: 'user_domain_stale_reference' }); return displayTarget.apply(this, args); };
+  await host.request({ op: 'navigate', tab_id: opened.tab_id, generation: opened.generation, url: 'https://example.com/typed' });
+  assert.equal(pages.get(host.tabs.get(opened.tab_id).target_id).url, 'https://example.com/typed');
+}));
+
 // MP-08/MP-10 (review #1009 @ec754ee48 P2): a redirect commits another address; the navigation reply,
 // the saved Tab and later tab-scoped reads report the committed URL, not the requested one.
 test('MP-08/MP-10 navigate reports the committed URL after a redirect', () => using(async ({ host, pages }) => {

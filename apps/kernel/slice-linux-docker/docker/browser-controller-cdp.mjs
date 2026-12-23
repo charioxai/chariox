@@ -1380,7 +1380,7 @@ export class BrowserCdpClient {
         documentId,
         url: rawRequest?.url,
         signal,
-        skipDocumentCheck: recoveringCrashed,
+        skipDocumentCheck: recoveringCrashed || rawRequest?.anyDocument === true,
         reportLoadError: rawRequest?.reportLoadError === true,
         getDocumentHttpStatus: (loaderId) => this.documentHttpStatusFor(targetId, loaderId),
       });

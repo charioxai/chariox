@@ -1745,6 +1745,13 @@ export class KernelBrowserHost {
     }
     return resolved;
   }
+  /** The Tab with the page it shows now: a page that commits during the read is read again, not refused. */
+  async openingTarget(command) {
+    for (let attempt = 0; ; attempt++) {
+      try { return await this.displayTarget(command); }
+      catch (error) { if (error?.code !== "user_domain_stale_reference" || attempt === 2 || !this.tabs.has(command.tab_id)) throw error; }
+    }
+  }
   displayTarget(command, native = false, wait = 0) { return resolveDisplayTarget(this, command, native, wait); }
 
   sampleLane(tab) {
@@ -2365,6 +2372,8 @@ export class KernelBrowserHost {
       && command.generation === this.generation
       && this.tabs.has(command.tab_id)
       && this.browser?.rendererRecovery?.crashed?.has(this.tabs.get(command.tab_id).target_id);
+    // A person's address names no page: one typed while the Tab's page is still opening goes ahead, whichever page is there by then.
+    const anyDocument = command.op === "navigate" && !agentRequest && typeof command.document_id !== "string";
     let tab = crashedTab
       ? (() => {
           const owned = this.ownedTab(command);
@@ -2372,7 +2381,7 @@ export class KernelBrowserHost {
           return liveDoc && liveDoc !== owned.document_id ? { ...owned, document_id: liveDoc } : owned;
         })()
       : command.op === 'input' && (typeof command.document_id === 'string' || historyKey) || ['navigate', 'resize', 'note_selection', 'pointer_cursor', 'save'].includes(command.op)
-      ? await slowMark(this.timing, 'input_wait display_target', this.displayTarget(command,nativeInputDocumentTarget(this,command,scope,nativeDisplay),INPUT_DOCUMENT_WAIT_MS))
+      ? await slowMark(this.timing, 'input_wait display_target', anyDocument ? this.openingTarget(command) : this.displayTarget(command,nativeInputDocumentTarget(this,command,scope,nativeDisplay),INPUT_DOCUMENT_WAIT_MS))
       // Show tab, native mute, and audio subscribe need only the owned Tab under its generation, never a read of every page's renderer.
       : ['show_tab', 'mute', 'audio_subscribe'].includes(command.op) ? this.ownedTab(command) : await this.target(command);
     assertNotCancelled(signal);
@@ -2549,7 +2558,7 @@ export class KernelBrowserHost {
       const requestedUrl = navigationUrl(command.url);
       // Reloading a held-back tab from the client toolbar sends navigate(about:blank); resume its saved URL instead.
       const targetUrl = requestedUrl === "about:blank" ? (this.quarantinedRestoreUrls.get(tab.tab_id) ?? requestedUrl) : requestedUrl;
-      const navigated = await this.browser.navigate({ ...binding, url: targetUrl, reportLoadError: Boolean(agentRequest) }, { signal });
+      const navigated = await this.browser.navigate({ ...binding, url: targetUrl, anyDocument, reportLoadError: Boolean(agentRequest) }, { signal });
       const loadError = agentRequest ? (navigated?.load_error ?? null) : null;
       const withLoadError = (observed) => (loadError ? { ...observed, load_failed: true, navigation_error: loadError } : observed);
       // MP-08/MP-10: answer at commit, like a browser's address bar; the page loads
