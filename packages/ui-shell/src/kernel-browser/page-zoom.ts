@@ -21,7 +21,7 @@ export function bindPageZoom(root: HTMLElement) {
   const owner = root.ownerDocument.defaultView!
   let scale = 1, x = 0, y = 0, frame = 0, glide = 0
   let pinch: { readonly heard: Window; readonly distance: number; readonly scale: number; readonly at: Point; readonly page: Point; readonly screen: Point } | null = null
-  let finger: { readonly id: number; readonly start: Point; readonly target: Element | null; readonly at: number; readonly second: boolean; last: Point; time: number; speed: Point; moved: boolean } | null = null
+  let finger: { readonly id: number; readonly start: Point; readonly target: Element | null; readonly at: number; readonly second: boolean; readonly pages: boolean; last: Point; time: number; speed: Point; moved: boolean } | null = null
   let tapped: { readonly at: number; readonly screen: Point } | null = null
   let press: { readonly id: number; readonly target: Element | null } | null = null, claimed = false
   const places = new Map<Window | HTMLElement, () => void>()
@@ -113,6 +113,8 @@ export function bindPageZoom(root: HTMLElement) {
       return at.x >= 0 && at.y >= 0 && at.x <= root.clientWidth && at.y <= root.clientHeight
     })
   }
+  /** A map, a slider or a drawing in the page takes the finger itself. */
+  const takesFinger = (element: Element) => element.matches("canvas,input[type=range],[draggable=true]") || styleOf(element).touchAction === "none"
   const start = (event: TouchEvent) => {
     if (!owner.matchMedia(phoneMediaQuery).matches) return
     stop()
@@ -123,8 +125,8 @@ export function bindPageZoom(root: HTMLElement) {
       startPinch(event)
       if (event.cancelable) event.preventDefault()
     } else if (event.touches.length === 1) {
-      const touch = event.touches[0]!, screen = screenOf(touch), now = event.timeStamp
-      finger = { id: touch.identifier, start: screen, last: screen, time: now, at: now, speed: { x: 0, y: 0 }, target: targetOf(event), moved: false, second: tapped !== null && now - tapped.at < TAP_MS && Math.hypot(screen.x - tapped.screen.x, screen.y - tapped.screen.y) < TAP_PX }
+      const touch = event.touches[0]!, screen = screenOf(touch), now = event.timeStamp, target = targetOf(event)
+      finger = { id: touch.identifier, start: screen, last: screen, time: now, at: now, speed: { x: 0, y: 0 }, target, pages: view !== owner && scale > 1 && lineage(target).some(takesFinger), moved: false, second: tapped !== null && now - tapped.at < TAP_MS && Math.hypot(screen.x - tapped.screen.x, screen.y - tapped.screen.y) < TAP_PX }
     } else finger = null
     listen(true)
   }
@@ -142,11 +144,13 @@ export function bindPageZoom(root: HTMLElement) {
     const touch = finger && Array.from(event.touches).find(entry => entry.identifier === finger!.id)
     if (!finger || !touch) return
     const screen = screenOf(touch), dx = screen.x - finger.last.x, dy = screen.y - finger.last.y, ms = Math.max(1, event.timeStamp - finger.time)
+    const ours = scale > 1 && event.cancelable && !finger.pages
+    // From the very first move on: after one that nobody refused the browser scrolls the page itself, which knows no sideways, and no later move can be refused.
+    if (ours) event.preventDefault()
     if (!finger.moved && Math.hypot(screen.x - finger.start.x, screen.y - finger.start.y) < SLOP) return
     finger.moved = true
-    // A map, a slider or a drawing takes the finger itself.
-    if (scale === 1 || !event.cancelable || event.view !== owner && finger.target && lineage(finger.target).some(element => element.matches("canvas,input[type=range],[draggable=true]") || styleOf(element).touchAction === "none")) { finger = null; return }
-    event.preventDefault(); event.stopPropagation(); claim()
+    if (!ours) { finger = null; return }
+    event.stopPropagation(); claim()
     finger.speed = { x: finger.speed.x * .6 + dx / ms * .4, y: finger.speed.y * .6 + dy / ms * .4 }; finger.last = screen; finger.time = event.timeStamp
     pan(dx, dy, finger.target)
   }

@@ -18,10 +18,10 @@ const documents = {
 // Points of the screen: the embedded frame covers y 160 to 410.
 const inFrame = { x: 120, y: 210 }, onPage = { x: 280, y: 600 }, onAddress = { x: 280, y: 20 }
 
-async function openPage(t, viewport = { width: 412, height: 800 }) {
+async function openPage(t, viewport = { width: 412, height: 800 }, args = []) {
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return null }
   assert.ok(executablePath)
-  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage", ...args] })
   t.after(() => browser.close())
   const page = await (await browser.newContext({ viewport, isMobile: true, hasTouch: true })).newPage()
   await page.route("**/*", route => route.fulfill({ contentType: "text/html", body: `<!doctype html><meta name="viewport" content="width=device-width"><style>body { margin: 0 }</style>${documents[new URL(route.request().url()).pathname] ?? ""}` }))
@@ -85,6 +85,23 @@ test("row 1565: a second finger on the address bar makes no zoom, and one finger
   const { scale, screen, scrolled } = await phone.state()
   assert.ok(scrolled > 80, `scrolled ${scrolled}`)
   assert.deepEqual([scale, screen], [1, 1])
+})
+
+// A browser that calls a finger moving after fewer px than the desktop's 15 reports moves the zoom still waits with.
+test("row 1931: a slow finger moves a zoomed page sideways, and a trembling one still presses", { timeout: 60_000 }, async t => {
+  const page = await openPage(t, undefined, ["--touch-slop-distance=2"])
+  if (!page) return
+  await page.spread(inFrame, onPage)
+  const across = async () => (await page.button()).x
+  const before = await across()
+  await page.touch("touchStart", onPage)
+  for (let step = 1; step <= 20; step++) await page.touch("touchMove", { x: onPage.x - step * 4, y: onPage.y })
+  await page.touch("touchEnd")
+  const moved = before - await across()
+  assert.ok(moved > 40, `the page moved ${moved} px`)
+  const { presses } = await page.state(), at = await page.button()
+  await page.touch("touchStart", at); await page.touch("touchMove", { x: at.x + 3, y: at.y }); await page.touch("touchEnd")
+  assert.equal((await page.state()).presses, presses + 1)
 })
 
 test("row 1565: a desktop with a touch screen never zooms here", { timeout: 60_000 }, async t => {

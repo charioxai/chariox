@@ -69,6 +69,24 @@ test("tracker#401: one finger moves a zoomed page to its edges and never past th
   assert.deepEqual(state(), { x: 0, y: 0, scale: 2 })
 })
 
+test("row 1931: a zoomed page refuses the finger's very first small move, or the browser takes the gesture and it goes up and down only", async t => {
+  const { button, touch, pinch, state, painted } = phone(t)
+  touch("touchstart", [[200, 400]])
+  assert.equal(touch("touchmove", [[203, 400]]).defaultPrevented, false, "unzoomed the finger is the page's")
+  touch("touchend", [])
+  await pinch(50, 100)
+  touch("touchstart", [[200, 400]])
+  assert.equal(touch("touchmove", [[203, 400]]).defaultPrevented, true)
+  await painted()
+  assert.deepEqual(state(), { x: -200, y: -300, scale: 2 }, "a finger that only trembles moves nothing")
+  touch("touchmove", [[230, 400]]); await painted()
+  assert.deepEqual(state(), { x: -170, y: -300, scale: 2 })
+  touch("touchend", [])
+  button.setAttribute("draggable", "true")
+  touch("touchstart", [[200, 400]], button)
+  assert.equal(touch("touchmove", [[203, 400]], button).defaultPrevented, false, "a slider keeps its finger from the first move on")
+})
+
 test("tracker#401: a double tap zooms to the text column and back, and stays two presses on a button", async t => {
   const { tap, pinch, state, painted, button, wait } = phone(t)
   tap([100, 400]); assert.equal(tap([102, 400]).defaultPrevented, true); await painted()
