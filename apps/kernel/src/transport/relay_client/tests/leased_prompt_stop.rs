@@ -830,7 +830,15 @@ impl StopWorld {
             matches!(again, Err(crate::error::DaemonError::NoActivePrompt { .. })),
             "{again:?}"
         );
-        assert_eq!(self.active().await.as_deref(), Some(waiting));
+        // The stopped turn is taken out first, and the next one becomes active right after it.
+        let start = Instant::now();
+        while self.active().await.as_deref() != Some(waiting) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the waiting message is not the agent's turn"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
         assert_ne!(
             self.active_status().await,
             Some(crate::session::PromptStatus::Cancelling)
