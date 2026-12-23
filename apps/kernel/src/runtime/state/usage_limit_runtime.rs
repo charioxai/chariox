@@ -523,7 +523,7 @@ impl KernelRuntimeState {
     }
 
     /// An urgent message reached an agent a usage limit stopped. When usage is back the agent goes
-    /// on at once, and the message can join its turn. Returns whether the agent has a turn now.
+    /// on at once, and the message can join its turn. Returns whether the message can go to it now.
     /// The resume submits a prompt, which delivers messages: the boxed type ends that cycle.
     pub(super) fn resume_for_urgent_message<'a>(
         &'a self,
@@ -552,6 +552,17 @@ impl KernelRuntimeState {
                 let has_turn = self.agent_has_turn(&agent);
                 if has_turn || !ended {
                     return Ok(has_turn);
+                }
+                // The turn a sent resume started can be over by now. The agent then no longer waits
+                // for usage, and the message starts its next turn like any other urgent one.
+                if self
+                    .owned
+                    .agent_store
+                    .get_agent(agent.id())?
+                    .usage_limit_wait()
+                    .is_none()
+                {
+                    return Ok(true);
                 }
             }
             Ok(false)

@@ -1544,6 +1544,38 @@ async fn usage_limit_stop_is_readable_and_messages_wait_for_recovery() {
     }
 }
 
+/// The child's stopped turn is due now, and the child runs on the one adapter these tests can start
+/// again: the name it was launched under belongs to no adapter, so its next turn would be refused.
+fn child_can_go_on(team: &Team, state: crate::agent::UsageLimitStopState) {
+    let agents = &team.runtime.owned.agent_store;
+    let stop = agents
+        .get_agent(&team.child)
+        .unwrap()
+        .usage_limit_stop()
+        .cloned()
+        .unwrap();
+    agents
+        .set_agent_runtime_profile_with_account_profile(
+            &team.child,
+            "dev-stub",
+            Some("sonnet".to_string()),
+            None,
+            None,
+            crate::provider::ProviderResumeState::default(),
+        )
+        .unwrap();
+    agents
+        .change_usage_limit_stop(&team.child, |_| {
+            Some(Some(crate::agent::UsageLimitStop {
+                provider: "dev-stub".into(),
+                account_profile: "default".into(),
+                state,
+                ..stop
+            }))
+        })
+        .unwrap();
+}
+
 /// The account has usage again, but another agent went on a moment ago and the queue holds this
 /// one back: an urgent message starts it at once, whether it comes now, already waits, or comes
 /// while the scheduler holds the resume. The sender is never told it was not delivered.
@@ -1595,15 +1627,10 @@ async fn an_urgent_message_starts_a_stopped_agent_at_once_when_usage_is_back() {
         }
 
         let now = crate::session::unix_epoch_ms();
-        runtime
-            .owned
-            .agent_store
-            .change_usage_limit_stop(&team.child, |held| {
-                let mut stop = held.cloned()?;
-                stop.state = crate::agent::UsageLimitStopState::Armed { at_ms: now };
-                Some(Some(stop))
-            })
-            .unwrap();
+        child_can_go_on(
+            &team,
+            crate::agent::UsageLimitStopState::Armed { at_ms: now },
+        );
         *runtime.owned.usage_limit_resumes.lock().unwrap() = now;
         if waits_already {
             for send in runtime.tick_usage_limit_stops(now).await.unwrap() {
@@ -1642,4 +1669,72 @@ async fn an_urgent_message_starts_a_stopped_agent_at_once_when_usage_is_back() {
             Some(crate::agent::UsageLimitStopState::Resuming { sent: true, .. })
         ));
     }
+}
+
+/// A resume can start a turn that is over before the sender of an urgent message looks. The agent no
+/// longer waits for usage then: the message starts its next turn, and the sender is not told it waits.
+#[tokio::test]
+async fn an_urgent_message_goes_to_an_agent_whose_resumed_turn_already_ended() {
+    let team = team_with("usage-back-turn-ended", None, true).await;
+    let runtime = &team.runtime;
+    runtime
+        .fail_owned_provider_prompt(
+            &team.room,
+            &team.child_run,
+            "Claude StopFailure [rate_limit]: You've hit your weekly limit · resets 4pm (UTC)",
+            true,
+        )
+        .await
+        .unwrap();
+    let parent_run = runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&team.room, &team.parent)
+        .unwrap();
+    let room = runtime.owned.session_store.get_session(&team.room).unwrap();
+    let parent_prompt = runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&room, &team.parent)
+        .unwrap();
+    let child = runtime.owned.agent_store.get_agent(&team.child).unwrap();
+    // The scheduler is sending the resume when the message arrives.
+    runtime
+        .owned
+        .usage_limit_sends
+        .lock()
+        .unwrap()
+        .insert(team.child.clone());
+    let began = crate::session::unix_epoch_ms();
+    let send = runtime.dispatch_authenticated_runtime_tool_call(
+        parent_run.runtime_mcp_auth_token().unwrap(),
+        crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
+        serde_json::json!({"agent":"@child","origin_prompt_id":parent_prompt.id(),
+        "message":"Look at this first", "urgent":true}),
+    );
+    let scheduler = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let now = crate::session::unix_epoch_ms();
+        child_can_go_on(
+            &team,
+            crate::agent::UsageLimitStopState::Resuming {
+                since_ms: now,
+                sent: true,
+            },
+        );
+        runtime.end_resume_send(&child);
+    };
+    let (sent, ()) = tokio::join!(send, scheduler);
+    let sent = sent.unwrap();
+    assert!(sent.ok, "{:?}", sent.payload);
+    assert_ne!(sent.payload["status"], "undelivered", "{:?}", sent.payload);
+    assert_ne!(sent.payload["held"], true, "{:?}", sent.payload);
+    let child = runtime.owned.agent_store.get_agent(&team.child).unwrap();
+    assert!(
+        child
+            .last_prompt_sent_at_ms()
+            .is_some_and(|started_ms| started_ms >= began),
+        "{:?}",
+        sent.payload
+    );
 }
