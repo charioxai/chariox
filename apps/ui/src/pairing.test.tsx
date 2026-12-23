@@ -37,6 +37,16 @@ const noCarriers: readonly [] = []
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
 
+/** A window loads its code when it opens, which takes as long as this computer is busy: goes on as soon as `selector` matches. */
+async function appears(doc: Document, selector: string): Promise<HTMLElement> {
+  for (const end = Date.now() + 45_000; Date.now() < end;) {
+    const found = doc.querySelector<HTMLElement>(selector)
+    if (found) return found
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
+  }
+  return assert.fail(`nothing matches ${selector}`)
+}
+
 async function openPage(t: TestContext, kernel: KernelLink, { paired = false, desktopHost, local = false, indexedDB }: { readonly paired?: boolean; readonly desktopHost?: object; readonly local?: boolean; readonly indexedDB?: IDBFactory } = {}) {
   const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { pretendToBeVisual: true, url: "http://127.0.0.1:44123/terminal" })
   const page = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, MutationObserver: dom.window.MutationObserver, HTMLDialogElement: dom.window.HTMLDialogElement, IS_REACT_ACT_ENVIRONMENT: true, __charioxDesktopHost: desktopHost, indexedDB }
@@ -46,6 +56,7 @@ async function openPage(t: TestContext, kernel: KernelLink, { paired = false, de
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
   })
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {}
   dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true }
   dom.window.HTMLDialogElement.prototype.close = function () { this.open = false }
   // What the browser keeps is the only thing the page and the test share, as after a reload.
@@ -77,8 +88,7 @@ async function openPage(t: TestContext, kernel: KernelLink, { paired = false, de
   })
   const doc = dom.window.document
   const click = async (selector: string) => {
-    const target = doc.querySelector<HTMLElement>(selector)
-    assert.ok(target, `nothing matches ${selector}`)
+    const target = await appears(doc, selector)
     await act(async () => { target.click() })
   }
   const type = async (selector: string, value: string) => {
@@ -89,11 +99,12 @@ async function openPage(t: TestContext, kernel: KernelLink, { paired = false, de
   }
   const submit = () => act(async () => { doc.querySelector<HTMLFormElement>("form.settings-add-kernel")!.requestSubmit() })
   const addButton = () => doc.querySelector<HTMLButtonElement>("form.settings-add-kernel button[type='submit']")!
-  return { doc, opened, click, type, submit, addButton, kernels: () => stored().kernels(), openPairing: () => click("[data-action='add-this-machine']") }
+  return { doc, opened, appears: (selector: string) => appears(doc, selector), click, type, submit, addButton, kernels: () => stored().kernels(), openPairing: () => click("[data-action='add-this-machine']") }
 }
 
 test("WT-03: the first page offers one Add this machine entry, which opens pairing", async t => {
   const page = await openPage(t, answeringKernel(async () => sessions))
+  await page.appears("[data-action='add-this-machine']")
   assert.deepEqual([...page.doc.querySelectorAll(".window-title")].map(title => title.textContent), ["Settings"])
   assert.equal(page.doc.querySelector("[data-settings-section='machines']")?.getAttribute("aria-current"), "true")
   assert.deepEqual([...page.doc.querySelectorAll("[data-action='add-this-machine']")].map(entry => entry.textContent), ["Add this machine"])
@@ -112,7 +123,7 @@ test("WT-03: a machine added in Settings is paired, kept, and then listed as the
   await page.openPairing()
   await page.type("#pairing-link", pairingLink)
   await page.submit()
-  await settle()
+  await page.appears("[data-settings-kernel='kernel-1']:not([data-pairing])")
   assert.equal(page.kernels()[0]?.admission.state, "paired")
   const row = page.doc.querySelector("[data-settings-kernel='kernel-1']")
   assert.match(row?.textContent ?? "", /kernel-1/)
@@ -125,7 +136,7 @@ test("WT-03: a refused pairing link shows no reason beside the machine, is logge
   await page.openPairing()
   await page.type("#pairing-link", pairingLink)
   await page.submit()
-  await settle()
+  await page.appears("[data-settings-kernel='kernel-1'][data-pairing='refused']")
   const row = page.doc.querySelector("[data-settings-kernel='kernel-1']")
   assert.equal(row?.getAttribute("data-pairing"), "refused")
   assert.doesNotMatch(row?.textContent ?? "", /pairing link already used/)
@@ -173,7 +184,8 @@ for (const owner of [true, false]) test(`row 1508: a paired machine's Room ${own
   await act(async () => { kernel.setStatus({ state: "ready", protocol: 572 }) })
   await settle()
   await page.click("[data-desktop-tile-key='room:kernel-1:room-1'] .desktop-tile-open")
-  await settle()
+  // Whose Room it is comes with the Room's own answer, as its turns do; before it, no menu offers the Terminal to anyone.
+  await page.appears("[data-room-pane='agent-1'] [data-turn-id]")
   await page.click("[data-action='open-room-view']")
   const items = [...page.doc.querySelectorAll(".room-view-open-menu [role='menuitem']")].map(item => item.textContent)
   assert.ok(items.length > 0, "the Open menu is drawn")
@@ -186,7 +198,7 @@ test("row 1372: the Browser App shows the paired machine's own browser, not a pl
   await act(async () => { kernel.setStatus({ state: "ready", protocol: 572 }) })
   await settle()
   await page.click("[data-dock-item='browser']")
-  await settle()
+  await page.appears("[data-browser-window]")
   const browser = page.doc.querySelector("[data-browser-window]")
   assert.ok(browser, "the Browser window is open")
   assert.equal(browser.getAttribute("data-browser-kernel"), "kernel-1")
@@ -203,7 +215,7 @@ test("the desktop app's own machine opens the shell at once, with its browser, a
   assert.equal(kernel.requests.some(request => typeof request === "object" && "JoinTerminalPairingLink" in request), false)
   assert.equal(page.kernels()[0]?.admission.state, "paired")
   await page.click("[data-dock-item='browser']")
-  await settle()
+  await page.appears("[data-browser-window]")
   assert.equal(page.doc.querySelector("[data-browser-window]")?.getAttribute("data-browser-kernel"), "kernel-1")
 })
 
