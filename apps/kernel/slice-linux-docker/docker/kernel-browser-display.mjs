@@ -255,6 +255,10 @@ export { losslessRegion } from './kernel-browser-pixels.mjs';
 export const exactPatchLimit=bitrate=>Math.floor(Math.min(192_000,Math.max(24_000,bitrate/8*.5*.75-4096)));
 
 const LEASE_GAP_MS = 110, LEASE_STREAK = 12;
+// Row 1448: upkeep of a parked Tab display's copy at the viewer (requestStandby).
+const STANDBY_DELAY_MS = 150, STANDBY_INTERVAL_MS = 1000, STANDBY_LIMIT_MS = 1000, STANDBY_CATCH_UP = 5, STANDBY_CHANGED = 2;
+// A picture this small only confirms what the viewer has.
+const STANDBY_CURRENT_BYTES = 3000;
 export class DisplayStream {
   // L3 stage 2b: a lease takes Node off the frame path, but its end costs a key frame
   // (adoptLease invalidates the codec chain). It is offered only to sustained motion
@@ -569,20 +573,66 @@ export class DisplayStream {
   // painting the DOM mirror (a Tab's next commit clears it) and the kernel pump while nobody watches (`watch`).
   get parked() { return Boolean(this.viewParked || this.watchParked); }
   park(parked, watch = false) {
-    const was = this.parked;
+    const was = this.parked, standby = this.standbyOpen === true;
     this[watch ? 'watchParked' : 'viewParked'] = Boolean(parked);
+    if (watch && parked) this.endStandby(); // nobody watches: nothing is kept current
     if (this.parked === was) return;
+    this.standbyOpen = false; this.standbyDueAt = undefined;
     // Keep the continuous H.264 reference chain across viewer park/unpark on an unprotected Tab display
     // when no encoded frame is discarded (same DPB as the live viewer VideoDecoder).
-    if (this.tabDisplay && !watch && this.dependencies && this.previous && this.compositorMasks === '[]' && this.producer && !this.producer.holdsVideo) {
-      this.producer.dropPending(); this.refiner?.invalidate();
+    if (this.keepsChain && !watch && (!this.producer.holdsVideo || standby)) {
+      // A running standby source may already hold what the page changed to: offer it instead of dropping it.
+      if (standby) { this.producer.lastSerial = -1; this.producer.offer(this.producer.source.sample()); }
+      else this.producer.dropPending();
+      this.refiner?.invalidate();
       this.exact = false; this.compositorSerial = null; this.compositorCommittedSerial = null;
     } else this.invalidate(true,'park');
     this.regionSource?.park?.(this.parked);
+    if (this.parked && !watch && this.keepsChain) this.requestStandby(STANDBY_CATCH_UP, STANDBY_DELAY_MS);
     if (!this.parked) {
       if (this.tabDisplay) this.keyAt = performance.now();
       for (const wake of this.unparkWaiters ?? []) wake(); this.unparkWaiters = null;
     }
+  }
+  get keepsChain() {
+    return Boolean(this.tabDisplay && this.dependencies && this.previous && this.compositorMasks === '[]' && this.producer);
+  }
+  // Row 1448: the viewer keeps decoding its parked Tab display unseen. Without upkeep that copy is seconds old, or only
+  // the coarse key a new stream starts with, and the switch to video has to carry the difference (10-30 KB instead of
+  // one packet a picture). So while the line has nothing to do with this page, a few pictures bring it up to date:
+  // after parking, and after the page changed, at most once a second.
+  requestStandby(pictures = STANDBY_CHANGED, delay = STANDBY_DELAY_MS) {
+    if (!this.viewParked || this.watchParked || this.standbyOpen) return;
+    const now = this.now();
+    this.standbyLeft = Math.max(this.standbyDueAt === undefined ? 0 : this.standbyLeft, pictures);
+    this.standbyDueAt ??= Math.max(now + delay, (this.standbyEndedAt ?? -Infinity) + STANDBY_INTERVAL_MS);
+  }
+  standbyDue(command) {
+    if (!this.standbyOpen && (this.standbyDueAt === undefined || this.now() < this.standbyDueAt)) return false;
+    if (this.keepsChain && this.viewParked && !this.watchParked && (this.standbyOpen ? this.now() < this.standbyUntil : !command.push?.congested)) return true;
+    this.endStandby();
+    return false;
+  }
+  openStandby() {
+    if (this.standbyOpen) return;
+    this.standbyOpen = true; this.standbyDueAt = undefined; this.standbyUntil = this.now() + STANDBY_LIMIT_MS;
+    this.regionSource?.park?.(false);
+  }
+  // One picture at a time, so the end of the upkeep never holds an encoded picture (retiring one costs a key).
+  standbyHolds(producer) { return this.standbyOpen === true && (this.standbyLeft <= 0 || Boolean(producer?.holdsVideo)); }
+  standbySent(bytes) {
+    if (!this.standbyOpen) return;
+    this.standbyLeft = bytes <= STANDBY_CURRENT_BYTES ? 0 : this.standbyLeft - 1;
+    if (this.standbyLeft <= 0) this.endStandby();
+    else if (!this.producer.pending && !this.producer.holdsVideo) { this.producer.lastSerial = -1; this.producer.offer(this.producer.source.sample()); }
+  }
+  endStandby() {
+    this.standbyDueAt = undefined;
+    if (!this.standbyOpen) return;
+    this.standbyOpen = false; this.standbyEndedAt = this.now();
+    if (this.producer?.holdsVideo) this.invalidate(false, 'standby'); else this.producer?.dropPending();
+    this.refiner?.invalidate();
+    if (this.parked) this.regionSource?.park?.(true);
   }
   waitUnparked(ms, signal) {
     if (!this.parked || signal?.aborted) return Promise.resolve();

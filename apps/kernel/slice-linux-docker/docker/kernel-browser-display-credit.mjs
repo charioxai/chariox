@@ -150,7 +150,7 @@ async function displayCreditOnce(host, stream, command, signal) {
   if(compositor&&sample&&stream.codec!=='png'){
     // Serials are source-local. Retiring a source also retires its exact
     // base, even when a newly navigated document starts at the same serial.
-    if(stream.producer?.source!==compositor){stream.invalidate(true,'source');stream.document_id=null;await stream.producer?.close();stream.producer=new MotionEncoder(compositor,stream.encoder,{bitrate:stream.bitrate,areaRate:stream.whole_page===true,codec:stream.codec,independent:!stream.dependencies,stripes:stream.stripes,latest:['browser_chrome','browser_auxiliary'].includes(stream.regionTarget?.kind),shouldEncode:(sample,producer)=>{const encode=!nativePatchable(stream,sample,producer)&&!stream.shiftCandidate(sample)&&!(stream.exact&&identicalToDelivered(stream,sample));if(encode&&stream.exact)host.timing('shift_skipped_exact',timestamp());return encode;},minIntervalMs:()=>host.cpuGovernor?.minIntervalMs(stream.subscription_id)??0,onEncode:ms=>host.cpuGovernor?.noteEncode(ms),valid:()=>!compositor.closed&&compositor.allowed(compositor.policy),timing:host.timing});}
+    if(stream.producer?.source!==compositor){stream.invalidate(true,'source');stream.document_id=null;await stream.producer?.close();stream.producer=new MotionEncoder(compositor,stream.encoder,{bitrate:stream.bitrate,areaRate:stream.whole_page===true,codec:stream.codec,independent:!stream.dependencies,stripes:stream.stripes,latest:['browser_chrome','browser_auxiliary'].includes(stream.regionTarget?.kind),shouldEncode:(sample,producer)=>{if(stream.standbyHolds(producer))return false;const encode=!nativePatchable(stream,sample,producer)&&!stream.shiftCandidate(sample)&&!(stream.exact&&identicalToDelivered(stream,sample));if(encode&&stream.exact)host.timing('shift_skipped_exact',timestamp());return encode;},minIntervalMs:()=>host.cpuGovernor?.minIntervalMs(stream.subscription_id)??0,onEncode:ms=>host.cpuGovernor?.noteEncode(ms),valid:()=>!compositor.closed&&compositor.allowed(compositor.policy),timing:host.timing});}
     // Admit recovery before selecting a native patch or taking an encoded
     // packet. A lost canvas base also reoffers any skipped patchable source.
     // Once retired, empty credits must let the pending recovery key finish.
@@ -170,7 +170,7 @@ async function displayCreditOnce(host, stream, command, signal) {
     // Row 341 (A): for a viewer above the page's density a page-density exact canvas is not final; the still at the
     // viewer's density follows it once the page is quiet.
     const nativeExact=binding.native&&stream.exact&&!viewerPending&&(sample.serial===stream.compositorSerial||stream.canPatchNative(sample));
-    const exact=nativeExact?null:stream.refiner.request(binding,Math.max(compositor.changedAt,host.inputChangedAt.get(tab.tab_id)??-Infinity),()=>host.protection===policy&&(viewerPending?(quiet?viewerPixels(compositor.sample()):`serial:${compositor.sample()?.serial}`)===pixels:compositor.sample()?.serial===sample.serial)&&(host.inputEpochs.get(tab.tab_id)??0)===epoch);
+    const exact=nativeExact||stream.standbyOpen?null:stream.refiner.request(binding,Math.max(compositor.changedAt,host.inputChangedAt.get(tab.tab_id)??-Infinity),()=>host.protection===policy&&(viewerPending?(quiet?viewerPixels(compositor.sample()):`serial:${compositor.sample()?.serial}`)===pixels:compositor.sample()?.serial===sample.serial)&&(host.inputEpochs.get(tab.tab_id)??0)===epoch);
     stream.creditEpoch=epoch;
     stream.producer.feedback(command.push?(command.push.congested?8:0):Math.max(0,stream.sequence-command.after_sequence));
     // MP-08/MP-10: an identical readback (protection refresh) of the
@@ -321,7 +321,9 @@ export async function displayPushCredit(host, stream, command, signal, { budgetM
   const deadline = now() + budgetMs;
   // P1: a parked Tab display holds the pump's credit until the Tab's next commit unparks it (or the budget ends).
   // A retired binding still ends the pump at once, so the viewer learns it before its next navigation.
-  if (stream.parked) {
+  const standby = stream.parked && stream.standbyDue(command);
+  if (standby) stream.openStandby();
+  else if (stream.parked) {
     await stream.waitUnparked(budgetMs, signal);
     if (signal?.aborted) return { generation: host.generation, frame_sent: false, display_frame: null };
     const region = stream.regionLease;
@@ -333,6 +335,7 @@ export async function displayPushCredit(host, stream, command, signal, { budgetM
     const reply = await displayCredit(host, stream, command, signal);
     if (reply.frame_sent) {
       stream.pushedAt = now();
+      if (standby && stream.standbyOpen) { stream.standbySent(egressBytes(reply.display_frame, stream.relay_binary)); return reply; }
       // L3: the private grant travels beside the frame; the kernel strips it.
       const lease = reply.display_frame?.[directLease]?.();
       if (lease) { reply.direct_lease = lease; host.timing.event?.('native_lease_granted', { generation: lease.generation }); }

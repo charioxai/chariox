@@ -1,0 +1,83 @@
+// Row 1448: the viewer's copy of a parked Tab display is kept current, so a switch to video needs only small pictures.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {DisplayStream} from './kernel-browser-display.mjs';
+import {MotionEncoder} from './kernel-browser-motion.mjs';
+import {displayPushCredit} from './kernel-browser-display-credit.mjs';
+
+// A stream with a real picture producer; `clock` is moved by hand and `sizes` are the encoded sizes in order.
+function rig({ sizes = [], masks = '[]' } = {}) {
+  let clock = 1000, serial = 0, sample = null, encodes = 0; const listeners = new Set(), log = [], keys = [];
+  const source = {
+    closed: false, valid: () => true, rejected() {}, sample: () => sample, subscribe(f) { listeners.add(f); return () => listeners.delete(f); },
+    park(parked) { log.push(parked ? 'pause' : 'run'); this.running = !parked; if (parked) sample = null; else this.capture(); },
+    capture() { if (!this.running) return; sample = { serial: ++serial, document_id: 'd', raw: { width: 8, height: 8, nativeEncode: true, damage: [0, 0, 8, 8] } }; for (const f of listeners) f(sample); },
+  };
+  const encoder = { liveRateControl: true, discard() {}, async encode(raw, bitrate, key) { keys.push(Boolean(key)); return { data_base64: 'x'.repeat(sizes[encodes++] ?? 100), key }; } };
+  const stream = Object.assign(Object.create(DisplayStream.prototype), {
+    now: () => clock, tab_id: 't', tabDisplay: true, dependencies: true, previous: { width: 8, height: 8 }, compositorMasks: masks, leases: false, sequence: 1,
+    encoder, refiner: { invalidate() {}, active: null }, regionSource: source,
+  });
+  source.running = true;
+  stream.producer = new MotionEncoder(source, encoder, { bitrate: 1e6, shouldEncode: (_, producer) => !stream.standbyHolds(producer) });
+  stream.producer.key = false; stream.producer.rowMode = false;
+  const invalidated = []; const invalidate = DisplayStream.prototype.invalidate;
+  stream.invalidate = function (...args) { invalidated.push(args[1]); return invalidate.apply(this, args); };
+  // One credit of the kernel's pump, with the frame path reduced to "take the next encoded picture".
+  const credit = async (push = {}) => {
+    if (!stream.standbyDue({ push })) return null;
+    stream.openStandby(); await new Promise(resolve => setImmediate(resolve));
+    const frame = stream.producer.take(); if (!frame) return 'waiting';
+    stream.standbySent(frame.encoded.data_base64.length); return frame.encoded.data_base64.length;
+  };
+  return { stream, source, log, keys, invalidated, credit, after: ms => { clock += ms; } };
+}
+
+test('row 1448 a parked display catches up in the background and pauses its source again', async () => {
+  const r = rig({ sizes: [14000, 14000, 5000, 400] }); r.stream.park(true);
+  assert.equal(await r.credit(), null, 'the page itself has the line first'); assert.deepEqual(r.log, ['pause']);
+  r.after(150); const sent = []; for (let i = 0; i < 8; i++) { const size = await r.credit(); if (size > 0) sent.push(size); }
+  assert.deepEqual(sent, [14000, 14000, 5000, 400], 'it ends with the first picture that only confirms the copy');
+  assert.deepEqual(r.log, ['pause', 'run', 'pause']); assert(r.keys.every(key => !key)); assert.deepEqual(r.invalidated, []);
+  r.after(60_000); assert.equal(await r.credit(), null, 'an unchanged page costs nothing more');
+});
+
+test('row 1448 a changing page is kept current at most once a second', async () => {
+  const r = rig({ sizes: Array(400).fill(9000) }); r.stream.park(true); r.after(150);
+  for (let i = 0; i < 10; i++) await r.credit();
+  let sent = 0; const runs = r.log.filter(x => x === 'run').length;
+  for (let t = 0; t < 5000; t += 50) { r.stream.requestStandby(); if (await r.credit() > 0) sent++; r.after(50); }
+  assert(sent >= 6 && sent <= 12, `${sent} pictures in five seconds`); assert(r.log.filter(x => x === 'run').length - runs <= 6);
+  assert.equal(r.log.at(-1), r.stream.standbyOpen ? 'run' : 'pause');
+});
+
+test('row 1448 a switch to video during the upkeep keeps the reference chain and shows the changed page', async () => {
+  const r = rig({ sizes: [14000, 14000, 14000, 700] }); r.stream.park(true); r.after(150); await r.credit();
+  r.source.capture(); await new Promise(resolve => setImmediate(resolve)); // the click's result, captured while a picture is still under way
+  r.stream.park(false); assert.equal(r.stream.parked, false); assert.deepEqual(r.invalidated, []);
+  const seen = []; for (let i = 0; i < 4; i++) { await new Promise(resolve => setImmediate(resolve)); const frame = r.stream.producer.take(); if (frame) seen.push(frame.serial); }
+  assert.equal(seen.at(-1), r.source.sample().serial); assert(r.keys.every(key => !key)); assert.deepEqual(r.log, ['pause', 'run', 'run']);
+});
+
+test('MP-11 row 1448 masked, unwatched and congested displays get no upkeep', async () => {
+  const masked = rig({ masks: '[[0,0,4,4]]' }); masked.stream.park(true); masked.after(5000); masked.stream.requestStandby(); masked.after(5000);
+  assert.equal(await masked.credit(), null); assert.deepEqual(masked.log, ['pause']);
+  const unwatched = rig({ sizes: [14000, 14000] }); unwatched.stream.park(true); unwatched.after(150); await unwatched.credit();
+  unwatched.stream.park(true, true); assert.equal(unwatched.log.at(-1), 'pause'); unwatched.stream.requestStandby(); unwatched.after(5000);
+  assert.equal(await unwatched.credit(), null); assert.equal(unwatched.log.at(-1), 'pause');
+  const congested = rig(); congested.stream.park(true); congested.after(150); assert.equal(await congested.credit({ congested: true }), null); assert.deepEqual(congested.log, ['pause']);
+});
+
+test('row 1448 upkeep whose pictures never come ends by itself', async () => {
+  const r = rig(); r.stream.encoder.encode = async () => { throw Object.assign(Error('busy'), { busy: true }); };
+  r.stream.park(true); r.after(150); assert.equal(await r.credit(), 'waiting'); r.after(1000);
+  assert.equal(await r.credit(), null); assert.deepEqual(r.log, ['pause', 'run', 'pause']);
+});
+
+test('row 1448 the push credit runs the upkeep and leaves the display parked', async () => {
+  const r = rig(); r.stream.park(true); r.after(150);
+  Object.assign(r.stream, { regionLease: { isAlive: () => true }, regionWindow: { isCurrent: () => true } });
+  const opened = []; const open = r.stream.openStandby; r.stream.openStandby = function () { opened.push(1); return open.call(this); };
+  await displayPushCredit({ generation: 1, timing() {}, tabs: new Map() }, r.stream, { generation: 1, after_sequence: 1, push: {} }, undefined, { budgetMs: 5 }).catch(() => {});
+  assert.deepEqual(opened, [1]); assert.equal(r.stream.parked, true);
+});
