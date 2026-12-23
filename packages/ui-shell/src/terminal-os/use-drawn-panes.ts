@@ -12,17 +12,25 @@ export function useDrawnPanes(agents: readonly string[], inView: ReadonlySet<str
   useLayoutEffect(() => { for (const id of inView) seen.current.add(id) }, [inView])
   const drawn = (id: string) => inView.has(id) || seen.current.has(id) || ahead.has(id)
   // The browser lays out nothing in a pane out of view until it comes into view. Its layout is done ahead too, before the next pane is
-  // drawn, so the first look at an agent is as quick as a later one.
+  // drawn, so the first look at an agent is as quick as a later one. A conversation is drawn over several frames, so this goes on until
+  // its height stays the same.
   const [laidOut, setLaidOut] = useState<ReadonlySet<string>>(() => new Set())
   const unlaid = ready ? agents.find(id => ahead.has(id) && !laidOut.has(id)) : undefined
   const next = ready && unlaid === undefined ? agents.find(id => !drawn(id)) : undefined
   useEffect(() => {
     const page = view.current?.ownerDocument.defaultView
     if (!page) return
-    if (unlaid !== undefined) return whenIdle(page, () => {
-      if (!inView.has(unlaid)) void [...view.current!.querySelectorAll<HTMLElement>("[data-strip-pane]")].find(pane => pane.dataset.stripPane === unlaid)?.querySelector(".agent-terminal")?.scrollHeight
-      setLaidOut(previous => new Set(previous).add(unlaid))
-    })
+    if (unlaid !== undefined) {
+      let height: number | undefined, stop = () => {}
+      const layOut = () => {
+        const pane = [...view.current!.querySelectorAll<HTMLElement>("[data-out-of-view]")].find(candidate => candidate.dataset.stripPane === unlaid)
+        const now = pane?.querySelector(".agent-terminal")?.scrollHeight
+        if (now === height) setLaidOut(previous => new Set(previous).add(unlaid))
+        else { height = now; stop = whenIdle(page, layOut) }
+      }
+      stop = whenIdle(page, layOut)
+      return () => stop()
+    }
     if (next !== undefined) return whenIdle(page, () => startTransition(() => setAhead(previous => new Set(previous).add(next))))
     return
   }, [next, unlaid, view])

@@ -15,7 +15,7 @@ const agents = ["agent-a", "agent-b", "agent-c"]
 
 /** A Room of three agents in a view as wide as a phone, which shows one of them, on a page whose idle moments the test gives. */
 async function openRoom(t: TestContext, phone = false) {
-  const idle: Array<() => void> = [], laidOut: string[] = []
+  const idle: Array<() => void> = [], laidOut: string[] = [], heights: number[] = []
   const define = (target: object, name: string, descriptor: PropertyDescriptor) => {
     const before = Object.getOwnPropertyDescriptor(target, name)
     Object.defineProperty(target, name, { configurable: true, ...descriptor })
@@ -26,7 +26,7 @@ async function openRoom(t: TestContext, phone = false) {
   define(window, "cancelIdleCallback", { value: (id: number) => { idle[id - 1] = () => {} } })
   define(window.HTMLElement.prototype, "offsetWidth", { get: () => 390 })
   define(window.HTMLElement.prototype, "clientHeight", { get: () => 700 })
-  define(window.HTMLElement.prototype, "scrollHeight", { get(this: HTMLElement) { laidOut.push(this.dataset.of!); return 700 } })
+  define(window.HTMLElement.prototype, "scrollHeight", { get(this: HTMLElement) { laidOut.push(this.dataset.of!); return heights.shift() ?? 700 } })
   let choose = (_id: string) => {}, read = () => {}
   function Room() {
     const [selected, select] = useState("agent-a"), [ready, setReady] = useState(false)
@@ -40,7 +40,7 @@ async function openRoom(t: TestContext, phone = false) {
   t.after(async () => { await act(async () => root.unmount()); host.remove() })
   await act(async () => root.render(<Room />))
   return {
-    laidOut,
+    laidOut, heights,
     pane: (id: string) => host.querySelector<HTMLElement>(`[data-strip-pane="${id}"]`)!,
     drawn: () => agents.filter(id => host.textContent!.includes(`talk of ${id}`)),
     choose: (id: string) => act(async () => choose(id)),
@@ -60,8 +60,26 @@ test("a Room opens with the agent in view and draws the others one at a time whi
   await room.idle()
   assert.deepEqual([room.drawn(), room.laidOut], [["agent-a", "agent-b"], ["agent-b"]], "a pane out of view is laid out ahead of the first look at it, before the next one is drawn")
   await room.idle()
+  assert.deepEqual([room.drawn(), room.laidOut], [["agent-a", "agent-b"], ["agent-b", "agent-b"]], "its height stayed the same, so all of it is laid out")
   await room.idle()
-  assert.deepEqual([room.drawn(), room.laidOut], [agents, ["agent-b", "agent-c"]])
+  assert.deepEqual(room.drawn(), agents)
+  await room.idle()
+  await room.idle()
+  assert.deepEqual(room.laidOut.slice(2), ["agent-c", "agent-c"])
+})
+
+test("a conversation still being drawn is laid out ahead until all of it is", async t => {
+  const room = await openRoom(t)
+  await room.read()
+  await room.idle()
+  room.heights.push(300, 900, 1400)
+  for (let moment = 0; moment < 3; moment++) await room.idle()
+  assert.deepEqual([room.drawn(), room.laidOut.length], [["agent-a", "agent-b"], 3])
+  room.heights.push(1400)
+  await room.idle()
+  assert.equal(room.laidOut.length, 4)
+  for (let moment = 0; moment < 3; moment++) await room.idle()
+  assert.deepEqual([room.drawn(), room.laidOut.slice(4)], [agents, ["agent-c", "agent-c"]])
 })
 
 test("an agent chosen before the page is idle is drawn at once, and stays drawn when another one is chosen", async t => {
