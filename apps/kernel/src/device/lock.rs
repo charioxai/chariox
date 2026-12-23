@@ -419,7 +419,6 @@ impl LockController {
                     return Err(DaemonError::MachineRequest {
                         code: "talk_while_locked_unavailable".into(),
                         message: "This version cannot tell your voice from others yet.".into(),
-                        retryable: false,
                     });
                 }
                 let to_save = {

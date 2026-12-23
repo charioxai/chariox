@@ -151,6 +151,8 @@ impl DeviceServices {
         None
     }
 
+    pub(crate) fn show_talk(&self, _talk: Option<crate::local::LockTalk>) {}
+
     /// Only the device-event task runs it, which runs off Linux only in tests.
     #[cfg(test)]
     pub(crate) async fn watch_lock_state(&self) {}
