@@ -219,11 +219,16 @@ impl KernelRuntimeState {
                 .await;
         }
 
-        let mut chunks = match self
-            .with_app_side_effect(|app| app.drain_provider_pty_output_for_runtime(provider_run_id))
+        let (mut chunks, being_stored) = match self
+            .with_app_side_effect(|app| {
+                let chunks = app.drain_provider_pty_output_for_runtime(provider_run_id)?;
+                let being_stored = (!chunks.is_empty())
+                    .then(|| owned.prompt_activity.store_output(provider_run_id));
+                Ok((chunks, being_stored))
+            })
             .await
         {
-            Ok(chunks) => chunks,
+            Ok(taken) => taken,
             Err(error) => {
                 if provider_run.state() == crate::provider::ProviderRunState::Starting
                     && matches!(error, DaemonError::PtyProcessNotFound { .. })
@@ -370,6 +375,7 @@ impl KernelRuntimeState {
                 .collect::<Vec<_>>();
             owned.append_history_and_fan_out(session_id, None, terminal_outputs)
         };
+        drop(being_stored);
         if let Some(message) = terminal_failure {
             let run = owned
                 .provider_store
