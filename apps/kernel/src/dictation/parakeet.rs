@@ -59,8 +59,15 @@ pub(super) struct Parakeet {
     runtime: PathBuf,
     cores: SpeechCores,
     worker: Mutex<Option<Worker>>,
+    loading: Mutex<Loading>,
+}
+
+#[derive(Default)]
+struct Loading {
     /// The program that loads now. It is not reaped before this is empty again.
-    loading: Mutex<Option<u32>>,
+    pid: Option<u32>,
+    /// How often loading was stopped. A load asked for before the last time does not begin any more.
+    stops: u64,
 }
 
 impl Parakeet {
@@ -69,17 +76,24 @@ impl Parakeet {
             runtime,
             cores: SpeechCores::default(),
             worker: Mutex::new(None),
-            loading: Mutex::new(None),
+            loading: Mutex::default(),
         }
     }
 
-    /// Returns once the model is loaded.
-    fn start(&self, model: &Path) -> Result<Worker, String> {
+    /// Returns once the model is loaded. `stops` is from when it was asked for.
+    fn start(&self, model: &Path, stops: u64) -> Result<Worker, String> {
         let _turn = self.cores.loading_turn();
-        let mut worker = Worker::spawn(&self.runtime, model, &self.cores)?;
-        *self.loading() = Some(worker.child.id());
+        let mut worker = {
+            let mut loading = self.loading();
+            if loading.stops != stops {
+                return Err("The phone is in use again.".into());
+            }
+            let worker = Worker::spawn(&self.runtime, model, &self.cores)?;
+            loading.pid = Some(worker.child.id());
+            worker
+        };
         let loaded = worker.line();
-        *self.loading() = None;
+        self.loading().pid = None;
         // Threads that came while it loaded.
         self.cores.hold(worker.child.id());
         match loaded {
@@ -88,7 +102,7 @@ impl Parakeet {
         }
     }
 
-    fn loading(&self) -> std::sync::MutexGuard<'_, Option<u32>> {
+    fn loading(&self) -> std::sync::MutexGuard<'_, Loading> {
         self.loading.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -181,9 +195,10 @@ impl SpeechEngine for Parakeet {
     }
 
     fn warm(&self, model: &Path) -> Result<(), String> {
+        let stops = self.loading().stops;
         let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            *slot = Some(self.start(model)?);
+            *slot = Some(self.start(model, stops)?);
         }
         Ok(())
     }
@@ -197,10 +212,11 @@ impl SpeechEngine for Parakeet {
         if let RecognitionLanguages::Only(codes) = languages {
             validate(codes)?;
         }
+        let stops = self.loading().stops;
         let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         let mut worker = match slot.take() {
             Some(worker) => worker,
-            None => self.start(model)?,
+            None => self.start(model, stops)?,
         };
         let spans = decode_spans_for_languages(samples, languages);
         let text = decode_spans(&mut worker, samples, &spans).map_err(|_| {
@@ -217,8 +233,9 @@ impl SpeechEngine for Parakeet {
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn stop_loading(&self) {
-        let loading = self.loading();
-        if let Some(pid) = *loading {
+        let mut loading = self.loading();
+        loading.stops += 1;
+        if let Some(pid) = loading.pid {
             // SAFETY: a plain call. The process is not reaped while `loading` is held, so the number is still its own.
             unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         }

@@ -1903,7 +1903,9 @@ async fn row_1409_the_recogniser_stays_only_for_who_talks_to_the_locked_phone() 
         assert_eq!(device.speech_rest(false, true), rest, "{state:?}");
     }
     device.note_battery_low(false);
-    if !crate::speech_rest::memory_is_short() {
+    // The computer that runs this test may be short of memory or hot itself.
+    let hot = super::hottest_celsius().is_some_and(|celsius| celsius > 65.0);
+    if !hot && !crate::speech_rest::memory_is_short() {
         assert_eq!(device.speech_rest(false, true), Rest::Kept);
         assert_eq!(device.speech_rest(false, false), Rest::Soon);
     }

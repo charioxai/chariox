@@ -20,6 +20,8 @@ const OWNER: &str = "owner-1";
 /// Tells voices apart by loudness: quiet speech is one person, loud speech another.
 #[derive(Default)]
 pub(crate) struct FakeModel {
+    /// How often it was made ready or used.
+    loaded: AtomicUsize,
     released: AtomicUsize,
 }
 
@@ -39,6 +41,11 @@ fn voice_of(loud: bool) -> Vec<f32> {
 }
 
 impl VoiceModel for FakeModel {
+    fn prepare(&self, model: &Path) {
+        assert!(model.is_file());
+        self.loaded.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn vector(
         &self,
         model: &Path,
@@ -46,6 +53,7 @@ impl VoiceModel for FakeModel {
         _microphone: bool,
     ) -> Result<Zeroizing<Vec<f32>>, String> {
         assert!(model.is_file());
+        self.loaded.fetch_add(1, Ordering::SeqCst);
         let peak = speech.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
         Ok(Zeroizing::new(voice_of(peak > 0.5)))
     }
@@ -371,6 +379,21 @@ async fn row_1409_the_locked_phone_knows_its_owner_by_one_sentence() {
     );
 }
 
+#[tokio::test]
+async fn row_1409_a_press_loads_the_voice_check_only_when_it_is_its_turn() {
+    let temp = TestTempDir::new("owner-voice-turn");
+    let (voice, model) = service(temp.path());
+    voice.record("owner", &speech(21, true)).unwrap();
+    let loaded = || model.loaded.load(Ordering::SeqCst);
+    let before = loaded();
+    let check = voice.check_for_microphone("owner").unwrap();
+    // A load of its own would begin on another thread.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(loaded(), before, "it takes the recogniser's turn");
+    check.prepare();
+    assert_eq!(loaded(), before + 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn row_1409_a_press_that_nobody_follows_with_words_keeps_no_model_in_memory() {
     let temp = TestTempDir::new("owner-voice-idle");
@@ -378,7 +401,9 @@ async fn row_1409_a_press_that_nobody_follows_with_words_keeps_no_model_in_memor
     voice.record("owner", &speech(21, true)).unwrap();
     let released = model.released.load(Ordering::SeqCst);
     let pressed = tokio::time::Instant::now();
-    drop(voice.check_for_microphone("owner").unwrap());
+    let check = voice.check_for_microphone("owner").unwrap();
+    check.prepare();
+    drop(check);
     // The model works on threads of its own, which the test's clock does not wait for.
     while model.released.load(Ordering::SeqCst) == released {
         assert!(

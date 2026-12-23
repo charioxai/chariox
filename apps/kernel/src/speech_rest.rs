@@ -32,6 +32,26 @@ pub(crate) enum Rest {
     InUse,
 }
 
+/// Loads what a question to the locked phone needs, one after the other in the order it is needed: the words, whose
+/// voice it is, and the voice that answers. Nothing more loads once the phone is in use again.
+#[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
+pub(crate) fn load_in_order(
+    locked: impl Fn() -> bool,
+    recogniser: impl FnOnce(),
+    voice_check: impl FnOnce(),
+    speaking_voice: impl FnOnce(),
+) {
+    if locked() {
+        recogniser();
+    }
+    if locked() {
+        voice_check();
+    }
+    if locked() {
+        speaking_voice();
+    }
+}
+
 /// What decides about models that nobody uses at the moment.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Machine {

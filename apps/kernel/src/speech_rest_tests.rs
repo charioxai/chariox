@@ -164,3 +164,22 @@ async fn row_1409_a_warm_phone_loads_the_recogniser_once_it_is_cooler() {
     assert_eq!(done(&[(10, true)], |_| Rest::InUse).await, []);
     assert_eq!(done(&[(10, true)], |_| Rest::Soon).await, []);
 }
+
+#[test]
+fn row_1409_a_question_loads_its_words_first_and_nothing_more_after_the_unlock() {
+    // The phone is unlocked while the load with this number runs.
+    let loads = |unlocked_during: usize| {
+        let done = Mutex::new(Vec::new());
+        let load = |name| done.lock().unwrap().push(name);
+        load_in_order(
+            || done.lock().unwrap().len() < unlocked_during,
+            || load("recogniser"),
+            || load("voice check"),
+            || load("speaking voice"),
+        );
+        done.into_inner().unwrap()
+    };
+    assert_eq!(loads(9), ["recogniser", "voice check", "speaking voice"]);
+    assert_eq!(loads(1), ["recogniser"]);
+    assert!(loads(0).is_empty());
+}

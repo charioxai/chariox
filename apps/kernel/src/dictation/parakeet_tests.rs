@@ -100,3 +100,27 @@ fn row_1409_a_load_ends_when_the_phone_is_used_again_and_the_next_one_works() {
     engine.stop_loading();
     assert!(engine.is_loaded());
 }
+
+#[test]
+fn row_1409_a_load_that_waits_for_its_turn_does_not_begin_once_the_phone_is_used() {
+    let runtime = runtime("0");
+    let (engine, _) = on_a_phone(&runtime);
+    let turn = engine.cores.loading_turn();
+    let waiting = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || engine.warm(Path::new("model")))
+    };
+    // It holds the place of the loaded model while it waits.
+    let started = Instant::now();
+    while engine.worker.try_lock().is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(20), "it never came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    engine.stop_loading();
+    drop(turn);
+    assert!(waiting.join().unwrap().is_err());
+    assert!(notes(&runtime).is_empty(), "no program was started");
+    // The next question loads it.
+    engine.warm(Path::new("model")).unwrap();
+    assert!(engine.is_loaded());
+}

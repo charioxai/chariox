@@ -342,25 +342,28 @@ impl KernelRuntimeState {
         named(listen(recorder, transcriber, voice, show).await)
     }
 
-    /// What is needed first loads first: a phone loads one model at a time.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn load_for_a_question(
         &self,
         check: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
     ) {
         let (dictation, voice) = (self.dictation_service(), Arc::clone(&self.owned.voice));
-        let owner = self.kernel_owner_user_id();
-        tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                if dictation.uses_parakeet() {
-                    dictation.warm_for_call();
-                }
-                if let Some(check) = check {
-                    check.prepare();
-                }
-            })
-            .await;
-            voice.prepare_to_speak(&owner);
+        let (device, owner) = (self.device_services_arc(), self.kernel_owner_user_id());
+        tokio::task::spawn_blocking(move || {
+            crate::speech_rest::load_in_order(
+                || device.is_locked(),
+                || {
+                    if dictation.uses_parakeet() {
+                        dictation.warm_for_call();
+                    }
+                },
+                || {
+                    if let Some(check) = check {
+                        check.prepare();
+                    }
+                },
+                || voice.prepare_to_speak(&owner),
+            );
         });
     }
 

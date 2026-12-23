@@ -314,8 +314,8 @@ impl OwnerVoice {
         })
     }
 
-    /// The check for what this machine's own microphone hears; `None` until the owner recorded their voice. It gets
-    /// the model ready meanwhile.
+    /// The check for what this machine's own microphone hears; `None` until the owner recorded their voice. It
+    /// loads nothing: the words come first (`load_in_order`).
     pub fn check_for_microphone(
         self: &Arc<Self>,
         owner: &str,
@@ -323,17 +323,6 @@ impl OwnerVoice {
         if !self.model_ready() || !self.has_print(owner) {
             return None;
         }
-        let voice = Arc::clone(self);
-        tokio::spawn(async move {
-            let warmed = Arc::clone(&voice);
-            // The answer to silence is of no use; the model is loaded now.
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = warmed.vector(&vec![0.0; SHORTEST], false);
-            })
-            .await;
-            // Perhaps nobody speaks, and nothing is compared.
-            voice.release_when_idle();
-        });
         Some(Arc::new(OwnerCheck {
             voice: Arc::clone(self),
             owner: owner.to_string(),
@@ -379,6 +368,7 @@ impl CallerVoiceCheck for OwnerCheck {
         if self.voice.has_print(&self.owner) {
             self.voice.uses.fetch_add(1, Ordering::SeqCst);
             self.voice.model.prepare(&self.voice.model_path());
+            // Perhaps nobody speaks, and nothing is compared.
             self.voice.release_when_idle();
         }
     }
