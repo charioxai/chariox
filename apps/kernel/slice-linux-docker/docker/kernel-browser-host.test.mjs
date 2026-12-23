@@ -7076,3 +7076,32 @@ test("Row 1764: an App's sound starts the browser, plays in its keepalive window
   assert.equal((await host.handle({ id: ++id, method: "host.sound", params: { action: "play", source } }, { signal: cancelled.signal })).ok, false);
   assert.equal(host.browser, browser, "a cancelled Play leaves the browser alone");
 }));
+
+test("Row 1764: over the machine's own line a sound request can be cancelled, a wait and a slow Play", () => using(async ({ host, connection }) => {
+  let started, stops = 0;
+  const starting = new Promise(resolve => { started = resolve; }), send = connection.send;
+  connection.send = async (method, params, session) => {
+    const [, call] = /^charioxSound\.(\w+)/.exec(method === "Runtime.evaluate" ? params.expression : "") ?? [];
+    if (call === "start") { started(); return new Promise(() => {}); }
+    if (call) { stops++; return { result: { value: { position_ms: 0, duration_ms: null } } }; }
+    return send(method, params, session);
+  };
+  const input = new PassThrough(), output = new PassThrough(), answers = new Map();
+  let text = "";
+  output.on("data", chunk => { text += chunk; for (let end; (end = text.indexOf("\n")) >= 0; text = text.slice(end + 1)) { const reply = JSON.parse(text.slice(0, end)); answers.get(reply.id)(reply); } });
+  const running = new BrowserControllerStdioServer({ input, output, scheduleRequest: scheduleHostRequest, handleRequest: (request, options) => host.handle(request, options) }).run();
+  const ask = (id, method, params) => { const reply = new Promise(resolve => answers.set(id, resolve)); input.write(`${JSON.stringify({ id, method, params })}\n`); return reply; };
+  const { signal } = host.sound;
+  const waiting = ask(1, "host.sound", { action: "wait", after: signal.count, wait_ms: 10_000 });
+  while (!signal.waiters.size) await new Promise(setImmediate);
+  assert.equal((await ask(2, "browser.cancel", { request_id: 1 })).result.accepted, true);
+  assert.equal((await waiting).result.state, "stopped", "a cancelled wait ends at once");
+  const playing = ask(3, "host.sound", { action: "play", source: { kind: "stream", url: "https://radio.example.test/slow" } });
+  await starting;
+  const browser = host.browser;
+  assert.equal((await ask(4, "browser.cancel", { request_id: 3 })).result.accepted, true);
+  assert.equal((await playing).error.code, "browser_action_cancelled");
+  assert.deepEqual([host.sound.status().state, stops, host.browser === browser], ["paused", 1, true]);
+  input.end();
+  await running;
+}));

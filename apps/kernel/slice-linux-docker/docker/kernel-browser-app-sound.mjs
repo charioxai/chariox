@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
-import { BrowserActionError } from "./browser-controller-actions.mjs";
+import { assertNotCancelled, BrowserActionError, raceNotCancelled } from "./browser-controller-actions.mjs";
 import { StateSignal } from "./kernel-browser-state-signal.mjs";
 
 // Never resolved: every request for it is answered here, from the open file.
@@ -24,11 +24,12 @@ const PAGE = `(async () => {
   frame.credentialless = true;
   frame.srcdoc = '<meta name="referrer" content="no-referrer">';
   await new Promise(resolve => { frame.onload = resolve; document.body.append(frame); });
-  let audio = null, id = null, settle = null;
+  // \`from\`: where the song is to start, until its element knows its length and stands there.
+  let audio = null, id = null, settle = null, from = null;
   const ms = seconds => Number.isFinite(seconds) ? Math.round(seconds * 1000) : null;
-  const now = () => ({ id, position_ms: audio ? ms(audio.currentTime) : 0, duration_ms: audio ? ms(audio.duration) : null });
+  const now = () => ({ id, position_ms: from ?? (audio ? ms(audio.currentTime) : 0), duration_ms: audio ? ms(audio.duration) : null });
   const drop = () => {
-    settle?.({ state: "replaced" }); settle = null;
+    settle?.({ state: "replaced" }); settle = null; from = null;
     if (!audio) return;
     const old = audio; audio = null;
     old.pause(); old.removeAttribute("src"); old.load();
@@ -41,24 +42,26 @@ const PAGE = `(async () => {
       const tell = (state, reason) => { if (audio === own) globalThis.${BINDING}(JSON.stringify({ state, ...(reason ? { reason } : {}), ...now() })); };
       return new Promise(resolve => {
         const end = result => { if (settle !== end) return; settle = null; clearTimeout(timer); resolve({ ...result, ...now() }); };
-        const timer = setTimeout(() => end({ state: "failed", reason: "no_answer" }), wait_ms);
+        const fail = reason => { if (settle === end) end({ state: "failed", reason }); else tell("failed", reason); if (audio === own) drop(); };
+        const timer = setTimeout(() => fail("no_answer"), wait_ms);
         settle = end;
         own.addEventListener("playing", () => { tell("playing"); end({ state: "playing" }); });
         own.addEventListener("pause", () => { if (!own.ended) tell("paused"); });
         own.addEventListener("waiting", () => { if (settle !== end) tell("waiting"); });
         own.addEventListener("ended", () => tell("ended"));
-        own.addEventListener("error", () => {
-          const reason = own.error?.code === 2 ? "connection_lost" : "cannot_play";
-          if (settle === end) end({ state: "failed", reason }); else tell("failed", reason);
-        });
-        if (position_ms > 0) own.addEventListener("loadedmetadata", () => { own.currentTime = position_ms / 1000; }, { once: true });
+        own.addEventListener("error", () => fail(own.error?.code === 2 ? "connection_lost" : "cannot_play"));
+        from = position_ms || null;
+        own.addEventListener("loadedmetadata", () => { if (audio === own && from !== null) { own.currentTime = from / 1000; from = null; } }, { once: true });
         own.src = url;
         own.play().catch(() => {});
       });
     },
     pause() { audio?.pause(); return now(); },
     resume() { audio?.play().catch(() => {}); return now(); },
-    seek(position_ms) { if (audio && Number.isFinite(audio.duration)) audio.currentTime = Math.min(position_ms / 1000, audio.duration); return now(); },
+    seek(position_ms) {
+      if (audio && Number.isFinite(audio.duration)) audio.currentTime = Math.min(position_ms / 1000, audio.duration); else from = position_ms;
+      return now();
+    },
     volume(value) { if (audio) audio.volume = value; return now(); },
     stop() { drop(); id = null; return now(); },
     now,
@@ -75,75 +78,110 @@ export function soundRange(header, size, chunk = CHUNK_BYTES) {
 }
 
 export class AppSoundPlayer {
-  /** `target`: `{ connection, targetId }` of the keepalive window as it is now. */
-  constructor({ target, startMs = SOUND_START_MS, openFile = path => open(path, constants.O_RDONLY | constants.O_NOFOLLOW) }) {
+  /** `target`: `{ connection, targetId }` of the keepalive window as it is now. `ready`: starts the browser. */
+  constructor({ target, ready = async () => {}, startMs = SOUND_START_MS, clock = () => performance.now(), openFile = path => open(path, constants.O_RDONLY | constants.O_NOFOLLOW) }) {
     this.target = target;
+    this.ready = ready;
     this.startMs = startMs;
+    this.clock = clock;
     this.openFile = openFile;
     this.signal = new StateSignal();
     this.page = null; // { connection, targetId, sessionId, unsubscribe }
-    this.sound = null; // { id, source, file, volume, state, reason, position_ms, duration_ms }
+    this.sound = null; // { id, source, file, page, volume, state, reason, position_ms, duration_ms, since }
+    this.attempt = null; // the newest start; `done` resolves when it plays, failed or was given up
+    this.turns = Promise.resolve();
   }
 
   /** A sound that runs or is about to keeps the browser alive. */
   get busy() { return ["starting", "playing", "waiting"].includes(this.sound?.state); }
 
   status() {
-    const { id = null, source, state = "stopped", reason = null, position_ms = 0, duration_ms = null, volume = null } = this.sound ?? {};
-    return { sound_id: id, kind: source?.kind ?? null, state, reason, position_ms, duration_ms, volume, signal: this.signal.count };
+    const sound = this.sound;
+    const { id = null, source, state = "stopped", reason = null, duration_ms = null, volume = null } = sound ?? {};
+    return { sound_id: id, kind: source?.kind ?? null, state, reason, position_ms: sound ? this.#position(sound) : 0, duration_ms, volume, signal: this.signal.count };
   }
 
-  async play({ source, position_ms = 0, volume = 1 }) {
+  // Commands come over a lane that does not order them. Each has its turn, so none overtakes another between two
+  // steps; a start keeps its turn only until the page was told, so Pause and Stop need not wait for a silent station.
+  #turn(work, signal) {
+    const turn = this.turns.then(() => { assertNotCancelled(signal); return work(); });
+    this.turns = turn.catch(() => {});
+    return turn;
+  }
+
+  async play({ source, position_ms = 0, volume = 1 }, signal) {
     checkSource(source); checkVolume(volume); checkPosition(position_ms);
-    const file = source.kind === "file" ? await this.#open(source) : null;
-    await this.#close(this.sound);
-    const sound = this.sound = { id: randomUUID(), source, file, volume, position_ms, duration_ms: null, reason: null, state: "starting" };
-    this.signal.notify();
-    return this.#start(sound);
+    const attempt = await this.#turn(async () => {
+      await this.ready(signal);
+      const file = source.kind === "file" ? await this.#open(source) : null;
+      await this.#close(this.sound);
+      this.sound = { id: randomUUID(), source, file, page: null, volume, position_ms, duration_ms: null, reason: null, state: "starting", since: null };
+      this.signal.notify();
+      return this.#start(this.sound);
+    }, signal);
+    return this.#started(attempt, signal);
   }
 
   /** A live station has nothing to hold: its stream ends here and starts again, live, on resume. */
-  async pause() {
+  pause() { return this.#turn(() => this.#pause()); }
+  async #pause() {
     const sound = this.#current();
-    if (!["starting", "playing", "waiting"].includes(sound.state)) return this.status();
-    this.#update(sound, { state: "paused", ...position(await this.#call(sound.source.kind === "stream" ? "stop()" : "pause()")) });
+    if (!this.busy) return this.status();
+    // A song that never ran is dropped, too: Chrome would not load it in this window later.
+    const hold = sound.source.kind === "file" && sound.state !== "starting";
+    const told = await this.#call(hold ? "pause()" : "stop()");
+    if (!hold) sound.page = null;
+    this.#update(sound, { state: "paused", ...(hold ? position(told) : {}) });
     return this.status();
   }
 
-  async resume() {
-    const sound = this.#current();
-    if (this.busy) return this.status();
-    // A song goes on where its element still stands; after a browser restart it starts again at its position.
-    if (sound.state === "paused" && sound.source.kind === "file" && sound.page && sound.page === this.page) {
-      this.#update(sound, { state: "playing", ...position(await this.#call("resume()")) });
-      return this.status();
-    }
-    const from = sound.state === "ended" ? 0 : sound.position_ms;
-    this.#update(sound, { state: "starting", reason: null });
-    return this.#start(sound, from);
+  async resume(_, signal) {
+    const attempt = await this.#turn(async () => {
+      const sound = this.#current();
+      if (this.busy) return null;
+      await this.ready(signal);
+      // A song goes on where its element still stands; after a browser restart it starts again at its position.
+      if (sound.state === "paused" && this.#stands(sound)) {
+        this.#update(sound, { state: "playing", ...position(await this.#call("resume()")) });
+        return null;
+      }
+      this.#update(sound, { state: "starting", reason: null, ...(sound.state === "ended" ? { position_ms: 0 } : {}) });
+      return this.#start(sound);
+    }, signal);
+    return this.#started(attempt, signal);
   }
 
   async seek({ position_ms }) {
     checkPosition(position_ms);
-    const sound = this.#current();
-    if (sound.source.kind !== "file") throw refused("a live station has no position");
-    this.#update(sound, position(await this.#call(`seek(${position_ms})`)));
-    return this.status();
+    return this.#turn(async () => {
+      const sound = this.#current();
+      if (sound.source.kind !== "file") throw refused("a live station has no position");
+      const told = await this.#tell(sound, `seek(${position_ms})`);
+      // With no element the place is kept for the next start.
+      if (!told) sound.page = null;
+      this.#update(sound, told ? position(told) : { position_ms: Math.min(position_ms, sound.duration_ms ?? position_ms), ...(sound.state === "ended" ? { state: "paused" } : {}) });
+      return this.status();
+    });
   }
 
   async volume({ volume }) {
     checkVolume(volume);
-    const sound = this.#current();
-    sound.volume = volume;
-    this.#update(sound, position(await this.#call(`volume(${volume})`)));
-    return this.status();
+    return this.#turn(async () => {
+      const sound = this.#current();
+      sound.volume = volume;
+      const told = await this.#tell(sound, `volume(${volume})`);
+      if (told) this.#update(sound, position(told));
+      return this.status();
+    });
   }
 
-  async stop() {
-    const sound = this.sound;
-    this.sound = null;
-    if (sound) { await this.#close(sound); this.signal.notify(); }
-    return this.status();
+  stop() {
+    return this.#turn(async () => {
+      const sound = this.sound;
+      this.sound = null;
+      if (sound) { await this.#close(sound); this.signal.notify(); }
+      return this.status();
+    });
   }
 
   /** The browser is going away, or its keepalive window is another one now. */
@@ -159,10 +197,26 @@ export class AppSoundPlayer {
     return this.sound;
   }
 
+  /** Its element is still in the window there is now, and can go on or jump. */
+  #stands(sound) { return Boolean(sound.page) && sound.page === this.page && !["ended", "failed"].includes(sound.state); }
+
+  /** What the element says, or null when there is none, also when the browser went away just now. */
+  async #tell(sound, expression) {
+    if (!this.#stands(sound)) return null;
+    try { return await this.#call(expression); } catch (error) { if (this.#stands(sound)) throw error; return null; }
+  }
+
+  /** The page tells only changes; between them a playing sound moves with the clock. */
+  #position(sound) {
+    const at = sound.position_ms + (sound.since === null ? 0 : Math.round(this.clock() - sound.since));
+    return sound.duration_ms === null ? at : Math.min(at, sound.duration_ms);
+  }
+
   #update(sound, changes) {
     if (this.sound !== sound) return;
     const before = `${sound.state} ${sound.reason}`;
-    Object.assign(sound, changes);
+    Object.assign(sound, { position_ms: this.#position(sound) }, changes);
+    sound.since = sound.state === "playing" ? this.clock() : null;
     if (before !== `${sound.state} ${sound.reason}`) this.signal.notify();
   }
 
@@ -180,29 +234,43 @@ export class AppSoundPlayer {
     await sound?.file?.handle.close().catch(() => {});
   }
 
-  async #start(sound, position_ms = sound.position_ms) {
+  /** Tells the page to start; resolves once that is sent, with the attempt that goes on. */
+  async #start(sound) {
     const live = sound.source.kind === "stream";
     const request = {
       sound: sound.id, volume: sound.volume, wait_ms: this.startMs,
-      url: live ? sound.source.url : `${SOUND_ORIGIN}/${sound.id}`, position_ms: live ? 0 : position_ms,
+      url: live ? sound.source.url : `${SOUND_ORIGIN}/${sound.id}`, position_ms: live ? 0 : sound.position_ms,
     };
-    let result;
-    let page;
+    const attempt = this.attempt = { sound, done: null };
+    let page = null, answer;
     // Chrome loads no sound in a window that was never visible, and this one is minimized: it counts as visible until
     // the sound runs, and from then on it plays hidden.
     const visible = enabled => page?.connection.send("Emulation.setFocusEmulationEnabled", { enabled }, page.sessionId);
     try {
       page = sound.page = await this.#attach();
       await visible(true);
-      result = await this.#call(`start(${JSON.stringify(request)})`, this.startMs + 5_000);
-    } catch { result = { state: "failed", reason: "browser_stopped" }; }
-    if (this.sound === sound) await visible(false)?.catch(() => {});
-    // A pause while the station was still answering stays a pause; a newer sound owns the status.
-    if (result.state === "failed") {
-      this.#update(sound, { state: "failed", reason: result.reason });
-      if (this.sound === sound) await this.#call("stop()").catch(() => {});
-    } else if (result.state === "playing" && sound.state === "starting") {
-      this.#update(sound, { state: "playing", ...position(result) });
+      answer = this.#call(`start(${JSON.stringify(request)})`, this.startMs + 5_000);
+    } catch (error) { answer = Promise.reject(error); }
+    attempt.done = answer.catch(() => ({ state: "failed", reason: "browser_stopped" })).then(async result => {
+      // A newer start needs the window visible; it hides it itself. A paused or replaced sound keeps what it is.
+      if (this.attempt !== attempt) return;
+      this.attempt = null;
+      if (this.sound === sound && sound.state === "starting") {
+        if (result.state === "playing") this.#update(sound, { state: "playing", ...position(result) });
+        else this.#update(sound, { state: "failed", reason: result.reason ?? "browser_stopped" });
+      }
+      await visible(false)?.catch(() => {});
+    });
+    return attempt;
+  }
+
+  async #started(attempt, signal) {
+    if (attempt) {
+      try { await raceNotCancelled(attempt.done, signal); } catch (error) {
+        // Nobody waits for it any more: it must not begin to sound later.
+        await this.#turn(() => this.attempt === attempt ? this.#pause() : null);
+        throw error;
+      }
     }
     return this.status();
   }

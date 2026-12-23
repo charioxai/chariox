@@ -157,12 +157,23 @@ test("the machine's own browser host plays it with no Tab open and none shown", 
   assert.deepEqual((await ask("host.browser", { op: "state" })).tabs, []);
   const { tab_id, generation } = await ask("host.browser", { op: "open", url: "about:blank" });
   await ask("host.browser", { op: "close", tab_id, generation });
-  const at = await runsPast((await ask("host.sound", { action: "volume", volume: 0.15 })).position_ms + 300);
+  await runsPast((await ask("host.sound", { action: "volume", volume: 0.15 })).position_ms + 300);
+  const { position_ms: jumped } = await ask("host.sound", { action: "seek", position_ms: 12_000 });
+  assert.equal(jumped, 12_000);
+  await wait(2_500); // it plays on and nobody asks
   const told = ask("host.sound", { action: "wait", after: (await ask("host.sound", { action: "wait" })).signal, wait_ms: 10_000 });
   host.chromium.child.kill("SIGKILL");
   const { state, reason, position_ms } = await told;
   assert.deepEqual([state, reason], ["failed", "browser_stopped"]);
   const again = await ask("host.sound", { action: "resume" });
   assert.equal(again.state, "playing", JSON.stringify(again));
-  assert.ok(again.position_ms >= Math.min(at, position_ms) - 1_000, `it goes on where it was: ${again.position_ms}`);
+  assert.ok(position_ms > 12_800 && position_ms < 16_000, `where it was when the browser went: ${position_ms}`);
+  assert.ok(again.position_ms >= position_ms - 300 && again.position_ms < position_ms + 1_500, `it goes on there: ${again.position_ms}`);
+  // Paused before it ran: Play still brings it, at its place.
+  const starting = ask("host.sound", { action: "play", source: { kind: "file", path: song, type: "audio/wav" }, position_ms: 5_000, volume: 0.15 });
+  assert.equal((await ask("host.sound", { action: "pause" })).state, "paused");
+  assert.equal((await starting).state, "paused");
+  const late = await ask("host.sound", { action: "resume" });
+  assert.equal(late.state, "playing", JSON.stringify(late));
+  await runsPast(5_100);
 });

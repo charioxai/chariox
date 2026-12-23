@@ -254,7 +254,7 @@ export class KernelBrowserHost {
       },
       stopCapture: target => this.tabGroups?.stopAudioCapture?.(target),
     });
-    this.sound = new AppSoundPlayer({ target: () => ({ connection: this.browser?.connection, targetId: this.keepaliveTarget }) });
+    this.sound = new AppSoundPlayer({ ready: signal => this.start({ signal }), target: () => ({ connection: this.browser?.connection, targetId: this.keepaliveTarget }) });
     this.protection = { values: [], targets: [], unknown: false };
     // MP-08/MP-11: desktop consumers place CDP protection regions on X11 pixels.
     if (this.chromium.desktop) this.chromium.desktop.browser = () => this.browser;
@@ -2846,8 +2846,7 @@ export class KernelBrowserHost {
       return this.sound.status();
     }
     if (!["play", "pause", "resume", "seek", "volume", "stop"].includes(action)) throw new BrowserActionError("invalid_request", "unknown sound action");
-    if (action === "play" || action === "resume") await this.start({ signal });
-    return this.sound[action](params);
+    return this.sound[action](params, signal);
   }
   // Every request but a parked state read or an unwatched park is a use: it wakes the shown Tab before it runs, and
   // the linger starts again when the last one ends.

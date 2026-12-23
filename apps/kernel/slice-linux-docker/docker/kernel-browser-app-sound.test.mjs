@@ -9,7 +9,7 @@ import { AppSoundPlayer, SOUND_ORIGIN, soundRange } from "./kernel-browser-app-s
 const station = url => ({ kind: "stream", url });
 
 function browser(answers = {}) {
-  const calls = [], answered = [], shown = [], listeners = new Set();
+  const calls = [], starts = [], answered = [], shown = [], listeners = new Set();
   const connection = {
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     async send(method, params, sessionId) {
@@ -21,11 +21,12 @@ function browser(answers = {}) {
       calls.push(call[1]);
       if (call[1] === "start") assert.equal(shown.at(-1), true, "a hidden window loads no sound");
       const input = call[1] === "start" ? JSON.parse(call[2]) : call[2];
+      if (call[1] === "start") starts.push(input);
       return { result: { value: await (answers[call[1]]?.(input) ?? { state: "playing", position_ms: 0, duration_ms: null }) } };
     },
   };
   const tell = message => { for (const listener of [...listeners]) listener(message); };
-  return { calls, answered, shown, connection, tell, event: (sound, told, sessionId = "on-keep") => tell({ method: "Runtime.bindingCalled", sessionId, params: { name: "charioxSoundEvent", payload: JSON.stringify({ id: sound, position_ms: 0, duration_ms: null, ...told }) } }) };
+  return { calls, starts, answered, shown, connection, tell, event: (sound, told, sessionId = "on-keep") => tell({ method: "Runtime.bindingCalled", sessionId, params: { name: "charioxSoundEvent", payload: JSON.stringify({ id: sound, position_ms: 0, duration_ms: null, ...told }) } }) };
 }
 const player = (chrome, options = {}) => new AppSoundPlayer({ target: () => ({ connection: chrome.connection, targetId: "keep" }), ...options });
 
@@ -119,9 +120,101 @@ test("the page gets the bytes of the song that plays and of nothing else", async
   await sound.pause();
   sound.lost();
   assert.equal(sound.status().state, "paused", "a paused song stays paused when the browser goes");
+  // Louder and further on while there is no element: kept for the next start, not asked of a new page.
+  assert.equal((await sound.volume({ volume: 0.3 })).position_ms, 0);
+  assert.equal((await sound.seek({ position_ms: 4_000 })).position_ms, 4_000);
+  assert.equal((await sound.volume({ volume: 0.2 })).position_ms, 4_000);
   await sound.resume();
   assert.deepEqual(chrome.calls, ["start", "pause", "resume", "pause", "start"], "its element went with the browser");
+  assert.deepEqual([chrome.starts.at(-1).position_ms, chrome.starts.at(-1).volume], [4_000, 0.2]);
   await sound.stop();
   assert.deepEqual(await ask(`${SOUND_ORIGIN}/${sound_id}`), [404, null, null]);
   await assert.rejects(sound.play({ source: { kind: "file", path: path.join(root, "gone.wav"), type: "audio/wav" } }), { code: "sound_file_missing" });
+});
+
+/** A page whose starts are answered by the test, and by a stop, as the real one does. */
+function slowBrowser() {
+  const open = [];
+  const settle = result => { for (const resolve of open.splice(0)) resolve(result); };
+  const chrome = browser({ start: () => new Promise(resolve => open.push(resolve)), stop: () => { settle({ state: "replaced", position_ms: 0, duration_ms: null }); return { position_ms: 0, duration_ms: null }; } });
+  return { ...chrome, open, settle, started: async count => { while (chrome.starts.length < count) await new Promise(setImmediate); } };
+}
+const song = { kind: "file", path: "/songs/one.mp3", type: "audio/mpeg" };
+function files() {
+  const open = new Set();
+  return { open, openFile: async path => { const file = { stat: async () => ({ isFile: () => true, size: 10 }), close: async () => { open.delete(file); }, path }; open.add(file); return file; } };
+}
+
+test("a song paused while it starts is paused at once, and starts again at its place", async () => {
+  const chrome = slowBrowser(), sound = player(chrome, files());
+  const playing = sound.play({ source: song, position_ms: 7_000 });
+  await chrome.started(1);
+  assert.equal((await sound.pause()).state, "paused");
+  const { state, reason, position_ms } = await playing;
+  assert.deepEqual([state, reason, position_ms], ["paused", null, 7_000]);
+  assert.deepEqual(chrome.shown, [true, false], "the window counts as hidden again");
+  const resumed = sound.resume();
+  await chrome.started(2);
+  chrome.settle({ state: "playing", position_ms: 7_000, duration_ms: 60_000 });
+  assert.equal((await resumed).state, "playing");
+  assert.equal(chrome.starts[1].position_ms, 7_000);
+});
+
+test("commands that come together each have their turn: the last one counts, nothing stays open", async () => {
+  const chrome = slowBrowser(), { open, openFile } = files();
+  const sound = player(chrome, { openFile, ready: () => new Promise(resolve => setTimeout(resolve, 5)) });
+  const plays = [sound.play({ source: song }), sound.play({ source: { ...song, path: "/songs/two.mp3" } })];
+  const stopped = sound.stop();
+  await chrome.started(2);
+  assert.equal((await stopped).state, "stopped", "a Stop does not wait for the start");
+  await Promise.all(plays);
+  assert.equal(sound.status().state, "stopped");
+  assert.equal(open.size, 0, "every song file is closed");
+  assert.equal(chrome.calls.at(-1), "stop", "the page got the Stop last");
+  assert.equal(chrome.shown.at(-1), false);
+  const first = sound.play({ source: song }), second = sound.play({ source: { ...song, path: "/songs/two.mp3" } });
+  await chrome.started(4);
+  chrome.settle({ state: "playing", position_ms: 0, duration_ms: null });
+  await Promise.all([first, second]);
+  assert.equal(sound.status().state, "playing");
+  assert.deepEqual([...open].map(({ path }) => path), ["/songs/two.mp3"]);
+  assert.equal(chrome.shown.at(-1), false);
+});
+
+test("a Play that is given up does not begin to sound later", async () => {
+  const chrome = slowBrowser(), sound = player(chrome, files()), cancel = new AbortController();
+  const playing = sound.play({ source: song }, cancel.signal);
+  await chrome.started(1);
+  cancel.abort();
+  await assert.rejects(playing, { code: "browser_action_cancelled" });
+  assert.equal(sound.status().state, "paused");
+  assert.deepEqual(chrome.calls, ["start", "stop"]);
+  await assert.rejects(sound.play({ source: song }, cancel.signal), { code: "browser_action_cancelled" });
+  assert.equal(chrome.starts.length, 1);
+});
+
+test("the position goes on between two reports, not in a pause and not past the end, and survives the browser", async () => {
+  let now = 1_000;
+  const chrome = browser({ start: () => ({ state: "playing", position_ms: 0, duration_ms: 60_000 }), pause: () => ({ position_ms: 30_000, duration_ms: 60_000 }), resume: () => ({ position_ms: 30_000, duration_ms: 60_000 }) });
+  const sound = player(chrome, { ...files(), clock: () => now });
+  await sound.play({ source: song });
+  now += 30_000;
+  assert.equal(sound.status().position_ms, 30_000);
+  await sound.pause();
+  now += 5_000;
+  assert.equal(sound.status().position_ms, 30_000);
+  await sound.resume();
+  now += 12_000;
+  sound.lost();
+  now += 9_000;
+  assert.deepEqual([sound.status().state, sound.status().position_ms], ["failed", 42_000]);
+  await sound.resume();
+  assert.equal(chrome.starts[1].position_ms, 42_000);
+  now += 90_000;
+  assert.equal(sound.status().position_ms, 60_000);
+  chrome.event(sound.status().sound_id, { state: "ended", position_ms: 60_000, duration_ms: 60_000 });
+  const back = await sound.seek({ position_ms: 20_000 });
+  assert.deepEqual([back.state, back.position_ms], ["paused", 20_000], "back from the end: Play goes on there");
+  await sound.resume();
+  assert.equal(chrome.starts[2].position_ms, 20_000);
 });
