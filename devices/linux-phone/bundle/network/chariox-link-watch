@@ -16,7 +16,9 @@ service polls NetworkManager's own check of the internet and repairs the link in
 An access point that keeps dropping the phone (a weak one the Wi-Fi program returns to again and again) is left out
 for half an hour after three lost connections, as long as another one of the same network is in range. Only the
 running Wi-Fi program is told; the saved network is never changed. The access point is allowed again when the time is
-over, when the other one is gone, and whenever the Wi-Fi is changed by hand, switched off or restarted.
+over, when the other one is gone, and whenever the Wi-Fi is changed by hand, switched off or restarted. When the
+phone moves to another access point by itself, or the Wi-Fi driver leaves one that changes its channel, no connection
+was lost.
 
 A direct Wi-Fi gateway/connectivity probe catches associated-but-no-traffic hangs in seconds without waiting for
 NetworkManager's background check timer or letting usb0 hide a dead wlan0. Each repair step polls adaptively every
@@ -77,6 +79,14 @@ LEAVE_OUT_SECS = float(os.environ.get("CHARIOX_LINK_LEAVE_OUT_SECS", "1800"))
 # Without any access point for this long, the one left out is allowed again. A normal move takes 3 to 6 s.
 ALONE_SECS = 8.0
 CLOSE_RETRIES = 2
+KERNEL_LOG = "/dev/kmsg"
+# What the kernel says when the Wi-Fi driver leaves an access point that is all right: it announced another channel, or it
+# got wider than it was at connection time. The phone connects again by itself.
+LEFT_BY_DRIVER_RE = re.compile(r"driver doesn't support chan-switch with channel contexts|MHz now: connecting again")
+# When the phone moves by itself. NetworkManager may say "none" for a moment then, if the new access point has just got a
+# new entry in its list, as after a channel change.
+MOVED_RE = re.compile(r"disconnect from AP \S+ for new (?:auth|assoc) to")
+LOST_RE = re.compile(r"disconnect(?:ing)?$|\blost$|(?:deauthenticated|disassociated) from")
 # The note that a step has Wi-Fi switched off; systemd names the folder (StateDirectory=).
 STEP_FILE = os.path.join(os.environ.get("STATE_DIRECTORY", "/var/lib/chariox-link-watch"), "wifi-off.json")
 BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
@@ -163,6 +173,7 @@ class System(Protocol):
     def access_points(self) -> list[AccessPoint]: ...
     def wifi_device_path(self, device: str) -> Optional[str]: ...
     def leave_out(self, device: str, bssid: Optional[str]) -> bool: ...
+    def left_on_purpose(self) -> bool: ...
     def sleep(self, seconds: float) -> None: ...
     def now(self) -> float: ...
 
@@ -358,6 +369,7 @@ class AccessPointGuard:
 
     It learns of each loss from NetworkManager's signals: the active access point becomes "none" while the network
     stays activated. When a person (or a repair step) ends the connection, the network leaves that state first.
+    A move or a leave on purpose can look the same, so the kernel log is asked.
     """
 
     def __init__(self, system: System) -> None:
@@ -387,6 +399,7 @@ class AccessPointGuard:
         if not active:
             return False
         self.device_path, path = active.groups()
+        on_purpose = self.system.left_on_purpose()  # asked each time: only what came during this connection counts
         if path != "/":
             self.active_path = path
             return False
@@ -395,6 +408,9 @@ class AccessPointGuard:
             return False
         if self.left_out:
             return True
+        if on_purpose:
+            logging.info("link-watch: the phone left an access point on purpose (a move, or a new channel or width); not a lost connection")
+            return False
         return bool(lost) and self._count_loss(lost)
 
     def _count_loss(self, path: str) -> bool:
@@ -985,6 +1001,32 @@ def sync_directory(path: str) -> None:
         os.close(directory)
 
 
+class KernelLog:
+    """What the kernel has written since the last look. Without a log to read it says nothing."""
+
+    def __init__(self, path: str = KERNEL_LOG) -> None:
+        self.fd: Optional[int] = None
+        try:
+            self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            os.lseek(self.fd, 0, os.SEEK_END)
+        except OSError as error:
+            logging.warning("link-watch: the kernel log cannot be read (%s)", error)
+
+    def new_lines(self) -> list[str]:
+        lines: list[str] = []
+        while self.fd is not None:
+            try:
+                record = os.read(self.fd, 8192)  # one record: "level,number,time,flags;text"
+            except BrokenPipeError:
+                continue  # older records are gone; the next read goes on with the oldest one left
+            except OSError:
+                break
+            if not record:
+                break
+            lines.append(record.decode("utf-8", "replace").partition(";")[2].partition("\n")[0])
+        return lines
+
+
 class NmSystem:
     """The real phone: NetworkManager through nmcli, the Wi-Fi driver through modprobe."""
 
@@ -996,6 +1038,7 @@ class NmSystem:
         self._note: Optional[dict] = None  # a step has Wi-Fi switched off
         self._note_read = False
         self._on_again_at = 0.0
+        self.kernel_log = KernelLog()
 
     def _run(self, *argv: str, check: bool = False, timeout: int = COMMAND_TIMEOUT_SECS) -> subprocess.CompletedProcess:
         try:
@@ -1128,6 +1171,18 @@ class NmSystem:
         done = self._wpa_cli(device, "set", "disallow_aps", f"bssid {bssid}" if bssid else "")
         # Without wpa_cli nothing can ever have been left out.
         return wpa_ok(done) or (bssid is None and done.returncode == 127)
+
+    def left_on_purpose(self) -> bool:
+        """Whether the phone or its Wi-Fi driver ended the connection itself since this was last asked."""
+        by_driver = moved = False
+        for line in self.kernel_log.new_lines():
+            if LEFT_BY_DRIVER_RE.search(line):
+                by_driver = True
+            elif MOVED_RE.search(line):
+                moved = True
+            elif LOST_RE.search(line):
+                moved = False  # an older move does not hide a loss
+        return by_driver or moved
 
     def _wpa_cli(self, device: str, *command: str) -> subprocess.CompletedProcess:
         # The answer comes back through a socket of wpa_cli's own. This service has a private /tmp, where the Wi-Fi

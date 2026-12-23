@@ -7,6 +7,7 @@ import importlib.util
 import json
 import logging
 import os
+import socket
 import pathlib
 import sys
 import tempfile
@@ -53,6 +54,11 @@ class FakeSystem:
         self.told = []  # what the Wi-Fi program was told to leave out, None = nothing
         self.obeys = True
         self.step_open = False
+        self.on_purpose = False  # the phone or its Wi-Fi driver leaves the access point itself
+
+    def left_on_purpose(self):
+        said, self.on_purpose = self.on_purpose, False
+        return said
 
     def finish_step(self, last=False):
         pass
@@ -664,6 +670,34 @@ class AccessPointGuardTest(unittest.TestCase):
             self.guard.event(active_line("/"))
         self.assertEqual(self.guard.losses, {})
 
+    def lose_on_purpose(self, times):
+        for _ in range(times):
+            self.guard.event(active_line(AP + "5"))
+            self.system.on_purpose = True
+            self.near(None)
+            self.guard.event(active_line("/"))
+            self.system.clock += 40
+
+    def test_leaving_on_purpose_is_not_a_loss(self):
+        self.lose_on_purpose(10)
+        self.assertEqual((self.system.told, self.guard.losses), ([], {}))
+        self.assertIn("not a lost connection", self.logs[-1])
+        for name in ("Home", WEAK, BETTER):
+            self.assertNotIn(name, "\n".join(self.logs))
+
+    def test_real_losses_count_between_leaves_on_purpose(self):
+        for _ in range(2):
+            self.lose()
+            self.lose_on_purpose(1)
+        self.assertEqual(self.system.told, [])
+        self.lose()
+        self.assertEqual(self.system.told, [WEAK])
+
+    def test_a_leave_on_purpose_before_this_connection_does_not_hide_a_loss(self):
+        self.system.on_purpose = True  # it went straight to another one, so no loss was seen then
+        self.lose(3)
+        self.assertEqual(self.system.told, [WEAK])
+
     def test_signals_of_other_devices_do_not_count(self):
         self.leave_out()
         self.guard.event(state_line(30, 100, 39, "/org/freedesktop/NetworkManager/Devices/7"))
@@ -815,6 +849,54 @@ class AccessPointGuardTest(unittest.TestCase):
         self.assertEqual(self.watcher.next_wait_secs(GOOD), 10)
         self.system.clock = self.guard.until - 1000
         self.assertEqual(self.watcher.next_wait_secs(GOOD), mod.WIFI_IDLE_SECS)
+
+
+class KernelLogTest(unittest.TestCase):
+    """The lines are the ones of the phone's kernel; a socket stands in for /dev/kmsg, one record per read."""
+
+    def setUp(self):
+        ours, self.kernel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        ours.setblocking(False)
+        self.addCleanup(self.kernel.close)
+        self.addCleanup(ours.close)
+        self.system = mod.NmSystem()
+        self.system.kernel_log.fd = ours.fileno()
+
+    def says(self, *lines):
+        for number, line in enumerate(lines):
+            self.kernel.send(f"6,{number},5140900,-;{line}\n SUBSYSTEM=net\n".encode())
+        return self.system.left_on_purpose()
+
+    def test_a_channel_change_and_a_wider_access_point_are_on_purpose(self):
+        self.assertTrue(self.says("wlan0: driver doesn't support chan-switch with channel contexts", "wlan0: deauthenticated"))
+        self.assertFalse(self.says(), "asked once")
+        self.assertTrue(self.says("ath10k_snoc 18800000.wifi: vdev 0 runs 20 MHz, the AP has 80 MHz now: connecting again"))
+
+    def test_a_move_of_the_phone_itself_is_on_purpose(self):
+        move = "wlan0: disconnect from AP 02:00:00:00:00:02 for new auth to 02:00:00:00:00:05"
+        self.assertTrue(self.says(move, "wlan0: authenticated", "wlan0: associated"))
+        self.assertFalse(self.says(move, "wlan0: associated", "wlan0: Connection to AP 02:00:00:00:00:05 lost"), "a loss after it counts")
+        self.assertTrue(self.says(
+            "ath10k_snoc 18800000.wifi: vdev 0 runs 20 MHz, the AP has 80 MHz now: connecting again",
+            "wlan0: Connection to AP 02:00:00:00:00:05 lost",
+        ), "mac80211 says lost here too")
+
+    def test_other_ends_are_not(self):
+        self.assertFalse(self.says(
+            "wlan0: Connection to AP 02:00:00:00:00:05 lost",
+            "wlan0: AP 02:00:00:00:00:05 appears to change mode (expected VHT, found HT), disconnect",
+            "wlan0: deauthenticated from 02:00:00:00:00:05 (Reason: 7=CLASS3_FRAME_FROM_NONASSOC_STA)",
+            "ath10k_snoc 18800000.wifi: bandwidth changed, vdev kept",
+        ))
+
+    def test_records_that_were_overwritten_are_passed_over(self):
+        read = [BrokenPipeError(), b"6,9,1,-;wlan0: driver doesn't support chan-switch with channel contexts\n", BlockingIOError()]
+        with unittest.mock.patch.object(mod.os, "read", side_effect=read):
+            self.assertTrue(self.system.left_on_purpose())
+
+    def test_without_a_kernel_log_every_loss_counts(self):
+        self.system.kernel_log = mod.KernelLog("/nonexistent/kmsg")
+        self.assertFalse(self.system.left_on_purpose())
 
 
 class WifiBackOnTest(unittest.TestCase):
