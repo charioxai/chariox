@@ -54,6 +54,18 @@ async fn the_next_message(next: Next) {
             crate::attachment::ClientCapabilityLevel::FullTerminal,
         ))
         .unwrap();
+    // A message to an agent of this machine comes from its attachment's client. Another agent's
+    // messages have one of their own (`ensure_agent_message_attachment`).
+    let sender = match next {
+        Next::FromAnotherAgent => KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "agent:another-agent:messages",
+                crate::attachment::ClientCapabilityLevel::AutomationOnly,
+            ))
+            .unwrap(),
+        Next::FromThePerson | Next::WhileTheAgentAsks => attachment.clone(),
+    };
     let store = app.durable_state_store();
     store
         .agent_lifecycle(Operation::Begin {
@@ -101,21 +113,16 @@ async fn the_next_message(next: Next) {
         1,
     )
     .runtime_state();
-    let client = match next {
-        Next::FromAnotherAgent => "agent:another-agent",
-        _ => "the-persons-page",
-    };
     runtime
         .submit_prepared_prompt(KernelPreparedPromptSubmission {
             session_id: session.id().to_string(),
             prompt: PromptQueueItem::new(
                 "pending-the-next-message",
-                attachment.id(),
+                sender.id(),
                 agent.id(),
                 "the next message",
                 PromptStatus::Queued,
-            )
-            .with_source_attribution(client, crate::session::DEFAULT_LOCAL_USER_ID),
+            ),
             force_queue: false,
             refresh_projection: true,
         })
