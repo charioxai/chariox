@@ -17,54 +17,8 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
   const bar = useRef<HTMLDivElement>(null)
   const phone = useCompact()
   const [focused, setFocused] = useState(false)
-  const focusedRef = useRef(false)
-  focusedRef.current = focused
   const visibility = clientStorageChoiceKey(`chariox.os.v1.phone-prompt.${principal}`, ["shown", "folded"])
   const [folded, setFolded] = useState(() => storage.read(visibility) === "folded")
-
-  useLayoutEffect(() => {
-    const element = bar.current, view = element?.ownerDocument.defaultView
-    const shell = element?.closest<HTMLElement>(".shell")
-    if (!phone || !element || !view || !shell) return
-    const target = shell.querySelector<HTMLElement>(":scope > .desktop") ?? shell
-    let lastHeight = ""
-    let pendingFrame = 0
-    const applyHeight = (px: number) => {
-      // Avoid mutating inherited --phone-prompt-height while typing/keyboard is up;
-      // background scroll reserve stays at its resting height so focus/blur never invalidates all descendants.
-      if (focusedRef.current) return
-      const next = Math.round(px) + "px"
-      if (next === lastHeight) return
-      lastHeight = next
-      target.style.setProperty("--phone-prompt-height", next)
-    }
-    const measure = () => applyHeight(element.offsetHeight)
-    const observer = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(entries => {
-      if (focusedRef.current) return
-      const box = entries?.[entries.length - 1]?.borderBoxSize
-      const block = Array.isArray(box) ? box[0]?.blockSize : (box as unknown as ResizeObserverSize | undefined)?.blockSize
-      // Coalesce collapse/expand transitions into the next frame so intermediate expanded heights during blur are skipped.
-      const commit = () => {
-        pendingFrame = 0
-        if (focusedRef.current) return
-        if (typeof block === "number" && block > 0) applyHeight(block)
-        else measure()
-      }
-      if (typeof view.requestAnimationFrame === "function") {
-        if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
-        pendingFrame = view.requestAnimationFrame(commit)
-      } else {
-        commit()
-      }
-    }) : null
-    if (observer) observer.observe(element)
-    else measure()
-    return () => {
-      if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
-      observer?.disconnect()
-      if (lastHeight) target.style.removeProperty("--phone-prompt-height")
-    }
-  }, [phone])
 
   useLayoutEffect(() => {
     const shell = bar.current?.closest<HTMLElement>(".shell")

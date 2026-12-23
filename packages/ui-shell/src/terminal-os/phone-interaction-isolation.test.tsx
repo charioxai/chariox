@@ -10,6 +10,7 @@ import { phoneKeyboardStyles } from "./phone-keyboard/keyboard-styles.js"
 import PhoneKeyboardHost from "./phone-keyboard/keyboard-view.js"
 import { codexConfigured, id, mount } from "./shell-test-support.js"
 import { useComposerSize } from "./use-composer-size.js"
+import { usePhonePromptHeight } from "./phone-prompt-height.js"
 import { usePhonePrompt } from "./use-phone-prompt.js"
 import { windowPreview } from "./window-preview.js"
 import { useWindowPreviews } from "./use-window-previews.js"
@@ -121,14 +122,10 @@ test("phone prompt typing and keyboard open scope attributes to direct elements 
   await act(async () => root.render(<Harness />))
   const os = host.querySelector<HTMLElement>(".terminal-os")!
   const shell = host.querySelector<HTMLElement>(".shell")!
-  const desktop = host.querySelector<HTMLElement>(".desktop")!
   const dock = host.querySelector<HTMLElement>(".dock")!
   const bar = host.querySelector<HTMLElement>(".prompt-bar")!
   const homeEdge = host.querySelector<HTMLElement>(".phone-home-edge")!
   const input = host.querySelector<HTMLTextAreaElement>("textarea")!
-
-  assert.equal(shell.style.getPropertyValue("--phone-prompt-height"), "")
-  assert.notEqual(desktop.style.getPropertyValue("--phone-prompt-height"), "")
 
   await act(async () => {
     setPromptFocused?.(true)
@@ -12332,6 +12329,7 @@ test("1394 Wave 133: useComposerSize skips 0-width hidden ResizeObserver reads a
 
   function Harness() {
     const prompt = usePhonePrompt(fakeStorage, "person-1")
+    usePhonePromptHeight(prompt.bar)
     const area = useRef<HTMLTextAreaElement>(null)
     useComposerSize(area, "hello", false, true, false)
     return (
@@ -12355,7 +12353,7 @@ test("1394 Wave 133: useComposerSize skips 0-width hidden ResizeObserver reads a
   const root = createRoot(mount)
   try {
     await act(async () => { root.render(<Harness />) })
-    assert.strictEqual(offsetHeightReads, 0, "usePhonePrompt must skip synchronous mount offsetHeight when ResizeObserver is available")
+    assert.strictEqual(offsetHeightReads, 0, "the Prompt bar's height comes from the ResizeObserver, without a synchronous offsetHeight on mount")
     const widthReadsAfterMount = clientWidthReads
     // Trigger 0-width hidden composer ResizeObserver entry; must not read clientWidth or trigger re-measure.
     for (const cb of roCallbacks) cb([{ contentBoxSize: [{ inlineSize: 0 }], borderBoxSize: [{ blockSize: 0 }] }])
