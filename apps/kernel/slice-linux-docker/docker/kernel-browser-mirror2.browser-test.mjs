@@ -2877,6 +2877,18 @@ test("Row 1742: a region opened while the page is busy with a new size gets only
       assert(sent[0] !== frames[0]?.data_base64, "fixture: Chrome's first picture was not yet the page at its new size");
     } finally { off(); await encoder.close(); await region.close(); await source.close(); }
   }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+// Row 1742: Chrome puts the metrics from before a still back when the still is done. A resize in between was lost: the page stayed
+// as wide as before, cut off in its window, and its video stood still until the next resize.
+test("Row 1742: a resize during a still picture of the page is kept", () => mirrored('<p>page</p><div style="width:100px;height:2000px"></div>', async ({ host, tab_id }) => {
+  const tab = host.tabs.get(tab_id), { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
+  const width = async () => (await connection.send("Runtime.evaluate", { expression: "innerWidth", returnByValue: true }, sessionId)).result.value;
+  for (const clip of [{ clip: { x: 24, y: 213, width: 480, height: 268, scale: 1 } }, {}]) for (const wait of [0, 10]) {
+    await host.browser.setLayout(tab.target_id, { width: 1066, height: 662 }); await settle(150); assert.equal(await width(), 1066);
+    const still = connection.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false, ...clip }, sessionId); if (wait) await settle(wait);
+    await Promise.all([still, host.browser.setLayout(tab.target_id, { width: 528, height: 662 })]); await settle(250);
+    assert.equal(await width(), 528, `the page keeps its new width (${clip.clip ? "still of a part" : "still of the page"}, ${wait} ms)`);
+  }
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
 // Row 1742: a still of one region makes Chrome show the whole page at that region's size for a moment, and the stream of the page
 // gets pictures of it. They ended the video, the page asked for another still, and that one ended the next video too.
 test("Row 1742: a still of a region does not spoil the running video of its page", () => mirrored(

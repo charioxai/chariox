@@ -104,6 +104,18 @@ function targetGone(error) {
 }
 
 const WEDGED_POPUP_READS = 5;
+// Row 1742: while Chrome takes a still it lays the page out for that still, and when it is done it puts back the metrics from
+// before it. A size set in between is lost for good, although Chrome said yes to it. So a change made during a still is made
+// once more after it, unless a newer one has come.
+export async function setMetrics(connection, sessionId, send) {
+  const turn = {}, stills = connection.stillsRunning?.(sessionId);
+  connection.metricsTurns?.set(sessionId, turn);
+  await send();
+  const last = () => connection.metricsTurns?.get(sessionId) === turn;
+  if (stills) stills.then(() => { if (last() && connection.isOpen()) return setMetrics(connection, sessionId, send); }).catch(() => {});
+  else if (last()) connection.metricsTurns.delete(sessionId);
+}
+
 export class BrowserCdpClient {
   constructor({
     debuggerEndpoint = DEFAULT_DEBUGGER_ENDPOINT,
@@ -858,7 +870,7 @@ export class BrowserCdpClient {
       if (!connection) return;
       const sessionId = await this.ensureTargetSession(connection, targetId);
       this.viewportByTarget.delete(targetId);
-      await connection.send('Emulation.clearDeviceMetricsOverride', {}, sessionId);
+      await setMetrics(connection, sessionId, () => connection.send('Emulation.clearDeviceMetricsOverride', {}, sessionId));
     });
   }
 
@@ -943,15 +955,17 @@ export class BrowserCdpClient {
         height: Math.min(metrics.height, Math.floor(visibleHeight / metrics.deviceScaleFactor)),
       };
     }
-    await connection.send("Emulation.setDeviceMetricsOverride", metrics, sessionId);
-    // Headed emulation leaves the visible area at CSS size even when the
-    // image scale is larger. Keep it large enough for the physical raster.
-    if (this.applyCanonicalDisplay) {
-      await connection.send("Emulation.setVisibleSize", {
-        width: Math.round(metrics.width * metrics.deviceScaleFactor),
-        height: Math.round(metrics.height * metrics.deviceScaleFactor),
-      }, sessionId);
-    }
+    await setMetrics(connection, sessionId, async () => {
+      await connection.send("Emulation.setDeviceMetricsOverride", metrics, sessionId);
+      // Headed emulation leaves the visible area at CSS size even when the
+      // image scale is larger. Keep it large enough for the physical raster.
+      if (this.applyCanonicalDisplay) {
+        await connection.send("Emulation.setVisibleSize", {
+          width: Math.round(metrics.width * metrics.deviceScaleFactor),
+          height: Math.round(metrics.height * metrics.deviceScaleFactor),
+        }, sessionId);
+      }
+    });
     return metrics;
   }
 
@@ -2042,6 +2056,8 @@ export class CdpConnection {
     this.requestTimeoutMs = requestTimeoutMs;
     this.nextRequestId = 1;
     this.pending = new Map();
+    this.stills = new Map();
+    this.metricsTurns = new Map();
     this.eventWaiters = new Map();
     this.eventListeners = new Set();
     this.disconnectEventSent = false;
@@ -2101,12 +2117,27 @@ export class CdpConnection {
       signal?.addEventListener("abort", onAbort, { once: true });
       try {
         this.socket.send(JSON.stringify(payload));
+        if (method === "Page.captureScreenshot") {
+          const still = { sessionId };
+          still.ended = new Promise(end => { still.end = end; });
+          this.stills.set(id, still);
+        }
       } catch (error) {
         this.pending.delete(id);
         cleanup();
         reject(normalizeControllerError(error));
       }
     });
+  }
+
+  // Ends with the next of the stills Chrome is still working on, also those whose caller has given up; null when there is none.
+  stillsRunning(sessionId) {
+    const running = [...this.stills.values()].filter(still => still.sessionId === sessionId);
+    return running.length ? Promise.race(running.map(still => still.ended)) : null;
+  }
+
+  endStills(sessionId) {
+    for (const [id, still] of this.stills) if (still.sessionId === sessionId) { this.stills.delete(id); still.end(); }
   }
 
   waitForEvent(method, timeoutMs, sessionId) {
@@ -2165,11 +2196,14 @@ export class CdpConnection {
       if (message.method === "Inspector.targetCrashed") this.failSession(message.sessionId);
       if (message.method === "Page.frameNavigated" && !message.params?.frame?.parentId) {
         this.failSessionMethods(message.sessionId, "Page.captureScreenshot", "Inspected target navigated or closed");
+        this.endStills(message.sessionId);
       }
     }
     if (!Number.isSafeInteger(message?.id)) {
       return;
     }
+    this.stills.get(message.id)?.end();
+    this.stills.delete(message.id);
     const pending = this.pending.get(message.id);
     if (!pending) {
       return;
@@ -2192,6 +2226,8 @@ export class CdpConnection {
   // closed): fail those at once instead of at their timeout.
   failSession(sessionId) {
     if (typeof sessionId !== "string") return;
+    this.endStills(sessionId);
+    this.metricsTurns.delete(sessionId);
     for (const [id, pending] of this.pending) {
       if (pending.sessionId !== sessionId) continue;
       this.pending.delete(id);
