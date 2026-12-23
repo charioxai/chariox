@@ -2459,7 +2459,7 @@ test('mirrorTarget preserves newer reconciled URL after same-document navigation
 
 test('navigation_preview and reset omit oversized redirect URLs (>8192 chars) so client validation succeeds', async () => {
  const { KernelBrowserHost } = await import('./kernel-browser-host.mjs');
- const { validateMirror2Packet } = await import('../../../../packages/kernel-client/dist/browser-mirror2-security.js');
+ const { validateMirror2Packet } = await import('../../../../packages/kernel-client/src/browser-mirror2-security.ts');
  const longUrl = `https://long.example/?q=${'a'.repeat(9000)}`;
  const host = Object.create(KernelBrowserHost.prototype);
  host.generation = 1;
