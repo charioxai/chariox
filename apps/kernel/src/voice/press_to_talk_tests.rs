@@ -429,31 +429,51 @@ async fn on_a_phone(
     (last, shown, pieces, took - Duration::from_millis(spoken))
 }
 
+/// So many words without a breath, each 400 ms long and with its own loudness, and 60 ms between them.
+fn spoken(first: i16, words: i16) -> Vec<(i16, u64)> {
+    (first..first + words)
+        .flat_map(|word| [(word, 400), (ROOM, 60)])
+        .collect()
+}
+
+fn heard(words: std::ops::Range<i16>) -> String {
+    words
+        .map(|word| word.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn after_a_moment(parts: &[Vec<(i16, u64)>]) -> Vec<(i16, u64)> {
+    [vec![(ROOM, 500)], parts.concat()].concat()
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_phone_works_out_a_short_question_once_and_starts_at_its_end() {
-    let (last, _, pieces, wait) = on_a_phone(&[(ROOM, 500), (4000, 2300)], None).await;
+    let (last, _, pieces, wait) = on_a_phone(&after_a_moment(&[spoken(4000, 5)]), None).await;
     assert_eq!(
-        (last.state, last.words.as_str()),
-        (LockTalkState::Heard, "4000")
+        (last.state, last.words),
+        (LockTalkState::Heard, heard(4000..4005))
     );
     assert_eq!(pieces.len(), 1, "{pieces:?}");
     assert!(wait < Duration::from_millis(2400), "{wait:?}");
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_phone_shows_long_speech_at_each_breath_and_works_out_only_what_followed_it() {
-    let long = [
-        (ROOM, 500),
-        (4001, 5000),
-        (ROOM, 400),
-        (4002, 4000),
-        (ROOM, 400),
-        (4003, 2500),
-    ];
+async fn a_phone_works_out_only_what_followed_a_breath() {
+    let breath = vec![(ROOM, 400)];
+    let long = after_a_moment(&[
+        spoken(4000, 6),
+        breath.clone(),
+        spoken(4006, 5),
+        breath,
+        spoken(4011, 5),
+    ]);
     let (last, shown, pieces, wait) = on_a_phone(&long, None).await;
-    assert_eq!(last.state, LockTalkState::Heard);
-    assert_eq!(last.words, "4001 4002 4003");
-    for words in ["4001", "4001 4002"] {
+    assert_eq!(
+        (last.state, last.words),
+        (LockTalkState::Heard, heard(4000..4016))
+    );
+    for words in [heard(4000..4006), heard(4000..4011)] {
         assert!(
             shown
                 .iter()
@@ -461,38 +481,76 @@ async fn a_phone_shows_long_speech_at_each_breath_and_works_out_only_what_follow
             "{words}: {shown:?}"
         );
     }
-    assert!(pieces[1..].iter().all(|ms| *ms < 5000), "{pieces:?}");
-    assert!(wait < Duration::from_millis(2800), "{wait:?}");
+    assert_eq!(pieces.len(), 3, "{pieces:?}");
+    assert!(pieces.iter().all(|ms| *ms < 3500), "{pieces:?}");
+    assert!(wait < Duration::from_millis(2600), "{wait:?}");
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_phone_that_still_works_on_the_last_breath_loses_no_words() {
-    // The end comes while the piece before the breath is still worked on.
-    let quick = [(ROOM, 500), (4001, 6000), (ROOM, 300), (4002, 800)];
-    let (last, _, pieces, wait) = on_a_phone(&quick, None).await;
-    assert_eq!(last.words, "4001 4002");
-    assert_eq!(pieces.len(), 2, "{pieces:?}");
-    assert!(pieces[1] < 3000, "{pieces:?}");
-    assert!(wait < Duration::from_millis(5300), "{wait:?}");
+async fn a_phone_shows_new_words_every_six_seconds_without_a_breath_and_takes_none_back() {
+    let mut parts = after_a_moment(&[spoken(4000, 40)]);
+    parts.push((ROOM, 5000));
+    let (reader, _) = microphone(&parts);
+    let shown = Mutex::new(Vec::new());
+    let started = Instant::now();
+    let last = listen(reader, Arc::new(Phone::default()), None, |talk| {
+        shown.lock().unwrap().push((talk.words, started.elapsed()));
+    })
+    .await;
+    // No word is cut in two, lost or said twice.
+    assert_eq!(last.words, heard(4000..4040));
+    let mut before = (String::new(), Duration::from_millis(500));
+    let mut news = 0;
+    for (words, at) in shown.into_inner().unwrap() {
+        assert!(words.starts_with(&before.0), "{} became {words}", before.0);
+        if words != before.0 {
+            assert!(at - before.1 < Duration::from_secs(6), "{at:?}: {words}");
+            before = (words, at);
+            news += 1;
+        }
+    }
+    assert!(news >= 4, "{news}");
+    let end = Duration::from_millis(500 + 40 * 460);
+    let wait = started.elapsed() - end;
+    assert!(wait < Duration::from_millis(3600), "{wait:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_phone_that_still_works_on_an_earlier_piece_loses_no_words() {
+    let breath = vec![(ROOM, 300)];
+    // The end comes while the piece before the breath, or before a cut, is still worked on.
+    let quick = after_a_moment(&[spoken(4000, 6), breath.clone(), spoken(4006, 2)]);
+    let cut = after_a_moment(&[spoken(4000, 8)]);
+    for (parts, pieces_wanted) in [(&quick, 2), (&cut, 2)] {
+        let (last, _, pieces, wait) = on_a_phone(parts, None).await;
+        assert_eq!(last.words, heard(4000..4008));
+        assert_eq!(pieces.len(), pieces_wanted, "{pieces:?}");
+        assert!(wait < Duration::from_millis(3700), "{wait:?}");
+    }
     // A piece without an answer is worked out again, together with what followed.
-    for parts in [
-        &quick[..],
-        &[(ROOM, 500), (4001, 4500), (ROOM, 1000), (4002, 3500)],
-    ] {
-        let (last, _, _, _) = on_a_phone(parts, Some(0)).await;
-        assert_eq!(
-            (last.state, last.words.as_str()),
-            (LockTalkState::Heard, "4001 4002")
-        );
+    let slow = after_a_moment(&[spoken(4000, 6), vec![(ROOM, 1000)], spoken(4006, 7)]);
+    for (parts, words) in [(&quick, 8), (&cut, 8), (&slow, 13)] {
+        for fails in [0, 1] {
+            let (last, _, pieces, _) = on_a_phone(parts, Some(fails)).await;
+            if last.state == LockTalkState::Failed {
+                assert_eq!(
+                    fails + 1,
+                    pieces.len(),
+                    "only the last piece may fail for good"
+                );
+                continue;
+            }
+            assert_eq!(last.words, heard(4000..4000 + words), "{fails}: {pieces:?}");
+        }
     }
     // A short start and a short breath are no reason to cut.
     for parts in [
-        [(ROOM, 500), (4001, 1000), (ROOM, 400), (4002, 1500)],
-        [(ROOM, 500), (4001, 4500), (ROOM, 200), (4002, 1500)],
+        [spoken(4000, 2), vec![(ROOM, 400)], spoken(4002, 2)],
+        [spoken(4000, 2), vec![(ROOM, 100)], spoken(4002, 2)],
     ] {
-        let (last, _, pieces, _) = on_a_phone(&parts, None).await;
-        assert_eq!(last.words, "4001 4002");
-        assert!(*pieces.last().unwrap() > 2800, "{pieces:?}");
+        let (last, _, pieces, _) = on_a_phone(&after_a_moment(&parts), None).await;
+        assert_eq!(last.words, heard(4000..4004));
+        assert!(*pieces.last().unwrap() > 2000, "{pieces:?}");
     }
 }
 
