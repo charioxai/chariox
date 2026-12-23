@@ -711,20 +711,11 @@ impl Run {
             .map_err(|_| "The transfer stopped unexpectedly; nothing was published".to_owned())??;
         self.update(|job| job.state = FileTransferState::Copying);
         let done = Arc::new(AtomicU64::new(0));
-        let copied: Vec<(String, Copied)> = {
-            let results = futures_util::stream::iter(files.to_vec())
-                .map(|item| {
-                    let done = done.clone();
-                    async move { self.copy_item(source_path, stage, &item, &done).await }
-                })
-                .buffer_unordered(FILES_IN_FLIGHT);
-            tokio::pin!(results);
-            let mut copied = Vec::new();
-            while let Some(result) = results.next().await {
-                copied.push(result?);
-            }
-            copied
-        };
+        let copied = copy_each(&self.token, files.to_vec(), |item, stop| {
+            let done = done.clone();
+            async move { self.copy_item(source_path, stage, &item, &done, stop).await }
+        })
+        .await?;
         if self.token.is_raised() {
             return Err(CANCELED.to_owned());
         }
@@ -774,6 +765,7 @@ impl Run {
         stage: &Stage,
         item: &Item,
         done: &Arc<AtomicU64>,
+        stop: CancelToken,
     ) -> Result<(String, Copied), String> {
         stage.check()?;
         let source = format!("{source_path}/{}", item.relative);
@@ -789,7 +781,10 @@ impl Run {
         });
         let mut options = CopyOptions {
             overwrite: false,
-            control: self.control(progress),
+            control: Control {
+                cancel: stop,
+                ..self.control(progress)
+            },
             ..Default::default()
         };
         // A staged folder left by an earlier try may hold the file already; a different one is replaced.
@@ -1094,6 +1089,27 @@ fn resolved(path: &Path) -> PathBuf {
     }
 }
 
+/// Copies every item, a few at a time. `copy` is handed the token that stops it.
+async fn copy_each<I, T, F, Fut>(
+    cancel: &CancelToken,
+    items: Vec<I>,
+    copy: F,
+) -> Result<Vec<T>, String>
+where
+    F: Fn(I, CancelToken) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let results = futures_util::stream::iter(items)
+        .map(|item| copy(item, cancel.clone()))
+        .buffer_unordered(FILES_IN_FLIGHT);
+    tokio::pin!(results);
+    let mut copied = Vec::new();
+    while let Some(result) = results.next().await {
+        copied.push(result?);
+    }
+    Ok(copied)
+}
+
 #[cfg(test)]
 mod staging_publication_tests {
     use super::*;
@@ -1123,5 +1139,107 @@ mod staging_publication_tests {
             b"untouched bytes"
         );
         assert_eq!(std::fs::read(held.join("new")).unwrap(), b"copied bytes");
+    }
+}
+
+#[cfg(test)]
+mod copy_each_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    /// One item fails while another is being written: nothing may still write once the copy has
+    /// ended, or its file lands in a staging folder that is being removed.
+    #[tokio::test]
+    async fn a_failed_copy_ends_only_after_the_files_being_written() {
+        let writing = Arc::new(tokio::sync::Notify::new());
+        let written = Arc::new(AtomicBool::new(false));
+        let outcome = copy_each(
+            &CancelToken::default(),
+            vec!["fails", "writes"],
+            |item, _| {
+                let (writing, written) = (writing.clone(), written.clone());
+                async move {
+                    if item == "fails" {
+                        writing.notified().await;
+                        return Err("this file failed".to_owned());
+                    }
+                    let write = tokio::task::spawn_blocking(move || {
+                        writing.notify_one();
+                        std::thread::sleep(Duration::from_millis(300));
+                        written.store(true, Ordering::SeqCst);
+                    });
+                    write.await.map_err(|error| error.to_string())
+                }
+            },
+        )
+        .await;
+        assert_eq!(outcome, Err("this file failed".to_owned()));
+        assert!(
+            written.load(Ordering::SeqCst),
+            "a file is still being written"
+        );
+    }
+
+    /// The others stop at once instead of being copied to their end, and no further one starts.
+    #[tokio::test]
+    async fn a_failed_copy_stops_the_others_and_starts_no_more() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let items: Vec<usize> = (0..50).collect();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            copy_each(&CancelToken::default(), items, |item, stop| {
+                started.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if item == 0 {
+                        return Err::<(), _>("this file failed".to_owned());
+                    }
+                    stop.raised().await;
+                    Err(CANCELED.to_owned())
+                }
+            }),
+        )
+        .await
+        .expect("the others are stopped");
+        assert_eq!(outcome, Err("this file failed".to_owned()));
+        assert!(started.load(Ordering::SeqCst) <= FILES_IN_FLIGHT);
+    }
+
+    #[tokio::test]
+    async fn a_canceled_copy_waits_for_its_files_too() {
+        let (raise, cancel) = CancelToken::new();
+        let ended = Arc::new(AtomicUsize::new(0));
+        let copying = copy_each(&cancel, vec![0, 1, 2], |_, stop| {
+            let ended = ended.clone();
+            async move {
+                stop.raised().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                ended.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>(CANCELED.to_owned())
+            }
+        });
+        let (outcome, _) = tokio::join!(copying, async { raise.send(true) });
+        assert_eq!(outcome, Err(CANCELED.to_owned()));
+        assert_eq!(ended.load(Ordering::SeqCst), 3);
+    }
+
+    /// The staged bytes of a link that stayed down are kept, so its files are not stopped, which
+    /// would remove them.
+    #[tokio::test]
+    async fn a_link_that_stayed_down_stops_no_other_file() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let outcome = copy_each(&CancelToken::default(), vec![0, 1], |item, stop| {
+            let stopped = stopped.clone();
+            async move {
+                if item == 0 {
+                    return Err::<(), _>("The machine stayed unreachable for 3 s".to_owned());
+                }
+                stop.raised().await;
+                stopped.store(true, Ordering::SeqCst);
+                Err(CANCELED.to_owned())
+            }
+        })
+        .await;
+        assert!(outcome.unwrap_err().contains("stayed unreachable"));
+        assert!(!stopped.load(Ordering::SeqCst));
     }
 }
