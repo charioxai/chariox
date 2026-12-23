@@ -216,7 +216,7 @@ const NotificationSubscriptionsTab = memo(function NotificationSubscriptionsTab(
   readonly openTurn: (entry: SubscriptionEntry, turn: NotificationTraceTurn) => void
 }) {
   const liveKernels = useLiveNotificationOutline(navigator, kernels)
-  const { entries: subscriptions, ...subscriptionActions } = usePersonSubscriptions(navigator, liveKernels, true)
+  const { entries: subscriptions, known, ...subscriptionActions } = usePersonSubscriptions(navigator, liveKernels, true)
   // A subscription made again for the same source and subscriber has a new id; the inspector that was open on it follows.
   const inspected = useRef<{ readonly link: string | null; readonly keys: ReadonlySet<string> }>({ link: null, keys: new Set() })
   useEffect(() => {
@@ -226,7 +226,7 @@ const NotificationSubscriptionsTab = memo(function NotificationSubscriptionsTab(
     const successor = selected && link ? subscriptions.find(entry => !keys.has(entry.key) && subscriptionLink(entry) === link) : undefined
     if (successor) select(successor.key)
   }, [subscriptions, selected, select])
-  return <SubscriptionsView navigator={navigator} entries={subscriptions} kernels={liveKernels} actions={subscriptionActions} selected={selected} select={select} openTurn={openTurn} />
+  return <SubscriptionsView navigator={navigator} entries={subscriptions} known={known} kernels={liveKernels} actions={subscriptionActions} selected={selected} select={select} openTurn={openTurn} />
 })
 
 const NotificationSourcesTab = memo(function NotificationSourcesTab({ navigator, kernels, notify, view, show }: {

@@ -64,6 +64,10 @@ const mapRow = (
 const agentNameInRoom = (entry: SubscriptionEntry, agentId: string): string =>
   entry.kernel.projects.flatMap(project => project.rooms).find(room => room.room.id === entry.roomId)?.agents.find(agent => agent.id === agentId)?.name ?? agentId
 
+/** Only a list that every connected machine has answered can be called empty. */
+export const subscriptionsKnown = (kernels: readonly Pick<OutlineKernel, "id" | "connectivity">[], held: readonly { readonly kernel: KernelId | null; readonly data: unknown }[]): boolean =>
+  held.some(holder => holder.data) && kernels.every(kernel => kernel.connectivity.state !== "connected" || held.some(holder => holder.kernel === kernel.id && holder.data))
+
 /** How long after each refused read of a kernel its list is asked for again; after the last, it waits for the Inbox to move. */
 export const subscriptionReadRetryMs: readonly number[] = [1_000, 3_000, 9_000]
 
@@ -152,7 +156,7 @@ export function usePersonSubscriptions(navigator: Navigator, kernels: readonly O
       ...list.responsibilities.map(responsibility => ({ key: `${kernel.id}\u0000${responsibility.roomId}\u0000${responsibility.workflowId}`, kernel, roomId: responsibility.roomId, roomTitle: roomTitle(responsibility.roomId), connected, line: { kind: "person", responsibility } as const })),
     ]
   })
-  return { entries, pause, mode, move, remove }
+  return { entries, known: subscriptionsKnown(kernels, remembered), pause, mode, move, remove }
 }
 
 /** A dry run on the subscription's kernel: who the source's latest event would wake. Nothing is sent and no counter moves. */

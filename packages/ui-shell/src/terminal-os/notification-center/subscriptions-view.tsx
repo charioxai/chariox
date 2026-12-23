@@ -16,7 +16,7 @@ import { MachineRowMenu } from "../machines/row-menu.js"
 import { reportUiError } from "../ui-error.js"
 import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "../ui-actions/settings-commands.js"
 
-type Actions = Omit<ReturnType<typeof usePersonSubscriptions>, "entries">
+type Actions = Omit<ReturnType<typeof usePersonSubscriptions>, "entries" | "known">
 
 const healthWords: Readonly<Record<NotificationSubscriptionHealth, string>> = {
   ok: "OK", paused: "Paused", loop_stopped: "Loop stopped", options_changed: "Options changed", subscriber_gone: "Subscriber is gone", source_gone: "Source is gone",
@@ -83,8 +83,8 @@ const RowChoices = memo(function RowChoices({ entry, row, actions, test, close }
   ]
 })
 
-export const SubscriptionsView = memo(function SubscriptionsView({ navigator, entries, kernels, actions, selected, select, openTurn }: {
-  readonly navigator: Navigator; readonly entries: readonly SubscriptionEntry[]; readonly kernels: readonly OutlineKernel[]; readonly actions: Actions
+export const SubscriptionsView = memo(function SubscriptionsView({ navigator, entries, known, kernels, actions, selected, select, openTurn }: {
+  readonly navigator: Navigator; readonly entries: readonly SubscriptionEntry[]; readonly known: boolean; readonly kernels: readonly OutlineKernel[]; readonly actions: Actions
   readonly selected: string | null; readonly select: (key: string | null) => void; readonly openTurn: (entry: SubscriptionEntry, turn: NotificationTraceTurn) => void
 }) {
   const now = useMinuteNow(entries.length > 0)
@@ -181,6 +181,7 @@ export const SubscriptionsView = memo(function SubscriptionsView({ navigator, en
       columns={subscriptionColumns}
       rows={entries}
       hasActions
+      empty={known ? <div className="placeholder-view"><strong>No subscriptions yet</strong><p>Ask an agent to watch a source for you.</p></div> : null}
       scroll={{}}
       renderRow={entry => {
         const words = rowWords(entry, kernels)
