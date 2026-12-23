@@ -122,6 +122,8 @@ test("Row 1484: RoomBrowser suspends surfaces when ScreenBlankedContext is true 
     }),
   } as unknown as RoomBrowserHost
 
+  // From the start: a timer set before could not be stopped after.
+  t.mock.timers.enable({ apis: ["setTimeout"] })
   const root = createRoot(dom.window.document.getElementById("root")!)
   const renderWithBlanked = async (blanked: boolean, visible = true) => {
     await act(async () => {
@@ -161,7 +163,6 @@ test("Row 1484: RoomBrowser suspends surfaces when ScreenBlankedContext is true 
     assert.equal(winAwake?.getAttribute("data-suspended"), null, "browser surfaces resume immediately when screen wakes")
 
     const suspended = () => dom.window.document.querySelector(".kernel-browser-window")?.getAttribute("data-suspended") ?? null
-    t.mock.timers.enable({ apis: ["setTimeout"] })
     await renderWithBlanked(false, false)
     await act(async () => { t.mock.timers.tick(30_000) })
     assert.equal(suspended(), null, "going home and back finds the page as it was")
@@ -180,8 +181,6 @@ test("Row 1484: RoomBrowser suspends surfaces when ScreenBlankedContext is true 
   } finally {
     await act(async () => { root.unmount() })
     t.mock.timers.reset()
-    // The controller's last question answers before its page is taken away.
-    await new Promise(resolve => setTimeout(resolve, 20))
     dom.window.close()
     ;(globalThis as { window?: unknown }).window = prevWindow
     ;(globalThis as { document?: unknown }).document = prevDoc
