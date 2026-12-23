@@ -292,3 +292,37 @@ fn an_account_check_and_a_first_sign_in_with_an_old_opencode_say_how_to_update()
         );
     }
 }
+
+/// The machine's own OpenCode is version 1; the Project Environment names version 2.
+#[test]
+fn a_start_sets_the_account_up_with_the_opencode_its_project_names() {
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let home = Home::new("opencode-sign-ins-project");
+    let old = home.root.path().join("opencode-1");
+    std::fs::write(&old, "#!/bin/sh\necho 1.19.6\n").unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("CHARIOX_OPENCODE_BIN", &old);
+    let named = opencode_2::write_program(home.root.path());
+    let mut request = crate::provider::LaunchProviderRequest::new(
+        "session-1",
+        "opencode",
+        "opencode",
+        "default",
+        "openai/gpt-5",
+    );
+    request.provider_account_env = home.environment.clone();
+    request.provider_cli_env = crate::provider::ProviderCliEnvironment::from_variables(&[(
+        "CHARIOX_OPENCODE_BIN".into(),
+        named.display().to_string(),
+    )]);
+
+    let launch = crate::provider::plan_opencode_launch(Some(&request)).unwrap();
+
+    assert_eq!(
+        launch.pty_program.as_deref(),
+        Some(named.display().to_string().as_str())
+    );
+    assert!(is_up_to_date(&home.root.path().join("data")));
+}

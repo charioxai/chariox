@@ -219,7 +219,7 @@ fn plan_opencode_request_with_port(
 ) -> Result<ProviderLaunchResult, DaemonError> {
     let executable = resolve_opencode_executable_for_launch(Some(request))?;
     require_opencode_2(&executable)?;
-    hand_over_opencode_sign_ins(&request.provider_account_env)?;
+    sign_ins::hand_over_opencode_sign_ins_to(&executable, &request.provider_account_env)?;
     let base_url = (port > 0).then(|| format!("http://127.0.0.1:{port}"));
     let mut environment = runtime_mcp_env(Some(request))?;
     environment.extend(request.provider_account_env.clone());

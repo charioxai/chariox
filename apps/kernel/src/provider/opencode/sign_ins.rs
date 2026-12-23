@@ -73,7 +73,14 @@ fn with_account<T>(
     environment: &BTreeMap<String, String>,
     work: impl FnOnce(&Account) -> Result<T, DaemonError>,
 ) -> Result<T, DaemonError> {
-    let executable = super::resolve_opencode_executable()?;
+    with_account_of(super::resolve_opencode_executable()?, environment, work)
+}
+
+fn with_account_of<T>(
+    executable: PathBuf,
+    environment: &BTreeMap<String, String>,
+    work: impl FnOnce(&Account) -> Result<T, DaemonError>,
+) -> Result<T, DaemonError> {
     super::require_opencode_2(&executable)?;
     let account = Account {
         executable,
@@ -234,6 +241,20 @@ fn is_up_to_date(data_home: &Path) -> bool {
 pub(crate) fn hand_over_opencode_sign_ins(
     environment: &BTreeMap<String, String>,
 ) -> Result<(), DaemonError> {
+    match super::resolve_opencode_executable() {
+        Ok(executable) => hand_over_opencode_sign_ins_to(&executable, environment),
+        // Nothing to set up; the start that follows says that OpenCode is missing.
+        Err(DaemonError::ProviderExecutableNotFound { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The same with the program that starts next. A Project Environment can name another one than the
+/// machine's own.
+pub(super) fn hand_over_opencode_sign_ins_to(
+    executable: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<(), DaemonError> {
     let Ok(data_home) = data_home(environment) else {
         return Ok(());
     };
@@ -241,11 +262,9 @@ pub(crate) fn hand_over_opencode_sign_ins(
         return Ok(());
     }
     // Version 1 would show the person its own sign-in instead of the way to update.
-    if let Ok(executable) = super::resolve_opencode_executable() {
-        super::require_opencode_2(&executable)?;
-    }
+    super::require_opencode_2(executable)?;
     let waiting = data_home.join(SIGN_INS_FILE).exists();
-    let done = with_account(environment, |account| {
+    let done = with_account_of(executable.to_path_buf(), environment, |account| {
         // Another start may have done it while this one waited.
         if is_up_to_date(data_home) {
             return Ok(());
@@ -253,8 +272,6 @@ pub(crate) fn hand_over_opencode_sign_ins(
         account.refresh()
     });
     match done {
-        // Nothing to set up; the start that follows says that OpenCode is missing.
-        Err(DaemonError::ProviderExecutableNotFound { .. }) => Ok(()),
         // No sign-in is lost: the start that follows says itself what is wrong with OpenCode.
         Err(error) if !waiting => {
             crate::logging::warn_with_fields(
