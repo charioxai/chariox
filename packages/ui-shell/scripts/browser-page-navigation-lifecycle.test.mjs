@@ -282,3 +282,36 @@ test("a picture of the page stays until the copy has its images and fonts; witho
     await nav.close()
   }
 })
+
+test("the picture of the page before does not hold the next page back until its images are here", async () => {
+  const { BrowserNavigationTransition } = await loadPageNavigationModule()
+  const { canvas, container } = makeFakeDom()
+  const asked = [], shown = []
+  let showFrame, current = "doc-1"
+  const packet = document_id => ({ document_id, sequence: 1, css_width: 800, css_height: 600, snapshot_complete: true })
+  const display = {
+    documentId: "doc-1", viewport: { width: 800, height: 600 },
+    next: () => new Promise(resolve => { showFrame = () => resolve(true) }),
+    async input() { return {} }, async close() { showFrame?.() },
+  }
+  const nav = new BrowserNavigationTransition({
+    canvas, container, attach: async () => display, video() {}, mirrorPaint(painted) { shown.push(painted.document_id) }, diagnostic() {},
+    mirror: () => ({ renderer: { get documentId() { return current }, readyForHandover: async progressive => { asked.push(progressive); return progressive }, handover() {} }, synchronize: async () => packet(current) }),
+  })
+  try {
+    nav.begin(packet("doc-1"))
+    for (let i = 0; i < 4; i++) await flush()
+    showFrame()
+    for (let i = 0; i < 4; i++) await flush()
+    assert.equal(nav.shownDocument, "doc-1")
+    // A second link, and no picture of its page yet.
+    current = "doc-2"
+    nav.begin(packet("doc-2")); nav.packet(packet("doc-2"))
+    for (let i = 0; i < 6; i++) await flush()
+    assert.equal(nav.shownDocument, "doc-1", "only the page before has a picture")
+    assert.deepEqual([...new Set(asked)], [true])
+    assert.deepEqual(shown, ["doc-2"])
+  } finally {
+    await nav.close()
+  }
+})
