@@ -11,7 +11,7 @@ import { reportUiError } from "./ui-error.js"
 export const talkWhileLockedRisk = "Someone who imitates your voice, or plays a recording of it, can use your Apps and give your agents work while the phone is locked."
 
 /** How it is used, on the question and in Settings. */
-export const talkWhileLockedUse = "Press the power button twice and speak. The phone answers only your voice, once you have recorded it in Settings → Voice."
+export const talkWhileLockedUse = "Press the power button twice and speak. The phone answers only you: record your voice in Settings → Voice."
 
 /** Tells the phone which agent is open on its screen, and returns whether the person still has to be asked. */
 export function useTalkWhileLocked(
