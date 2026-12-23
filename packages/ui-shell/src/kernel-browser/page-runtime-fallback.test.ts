@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { notePageSite } from "../kernel/mirror-input-page.js"
+import { notePageSite, shownPageOfTab } from "../kernel/mirror-input-page.js"
 import { startBrowserPage } from "./page-runtime.js"
 
 const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0))
@@ -348,4 +348,63 @@ for (const site of ["same", "other", "unknown"] as const) test(`row 1667: typing
   assert.deepEqual(sent, site === "same" ? ["secret"] : [])
   assert.equal(lost.length, site === "same" ? 0 : 1)
   const closing = runtime.close(); for (const resolve of shown) resolve(false); await closing
+})
+
+for (const [name, before, arrives] of [["a tab that showed no page yet: its first page gets what was typed", undefined, true], ["a view started anew keeps the tab's last page: another site gets nothing", "kept-1", false], ["a view started anew on the same page: typing goes on", "kept-2", true]] as const) test(`row 1667: ${name}`, async () => {
+  const { container, canvas } = fakeSurface()
+  notePageSite("kept-1", "https://shop.example/"); notePageSite("kept-2", "https://bank.example/")
+  const shownPage = shownPageOfTab(`tab-${name}`)
+  if (before) shownPage.document_id = before
+  const sent: string[] = [], lost: string[] = []
+  let document: string | undefined, release = (_changed: boolean) => {}
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 432, send: async <T>() => ({} as T) }, binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas,
+      shownPage: shownPageOfTab(`tab-${name}`), onMode() {}, onError: message => { if (message) lost.push(message) }, onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("a 432 machine never mirrors"),
+      display: (async () => ({
+        viewport: { width: 910, height: 460 }, get documentId() { return document },
+        next: () => new Promise<boolean>(resolve => { release = resolve }),
+        input: async (value: { text?: string }) => { sent.push(String(value.text)) }, close: async () => { release(false) },
+      })) as any,
+    },
+  )
+  try {
+    await tick(); await tick()
+    for (const text of "abcdef") runtime.input({ kind: "text", text })
+    await tick(); assert.deepEqual(sent, [])
+    document = "kept-2"; release(true)
+    for (let i = 0; i < 40 && sent.length < 6 && !lost.length; i++) await new Promise(resolve => setTimeout(resolve, 5))
+    runtime.input({ kind: "text", text: "g" }); await tick()
+    assert.equal(sent.join(""), arrives ? "abcdefg" : "g")
+    assert.equal(lost.length, arrives ? 0 : 1)
+    assert.equal(shownPage.document_id, "kept-2", "the next view of the tab starts from this page")
+  } finally { await runtime.close() }
+})
+
+test("row 1667: the document the person sees is the copy's, and the video's once the video is over it", async () => {
+  const { container, canvas } = fakeSurface()
+  Object.assign(canvas, { hidden: true })
+  const renderer: { frame: object; painted: boolean; shownDocument: string; seenDocument?: () => string | undefined } = { frame: { focus() {} }, painted: true, shownDocument: "seen-copy" }
+  let handlers: any
+  const frames: ((changed: boolean) => void)[] = []
+  const runtime = startBrowserPage(
+    { client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) }, binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError() {}, onMirror() {} },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => { handlers ??= h; return { renderer, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } }) as any,
+      display: (async () => ({ tabDisplay: true, viewport: { width: 910, height: 460 }, documentId: "seen-video", park: async () => {}, next: () => new Promise<boolean>(resolve => { frames.push(resolve) }), input: async () => {}, close: async () => {} })) as any,
+    },
+  )
+  await tick()
+  handlers.packet({ wire: 2, sequence: 1, document_id: "seen-copy", reset: true, snapshot_complete: true, css_width: 910, css_height: 460, scroll: [0, 0] })
+  assert.equal(renderer.seenDocument!(), "seen-copy")
+  await new Promise(resolve => setTimeout(resolve, 260))
+  handlers.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+  await tick(); frames.at(-1)!(true); await tick(); await tick()
+  assert.equal(canvas.hidden, false)
+  assert.equal(renderer.seenDocument!(), "seen-video")
+  const closing = runtime.close(); for (const resolve of frames) resolve(false); await closing
 })

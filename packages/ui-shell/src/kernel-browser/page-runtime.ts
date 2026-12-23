@@ -19,7 +19,7 @@ import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.j
 import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure, isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
 import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type TypingAction } from "../kernel/mirror-typing-hold.js"
 import { captureRecoveryTyping, type RecoveryCapture } from "./recovery-typing.js"
-import { pageOfFrame, staysOnSite } from "../kernel/mirror-input-page.js"
+import { staysOnSite, type ShownPage } from "../kernel/mirror-input-page.js"
 import { LinkProbe } from "@chariox/kernel-transport/link-probe"
 import { Mirror2RegionConsumer, pageRegionMinimumProtocolVersion, type Mirror2RegionBinding } from '../kernel/browser-mirror2-regions.js'
 import { BrowserMirrorFlow, MirrorAttachmentChanged, MirrorFlowClosed } from "./mirror-transport.js"
@@ -105,6 +105,8 @@ export function startBrowserPage(options: {
   displayRoot?: HTMLElement
   /** A region popup follows the existing viewport and must not lay out the shared Tab again. */
   fixedViewport?: boolean
+  /** The page this tab last had on screen, kept by the host across views of the tab. */
+  shownPage?: ShownPage
   mirrorRetryMs?: number
   mirrorBusyRetryMs?: number
   /** How often a view that cannot hear the kernel asks whether it is back (default 750 ms). */
@@ -247,15 +249,21 @@ export function startBrowserPage(options: {
   // Typing that arrives while the video has no displayed document (a new subscription before its first frame, or a
   // reconnect) is kept in order and sent once a document shows, as the mirror keeps what is typed while it reconnects.
   const heldTyping:{value:KernelBrowserInput;page:string|undefined}[]=[]
-  // The document last on screen, as copy or as video: what is typed while the video has none was typed for it.
-  let shownDocument:string|undefined
+  // The document last on screen, as copy or as video: what is typed while the video has none was typed for it. Before the
+  // tab showed any page, typing is for the first one.
+  const shownPage=options.shownPage??{}
   let heldTimer:ReturnType<typeof setTimeout>|undefined
   const dropHeldTyping=()=>{heldTyping.length=0;clearTimeout(heldTimer);heldTimer=undefined}
   const teardownMs=options.teardownMs??3000
   let captureOff:RecoveryCapture|undefined
-  const captureKeys=(frame:HTMLIFrameElement)=>{
+  // The document the person sees, which is not always the live copy's: the video or a held copy can be over it, and a page
+  // visited before or the previous page stays until the next one paints.
+  const seenDocument=(renderer:Mirror2['renderer'])=>
+    (options.canvas.hidden===false||heldMirror&&heldMirror.renderer!==renderer?undefined:renderer.shownDocument)??shownPage.document_id
+  const captureKeys=(renderer:Mirror2['renderer'])=>{
+    const frame=renderer.frame
     if(captureOff){captureOff.refocus();return}
-    captureOff=frame.ownerDocument&&options.container.ownerDocument?captureRecoveryTyping(frame,options.container,(action,pin)=>typing.hold(action,pageOfFrame(frame),pin)):undefined
+    captureOff=frame.ownerDocument&&options.container.ownerDocument?captureRecoveryTyping(frame,options.container,(action,pin)=>typing.hold(action,seenDocument(renderer),pin)):undefined
   }
   function restoreChromeFocus(includeBand=false) {
     if(!active||!watched.value||options.inputAllowed?.()===false)return
@@ -433,7 +441,7 @@ export function startBrowserPage(options: {
       mirrorPixels={width:mirrorViewport.width*packet.device_scale_factor,height:mirrorViewport.height*packet.device_scale_factor}
       if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.hidden=true
       videoPainted=false
-      shownDocument=packet.document_id
+      shownPage.document_id=packet.document_id
       dropHeldTyping()
       options.onMode("mirror")
       const position = JSON.stringify([packet.scroll, packet.focused, packet.selection, packet.fragment])
@@ -485,7 +493,7 @@ export function startBrowserPage(options: {
         diagnostic:(stage,error,sequence)=>{if(active&&current){
           // Keep the last frame, but take typing before the renderer's bounded
           // credit retry can retire its input queue or make its iframe inert.
-          if(stage==='mirror_credit_retry'&&isTypingLinkFailure(error)&&!first&&mirror2&&!isBrowserUnavailableError(error)){typingPaused=true;handOverTyping(mirror2);captureKeys(mirror2.renderer.frame);if(displayReady?.value!==false){probe.start(true);options.onError("Reconnecting… what you type is kept")}}
+          if(stage==='mirror_credit_retry'&&isTypingLinkFailure(error)&&!first&&mirror2&&!isBrowserUnavailableError(error)){typingPaused=true;handOverTyping(mirror2);captureKeys(mirror2.renderer);if(displayReady?.value!==false){probe.start(true);options.onError("Reconnecting… what you type is kept")}}
           diagnostic(stage,error,{wire:2,sequence})
         }},
         heldTyping:(action,page,pin)=>{if(isHeldAction(action))typing.hold(action,page,pin)},
@@ -498,6 +506,7 @@ export function startBrowserPage(options: {
           present(packet)
         },presented:present},{preserveFrameOnFailure:true,retention,preattachedSubscription,liveCredits:()=>watched.value?Number.POSITIVE_INFINITY:1})
       own=attached
+      attached.renderer.seenDocument=()=>seenDocument(attached.renderer)
       attached.renderer.typeAheadGate=()=>!!transition?.holdsClick||!!heldClicks?.pending
       attached.renderer.onContextMenu=request=>{if(active&&current)options.onContextMenu?.(request)}
       if (!active) { await attached.close().catch(() => {}); return {failure:"closed",painted:false,completed:false} }
@@ -529,7 +538,7 @@ export function startBrowserPage(options: {
           handOverTyping(mirror2)
           const previous=heldMirror
           heldMirror=mirror2
-          captureKeys(mirror2.renderer.frame)
+          captureKeys(mirror2.renderer)
           closing.push(previous?.close(),mirror2.close({preserveFrame:true}))
         }else closing.push(mirror2?.close())
         // A concurrent page close must join this bounded teardown through done,
@@ -832,10 +841,10 @@ export function startBrowserPage(options: {
     let lost=false
     while(active&&heldTyping.length&&videoShowsDocument()){
       const {value,page}=heldTyping.shift()!
-      if(!videoReportsDocuments()||staysOnSite(page,videoDocument()))sendDisplayInput(value);else lost=true
+      if(!page||!videoReportsDocuments()||staysOnSite(page,videoDocument()))sendDisplayInput(value);else lost=true
     }
     if(lost)options.onError("Another page opened, so what you typed was dropped. Type it again.")
-    shownDocument=videoDocument()??shownDocument
+    shownPage.document_id=videoDocument()??shownPage.document_id
     if(!heldTyping.length){clearTimeout(heldTimer);heldTimer=undefined}
   }
   const done=run().finally(async()=>{releaseHeld();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{})})
@@ -898,7 +907,7 @@ export function startBrowserPage(options: {
       if(!active||options.inputAllowed?.()===false)return
       if(active&&(value.kind==="text"||value.kind==="key")&&(heldTyping.length||!videoShowsDocument())){
         if(heldTyping.length>=HELD_TYPING_LIMIT){options.onError("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
-        heldTyping.push({value,page:shownDocument})
+        heldTyping.push({value,page:shownPage.document_id})
         heldTimer??=setTimeout(()=>{dropHeldTyping();if(active)options.onError("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
         flushHeldTyping()
         return

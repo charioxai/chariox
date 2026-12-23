@@ -577,7 +577,7 @@ export class BrowserMirror2Renderer {
     const action = keyAction(event.key, event.shiftKey)
     if (!action) return false
     event.preventDefault()
-    if (this.typeAhead.length < 64) this.typeAhead.push({ action, at: performance.now(), page: pageOfFrame(this.navigation.shownFrame) })
+    if (this.typeAhead.length < 64) this.typeAhead.push({ action, at: performance.now(), page: this.seenDocument ? this.seenDocument() : this.shownDocument })
     this.flushTypeAhead()
     return true
   }
@@ -589,6 +589,10 @@ export class BrowserMirror2Renderer {
     const element = target as Element | null
     return element?.matches?.('[data-room-browser]') === true && element.contains?.(this.frame) === true
   }
+  /** The document this copy has on screen. */
+  get shownDocument(): string | undefined { return pageOfFrame(this.navigation.shownFrame) }
+  /** Something else can cover this copy (the video, a held copy): its host names the document the person sees. */
+  seenDocument?: () => string | undefined
   /** A click kept on the previous page goes to the new copy first: the keys typed after it wait until it is replayed or dropped. */
   typeAheadGate?: () => boolean
   releaseTypeAhead(): void { if (this.typeAhead.length) this.flushTypeAhead() }
@@ -599,7 +603,7 @@ export class BrowserMirror2Renderer {
     this.typeAhead = fresh
     if (!this.acceptsInput || this.typeAheadGate?.()) return
     this.typeAhead = []
-    for (const key of fresh) if (staysOnSite(key.page, this.documentId)) this.enqueue(key.action); else this.onInputDropped?.('other_site')
+    for (const key of fresh) if (!key.page || staysOnSite(key.page, this.documentId)) this.enqueue(key.action); else this.onInputDropped?.('other_site')
   }
   // first visible navigation paint, after a paint opportunity.
   // Keep identity local; diagnostics contain only the fixed stage and durations.
@@ -4077,7 +4081,7 @@ function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
   const key = action.key === 'k' ? 'Ctrl+K' : action.key === 'Enter' ? 'Ctrl+Enter' : action.modifiers & 8 ? 'Ctrl+Shift+Z' : 'Ctrl+Z'
   return { kind: 'key', key }
 }
-type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'holdPendingTyping' | 'pin' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
+type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'holdPendingTyping' | 'pin' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
 // A failure streak that outlives this with no packet is terminal (the runtime then
 // shows protected video and retries later); shorter streaks back off.
 const FAILING_MS = 15_000
