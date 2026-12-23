@@ -14,6 +14,7 @@ import { PhoneSheet } from "./phone-sheet.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { markPressed, useFastTouchTap } from "./use-fast-touch-tap.js"
+import { useFirstPicture } from "./use-first-picture.js"
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react"
 import { RoomViewRegistryContext } from "./room-view-registry-context.js"
 import { agentsOfRoom, kernelConnectivity, kernelSpeaksRoomBrowserDownloads, plainFailureText, type AgentSummary, type AppWindowMode, type ClientStorage, pendingRoom, paneDecisions, roomsOf, changeWorkflow, type FilesRegistryApi, type KernelId, type RoomChange, type Navigator, type RoomAgent, type RoomBanner, type RoomDecision, type RoomSession } from "@chariox/terminal-domain"
@@ -163,7 +164,10 @@ export const RoomWindow = memo(function RoomWindow({ favorite, prepared, navigat
   const steadyViews = useSteadyActions(views)
   const favoriteOn = favorite?.on
   const steadyFavorite = useMemo(() => favoriteOn === undefined ? undefined : { on: favoriteOn, toggle: steady.toggleFavorite }, [favoriteOn, steady])
-  if (!kernelId || !roomId) return null
+  // On the phone the window shows first and its Room, the largest single drawing there is, right after that picture: a tap is answered before the
+  // Room is built. A wide screen builds it at once, so a Room moved to another window is not empty for a moment.
+  const windowShown = useFirstPicture(useCompact())
+  if (!kernelId || !roomId || !windowShown) return null
   const active = prepared?.room ?? (creating ? waiting : session ?? waiting)
   return active ? <ConnectedRoom {...(steadyFavorite ? { favorite: steadyFavorite } : {})} preparedWorkflows={prepared?.workflows} onClose={steady.onClose} onRenamed={steady.onRenamed} navigator={navigator} session={active} kernelId={kernelId} roomId={roomId} live={creating === null} tab={tab} deskActive={deskActive} focused={focused} onTarget={steady.onTarget} roomBrowser={roomBrowser} files={files} views={steadyViews} storage={storage} principal={principal} rememberedPrincipal={rememberedPrincipal} /> : null
 })
