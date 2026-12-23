@@ -866,10 +866,10 @@ impl ReplyProgress {
         if self.dropped {
             return;
         }
-        if !self.words.is_empty() || (conversation.is_muted() && !self.begun) {
-            self.words.push(text);
-        } else {
+        if self.begun {
             conversation.voice_said(&text);
+        } else {
+            self.words.push(text);
         }
     }
 

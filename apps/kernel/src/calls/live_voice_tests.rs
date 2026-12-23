@@ -2241,6 +2241,11 @@ async fn row_1845_a_mute_between_two_live_replies_holds_only_the_second() {
         line.total_bytes_written() >= sent + 100 * BYTES_PER_MS
     })
     .await;
+    // The second reply is there, words and sound, before the mute: it waits behind the first.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!phone
+        .agent_lines(&call_id)
+        .contains(&"They open at nine.".to_owned()));
     phone.mute(&call_id, true).await;
     let silent_at = line.total_bytes_written();
     until("the person hears the first reply out", || {
