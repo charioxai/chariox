@@ -179,7 +179,7 @@ impl AppPackagePreparation {
             // only; without one the enrolled legacy path stays usable.
             let portable_only =
                 chariox_app_runtime::worker_process::wasm::WasmRuntime::beside_kernel().is_ok()
-                    || service.node_runtime_available();
+                    || service.node_runtime_unavailable().is_none();
             service.prepare_at(
                 &trusted_owner,
                 &upload_handle,
