@@ -3,7 +3,7 @@
 import { useCompact } from "../terminal-os/use-compact.js"
 import { PhoneBrowserPages } from "./phone-browser-pages.js"
 import type { BrowserAgentLine } from "./tab-text.js"
-import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from "react"
 import { createRoot } from "react-dom/client"
 import { multidomainEnabled } from "../platform/multidomain-feature.js"
 import { BrowserPagePlaceholder, BrowserPageSurface } from "./BrowserPageSurface.js"
@@ -28,9 +28,8 @@ import { supportsBrowserChromePopups, supportsBrowserLiveResize, supportsBrowser
 import { browserMirrorViewport, type BrowserViewport } from "./input.js"
 import { BrowserDialog } from "./BrowserDialog.js"
 import { BrowserSessionTools } from "./BrowserSessionTools.js"
-import { newestBrowserPicture } from "./last-picture.js"
+import { NewestPicture } from "./newest-picture.js"
 import { HOVER_WARM_MS } from "./warm-tabs.js"
-import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
 import { useAgentPointer } from "./AgentPointer.js"
 import { bindBrowserNavigation } from "./navigation.js"
 import { setKernelBrowserVisible } from "./visibility.js"
@@ -578,15 +577,6 @@ export function nativeWindowBox(area: { width: number; height: number } | null, 
   const scale = Math.min(area.width / page.width, area.height / (bandHeight + page.height))
   const width = page.width * scale, height = (bandHeight + page.height) * scale
   return { box: { left: (area.width - width) / 2, top: 0, width, height }, band: bandHeight * scale }
-}
-/** BROWSER-UX-COLD-OPEN: until the view knows which Tab it shows, its Room's Browser paints the last picture it had; `children` when there is none. */
-function NewestPicture({ children }: { children: ReactNode }) {
-  const [image, setImage] = useState<string | null>(null)
-  const marker = useCallback((element: HTMLElement | null) => {
-    const kernel = element?.closest<HTMLElement>("[data-room-window]")?.dataset.roomKernelId
-    setImage(kernel ? newestBrowserPicture(kernel) : null)
-  }, [])
-  return <><i hidden ref={marker} />{image ? <img className="kernel-browser-page-picture" alt="" draggable={false} src={image} ref={element => { if (element) excludeCaptureNode(element) }} /> : children}</>
 }
 function useElementSize(): { ref: (element: HTMLDivElement | null) => void; element: HTMLDivElement | null; size: { width: number; height: number } | null } {
   const [element, setElement] = useState<HTMLDivElement | null>(null)
