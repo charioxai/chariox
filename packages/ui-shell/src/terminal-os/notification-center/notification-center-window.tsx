@@ -19,6 +19,7 @@ import {
 } from "../data/use-person-inbox.js"
 import { usePersonInboxAppRules, useUnconfirmedInboxes } from "../data/use-notification-center-inbox.js"
 import { subscriptionLink, usePersonSubscriptions, type SubscriptionEntry } from "../data/use-person-subscriptions.js"
+import { useKeptTab } from "../use-kept-tab.js"
 import { useCompact } from "../use-compact.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { DictationMenu } from "../dictation-menu.js"
@@ -44,6 +45,8 @@ import { openInboxTarget } from "./open-inbox-target.js"
 import { OriginBadge, originIconName } from "./origin-badge.js"
 import { SourcesPane, type SourcesView } from "./sources-pane.js"
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
+
+const centerTabs = ["inbox", "subscriptions", "sources"] as const
 
 const notificationCenterHeadStyles = machinesStyles + notificationCenterStyles
 warmHeadStyle("notification-center", notificationCenterHeadStyles)
@@ -267,7 +270,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   activeRef.current = active
   const [folded, setFolded] = useState<ReadonlySet<string>>(new Set())
   const [grouped, setGrouped] = useState(false)
-  const [tab, setTab] = useState<"inbox" | "subscriptions" | "sources">("inbox")
+  const [tab, setTab] = useKeptTab("notification-center", centerTabs)
   const [machineFilter, setMachineFilter] = useState<KernelId | "all">("all")
   const [originFilter, setOriginFilter] = useState<OriginFilter>("all")
   const [openFilter, setOpenFilter] = useState<"machine" | "origin" | null>(null)
