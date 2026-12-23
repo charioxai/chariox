@@ -344,7 +344,6 @@ pub(super) fn settle(seconds: u64) {
 
 /// Waits for what the watch does by itself. How soon depends on how much processor time the
 /// commands and the watch get, so a busy machine only makes it later.
-#[cfg(target_os = "linux")]
 pub(super) fn until(what: &str, mut seen: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
     while !seen() {
