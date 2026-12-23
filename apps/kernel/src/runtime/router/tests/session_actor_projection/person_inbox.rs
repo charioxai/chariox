@@ -1070,12 +1070,7 @@ async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_cleara
         .unwrap();
     router
         .runtime_state
-        .notify_incoming_sms(
-            DEFAULT_LOCAL_USER_ID,
-            "thread-1",
-            "sms-msg-1",
-            "Sam",
-        )
+        .notify_incoming_sms(DEFAULT_LOCAL_USER_ID, "thread-1", "sms-msg-1", "Sam")
         .await
         .unwrap();
 

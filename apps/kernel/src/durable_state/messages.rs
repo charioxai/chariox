@@ -11,7 +11,7 @@ use crate::local::{
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
-pub(super) mod forget;
+pub(crate) mod forget;
 #[cfg(test)]
 mod forget_tests;
 

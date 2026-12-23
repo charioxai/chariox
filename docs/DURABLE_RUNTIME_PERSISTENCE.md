@@ -88,6 +88,21 @@ growth even when physical file size cannot shrink automatically. Operators shoul
 not run a full vacuum without a backup, an explicit maintenance window and enough
 free space for SQLite's copy requirements.
 
+### Deleted text messages
+
+The words of a text message are kept only with the text itself; its event in the
+log has neither words nor number. A deletion overwrites what it frees, writes the
+remaining texts into fresh pages and truncates the write-ahead file.
+
+There is one exception to the rule against a full vacuum. Older versions left the
+words of deleted texts in the log, in notices and in free or half-used pages. The
+start clears the log and the notices, a step bounded by the number of texts. The
+running kernel then writes the state file anew once, only on a machine that has had
+texts. This never delays readiness. It needs free space of twice the file, and it
+gives way to every write that arrives: such a try changes nothing and is repeated a
+minute later. After 30 tries that gave way, one goes through and other writes wait
+for it. A failed try is repeated after an hour.
+
 ## Configuration
 
 The `[state]` checkpoint controls are:

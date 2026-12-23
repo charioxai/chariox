@@ -251,6 +251,13 @@ struct DurableWriterHealth {
     received: AtomicU64,
 }
 
+impl DurableWriterHealth {
+    /// A request stands in the writer's queue.
+    fn write_waits(&self) -> bool {
+        self.enqueued.load(Ordering::Acquire) > self.received.load(Ordering::Acquire)
+    }
+}
+
 /// The durable writer's queue depth and its commit counters since the kernel started.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DurableWriterHealthSnapshot {
@@ -580,7 +587,7 @@ impl DurableKernelStateStore {
 
     pub(crate) fn open_owned(path: PathBuf) -> Result<Self, DaemonError> {
         let owner = owner::acquire(&path)?;
-        messages::forget::remove_words_left_by_older_versions(&path);
+        messages::forget::clear_words_left_by_older_versions(&path);
         let mut store = Self::open(path)?;
         store._owner = Some(Arc::new(owner));
         // A deadline counts uptime: the time this kernel was stopped is given back before anything reads it.
@@ -2234,7 +2241,7 @@ fn run_durable_writer_with(
                 continue;
             }
             DurableWriterRequest::StorageMaintenance(request) => {
-                storage_maintenance::execute(&mut connection, *request);
+                storage_maintenance::execute(&mut connection, *request, &health);
                 continue;
             }
             DurableWriterRequest::WorkflowNotification(request) => {

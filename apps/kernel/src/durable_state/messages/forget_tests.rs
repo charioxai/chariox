@@ -1,9 +1,11 @@
 //! Row 1935: after a deletion, and after the first start on an older folder, no file of the
 //! folder holds the words. All texts here are made up.
+use super::forget::LeftWords;
 use super::*;
 use crate::test_temp_dir::TestTempDir;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const OWNER: &str = "owner";
@@ -87,6 +89,16 @@ fn assert_whole(store: &DurableKernelStateStore, folder: &Path, numbers: &[usize
             "the search finds a text that is there"
         );
     }
+}
+
+/// Whether the file was written anew since texts were deleted under an older version.
+fn rewritten(folder: &TestTempDir) -> bool {
+    Connection::open(folder.path().join("kernel.db"))
+        .unwrap()
+        .query_row("SELECT file_rewritten FROM sms_words_removed", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
 }
 
 fn open(folder: &TestTempDir) -> DurableKernelStateStore {
@@ -243,8 +255,10 @@ fn row1935_the_first_start_removes_the_words_of_texts_deleted_before() {
     );
 
     let store = open(&folder);
-    assert_gone(folder.path(), &deleted);
-    assert_whole(&store, folder.path(), &kept);
+    assert!(
+        !rewritten(&folder),
+        "the start does not wait for a new file"
+    );
     let events = store.load_events_after(0).unwrap();
     let texts: Vec<_> = events
         .iter()
@@ -254,6 +268,13 @@ fn row1935_the_first_start_removes_the_words_of_texts_deleted_before() {
     assert!(events
         .iter()
         .all(|event| !event.payload.to_string().contains("Zaunkoenig")));
+    assert_eq!(
+        store.finish_removing_left_words(true).unwrap(),
+        LeftWords::Gone
+    );
+    assert!(rewritten(&folder));
+    assert_gone(folder.path(), &deleted);
+    assert_whole(&store, folder.path(), &kept);
     // An open notice still shows its newest unread text.
     let notices = store.person_inbox_state(OWNER, 2).unwrap().notices;
     assert_eq!(notices.len(), 5);
@@ -270,6 +291,38 @@ fn row1935_the_first_start_removes_the_words_of_texts_deleted_before() {
     assert_gone(folder.path(), &[last]);
     drop(store);
     assert_whole(&open(&folder), folder.path(), &kept);
+}
+
+#[test]
+fn row1935_the_new_file_waits_while_another_write_waits() {
+    let folder = TestTempDir::new("texts-give-way");
+    let deleted: Vec<usize> = (0..60).filter(|number| number % 2 == 0).collect();
+    let kept: Vec<usize> = (0..60).filter(|number| number % 2 == 1).collect();
+    older_folder(&folder, &deleted, 60);
+    let store = open(&folder);
+    let there = texts_in(folder.path());
+    assert!(deleted.iter().any(|number| there.contains(number)));
+
+    // As the queue looks while a write stands in it.
+    let queued = &store.writer.health.enqueued;
+    queued.fetch_add(1, Ordering::AcqRel);
+    assert_eq!(
+        store.finish_removing_left_words(true).unwrap(),
+        LeftWords::GaveWay
+    );
+    assert!(!rewritten(&folder));
+    assert_whole(&store, folder.path(), &kept);
+    store.record_sms_message(text(61)).unwrap();
+
+    // After enough tries that gave way, one goes through.
+    assert_eq!(
+        store.finish_removing_left_words(false).unwrap(),
+        LeftWords::Gone
+    );
+    queued.fetch_sub(1, Ordering::AcqRel);
+    assert_gone(folder.path(), &deleted);
+    assert_whole(&store, folder.path(), &kept);
+    assert_whole(&store, folder.path(), &[61]);
 }
 
 #[test]
@@ -292,6 +345,10 @@ fn row1935_a_removal_that_was_cut_short_goes_on_at_the_next_start() {
     drop(connection);
     assert!(texts_in(folder.path()).contains(&3));
     let store = open(&folder);
+    assert_eq!(
+        store.finish_removing_left_words(true).unwrap(),
+        LeftWords::Gone
+    );
     assert_gone(folder.path(), &[3]);
     assert_whole(&store, folder.path(), &[1]);
 }
