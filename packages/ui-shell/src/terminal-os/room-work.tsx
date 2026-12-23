@@ -134,11 +134,11 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
       <div role="status" key={banner.id} className={`pane-work-status ${leaving ? "ap-leave" : "ap-enter"}`} inert={leaving} data-banner-id={banner.id} data-sending={!phone && banner.outcome === "Sending…" ? "true" : undefined}>
         <span className="work-kind" data-tooltip={kind !== banner.label ? banner.label : undefined}>{kind}</span>
         {phone ? (
-          queued || inQueue(banner) ? <ActionControl action="agent.queue"><button {...inspectProps}><span>{banner.text}</span></button></ActionControl>
-            : banner.triggerId ? <ActionControl action="agent.trigger"><button {...inspectProps}><span>{banner.text}</span></button></ActionControl>
-            : banner.processId ? <ActionControl action="room.job"><button {...inspectProps}><span>{banner.text}</span></button></ActionControl>
-            : banner.revokeId ? <ActionControl action="room.sudo"><button {...inspectProps}><span>{banner.text}</span></button></ActionControl>
-            : <PhoneLocalButton data-phone-local="work-inspect" {...inspectProps}><span>{banner.text}</span></PhoneLocalButton>
+          queued || inQueue(banner) ? <ActionControl action="agent.queue"><button {...inspectProps}><span>{banner.text}</span><Icon name="chevron" /></button></ActionControl>
+            : banner.triggerId ? <ActionControl action="agent.trigger"><button {...inspectProps}><span>{banner.text}</span><Icon name="chevron" /></button></ActionControl>
+            : banner.processId ? <ActionControl action="room.job"><button {...inspectProps}><span>{banner.text}</span><Icon name="chevron" /></button></ActionControl>
+            : banner.revokeId ? <ActionControl action="room.sudo"><button {...inspectProps}><span>{banner.text}</span><Icon name="chevron" /></button></ActionControl>
+            : <PhoneLocalButton data-phone-local="work-inspect" {...inspectProps}><span>{banner.text}</span><Icon name="chevron" /></PhoneLocalButton>
         ) : banner.goal ? (
           <button type="button" className="work-copy" data-action="inspect-work" aria-haspopup="dialog" aria-label={`Open ${banner.label}: ${banner.text}`} title={banner.need ?? banner.text} onClick={event => { event.currentTarget.focus(); inspect(banner.id) }}>
             <span>
