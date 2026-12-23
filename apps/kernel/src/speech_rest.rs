@@ -33,23 +33,28 @@ pub(crate) enum Rest {
 }
 
 /// Loads what a question to the locked phone needs, one after the other in the order it is needed: the words, whose
-/// voice it is, and the voice that answers. Nothing more loads once it is not wanted any more, as after the unlock.
+/// voice it is, and the voice that answers. Nothing more loads once it is not wanted any more, as after the unlock; then
+/// the answer is `false`.
 #[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
 pub(crate) fn load_in_order(
     wanted: impl Fn() -> bool,
     recogniser: impl FnOnce(),
     voice_check: impl FnOnce(),
     speaking_voice: impl FnOnce(),
-) {
-    if wanted() {
-        recogniser();
+) -> bool {
+    if !wanted() {
+        return false;
     }
-    if wanted() {
-        voice_check();
+    recogniser();
+    if !wanted() {
+        return false;
     }
-    if wanted() {
-        speaking_voice();
+    voice_check();
+    if !wanted() {
+        return false;
     }
+    speaking_voice();
+    true
 }
 
 /// What decides about models that nobody uses at the moment.
@@ -135,10 +140,10 @@ impl ModelRest {
 }
 
 /// Loads the models once the phone was locked for a moment: with a person's programs at work as well, the phone gets
-/// too hot. Unlocked before they were loaded, the load ends. Once for each lock, so that a phone short of memory does not
-/// load and drop it again and again.
+/// too hot. An unlock ends every load. Once for each lock, so that a phone short of memory does not load and drop them
+/// again and again; only a load that a call cut short goes on after the call. `load` says whether it was whole.
 #[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
-pub(crate) async fn load_while_locked<Loading: std::future::Future<Output = ()>>(
+pub(crate) async fn load_while_locked<Loading: std::future::Future<Output = bool>>(
     mut locked: tokio::sync::watch::Receiver<bool>,
     rest: impl Fn() -> Rest,
     load: impl Fn() -> Loading,
@@ -149,20 +154,29 @@ pub(crate) async fn load_while_locked<Loading: std::future::Future<Output = ()>>
             tokio::time::sleep(SETTLED).await;
             loop {
                 match rest() {
-                    Rest::Kept => return load().await,
+                    Rest::Kept => {
+                        if load().await || rest() != Rest::InUse {
+                            return;
+                        }
+                    }
                     // Not turned on.
                     Rest::Soon => return,
-                    Rest::AtOnce | Rest::InUse => tokio::time::sleep(LOOK_AGAIN).await,
+                    Rest::AtOnce | Rest::InUse => {}
                 }
+                tokio::time::sleep(LOOK_AGAIN).await;
             }
         };
-        let loaded = tokio::select! {
-            _ = locked.wait_for(|locked| !locked) => false,
-            () = load => true,
+        let load = async {
+            load.await;
+            std::future::pending().await
         };
-        if !loaded {
-            stop();
-        } else if locked.wait_for(|locked| !locked).await.is_err() {
+        let unlocked = tokio::select! {
+            unlocked = locked.wait_for(|locked| !locked) => unlocked.is_ok(),
+            unlocked = load => unlocked,
+        };
+        // Also a load that a press began.
+        stop();
+        if !unlocked {
             return;
         }
     }

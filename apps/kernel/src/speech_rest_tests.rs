@@ -113,6 +113,7 @@ async fn done(turns: &[(u64, bool)], rest: impl Fn(u64) -> Rest) -> Vec<(&'stati
         || async {
             note("load");
             tokio::time::sleep(Duration::from_secs(17)).await;
+            rest(started.elapsed().as_secs()) == Rest::Kept
         },
         || note("stop"),
     );
@@ -135,7 +136,8 @@ async fn row_1409_the_models_load_only_while_nobody_uses_the_phone() {
     let ready = |_| Rest::Kept;
     // Once for each lock.
     let twice = [(10, true), (500, false), (600, true)];
-    assert_eq!(done(&twice, ready).await, [("load", 15), ("load", 605)]);
+    let loads = [("load", 15), ("stop", 500), ("load", 605)];
+    assert_eq!(done(&twice, ready).await, loads);
     // Unlocked again at once, and while it loads.
     assert_eq!(
         done(&[(10, true), (12, false)], ready).await,
@@ -143,6 +145,24 @@ async fn row_1409_the_models_load_only_while_nobody_uses_the_phone() {
     );
     let early = [(10, true), (20, false)];
     assert_eq!(done(&early, ready).await, [("load", 15), ("stop", 20)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_1409_a_load_that_a_call_cut_short_goes_on_after_the_call() {
+    let from_20_to_100 = |rest| {
+        move |second| {
+            if (20..100).contains(&second) {
+                rest
+            } else {
+                Rest::Kept
+            }
+        }
+    };
+    let call = done(&[(10, true)], from_20_to_100(Rest::InUse)).await;
+    assert_eq!(call, [("load", 15), ("load", 122)]);
+    // Too warm, or short of memory: not again before the next lock.
+    let warm = done(&[(10, true)], from_20_to_100(Rest::AtOnce)).await;
+    assert_eq!(warm, [("load", 15)]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -165,13 +185,15 @@ fn row_1409_a_question_loads_its_words_first_and_nothing_more_after_the_unlock()
     let loads = |unlocked_during: usize| {
         let done = Mutex::new(Vec::new());
         let load = |name| done.lock().unwrap().push(name);
-        load_in_order(
+        let whole = load_in_order(
             || done.lock().unwrap().len() < unlocked_during,
             || load("recogniser"),
             || load("voice check"),
             || load("speaking voice"),
         );
-        done.into_inner().unwrap()
+        let done = done.into_inner().unwrap();
+        assert_eq!(whole, done.len() == 3);
+        done
     };
     assert_eq!(loads(9), ["recogniser", "voice check", "speaking voice"]);
     assert_eq!(loads(1), ["recogniser"]);
