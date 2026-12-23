@@ -57,17 +57,24 @@ async function openBars(t, viewport, html) {
 
 const long = "A workflow with a name that is much longer than its place"
 
-test("on a phone a new title moves no button, nor does the menu a new workflow gets with its Room", { timeout: 60_000 }, async t => {
+test("on a phone a new title moves no button, and a new workflow has its menu button before its Room", { timeout: 60_000 }, async t => {
   const bar = await openBars(t, { width: 390, height: 844 }, '<div id="bar"></div><div class="desktop"><div data-window-id="one"></div></div>')
   if (!bar) return
-  const parts = ".phone-window-title, .phone-status-group, .phone-status-group > *"
+  const parts = ".phone-menu-trigger, .phone-window-title, .phone-status-group, .phone-status-group > *"
   await bar.page.evaluate(() => globalThis.bars.phone({ title: "New workflow" }))
   const before = await bar.boxes(parts)
+  const menu = bar.page.locator(".phone-menu-trigger")
+  assert.equal(await menu.count(), 1)
+  await menu.click()
+  await bar.page.locator('.phone-bar-menu [data-action="phone-close-window"]').waitFor()
+  assert.equal(await menu.getAttribute("aria-expanded"), "true")
+  await menu.click()
+  await bar.page.locator(".phone-bar-menu").waitFor({ state: "detached" })
   await bar.page.evaluate(title => {
     document.querySelector("[data-window-id]").innerHTML = '<button data-room-panel="agents">Agents</button>'
     globalThis.bars.phone({ title, kernel: "k", roomId: "r" })
   }, long)
-  await bar.page.locator(".phone-menu-trigger").waitFor()
+  await bar.page.locator('[data-phone-window-menu][aria-label="Window menu"][aria-expanded="false"]').waitFor()
   assert.deepEqual(await bar.boxes(parts), before)
   assert.equal(await bar.page.locator(".phone-window-title strong").evaluate(node => node.scrollWidth > node.clientWidth), true, "the long title is cut")
 })

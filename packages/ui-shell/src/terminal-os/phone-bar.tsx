@@ -78,8 +78,8 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   const choose = (action: () => void) => { setMenu(null); action() }
   const direct = !navigation.choices.some(choice => choice.tabId || choice.attribute === "data-room-panel") && navigation.choices.find(choice => choice.attribute === "data-phone-service-menu")
   const windowMenu = navigation.choices.length > 0 && !(folded && direct)
-  // A new workflow gets its menu with its Room; the bar keeps the place, so the title stays where it is.
-  const menuPlace = !windowMenu && !folded && tab?.kind === "workflow" && !tab.roomId
+  // A new workflow gets its own menu with its Room; until then the button is there and opens the window's actions, so nothing moves when the Room comes.
+  const earlyMenu = !windowMenu && !folded && tab?.kind === "workflow" && !tab.roomId
   const more = (icon: "menu" | "more-vertical") => <button className={`bar-button ${icon === "menu" ? "phone-fold-trigger" : "phone-more-trigger"}`} data-phone-window-menu={icon === "menu" ? "" : undefined} aria-label="More window actions" aria-haspopup="menu" aria-expanded={menu === "window"} onClick={e => toggle("window", e.currentTarget)}><Icon name={icon} /></button>
   const dismissSwitcher = useCallback(() => {
     returnToSwitcherButton.current = true
@@ -145,9 +145,9 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     {agentPresence ? <div className="phone-agent-presence">{agentPresence}</div> : null}
     <PhoneConnectivityPill selected={selectedMachine} outline={outline} chipVisible={!(frame && folded)} />
     {localBack && <WindowPageHistory button={localBack} />}
-    <div className="phone-bar-host" data-has-window-menu={frame && (windowMenu || folded) ? "true" : undefined} style={{ display: "contents" }}>
-    {frame ? <div ref={controlsRef} className="phone-controls" data-folded={folded || undefined} data-has-menu-trigger={windowMenu || menuPlace ? "true" : undefined} data-menu-place={menuPlace || undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
-      {windowMenu && <PhoneLocalButton data-phone-local="window-menu" className="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu" aria-haspopup="menu" aria-expanded={menu === "tabs"} onClick={e => { if (direct) { e.currentTarget.focus(); direct.open() } else toggle("tabs", e.currentTarget) }}><Icon name="menu" /></PhoneLocalButton>}
+    <div className="phone-bar-host" data-has-window-menu={frame && (windowMenu || earlyMenu || folded) ? "true" : undefined} style={{ display: "contents" }}>
+    {frame ? <div ref={controlsRef} className="phone-controls" data-folded={folded || undefined} data-has-menu-trigger={windowMenu || earlyMenu ? "true" : undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
+      {(windowMenu || earlyMenu) && <PhoneLocalButton data-phone-local="window-menu" className="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu" aria-haspopup="menu" aria-expanded={menu === (earlyMenu ? "window" : "tabs")} onClick={e => { if (earlyMenu) toggle("window", e.currentTarget); else if (direct) { e.currentTarget.focus(); direct.open() } else toggle("tabs", e.currentTarget) }}><Icon name="menu" /></PhoneLocalButton>}
       {folded && more(windowMenu ? "more-vertical" : "menu")}
       <ActionControl action="window.focus"><button ref={switcherButton} type="button" className="phone-window-title" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${windowTitle(frame)}, all windows and Desk`} onClick={() => setSwitcher(true)}>
         <strong>{tab && featureId(tab) === "notifications" ? "Inbox" : windowTitle(frame)}</strong>

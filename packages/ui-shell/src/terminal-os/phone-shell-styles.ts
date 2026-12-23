@@ -61,8 +61,6 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-window-title { flex: 0 1 auto; justify-self: center; display: inline-flex; align-items: center; justify-content: center; width: auto; min-width: calc(var(--density-gap) * 5 + var(--density-pad-block)); max-width: 100%; padding: 0 var(--density-gap); text-align: center; color: var(--ink); }
   /* The title takes the room that is left: a new title is cut with dots and never pushes a button. */
   .terminal-os .phone-controls:not([data-folded]) .phone-window-title { flex: 1 1 0; }
-  /* A new workflow has no menu until it has its Room: its place is kept. */
-  .terminal-os .phone-controls[data-menu-place] { padding-inline-start: calc(var(--touch-target) + var(--density-pad-block)); }
   .terminal-os .phone-window-title > * { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.33; }
   .terminal-os .phone-window-title strong { font-weight: 600; }
   .terminal-os .phone-status-group { flex: 0 0 auto; min-width: 0; display: flex; align-items: center; padding: 0 calc(var(--px) * 2); }
