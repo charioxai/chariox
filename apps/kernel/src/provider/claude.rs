@@ -13,6 +13,7 @@ use super::executable_resolution::ExecutableResolutionState;
 mod auth_probe;
 mod catalog;
 mod catalog_cache;
+mod command_shell;
 mod launch_args;
 mod mcp_config;
 mod native_tui;

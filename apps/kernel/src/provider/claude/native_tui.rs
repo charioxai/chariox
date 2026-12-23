@@ -317,6 +317,16 @@ pub(super) fn prepare_claude_native_tui_files(
             "BASH_MAX_TIMEOUT_MS": "7200000"
         }
     });
+    let shell = super::command_shell::materialize(root.path()).map_err(|error| {
+        DaemonError::LocalTransport {
+            operation: "prepare claude command shell",
+            message: error.to_string(),
+        }
+    })?;
+    if let Some(shell) = shell {
+        settings["env"][super::command_shell::CLAUDE_SHELL_ENV] =
+            serde_json::json!(shell.display().to_string());
+    }
     match request.service_tier.as_deref() {
         Some("fast") => {
             settings["fastMode"] = serde_json::json!(true);
@@ -605,6 +615,13 @@ mod tests {
         .expect("settings should be valid JSON");
         assert_eq!(settings["statusLine"]["type"], "command");
         assert_eq!(settings["env"]["BASH_DEFAULT_TIMEOUT_MS"], "1800000");
+        // Row 1964: its commands run in the kernel's front for the shell, with an empty input.
+        #[cfg(unix)]
+        {
+            let shell = PathBuf::from(settings["env"]["CLAUDE_CODE_SHELL"].as_str().unwrap());
+            assert_eq!(shell.parent(), files.settings_file.parent());
+            assert!(shell.is_file());
+        }
         assert_eq!(settings["env"]["BASH_MAX_TIMEOUT_MS"], "7200000");
         assert!(settings["statusLine"]["command"]
             .as_str()
