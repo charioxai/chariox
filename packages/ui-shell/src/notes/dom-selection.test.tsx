@@ -154,20 +154,20 @@ test("row 1842: an open model sheet drops the note on the text behind it", () =>
 test("row 1929: a note is offered on content, never on a field, a control or a window's bar", () =>
   withDom(
     `<section class="window-frame">
-       <header class="window-header"><span id="window-title">Browser</span></header>
-       <div class="kernel-browser-toolbar"><button id="back">Back</button><input id="address" value="http://127.0.0.1:8099/article.html" /></div>
+       <header class="window-header"><span class="window-title">Browser</span></header>
+       <div class="kernel-browser-toolbar"><button class="back">Back</button><input class="address" value="http://127.0.0.1:8099/article.html" /></div>
      </section>
-     <div class="phone-sheet-controls"><span id="grip-word">Back</span></div>
+     <div class="phone-sheet-controls"><span class="grip-word">Back</span></div>
      <article class="freeform-agent-pane" data-agent-id="a1">
-       <p id="reply">Agent reply text</p><button id="copy">Copy reply</button><p id="more">More of the reply</p>
-       <div id="field" contenteditable="true">Typed words</div>
-       <details><summary id="step">Read a file</summary><p id="step-text">What the step said</p></details>
+       <p class="reply">Agent reply text</p><button class="copy">Copy reply</button><p class="more">More of the reply</p>
+       <div class="field" contenteditable="true">Typed words</div>
+       <details><summary class="step">Read a file</summary><p class="step-text">What the step said</p></details>
      </article>`,
     doc => {
-      const address = doc.querySelector<HTMLInputElement>("#address")!
+      const address = doc.querySelector<HTMLInputElement>(".address")!
       const quote = () => readDomNoteTarget("room-1")?.native.anchor.quote.exact ?? null
       // The words of the page stay marked while the address has a marking of its own.
-      selectNode(doc, "#reply")
+      selectNode(doc, ".reply")
       assert.equal(quote(), "Agent reply text")
       address.focus()
       address.setSelectionRange(0, address.value.length)
@@ -175,11 +175,11 @@ test("row 1929: a note is offered on content, never on a field, a control or a w
       address.setSelectionRange(0, 0)
       address.blur()
 
-      for (const [selector, what] of [["#window-title", "a window's title"], ["#back", "a button"], ["#grip-word", "a sheet's Back row"], ["#field", "a text field"], ["#step", "a step's opener"]] as const) {
+      for (const [selector, what] of [[".window-title", "a window's title"], [".back", "a button"], [".grip-word", "a sheet's Back row"], [".field", "a text field"], [".step", "a step's opener"]] as const) {
         selectNode(doc, selector)
         assert.equal(quote(), null, what)
       }
-      for (const selector of ["#reply", "#more", "#step-text"]) {
+      for (const selector of [".reply", ".more", ".step-text"]) {
         selectNode(doc, selector)
         assert.ok(quote(), selector)
       }
@@ -192,12 +192,12 @@ test("row 1929: a note is offered on content, never on a field, a control or a w
         selection.addRange(range)
       }
       // A triple click on the paragraph ends at the start of the button behind it.
-      mark("#reply", 0, "#copy", 0)
+      mark(".reply", 0, ".copy", 0)
       assert.equal(quote(), "Agent reply text")
-      mark("#reply", 0, "#copy", 4)
+      mark(".reply", 0, ".copy", 4)
       assert.equal(quote(), null, "a marking that takes in words of a button")
       // One that runs over a button from text to text is still a quote of the text.
-      mark("#reply", 0, "#more", 4)
+      mark(".reply", 0, ".more", 4)
       assert.ok(quote()?.startsWith("Agent reply text"))
     },
   ))
