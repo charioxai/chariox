@@ -336,6 +336,7 @@ test("audience commands print the warnings Cloud sends beside the audience", asy
       await run("policy", "project/one", "environment/one", "public", "--roles", "invoke"),
       await run("grant", "add", "project/one", "environment/one", "email", "person@example.test", "--roles", "invoke"),
     ]) assert.ok(output.notice.split("\n").includes(`warning owner_claude_account_shared: ${message}`), output.notice)
+    assert.doesNotMatch((await run("invite", "accept", "invitation-token")).notice, /^warning /m, "the invited person is not the owner")
     warnings = undefined
     assert.doesNotMatch((await run("show", "project/one", "environment/one")).notice, /^warning /m)
   } finally {

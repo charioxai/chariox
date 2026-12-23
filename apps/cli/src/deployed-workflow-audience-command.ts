@@ -86,9 +86,9 @@ export async function executeDeploymentAudienceCommand(
     const expectedLength = action === "accept" ? 2 : 3
     if (argv.length > expectedLength) throw new Error(deploymentAudienceUsage)
     const token = requiredArg(action === "accept" ? argv[1] : argv[2], deploymentAudienceUsage)
-    const result = await acceptDeploymentAudienceInvitation(profile, token)
+    const { audience } = await acceptDeploymentAudienceInvitation(profile, token)
     return {
-      notice: formatDeploymentAudience(result),
+      notice: formatDeploymentAudience({ audience }), // the warnings speak to the owner, not to the invited person
       footer: "deployment audience invitation accepted",
     }
   }
