@@ -351,14 +351,26 @@ impl KernelRuntimeState {
     /// terminal) generic summaries of banner-worthy Inbox cards onto `LockState.cards`: each card
     /// carries its kind and time, never its own words, and its id is hashed so raw user/thread
     /// ids never leak.
-    pub(crate) async fn populate_lock_screen_cards(
+    ///
+    /// `counts_for` is the caller who also gets the counts of what waits, when locked.
+    pub(crate) async fn populate_lock_screen(
         &self,
         lock: &mut LockState,
+        counts_for: Option<&KernelCaller>,
         include_cards: bool,
     ) {
-        let do_not_disturb = self.device_services().do_not_disturb().await;
-        lock.do_not_disturb = do_not_disturb;
-        if !include_cards || !lock.locked || do_not_disturb {
+        lock.do_not_disturb = self.device_services().do_not_disturb().await;
+        let messages = self.messages_service();
+        // A text's count and its card change under this lock, so both are read under it.
+        let _guard = messages.lock_notices();
+        if let Some(caller) = counts_for.filter(|_| lock.locked) {
+            lock.notifications = crate::runtime::person_inbox::lock_notification_summaries(
+                self,
+                caller,
+                self.device_services().locked_since_ms(),
+            );
+        }
+        if !include_cards || !lock.locked || lock.do_not_disturb {
             lock.cards.clear();
             return;
         }

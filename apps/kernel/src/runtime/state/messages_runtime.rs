@@ -329,8 +329,10 @@ impl KernelRuntimeState {
                 thread_id,
                 up_to_seq,
             } => {
-                let unread_count = service.mark_read(owner_user_id, &thread_id, up_to_seq)?;
-                let _ = self.clear_thread_sms_notice(owner_user_id, &thread_id);
+                let unread_count =
+                    self.change_texts_with_their_card(owner_user_id, &thread_id, || {
+                        service.mark_read(owner_user_id, &thread_id, up_to_seq)
+                    })?;
                 self.notify_messages_changed();
                 Ok(MessagesResult::MarkedRead {
                     thread_id,
@@ -338,7 +340,15 @@ impl KernelRuntimeState {
                 })
             }
             MessagesCommand::DeleteMessage { message_id } => {
-                let unread_count = service.delete_message(owner_user_id, &message_id)?;
+                let thread_id = self
+                    .durable_state_store()
+                    .get_sms_message(owner_user_id, &message_id)?
+                    .map(|message| message.thread_id)
+                    .unwrap_or_default();
+                let unread_count =
+                    self.change_texts_with_their_card(owner_user_id, &thread_id, || {
+                        service.delete_message(owner_user_id, &message_id)
+                    })?;
                 self.notify_messages_changed();
                 Ok(MessagesResult::Deleted {
                     id: message_id,
@@ -346,8 +356,10 @@ impl KernelRuntimeState {
                 })
             }
             MessagesCommand::DeleteThread { thread_id } => {
-                let unread_count = service.delete_thread(owner_user_id, &thread_id)?;
-                let _ = self.clear_thread_sms_notice(owner_user_id, &thread_id);
+                let unread_count =
+                    self.change_texts_with_their_card(owner_user_id, &thread_id, || {
+                        service.delete_thread(owner_user_id, &thread_id)
+                    })?;
                 self.notify_messages_changed();
                 Ok(MessagesResult::Deleted {
                     id: thread_id,
