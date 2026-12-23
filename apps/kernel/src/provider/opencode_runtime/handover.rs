@@ -32,6 +32,8 @@ pub(crate) struct OpenCodeHandover {
     session_errors_require_prompt_match: bool,
     active_prompt_message_usage: BTreeMap<String, ModelTurnUsage>,
     active_prompt_usage_dirty: bool,
+    #[serde(default)]
+    version_2: bool,
 }
 
 impl OpenCodeHandover {
@@ -41,6 +43,11 @@ impl OpenCodeHandover {
 
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Whether the server speaks the interface of OpenCode 2.
+    pub(crate) fn version_2(&self) -> bool {
+        self.version_2
     }
 }
 
@@ -72,6 +79,7 @@ pub(crate) fn hand_over_opencode_turn(
         session_errors_require_prompt_match: state.session_errors_require_prompt_match,
         active_prompt_message_usage: std::mem::take(&mut state.active_prompt_message_usage),
         active_prompt_usage_dirty: state.active_prompt_usage_dirty,
+        version_2: crate::provider::opencode::server_access::is_version_2(&state.base_url),
     };
     // Close only the old SSE client reader; never abort the OpenCode server session.
     state.stop();
@@ -128,6 +136,14 @@ mod tests {
     use super::{hand_over_opencode_turn, OpenCodeHandover};
 
     fn test_opencode_run(run_id: &str, base_url: &str) -> RuntimeProviderRun {
+        test_opencode_run_with_env(run_id, base_url, Default::default())
+    }
+
+    fn test_opencode_run_with_env(
+        run_id: &str,
+        base_url: &str,
+        pty_env: std::collections::BTreeMap<String, String>,
+    ) -> RuntimeProviderRun {
         let request =
             LaunchProviderRequest::new("session-oc-hr", "opencode", "opencode", "default", "m1");
         let launch = ProviderLaunchResult {
@@ -136,7 +152,7 @@ mod tests {
             pty_target: None,
             pty_program: None,
             pty_args: Vec::new(),
-            pty_env: Default::default(),
+            pty_env,
             pty_env_remove: Vec::new(),
             working_directory: None,
             structured_endpoint: Some(base_url.to_string()),
@@ -153,6 +169,52 @@ mod tests {
             OpenCodeEventSubscription::for_tests(rx),
         );
         assert!(hand_over_opencode_turn(state).is_err());
+    }
+
+    #[test]
+    fn a_replaced_kernel_reads_the_events_of_the_version_2_server_it_takes_over() {
+        use crate::provider::opencode::server_access;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let length = stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            String::from_utf8_lossy(&request[..length]).into_owned()
+        });
+        server_access::remember_password(&base_url, "made-up");
+        server_access::note_version_2(&base_url, true);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut before = OpenCodeRuntimeState::new(
+            base_url.clone(),
+            "sess-1".into(),
+            OpenCodeEventSubscription::for_tests(rx),
+        );
+        before.note_prompt_submitted("user-1".into());
+        let handover = serde_json::to_vec(&hand_over_opencode_turn(before).unwrap()).unwrap();
+        // The new kernel knows nothing of the server but what it is handed.
+        server_access::note_version_2(&base_url, false);
+        let run_id = format!("run-oc-v2-{}", rand::random::<u32>());
+        crate::hot_reload::adopt_opencode_for_tests(
+            &run_id,
+            serde_json::from_slice(&handover).unwrap(),
+        );
+        let env = [(
+            server_access::PASSWORD_ENV.to_string(),
+            "made-up".to_string(),
+        )];
+        let run = test_opencode_run_with_env(&run_id, &base_url, env.into());
+
+        let _binding = initialize_opencode_runtime(&run).unwrap();
+
+        let request = server.join().unwrap();
+        assert!(request.starts_with("GET /api/event "), "{request}");
+        assert!(request.contains("Authorization: Basic "), "{request}");
     }
 
     #[test]

@@ -52,6 +52,7 @@ pub(crate) fn initialize_opencode_runtime(
     if let Some(handover) = crate::hot_reload::take_opencode(run.id()) {
         let base_url = handover.base_url().to_string();
         let session_id = handover.session_id().to_string();
+        super::opencode::server_access::note_version_2(&base_url, handover.version_2());
         let client = OpenCodeClient::new(run.id(), &base_url)?;
         let event_subscription = client.subscribe_events_with_retry(
             OPENCODE_EVENT_SUBSCRIBE_TIMEOUT,
