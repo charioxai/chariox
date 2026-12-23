@@ -63,4 +63,28 @@ test('mirror-locator handles special characters in unique ids and deeply nested 
   const deepLoc = locateNode(doc, deepInput)
   assert.ok(deepLoc)
   assert.equal(findNode(doc, deepLoc), deepInput)
+
+  // Row 1752: findNode allows up to 32 nested scopes and refuses locators deeper than 32.
+  const capRoot = doc.createElement('div')
+  capRoot.id = 'cap-root'
+  doc.body.appendChild(capRoot)
+  let capHost: Element = capRoot
+  let capLocator: import('./mirror-typing-hold.js').NodeLocator | null = locateNode(doc, capRoot)
+  assert.ok(capLocator)
+  let atLimitHost: Element | null = null
+  let atLimitLocator: import('./mirror-typing-hold.js').NodeLocator | null = null
+  for (let i = 0; i < 33; i++) {
+    const sr = capHost.attachShadow({ mode: 'open' })
+    const child = doc.createElement(`x-cap-${i}`)
+    child.id = `cap-${i}`
+    sr.appendChild(child)
+    capLocator = { path: [0], type: 1, name: `X-CAP-${i}`, id: `cap-${i}`, scope: 'shadow', root: capLocator }
+    capHost = child
+    if (i === 31) {
+      atLimitHost = child
+      atLimitLocator = capLocator
+    }
+  }
+  assert.equal(findNode(doc, atLimitLocator!), atLimitHost, 'findNode resolves 32 nested scopes')
+  assert.equal(findNode(doc, capLocator), null, 'findNode must stop after 32 nested scopes')
 })
