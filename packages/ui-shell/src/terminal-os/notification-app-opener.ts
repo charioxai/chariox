@@ -25,7 +25,7 @@ export function missingAppText(appId: string, appName: string | null | undefined
   return `The Apps on ${where} have not loaded yet. Try again in a moment.`
 }
 
-export function useNotificationAppOpener(navigator: Pick<Navigator, "watchKernelResource">, machineApps: readonly MachineAppEntry[], kernels: readonly OutlineKernel[], openAppView: OpenAppView, notify: (message: string) => void): (kernelId: KernelId, appId: string, item?: OpenAppItem) => boolean {
+export function useNotificationAppOpener(navigator: Pick<Navigator, "watchKernelResource" | "data">, machineApps: readonly MachineAppEntry[], kernels: readonly OutlineKernel[], openAppView: OpenAppView, notify: (message: string) => void): (kernelId: KernelId, appId: string, item?: OpenAppItem) => boolean {
   return useCallback((kernelId, appId, item) => {
     const found = resolveNotificationAppEntry(machineApps, kernelId, appId)
     if (!found) {

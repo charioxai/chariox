@@ -31,16 +31,18 @@ const notice = ({ appId, appName, target }: Origin) => ({
 const installed = (installationId: string, appId: string, more: Partial<AppInstallationRecord> = {}): AppInstallationRecord => ({ installationId, appId, hasView: true, hasActiveRelease: true, dataKept: false, ...more })
 const onlyNotes = [installed("inst-notes", "com.example.notes")]
 
-/** A machine whose page remembers `remembered` and which answers `answer` a moment later (or never). */
-function machineWith(answer: readonly AppInstallationRecord[] | null, remembered: readonly AppInstallationRecord[] | null = null) {
+/** A machine whose page remembers `remembered` and which answers `answer` a moment later, `atOnce` when another view already follows the list, or never. */
+function machineWith(answer: readonly AppInstallationRecord[] | null, remembered: readonly AppInstallationRecord[] | null = null, atOnce = false) {
   const seen = { asked: 0, stopped: 0 }
   const watchKernelResource = ((_kernel: KernelId, _resource: unknown, _params: unknown, _feed: unknown, show: (list: readonly AppInstallationRecord[]) => void) => {
     seen.asked += 1
     if (remembered) show(remembered)
-    const timer = answer ? setTimeout(() => { show(answer) }, 5) : null
+    if (answer && atOnce) show(answer)
+    const timer = answer && !atOnce ? setTimeout(() => { show(answer) }, 5) : null
     return () => { seen.stopped += 1; if (timer) clearTimeout(timer) }
   }) as unknown as Navigator["watchKernelResource"]
-  return { seen, navigator: { watchKernelResource } }
+  const data = { view: () => remembered ? { state: "data", data: remembered, fresh: false } : { state: "never-loaded" } } as unknown as NonNullable<Navigator["data"]>
+  return { seen, navigator: { watchKernelResource, data } }
 }
 
 async function tap(entry: InboxEntry, { answer = onlyNotes, remembered = null }: { readonly answer?: readonly AppInstallationRecord[]; readonly remembered?: readonly AppInstallationRecord[] | null } = {}) {
@@ -103,6 +105,14 @@ test("a remembered App list does not decide: the machine's answer does", async (
   const { said } = await tap(notice({ appId: "com.example.old", appName: "Old App" }), { remembered: onlyNotes, answer: withOld })
   assert.deepEqual(said, ["The Apps on Home server have not loaded yet. Try again in a moment."])
   assert.deepEqual((await tap(notice({ appId: "com.example.old", appName: "Old App" }), { remembered: withOld })).said, ["Old App is no longer installed on Home server."])
+})
+
+test("the current list that another view already follows counts at once, with or without a remembered copy", async () => {
+  for (const remembered of [null, [...onlyNotes, installed("inst-old", "com.example.old")]]) {
+    const { navigator, seen } = machineWith(onlyNotes, remembered, true)
+    assert.equal(await askInstalledApp(navigator, machine, "com.example.old", 200), "removed")
+    assert.deepEqual(seen, { asked: 1, stopped: 1 })
+  }
 })
 
 test("a machine that does not answer leaves it open whether the App is gone", async () => {

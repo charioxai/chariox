@@ -14,17 +14,18 @@ function answerOf(installations: readonly AppInstallationRecord[], appId: string
   return active.some(app => app.hasView !== false) ? "unknown" : "background"
 }
 
-export function askInstalledApp(navigator: Pick<Navigator, "watchKernelResource">, kernelId: KernelId, appId: string, patienceMs = 5_000): Promise<InstalledAppAnswer> {
+export function askInstalledApp(navigator: Pick<Navigator, "watchKernelResource" | "data">, kernelId: KernelId, appId: string, patienceMs = 5_000): Promise<InstalledAppAnswer> {
   return new Promise(resolve => {
-    let stop: (() => void) | null = null, done = false, inCall = true, shownInCall = 0
+    let stop: (() => void) | null = null, done = false
+    // What this page remembers is shown first, inside the call, and can be old. Any list after it is current: the machine's answer, or
+    // at once the copy that another view of the same feed keeps up to date.
+    let old = navigator.data?.view(appInstallationsResource, kernelId, undefined).state === "data"
     const finish = (answer: InstalledAppAnswer) => { if (done) return; done = true; clearTimeout(timer); stop?.(); resolve(answer) }
     const timer = setTimeout(() => finish("unknown"), patienceMs)
-    // Inside the call the first list is the remembered one, which can be old; a second one there is kept current by another view.
     const watching = navigator.watchKernelResource(kernelId, appInstallationsResource, undefined, {}, installations => {
-      if (inCall && ++shownInCall < 2) return
+      if (old) { old = false; return }
       finish(answerOf(installations, appId))
     })
-    inCall = false
     if (done) watching(); else stop = watching
   })
 }
