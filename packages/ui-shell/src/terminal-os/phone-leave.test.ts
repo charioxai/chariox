@@ -89,6 +89,18 @@ test("row 1394: no style holds or outranks the way out of a phone surface", () =
   assert.match(phoneShellStyles, /\.terminal-os \.shell \.shell-overlay\.phone-switcher-layer\[data-leaving\] \{[^}]*animation: phone-switcher-leaves/, "the window list has its own way out, stronger than that of the sheets")
 })
 
+test("row 1394: no style holds or outranks the way in of a phone sheet", () => {
+  const source = new URL("../../src/", import.meta.url), held: string[] = []
+  for (const file of readdirSync(source, { recursive: true, encoding: "utf8" })) {
+    if (!/\.tsx?$/.test(file) || /\.test\./.test(file)) continue
+    for (const [, selectors, body] of readFileSync(new URL(file, source), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}`;]+)\{([^{}]*)\}/g)) {
+      if (!/(?:^|;)\s*animation(?:-name)?:\s*none/.test(body!)) continue
+      for (const selector of selectors!.split(/,(?![^(]*\))/)) if (/\[data-phone-sheet\]|\.shell-overlay\s*>/.test(selector.replaceAll(":not([data-phone-sheet])", "")) && !selector.includes(":not([data-phone-sheet])")) held.push(`${file}: ${selector.trim()}`)
+    }
+  }
+  assert.deepEqual(held, [], "a sheet comes in by an animation, so a rule that turns it off makes the sheet just stand there")
+})
+
 test("row 1394: every phone sheet has the one shade of the design tokens, starts at the screen's edge and leaves together with its shade", () => {
   assert.match(phoneWorkSheetStyles, /\.shell-overlay\[data-has-phone-sheet="true"\] \{ background: var\(--sheet-shade\); \}/)
   assert.match(phoneWorkSheetStyles, /@keyframes phone-sheet-comes \{ 0% \{ opacity: 0\.01; transform: none; \} 0\.1% \{ opacity: 1; transform: translate3d\(0, var\(--sheet-way, 100dvh\), 0\); \} \}/, "drawn unseen in its place first, then up from the edge")

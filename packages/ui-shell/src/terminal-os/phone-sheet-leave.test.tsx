@@ -61,6 +61,18 @@ test("row 1394: a sheet pulled down takes its shade along, and leaves with movem
   assert.equal(layer.dataset.leaving, undefined, "it is already gone"); assert.equal(sheet.dataset.sheetGone, undefined)
 })
 
+test("row 1394: a sheet grabbed on its way in is in its place at once and follows the finger", async t => {
+  const { open } = phone(t)
+  const { sheet, close } = await open('<div class="shell-overlay"><div aria-modal="true"></div></div>')
+  let coming = true
+  Object.assign(sheet, { getAnimations: () => coming ? [{ finish: () => { coming = false } }] : [] })
+  const drag = createSheetDrag(() => ({ sheet, scrim: null }), () => {})
+  const at = (clientY: number, timeStamp: number) => ({ clientY, timeStamp, pointerId: 1, isPrimary: true, button: 0, target: sheet, currentTarget: {} }) as never
+  drag.onPointerDown(at(0, 0)); assert.equal(coming, false, "the running way in would hold the sheet against the finger")
+  drag.onPointerMove(at(40, 20)); assert.equal(sheet.style.transform, "translate3d(0, 40px, 0)")
+  drag.cancel(); await close()
+})
+
 test("row 1394: a menu in the layer of the sheet that opened it leaves by itself, and that sheet keeps its look", async t => {
   const { open } = phone(t)
   const below = await open('<div class="shell-overlay"><div aria-modal="true"></div></div>')

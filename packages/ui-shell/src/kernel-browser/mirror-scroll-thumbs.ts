@@ -204,7 +204,7 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
   const scrolled = (event: Event) => {
     const page = frame?.contentDocument
     if (!page || event.target !== page && event.target !== page.documentElement && event.target !== page.body) return
-    // While the page goes on scrolling its styles are the ones read at the start; a packet that changes them measures anew by itself.
+    // While the page goes on scrolling its styles are the ones read at the start; the first scroll after the thumbs have faded reads them again.
     const { movedX, movedY } = update(fades.x !== undefined || fades.y !== undefined)
     if (movedX || movedY) { if (movedX) show("x"); if (movedY) show("y") }
     else { show("x"); show("y") }
