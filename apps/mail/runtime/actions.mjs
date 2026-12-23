@@ -273,6 +273,10 @@ export class MailActions {
     assertSupportedPort(input.imap?.port, 'IMAP');
     assertSupportedPort(input.smtp?.port, 'SMTP');
     const prev = this.db.getAccount(input.id);
+    // The Vault label is the account's name in Mail: a second mailbox under it would take the place of the first.
+    if (prev && prev.email.toLowerCase() !== String(input.email).trim().toLowerCase()) {
+      throw Object.assign(new Error(`"${prev.vaultAccountLabel}" is already the Vault label of ${prev.email}. Choose another label for ${input.email}.`), { code: 'LABEL_IN_USE' });
+    }
     if (prev && prev.vaultBindingId && input.vaultBindingId && prev.vaultBindingId !== input.vaultBindingId) {
       this.sync?.stopIdle?.(input.id);
     }

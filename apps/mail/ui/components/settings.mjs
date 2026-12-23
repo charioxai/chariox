@@ -312,6 +312,17 @@ export function createSettingsController({
       return collision && normalizedEmail ? normalizeAccountSlug(normalizedEmail) : candidate;
     };
 
+    /** Says so when the label belongs to another mailbox, before a sign-in could take that one's place. */
+    const labelIsFree = (email) => {
+      const label = normalizeAccountLabel(vaultLabel.inp.value, 'mail-acct');
+      const owner = (state?.accounts ?? []).find((a) => a.id === label && String(a.email).toLowerCase() !== email.toLowerCase());
+      if (!owner) return true;
+      errBox.textContent = `"${label}" is already the Vault label of ${owner.email}. Choose another label for ${email}.`;
+      manualDetails.open = true;
+      vaultLabel.inp.focus?.();
+      return false;
+    };
+
     const applyConfig = (cfg = {}, { expandManual = false } = {}) => {
       activeOAuthCleanup?.();
       activeCfg = cfg;
@@ -434,6 +445,7 @@ export function createSettingsController({
       if (!vaultLabel.inp.value.trim() || vaultLabel.inp.value.trim() === 'mail-acct') {
         vaultLabel.inp.value = defaultVaultLabelFor(email);
       }
+      if (!labelIsFree(email)) return;
       const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');
       if (!checkImap.ok) {
         errBox.textContent = `${checkImap.code}: ${checkImap.message}`;
@@ -563,6 +575,7 @@ export function createSettingsController({
         emailInput.focus?.();
         return;
       }
+      if (!labelIsFree(email)) return;
       try {
         const accountId = await registerAccount();
         latestDiscovery = null;
