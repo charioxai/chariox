@@ -709,6 +709,44 @@ fn row_1794_a_second_call_the_policy_declines_is_not_listed_as_missed() {
 }
 
 #[test]
+fn row_1794_a_held_back_caller_who_got_a_card_during_the_answer_has_one_entry_in_the_list() {
+    const BERT: &str = "+491705550102";
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let (_, scope, card) = ring(&harness, ANNA);
+    let first = open_calls(&harness).remove(0).call_id;
+    // Anna's call is listed again only at the end: her answer looks for it all the while.
+    modem.refuse_accepts([crate::calls::modem::AcceptRefusal {
+        ends_entry: true,
+        lists: vec![],
+    }]);
+
+    tap(&harness, &scope, &card, "answer");
+    let second = ring_during_the_answer(&harness);
+    modem.set_call_number("0", &second, BERT);
+    signal(&harness, ModemSignal::Calls);
+    wait_until(&harness, "the card of the second call", || {
+        ringing_cards(&harness, "phone").len() == 1
+    });
+    modem.remote_hangup("0", &second).unwrap();
+    signal(&harness, ModemSignal::Calls);
+    modem.simulate_incoming_call("0", ANNA).unwrap();
+    wait_until(&harness, "the answered call", || {
+        open_calls(&harness)
+            .iter()
+            .any(|call| call.call_id == first && call.state == CallState::Active)
+    });
+    settle(&harness);
+    signal(&harness, ModemSignal::Calls);
+
+    let missed = ended_calls(&harness, CallEndReason::Missed);
+    assert_eq!(missed.len(), 1, "one entry: {missed:?}");
+    assert_eq!(missed[0].number.as_deref(), Some(BERT));
+    assert_eq!(open_calls(&harness).len(), 1);
+}
+
+#[test]
 fn row_1794_a_second_call_that_ended_during_an_answer_is_listed_as_missed() {
     let harness = LocalRouterTestHarness::new();
     let (modem, _) = harness.runtime_state().calls().test_parts();

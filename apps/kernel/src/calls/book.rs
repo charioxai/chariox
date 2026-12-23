@@ -344,7 +344,14 @@ impl CallService {
                 let known = state.calls.values().any(|tracked| {
                     tracked.modem_id == call.modem_id && tracked.modem_call_id == call.id
                 });
-                if known || call.state == ModemCallState::Terminated {
+                if call.state == ModemCallState::Terminated && !known {
+                    continue;
+                }
+                // Decided anew each time: a call that is let in or declined below is not held back any more, and must
+                // not be listed a second time when the answer is over.
+                let key = (call.modem_id.clone(), call.id.clone());
+                state.held_back.remove(&key);
+                if known {
                     continue;
                 }
                 match call.direction {
@@ -377,7 +384,6 @@ impl CallService {
                             .values()
                             .any(|tracked| tracked.may_be_listed_again_as(call)) =>
                     {
-                        let key = (call.modem_id.clone(), call.id.clone());
                         state.held_back.insert(key, call.clone());
                     }
                     ModemCallDirection::Incoming => new_incoming.push(call.clone()),

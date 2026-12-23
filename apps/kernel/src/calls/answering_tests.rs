@@ -153,6 +153,76 @@ async fn the_same_caller_giving_up_during_a_refused_answer_is_not_listed_twice()
     assert!(phone.service.open_calls().is_empty());
 }
 
+/// A second caller is held back while their number is not known yet, is let in once it is known, and is gone before
+/// the first call is answered.
+#[tokio::test]
+async fn a_held_back_caller_let_in_during_the_same_answer_is_listed_once() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Second {
+        Rings,
+        AnsweredInThePhoneShell,
+        DeclinedByPolicy,
+    }
+    for (case, reason) in [
+        (Second::Rings, CallEndReason::Missed),
+        (Second::AnsweredInThePhoneShell, CallEndReason::RemoteEnded),
+        (Second::DeclinedByPolicy, CallEndReason::DeclinedByPolicy),
+    ] {
+        let phone = Phone::new("answer-again-let-in").await;
+        if case == Second::DeclinedByPolicy {
+            phone
+                .service
+                .update_policy(CallPolicy {
+                    inbound_mode: InboundCallMode::AutoAnswerAllowed,
+                    allowed_numbers: vec![CALLER.into()],
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let (ringing, _) = phone.ring(CALLER).await;
+        // The answer looks for its call until the end of the second one.
+        phone.modem.refuse_accepts([listed_again_as(&[])]);
+
+        let (answered, mut seen) = tokio::join!(phone.answer(&ringing), async {
+            while phone.modem.accept_history().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let second = phone.modem.simulate_incoming_call("0", "").unwrap();
+            assert!(phone.read().await.is_empty(), "{case:?}");
+            assert!(phone.service.has_held_back(), "{case:?}");
+            phone.modem.set_call_number("0", &second.id, OTHER);
+            if case == Second::AnsweredInThePhoneShell {
+                phone.modem.accept_call("0", &second.id).await.unwrap();
+            }
+            let mut seen = phone.read().await;
+            assert_eq!(seen.len(), 1, "{case:?}: let in during the answer");
+            if case != Second::DeclinedByPolicy {
+                phone.modem.remote_hangup("0", &second.id).unwrap();
+            }
+            seen.extend(phone.read().await);
+            assert!(!phone.service.has_held_back(), "{case:?}");
+            phone.modem.simulate_incoming_call("0", CALLER).unwrap();
+            seen
+        });
+
+        assert_eq!(answered.unwrap().state, CallState::Active, "{case:?}");
+        seen.extend(phone.read().await);
+        let ended: Vec<_> = seen
+            .iter()
+            .filter(|call| matches!(call.state, CallState::Ended { .. }))
+            .collect();
+        assert_eq!(ended.len(), 1, "{case:?}: {ended:?}");
+        assert_eq!(ended[0].state, CallState::Ended { reason }, "{case:?}");
+        assert!(
+            seen.iter().all(|call| call.call_id == ended[0].call_id),
+            "{case:?}: one entry for the second caller: {seen:?}"
+        );
+        let open = phone.service.open_calls();
+        assert_eq!(open.len(), 1, "{case:?}");
+        assert_eq!(open[0].call_id, ringing.call_id, "{case:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_refused_answer_never_takes_another_callers_call() {
     let phone = Phone::new("answer-again-other").await;
