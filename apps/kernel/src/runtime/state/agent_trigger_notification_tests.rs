@@ -3332,7 +3332,6 @@ impl Rig {
                 &self.agent_id,
                 &self.attachment_id,
                 prompt,
-                None,
             )
             .unwrap()
             .unwrap();

@@ -2495,7 +2495,7 @@ mod tests {
         let queued = mp11_submit(&runtime, &session, &agent, &attachment, "queued");
         let prepared = runtime
             .owned
-            .prepare_remote_queued_prompt_steer(&session, &agent, &attachment, queued.id(), None)
+            .prepare_remote_queued_prompt_steer(&session, &agent, &attachment, queued.id())
             .unwrap()
             .unwrap();
         let reservation = runtime
@@ -2510,13 +2510,7 @@ mod tests {
             .unwrap();
         let prepared = runtime
             .owned
-            .prepare_remote_queued_prompt_steer(
-                &session,
-                &agent,
-                &attachment,
-                queued.id(),
-                Some(reservation),
-            )
+            .prepare_remote_queued_prompt_steer(&session, &agent, &attachment, queued.id())
             .unwrap()
             .unwrap();
         assert!(runtime

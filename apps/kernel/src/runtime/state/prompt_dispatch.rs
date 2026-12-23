@@ -477,63 +477,14 @@ impl KernelRuntimeState {
                 )))
             })
             .await?;
-        let Some((mut remote_execution, mut relay_config)) = prepared else {
+        let Some((remote_execution, relay_config)) = prepared else {
             return Ok(None);
         };
         let mut response =
             send_remote_queued_prompt_steer(&relay_config, &remote_execution, &payload, self, None)
                 .await;
-        if expected_active_prompt.is_none() && response.as_ref().is_err_and(
-            super::remote_prompt_worker_submission_runtime::remote_prompt_error_should_refresh_binding,
-        ) {
-            let refreshed = self
-                .refresh_remote_agent_binding_for_steer(agent_id, &remote_execution)
-                .await?;
-            remote_execution = refreshed
-                .remote_execution()
-                .cloned()
-                .ok_or_else(|| DaemonError::LocalTransport {
-                    operation: "refresh remote agent message binding",
-                    message: format!("agent `{agent_id}` did not retain remote execution"),
-                })?;
-            let prepared = self
-                .with_app_side_effect(|app| {
-                    let current_agent = owned.agent_store.get_agent(agent_id)?;
-                    let current_execution = current_agent
-                        .remote_execution()
-                        .cloned()
-                        .ok_or_else(|| DaemonError::LocalTransport {
-                            operation: "retry remote agent message",
-                            message: format!("agent `{agent_id}` is no longer remote"),
-                        })?;
-                    let current_session = owned.session_store.get_session(session_id)?;
-                    let current_active = owned
-                        .prompt_state_owner
-                        .active_prompt_for_agent(&current_session, agent_id)
-                        .ok_or_else(|| DaemonError::NoActivePrompt {
-                            session_id: session_id.to_string(),
-                        })?;
-                    if current_execution != remote_execution
-                        || current_active.id() != payload.target_home_prompt_id
-                        || current_active.status() != crate::session::PromptStatus::Running
-                    {
-                        return Err(DaemonError::LocalTransport {
-                            operation: "retry remote agent message",
-                            message: "active remote provider turn or binding changed before retry".to_string(),
-                        });
-                    }
-                    Ok(app.relay_config_for_remote_execution(&current_execution))
-                })
-                .await?;
-            relay_config = prepared;
-            response = send_remote_queued_prompt_steer(
-                &relay_config,
-                &remote_execution,
-                &payload,
-                self,
-                None,
-            )
-            .await;
+        if expected_active_prompt.is_none() {
+            response = response.map_err(lost_turn_when_worker_forgot_the_lease);
         }
         let provider_run_id = match response? {
             RelayPeerResponse::LeasedPromptSteered {
@@ -1454,7 +1405,6 @@ impl KernelRuntimeState {
                 target_agent_id,
                 attachment_id,
                 prompt_id,
-                None,
             )?
             .ok_or_else(|| DaemonError::LocalTransport {
                 operation: "steer remote queued prompt",
@@ -1481,7 +1431,7 @@ impl KernelRuntimeState {
         let target_agent_id = target_agent_id.to_string();
         let attachment_id = attachment_id.to_string();
         let prompt_id = prompt_id.to_string();
-        let (mut remote_execution, mut relay_config, reservation_guard) = self
+        let (remote_execution, relay_config, reservation_guard) = self
             .with_app_side_effect(|app| {
                 self.authorize_prompt_command(authority)?;
                 let current = owned
@@ -1490,7 +1440,6 @@ impl KernelRuntimeState {
                         &target_agent_id,
                         &attachment_id,
                         &prompt_id,
-                        None,
                     )?
                     .ok_or_else(|| DaemonError::LocalTransport {
                         operation: "steer remote queued prompt",
@@ -1539,10 +1488,9 @@ impl KernelRuntimeState {
             })
             .await?;
         let reservation_id = reservation_guard.id();
-        let mut last_sent_remote_execution = remote_execution.clone();
 
         self.authorize_prompt_command(authority)?;
-        let mut response = send_remote_queued_prompt_steer(
+        let response = send_remote_queued_prompt_steer(
             &relay_config,
             &remote_execution,
             &payload,
@@ -1550,161 +1498,12 @@ impl KernelRuntimeState {
             authority,
         )
         .await;
-        let mut advance_after_error = response
+        // A timeout or disconnect is ambiguous: the worker might have accepted the steer, so
+        // only an explicit rejection or a classified pre-send failure lets the queue go on.
+        let advance_after_error = response
             .as_ref()
             .is_err_and(remote_queued_steer_failure_is_definitely_unaccepted);
-        if response.as_ref().is_err_and(
-            super::remote_prompt_worker_submission_runtime::remote_prompt_error_should_refresh_binding,
-        ) {
-            // A stale-binding response may justify refreshing the binding, but
-            // queue advancement still requires a validated rejection or a
-            // pre-send failure. In particular, message-based stale detection
-            // must not turn an ambiguous transport failure into a rejection.
-            let refresh = self_state
-                .refresh_remote_agent_binding_for_steer(&target_agent_id, &remote_execution)
-                .await;
-            let refreshed = match refresh {
-                Ok(agent) => agent,
-                Err(error) => {
-                    if advance_after_error {
-                        self.release_failed_remote_steer_and_advance_if_idle(
-                            &session_id,
-                            &target_agent_id,
-                            reservation_guard,
-                        )
-                        .await;
-                    } else {
-                        return Err(self
-                            .uncertain_remote_steer_error(
-                                &session_id,
-                                &target_agent_id,
-                                &prepared,
-                                &last_sent_remote_execution,
-                                &reservation_guard,
-                                &error,
-                            )
-                            .await);
-                    }
-                    return Err(error);
-                }
-            };
-            remote_execution = match refreshed.remote_execution().cloned() {
-                Some(remote_execution) => remote_execution,
-                None => {
-                    if advance_after_error {
-                        self.release_failed_remote_steer_and_advance_if_idle(
-                            &session_id,
-                            &target_agent_id,
-                            reservation_guard,
-                        )
-                        .await;
-                    } else {
-                        let error = DaemonError::LocalTransport {
-                            operation: "refresh remote queued prompt steer binding",
-                            message: format!(
-                                "agent `{target_agent_id}` did not have remote execution after binding refresh"
-                            ),
-                        };
-                        return Err(self
-                            .uncertain_remote_steer_error(
-                                &session_id,
-                                &target_agent_id,
-                                &prepared,
-                                &last_sent_remote_execution,
-                                &reservation_guard,
-                                &error,
-                            )
-                            .await);
-                    }
-                    return Err(DaemonError::LocalTransport {
-                        operation: "refresh remote queued prompt steer binding",
-                        message: format!(
-                            "agent `{target_agent_id}` did not have remote execution after binding refresh"
-                        ),
-                    });
-                }
-            };
-            let prepared_retry = self
-                .with_app_side_effect(|app| {
-                    self.authorize_prompt_command(authority)?;
-                    let current = owned
-                        .prepare_remote_queued_prompt_steer(
-                            &session_id,
-                            &target_agent_id,
-                            &attachment_id,
-                            &prompt_id,
-                            Some(reservation_id),
-                        )?
-                        .ok_or_else(|| DaemonError::LocalTransport {
-                            operation: "retry remote queued prompt steer",
-                            message: format!("agent `{target_agent_id}` is no longer remote"),
-                        })?;
-                    if current.remote_execution != remote_execution
-                        || current.target_active_prompt_id != payload.target_home_prompt_id
-                        || !current.prompt.remote_steer_reservation_matches(reservation_id)
-                    {
-                        return Err(DaemonError::LocalTransport {
-                            operation: "retry remote queued prompt steer",
-                            message: "queued prompt, active turn, or remote binding changed before retry".to_string(),
-                        });
-                    }
-                    owned.mark_remote_queued_prompt_steer_uncertain(
-                        &session_id,
-                        &target_agent_id,
-                        &current.prompt,
-                        reservation_id,
-                        current.target_active_prompt_id.clone(),
-                        remote_execution.active_worker_provider_run_id.clone(),
-                        remote_execution.worker_kernel_id.clone(),
-                        remote_execution.worker_machine_id.clone(),
-                        remote_execution.execution_lease_id.clone(),
-                        remote_execution.leased_agent_id.clone(),
-                    )?;
-                    Ok(app.relay_config_for_remote_execution(&remote_execution))
-                })
-                .await;
-            relay_config = match prepared_retry {
-                Ok(relay_config) => relay_config,
-                Err(error) => {
-                    if advance_after_error {
-                        self.release_failed_remote_steer_and_advance_if_idle(
-                            &session_id,
-                            &target_agent_id,
-                            reservation_guard,
-                        )
-                        .await;
-                    } else {
-                        return Err(self
-                            .uncertain_remote_steer_error(
-                                &session_id,
-                                &target_agent_id,
-                                &prepared,
-                                &last_sent_remote_execution,
-                                &reservation_guard,
-                                &error,
-                            )
-                            .await);
-                    }
-                    return Err(error);
-                }
-            };
-            last_sent_remote_execution = remote_execution.clone();
-            self.authorize_prompt_command(authority)?;
-            response = send_remote_queued_prompt_steer(
-                &relay_config,
-                &remote_execution,
-                &payload,
-                self,
-                authority,
-            )
-            .await;
-            // A retry timeout or disconnect is ambiguous: the worker might
-            // have accepted the steer, so only an explicit peer rejection or
-            // a classified pre-send failure permits ordinary promotion.
-            advance_after_error = response
-                .as_ref()
-                .is_err_and(remote_queued_steer_failure_is_definitely_unaccepted);
-        }
+        let response = response.map_err(lost_turn_when_worker_forgot_the_lease);
         let response = match response {
             Ok(response) => response,
             Err(error) => {
@@ -1722,7 +1521,7 @@ impl KernelRuntimeState {
                         &session_id,
                         &target_agent_id,
                         &prepared,
-                        &last_sent_remote_execution,
+                        &remote_execution,
                         &reservation_guard,
                         &error,
                     )
@@ -1747,7 +1546,7 @@ impl KernelRuntimeState {
                         &session_id,
                         &target_agent_id,
                         &prepared,
-                        &last_sent_remote_execution,
+                        &remote_execution,
                         &reservation_guard,
                         &error,
                     )
@@ -1762,7 +1561,7 @@ impl KernelRuntimeState {
                     &target_agent_id,
                     &attachment_id,
                     &prepared,
-                    &last_sent_remote_execution,
+                    &remote_execution,
                     reservation_id,
                     &provider_run_id,
                 )?;
@@ -2075,6 +1874,26 @@ mod tests {
     }
 
     #[test]
+    fn a_steer_into_a_forgotten_lease_says_the_lost_turn_is_ending() {
+        let rejected = |code: &str| DaemonError::RelayTransport {
+            operation: "read temporary relay peer response",
+            code: code.to_string(),
+            message: "explicit worker rejection".to_string(),
+            retryable: false,
+        };
+        for code in ["leased_agent_not_found", "execution_lease_not_found"] {
+            assert!(matches!(
+                lost_turn_when_worker_forgot_the_lease(rejected(code)),
+                DaemonError::LostTurnEnding
+            ));
+        }
+        assert!(matches!(
+            lost_turn_when_worker_forgot_the_lease(rejected("no_active_provider_run")),
+            DaemonError::RelayTransport { code, .. } if code == "no_active_provider_run"
+        ));
+    }
+
+    #[test]
     fn queued_steer_reservation_releases_when_dispatch_is_dropped() {
         let prompt = crate::session::PromptQueueItem::new(
             "prompt-queued",
@@ -2271,6 +2090,18 @@ fn remote_queued_steer_failure_is_definitely_unaccepted(error: &DaemonError) -> 
                 | "serialize temporary relay peer request"
         ),
         _ => false,
+    }
+}
+
+/// The worker restarted and no longer knows the lease this turn runs on. A new lease has no run
+/// that could take the message, and the turn's own ending still needs the old one.
+fn lost_turn_when_worker_forgot_the_lease(error: DaemonError) -> DaemonError {
+    if super::remote_prompt_worker_submission_runtime::remote_prompt_error_should_refresh_binding(
+        &error,
+    ) {
+        DaemonError::LostTurnEnding
+    } else {
+        error
     }
 }
 

@@ -186,6 +186,23 @@ impl StaleLeaseFixture {
             .unwrap();
     }
 
+    /// Puts a message straight into the queue. SubmitPrompt would also start the check that ends
+    /// the lost turn, and the two would race.
+    async fn queue_behind_lost_turn(&self, prompt_id: &str) {
+        let prompt = crate::session::PromptQueueItem::new(
+            prompt_id,
+            &self.attachment_id,
+            &self.agent_id,
+            "one more thing",
+            crate::session::PromptStatus::Queued,
+        );
+        self.home
+            .lock()
+            .await
+            .prompt_owner_submit_prepared_prompt(&self.session_id, prompt, true)
+            .unwrap();
+    }
+
     async fn skills(&self, request: SkillsV2Request) -> Result<LocalDaemonResponse, DaemonError> {
         self.request(LocalDaemonRequest::SkillsV2(request)).await
     }
@@ -357,33 +374,18 @@ fn nothing_but_its_own_ending_replaces_the_lease_of_a_lost_turn() {
             .await;
         let after_settings = fixture.leased_agent_id().await;
         // "Send now" on a waiting message asks the worker, which does not know the lease any more.
-        let waiting = fixture
-            .request(LocalDaemonRequest::SubmitPrompt(
-                crate::local::SubmitPromptRequest {
+        fixture.queue_behind_lost_turn("waiting-message").await;
+        let queued = fixture.queued_prompt_ids().await;
+        let steered = fixture
+            .request(LocalDaemonRequest::SteerQueuedPrompt(
+                crate::local::SteerQueuedPromptRequest {
                     session_id: fixture.session_id.clone(),
                     attachment_id: fixture.attachment_id.clone(),
-                    target_agent_id: Some(fixture.agent_id.clone()),
-                    prompt: "one more thing".into(),
-                    attachments: Vec::new(),
+                    target_agent_id: fixture.agent_id.clone(),
+                    prompt_id: "waiting-message".into(),
                 },
             ))
             .await;
-        let queued = fixture.queued_prompt_ids().await;
-        let steered = match queued.first() {
-            Some(prompt_id) => {
-                fixture
-                    .request(LocalDaemonRequest::SteerQueuedPrompt(
-                        crate::local::SteerQueuedPromptRequest {
-                            session_id: fixture.session_id.clone(),
-                            attachment_id: fixture.attachment_id.clone(),
-                            target_agent_id: fixture.agent_id.clone(),
-                            prompt_id: prompt_id.clone(),
-                        },
-                    ))
-                    .await
-            }
-            None => panic!("the message must wait behind the lost turn: {waiting:?}"),
-        };
         let still_queued = fixture.queued_prompt_ids().await;
         let after_steer = fixture.leased_agent_id().await;
         let stale = fixture.stale_leased_agent_id.clone();
@@ -401,6 +403,7 @@ fn nothing_but_its_own_ending_replaces_the_lease_of_a_lost_turn() {
             matches!(steered, Err(DaemonError::LostTurnEnding)),
             "a waiting message must wait for the lost turn's ending: {steered:?}"
         );
+        assert_eq!(queued, ["waiting-message"], "the message must wait");
         assert_eq!(still_queued, queued, "the message keeps its place");
         assert_eq!(
             after_steer, stale,

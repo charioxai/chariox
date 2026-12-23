@@ -67,27 +67,6 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// Renews only the lease the caller found; an agent that has another by now is refused. A
-    /// message for a turn the worker lost has nothing to reach on a new lease.
-    pub(super) async fn refresh_remote_agent_binding_for_steer(
-        &self,
-        agent_id: &str,
-        expected_binding: &RemoteAgentBinding,
-    ) -> Result<AgentInstance, DaemonError> {
-        self.authorize_current_external_command()?;
-        let _renewal = self.remote_binding_renewals.lock(agent_id).await;
-        let agent = self.owned.agent_store.get_agent(agent_id)?;
-        self.keep_the_lease_of_a_lost_turn(&agent, &self.remote_binding_of(agent_id)?)?;
-        let authorizer = self.clone();
-        self.renew_remote_binding(
-            agent_id,
-            expected_binding,
-            None,
-            Arc::new(move || authorizer.authorize_current_external_command()),
-        )
-        .await
-    }
-
     /// The kernel's own recovery of a lost worker run: None when the agent has moved on.
     pub(super) async fn refresh_stale_remote_agent_binding(
         &self,

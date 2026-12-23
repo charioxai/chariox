@@ -1079,7 +1079,6 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         attachment_id: &str,
         prompt_id: &str,
-        expected_reservation: Option<u64>,
     ) -> Result<QueuedPromptSteerContext, DaemonError> {
         self.expire_queued_agent_notifications(
             session_id,
@@ -1118,23 +1117,17 @@ impl KernelRuntimeOwnedState {
                 _,
             )) = prompt.remote_steer_outcome_uncertainty()
             {
-                let held_by_expected_reservation =
-                    expected_reservation.is_some_and(|reservation| {
-                        prompt.remote_steer_reservation_matches(reservation)
-                    });
-                if !held_by_expected_reservation {
-                    return Err(DaemonError::LocalTransport {
-                        operation: "steer queued prompt",
-                        message: format!(
-                            "queued prompt `{prompt_id}` has an uncertain remote steer outcome for home prompt `{}` on worker `{}` run `{}`; it remains blocked until an exact worker receipt is reconciled",
-                            target_home_prompt_id,
-                            worker_kernel_id,
-                            worker_provider_run_id
-                                .as_deref()
-                                .unwrap_or("unknown"),
-                        ),
-                    });
-                }
+                return Err(DaemonError::LocalTransport {
+                    operation: "steer queued prompt",
+                    message: format!(
+                        "queued prompt `{prompt_id}` has an uncertain remote steer outcome for home prompt `{}` on worker `{}` run `{}`; it remains blocked until an exact worker receipt is reconciled",
+                        target_home_prompt_id,
+                        worker_kernel_id,
+                        worker_provider_run_id
+                            .as_deref()
+                            .unwrap_or("unknown"),
+                    ),
+                });
             }
         }
         let Some(active_prompt) = self
@@ -1237,15 +1230,9 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         attachment_id: &str,
         prompt_id: &str,
-        expected_reservation: Option<u64>,
     ) -> Result<Option<RemoteQueuedPromptSteerPreparation>, DaemonError> {
-        let context = self.queued_prompt_steer_context(
-            session_id,
-            agent_id,
-            attachment_id,
-            prompt_id,
-            expected_reservation,
-        )?;
+        let context =
+            self.queued_prompt_steer_context(session_id, agent_id, attachment_id, prompt_id)?;
         let Some(remote_execution) = context.agent.remote_execution().cloned() else {
             return Ok(None);
         };
@@ -1266,7 +1253,7 @@ impl KernelRuntimeOwnedState {
         prepared: &RemoteQueuedPromptSteerPreparation,
     ) -> Result<u64, DaemonError> {
         let context =
-            self.queued_prompt_steer_context(session_id, agent_id, attachment_id, prompt_id, None)?;
+            self.queued_prompt_steer_context(session_id, agent_id, attachment_id, prompt_id)?;
         if context.active_prompt.id() != prepared.target_active_prompt_id
             || context.provider_run_id != prepared.provider_run_id
             || context.agent.remote_execution() != Some(&prepared.remote_execution)
@@ -1934,7 +1921,7 @@ impl KernelRuntimeOwnedState {
         prompt_id: &str,
     ) -> Result<LocalQueuedPromptSteerPreparation, DaemonError> {
         let context =
-            self.queued_prompt_steer_context(session_id, agent_id, attachment_id, prompt_id, None)?;
+            self.queued_prompt_steer_context(session_id, agent_id, attachment_id, prompt_id)?;
         if context.agent.remote_execution().is_some() {
             return Err(DaemonError::LocalTransport {
                 operation: "steer queued prompt",
