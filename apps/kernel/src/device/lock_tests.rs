@@ -2203,3 +2203,58 @@ fn pinless_auto_lock_counts_from_the_moment_the_packs_program_turns_the_screen_o
         .unwrap();
     });
 }
+
+/// What a request from this device's own screen is refused with while it is locked, with and without a PIN.
+async fn refusal_on_the_locked_screen(pin: Option<&str>) -> (String, String) {
+    let harness = LockRouterHarness::new();
+    let owner = harness
+        .router
+        .local_terminal_caller(KernelCommandSource::LocalCli, "phone-local-r1543")
+        .await;
+    let set_pin = pin.map(|pin| LockCommand::SetPin {
+        current_pin: None,
+        new_pin: DevicePin::new(pin),
+    });
+    for command in set_pin.into_iter().chain([LockCommand::Lock]) {
+        harness
+            .dispatch(
+                KernelCommandSource::LocalCli,
+                owner.clone(),
+                true,
+                LocalDaemonRequest::Device(DeviceRequest {
+                    command: DeviceCommand::Lock(command),
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    match harness
+        .dispatch(
+            KernelCommandSource::RelayClient,
+            relay_caller("screen-row-1543"),
+            true,
+            LocalDaemonRequest::ListSessions(ListSessionsRequest),
+        )
+        .await
+    {
+        Err(DaemonError::MachineRequest { code, message }) => (code, message),
+        other => panic!("a locked screen must be refused: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn row_1543_a_device_locked_with_a_pin_asks_for_the_pin() {
+    let (code, message) = refusal_on_the_locked_screen(Some("2580")).await;
+    assert_eq!(code, "device_locked");
+    assert_eq!(message, "This device is locked. Enter your PIN to unlock.");
+}
+
+#[tokio::test]
+async fn row_1543_a_device_locked_without_a_pin_asks_for_a_swipe() {
+    let (code, message) = refusal_on_the_locked_screen(None).await;
+    assert_eq!(code, "device_locked");
+    assert_eq!(
+        message,
+        "This device is locked. Swipe up on its screen to unlock."
+    );
+}

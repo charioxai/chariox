@@ -47,7 +47,7 @@ pub(crate) fn same_phone_number(one: &str, other: &str) -> bool {
 
 pub struct DeviceServices {
     connectivity_guard: connectivity_guard::ConnectivityGuard,
-    lock: lock::LockController,
+    pub(crate) lock: lock::LockController,
     panels: panel::Panels,
 }
 
@@ -114,6 +114,10 @@ impl DeviceServices {
 
     pub(crate) fn is_locked(&self) -> bool {
         self.lock.is_locked()
+    }
+
+    pub(crate) fn locked_message(&self) -> &'static str {
+        self.lock.locked_message()
     }
 
     pub(crate) fn locked_since_ms(&self) -> Option<u64> {

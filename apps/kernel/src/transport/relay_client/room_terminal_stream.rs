@@ -186,7 +186,11 @@ async fn run(
         let _ = stream
             .send(
                 &StreamEvent::RoomTerminalStreamEnded {
-                    message: "This device is locked. Enter your PIN to unlock.",
+                    message: stream
+                        .router
+                        .runtime_state()
+                        .device_services()
+                        .locked_message(),
                 },
                 reached,
                 &[],
