@@ -114,7 +114,8 @@ async fn assert_queued_command(end_turn: bool, include_run: bool) {
         assert_ne!(Some(continuation), window.prompt_id);
     }
     drop(app);
-    let _ = tokio::time::timeout(Duration::from_secs(5), earlier)
+    // Looking for the missing worker takes its retries, about 5 s, and no lock holds up this clock.
+    let _ = tokio::time::timeout(Duration::from_secs(30), earlier)
         .await
         .unwrap();
     let result = tokio::time::timeout(Duration::from_secs(5), queued)
