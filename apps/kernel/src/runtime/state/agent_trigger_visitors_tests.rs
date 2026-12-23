@@ -8,21 +8,27 @@ use crate::terminal::TerminalOutputKind;
 
 const INSTRUCTION: &str = "OWNER-INSTRUCTION decide politely";
 
-struct Desk {
+pub(in crate::runtime::state) struct Desk {
     _root: crate::test_support::TestWorktree,
-    runtime: KernelRuntimeState,
-    session: String,
-    agent: String,
-    trigger: String,
+    pub(in crate::runtime::state) runtime: KernelRuntimeState,
+    pub(in crate::runtime::state) session: String,
+    pub(in crate::runtime::state) agent: String,
+    pub(in crate::runtime::state) trigger: String,
     /// The owner's own turn, running while the visitors write.
     owner_prompt: String,
     run: String,
+    /// Which agent got a visitor's request.
+    answering: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl Desk {
-    async fn open(policy: AgentTriggerBusyPolicy) -> Self {
+    pub(in crate::runtime::state) async fn open(policy: AgentTriggerBusyPolicy) -> Self {
         let (root, runtime, session, agent, _, owner_prompt, run) =
             runtime_with_active_prompt().await;
+        super::super::agent_trigger_visitor_agents::tests::OWN_AGENT_ROOMS
+            .lock()
+            .unwrap()
+            .insert(session.clone());
         let trigger = new_trigger(&runtime, &session, &agent, 32140, policy);
         Self {
             _root: root,
@@ -32,10 +38,39 @@ impl Desk {
             trigger,
             owner_prompt,
             run,
+            answering: Default::default(),
         }
     }
 
-    fn visitor(&self, value: Option<&str>) -> String {
+    pub(in crate::runtime::state) fn agent_of(&self, prompt: &str) -> String {
+        let answering = self.answering.lock().unwrap();
+        let request = prompt.rsplit(':').next().unwrap_or(prompt);
+        answering.get(request).unwrap_or(&self.agent).clone()
+    }
+
+    fn note_agent(&self, prompt: &str) {
+        let owned = &self.runtime.owned;
+        let session = owned.session_snapshot(&self.session).unwrap();
+        let holder = owned
+            .agent_store
+            .get_session_agents(&self.session)
+            .into_iter()
+            .find(|agent| {
+                let (active, queued) = owned.prompt_state_owner.state_parts(&session, agent.id());
+                active
+                    .iter()
+                    .chain(queued.iter())
+                    .any(|item| item.id() == prompt)
+            });
+        if let Some(agent) = holder {
+            self.answering
+                .lock()
+                .unwrap()
+                .insert(prompt.into(), agent.id().into());
+        }
+    }
+
+    pub(in crate::runtime::state) fn visitor(&self, value: Option<&str>) -> String {
         let LocalDaemonResponse::AgentTriggerVisitorOpened { visitor } = self
             .runtime
             .open_agent_trigger_visitor(
@@ -53,7 +88,7 @@ impl Desk {
         visitor
     }
 
-    async fn send(
+    pub(in crate::runtime::state) async fn send(
         &self,
         visitor: Option<&str>,
         text: &str,
@@ -82,10 +117,15 @@ impl Desk {
         else {
             panic!("the request is accepted")
         };
+        self.note_agent(&prompt_id);
         (prompt_id, outcome, visitor)
     }
 
-    async fn page(&self, visitor: Option<&str>, before: Option<u64>) -> AgentTriggerVisitorPage {
+    pub(in crate::runtime::state) async fn page(
+        &self,
+        visitor: Option<&str>,
+        before: Option<u64>,
+    ) -> AgentTriggerVisitorPage {
         let LocalDaemonResponse::AgentTriggerTranscript { page } = self
             .runtime
             .read_agent_trigger_transcript(
@@ -131,7 +171,7 @@ impl Desk {
                 &entry,
                 HistoryEventTurnContext {
                     session_id: Some(self.session.clone()),
-                    agent_id: Some(self.agent.clone()),
+                    agent_id: Some(self.agent_of(prompt)),
                     prompt_id: Some(prompt.into()),
                     provider_run_id: Some(self.run.clone()),
                     ..Default::default()
@@ -141,8 +181,12 @@ impl Desk {
     }
 
     fn message(&self, key: String, turn: &str, text: &str) {
-        let mut entry =
-            SessionHistoryEntry::user_prompt(&self.session, "attachment", &self.agent, text);
+        let mut entry = SessionHistoryEntry::user_prompt(
+            &self.session,
+            "attachment",
+            &self.agent_of(turn),
+            text,
+        );
         entry.merge_key = Some(key);
         self.write(entry, turn);
     }
@@ -152,7 +196,7 @@ impl Desk {
             SessionHistoryEntry::provider_output(
                 &self.session,
                 &self.run,
-                Some(&self.agent),
+                Some(&self.agent_of(turn)),
                 kind,
                 Some(key.into()),
                 text,
@@ -162,7 +206,7 @@ impl Desk {
     }
 
     /// The turn of `prompt` as the agent writes it: a thought, a tool call, then `text`.
-    fn turn(&self, prompt: &str, text: &str) {
+    pub(in crate::runtime::state) fn turn(&self, prompt: &str, text: &str) {
         self.message(
             format!("prompt:{prompt}"),
             prompt,
@@ -189,10 +233,10 @@ impl Desk {
     }
 
     /// The turn of `prompt` starts: it leaves the queue, as it does when it is dispatched.
-    fn begin(&self, prompt: &str) {
+    pub(in crate::runtime::state) fn begin(&self, prompt: &str) {
         let session = self.runtime.owned.session_snapshot(&self.session).unwrap();
         let prompts = &self.runtime.owned.prompt_state_owner;
-        let _ = prompts.remove_queued_prompt(&session, &self.agent, prompt);
+        let _ = prompts.remove_queued_prompt(&session, &self.agent_of(prompt), prompt);
         let owner = session.owner_user_id().to_string();
         self.runtime
             .owned
@@ -200,7 +244,7 @@ impl Desk {
             .agent_lifecycle(Operation::Begin {
                 owner,
                 room: self.session.clone(),
-                agent: self.agent.clone(),
+                agent: self.agent_of(prompt),
                 prompt: prompt.into(),
                 run: Some(self.run.clone()),
                 now: crate::session::unix_epoch_ms(),
@@ -208,13 +252,13 @@ impl Desk {
             .unwrap();
     }
 
-    fn settle(&self, prompt: &str) {
+    pub(in crate::runtime::state) fn settle(&self, prompt: &str) {
         self.runtime
             .owned
             .durable_state_store
             .agent_lifecycle(Operation::Settle {
                 room: self.session.clone(),
-                agent: self.agent.clone(),
+                agent: self.agent_of(prompt),
                 prompt: prompt.into(),
                 run: self.run.clone(),
                 has_answer: true,
@@ -250,7 +294,9 @@ fn new_trigger(
         .to_string()
 }
 
-fn texts(page: &AgentTriggerVisitorPage) -> Vec<(String, Vec<String>)> {
+pub(in crate::runtime::state) fn texts(
+    page: &AgentTriggerVisitorPage,
+) -> Vec<(String, Vec<String>)> {
     page.turns
         .iter()
         .map(|turn| {
@@ -265,7 +311,10 @@ fn texts(page: &AgentTriggerVisitorPage) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-fn answered(request: &str, answers: &[&str]) -> (String, Vec<String>) {
+pub(in crate::runtime::state) fn answered(
+    request: &str,
+    answers: &[&str],
+) -> (String, Vec<String>) {
     (
         request.into(),
         answers.iter().map(|text| text.to_string()).collect(),
@@ -307,14 +356,8 @@ async fn a_visitor_reads_only_their_own_requests_and_answers() {
 }
 
 #[tokio::test]
-async fn a_request_to_an_idle_agent_starts_as_the_visitors_own() {
+async fn a_visitor_is_answered_while_the_owners_turn_runs() {
     let desk = Desk::open(AgentTriggerBusyPolicy::Queue).await;
-    let session = desk.runtime.owned.session_snapshot(&desk.session).unwrap();
-    desk.runtime
-        .owned
-        .prompt_state_owner
-        .complete_active_prompt_only(&session, &desk.agent)
-        .expect("the owner's turn ends");
     let ada = desk.visitor(None);
     let (request, outcome, _) = desk.send(Some(&ada), "ada-one").await;
     assert_eq!(outcome, AgentTriggerOutcome::Started);
@@ -347,6 +390,7 @@ async fn a_value_the_trigger_did_not_give_out_is_a_new_visitor_with_an_empty_pag
         agent: desk.agent.clone(),
         owner_prompt: desk.owner_prompt.clone(),
         run: desk.run.clone(),
+        answering: Default::default(),
     };
     let foreign = other_trigger.visitor(None);
     let mut changed = ada.clone().into_bytes();
@@ -379,7 +423,7 @@ async fn an_answer_that_comes_late_still_reaches_its_visitor() {
         .durable_state_store
         .agent_lifecycle(Operation::PrepareCatalogContinuation {
             room: desk.session.clone(),
-            agent: desk.agent.clone(),
+            agent: desk.agent_of(&request),
             prompt: request.clone(),
             run: desk.run.clone(),
             next_prompt: next.clone(),
@@ -452,35 +496,41 @@ async fn a_visitors_request_waits_when_the_running_turn_is_not_theirs() {
     let desk = Desk::open(AgentTriggerBusyPolicy::Steer).await;
     let (ada, ben) = (desk.visitor(None), desk.visitor(None));
     desk.begin(&desk.owner_prompt);
-    let (_, outcome, _) = desk.send(Some(&ada), "ada-one").await;
-    assert_eq!(outcome, AgentTriggerOutcome::Queued);
+    let owned = &desk.runtime.owned;
+    let record = |value: &str, prompt: &str| {
+        let visitor = owned
+            .durable_state_store
+            .trigger_visitor(&desk.session, &desk.trigger, value)
+            .unwrap()
+            .unwrap();
+        owned
+            .durable_state_store
+            .record_visitor_request(
+                &desk.session,
+                &desk.trigger,
+                &crate::durable_state::trigger_visitors::VisitorSender {
+                    visitor,
+                    from_page: true,
+                },
+                prompt,
+                &serde_json::json!({ "prompt": prompt }),
+                1,
+                &desk.agent,
+            )
+            .unwrap();
+    };
+    let may_join = |prompt: &str| {
+        owned
+            .visitor_request_may_join_turn(&desk.session, &desk.trigger, &desk.agent, prompt)
+            .unwrap()
+    };
+    record(&ada, "ada-one");
+    record(&ben, "ben-one");
+    assert!(!may_join("ada-one"), "the owner's turn runs");
     // The running turn is ben's: ben joins it, ada does not.
-    let store = &desk.runtime.owned.durable_state_store;
-    let visitor = store
-        .trigger_visitor(&desk.session, &desk.trigger, &ben)
-        .unwrap()
-        .unwrap();
-    store
-        .record_visitor_request(
-            &desk.session,
-            &desk.trigger,
-            &crate::durable_state::trigger_visitors::VisitorSender {
-                visitor,
-                from_page: true,
-            },
-            &desk.owner_prompt,
-            &serde_json::json!({ "prompt": "ben-one" }),
-            1,
-        )
-        .unwrap();
-    assert_eq!(
-        desk.send(Some(&ada), "ada-two").await.1,
-        AgentTriggerOutcome::Queued
-    );
-    assert_eq!(
-        desk.send(Some(&ben), "ben-two").await.1,
-        AgentTriggerOutcome::Steered
-    );
+    record(&ben, &desk.owner_prompt);
+    assert!(!may_join("ada-one"));
+    assert!(may_join("ben-one"));
 }
 
 #[tokio::test]
@@ -529,6 +579,7 @@ async fn older_requests_come_page_by_page_and_stay_the_visitors() {
                 &format!("old-{n}"),
                 &serde_json::json!({ "prompt": format!("n{n}") }),
                 n,
+                &desk.agent,
             )
             .unwrap();
     }
@@ -555,8 +606,9 @@ async fn a_picture_is_read_only_when_an_answer_to_this_visitor_names_it() {
     let worktree = desk
         .runtime
         .owned
-        .trigger_agent_worktree(&session, &desk.agent)
-        .unwrap();
+        .picture_folders(&session, &desk.agent)
+        .unwrap()
+        .remove(0);
     std::fs::write(std::path::Path::new(&worktree).join("map.png"), b"picture").unwrap();
     let (request, ..) = desk.send(Some(&ada), "ada-one").await;
     desk.begin(&request);

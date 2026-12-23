@@ -964,6 +964,10 @@ impl KernelRuntimeState {
         self.remove_destroyed_agent_provider_processes(local_provider_run_ids);
         end_agent_processes(destroyed.session_id(), agent_id).await?;
         crate::agent_temp::clear_agent(destroyed.session_id(), agent_id);
+        if destroyed.answers_visitor() {
+            crate::provider::visitor_place::VisitorPlace::of(destroyed.session_id(), agent_id)
+                .remove();
+        }
         self.append_agent_durable_event("agent.deleted", &destroyed, None)
             .await?;
         for slice in detached_slices {
@@ -1225,6 +1229,7 @@ impl KernelRuntimeState {
         // Swept only now: the Room is gone, so an open that raced the delete
         // fails its own Room check instead of outliving this sweep.
         self.end_room_terminals(&session_id);
+        crate::provider::visitor_place::remove_room(&session_id);
         self.release_worker_leases(worker_agents).await;
         self.sweep_kernel_access();
         debug_assert_eq!(

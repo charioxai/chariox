@@ -36,6 +36,8 @@ const SECRET_HOME_FOLDERS: &[&str] = &[
     "vault",
     // Files of the kernel's own local page.
     "private",
+    // What the visitors of a trigger's page and their agents wrote.
+    super::visitor_place::PLACES,
 ];
 
 /// Launch environment that names the agent's own folders.
@@ -212,7 +214,7 @@ fn home_secret_folders() -> Vec<PathBuf> {
 }
 
 /// The filesystem root, the user's home or a folder above it.
-fn is_shared_folder(folder: &Path) -> bool {
+pub(super) fn is_shared_folder(folder: &Path) -> bool {
     folder.parent().is_none()
         || std::env::var_os("HOME")
             .filter(|home| !home.is_empty())
@@ -361,6 +363,15 @@ fn confine_command_around(
         })?);
     }
     platform::wrap(program, args, &secrets, &own, &shared)
+}
+
+/// `program` with `args`, run where nothing exists but what `view` lists.
+pub(super) fn confine_to_view(
+    program: String,
+    args: Vec<String>,
+    view: &super::visitor_place::View,
+) -> Result<(String, Vec<String>), DaemonError> {
+    platform::wrap_view(program, args, view)
 }
 
 fn effective_program<'a>(program: &'a str, args: &'a [String]) -> &'a str {
@@ -536,6 +547,64 @@ mod platform {
         for name in USER_SESSION_ENVIRONMENT {
             wrapped.extend(["--unsetenv".to_string(), (*name).to_string()]);
         }
+        Ok(run_inside(sandbox, wrapped, program, args))
+    }
+
+    /// The namespaces of its own keep other processes, their memory and their environment out of
+    /// sight, and without capabilities nothing inside can change what is mounted.
+    pub(super) fn wrap_view(
+        program: String,
+        args: Vec<String>,
+        view: &crate::provider::visitor_place::View,
+    ) -> Result<(String, Vec<String>), DaemonError> {
+        let sandbox = working_sandbox()?;
+        let mut wrapped = SANDBOX_SIGNALS.map(str::to_string).to_vec();
+        wrapped.push(path_arg(&sandbox.bubblewrap));
+        wrapped.extend(
+            [
+                "--unshare-user",
+                "--unshare-pid",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--die-with-parent",
+                "--cap-drop",
+                "ALL",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+            ]
+            .map(str::to_string),
+        );
+        let mut mount = |kind: &str, from: &Path, to: &Path| {
+            wrapped.extend([kind.to_string(), path_arg(from), path_arg(to)]);
+        };
+        for (target, link) in &view.links {
+            mount("--symlink", target, link);
+        }
+        for (from, to) in &view.read_only {
+            mount("--ro-bind", from, to);
+        }
+        for path in &view.writable {
+            mount("--bind", path, path);
+        }
+        for path in &view.pinned {
+            mount("--ro-bind", path, path);
+        }
+        wrapped.extend(["--remount-ro".to_string(), "/".to_string()]);
+        wrapped.extend(["--chdir".to_string(), path_arg(&view.directory)]);
+        Ok(run_inside(sandbox, wrapped, program, args))
+    }
+
+    /// Ends Bubblewrap's own arguments and names the program it runs.
+    fn run_inside(
+        sandbox: &Sandbox,
+        mut wrapped: Vec<String>,
+        program: String,
+        args: Vec<String>,
+    ) -> (String, Vec<String>) {
         wrapped.extend([
             "--setenv".to_string(),
             STATE_CONFINEMENT_MARKER_ENV.to_string(),
@@ -548,7 +617,7 @@ mod platform {
         wrapped.extend(PROGRAM_SIGNALS.map(str::to_string));
         wrapped.push(program);
         wrapped.extend(args);
-        Ok((path_arg(&sandbox.env), wrapped))
+        (path_arg(&sandbox.env), wrapped)
     }
 
     /// Environment that names the user's session bus.
@@ -937,6 +1006,16 @@ mod platform {
     use super::{confinement_error, macos_seatbelt, Secrets};
     use crate::error::DaemonError;
 
+    pub(super) fn wrap_view(
+        _program: String,
+        _args: Vec<String>,
+        _view: &crate::provider::visitor_place::View,
+    ) -> Result<(String, Vec<String>), DaemonError> {
+        Err(confinement_error(
+            "an agent cannot be kept to a visitor's own place on this operating system",
+        ))
+    }
+
     pub(super) fn wrap(
         program: String,
         args: Vec<String>,
@@ -974,6 +1053,16 @@ mod platform {
 
     use super::{confinement_error, Secrets};
     use crate::error::DaemonError;
+
+    pub(super) fn wrap_view(
+        _program: String,
+        _args: Vec<String>,
+        _view: &crate::provider::visitor_place::View,
+    ) -> Result<(String, Vec<String>), DaemonError> {
+        Err(confinement_error(
+            "an agent cannot be kept to a visitor's own place on this operating system",
+        ))
+    }
 
     pub(super) fn wrap(
         _program: String,

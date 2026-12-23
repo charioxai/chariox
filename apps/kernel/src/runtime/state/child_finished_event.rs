@@ -82,7 +82,8 @@ impl KernelRuntimeState {
             return Ok(None);
         };
         let parent = match self.owned.agent_store.get_agent(parent_id) {
-            Ok(parent) if !parent.archived() => parent,
+            // What a visitor's agent answers is for its visitor alone.
+            Ok(parent) if !parent.archived() && !child.answers_visitor() => parent,
             _ => {
                 self.child_end_told(task, told_claim, None)?;
                 return Ok(None);

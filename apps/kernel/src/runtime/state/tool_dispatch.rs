@@ -194,6 +194,9 @@ impl KernelRuntimeState {
         &self,
         auth_token: &str,
     ) -> Vec<crate::transport::runtime_tools::RuntimeToolSpec> {
+        if self.token_belongs_to_a_visitors_agent(auth_token) {
+            return Vec::new();
+        }
         let mut specs = self.runtime_tool_specs_without_apps_for_auth_token(auth_token);
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         // Legacy synchronous callers have a Vec-only interface. Production HTTP
@@ -212,6 +215,9 @@ impl KernelRuntimeState {
         &self,
         auth_token: String,
     ) -> Result<Vec<crate::transport::runtime_tools::RuntimeToolSpec>, DaemonError> {
+        if self.token_belongs_to_a_visitors_agent(&auth_token) {
+            return Ok(Vec::new());
+        }
         self.refresh_user_domain_grants();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let needs_apps = self.has_app_grants_for_auth_token(&auth_token);
@@ -253,10 +259,29 @@ impl KernelRuntimeState {
         })?
     }
 
+    /// MP-08/MP-10/MP-11: a visitor is a stranger. Their agent is started without a token; one that
+    /// had it anyway (an agent of an older run) still gets nothing.
+    fn token_belongs_to_a_visitors_agent(&self, auth_token: &str) -> bool {
+        self.owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token)
+            .iter()
+            .filter_map(|run| run.agent_instance_id())
+            .any(|agent| {
+                self.owned
+                    .agent_store
+                    .get_agent(agent)
+                    .is_ok_and(|agent| agent.answers_visitor())
+            })
+    }
+
     fn runtime_tool_specs_without_apps_for_auth_token(
         &self,
         auth_token: &str,
     ) -> Vec<crate::transport::runtime_tools::RuntimeToolSpec> {
+        if self.token_belongs_to_a_visitors_agent(auth_token) {
+            return Vec::new();
+        }
         let provider_runs = self
             .owned
             .provider_store
@@ -599,6 +624,12 @@ impl KernelRuntimeState {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        if self.token_belongs_to_a_visitors_agent(auth_token) {
+            return Err(DaemonError::LocalTransport {
+                operation: "runtime_tools.call",
+                message: "an agent that answers a visitor has no tools of this computer".into(),
+            });
+        }
         self.clear_satisfied_runtime_catalog_continuation_for_tool(auth_token, tool_name);
         if tool_name == super::kernel_restart_tool::TOOL {
             return self.kernel_restart_tool(auth_token, arguments).await;

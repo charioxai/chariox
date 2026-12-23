@@ -719,6 +719,7 @@ mod agent_trigger_http;
 mod agent_trigger_notification;
 mod agent_trigger_notification_availability;
 mod agent_trigger_runtime_state;
+mod agent_trigger_visitor_agents;
 mod agent_trigger_visitors;
 mod agent_turn_actions_runtime_state;
 mod agent_utility_runtime_state;

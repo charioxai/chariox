@@ -2390,6 +2390,32 @@ impl ProviderAccountProfileRegistry {
         Ok(environment)
     }
 
+    /// The access a Claude sign-in holds now, without what renews it.
+    pub(crate) fn claude_access(
+        &self,
+        owner_user_id: &str,
+        profile_id: &str,
+    ) -> Result<Option<ClaudeAccess>, DaemonError> {
+        let locator = {
+            let document = self.read_document()?;
+            resolve_stored_profile(&document, owner_user_id, "claude", profile_id)?
+                .locator
+                .clone()
+        };
+        let ProviderAccountLocator::Claude {
+            claude_config_dir, ..
+        } = locator
+        else {
+            return Ok(None);
+        };
+        let credentials = read_bounded_regular_file_no_follow(
+            &claude_config_dir.join(".credentials.json"),
+            MAX_MATERIALIZATION_BYTES,
+            ".credentials.json",
+        )?;
+        Ok(credentials.as_deref().and_then(ClaudeAccess::read))
+    }
+
     pub(crate) fn has_portable_claude_credentials(
         &self,
         owner_user_id: &str,
@@ -5776,6 +5802,33 @@ fn discard_nonportable_claude_credentials(files: &mut Vec<ProviderAccountMateria
                 .decode(&file.contents_base64)
                 .is_ok_and(|contents| claude_credentials_are_portable(&contents))
     });
+}
+
+/// A Claude sign-in's short-lived access.
+pub(crate) struct ClaudeAccess {
+    pub(crate) token: zeroize::Zeroizing<String>,
+    pub(crate) ends_at_ms: u64,
+}
+
+impl ClaudeAccess {
+    fn read(contents: &[u8]) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct File {
+            #[serde(rename = "claudeAiOauth")]
+            login: Login,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Login {
+            access_token: zeroize::Zeroizing<String>,
+            expires_at: u64,
+        }
+        let login = serde_json::from_slice::<File>(contents).ok()?.login;
+        (!login.access_token.trim().is_empty()).then_some(Self {
+            token: login.access_token,
+            ends_at_ms: login.expires_at,
+        })
+    }
 }
 
 fn claude_credentials_are_portable(contents: &[u8]) -> bool {

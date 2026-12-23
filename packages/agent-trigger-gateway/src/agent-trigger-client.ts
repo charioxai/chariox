@@ -7,7 +7,7 @@ import { requestText } from "./agent-trigger-request.js"
 export type { Invocation } from "./agent-trigger-http.js"
 
 /** What the page of one visitor shows: their own requests and the answers to them. */
-export type Conversation = { alias: string; online: boolean; enabled: boolean; activity: "idle" | "waiting" | "working"
+export type Conversation = { alias: string; online: boolean; enabled: boolean; takesVisitors: boolean; activity: "idle" | "waiting" | "working"
   entries: TerminalOutputEntry[]; turns: TerminalTurnState[]; nextBefore: number | null; unconfirmed: Unconfirmed[]
   /** Pictures the answers name, and where the page reads them. */
   pictures: Array<{ reference: string; prompt_id: string; image: number }> }
@@ -28,14 +28,15 @@ export class AgentTriggerClient {
   readonly kernel: KernelClient
   private readonly clientId = `agent-http:${randomUUID()}`
   private attachmentId: string | null = null
-  private agentId: string | null = null
+  /** Whose output may change a page: every visitor has an agent of their own. */
+  private readonly agentIds = new Set<string>()
   constructor(readonly sessionId: string, readonly triggerId: string, kernel: KernelClient) { this.kernel = kernel }
   private get trigger() { return { session_id: this.sessionId, trigger_id: this.triggerId } }
   private async page(visitor: string | undefined, before: number | null): Promise<VisitorPage> {
     const response = await this.kernel.send<{ AgentTriggerTranscript?: { page: VisitorPage } }>({ ReadAgentTriggerTranscript: { ...this.trigger,
       ...(visitor === undefined ? {} : { visitor }), ...(before === null ? {} : { before }) } })
     if (!response.AgentTriggerTranscript) throw Error("HTTP trigger was not found")
-    this.agentId = response.AgentTriggerTranscript.page.agent_id
+    this.agentIds.add(response.AgentTriggerTranscript.page.agent_id)
     return response.AgentTriggerTranscript.page
   }
   /** The name in the trigger's address. */
@@ -83,7 +84,7 @@ export class AgentTriggerClient {
   /** Tells that a page may have changed. `output` is true for a piece of a running answer; what it says is not passed on. */
   onChange(callback: (output: boolean) => void): () => void {
     return this.kernel.onKernelEvent(event => {
-      if (event.event === "terminal_output") { if (event.records?.some(record => record.agent_id === this.agentId)) callback(true) }
+      if (event.event === "terminal_output") { if (event.records?.some(record => this.agentIds.has(String(record.agent_id)))) callback(true) }
       else if (event.event === "session_snapshot" || event.event === "assistant_message_completed" || event.event === "runtime_notices") callback(false)
     })
   }
@@ -93,12 +94,16 @@ export class AgentTriggerClient {
   }
 }
 
+/** The visitor's earlier agent is gone, after a long pause or because its owner removed it. */
+const startsOver = "A new conversation starts here. The agent does not know the messages above."
+
 export function visitorConversation(page: VisitorPage): Conversation {
   const { turns } = page
   const text = (turn: VisitorTurn) => requestText(turn.input).trim() || "Empty request"
-  return { alias: page.agent_alias, online: page.online, enabled: page.enabled,
+  return { alias: page.agent_alias, online: page.online, enabled: page.enabled, takesVisitors: page.takes_visitors,
     activity: turns.some(turn => turn.state === "working") ? "working" : turns.some(turn => turn.state === "waiting") ? "waiting" : "idle",
     entries: turns.flatMap(turn => [
+      ...(turn.new_conversation ? [{ key: `${turn.position}:-1`, role: "assistant" as const, agentId: page.agent_id, turnTracking: "none" as const, createdAtMs: turn.sent_at_ms, text: startsOver }] : []),
       { key: `${turn.position}:0`, role: "user" as const, agentId: page.agent_id, turnId: turn.prompt_id, promptId: turn.prompt_id, createdAtMs: turn.sent_at_ms, text: text(turn) },
       ...answerTexts(turn).map((answer, index) => ({ key: `${turn.position}:${index + 1}`, role: "assistant" as const, agentId: page.agent_id, turnId: turn.prompt_id, promptId: turn.prompt_id,
         createdAtMs: answer.at_ms, text: answer.text })),

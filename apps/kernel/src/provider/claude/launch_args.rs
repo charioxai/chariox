@@ -19,6 +19,8 @@ const SUB_AGENT_BUILTIN_TOOLS: &str = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch
 pub(super) fn claude_launch_args(
     request: &LaunchProviderRequest,
 ) -> Result<Vec<String>, DaemonError> {
+    let visitors_shared_folder =
+        crate::provider::visitor_place::shared_folder(&request.provider_config_overrides);
     let mut args = claude_launch_args_from_parts(
         request.model.as_str(),
         request.variant.as_deref(),
@@ -31,7 +33,18 @@ pub(super) fn claude_launch_args(
         request_has_claude_mcp_config(request)?,
         request.runtime_mcp_binding.is_some(),
     )?;
-    if request_uses_metaagent_tools_only(request) {
+    if let Some(shared) = visitors_shared_folder {
+        let files =
+            request
+                .working_directory
+                .as_deref()
+                .ok_or_else(|| DaemonError::LocalTransport {
+                    operation: "visitor_place",
+                    message: "a visitor's launch has no folder of its own".to_string(),
+                })?;
+        args = claude_args_without_execution_config(&args);
+        args.extend(crate::provider::visitor_place::claude_args(shared, files));
+    } else if request_uses_metaagent_tools_only(request) {
         args.extend(["--tools".to_string(), String::new()]);
     } else if overrides_mark_sub_agent(&request.provider_config_overrides) {
         args.extend([
@@ -106,6 +119,9 @@ pub(crate) fn claude_args_with_execution_config(
     permission_level: AgentPermissionLevel,
     has_runtime_mcp: bool,
 ) -> Vec<String> {
+    if crate::provider::visitor_place::are_visitor_args(args) {
+        return args.to_vec();
+    }
     let mut args = claude_args_without_execution_config(args);
     append_claude_execution_config_args(
         &mut args,

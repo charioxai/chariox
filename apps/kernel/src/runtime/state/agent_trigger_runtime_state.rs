@@ -382,6 +382,7 @@ impl KernelRuntimeState {
             .session_store
             .write()
             .delete_agent_trigger(session_id, trigger_id)?;
+        self.end_visitor_agents(session_id, trigger_id);
         let session = self
             .owned
             .persist_agent_trigger_session(session_id, "agent_trigger_deleted")?;
@@ -631,6 +632,7 @@ impl KernelRuntimeState {
                 &prompt_id,
                 &payload["input"],
                 sent_at_ms,
+                &dispatch.agent_id,
             )?;
         }
         // A resent firing already carries its quoted input in the text.

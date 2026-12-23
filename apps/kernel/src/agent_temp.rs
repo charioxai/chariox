@@ -95,7 +95,7 @@ pub(crate) fn room_dir(root: &Path, session_id: &str) -> PathBuf {
     root.join(short_name(session_id))
 }
 
-fn short_name(id: &str) -> String {
+pub(crate) fn short_name(id: &str) -> String {
     format!("{:x}", Sha256::digest(id.as_bytes()))[..ID_LENGTH].to_owned()
 }
 

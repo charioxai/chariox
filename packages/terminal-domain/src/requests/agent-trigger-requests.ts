@@ -27,6 +27,11 @@ export function createAgentHttpTriggerRequest(roomId: string, agentId: string, c
   } } }
 }
 
+/** Protocol 1079: whether visitors of this agent's address are answered, and if not why. */
+export function readAgentVisitorAccessRequest(roomId: string, agentId: string) {
+  return { ReadAgentVisitorAccess: { session_id: roomId, agent_id: agentId } }
+}
+
 /** Protocol 1007: an agent schedule trigger with the Workflows panel's schedule; `maxRuns` undefined keeps the default. */
 export function createAgentScheduleTriggerRequest(roomId: string, agentId: string, trigger: WorkflowScheduleTrigger, prompt: string,
   overlapPolicy: WorkflowScheduleOverlapPolicy, maxRuns?: number | null) {

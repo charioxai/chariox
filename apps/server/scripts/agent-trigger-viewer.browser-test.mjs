@@ -11,16 +11,16 @@ assert.ok(process.env.PLAYWRIGHT_MODULE, "set PLAYWRIGHT_MODULE to an installed 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE)
 const firstPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==", "base64")
 const revisedPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=", "base64")
-const turn = n => ({ position: n, prompt_id: `prompt-${n}`, input: { prompt: `Draw chart ${n}` }, sent_at_ms: n * 10, state: "done", finished_at_ms: n * 10 + 1, answered_elsewhere: false, not_confirmed: false,
+const turn = n => ({ position: n, prompt_id: `prompt-${n}`, input: { prompt: `Draw chart ${n}` }, sent_at_ms: n * 10, state: "done", finished_at_ms: n * 10 + 1, answered_elsewhere: false, not_confirmed: false, new_conversation: false,
   answers: [{ text: `Chart ${n}:\n\n![cost](charts/cost.png)`, at_ms: n * 10 + 1 }], images: ["charts/cost.png"] })
 
 async function fixture() {
-  let png = firstPng, turns = [turn(1)], notify = () => {}, reads = 0
+  let png = firstPng, turns = [turn(1)], notify = () => {}, reads = 0, takesVisitors = true
   const kernel = {
     async send(request) {
       if (request.ReadAgentTriggerHttpOptions) return { AgentTriggerHttpOptionsRead: { enabled: true, options: { route: "/", methods: ["GET", "POST"], parser: { kind: "json" }, mode: "async" } } }
       if (request.OpenAgentTriggerVisitor) return { AgentTriggerVisitorOpened: { visitor: "known.visitor" } }
-      if (request.ReadAgentTriggerTranscript) return { AgentTriggerTranscript: { page: { ingress_id: "chart", agent_id: "agent", agent_alias: "Chart agent", enabled: true, online: true, turns: request.ReadAgentTriggerTranscript.visitor === "known.visitor" ? turns : [], next_before: null } } }
+      if (request.ReadAgentTriggerTranscript) return { AgentTriggerTranscript: { page: { ingress_id: "chart", agent_id: "agent", agent_alias: "Chart agent", enabled: true, online: true, takes_visitors: takesVisitors, turns: request.ReadAgentTriggerTranscript.visitor === "known.visitor" ? turns : [], next_before: null } } }
       if (request.ReadAgentTriggerPicture) {
         assert.equal(request.ReadAgentTriggerPicture.visitor, "known.visitor")
         assert.equal(request.ReadAgentTriggerPicture.image, 0)
@@ -34,7 +34,8 @@ async function fixture() {
   }
   const app = await buildAgentTriggerServer(new AgentTriggerClient("session", "trigger", kernel), "127.0.0.1")
   const origin = await app.listen({ host: "127.0.0.1", port: 0 })
-  return { app, origin, get reads() { return reads }, refresh() { notify({ event: "session_snapshot" }) }, revise() { png = revisedPng; turns = [...turns, turn(2)]; notify({ event: "assistant_message_completed" }) },
+  return { app, origin, get reads() { return reads }, startOver() { turns = [...turns, { ...turn(2), new_conversation: true }]; notify({ event: "session_snapshot" }) },
+    refuseVisitors() { takesVisitors = false; notify({ event: "session_snapshot" }) }, refresh() { notify({ event: "session_snapshot" }) }, revise() { png = revisedPng; turns = [...turns, turn(2)]; notify({ event: "assistant_message_completed" }) },
     stream() { turns = [...turns, { ...turn(3), state: "working", finished_at_ms: null, answers: [{ text: "Drawing", at_ms: 31 }], images: [] }]; notify({ event: "session_snapshot" }) } }
 }
 async function withViewer(fn, name) {
@@ -86,3 +87,14 @@ test("row 1855: a running answer shows live, and the page's script cannot read t
   assert.equal(await page.evaluate(() => (document.cookie + document.documentElement.outerHTML).includes("known.visitor")), false)
   assert.equal((await page.context().cookies(`${f.origin}/chart/`))[0].httpOnly, true)
 }, "live-answer"))
+
+test("row 1860: the page says where a new conversation starts, and closes its message box when the agent answers no visitor", () => withViewer(async (f, page) => {
+  assert.equal(await page.locator("#prompt").isDisabled(), false)
+  assert.equal(await page.locator("#offline-hint").isVisible(), false)
+  f.startOver()
+  await page.waitForFunction(() => /Chart 1:[^]*A new conversation starts here\. The agent does not know the messages above\.[^]*Draw chart 2/.test(document.querySelector("#conversation").innerText))
+  f.refuseVisitors()
+  await page.getByText("This page takes no messages. Its owner sees why in the agent's HTTP trigger menu.").waitFor()
+  assert.equal(await page.locator("#prompt").isDisabled(), true)
+  assert.equal(await page.locator("#send").isDisabled(), true)
+}, "visitors-refused"))

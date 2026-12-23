@@ -930,4 +930,7 @@ pub use workspace::*;
 /// the answers to them. `OpenAgentTriggerVisitor` -> `AgentTriggerVisitorOpened`, `visitor` on `InvokeAgentTrigger`,
 /// `ReadAgentTriggerReply` and `ResendTriggerDelivery`, `AgentTriggerTranscript {page}`, `ReadAgentTriggerPicture`
 /// and the reply `answered_elsewhere`; a stored trigger no longer lists `recent_firings`.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1070;
+/// Local 1079 (row 1860, relay peer unchanged): every visitor of a trigger's page has an agent of their own.
+/// `ReadAgentVisitorAccess` -> `AgentVisitorAccessRead {refused}`, the invocation `visitors_refused`,
+/// `takes_visitors` on the visitor's page and `new_conversation` on its turns.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1079;

@@ -4,6 +4,7 @@ import { unconfirmedHtml } from "./agent-trigger-unconfirmed.js"
 import { orderedEntries, reconcileSnapshot } from "./agent-trigger-live.js"
 import { setMarkdownWorkspaceImageLoader } from "@chariox/transcript-view/markdown/markdown-images"
 import { AgentTriggerImages } from "./agent-trigger-images.js"
+import { pageHint, takesMessages } from "./agent-trigger-state.js"
 const main = document.querySelector<HTMLElement>("main[data-trigger-base]")!
 const base = main.dataset.triggerBase!
 const csrf = document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content
@@ -43,8 +44,9 @@ function apply(value: Conversation, older = false) {
     unconfirmed.innerHTML = unconfirmedHtml(value.unconfirmed)
     status.textContent = !value.enabled ? "trigger disabled" : !value.online ? "agent offline" : value.activity
   }
-  offlineHint.hidden = value.online
-  input.disabled = send.disabled = !value.online || !value.enabled
+  offlineHint.textContent = pageHint(value)
+  offlineHint.hidden = !offlineHint.textContent
+  input.disabled = send.disabled = !takesMessages(value)
   render()
 }
 const workspaceImages = new AgentTriggerImages(async reference => {

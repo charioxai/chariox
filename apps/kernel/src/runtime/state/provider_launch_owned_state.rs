@@ -456,7 +456,11 @@ impl KernelRuntimeOwnedState {
         if let Some(checkpoint) = self.agent_moves.checkpoint_for_launch(&request)? {
             request = request.with_native_checkpoint(checkpoint);
         }
-        Ok(request)
+        let workspace = crate::app::chosen_workspace(
+            session.worktree_id(),
+            agent.as_ref().and_then(|agent| agent.worktree_id()),
+        );
+        crate::provider::visitor_place::enter(request, agent.as_ref(), &workspace)
     }
 
     fn attach_project_environment(
@@ -474,6 +478,10 @@ impl KernelRuntimeOwnedState {
             .agent_id
             .as_deref()
             .and_then(|id| self.agent_store.get_agent(id).ok());
+        // The Project's values are the owner's: a visitor's agent gets none.
+        if agent.as_ref().is_some_and(|agent| agent.answers_visitor()) {
+            return Ok(request);
+        }
         crate::project_environment::attach_project_provider_environment(
             &self.config_projection.snapshot(),
             &self.session_store,
@@ -542,6 +550,21 @@ impl KernelRuntimeOwnedState {
                     &request.account_profile,
                     request.client_interface,
                 )?,
+            };
+            let visitors_agent = request
+                .agent_id
+                .as_deref()
+                .and_then(|id| self.agent_store.get_agent(id).ok())
+                .filter(|agent| agent.answers_visitor());
+            let provider_credential_env = match visitors_agent {
+                Some(agent) => crate::provider::visitor_place::sign_in(
+                    &self.provider_account_profiles,
+                    &account_owner_user_id,
+                    &request.account_profile,
+                    &agent,
+                    provider_credential_env,
+                )?,
+                None => provider_credential_env,
             };
             request = request.with_provider_credential_env(provider_credential_env);
         }

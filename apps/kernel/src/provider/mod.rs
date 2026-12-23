@@ -93,6 +93,7 @@ pub(crate) mod state_confinement;
 mod termination;
 mod types;
 mod usage_read_error;
+pub(crate) mod visitor_place;
 mod workspace_live_sync_policy;
 mod workspace_write_fence;
 

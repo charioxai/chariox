@@ -28,6 +28,10 @@ pub(crate) use catalog::claude_provider_catalog_cached;
 use catalog::CLAUDE_HEADLESS_PROVIDER_ID;
 pub(crate) use catalog_cache::invalidate_claude_account_catalog;
 use launch_args::claude_launch_args;
+#[cfg(test)]
+pub(super) fn launch_args_for_test(request: &LaunchProviderRequest) -> Vec<String> {
+    claude_launch_args(request).expect("Claude args should build")
+}
 pub(crate) use launch_args::{claude_args_with_execution_config, normalized_claude_model};
 #[cfg(test)]
 pub(crate) use mcp_config::CLAUDE_MCP_CONFIG_PLACEHOLDER;
@@ -43,6 +47,7 @@ pub(crate) use native_tui::{
 use native_tui::{claude_native_tui_args, prepare_claude_native_tui_files};
 pub(crate) use project_trust::trusted_workspace_notice;
 use project_trust::{ClaudeStateUpdate, StateChange};
+pub(super) use usage_capture::hook_node;
 pub(crate) use usage_probe::{
     probe_claude_skill_version, read_claude_rate_limits, verify_claude_account_credential,
     ClaudeCredentialCheckError,
@@ -398,9 +403,15 @@ pub(crate) fn prepare_claude_launch_state(
             .provider_credential_env
             .iter()
             .any(|(name, token)| name == "CLAUDE_CODE_OAUTH_TOKEN" && !token.trim().is_empty());
-    let trusted_workspace = project_trust::workspace_to_trust(request, chosen_workspace)?;
+    // A visitor's agent runs in its own place, which nobody chose and Claude need not trust.
+    let visitor = super::visitor_place::shared_folder(&request.provider_config_overrides).is_some();
+    let trusted_workspace = if visitor {
+        None
+    } else {
+        project_trust::workspace_to_trust(request, chosen_workspace)?
+    };
     let update = ClaudeStateUpdate {
-        onboarding: headless || vaulted_native,
+        onboarding: headless || vaulted_native || visitor,
         trusted_workspace: trusted_workspace.as_deref(),
     };
     let change = update_claude_state(Some(request), &update)?;

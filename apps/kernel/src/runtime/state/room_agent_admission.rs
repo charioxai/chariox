@@ -85,6 +85,11 @@ impl KernelRuntimeState {
             return Ok(());
         }
         let actor = self.owned.agent_store.get_agent(actor_id)?;
+        if actor.answers_visitor() {
+            return Err(denied(
+                "a visitor's agent reaches no Room and no other agent",
+            ));
+        }
         if actor.archived() {
             return Err(denied("unarchive this agent before using Room tools"));
         }

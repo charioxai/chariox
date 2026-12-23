@@ -21,6 +21,8 @@ pub(super) struct TriggerFirings {
     running: Arc<AtomicUsize>,
     idle: Arc<Notify>,
     queues: Arc<std::sync::Mutex<AgentQueues>>,
+    /// Held while a visitor's agent is looked up or started.
+    pub(super) visitor_agents: Arc<tokio::sync::Mutex<()>>,
     /// The runner tasks, so a test can end them as the end of the process would.
     #[cfg(test)]
     tasks: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
@@ -33,6 +35,7 @@ impl Default for TriggerFirings {
             running: Arc::default(),
             idle: Arc::default(),
             queues: Arc::default(),
+            visitor_agents: Arc::default(),
             #[cfg(test)]
             tasks: Arc::default(),
         }

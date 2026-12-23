@@ -147,8 +147,7 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     const prompt = (request.body as { prompt?: unknown } | null)?.prompt
     if (typeof prompt !== "string" || !prompt.trim()) return failure(request, reply, 400, "invalid request body")
     if (!admit()) { reply.header("Retry-After", "10"); return failure(request, reply, 429, "too many requests; retry shortly") }
-    const result = await sendPageMessage(prompt, kernel, visitorCookie(request))
-    if (result.status === 503) limit.refund()
+    const result = await sendPageMessage(prompt, kernel, visitorCookie(request), limit)
     return respond(request, reply, result)
   })
   app.post(base + "resend", async (request, reply) => {

@@ -560,6 +560,7 @@ pub enum LocalDaemonResponse {
     PromptSetting { setting: crate::prompt_assembly::PromptSettingRecord, },
     PromptSettingPreview { id: String, markdown: String, variables: BTreeMap<String, String>, },
     PromptSettingsReset { settings: Vec<crate::prompt_assembly::PromptSettingRecord>, },
+    AgentVisitorAccessRead { refused: Option<String>, },
     AgentTriggerVisitorOpened { visitor: String, },
     AgentTriggerTranscript { page: AgentTriggerVisitorPage, },
     AgentTriggerInvoked { invocation: AgentTriggerInvocation, },

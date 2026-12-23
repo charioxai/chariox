@@ -206,10 +206,15 @@ impl KernelRuntimeOwnedState {
         trigger: &crate::session::AgentTrigger,
         visitor: &TriggerVisitor,
         request: VisitorRequest,
+        new_conversation: bool,
     ) -> Result<AgentTriggerVisitorTurn, DaemonError> {
         use AgentTriggerVisitorTurnState as State;
         let store = &self.durable_state_store;
-        let (session_id, agent_id) = (session.id(), trigger.agent_id());
+        let session_id = session.id();
+        // The agent that got this request; before visitors had their own, the trigger's.
+        let agent_id = request.agent_id.as_deref().unwrap_or(trigger.agent_id());
+        let agent_id = agent_id.to_string();
+        let agent_id = agent_id.as_str();
         let steered_into = store.steered_into_task(session_id, &request.prompt_id)?;
         let task_id = match &steered_into {
             Some(task) => {
@@ -228,6 +233,7 @@ impl KernelRuntimeOwnedState {
             answered_elsewhere: false,
             not_confirmed: false,
             images: Vec::new(),
+            new_conversation,
         };
         turn.not_confirmed = session.trigger_deliveries().iter().any(|delivery| {
             delivery.prompt_id() == turn.prompt_id
@@ -280,12 +286,10 @@ impl KernelRuntimeOwnedState {
             answer.text = crate::secret_redaction::redact_secrets(&answer.text).into_owned();
         }
         turn.answers.retain(|answer| !answer.text.trim().is_empty());
-        let worktree = self.trigger_agent_worktree(session, agent_id)?;
+        let folders = self.picture_folders(session, agent_id)?;
         for answer in &turn.answers {
             for reference in image_references(&answer.text) {
-                if workspace_image_path(&reference, &worktree).is_some()
-                    && !turn.images.contains(&reference)
-                {
+                if picture_in(&reference, &folders).is_some() && !turn.images.contains(&reference) {
                     turn.images.push(reference);
                 }
             }
@@ -293,18 +297,25 @@ impl KernelRuntimeOwnedState {
         Ok(turn)
     }
 
-    fn trigger_agent_worktree(
+    /// Where the pictures an answer names may lie: the agent's own place, then the folder it was
+    /// shown. An agent its owner deleted has none left.
+    fn picture_folders(
         &self,
         session: &crate::session::RuntimeSession,
         agent_id: &str,
-    ) -> Result<String, DaemonError> {
-        let agent = self.agent_store.get_agent(agent_id)?;
-        Ok(agent
-            .worktree_id()
-            .map(str::trim)
-            .filter(|worktree| !worktree.is_empty())
-            .unwrap_or_else(|| session.worktree_id().trim())
-            .to_string())
+    ) -> Result<Vec<String>, DaemonError> {
+        let agent = match self.agent_store.get_agent(agent_id) {
+            Ok(agent) => agent,
+            Err(DaemonError::AgentNotFound { .. }) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let folder = crate::app::chosen_workspace(session.worktree_id(), agent.worktree_id());
+        let mut folders = vec![folder.display().to_string()];
+        if agent.answers_visitor() {
+            let place = crate::provider::visitor_place::VisitorPlace::of(session.id(), agent_id);
+            folders.insert(0, place.files().display().to_string());
+        }
+        Ok(folders)
     }
 }
 
@@ -368,18 +379,33 @@ impl KernelRuntimeState {
             None => Vec::new(),
         };
         let more = requests.len() > PAGE_REQUESTS;
+        // The request before each one tells whether its agent had to start over.
+        let new_conversations = (0..requests.len())
+            .map(|at| {
+                requests
+                    .get(at + 1)
+                    .is_some_and(|before| before.agent_id != requests[at].agent_id)
+            })
+            .collect::<Vec<_>>();
         requests.truncate(PAGE_REQUESTS);
+        let answered_by = requests
+            .first()
+            .and_then(|request| request.agent_id.clone())
+            .unwrap_or_else(|| trigger.agent_id().to_string());
         let next_before = requests
             .last()
             .filter(|_| more)
             .map(|request| request.position);
         let mut turns = Vec::with_capacity(requests.len());
         if let Some(visitor) = &visitor {
-            for request in requests.into_iter().rev() {
-                turns.push(
-                    self.owned
-                        .visitor_turn(&session, &trigger, visitor, request)?,
-                );
+            for (request, new_conversation) in requests.into_iter().zip(new_conversations).rev() {
+                turns.push(self.owned.visitor_turn(
+                    &session,
+                    &trigger,
+                    visitor,
+                    request,
+                    new_conversation,
+                )?);
             }
         }
         let crate::session::AgentTriggerSource::Http { ingress_id, .. } = trigger.source() else {
@@ -388,10 +414,11 @@ impl KernelRuntimeState {
         Ok(LocalDaemonResponse::AgentTriggerTranscript {
             page: AgentTriggerVisitorPage {
                 ingress_id: ingress_id.clone(),
-                agent_id: trigger.agent_id().into(),
+                agent_id: answered_by,
                 agent_alias: agent.alias().unwrap_or(agent.id()).into(),
                 enabled: trigger.enabled(),
                 online: self.trigger_agent_online(session_id, trigger.agent_id()),
+                takes_visitors: self.owned.visitors_refused(&agent)?.is_none(),
                 turns,
                 next_before,
             },
@@ -425,7 +452,7 @@ impl KernelRuntimeState {
         )?;
         self.flush_session_provider_history(&request.session_id)
             .await?;
-        let turn = self.own_visitor_turn(
+        let (turn, _) = self.own_visitor_turn(
             &request.session_id,
             &request.trigger_id,
             &request.visitor,
@@ -467,7 +494,7 @@ impl KernelRuntimeState {
             caller,
             "read agent trigger picture",
         )?;
-        let turn = self.own_visitor_turn(
+        let (turn, answered_by) = self.own_visitor_turn(
             &request.session_id,
             &request.trigger_id,
             &request.visitor,
@@ -476,13 +503,14 @@ impl KernelRuntimeState {
         let (session, trigger) = self
             .owned
             .http_trigger(&request.session_id, &request.trigger_id)?;
-        let worktree = self
-            .owned
-            .trigger_agent_worktree(&session, trigger.agent_id())?;
-        let path = turn
+        let folders = self.owned.picture_folders(
+            &session,
+            answered_by.as_deref().unwrap_or(trigger.agent_id()),
+        )?;
+        let (worktree, path) = turn
             .images
             .get(request.image)
-            .and_then(|reference| workspace_image_path(reference, &worktree))
+            .and_then(|reference| picture_in(reference, &folders))
             .ok_or_else(|| http_error("no answer to this visitor names this picture"))?;
         let workspace = session.workspace_id().to_string();
         tokio::task::spawn_blocking(move || {
@@ -499,13 +527,14 @@ impl KernelRuntimeState {
         .map_err(|error| http_error(error.to_string()))?
     }
 
+    /// The turn, and the agent that got the request.
     fn own_visitor_turn(
         &self,
         session_id: &str,
         trigger_id: &str,
         value: &str,
         prompt_id: &str,
-    ) -> Result<AgentTriggerVisitorTurn, DaemonError> {
+    ) -> Result<(AgentTriggerVisitorTurn, Option<String>), DaemonError> {
         let (session, trigger) = self.owned.http_trigger(session_id, trigger_id)?;
         let not_theirs = || http_error("this visitor sent no such request");
         let visitor = self
@@ -517,8 +546,11 @@ impl KernelRuntimeState {
             .durable_state_store
             .visitor_request(session_id, trigger_id, &visitor, prompt_id)?
             .ok_or_else(not_theirs)?;
-        self.owned
-            .visitor_turn(&session, &trigger, &visitor, request)
+        let answered_by = request.agent_id.clone();
+        let turn = self
+            .owned
+            .visitor_turn(&session, &trigger, &visitor, request)?;
+        Ok((turn, answered_by))
     }
 }
 
@@ -602,6 +634,17 @@ fn percent_decoded(text: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// The folder a picture lies in and its path there.
+fn picture_in(reference: &str, folders: &[String]) -> Option<(String, String)> {
+    folders.iter().find_map(|folder| {
+        let path = workspace_image_path(reference, folder)?;
+        std::path::Path::new(folder)
+            .join(&path)
+            .is_file()
+            .then(|| (folder.clone(), path))
+    })
+}
+
 /// A path inside the agent's worktree; an absolute one only when it lies there. Never `..`, empty
 /// parts or control characters.
 fn workspace_image_path(reference: &str, worktree: &str) -> Option<String> {
@@ -625,4 +668,4 @@ fn workspace_image_path(reference: &str, worktree: &str) -> Option<String> {
 
 #[cfg(test)]
 #[path = "agent_trigger_visitors_tests.rs"]
-mod tests;
+pub(super) mod tests;

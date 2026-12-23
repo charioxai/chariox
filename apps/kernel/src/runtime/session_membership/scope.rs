@@ -196,6 +196,9 @@ pub(crate) fn request_session_scope(
         LocalDaemonRequest::ResendTriggerDelivery(request) => Some(
             SessionMembershipScope::SessionId(request.session_id.clone()),
         ),
+        LocalDaemonRequest::ReadAgentVisitorAccess(request) => Some(
+            SessionMembershipScope::SessionId(request.session_id.clone()),
+        ),
         LocalDaemonRequest::OpenAgentTriggerVisitor(request) => Some(
             SessionMembershipScope::SessionId(request.session_id.clone()),
         ),

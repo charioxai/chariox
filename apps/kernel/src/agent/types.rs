@@ -314,6 +314,9 @@ pub struct AgentInstance {
     spawn_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer_spawn_limit: Option<crate::session::EffectiveAgentExecutionConfig>,
+    /// Protocol 1079: it answers one visitor of a trigger's page and has a visitor's limits for life.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    answers_visitor: bool,
     #[serde(default)]
     role: AgentRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +411,7 @@ impl AgentInstance {
             parent_agent_id: None,
             spawn_key: None,
             peer_spawn_limit: None,
+            answers_visitor: false,
             role: AgentRole::Standard,
             meta_mode: None,
             alias,
@@ -494,6 +498,14 @@ impl AgentInstance {
 
     pub(crate) fn peer_spawn_limit(&self) -> Option<crate::session::EffectiveAgentExecutionConfig> {
         self.peer_spawn_limit
+    }
+
+    pub fn answers_visitor(&self) -> bool {
+        self.answers_visitor
+    }
+
+    pub(crate) fn set_answers_visitor(&mut self, answers_visitor: bool) {
+        self.answers_visitor = answers_visitor;
     }
 
     pub(crate) fn set_peer_spawn_limit(
@@ -1204,7 +1216,10 @@ pub struct CreateAgentRequest {
     pub spawn_key: Option<String>,
     #[serde(skip)]
     pub(crate) peer_spawn_limit: Option<crate::session::EffectiveAgentExecutionConfig>,
-    /// A kernel recovery can keep the parent edge while the parent has no creating turn.
+    /// Set by the kernel alone: a client cannot ask for it.
+    #[serde(skip)]
+    pub(crate) answers_visitor: bool,
+    /// A kernel recovery and a visitor's agent have a parent but no turn of it that created them.
     #[serde(skip)]
     pub(crate) stall_recovery: bool,
     #[serde(default)]
@@ -1237,6 +1252,7 @@ impl CreateAgentRequest {
             spawn_key: None,
             peer_spawn_limit: None,
             stall_recovery: false,
+            answers_visitor: false,
             role: AgentRole::Standard,
             alias: None,
             provider: provider.into(),
@@ -1280,6 +1296,16 @@ impl CreateAgentRequest {
         } else {
             AgentRef::in_room(parent)
         });
+        self
+    }
+
+    /// How `agent` works: its model, effort, mode, permission level and folder. Never its tools.
+    pub(crate) fn with_settings_of(mut self, agent: &AgentInstance) -> Self {
+        self.model = agent.model().map(str::to_owned);
+        self.effort = agent.effort().map(str::to_owned);
+        self.execution_mode_override = agent.execution_mode_override();
+        self.permission_level_override = agent.permission_level_override();
+        self.worktree_id = agent.worktree_id().map(str::to_owned);
         self
     }
 

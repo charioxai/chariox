@@ -9,7 +9,7 @@ import type { AgentHttpOptions, TriggerReply } from "@chariox/agent-trigger-gate
 /** Stands in for the kernel: it knows every visitor by the value it gave them and answers each read with their requests only. */
 async function fixture(httpOptions: AgentHttpOptions = { route: "/", methods: ["GET", "POST"], parser: { kind: "json" }, mode: "async" }) {
   const trigger = { enabled: true }
-  let online = true
+  let online = true, takesVisitors = true
   const invocations: unknown[] = []
   const bodies: Array<{ body_base64: string; content_type: string } | null> = []
   const replies: TriggerReply[] = []
@@ -35,17 +35,18 @@ async function fixture(httpOptions: AgentHttpOptions = { route: "/", methods: ["
     async reply(promptId: string, visitor: string): Promise<TriggerReply> { assert.ok(own(visitor, promptId), "a reply is read by whoever sent the request"); return replies.shift() ?? { status: "pending" } },
     async invoke(input: unknown, http: { body_base64: string; content_type: string } | null, visitor?: string): Promise<Invocation> {
       if (!online) return { status: "offline" }
+      if (!takesVisitors && visitor !== undefined) return { status: "visitors_refused" }
       if (refusal) return refusal
       invocations.push(input); bodies.push(http); callers.push(visitor)
       const value = open(visitor), n = invocations.length
-      visitors.get(value)!.push({ position: n, prompt_id: `prompt-${n}`, input, sent_at_ms: n, state: "working", finished_at_ms: null, answers: [], answered_elsewhere: false, not_confirmed: false, images: [] })
+      visitors.get(value)!.push({ position: n, prompt_id: `prompt-${n}`, input, sent_at_ms: n, state: "working", finished_at_ms: null, answers: [], answered_elsewhere: false, not_confirmed: false, images: [], new_conversation: false })
       return { status: "accepted", prompt_id: `prompt-${n}`, outcome: "started", visitor: value }
     },
     async picture(promptId: string, image: number, visitor: string) { return own(visitor, promptId)?.images[image] === "charts/cost.png" ? { mime: "image/png", bytes: Buffer.from("png-bytes") } : null },
     async conversation(visitor: string | undefined, before: number | null = null) {
       reads++
       const turns = (visitor === undefined ? undefined : visitors.get(visitor)) ?? []
-      return visitorConversation({ ingress_id: "local-test", agent_id: "agent-test", agent_alias: "Test agent", online, enabled: trigger.enabled, turns: turns.filter(turn => before === null || turn.position < before), next_before: null })
+      return visitorConversation({ ingress_id: "local-test", agent_id: "agent-test", agent_alias: "Test agent", online, enabled: trigger.enabled, takes_visitors: takesVisitors, turns: turns.filter(turn => before === null || turn.position < before), next_before: null })
     },
   }
   const app = await buildAgentTriggerServer(client, "127.0.0.1")
@@ -62,9 +63,31 @@ async function fixture(httpOptions: AgentHttpOptions = { route: "/", methods: ["
   }
   const turnOf = (promptId: string) => [...visitors.values()].flat().find(turn => turn.prompt_id === promptId)!
   return { app, trigger, invocations, bodies, replies, resends, callers, browser, turnOf, change: (output: boolean) => changed(output), get reads() { return reads },
-    refuse: (value: Invocation) => { refusal = value }, offline: () => { online = false } }
+    refuse: (value: Invocation) => { refusal = value }, offline: () => { online = false }, refuseVisitors: () => { takesVisitors = false } }
 }
 const initial = (body: string) => JSON.parse(body.match(/id="initial-conversation">([^]*?)<\/script>/)![1]!) as ReturnType<typeof visitorConversation>
+
+test("row 1860: where an agent answers no visitor the page says so and takes nothing, and a program is still served", async () => {
+  const f = await fixture()
+  try {
+    const ada = f.browser()
+    await ada.request({ url: "/local-test/" })
+    await ada.request({ method: "POST", url: "/local-test/send", payload: { prompt: "BEFORE" }, headers: { accept: "application/json" } })
+    f.refuseVisitors()
+    const page = await ada.request({ url: "/local-test/" })
+    assert.equal(page.statusCode, 200)
+    assert.match(page.body, /<p id="offline-hint">This page takes no messages\. Its owner sees why in the agent&#39;s HTTP trigger menu\.<\/p>/)
+    assert.match(page.body, /<textarea[^>]* disabled>/)
+    assert.match(page.body, /<button id="send" disabled>/)
+    assert.match(page.body, /BEFORE/, "what the visitor sent before stays readable")
+    const sent = await ada.request({ method: "POST", url: "/local-test/send", payload: { prompt: "AFTER" }, headers: { accept: "application/json" } })
+    assert.deepEqual([sent.statusCode, sent.json()], [403, { error: "this page takes no messages" }])
+    for (let i = 0; i < 4; i++) assert.equal((await ada.request({ url: "/local-test/?prompt=AFTER" })).statusCode, 403, "a refused request does not use up the program's share")
+    const program = await f.app.inject({ method: "POST", url: "/local-test/", payload: { build: 1 }, headers: { accept: "application/json" } })
+    assert.equal(program.statusCode, 202)
+    assert.equal(f.invocations.length, 2)
+  } finally { await f.app.close() }
+})
 
 test("row 1855: two visitors each get their own requests and answers, on the first load, after a reload and with a late answer", async () => {
   const f = await fixture()

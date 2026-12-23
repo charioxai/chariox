@@ -5,8 +5,8 @@ import { visitorConversation } from "./agent-trigger-client.js"
 import { orderedEntries, reconcileSnapshot, type LiveState } from "./agent-trigger-live.js"
 
 const turn = (position: number, changes: Partial<VisitorTurn> = {}): VisitorTurn => ({ position, prompt_id: `p${position}`, input: { prompt: `Question ${position}` }, sent_at_ms: position * 100, state: "done", finished_at_ms: position * 100 + 50,
-  answers: [{ text: `Answer ${position}`, at_ms: position * 100 + 40 }], answered_elsewhere: false, not_confirmed: false, images: [], ...changes })
-const page = (turns: VisitorTurn[], next_before: number | null = null) => visitorConversation({ ingress_id: "desk", agent_id: "agent", agent_alias: "Desk", enabled: true, online: true, turns, next_before } satisfies VisitorPage)
+  answers: [{ text: `Answer ${position}`, at_ms: position * 100 + 40 }], answered_elsewhere: false, not_confirmed: false, images: [], new_conversation: false, ...changes })
+const page = (turns: VisitorTurn[], next_before: number | null = null) => visitorConversation({ ingress_id: "desk", agent_id: "agent", agent_alias: "Desk", enabled: true, online: true, takes_visitors: true, turns, next_before } satisfies VisitorPage)
 const empty = (): LiveState => ({ entries: new Map(), turns: new Map() })
 const texts = (state: LiveState) => orderedEntries(state).map(entry => entry.text)
 

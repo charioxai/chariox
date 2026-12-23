@@ -217,7 +217,7 @@ pub use api::{
     ProviderCapabilityImportReport, ProviderCapabilityImportSummary, ProviderLoginProcessState,
     ProviderLoginStatus, ProviderRunBatchLaunchResult, PumpTerminalOutputRequest,
     QueryRecallRequest, ReadAgentTriggerHttpOptionsRequest, ReadAgentTriggerPictureRequest,
-    ReadAgentTriggerReplyRequest, ReadAgentTriggerTranscriptRequest,
+    ReadAgentTriggerReplyRequest, ReadAgentTriggerTranscriptRequest, ReadAgentVisitorAccessRequest,
     ReadDirectoryTreeCapabilityRequest, ReadFileCapabilityRequest, ReadMetaagentEventRequest,
     ReadRoomEnvironmentClipboardRequest, RebuildWorkflowCodeSourceRequest,
     ReconnectEventConnectionRequest, RecordPairedClientRequest, RecordPromptInputHistoryRequest,

@@ -7,7 +7,7 @@ fn mp11_room_pin_588_194_snapshot_and_hash() {
     let bytes = include_bytes!("room-pin-588.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "0b34f8d3debe5c9e4ca0f944b77d8b9f9fd6bd5670609dd541c6e1ad9977d968"
+        "c6f5aca1f4f86b11ca719e7ab4806a384bd997f997823ac9563c808658c2f9f0"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

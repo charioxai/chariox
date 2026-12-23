@@ -171,6 +171,9 @@ pub enum AgentTriggerInvocation {
     Disabled,
     Busy,
     PayloadTooLarge,
+    /// Protocol 1079: this agent cannot be kept apart from its owner's files, so it answers no
+    /// visitor. A program is never refused this way.
+    VisitorsRefused,
     /// The input does not match the trigger's input schema; nothing was delivered.
     InvalidInput {
         message: String,
@@ -214,6 +217,14 @@ pub enum AgentTriggerReply {
     },
 }
 
+/// Protocol 1079: whether an agent's address takes visitors, for its owner's trigger menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadAgentVisitorAccessRequest {
+    pub session_id: String,
+    pub agent_id: String,
+}
+
 /// Protocol 1070: recognises a browser that comes back, or gives a new one its value. The value
 /// belongs to this trigger; one the kernel does not know is a new visitor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,11 +263,14 @@ pub struct ReadAgentTriggerPictureRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentTriggerVisitorPage {
     pub ingress_id: String,
-    /// For the page server: whose output may change this page.
+    /// For the page server: whose output may change this page. A visitor's own agent once they
+    /// have one, before that the trigger's.
     pub agent_id: String,
     pub agent_alias: String,
     pub enabled: bool,
     pub online: bool,
+    /// Protocol 1079: false when this agent answers no visitor.
+    pub takes_visitors: bool,
     pub turns: Vec<AgentTriggerVisitorTurn>,
     pub next_before: Option<u64>,
 }
@@ -277,6 +291,8 @@ pub struct AgentTriggerVisitorTurn {
     pub not_confirmed: bool,
     /// Pictures the answers name by a path in the agent's workspace.
     pub images: Vec<String>,
+    /// Protocol 1079: the agent that got this request knows nothing of the ones before it.
+    pub new_conversation: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

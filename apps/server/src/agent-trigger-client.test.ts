@@ -4,10 +4,11 @@ import { renderTerminalEntriesByTurn } from "@chariox/transcript-view"
 import { AgentTriggerClient } from "@chariox/agent-trigger-gateway"
 import type { VisitorPage, VisitorTurn } from "@chariox/agent-trigger-gateway/types"
 import { visitorConversation } from "./agent-trigger-client.js"
+import { orderedEntries, reconcileSnapshot } from "@chariox/agent-trigger-gateway/live"
 
 const turn = (position: number, changes: Partial<VisitorTurn> = {}): VisitorTurn => ({ position, prompt_id: `p${position}`, input: { prompt: `Question ${position}` }, sent_at_ms: position * 100, state: "done", finished_at_ms: position * 100 + 50,
-  answers: [{ text: `Answer ${position}`, at_ms: position * 100 + 40 }], answered_elsewhere: false, not_confirmed: false, images: [], ...changes })
-const page = (turns: VisitorTurn[]): VisitorPage => ({ ingress_id: "desk", agent_id: "agent", agent_alias: "Desk", enabled: true, online: true, turns, next_before: null })
+  answers: [{ text: `Answer ${position}`, at_ms: position * 100 + 40 }], answered_elsewhere: false, not_confirmed: false, images: [], new_conversation: false, ...changes })
+const page = (turns: VisitorTurn[]): VisitorPage => ({ ingress_id: "desk", agent_id: "agent", agent_alias: "Desk", enabled: true, online: true, takes_visitors: true, turns, next_before: null })
 const texts = (turns: VisitorTurn[]) => visitorConversation(page(turns)).entries.map(entry => [entry.role, entry.text])
 
 test("row 1855: a page holds the visitor's requests as they were written and the answers below them", () => {
@@ -19,6 +20,18 @@ test("row 1855: an answer that belongs to another conversation is one plain line
   assert.deepEqual(texts([turn(1, { answered_elsewhere: true, answers: [], finished_at_ms: null })]), [["user", "Question 1"], ["assistant", "Answered in another conversation."]])
   assert.deepEqual(texts([turn(1, { answered_elsewhere: true, answers: [{ text: "First.", at_ms: 110 }, { text: "Then this.", at_ms: 120 }] })]),
     [["user", "Question 1"], ["assistant", "First."], ["assistant", "Then this.\n\nAnswered in another conversation."]])
+})
+
+test("row 1860: one plain line stands above the first request a new agent gets", () => {
+  const conversation = visitorConversation(page([turn(1), turn(2, { new_conversation: true })]))
+  assert.deepEqual(conversation.entries.map(entry => entry.role), ["user", "assistant", "assistant", "user", "assistant"])
+  const state = { entries: new Map(), turns: new Map() }
+  reconcileSnapshot(state, conversation)
+  reconcileSnapshot(state, conversation)
+  const html = renderTerminalEntriesByTurn(orderedEntries(state), { turns: state.turns, turnActions: false,
+    escapeHtml: value => value, renderTranscriptHtml: value => value, renderEntry: entry => `[${entry.text}]` })
+  assert.match(html, />Answer 1<[^]*\[A new conversation starts here\. The agent does not know the messages above\.\][^]*\[Question 2\]/)
+  assert.equal(html.match(/new conversation/g)!.length, 1)
 })
 
 test("row 1855: the page's state is the visitor's own: idle, waiting or working", () => {
@@ -47,13 +60,14 @@ test("row 1855: unconfirmed requests and pictures of the page are named by the r
 
 test("row 1855: every read and action for a page names its visitor to the kernel, and output says only that something changed", async () => {
   const sent: Array<Record<string, unknown>> = []
+  let answeredBy = "agent"
   let kernelEvent: (event: { event: string; records?: Array<Record<string, unknown>> }) => void = () => {}
   const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("chart")])
   const client = new AgentTriggerClient("session", "trigger", {
     async send<T>(request: Record<string, unknown>): Promise<T> {
       sent.push(request)
       const kind = Object.keys(request)[0]!
-      return ({ ReadAgentTriggerTranscript: { AgentTriggerTranscript: { page: page([turn(1)]) } }, OpenAgentTriggerVisitor: { AgentTriggerVisitorOpened: { visitor: "v" } },
+      return ({ ReadAgentTriggerTranscript: { AgentTriggerTranscript: { page: { ...page([turn(1)]), agent_id: answeredBy } } }, OpenAgentTriggerVisitor: { AgentTriggerVisitorOpened: { visitor: "v" } },
         InvokeAgentTrigger: { AgentTriggerInvoked: { invocation: { status: "accepted", prompt_id: "p1", outcome: "started", visitor: "v" } } },
         ReadAgentTriggerReply: { AgentTriggerReplyRead: { reply: { status: "pending" } } },
         ReadAgentTriggerPicture: { WorkspaceFileContent: { content: { content_base64: png.toString("base64"), truncated: false, size_bytes: png.length } } } } as Record<string, unknown>)[kind] as T
@@ -80,6 +94,11 @@ test("row 1855: every read and action for a page names its visitor to the kernel
   kernelEvent({ event: "terminal_output", records: [{ agent_id: "agent", bytes: [1] }] })
   kernelEvent({ event: "session_snapshot" })
   assert.deepEqual(changes, [[true], [false]])
+  answeredBy = "ben's agent"
+  await client.conversation("w")
+  kernelEvent({ event: "terminal_output", records: [{ agent_id: "agent", bytes: [1] }] })
+  kernelEvent({ event: "terminal_output", records: [{ agent_id: "ben's agent", bytes: [1] }] })
+  assert.deepEqual(changes.slice(2), [[true], [true]], "every visitor's own agent counts")
 })
 
 test("separate HTTP viewers keep separate kernel attachments", async () => {

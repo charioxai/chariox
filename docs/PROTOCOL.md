@@ -6432,6 +6432,18 @@ turn of its own. Requests from before 1070 stay in the Room only. A stored `http
 carries `recent_firings`. The shapes are pinned by
 `local_daemon_protocol_http_agent_trigger_shape_is_versioned`.
 
+Allocated 1079 (relay peer unchanged, row 1860) gives every visitor of an HTTP trigger's page an
+agent of their own. It has the settings of the trigger's agent and an empty conversation, runs
+without a runtime token or any other tool of the kernel, and works in a folder of its own beside a
+read-only view of the trigger's folder. A program that calls the address, one without a visitor,
+keeps the trigger's agent. Where an agent cannot be kept to such a place, `InvokeAgentTrigger`
+answers a page `visitors_refused` and starts nothing. `ReadAgentVisitorAccess {session_id,
+agent_id}` answers `AgentVisitorAccessRead {refused: string | null}`: the reason in words for the
+owner's trigger menu, `null` when visitors are taken. The page carries `takes_visitors`, and each
+turn `new_conversation`: the agent that got this request knows nothing of the ones before it. The
+page's `agent_id` is the visitor's own agent once they have one. The shapes are pinned by
+`local_daemon_protocol_http_agent_trigger_shape_is_versioned`.
+
 Allocated 1006 (relay peer 445) gives agent triggers the Workflows panel's trigger options. A
 `schedule` source is `{"kind": "schedule", "trigger": {"kind": "interval", "every_seconds"} |
 {"kind": "cron", "expression", "timezone"}, "repeat": "once"|"every", "overlap_policy"?:

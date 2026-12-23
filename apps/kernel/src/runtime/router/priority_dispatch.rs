@@ -630,6 +630,11 @@ impl CommandRouter {
                     .read_agent_trigger_reply(request, &caller)
                     .await
             }),
+            LocalDaemonRequest::ReadAgentVisitorAccess(request) => boxed_handler(|| async move {
+                let caller = command_caller_user_id(&command);
+                self.runtime_state
+                    .read_agent_visitor_access(request, &caller)
+            }),
             LocalDaemonRequest::OpenAgentTriggerVisitor(request) => boxed_handler(|| async move {
                 let caller = command_caller_user_id(&command);
                 self.runtime_state

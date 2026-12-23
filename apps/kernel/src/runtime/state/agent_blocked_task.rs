@@ -236,7 +236,7 @@ impl KernelRuntimeState {
         let Some(parent) = child
             .parent_agent_id()
             .and_then(|id| owned.agent_store.get_agent(id).ok())
-            .filter(|parent| !parent.archived())
+            .filter(|parent| !parent.archived() && !child.answers_visitor())
         else {
             return Ok(());
         };

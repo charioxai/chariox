@@ -1135,6 +1135,13 @@ pub(crate) fn apply_managed_provider_isolation(
         request.agent_id.as_deref(),
         &mut launch.pty_env,
     )?;
+    let visitors_shared_folder =
+        super::visitor_place::shared_folder(&request.provider_config_overrides);
+    if visitors_shared_folder.is_some() && managed_provider_isolation_required() {
+        return Err(isolation_error(
+            "an agent cannot be kept to a visitor's own place on this kernel",
+        ));
+    }
     if !managed_provider_isolation_required() {
         if let Some(working_directory) = request.working_directory.as_deref() {
             crate::git_worktree_placement::preflight_working_directory(
@@ -1159,6 +1166,9 @@ pub(crate) fn apply_managed_provider_isolation(
         }
         launch.pty_env_remove.sort();
         launch.pty_env_remove.dedup();
+        if let Some(shared) = visitors_shared_folder {
+            return super::visitor_place::fence(launch, request, shared);
+        }
         let mut shared = request.skill_cache_roots.clone();
         if let Some((cli, socket)) = agent_cli(request) {
             launch

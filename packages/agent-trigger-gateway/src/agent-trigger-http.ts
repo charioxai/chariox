@@ -12,7 +12,7 @@ export type AgentHttpOptions = {
 }
 /** `visitor` names whoever sent the request: the kernel answers a read about it only to them. */
 export type Invocation = { status: "accepted"; prompt_id: string; outcome: "started" | "queued" | "steered"; visitor: string }
-  | { status: "offline" | "disabled" | "busy" | "payload_too_large" }
+  | { status: "offline" | "disabled" | "busy" | "payload_too_large" | "visitors_refused" }
   | { status: "invalid_input"; message: string }
 export type TriggerReply = { status: "pending" } | { status: "completed"; text: string } | { status: "answered_elsewhere"; text: string } | { status: "failed"; message: string }
 export type HttpBody = { body_base64: string; content_type: string }
@@ -60,13 +60,16 @@ export function matchesInvocationPath(path: string, options: AgentHttpOptions): 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}): HttpTriggerResponse =>
   ({ status, headers: { "cache-control": "no-store", ...headers }, body })
 
-const refusals = { offline: [503, "agent offline"], disabled: [403, "trigger disabled"], busy: [429, "agent busy; retry shortly"], payload_too_large: [413, "payload too large"] } as const
+const refusals = { offline: [503, "agent offline"], disabled: [403, "trigger disabled"], busy: [429, "agent busy; retry shortly"], payload_too_large: [413, "payload too large"],
+  visitors_refused: [403, "this page takes no messages"] } as const
 
-/** One HTTP firing: method, route and parser as configured, then an async or sync response. */
-/** A gateway's rate limit. It counts requests that reach the kernel; an offline agent gives the request back. */
+/** A gateway's rate limit. It counts requests an agent gets: one that is offline or takes no visitors gives the request back,
+ * so nobody uses up the owner's program's share at a closed page. */
 export type RateLimit = { admit(): boolean; refund(): void }
 const unlimited: RateLimit = { admit: () => true, refund: () => {} }
+export const givesBack = (status: Invocation["status"]): boolean => status === "offline" || status === "visitors_refused"
 
+/** One HTTP firing: method, route and parser as configured, then an async or sync response. */
 export async function invokeHttpTrigger(request: HttpTriggerRequest, kernel: HttpTriggerKernel, base: string, limit: RateLimit = unlimited,
   sleep: (ms: number) => Promise<void> = ms => new Promise(resolve => setTimeout(resolve, ms))): Promise<HttpTriggerResponse> {
   const { enabled, options } = await kernel.options()
@@ -84,7 +87,7 @@ export async function invokeHttpTrigger(request: HttpTriggerRequest, kernel: Htt
   // A browser that opens the address reads the answer on the page, so its request belongs to the page's visitor.
   const browser = acceptsHtml(request.headers.accept)
   const result = await kernel.invoke(input, http, browser ? request.visitor ?? "" : undefined)
-  if (result.status === "offline") limit.refund()
+  if (givesBack(result.status)) limit.refund()
   const response = await answer(result, options, kernel, request, base, sleep)
   return browser && result.status === "accepted" ? { ...response, visitor: result.visitor } : response
 }
@@ -102,8 +105,9 @@ export function decodeBody(method: string, raw: Buffer, contentType: string): { 
 }
 
 /** The trigger page's own message box: its text is the input, whatever the route and parser are. */
-export async function sendPageMessage(prompt: string, kernel: HttpTriggerKernel, visitor = ""): Promise<HttpTriggerResponse> {
+export async function sendPageMessage(prompt: string, kernel: HttpTriggerKernel, visitor = "", limit: RateLimit = unlimited): Promise<HttpTriggerResponse> {
   const result = await kernel.invoke({ prompt }, null, visitor)
+  if (givesBack(result.status)) limit.refund()
   return result.status === "accepted" ? { ...json(202, { firing_id: result.prompt_id, prompt_id: result.prompt_id, outcome: result.outcome }), visitor: result.visitor } : refusal(result)
 }
 

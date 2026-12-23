@@ -131,21 +131,7 @@ impl KernelRuntimeState {
         }) {
             create_request = create_request.with_alias(alias);
         }
-        if let Some(model) = source_agent.model() {
-            create_request = create_request.with_model(model);
-        }
-        if let Some(effort) = source_agent.effort() {
-            create_request = create_request.with_effort(effort);
-        }
-        if let Some(mode) = source_agent.execution_mode_override() {
-            create_request = create_request.with_execution_mode_override(mode);
-        }
-        if let Some(permission) = source_agent.permission_level_override() {
-            create_request = create_request.with_permission_level_override(permission);
-        }
-        if let Some(worktree_id) = source_agent.worktree_id() {
-            create_request = create_request.with_worktree(worktree_id);
-        }
+        create_request = create_request.with_settings_of(&source_agent);
         let mut forked_agent = self.spawn_agent(create_request).await?;
         for grant in source_agent.extension_grants() {
             // App bindings take the checked, audited binding path.

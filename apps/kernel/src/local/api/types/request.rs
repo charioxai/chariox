@@ -430,6 +430,7 @@ pub enum LocalDaemonRequest {
     UpdateAgentTrigger(UpdateAgentTriggerRequest),
     DeleteAgentTrigger(DeleteAgentTriggerRequest),
     InvokeAgentTrigger(InvokeAgentTriggerRequest),
+    ReadAgentVisitorAccess(ReadAgentVisitorAccessRequest),
     OpenAgentTriggerVisitor(OpenAgentTriggerVisitorRequest),
     ReadAgentTriggerTranscript(ReadAgentTriggerTranscriptRequest),
     ReadAgentTriggerPicture(ReadAgentTriggerPictureRequest),

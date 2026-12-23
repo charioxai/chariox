@@ -435,7 +435,7 @@ impl<'a> KernelAgentService<'a> {
         completion: &PromptCompletion,
     ) -> Result<(), DaemonError> {
         let completed_agent = self.app.agents.get_agent(completed_agent_id)?;
-        if completed_agent.is_metaagent() {
+        if completed_agent.is_metaagent() || completed_agent.answers_visitor() {
             return Ok(());
         }
         let Some(metaagent_id) = completed_agent.parent_agent_id().map(str::to_string) else {

@@ -130,19 +130,6 @@ impl KernelRuntimeState {
         if !self.trigger_agent_online(&request.session_id, trigger.agent_id()) {
             return Ok(response(AgentTriggerInvocation::Offline));
         }
-        let (active, queued) = self
-            .owned
-            .prompt_state_owner
-            .state_parts(&session, trigger.agent_id());
-        if active
-            .iter()
-            .chain(queued.iter())
-            .filter(|p| p.agent_trigger_id() == Some(trigger.id()))
-            .count()
-            >= 10
-        {
-            return Ok(response(AgentTriggerInvocation::Busy));
-        }
         let store = &self.owned.durable_state_store;
         let known = match request.visitor {
             Some(value) => store
@@ -155,6 +142,34 @@ impl KernelRuntimeState {
             Some(known) => known,
             None => store.new_trigger_visitor(&request.session_id, &request.trigger_id)?,
         };
+        let answerer = if from_page {
+            use super::agent_trigger_visitor_agents::VisitorAnswerer;
+            match self
+                .agent_for_visitor(&request.session_id, trigger, &visitor)
+                .await?
+            {
+                VisitorAnswerer::Own(agent) => agent,
+                VisitorAnswerer::Refused(_) => {
+                    return Ok(response(AgentTriggerInvocation::VisitorsRefused))
+                }
+                VisitorAnswerer::Busy => return Ok(response(AgentTriggerInvocation::Busy)),
+            }
+        } else {
+            trigger.agent_id().to_string()
+        };
+        let (active, queued) = self
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &answerer);
+        if active
+            .iter()
+            .chain(queued.iter())
+            .filter(|p| p.agent_trigger_id() == Some(trigger.id()))
+            .count()
+            >= 10
+        {
+            return Ok(response(AgentTriggerInvocation::Busy));
+        }
         let Some(mut dispatch) = self.owned.session_store.write().claim_input_agent_trigger(
             &request.session_id,
             &request.trigger_id,
@@ -164,6 +179,7 @@ impl KernelRuntimeState {
         else {
             return Ok(response(AgentTriggerInvocation::Busy));
         };
+        dispatch.agent_id = answerer;
         dispatch.sender =
             Some(crate::durable_state::trigger_visitors::VisitorSender { visitor, from_page });
         let now = crate::session::unix_epoch_ms();

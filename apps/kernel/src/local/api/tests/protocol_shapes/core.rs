@@ -1335,6 +1335,15 @@ fn local_daemon_protocol_http_agent_trigger_shape_is_versioned() {
     let trigger = || ("s1".to_string(), "h1".to_string());
     for (request, shape) in [
         (
+            LocalDaemonRequest::ReadAgentVisitorAccess(
+                crate::local::ReadAgentVisitorAccessRequest {
+                    session_id: "s1".into(),
+                    agent_id: "a1".into(),
+                },
+            ),
+            serde_json::json!({"ReadAgentVisitorAccess":{"session_id":"s1","agent_id":"a1"}}),
+        ),
+        (
             LocalDaemonRequest::OpenAgentTriggerVisitor(
                 crate::local::OpenAgentTriggerVisitorRequest {
                     session_id: trigger().0,
@@ -1378,6 +1387,7 @@ fn local_daemon_protocol_http_agent_trigger_shape_is_versioned() {
                 agent_alias: "Front desk".into(),
                 enabled: true,
                 online: true,
+                takes_visitors: true,
                 turns: vec![crate::local::AgentTriggerVisitorTurn {
                     position: 3,
                     prompt_id: "p1".into(),
@@ -1392,15 +1402,16 @@ fn local_daemon_protocol_http_agent_trigger_shape_is_versioned() {
                     answered_elsewhere: false,
                     not_confirmed: false,
                     images: vec![],
+                    new_conversation: false,
                 }],
                 next_before: None,
             },
         })
         .unwrap(),
         serde_json::json!({"AgentTriggerTranscript":{"page":{"ingress_id":"i1","agent_id":"a1","agent_alias":"Front desk",
-            "enabled":true,"online":true,"next_before":null,"turns":[{"position":3,"prompt_id":"p1",
+            "enabled":true,"online":true,"takes_visitors":true,"next_before":null,"turns":[{"position":3,"prompt_id":"p1",
             "input":{"prompt":"Hello"},"sent_at_ms":1,"state":"done","finished_at_ms":2,
-            "answers":[{"text":"Hi.","at_ms":2}],"answered_elsewhere":false,"not_confirmed":false,"images":[]}]}}})
+            "answers":[{"text":"Hi.","at_ms":2}],"answered_elsewhere":false,"not_confirmed":false,"images":[],"new_conversation":false}]}}})
     );
     for (reply, shape) in [
         (
@@ -1449,4 +1460,23 @@ fn local_daemon_protocol_http_agent_trigger_shape_is_versioned() {
         serde_json::to_value(response).unwrap(),
         serde_json::json!({"AgentTriggerInvoked":{"invocation":{"status":"offline"}}})
     );
+    assert_eq!(
+        serde_json::to_value(LocalDaemonResponse::AgentTriggerInvoked {
+            invocation: crate::local::AgentTriggerInvocation::VisitorsRefused,
+        })
+        .unwrap(),
+        serde_json::json!({"AgentTriggerInvoked":{"invocation":{"status":"visitors_refused"}}})
+    );
+    for refused in [
+        None,
+        Some("this agent works on another computer".to_string()),
+    ] {
+        assert_eq!(
+            serde_json::to_value(LocalDaemonResponse::AgentVisitorAccessRead {
+                refused: refused.clone(),
+            })
+            .unwrap(),
+            serde_json::json!({"AgentVisitorAccessRead":{"refused":refused}})
+        );
+    }
 }

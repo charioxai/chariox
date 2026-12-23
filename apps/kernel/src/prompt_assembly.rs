@@ -936,6 +936,32 @@ impl PromptAssemblyService {
             envelope.assessment_only = true;
             return Ok(envelope);
         }
+        // MP-08/MP-10/MP-11: a visitor could ask for anything in here, so the owner's rules, the
+        // Room's instructions and the turn's own context (ids, waiting messages, tools) stay out.
+        if let Some(shared) =
+            crate::provider::visitor_place::shared_folder(run.provider_config_overrides())
+        {
+            let base = crate::provider::visitor_place::instructions(
+                shared,
+                run.working_directory()
+                    .map_or(std::path::Path::new(""), |files| files.as_path()),
+            );
+            // A note is something the owner attached for this agent.
+            let (attachments, notes) =
+                crate::prompt_notes::split_for_provider(attachments, run.agent_instance_id());
+            let hidden = std::iter::once(base.clone())
+                .chain(notes)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let mut envelope = PromptEnvelope::new(
+                visible_user_prompt,
+                hidden,
+                attachments,
+                PromptManifest::current(),
+            );
+            envelope.hidden_base = base;
+            return Ok(envelope);
+        }
         let mut hidden_fragments = Vec::new();
         let mut manifest = PromptManifest::current();
 
@@ -1367,7 +1393,10 @@ mod tests {
         mode: crate::config::WorkspaceLiveSyncMode,
     ) -> RuntimeProviderRun {
         let request = LaunchProviderRequest::new("session", "agent", "codex", "default", "gpt-5.4");
-        let request = request.with_workspace_live_sync_mode(mode);
+        test_run_of(request.with_workspace_live_sync_mode(mode))
+    }
+
+    fn test_run_of(request: LaunchProviderRequest) -> RuntimeProviderRun {
         RuntimeProviderRun::new(
             "provider-run",
             &request,
@@ -1425,6 +1454,42 @@ mod tests {
                 "{expected}"
             );
         }
+    }
+
+    #[test]
+    fn a_visitors_turn_carries_nothing_of_the_owner_or_the_room() {
+        let _guard = env_lock::lock();
+        let _dir = temp_prompt_root("visitor-turn");
+        let registry = PromptTemplateRegistry::new(_dir.to_path_buf());
+        registry.materialize_bundled_defaults().unwrap();
+        let mut request =
+            LaunchProviderRequest::new("session", "agent", "claude", "default", "sonnet");
+        request.provider_config_overrides.insert(
+            crate::provider::visitor_place::VISITOR_OVERRIDE.into(),
+            serde_json::json!("/shared"),
+        );
+        let room = "<chariox-work-context>work_id of the owner</chariox-work-context>";
+        let service = PromptAssemblyService::new(registry);
+        let turn = |request| {
+            service
+                .assemble_provider_turn(
+                    &test_run_of(request),
+                    "Hello",
+                    Some(room),
+                    Vec::new(),
+                    PromptAssemblyMode::NormalProviderTurn,
+                )
+                .unwrap()
+                .hidden_system_context
+        };
+        let hidden = turn(request);
+        assert!(hidden.starts_with("You answer one visitor of a page."));
+        assert!(
+            !hidden.contains("chariox-work-context") && !hidden.contains("chariox."),
+            "{hidden}"
+        );
+        let owners = LaunchProviderRequest::new("session", "agent", "claude", "default", "sonnet");
+        assert!(turn(owners).contains(room));
     }
 
     // MP-08 / MP-10 / MP-11 S01: provider context agrees with the exposed room tools.
