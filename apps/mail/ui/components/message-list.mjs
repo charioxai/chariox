@@ -142,7 +142,6 @@ const HYDRATION_BATCH_SIZE = 40;
 
 export function createMessageListView({
   searchInputEl,
-  searchServerToggleEl,
   searchAdvToggleEl,
   searchAdvPanelEl,
   filterFromEl,
@@ -199,7 +198,6 @@ export function createMessageListView({
       hasAttachment: parsed.hasAttachment,
       sinceMs: Number.isFinite(afterMs) ? afterMs : null,
       beforeMs: Number.isFinite(beforeMs) ? beforeMs : null,
-      includeServer: Boolean(searchServerToggleEl?.checked),
     });
   }
 
@@ -213,7 +211,6 @@ export function createMessageListView({
       emitSearchUpdate();
     }
   });
-  searchServerToggleEl?.addEventListener('change', emitSearchUpdate);
   [filterFromEl, filterToEl, filterAfterEl, filterBeforeEl].forEach((input) => {
     input?.addEventListener('change', emitSearchUpdate);
   });
@@ -342,7 +339,7 @@ export function createMessageListView({
         statusEl.textContent = `${folderName} · Syncing…`;
       } else {
         const unit = state.uiPrefs.threadedView !== false ? 'conversation' : 'message';
-        statusEl.textContent = `${folderName} · ${formatCount(items.length, unit)}${state.searchFilters.includeServer ? ' (incl. server)' : ''}`;
+        statusEl.textContent = `${folderName} · ${formatCount(items.length, unit)}`;
       }
     }
 
@@ -358,7 +355,6 @@ export function createMessageListView({
       sf.rawQuery || '',
       sf.from || '',
       sf.to || '',
-      sf.includeServer ? '1' : '0',
     ].join('\0');
 
     if (items.length === 0) {

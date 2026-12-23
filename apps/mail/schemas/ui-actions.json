@@ -63,7 +63,7 @@
     },
     {
       "name": "mail_search",
-      "description": "Search cached mail locally (FTS5) and optionally on IMAP server",
+      "description": "Search the mail kept on this machine; what was never fetched is not found",
       "effect": "read",
       "inputSchema": {
         "type": "object",
@@ -79,7 +79,6 @@
           "hasAttachment": { "type": "boolean" },
           "sinceMs": { "type": "integer" },
           "beforeMs": { "type": "integer" },
-          "includeServer": { "type": "boolean" },
           "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
         }
       }

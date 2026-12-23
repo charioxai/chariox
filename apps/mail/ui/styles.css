@@ -2148,12 +2148,6 @@ button.att-chip:hover:not(:disabled) {
   color: var(--subtle);
 }
 
-.search-advanced label.search-remote-toggle {
-  flex-direction: row;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-}
 
 .reader-empty-hints {
   font-size: var(--text-xs);
@@ -2304,7 +2298,6 @@ button.att-chip:hover:not(:disabled) {
 /* CSP-safe styles moved out of inline style attributes in index.html */
 .outbox-sub { display: block; font-size: 10px; color: var(--subtle); }
 .search-box-icon { color: var(--subtle); }
-.search-remote-toggle { flex-direction: row; align-items: center; gap: 6px; cursor: pointer; }
 .folder-menu-wrap { position: relative; }
 .reader-shortcuts-hint { font-size: var(--text-xs); }
 .reader-thread-list { display: flex; flex-direction: column; gap: 12px; }

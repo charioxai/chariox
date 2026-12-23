@@ -628,7 +628,7 @@ test('Row 1382 (Sol P2 #1): local-draft selection disables unsupported bulk acti
     sortBy: 'date',
     sortDir: 'desc',
     quickFilter: 'all',
-    searchFilters: { rawQuery: '', includeServer: false },
+    searchFilters: { rawQuery: '' },
     preferences: { messageListDensity: 'comfortable' },
     uiPrefs: { threadedView: true, dateFormat: 'contextual' },
   };

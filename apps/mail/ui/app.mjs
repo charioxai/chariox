@@ -82,7 +82,6 @@ const state = {
     hasAttachment: false,
     sinceMs: null,
     beforeMs: null,
-    includeServer: false,
   },
   preferences: {
     hideUserAgent: true,
@@ -425,7 +424,6 @@ const rail = createRailView({
 
 const messageList = createMessageListView({
   searchInputEl: el('search-input'),
-  searchServerToggleEl: el('toggle-search-server'),
   searchAdvToggleEl: el('btn-search-adv'),
   searchAdvPanelEl: el('search-adv-panel'),
   filterFromEl: el('filter-from'),
@@ -1120,7 +1118,6 @@ async function refreshMessages() {
   if (f.to) input.to = f.to;
   if (f.sinceMs) input.sinceMs = f.sinceMs;
   if (f.beforeMs) input.beforeMs = f.beforeMs;
-  if (f.includeServer) input.includeServer = true;
   if (f.unreadOnly || state.quickFilter === 'unread') input.unreadOnly = true;
   if (f.starredOnly || state.quickFilter === 'starred') input.starredOnly = true;
   if (f.hasAttachment || state.quickFilter === 'attachments') input.hasAttachment = true;
@@ -1268,11 +1265,10 @@ el('btn-clear-search')?.addEventListener('click', () => {
   el('filter-to').value = '';
   el('filter-after').value = '';
   el('filter-before').value = '';
-  el('toggle-search-server').checked = false;
   state.searchFilters = {
     rawQuery: '', query: '', from: '', to: '', folder: '', accountId: '',
     unreadOnly: false, starredOnly: false, hasAttachment: false,
-    sinceMs: null, beforeMs: null, includeServer: false,
+    sinceMs: null, beforeMs: null,
   };
   void refreshMessages();
 });

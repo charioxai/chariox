@@ -117,7 +117,7 @@ function baseState(messages, folder = 'Inbox') {
     quickFilter: 'all',
     preferences: { messageListDensity: 'comfortable' },
     uiPrefs: { threadedView: true, dateFormat: 'contextual' },
-    searchFilters: { rawQuery: '', includeServer: false },
+    searchFilters: { rawQuery: '' },
   };
 }
 
