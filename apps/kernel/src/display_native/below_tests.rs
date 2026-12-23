@@ -307,7 +307,7 @@ fn picture(shade: u8) -> Vec<u8> {
 fn draw(film: &mut Below, screen: &Screen) {
     screen.orders.send(Order::Draw).unwrap();
     let end = Instant::now() + Duration::from_secs(5);
-    while !film.ready() {
+    while film.drawing.is_some() {
         film.wait(end).unwrap();
     }
 }
@@ -343,18 +343,72 @@ fn row1363_each_picture_waits_until_the_screen_has_drawn_the_one_before() {
     assert!(film.wants_picture());
     film.show(&picture(1)).unwrap();
     assert_eq!(next(&screen), Glass::Picture(picture(1)));
-    // The screen is busy: this one is left out, and the film asks for a fresh one later.
-    film.show(&picture(2)).unwrap();
-    nothing_new(&screen);
+    // The screen is busy: the next one waits for its turn, and the one after it is left out.
+    assert!(film.ready());
+    assert_eq!(film.show(&picture(2)), Ok(false));
     assert!(!film.ready() && !film.wants_picture());
-    for shade in 3..12 {
+    assert_eq!(film.show(&picture(3)), Ok(false));
+    assert_eq!(film.follow(), Ok(false));
+    nothing_new(&screen);
+    draw(&mut film, &screen);
+    assert_eq!(film.follow(), Ok(true));
+    assert_eq!(next(&screen), Glass::Picture(picture(2)));
+    // Now there is room again, and the film asks for the picture it lacks.
+    assert!(film.wants_picture());
+    for shade in 4..12 {
         draw(&mut film, &screen);
-        assert_eq!(film.wants_picture(), shade == 3);
-        film.show(&picture(shade)).unwrap();
+        assert_eq!(film.wants_picture(), shade == 4);
+        assert_eq!(film.show(&picture(shade)), Ok(true));
         assert_eq!(next(&screen), Glass::Picture(picture(shade)));
     }
     // Ended callbacks give their numbers back.
     assert!(film.next < 40, "{}", film.next);
+}
+
+#[test]
+fn row1363_a_picture_that_comes_early_fills_the_screens_next_turn() {
+    let (_dir, screen) = screen(PHONE);
+    let (mut direct, mut node) = worker(&screen);
+    allow(&mut direct, 1);
+    let turn = |direct: &mut Direct| {
+        screen.orders.send(Order::Draw).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        direct.film_state(1000.)
+    };
+    direct.film_show(&picture(1), 1000.);
+    // Two pictures within one turn of the screen, none in the next: both are seen, each on a turn of its own.
+    for shade in (2..10).step_by(2) {
+        assert_eq!(next(&screen), Glass::Picture(picture(shade - 1)));
+        assert!(direct.film_state(1000.).ready);
+        direct.film_show(&picture(shade), 1000.);
+        assert!(!direct.film_state(1000.).ready);
+        nothing_new(&screen);
+        assert!(turn(&mut direct).ready);
+        assert_eq!(next(&screen), Glass::Picture(picture(shade)));
+        assert!(turn(&mut direct).ready);
+        direct.film_show(&picture(shade + 1), 1000.);
+    }
+    assert_eq!(next(&screen), Glass::Picture(picture(9)));
+    let same = json!({"id": 2, "spot": {"place": SPOT.place, "view": SPOT.view}});
+    let answer = direct.film_request(serde_json::from_value(same).unwrap(), SIZE);
+    assert_eq!(answer, json!({"film": true, "pictures": 9}));
+    // A picture that waits when Node takes the film back is never seen, not even when the film comes again.
+    direct.film_show(&picture(10), 1000.);
+    node.write_all(b"1\n").unwrap();
+    assert_eq!(turn(&mut direct), FilmState::default());
+    assert_eq!(next(&screen), Glass::Clear);
+    allow(&mut direct, 2);
+    assert!(turn(&mut direct).wants_picture);
+    nothing_new(&screen);
+    // The same when the permission runs out.
+    direct.film_show(&picture(11), 1000.);
+    assert_eq!(next(&screen), Glass::Picture(picture(11)));
+    direct.film_show(&picture(12), 1000.);
+    screen.orders.send(Order::Draw).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(direct.film_state(1500.), FilmState::default());
+    assert_eq!(next(&screen), Glass::Clear);
+    nothing_new(&screen);
 }
 
 #[test]

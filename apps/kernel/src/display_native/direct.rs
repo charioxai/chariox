@@ -164,23 +164,34 @@ impl Direct {
         self.with_film(Below::hide);
     }
 
+    /// What the film needs next. The waiting picture goes to the screen here, never after a retire.
     pub(super) fn film_state(&mut self, now: f64) -> FilmState {
+        self.drain();
         let state = self.with_film(|film| {
             film.receive()?;
-            Ok(FilmState {
-                showing: film.allowed(now)?,
+            let showing = film.allowed(now)?;
+            let followed = film.follow()?;
+            let state = FilmState {
+                showing,
                 ready: film.ready(),
                 wants_picture: film.wants_picture(),
-            })
+            };
+            Ok((state, followed))
         });
-        state.unwrap_or_default()
+        let (state, followed) = state.unwrap_or_default();
+        self.film_count(followed);
+        state
     }
 
     /// One readback for the film, refused when a retire or the permission's end came first.
     pub(super) fn film_show(&mut self, picture: &[u8], now: f64) {
         self.drain();
         let shown = self.with_film(|film| Ok(film.allowed(now)? && film.show(picture)?));
-        if shown == Some(true) {
+        self.film_count(shown == Some(true));
+    }
+
+    fn film_count(&mut self, shown: bool) {
+        if shown {
             self.film_pictures = self.film_pictures.saturating_add(1);
             if !std::mem::replace(&mut self.film_shown, true) {
                 self.film_news = Some(true);

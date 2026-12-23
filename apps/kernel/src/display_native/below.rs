@@ -98,6 +98,9 @@ pub(super) struct Below {
     configured: bool,
     /// The screen has not drawn the last picture yet.
     drawing: Option<u32>,
+    /// The next picture, waiting in this buffer until the screen has drawn the one before. A film and the screen never
+    /// tick alike: without it a picture that comes a moment early is lost and the screen's next turn stays empty.
+    reserve: Option<usize>,
     /// The question that is not answered yet.
     asked: Option<u32>,
     showing: bool,
@@ -189,6 +192,7 @@ impl Below {
             screen: None,
             configured: false,
             drawing: None,
+            reserve: None,
             asked: None,
             showing: false,
             until_ms: 0.,
@@ -347,6 +351,9 @@ impl Below {
     pub(super) fn hide(&mut self) -> Result<(), String> {
         self.until_ms = 0.;
         self.missed = false;
+        if let Some(index) = self.reserve.take() {
+            self.busy[index] = false;
+        }
         if !std::mem::take(&mut self.showing) {
             return Ok(());
         }
@@ -372,17 +379,18 @@ impl Below {
         Ok(true)
     }
 
-    /// The screen can take a picture now.
+    /// There is room for a picture: on the screen's next turn, or for the turn after it.
     pub(super) fn ready(&self) -> bool {
-        self.showing && self.drawing.is_none() && self.busy.contains(&false)
+        self.showing && self.reserve.is_none() && self.busy.contains(&false)
     }
 
-    /// The screen is ready and still lacks the current picture.
+    /// There is room, and the film still lacks the current picture.
     pub(super) fn wants_picture(&self) -> bool {
         self.missed && self.ready()
     }
 
-    /// Hands one picture (BGRX) to the screen, or notes that one was left out while it was busy (`false`).
+    /// Takes one picture (BGRX), or notes that one was left out while there was no room. `true`: the screen has it already;
+    /// otherwise `follow` hands it over once the screen has drawn the one before.
     pub(super) fn show(&mut self, picture: &[u8]) -> Result<bool, String> {
         if picture.len() != self.picture {
             return Err(refused("picture size"));
@@ -391,7 +399,7 @@ impl Below {
             return Ok(false);
         }
         let free = self.busy.iter().position(|busy| !busy);
-        let (None, Some(index)) = (self.drawing, free) else {
+        let (None, Some(index)) = (self.reserve, free) else {
             self.missed = true;
             return Ok(false);
         };
@@ -404,6 +412,18 @@ impl Below {
         }
         self.busy[index] = true;
         self.missed = false;
+        self.reserve = Some(index);
+        self.follow()
+    }
+
+    /// Hands the waiting picture to the screen if its turn has come (`true`). Only for a film that is still allowed.
+    pub(super) fn follow(&mut self) -> Result<bool, String> {
+        if !self.showing || self.drawing.is_some() {
+            return Ok(false);
+        }
+        let Some(index) = self.reserve.take() else {
+            return Ok(false);
+        };
         let callback = self.id();
         self.drawing = Some(callback);
         self.send(Request::new(self.surface, 3).uint(callback))?;

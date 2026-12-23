@@ -9936,6 +9936,9 @@ inside that place. The page paints that colour over the video (the hole) and dec
   how many it showed since. `{film: false, refused}` is an answer, not an error: `not_this_screen` (another device, a
   locked phone, no single screen program), `no_native_region`, `unsupported` (the screen program cannot do it),
   `not_now` (a protected field, a page that is not still, a covered Tab) or what the screen said.
+- One picture waits in reserve while the screen still draws the one before, so two pictures within one turn of the screen
+  take two turns instead of one being lost. A picture is at most one turn later for it, and a waiting one is dropped with
+  the film.
 - Without `spot`: the page wants its own pictures. The first one starts the encoded stream again and leaves the film for
   at most 600 ms; the page closes its hole over its first own picture and sends the second one, which ends the film.
 - While the film shows, the display's encoded stream rests and still counts as watched. Whatever ends the film starts the
