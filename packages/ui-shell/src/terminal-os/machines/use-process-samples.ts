@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createKernelClock, kernelTimeFromHealth, machineRoomResources, type KernelClock, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { expectRoomTerminalResult, listRoomTerminalsRequest } from "@chariox/kernel-client/room-terminal"
 import { expectRunCommandResult, runCommandMinimumProtocolVersion, runCommandRequest } from "@chariox/kernel-client/run-command"
@@ -8,23 +8,37 @@ import { readProcesses, supportsHealthProcesses } from "../health/process-feed.j
 import { readDiskUsage, type RoomDiskUsage } from "./disk-usage.js"
 import { pollWhileVisible } from "../visible-poll.js"
 import { useScreenBlanked } from "../screen-lock-context.js"
+import { execsAfter, processChanges, samplesAfter } from "../data/process-changes.js"
 import { roomKey, type RoomSamples, type RoomExecs } from "./process-tree.js"
 
 const execListMs = 5_000
 const noopSubscribe = () => () => {}
 
+interface Seen { samples: RoomSamples; disk: RoomDiskUsage; execs: RoomExecs; titles: Readonly<Record<string, string>>; /** The machines' clocks: without one no row of the list has an age, a CPU share or a memory use. */ readonly clocks: Map<string, KernelClock> }
+/** What each machine reported last: a window opened again starts from it, and the next report corrects it. */
+const seenBy = new WeakMap<Navigator, Seen>()
+const seenOf = (navigator: Navigator): Seen => {
+  let seen = seenBy.get(navigator)
+  if (!seen) seenBy.set(navigator, seen = { samples: {}, disk: {}, execs: {}, titles: {}, clocks: new Map() })
+  return seen
+}
+
 export function useProcessSamples(navigator: Navigator, outline: readonly OutlineKernel[], active = true) {
   const screenBlanked = useScreenBlanked()
   const live = active && !screenBlanked
   const kernels = useSyncExternalStore(live ? navigator.kernels.subscribe : noopSubscribe, navigator.kernels.get)
-  const [execs, setExecs] = useState<RoomExecs>({})
-  const [samples, setSamples] = useState<RoomSamples>({}), [, tick] = useState(0)
-  const [disk, setDisk] = useState<RoomDiskUsage>({})
-  const [titles, setTitles] = useState<Readonly<Record<string, string>>>({}), asked = useRef(new Set<string>())
+  const seen = seenOf(navigator)
+  const [execs, setExecs] = useState(seen.execs)
+  const [samples, setSamples] = useState(seen.samples), [, tick] = useState(0)
+  const [disk, setDisk] = useState(seen.disk)
+  const [titles, setTitles] = useState(seen.titles), asked = useRef(new Set<string>())
+  useEffect(() => { Object.assign(seen, { samples, disk, execs, titles }) }, [seen, samples, disk, execs, titles])
+  const changes = useSyncExternalStore(processChanges(navigator).subscribe, processChanges(navigator).get)
+  const shown = useMemo(() => ({ samples: samplesAfter(samples, changes), execs: execsAfter(execs, changes) }), [samples, execs, changes])
   const feeds = useRef(new Map<string, () => void>())
   const connected = outline.filter(kernel => kernel.connectivity.state === "connected")
   const supported = connected.filter(kernel => supportsHealthProcesses(kernels.byId[kernel.id]?.link))
-  const clocks = useRef(new Map<string, KernelClock>())
+  const clocks = useRef(seen.clocks)
   const roomIds = supported.flatMap(kernel => kernel.projects.flatMap(project => project.rooms.map(entry => [kernel.id, entry.room.id] as const)))
   const commandRooms = roomIds.filter(([id]) => {
     const link = kernels.byId[id]?.link
@@ -124,5 +138,5 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
     }
   }, [live])
   useEffect(() => () => { for (const close of feeds.current.values()) close(); feeds.current.clear() }, [navigator])
-  return { kernels, samples, disk, execs, titles, times: new Map([...clocks.current].map(([id, clock]) => [id, clock.now()])) }
+  return { kernels, samples: shown.samples, disk, execs: shown.execs, titles, times: new Map([...clocks.current].map(([id, clock]) => [id, clock.now()])) }
 }

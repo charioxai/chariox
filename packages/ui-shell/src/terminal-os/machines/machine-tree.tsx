@@ -17,7 +17,7 @@ import type { OfflineRow } from "./offline-machines.js"
 import { RunOnJobMenu, RunOnMenu } from "./run-on-menu.js"
 import { useMoveSessionJob } from "../data/use-machine-remote-jobs.js"
 import { diskUsed } from "./disk-usage.js"
-import { expectRunCommandResult, runCommandRequest } from "@chariox/kernel-client/run-command"
+import { useProcessActions } from "../data/use-process-actions.js"
 import type { MachinesFocus } from "./machines-window.js"
 import { MachineRenameRow } from "../machine-rename-row.js"
 import { useAction } from "../data/use-action.js"
@@ -179,15 +179,7 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
     catch (error) { reportUiError("machines.action", error); notify(failureMessage) }
     finally { setBusy(before => { const next = new Set(before); next.delete(id); return next }) }
   }
-  const stop = (node: MachineNode) => perform(node.id, "Could not change this command. Try again.", async () => {
-    const target = node.target!
-    const response = await navigator.requestKernel(target.kernel, {StopSessionProcesses: {session_id: target.room, target: node.process ? {kind: "process", process_id: node.process.process_id} : {kind: "agent", agent_id: target.owner.id}}})
-    if (!response.SessionProcessesStopped) throw Error("The process could not be stopped. Try again.")
-  })
-  const start = (node: MachineNode) => perform(node.id, "Could not change this command. Try again.", async () => {
-    const response = await navigator.requestKernel(node.target!.kernel, {StartSessionProcessNow: {session_id: node.target!.room, process_id: node.process!.process_id}})
-    if (!response.SessionProcessStartedNow) throw Error("The process could not be started. Try again.")
-  })
+  const processes = useProcessActions(navigator, notify)
   const moveJob = useMoveSessionJob(navigator)
   const rename = useAction("machine.rename", async (id: KernelId, name: string) => renameMachineThrough(navigator)(id, name))
   const renameMachine = { run: async (id: KernelId, name: string) => { const saved = await rename.run(id, name); if (!saved) notify("Could not rename this machine. Try again."); return saved } }
@@ -196,11 +188,6 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
     if (!moved) notify("Could not move this command. Check the destination is connected, then try again.")
     return moved
   }
-  const queuedAction = (node: MachineNode, action: "exec_start_now" | "exec_cancel") => perform(node.id, "Could not change this command. Try again.", async () => {
-    const target = node.target!
-    const response = await navigator.requestKernel(target.kernel, runCommandRequest({kind: "room_workspace", session_id: target.room}, {operation: action, exec_id: node.launch!.exec_id}))
-    expectRunCommandResult(response, action === "exec_start_now" ? "exec_opened" : "exec_cancelled")
-  })
   const placement = usePlaceTerminalLaunch()
   const place = (node: MachineNode, kernel: string) => perform(node.id, "Could not run this command on another machine. Try again.", async () => {
     const target = node.target!
@@ -213,12 +200,12 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
     if (!node.process && !node.launch && !node.removable && !(node.kind === "kernel" && node.kernelId && kernels.byId[node.kernelId]?.connectivity.state === "connected") && !(node.kind === "owner" && node.target?.owner.kind === "agent" && (node.rows?.length ?? 0) > 0)) return null
     return <MachineRowMenu label={`Actions for ${node.label}`}>{close => <>
       {node.launch && <>
-        <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-exec-action="start-now" disabled={!enabled || busy.has(node.id)} onClick={() => { close(); void queuedAction(node, "exec_start_now") }}>Start now</button></ActionControl>
-        <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-exec-action="cancel" disabled={!enabled || busy.has(node.id)} onClick={() => { close(); void queuedAction(node, "exec_cancel") }}>Cancel</button></ActionControl>
+        <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-exec-action="start-now" disabled={!enabled || busy.has(node.id)} onClick={() => { close(); void processes.startQueued(node) }}>Start now</button></ActionControl>
+        <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-exec-action="cancel" disabled={!enabled || busy.has(node.id)} onClick={() => { close(); void processes.cancelQueued(node) }}>Cancel</button></ActionControl>
       </>}
       {node.process && <>
-        {node.process.state.kind !== "running" && <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-process-action="run-anyway" disabled={!enabled || busy.has(node.id)} aria-label={`Run ${node.process.pid === 0 ? "queued command" : `process ${node.process.pid}`} anyway, ignoring the ${node.process.state.reason} limit`} onClick={() => { close(); void start(node) }}>Run anyway<small>Ignore the {node.process.state.reason} limit</small></button></ActionControl>}
-        <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" disabled={!enabled || busy.has(node.id)} aria-label={node.process.pid === 0 ? "Stop queued command" : `Kill process ${node.process.pid}`} onClick={() => { close(); void stop(node) }}>{node.process.pid === 0 ? "Stop command" : "Kill process"}</button></ActionControl>
+        {node.process.state.kind !== "running" && <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-process-action="run-anyway" disabled={!enabled || busy.has(node.id)} aria-label={`Run ${node.process.pid === 0 ? "queued command" : `process ${node.process.pid}`} anyway, ignoring the ${node.process.state.reason} limit`} onClick={() => { close(); void processes.start(node) }}>Run anyway<small>Ignore the {node.process.state.reason} limit</small></button></ActionControl>}
+        <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" disabled={!enabled || busy.has(node.id)} aria-label={node.process.pid === 0 ? "Stop queued command" : `Kill process ${node.process.pid}`} onClick={() => { close(); void processes.stop(node) }}>{node.process.pid === 0 ? "Stop command" : "Kill process"}</button></ActionControl>
       </>}
       {node.kind === "kernel" && node.kernelId && kernels.byId[node.kernelId]?.connectivity.state === "connected" && <MachineRenameRow name={node.label} label="Edit name" rowClass="agent-option-choice" save={name => renameMachine.run(node.kernelId!, name)} />}
       {node.kind === "kernel" && node.removable && <ActionControl action="kernel.remove"><button type="button" role="menuitem" className="agent-option-choice" data-kernel-action="remove" disabled={machineBusy.has(node.id)} aria-label={`Remove ${node.label}`} onClick={() => { close(); onRemoveKernel(node) }}>Remove</button></ActionControl>}
@@ -330,7 +317,7 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
       afterRows={<>{offlineGroup}{afterRows}</>}
     />
     {phoneDetails}
-    {killAll && <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={() => setKillAll(null)}><div className="app-popup-body"><p>Kill all processes of {killAll.label}?</p><div className="dialog-actions"><ActionControl action="machine.process"><button type="button" className="button-secondary" data-autofocus onClick={() => setKillAll(null)}>Cancel</button></ActionControl><ActionControl action="machine.process"><button type="button" className="button-danger" data-solid="true" data-action="confirm-action" onClick={() => void stop(killAll)}>Kill all</button></ActionControl></div></div></Overlay>}
+    {killAll && <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={() => setKillAll(null)}><div className="app-popup-body"><p>Kill all processes of {killAll.label}?</p><div className="dialog-actions"><ActionControl action="machine.process"><button type="button" className="button-secondary" data-autofocus onClick={() => setKillAll(null)}>Cancel</button></ActionControl><ActionControl action="machine.process"><button type="button" className="button-danger" data-solid="true" data-action="confirm-action" onClick={() => { setKillAll(null); void processes.stop(killAll) }}>Kill all</button></ActionControl></div></div></Overlay>}
   </>
 }
 
