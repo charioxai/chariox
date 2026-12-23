@@ -94,6 +94,8 @@ export class BrowserNavigationTransition {
   attach(): Promise<NavigationDisplay>; mirror(): NavigationMirror | undefined
   /** A native frame of the navigation's new document `document` is on screen. */
   video(document: string): void; mirrorPaint(packet: Mirror2Packet): void
+  /** The person was on the page this navigation left, and moved nowhere else: the new page has their keys. */
+  pageKeys?(): boolean
   /** The Tab display showed the Tab's new document `document` before the mirror reported its navigation. */
   committed?(document: string): void
   diagnostic(stage: string, error: unknown): void
@@ -427,7 +429,7 @@ export class BrowserNavigationTransition {
    // W0-T2: focus on the Browser window's own chrome (where Enter in its address leaves it) is the page's, as in Chrome, and so is
    // focus left in the previous copy (a page that navigates again before the person typed): the new page keeps it.
    const active=this.options.canvas.ownerDocument.activeElement,previous=!!active&&active!==mirror.renderer.frame&&active.localName==='iframe'&&this.options.container.contains?.(active)===true
-   const chrome=browserChromeFocus(this.options.canvas)??(previous?active as HTMLElement:null),focused=focus.focused||!!chrome
+   const chrome=browserChromeFocus(this.options.canvas)??(previous?active as HTMLElement:null),focused=focus.focused||!!chrome||this.options.pageKeys?.()===true
    // No async boundary between the last input check and focus/surface swap.
    if(focused)(this.options.canvas.ownerDocument.activeElement as HTMLElement | null)?.blur()
    this.options.container.inert=false

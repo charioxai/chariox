@@ -19,8 +19,10 @@ import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
 import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure, isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
 import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type TypingAction } from "../kernel/mirror-typing-hold.js"
+import { browserCanvasInputState } from "./canvas-text-input.js"
+import { keepPageKeys, videoKey } from "./page-keys.js"
 import { captureRecoveryTyping, type RecoveryCapture } from "./recovery-typing.js"
-import { staysOnSite, type AddressedTyping, type ShownPage } from "../kernel/mirror-input-page.js"
+import { notePageSite, staysOnSite, type AddressedTyping, type ShownPage } from "../kernel/mirror-input-page.js"
 import { LinkProbe } from "@chariox/kernel-transport/link-probe"
 import { Mirror2RegionConsumer, pageRegionMinimumProtocolVersion, type Mirror2RegionBinding } from '../kernel/browser-mirror2-regions.js'
 import { BrowserMirrorFlow, MirrorAttachmentChanged, MirrorFlowClosed } from "./mirror-transport.js"
@@ -312,6 +314,20 @@ export function startBrowserPage(options: {
   const takeOwedFocus=()=>{if(focusOwed){restoreChromeFocus();focusOwed=!!browserChromeFocus(options.canvas)}}
   const addressEnded=()=>{if(active){focusOwed=true;takeOwedFocus()}}
   browserWindow?.addEventListener(addressTypingEnded,addressEnded)
+  // After a followed link the keys stay with the page. Its copy takes them when it gets one; a page that stays a video takes them here,
+  // with what was typed on the way to it.
+  const waitForVideo=(value:KernelBrowserInput,page:string|undefined)=>{heldTyping.push({value,page,serial:++typedSerial});boundHeldTyping()}
+  const pageKeys=keepPageKeys(options.canvas,options.container,input=>{
+    if(!active||mirror2||mirror||!watched.value||options.inputAllowed?.()===false||heldTyping.length>=HELD_TYPING_LIMIT)return false
+    waitForVideo(input,shownPage.document_id);flushHeldTyping();return true
+  })
+  let pageKeysTimer:ReturnType<typeof setTimeout>|undefined
+  const keepTypeAhead=(copy:Mirror2|undefined)=>{for(const {action,page} of copy?.renderer.takeTypeAhead?.()??[]){const value=videoKey(action);if(value)waitForVideo(value,page)}}
+  const videoTakesKeys=()=>{
+    if(!pageKeys.held()||!active||!watched.value||options.inputAllowed?.()===false||options.canvas.hidden||!videoShowsDocument())return
+    pageKeys.done();keepTypeAhead(mirror2);flushHeldTyping()
+    options.canvas.focus({preventScroll:true})
+  }
   const releaseHeld=(preserveTyping=false)=>{
     if(!preserveTyping){
       const restore=captureOff?.(mirror2?.renderer.frame)
@@ -468,7 +484,8 @@ export function startBrowserPage(options: {
       // button that opened it) hands focus to the page, as Chrome focuses a page it loads: the page's focused element (and its
       // ring), or else its document, takes the keys. Focus anywhere else (the composer, another pane, a text field) stays.
       // A copy still held for its navigation's handover cannot take focus yet: the handover gives it (page-navigation.ts).
-      if(first&&!mirror2?.renderer.frame?.inert){const chrome=browserChromeFocus(options.canvas);if(chrome){chrome.blur();if(packet.focused)mirror2?.renderer.setInteractive?.(true,true);else mirror2?.renderer.frame?.focus()}}
+      // So does the video this copy replaces.
+      if(first&&!mirror2?.renderer.frame?.inert){const input=browserCanvasInputState(options.canvas),chrome=browserChromeFocus(options.canvas)??(videoPainted&&input.focused&&!input.composing?options.canvas.ownerDocument.activeElement as HTMLElement|null:null);if(chrome){chrome.blur();if(packet.focused)mirror2?.renderer.setInteractive?.(true,true);else mirror2?.renderer.frame?.focus()}}
       if(first){first=false;parked=false;probe.noteAnswer();if(!typingWaiting)probe.stop();preloadDisplayOnce();diagnostic("mirror_first_paint","painted",{wire:2,sequence:packet.sequence,detail:`layout=${appliedLayout.layout_width??0}x${appliedLayout.layout_height??0};css=${packet.css_width}x${packet.css_height}`});if(recovering){recovering=false;options.onError("")};if(options.prefetch&&!watched.value){clearTimeout(hideTimer);hideTimer=setTimeout(()=>{hideTimer=undefined;restartMirror?.(UNWATCHED)},Math.min(options.hideGraceMs??10_000,1_000))}}
       if(packet.snapshot_complete){snapshotComplete=true;scheduleWarm()}
       mirrorViewport=transition?.mirrorViewport(packet)??{width:packet.css_width,height:packet.css_height}
@@ -488,7 +505,9 @@ export function startBrowserPage(options: {
     }
     const ensureTransition=()=>transition??=new BrowserNavigationTransition({container:options.container,canvas:options.canvas,
       attach:()=>adapters.display(options.client,options.binding,options.canvas,undefined,{tabDisplay:true,watched}),mirror:()=>mirror2,
-      video:document=>{if(active&&current){videoPainted=true;options.onMode('video',document);flushHeldTyping();restoreChromeFocus()}},mirrorPaint:present,
+      video:document=>{if(active&&current){videoPainted=true;options.onMode('video',document);flushHeldTyping();restoreChromeFocus()
+        clearTimeout(pageKeysTimer);if(pageKeys.held())pageKeysTimer=setTimeout(()=>{if(current&&transition?.showing)videoTakesKeys()},PREVIEW_TYPING_MS)}},
+      pageKeys:pageKeys.held,mirrorPaint:packet=>{pageKeys.done();present(packet)},
       committed:document=>{if(active&&current)options.onNavigation?.("committed",document)},
       parked:async()=>(await options.client.send<{KernelBrowser?:{result?:{parked_input?:number}}}>({KernelBrowser:{command:{op:'state'}}},{timeoutMs:8000,retryOnTimeout:false}))?.KernelBrowser?.result?.parked_input??0,
       diagnostic:(stage,error)=>{if(active&&current)diagnostic(stage,error,{wire:2})}})
@@ -497,6 +516,9 @@ export function startBrowserPage(options: {
     previewHistoryEpoch=()=>active&&current?(transition?.historyEpoch??0):undefined
     const prepareNavigation=(packet:Mirror2Packet)=>{
       if(!active||!current)return
+      pageKeys.leaving()
+      // A page that gets no copy is known by this packet only: what was typed on the way to it asks whose page it is.
+      if(packet.url)notePageSite(packet.document_id,packet.url)
       const nav=ensureTransition()
       regions?.update([]);mirrorSelection=undefined;nav.begin(packet);options.onNavigation?.("committed",packet.document_id)
     }
@@ -571,6 +593,7 @@ export function startBrowserPage(options: {
         const closing=[transition?.close(),regions?.close(active&&kernelFallback&&!first)]
         transition=undefined;mirrorSelection=undefined
         // an empty retry cannot replace the last painted frame.
+        if(active&&kernelFallback)keepTypeAhead(mirror2)
         if(active&&mirror2&&!first){
           handOverTyping(mirror2)
           const previous=heldMirror
@@ -803,6 +826,7 @@ export function startBrowserPage(options: {
             videoPainted=true
             options.onMode("video")
             flushHeldTyping()
+            videoTakesKeys()
             restoreChromeFocus()
           }
           delay=125
@@ -973,6 +997,6 @@ export function startBrowserPage(options: {
       if(!display&&!transition?.showing){if(active)options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
       sendDisplayInput(value)
     },
-    async close() {active=false;clearTimeout(previewTimer);browserWindow?.removeEventListener(addressTypingEnded,addressEnded);closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
+    async close() {active=false;clearTimeout(previewTimer);clearTimeout(pageKeysTimer);pageKeys.close();browserWindow?.removeEventListener(addressTypingEnded,addressEnded);closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
   }
 }
