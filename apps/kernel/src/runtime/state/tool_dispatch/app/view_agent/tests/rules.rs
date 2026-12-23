@@ -515,6 +515,24 @@ async fn the_cameras_switch_holds_for_an_agent_on_another_machine() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_on_another_machine_cannot_let_agents_read_the_location() {
+    let app = fixture().await;
+    let let_agents = || {
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Location(
+                crate::local::LocationCommand::SetAgents { allowed: true },
+            ),
+        })
+    };
+    for grant in FORWARDED_FOR_AGENTS {
+        let said = app.forwarded(grant, let_agents()).await;
+        assert_eq!(said.unwrap_err(), "location_denied", "{grant}");
+    }
+    let theirs = app.forwarded("owner:alice", let_agents()).await;
+    assert_ne!(theirs.err().as_deref(), Some("location_denied"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_switch_sends_an_agent_on_another_machine_its_new_list() {
     let app = fixture().await;
     let agents = &app.rig.runtime.owned.agent_store;
