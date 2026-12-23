@@ -2375,6 +2375,8 @@ use super::restart_recovery_runtime::is_internal_recovery_prompt_attachment;
 #[cfg(test)]
 pub(in crate::runtime::state) mod tests {
     mod brief_dispatch_review;
+    #[cfg(unix)]
+    mod ended_turn_steer;
     mod inbox_recovery;
     mod native_cancellation;
     mod native_origin_handoff_review;

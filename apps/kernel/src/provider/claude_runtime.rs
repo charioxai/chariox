@@ -200,6 +200,7 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
             active_turn_id: None,
             active_prompt_message: None,
             own_turn: false,
+            steers_own_turn: false,
             background_notification_pending: false,
             turn_watchdog: Default::default(),
             cancelled_turn_pending_settlement: false,
@@ -280,6 +281,16 @@ pub(crate) fn submit_claude_prompt(
     envelope: &PromptEnvelope,
 ) -> Result<(), DaemonError> {
     state.run_context = run.clone();
+    // Row 1788: a steer can wait for the runtime while its turn ends. Claude would answer it in a
+    // turn Chariox does not know, whose tools have no turn to act for.
+    if envelope.steering && state.active_turn_id.is_none() {
+        return Err(DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "claude_steer",
+            message: "active Claude turn settled before steering delivery".to_string(),
+        }
+        .steer_not_submitted(true));
+    }
     if let Some(adopted) = state.adopted_turn.take() {
         // The process already runs this prompt's turn: a hot reload handed it
         // over. Continue reading it instead of sending the prompt again.
@@ -328,6 +339,9 @@ pub(crate) fn submit_claude_prompt(
     state.cancelled_turn_pending_settlement = false;
     state.last_context_tokens = None;
     state.active_turn_id = Some(turn_id);
+    state.steers_own_turn = envelope.steering
+        && state.own_turn
+        && (state.steers_own_turn || state.active_prompt_message.is_none());
     state.active_prompt_message = Some(message);
     state.turn_watchdog.begin(Instant::now());
     // Steering and notification turns keep the stream that can still deliver tool results.
@@ -757,6 +771,7 @@ fn clear_active_claude_turn(state: &mut ClaudeRuntimeState) {
     state.active_turn_id = None;
     state.active_prompt_message = None;
     state.own_turn = false;
+    state.steers_own_turn = false;
     state.background_notification_pending = false;
     state.turn_watchdog.settle();
 }
@@ -987,6 +1002,7 @@ fn restart_claude_runtime(
     state.active_turn_id = None;
     state.active_prompt_message = None;
     state.own_turn = false;
+    state.steers_own_turn = false;
     state.background_notification_pending = false;
     state.turn_watchdog.settle();
     state.emitted_text_by_block.clear();
@@ -1205,6 +1221,7 @@ mod tests {
                 active_turn_id: Some("turn-1".to_string()),
                 active_prompt_message: None,
                 own_turn: false,
+                steers_own_turn: false,
                 background_notification_pending: false,
                 turn_watchdog: Default::default(),
                 cancelled_turn_pending_settlement: false,

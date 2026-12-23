@@ -589,10 +589,14 @@ fn apply_result_message(
         // The notification result ends its turn even when a prompt is already queued in Claude.
         // Keep that prompt active: only the result naming its uuid can complete it.
         if state.own_turn {
-            batch.provider_own_turn = match batch.provider_own_turn {
-                ProviderOwnTurnSignal::Running => ProviderOwnTurnSignal::StartedAndEnded,
-                _ => ProviderOwnTurnSignal::Ended,
-            };
+            // A steer this turn never read is answered in Claude's next turn: both are one turn
+            // of the agent, which ends with the result that names the steer.
+            if !state.steers_own_turn {
+                batch.provider_own_turn = match batch.provider_own_turn {
+                    ProviderOwnTurnSignal::Running => ProviderOwnTurnSignal::StartedAndEnded,
+                    _ => ProviderOwnTurnSignal::Ended,
+                };
+            }
             state.own_turn = false;
             state.tool_transcript.clear();
         }
@@ -1364,6 +1368,109 @@ mod accounting_tests {
         assert!(failure.contains("hit your weekly limit"), "{failure}");
         let outcome = crate::provider::TurnOutcome::classify("claude", failure);
         assert_eq!(outcome.kind, crate::provider::TurnOutcomeKind::UsageLimit);
+    }
+
+    fn steer(text: &str) -> crate::prompt_assembly::PromptEnvelope {
+        crate::prompt_assembly::PromptEnvelope::new(
+            text,
+            "",
+            Vec::new(),
+            crate::prompt_assembly::PromptManifest::default(),
+        )
+        .with_steering(true)
+    }
+
+    fn result_naming(uuids: &[&str]) -> Value {
+        json!({"type": "result", "subtype": "success", "result": "done",
+            "user_message_uuids": uuids})
+    }
+
+    /// Row 1788: a notice that reaches Claude just after its turn ended is refused, so it comes
+    /// back as a prompt of its own, whose turn Chariox knows and whose tools can send.
+    #[test]
+    fn row1788_a_steer_after_the_turns_result_is_refused() {
+        let run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            "run-late-steer",
+            "session-1".into(),
+            None,
+            "claude".into(),
+        );
+        let (mut state, mut batch) = super::super::tests::parser_state();
+        let prompt = submit_accounting_fixture_prompt(&run, &mut state, "the turn");
+        super::super::submit_claude_prompt(&run, &mut state, &steer("in time")).unwrap();
+        let in_time = state.active_prompt_message.as_ref().unwrap()["uuid"].clone();
+        apply_claude_message(
+            "run-late-steer",
+            &mut state,
+            result_naming(&[&prompt, in_time.as_str().unwrap()]),
+            &mut batch,
+        );
+        assert!(batch.prompt_completed);
+
+        let error = super::super::submit_claude_prompt(&run, &mut state, &steer("too late"))
+            .expect_err("the turn it was meant for is over");
+        assert!(
+            matches!(
+                error,
+                crate::error::DaemonError::ProviderPromptSteerRejected { .. }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(state.active_turn_id, None);
+        // The next prompt starts a turn as ever.
+        submit_accounting_fixture_prompt(&run, &mut state, "the notice's own turn");
+        assert!(state.active_turn_id.is_some());
+    }
+
+    /// Row 1788: Claude answers a steer its own turn never read in its next turn. The agent's
+    /// turn goes on until that answer, and ends once.
+    #[test]
+    fn row1788_a_steer_claudes_own_turn_did_not_read_keeps_the_turn_running() {
+        let run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            "run-own-steer",
+            "session-1".into(),
+            None,
+            "claude".into(),
+        );
+        let (mut state, _) = super::super::tests::parser_state();
+        state.active_turn_id = None;
+        // The fixture run's selection, as the process runs it.
+        submit_accounting_fixture_prompt(&run, &mut state, "before");
+        super::super::clear_active_claude_turn(&mut state);
+        let init = json!({"type": "system", "subtype": "init"});
+        let own_result = json!({"type": "result", "subtype": "success", "result": "reported"});
+
+        let mut batch = ProviderPromptSignalBatch::default();
+        apply_claude_message("run-own-steer", &mut state, init.clone(), &mut batch);
+        assert_eq!(batch.provider_own_turn, ProviderOwnTurnSignal::Running);
+        super::super::submit_claude_prompt(&run, &mut state, &steer("first")).unwrap();
+        super::super::submit_claude_prompt(&run, &mut state, &steer("second")).unwrap();
+        let second = state.active_prompt_message.as_ref().unwrap()["uuid"].clone();
+
+        let mut batch = ProviderPromptSignalBatch::default();
+        apply_claude_message("run-own-steer", &mut state, own_result.clone(), &mut batch);
+        assert_eq!(batch.provider_own_turn, ProviderOwnTurnSignal::None);
+        assert!(!batch.prompt_completed);
+        assert!(state.active_turn_id.is_some());
+        apply_claude_message(
+            "run-own-steer",
+            &mut state,
+            result_naming(&[second.as_str().unwrap()]),
+            &mut batch,
+        );
+        assert!(batch.prompt_completed);
+        super::super::clear_active_claude_turn(&mut state);
+
+        // With nothing steered, the own turn ends with its result.
+        let mut batch = ProviderPromptSignalBatch::default();
+        apply_claude_message("run-own-steer", &mut state, init, &mut batch);
+        submit_accounting_fixture_prompt(&run, &mut state, "a prompt behind it");
+        apply_claude_message("run-own-steer", &mut state, own_result, &mut batch);
+        assert_eq!(
+            batch.provider_own_turn,
+            ProviderOwnTurnSignal::StartedAndEnded
+        );
+        assert!(!batch.prompt_completed);
     }
 
     #[test]

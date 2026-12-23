@@ -72,6 +72,8 @@ pub struct ClaudeRuntimeState {
     pub(super) active_prompt_message: Option<Value>,
     /// The active turn is one Claude started on its own: no prompt was written for it.
     pub(super) own_turn: bool,
+    /// The active message is a steer into Claude's own turn, with no prompt of its own behind it.
+    pub(super) steers_own_turn: bool,
     /// A completed background task can open its notification turn after a prompt was written.
     pub(super) background_notification_pending: bool,
     pub(super) turn_watchdog: ClaudeTurnWatchdog,
