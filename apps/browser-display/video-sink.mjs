@@ -74,9 +74,10 @@ export class VideoSink {
    Object.assign(video.style,box);
    // The front canvas is on the screen exactly while the sink canvas is still hidden. A hidden element measures 0x0 and
    // "not displayed", so take the place the page has already given it.
+   // The page copy's frame has layer 1 and makes no layer group of its own: without a number the canvas lies under it, unseen.
    if(front){
     const own=this.canvas.style;
-    Object.assign(front.style,this.canvas.hidden?{left:own.left||'0px',top:own.top||'0px',width:own.width||'100%',height:own.height||'100%',objectFit:box.objectFit,visibility:'',display:'',zIndex:box.zIndex}:box);
+    Object.assign(front.style,this.canvas.hidden?{left:own.left||'0px',top:own.top||'0px',width:own.width||'100%',height:own.height||'100%',objectFit:box.objectFit,visibility:'',display:'',zIndex:box.zIndex||'1'}:box);
    }
   };
   sync();

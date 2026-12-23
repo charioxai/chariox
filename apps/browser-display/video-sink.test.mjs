@@ -484,8 +484,9 @@ test('row 1448 the front canvas lies over the page copy only after a press and l
   assert.equal(front.hidden,true);assert.equal(front.style.pointerEvents,'none');
   sink.armFront();sink.armFront();assert.equal(front.hidden,false);assert.deepEqual(shown,[true]);
   assert.deepEqual([front.style.left,front.style.top,front.style.width,front.style.height,front.style.display],['3px','4px','8px','9px',''],'it can be seen while the video canvas is hidden');
+  assert.equal(front.style.zIndex,'1','above the page copy, whose frame has layer 1');
   t.mock.timers.tick(1200);assert.equal(front.hidden,true,'a press that changes nothing');assert.deepEqual(shown,[true,false]);
-  sink.armFront();canvas.hidden=false;observe();assert.equal(front.hidden,false,'the video canvas is not on the screen yet');
+  sink.armFront();canvas.hidden=false;observe();assert.equal(front.hidden,false,'the video canvas is not on the screen yet');assert.equal(front.style.zIndex,'','with the video canvas again');
   rafs.shift()();rafs.shift()();assert.equal(front.hidden,true);assert.deepEqual(shown,[true,false,true,false]);
   sink.armFront();assert.equal(front.hidden,true,'video is showing already');
   sink.close();assert.equal(front.removed,true);
