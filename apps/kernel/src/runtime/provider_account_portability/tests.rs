@@ -459,3 +459,37 @@ fn preflight_of_all_names_the_login_that_cannot_travel_and_the_one_step() {
     );
     assert!(refusal.contains(&bare.profile_id));
 }
+
+#[test]
+fn claude_sign_in_leads_to_the_setup_token_only_on_a_rented_machine() {
+    crate::test_support::isolated_env_test!();
+    let app = std::sync::Arc::new(tokio::sync::Mutex::new(
+        crate::app::DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap(),
+    ));
+    let mut runtime =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(app, 1).runtime_state();
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let registry = runtime.provider_account_profile_registry().clone();
+    registry.create_managed(owner, "claude", "Work").unwrap();
+    registry.create_managed(owner, "codex", "Work").unwrap();
+    let preferred = |runtime: &crate::runtime::state::KernelRuntimeState| {
+        let mut profiles = registry.list(owner, None).unwrap();
+        mark_preferred_login_method(runtime.runs_on_rented_machine(), &mut profiles);
+        let of = |provider: &str| {
+            profiles
+                .iter()
+                .find(|profile| profile.provider == provider && profile.label == "Work")
+                .unwrap()
+                .preferred_login_method
+                .clone()
+        };
+        (of("claude"), of("codex"))
+    };
+    assert_eq!(preferred(&runtime), (None, None), "the own computer");
+    runtime.set_rented_machine_for_test();
+    assert_eq!(
+        preferred(&runtime),
+        (Some("setup_token".into()), None),
+        "a rented machine"
+    );
+}

@@ -910,6 +910,10 @@ pub struct ProviderAccountProfile {
         skip_serializing_if = "ProviderAccountContextTransfer::is_available"
     )]
     pub context_transfer: ProviderAccountContextTransfer,
+    /// The enrollment method a client offers first for this account. Filled by the kernel when it
+    /// answers a read; never stored. Absent when the client's own order holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_login_method: Option<String>,
 }
 
 /// Whether a managed machine's context transfer can carry this login. Provider-native
@@ -4908,6 +4912,7 @@ fn new_public_profile(
         usage: ProviderAccountUsageSnapshot::unavailable(profile_id, provider),
         materializations: Vec::new(),
         context_transfer: ProviderAccountContextTransfer::Available,
+        preferred_login_method: None,
     }
 }
 

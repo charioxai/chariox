@@ -46,6 +46,8 @@ export type ProviderAccountProfile = ProviderAccountIdentity & {
   readonly last_validated_at_ms?: number | null
   /** Absent means a managed machine's context transfer can carry this login, a Vault login included. */
   readonly context_transfer?: "available" | "unavailable"
+  /** The sign-in method the machine wants offered first (a rented machine: Claude's setup token). */
+  readonly preferred_login_method?: string
   readonly usage?: {
     readonly availability: "available" | "partial" | "unavailable" | "stale" | "error"
     readonly meters?: readonly {

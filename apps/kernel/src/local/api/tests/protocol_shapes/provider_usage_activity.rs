@@ -226,6 +226,7 @@ fn local_daemon_protocol_provider_account_profile_shape_is_versioned() {
                 },
             ],
             context_transfer: crate::account_profile::ProviderAccountContextTransfer::Available,
+            preferred_login_method: Some("setup_token".to_string()),
         },
     };
 

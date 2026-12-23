@@ -26,6 +26,7 @@ export function providerAccountGroups(kernelId: KernelId, profiles: readonly Pro
       identitySummary: profile.identity_summary ?? null,
       plan: providerAccountPlan(profile),
       managementUrl: openCodeManagementUrl(profile),
+      preferredLoginMethod: profile.preferred_login_method ?? null,
     })
     groups.set(profile.provider, accounts)
   }

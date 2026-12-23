@@ -836,6 +836,7 @@ fn provider_account_profile() -> crate::account_profile::ProviderAccountProfile 
         ),
         materializations: Vec::new(),
         context_transfer: crate::account_profile::ProviderAccountContextTransfer::Available,
+        preferred_login_method: None,
     }
 }
 

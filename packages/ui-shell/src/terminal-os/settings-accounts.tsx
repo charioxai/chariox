@@ -74,7 +74,7 @@ type Dialog =
   | { readonly kind: "add"; readonly provider: string }
   | { readonly kind: "remove"; readonly account: ProviderAccountIdentity }
   /** `begin` starts a sign-in; `initialLogin` carries one that Add account already started so Retry starts a fresh one. */
-  | { readonly kind: "login"; readonly account: ProviderAccountIdentity; readonly method: string | null; readonly askMethod: boolean; readonly initialLogin?: ProviderLoginStart; readonly begin: (method: string | null) => Promise<ProviderLoginStart> }
+  | { readonly kind: "login"; readonly account: ProviderAccountIdentity; readonly method: string | null; readonly preferredMethod?: string | null; readonly askMethod: boolean; readonly initialLogin?: ProviderLoginStart; readonly begin: (method: string | null) => Promise<ProviderLoginStart> }
 
 /** A kernel older than the sign-in method choice, or one that reports no protocol, is not sent one. */
 const kernelProtocol = (kernel: OutlineKernel) => kernel.connectivity.state === "connected" ? kernel.connectivity.protocol : null
@@ -179,7 +179,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
     setMenu(null)
     if (choice === "default") void model.choose(account.identity).catch(error => reportUiError("accounts.default", error))
     else if (choice === "remove") setDialog({ kind: "remove", account: account.identity })
-    else setDialog({ kind: "login", account: account.identity, method: null, askMethod: providerLoginMethodOptions(account.identity.provider).length > 1, begin: method => model.signIn(account.identity, methodFor(kernel, method)) })
+    else setDialog({ kind: "login", account: account.identity, method: null, preferredMethod: account.preferredLoginMethod, askMethod: providerLoginMethodOptions(account.identity.provider, account.preferredLoginMethod).length > 1, begin: method => model.signIn(account.identity, methodFor(kernel, method)) })
   }
   const offers = <>
       <h3 className="settings-window-section">Copy login from another machine</h3>
@@ -252,7 +252,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
         })
       }} /> : null}
       {dialog?.kind === "remove" ? <RemoveDialog model={model} account={dialog.account} onClose={() => setDialog(null)} notify={notify} /> : null}
-      {dialog?.kind === "login" ? <LoginDialog model={model} account={dialog.account} method={dialog.method} askMethod={dialog.askMethod} initialLogin={dialog.initialLogin} vaultEntries={vaultEntries} begin={dialog.begin} onClose={() => setDialog(null)} notify={notify} /> : null}
+      {dialog?.kind === "login" ? <LoginDialog model={model} account={dialog.account} method={dialog.method} preferredMethod={dialog.preferredMethod ?? null} askMethod={dialog.askMethod} initialLogin={dialog.initialLogin} vaultEntries={vaultEntries} begin={dialog.begin} onClose={() => setDialog(null)} notify={notify} /> : null}
     </>
   )
 })
@@ -377,8 +377,8 @@ const RemoveDialog = memo(function RemoveDialog({ model, account, onClose, notif
   )
 })
 
-const LoginDialog = memo(function LoginDialog({ model, account, method: initial, askMethod, initialLogin, vaultEntries, begin, onClose, notify }: { readonly model: ProviderAccountsModel; readonly account: ProviderAccountIdentity; readonly method: string | null; readonly askMethod: boolean; readonly initialLogin?: ProviderLoginStart | undefined; readonly vaultEntries: readonly VaultEntry[]; readonly begin: (method: string | null) => Promise<ProviderLoginStart>; readonly onClose: () => void; readonly notify: (message: string) => void }) {
-  const methods = providerLoginMethodOptions(account.provider)
+const LoginDialog = memo(function LoginDialog({ model, account, method: initial, preferredMethod, askMethod, initialLogin, vaultEntries, begin, onClose, notify }: { readonly model: ProviderAccountsModel; readonly account: ProviderAccountIdentity; readonly method: string | null; readonly preferredMethod: string | null; readonly askMethod: boolean; readonly initialLogin?: ProviderLoginStart | undefined; readonly vaultEntries: readonly VaultEntry[]; readonly begin: (method: string | null) => Promise<ProviderLoginStart>; readonly onClose: () => void; readonly notify: (message: string) => void }) {
+  const methods = providerLoginMethodOptions(account.provider, preferredMethod)
   const [method, setMethod] = useState(initial ?? methods[0]!.value)
   const [started, setStarted] = useState(!askMethod)
   const [attempt, setAttempt] = useState(0)

@@ -12,6 +12,7 @@ use crate::local::{
     ProviderAccountTransferProfile, ProviderAccountTransferSelection,
 };
 use crate::managed_context::package::ManagedContextKernelSelection;
+use crate::runtime::claude_setup_token_login::CLAUDE_SETUP_TOKEN_METHOD;
 use crate::runtime::command::KernelCommand;
 
 pub(crate) async fn execute_preflight(
@@ -220,6 +221,21 @@ pub(crate) fn omitted_claude_accounts(
 /// Only a Chariox Vault can be sealed for a new machine's own Vault (local 973).
 fn vault_can_be_sealed(vault: &crate::config::UserCredentialVaultConfig) -> bool {
     vault.backend == crate::config::CredentialVaultBackend::CharioxEncrypted
+}
+
+/// On a rented machine a Claude sign-in leads to the setup token; on the owner's own computer the
+/// client's usual order holds.
+pub(crate) fn mark_preferred_login_method(
+    on_rented_machine: bool,
+    profiles: &mut [ProviderAccountProfile],
+) {
+    for profile in profiles {
+        if on_rented_machine
+            && crate::provider::canonical_provider_family(&profile.provider) == Some("claude")
+        {
+            profile.preferred_login_method = Some(CLAUDE_SETUP_TOKEN_METHOD.into());
+        }
+    }
 }
 
 /// Tells readers which logins a managed machine's context transfer cannot

@@ -50,8 +50,9 @@ test("enrollment never sends a created profile id to a replacement machine", asy
   assert.equal(sends, 1)
 })
 
-test("Claude defaults to setup_token and keeps terminal sign-in available", () => {
-  assert.deepEqual(providerLoginMethodOptions("claude").map((option) => option.value), ["setup_token", "terminal"])
+test("Claude has one sign-in: the account's own login runs all of its agents", () => {
+  assert.deepEqual(providerLoginMethodOptions("claude").map((option) => option.value), ["terminal"])
+  assert.deepEqual(providerLoginMethodOptions("claude", "setup_token").map((option) => option.value), ["setup_token", "terminal"])
   assert.deepEqual(providerLoginMethodOptions("codex").map((option) => option.value), ["device_code"])
   assert.equal(providerLoginMethodOptions("opencode")[0]?.value, "opencode_go_api_key")
   assert.deepEqual(providerLoginMethodOptions("acme"), [{ value: "terminal", label: "Provider sign-in" }])
