@@ -41,7 +41,22 @@ export const isFocusChange = (action: unknown): action is FocusAction => {
 }
 export const isHeldAction = (action: unknown): action is HeldAction => isTyping(action) || isFocusChange(action)
 
-export type TypingSend<T=unknown> = (()=>Promise<T>) & {written?():boolean}
+export type TypingSend<T=unknown> = (()=>Promise<T>) & {
+  written?():boolean
+  /** The same request with the same identity through another view's client. */
+  through?(client: TypingClient): TypingSend
+}
+export type TypingClient = { send(request: unknown, options: { commandIdentity: { commandId: string }; timeoutMs: number; retryOnTimeout: false; onWritten?: () => void }): Promise<unknown> }
+
+/** One input request that keeps its identity, so the kernel can match a second try with the first one. */
+export function typingRequest(client: TypingClient, request: unknown, options: Parameters<TypingClient['send']>[1], sent = false): TypingSend {
+  let written = sent
+  return Object.assign(() => client.send(request, { ...options, onWritten: () => { written = true; options.onWritten?.() } }), {
+    written: () => written,
+    // The first view's `onWritten` belongs to a mirror that is gone.
+    through: (next: TypingClient) => typingRequest(next, request, { ...options, onWritten: undefined }, written),
+  })
+}
 
 /** How long input waits for its node to appear in the replacement mirror before it is dropped. */
 const PLACE_MS = 3000
@@ -74,6 +89,8 @@ export class MirrorTypingHold {
     page(): string | undefined
     /** Bind an unattempted action once. Every uncertain retry uses this exact request and identity. */
     prepare(action: HeldAction): TypingSend
+    /** This view's client: a request another view already tried goes on through it. */
+    client?(): TypingClient
     /** Where an action's nodes sit in the mirror that is live now, taken before it is sent (ids die with that mirror). */
     pin?(action: HeldAction): Pin | undefined
     /** Finds a pinned node in the mirror that is live now. */
@@ -192,7 +209,9 @@ export class MirrorTypingHold {
   }
   adopt(waiting: HeldInput[]): void {
     if (this.closed || !waiting.length) return
-    this.held.unshift(...waiting.map(input => ({ ...input, ticket: ++this.ticket, unplacedAt: undefined })))
+    // The view that ended refuses everything sent through its own client, so a request it tried would block what waits behind it.
+    const client = this.options.client?.()
+    this.held.unshift(...waiting.map(input => ({ ...input, retry: client && input.retry?.through?.(client) || input.retry, ticket: ++this.ticket, unplacedAt: undefined })))
     this.report()
     this.arm()
   }

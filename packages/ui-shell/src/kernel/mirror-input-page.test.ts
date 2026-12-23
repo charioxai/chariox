@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { notePageSite, staysOnSite, handOverWaiting, type ShownPage } from './mirror-input-page.js'
-import { MirrorTypingHold, type HeldAction, type Pin } from './mirror-typing-hold.js'
+import { MirrorTypingHold, typingRequest, type HeldAction, type Pin, type TypingClient } from './mirror-typing-hold.js'
 
 const pages = { form: 'https://a.example/form', next: 'https://a.example/next', other: 'https://b.example/form', port: 'https://a.example:8443/form', blank: 'about:blank' }
 for (const [id, url] of Object.entries(pages)) notePageSite(id, url)
@@ -71,4 +71,18 @@ test('row 1692: input no view of the tab takes is dropped after a minute, and a 
   t.mock.timers.tick(59_000); assert.equal(alone.waiting?.length, 1); t.mock.timers.tick(1_000); assert.equal(alone.waiting, undefined)
   let taken = 0; const next: ShownPage = { adopting() { taken = next.waiting!.length; next.waiting = undefined } }
   handOverWaiting(next, input); assert.equal(taken, 1)
+})
+
+test('row 1692: a key whose answer is unknown goes on through the new view with its own request, and what waits behind it follows', async () => {
+  const sent: string[] = [], shown: ShownPage = {}
+  const view = (client: TypingClient) => new MirrorTypingHold({ now: () => performance.now(), maxAgeMs: 60_000, max: 9, retryMs: 5, ready: () => true, page: () => 'form', client: () => client,
+    prepare: action => typingRequest(client, action, { commandIdentity: { commandId: `new ${(action as { text: string }).text}` }, timeoutMs: 1, retryOnTimeout: false }) })
+  let ended = false
+  const first: TypingClient = { async send(_request, options) { if (ended) throw Error('Reconnecting or retired tab; try again.'); options.onWritten?.(); throw Error('Kernel client closed') } }
+  const old = view(first), a = { kind: 'text', text: 'a' } as const
+  await old.send(a, typingRequest(first, a, { commandIdentity: { commandId: 'first a' }, timeoutMs: 1, retryOnTimeout: false }), undefined, 'form')
+  await old.send({ kind: 'text', text: 'b' }, async () => undefined, undefined, 'form')
+  ended = true; handOverWaiting(shown, old.release()); old.close()
+  const next = view({ async send(request, options) { sent.push(`${options.commandIdentity.commandId}: ${(request as { text: string }).text}`) } })
+  try { next.adopt(shown.waiting!); await new Promise(resolve => setTimeout(resolve, 60)); assert.deepEqual(sent, ['first a: a', 'new b: b']); assert.equal(next.waiting, 0) } finally { next.close() }
 })

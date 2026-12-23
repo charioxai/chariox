@@ -18,7 +18,7 @@ import { mirrorRequiresVideo, supportsBrowserLiveResize, supportsBrowserMirror, 
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
 import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure, isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
-import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type TypingAction } from "../kernel/mirror-typing-hold.js"
+import { MirrorTypingHold, typingRequest, isHeldAction, isTypingLinkFailure, type TypingAction } from "../kernel/mirror-typing-hold.js"
 import { captureRecoveryTyping, type RecoveryCapture } from "./recovery-typing.js"
 import { handOverWaiting, staysOnSite, type AddressedTyping, type ShownPage } from "../kernel/mirror-input-page.js"
 import { LinkProbe } from "@chariox/kernel-transport/link-probe"
@@ -176,10 +176,6 @@ export function startBrowserPage(options: {
   let movingMirrors=0
   // The live mirror's subscription, document and last packet: where typing that waited is sent again.
   let epoch:{tab_id:string;generation:number;document_id:string;subscription_id:string;sequence:number}|undefined
-  const typingRequest=(request:unknown,sendOptions:NonNullable<Parameters<UserAppKernelClient['send']>[1]>)=>{
-    let written=false
-    return Object.assign(()=>options.client.send(request,{...sendOptions,onWritten:()=>{written=true;sendOptions.onWritten?.()}}),{written:()=>written})
-  }
   // a timeout may follow application. Reconcile the original
   // command receipt before rebinding any action to the replacement mirror.
   let typingPaused=false
@@ -195,8 +191,9 @@ export function startBrowserPage(options: {
     prepare:(action:TypingAction)=>{
       const request={KernelBrowser:{command:{op:'mirror_input',...epoch!,action}}}
       const commandIdentity={commandId:crypto.randomUUID()}
-      return typingRequest(request,{commandIdentity,timeoutMs:2000,retryOnTimeout:false})
+      return typingRequest(options.client,request,{commandIdentity,timeoutMs:2000,retryOnTimeout:false})
     },
+    client:()=>options.client,
     pin:action=>mirror2?.renderer.pin?.(action),resolve:locator=>mirror2?.renderer.resolve?.(locator)??null,
     frame:()=>mirror2?.renderer.painted!==false?mirror2?.renderer.frame:undefined,
     refused:error=>{diagnostic('typing_refused',error,{detail:error.code??'unknown'});options.onError(browserInputRefused(browserFailureReason(error)))},
@@ -512,8 +509,8 @@ export function startBrowserPage(options: {
         const lifecycle=command?.op==="mirror_next"||command?.op==="mirror_close"||command?.op==="display_subscribe"||command?.op==="display_resume"||command?.op==="unsubscribe"
         // Observation credits and initial mirror_subscribe (inline_initial_packet carries the full DOM snapshot + CSS + tiles)
         // allow 19s of queued/busy renderer work under the controller's 20s bound, plus slow/jittery transport time.
-        const sendOptions={commandIdentity,timeoutMs:command?.op==='mirror_next'||command?.op==='mirror_subscribe'?30000:8000,retryOnTimeout:false,...(lifecycle?{expectedFailure:isRetiredBrowserLifecycleFailure}:{}),...(write?.onWritten?{onWritten:write.onWritten}:{})}
-        const send=input?.op==='mirror_input'?typingRequest(r,sendOptions):()=>options.client.send(r,sendOptions)
+        const sendOptions={commandIdentity,timeoutMs:command?.op==='mirror_next'||command?.op==='mirror_subscribe'?30000:8000,retryOnTimeout:false as const,...(lifecycle?{expectedFailure:isRetiredBrowserLifecycleFailure}:{}),...(write?.onWritten?{onWritten:write.onWritten}:{})}
+        const send=input?.op==='mirror_input'?typingRequest(options.client,r,sendOptions):()=>options.client.send(r,sendOptions)
         return input?.op==='mirror_input'?typing.send(input.action,send,{KernelBrowser:{result:{}}},(command as {document_id?:string}).document_id,own?.renderer.pin?.(input.action as Mirror2Action)):send()
       }},options.container,{...options.binding,...appliedLayout},{
         ...(options.videoFallback !== false ? {preparing:prepareNavigation} : {}),
