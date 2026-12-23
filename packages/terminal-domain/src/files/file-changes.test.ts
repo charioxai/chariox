@@ -499,3 +499,42 @@ test("Row 1467: repeated file_changes snapshot.data.error backs off instead of t
     assert.equal(links[0]!.sets.length, initialSets + 4, "backoff reset back to initial window after healthy snapshot")
   } finally { stop(); changes.close() }
 })
+
+test("Row 1640: transport_subscription_dropped for kernel resources re-registers the watch set after backoff and ignores other sessions or empty sets", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const links: TestLink[] = []
+  const changes = new FileChanges(() => watchLink("k" as KernelId, links))
+  const settle = async () => { for (let turn = 0; turn < 20; turn++) await Promise.resolve() }
+  const stop = changes.watch("/home/me", () => {})
+  try {
+    await settle()
+    const initialSets = links[0]!.sets.length
+    assert.equal(initialSets, 1)
+
+    // Unrelated session drops must not trigger a file_changes re-registration.
+    links[0]!.emit({ event: "transport_subscription_dropped", session_id: "session-other", message: "storage full" } as KernelEventRecord)
+    links[0]!.emit({ event: "transport_subscription_dropped", session_id: "__ui_surface__", message: "storage full" } as KernelEventRecord)
+    t.mock.timers.tick(5_000)
+    await settle()
+    assert.equal(links[0]!.sets.length, initialSets, "other subscription drops do not re-register file_changes")
+
+    // Kernel resources drop schedules one backed-off re-registration (deduplicated if repeated before firing).
+    links[0]!.emit({ event: "transport_subscription_dropped", session_id: kernelResourcesSentinel, message: "storage full" } as KernelEventRecord)
+    links[0]!.emit({ event: "transport_subscription_dropped", session_id: kernelResourcesSentinel, message: "storage full" } as KernelEventRecord)
+    await settle()
+    assert.equal(links[0]!.sets.length, initialSets, "re-registration waits out backoff instead of retrying synchronously")
+    t.mock.timers.tick(1_300)
+    await settle()
+    assert.equal(links[0]!.sets.length, initialSets + 1, "watch set re-registered once after backoff")
+    assert.deepEqual(links[0]!.sets.at(-1), { paths: ["/home/me"], kernel: undefined })
+
+    // When no paths are watched, a kernel resources drop schedules nothing.
+    stop()
+    await settle()
+    const afterStopSets = links[0]!.sets.length
+    links[0]!.emit({ event: "transport_subscription_dropped", session_id: kernelResourcesSentinel, message: "storage full" } as KernelEventRecord)
+    t.mock.timers.tick(5_000)
+    await settle()
+    assert.equal(links[0]!.sets.length, afterStopSets, "no retry scheduled when watch set is empty")
+  } finally { stop(); changes.close() }
+})

@@ -127,6 +127,13 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
     surface.running.clear()
   }
 
+  const scheduleRetry = (surface: Surface) => {
+    if (closed || surface.registering || surface.refused || surface.stopRetry || surfaces.get(surface.kernelId) !== surface) return
+    const delay = retryDelays[Math.min(surface.failures, retryDelays.length - 1)] ?? 15_000
+    surface.failures += 1
+    surface.stopRetry = schedule(() => { surface.stopRetry = null; register(surface) }, delay)
+  }
+
   const register = (surface: Surface) => {
     if (closed || surface.registering || surface.refused || surfaces.get(surface.kernelId) !== surface) return
     surface.registering = true
@@ -166,9 +173,7 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
         refusedProtocols.set(surface.kernelId, surface.protocol)
         return
       }
-      const delay = retryDelays[Math.min(surface.failures, retryDelays.length - 1)] ?? 15_000
-      surface.failures += 1
-      surface.stopRetry = schedule(() => { surface.stopRetry = null; register(surface) }, delay)
+      scheduleRetry(surface)
     })
   }
 
@@ -200,6 +205,13 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       giveUpRunning(surface)
       surface.surfaceId = null
       register(surface)
+      return
+    }
+    if (record.event === "transport_subscription_dropped" && record.session_id === uiSurfaceSentinel) {
+      // The machine ended the UI surface subscription after reconnect; abort stale calls and reopen after a pause.
+      giveUpRunning(surface)
+      surface.surfaceId = null
+      scheduleRetry(surface)
       return
     }
     if (record.event === "ui_action_cancelled") {

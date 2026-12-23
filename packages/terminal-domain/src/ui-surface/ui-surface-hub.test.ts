@@ -269,3 +269,67 @@ test("Row 1466: permanent refusal persists per (kernelId, protocol) across relea
   release3()
   hub.close()
 })
+
+test("Row 1640: transport_subscription_dropped for UI surface aborts running calls, clears surfaceId, and re-registers after backoff", async () => {
+  const { link, sent, push } = fakeLink()
+  const scheduled: { delay: number; run: () => void; cancelled: boolean }[] = []
+  let aborted = false
+  const hub = createUiSurfaceHub({
+    openLink: () => link,
+    identity,
+    host: {
+      declarations: async () => [],
+      run: async (_call, signal) => new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => { aborted = true; reject(new Error("aborted")) })
+      }),
+    },
+    retryDelaysMs: [250, 500],
+    schedule: (run, delay) => {
+      const entry = { delay, run, cancelled: false }
+      scheduled.push(entry)
+      return () => { entry.cancelled = true }
+    },
+  })
+
+  const release = hub.retain(kernelId)
+  try {
+    await settle(); await settle()
+    assert.equal(ofKind(sent, "RegisterUiSurface").length, 1)
+
+    // Start an in-flight UI action on the registered surface.
+    push({
+      event: "ui_action_requested",
+      surface_id: "uis-1",
+      call_id: "call-1",
+      action: "app.open",
+      input: {},
+      agent: { id: "a1", name: "Agent", colour: "slate" },
+    })
+    await settle()
+    assert.equal(aborted, false)
+
+    // Drop of an unrelated subscription does nothing.
+    push({ event: "transport_subscription_dropped", session_id: "__kernel_resources__", message: "storage full" })
+    await settle()
+    assert.equal(aborted, false)
+    assert.equal(scheduled.length, 0)
+
+    // Drop of __ui_surface__ aborts running calls, ignores stale surface actions, and schedules one retry.
+    push({ event: "transport_subscription_dropped", session_id: "__ui_surface__", message: "storage full" })
+    push({ event: "transport_subscription_dropped", session_id: "__ui_surface__", message: "storage full" })
+    await settle()
+    assert.equal(aborted, true, "in-flight action on dropped surface is aborted")
+    assert.equal(scheduled.length, 1, "one retry is scheduled after drop")
+    assert.equal(scheduled[0]!.delay, 250)
+    assert.equal(ofKind(sent, "RegisterUiSurface").length, 1, "does not re-register synchronously before backoff")
+
+    // Firing the retry re-registers the UI surface.
+    scheduled[0]!.run()
+    await settle(); await settle()
+    assert.equal(ofKind(sent, "RegisterUiSurface").length, 2, "re-registers UI surface after backoff")
+  } finally {
+    release()
+    await settle()
+    hub.close()
+  }
+})
