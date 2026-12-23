@@ -43,6 +43,8 @@ export function launchEnvironment(environment, uid = process.getuid?.()) {
 // must remain private even when the browser and kernel use the same Unix uid.
 const script = [
   'set -e; launcher=$1; layer=$2; temporary=$3; uid=$4; gid=$5; storage=$6; shift 6',
+  // The folders made here stand for the machine's own; the browser user must pass them whatever umask the kernel has.
+  'mask=$(umask); umask 022',
   'pivot=/usr/sbin/pivot_root; [ -x "$pivot" ] || pivot=/usr/bin/pivot_root; new=$temporary/.root; mkdir "$new"; /usr/bin/mount -t tmpfs tmpfs "$new"; /usr/bin/mount --make-unbindable "$new"',
   'copy() { for e in "$1"/* "$1"/.[!.]*; do',
   '  if [ -L "$e" ]; then ln -s "$(readlink "$e")" "$2${e#"$1"}"; continue; fi',
@@ -50,7 +52,7 @@ const script = [
   '  mkdir "$2${e#"$1"}"',
   '  case $storage in "$e"/*) copy "$e" "$2${e#"$1"}";; *) /usr/bin/mount --rbind "$e" "$2${e#"$1"}";; esac',
   'done; }',
-  'copy "" "$new"; mkdir "$new/.old"; "$pivot" "$new" "$new/.old"; cd /; /usr/bin/umount -l /.old; rmdir /.old; rmdir "$temporary/.root" || :',
+  'copy "" "$new"; mkdir "$new/.old"; "$pivot" "$new" "$new/.old"; cd /; /usr/bin/umount -l /.old; rmdir /.old; rmdir "$temporary/.root" || :; umask "$mask"',
   '/usr/bin/mount -t overlay overlay -o "lowerdir=$layer:/etc" /etc; /usr/bin/mount --bind "$temporary" /tmp; export TMPDIR=/tmp; exec "$launcher" --user --map-user="$uid" --map-group="$gid" -- "$@"',
 ].join("\n");
 function requireStorageRoot(storage) {

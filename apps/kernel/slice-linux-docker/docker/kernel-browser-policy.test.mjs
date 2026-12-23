@@ -127,6 +127,21 @@ test("MP-11 the kernel browser namespace never inherits App storage mounts", { s
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+// Row 1558: the folders above the App storage are made anew in the browser's view of the machine.
+test("MP-11 the browser can pass the folders of its namespace when the kernel runs under umask 0077", { skip: !policyNamespaceAvailable() && "private namespaces unavailable" }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "chariox-umask-"));
+  try {
+    const temporary = path.join(root, "private"), layer = path.join(root, "layer");
+    for (const dir of [temporary, layer]) await mkdir(dir);
+    await writeFile(path.join(temporary, "probe.sh"), "#!/bin/sh\nstat -c '%n %a' /var /var/lib; umask\n");
+    await chmod(path.join(temporary, "probe.sh"), 0o755);
+    const launch = policyLaunch(layer, temporary, "/tmp/probe.sh", [], 1000, 1000, namespaceLauncher(), "/var/lib/chariox-absent-app-storage/state");
+    const run = spawnSync("/bin/sh", ["-c", 'umask 077; exec "$@"', "sh", launch.command, ...launch.args], { encoding: "utf8", timeout: 30000, cwd: root });
+    assert.equal(run.status, 0, `${run.error ?? ""} ${run.signal ?? ""} ${run.stderr}`);
+    assert.deepEqual(run.stdout.trim().split("\n"), ["/var 755", "/var/lib 755", "0077"], "open folders, and the browser keeps the kernel's own umask");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 // Automated drills use DuckDuckGo as the home page (coordinator 2026-10-14, Google is
 // manual-only); the product default stays the policy's until Miguel decides.
 test("MP-11 an https home page override sets the native new tab and home page", async () => {
