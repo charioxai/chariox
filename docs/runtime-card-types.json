@@ -272,7 +272,11 @@
       "tcp_connect_ports": "Connects to any server (ports {ports})",
       "tcp_dns_any": "Looks up DNS records for any server",
       "tcp_dns_srv": "Looks up DNS SRV records ({prefixes})",
-      "device_camera": "Use this machine's camera"
+      "device_camera": "Use this machine's camera",
+      "runs_on_schedule": "Runs by itself on a schedule",
+      "receives_events": "Receives events from {service}",
+      "workspace_push": "Commits and pushes code with your GitHub account",
+      "runs_agents": "Runs its own agents ({providers})"
     }
   },
   {

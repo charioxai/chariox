@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // An App install, update or reinstall waiting for its owner: the kernel's signed review as readable lines, and the outcome after the owner approves.
 
+import { appAccessLines } from "@chariox/kernel-client/app-access-lines"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { record, text, type AppInstallOperation, type AppInstallPrompt } from "./app-install-wire.js"
 
@@ -185,6 +186,7 @@ export function appInstallSummary(install: AppInstallPrompt): AppInstallSummary 
         }
       }
     }
+    access.push(...appAccessLines(capabilities))
   }
   if (install.operation === "update") {
     const accounts = appInstallAccounts(install)

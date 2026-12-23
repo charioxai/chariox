@@ -1,4 +1,5 @@
 import type { AppInstallPrompt } from "@chariox/kernel-client/kernel-types"
+import { appAccessLines } from "@chariox/kernel-client/app-access-lines"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 
 const INSTALL_COPY = runtimeCardCopy.app_install
@@ -55,6 +56,7 @@ export function appInstallSummary(install: AppInstallPrompt): { readonly action:
   for (const connection of Array.isArray(capabilities["connections"]) ? capabilities["connections"] : []) {
     if (isRecord(connection) && isText(connection["generator"])) access.push(`Use ${connection["generator"]}: ${strings(connection["actions"]).join(", ")}`)
   }
+  access.push(...appAccessLines(capabilities))
   for (const mode of strings(capabilities["voice"])) {
     access.push(readOwn(VOICE_ACCESS_LABEL, mode) ?? `Use voice (${mode})`)
   }
