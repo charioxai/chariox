@@ -501,7 +501,7 @@ fn row1707_a_weak_links_first_picture_stays_within_45_000_bytes() {
     assert!(!codec.0.is_null());
     let mut rows = [RowResult::default(); 8];
     // The encoder runs at 8 Mbit/s, the link turns out to be weak, and a new page starts from a full picture. The last
-    // round opens the encoder anew at the low rate.
+    // round asks once more, whether the one before it was refused or sent at a smaller size.
     for (bitrate, resets) in [(8_000_000, 0), (2_000_000, 255), (2_000_000, 255)] {
         assert_eq!(unsafe { ffi::cx_codec_rate(codec.0, bitrate) }, 0);
         let made = unsafe {

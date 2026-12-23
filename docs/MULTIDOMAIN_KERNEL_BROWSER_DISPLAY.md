@@ -127,6 +127,9 @@ whole-frame software key exceeds that bound, retry once at the existing
 1280×720 or 1280×800 motion geometry and keep its delta chain at that size.
 If that key still cannot fit, refuse it through the existing exact fallback.
 Protected streams retain native geometry and their independent output guard.
+With the shipped OpenH264 the bound is the larger of 45,000 bytes and five
+frames of the current rate plus a quarter (104,166 bytes at 8 Mbit/s); x264
+keeps 45,000 bytes at every rate.
 Reduced reconstruction certifies no native pixels, so exact repair covers the
 full raster. No client geometry or serialized contract is expanded. Actual
 end-to-end settle cost remains a live validation requirement.
