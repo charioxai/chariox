@@ -37,8 +37,10 @@ export const MessageBubble = memo(function MessageBubble({ message, newest, disa
   }
   const onContextMenu = (event: MouseEvent<HTMLElement>) => {
     const selection = selectionIn(event.currentTarget)
-    if (selection && marked.current) return
-    selection?.removeAllRanges()
+    if (selection) {
+      if (marked.current) return
+      selection.removeAllRanges()
+    }
     press.onContextMenu(event)
   }
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
