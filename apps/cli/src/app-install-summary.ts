@@ -1,5 +1,7 @@
 import type { AppInstallPrompt } from "@chariox/kernel-client/kernel-types"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 
+const INSTALL_COPY = runtimeCardCopy.app_install
 const OPERATION_VERB: Record<AppInstallPrompt["operation"], string> = { install: "Install", update: "Update", reinstall: "Reinstall" }
 const ASSET_VERB: Record<string, string> = { read: "Read", write: "Change", run: "Run" }
 const VOICE_ACCESS_LABEL: Record<string, string> = {
@@ -30,17 +32,20 @@ export function appInstallSummary(install: AppInstallPrompt): { readonly action:
     const ports = Array.from(new Set(rawPorts.filter((p): p is number => typeof p === "number" && Number.isInteger(p) && p >= 1 && p <= 65535))).sort((a, b) => a - b)
     if (dynamic) {
       if (ports.length === 0) {
-        access.push("Looks up DNS records for any server")
+        access.push(INSTALL_COPY.tcp_dns_any)
       } else {
-        const suffix = ports.length === 1 ? `port ${ports[0]}` : `ports ${ports.join(", ")}`
-        access.push(`Connects to any server (${suffix})`)
+        access.push(
+          ports.length === 1
+            ? INSTALL_COPY.tcp_connect_port.replace("{port}", String(ports[0]))
+            : INSTALL_COPY.tcp_connect_ports.replace("{ports}", ports.join(", ")),
+        )
       }
     } else {
       const prefixes = Array.from(new Set(strings(tcp["dnsSrvPrefixes"]).map((prefix) => prefix.trim())))
-      if (prefixes.length > 0) access.push(`Looks up DNS SRV records (${prefixes.join(", ")})`)
+      if (prefixes.length > 0) access.push(INSTALL_COPY.tcp_dns_srv.replace("{prefixes}", prefixes.join(", ")))
     }
   }
-  if (capabilities["deviceCamera"] === true) access.push("Use this machine's camera")
+  if (capabilities["deviceCamera"] === true) access.push(INSTALL_COPY.device_camera)
   for (const mode of strings(capabilities["clipboard"])) access.push(mode === "write" ? "Write to your clipboard" : "Read your clipboard")
   if (strings(capabilities["externalFiles"]).length > 0) access.push("Open files you choose")
   for (const kind of ["workflows", "agents"] as const) {

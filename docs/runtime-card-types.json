@@ -267,7 +267,12 @@
       "install_heading": "Install {name}?",
       "update_heading": "Update {name}?",
       "reinstall_heading": "Reinstall {name}?",
-      "machine_subtitle": "on {machine}"
+      "machine_subtitle": "on {machine}",
+      "tcp_connect_port": "Connects to any server (port {port})",
+      "tcp_connect_ports": "Connects to any server (ports {ports})",
+      "tcp_dns_any": "Looks up DNS records for any server",
+      "tcp_dns_srv": "Looks up DNS SRV records ({prefixes})",
+      "device_camera": "Use this machine's camera"
     }
   },
   {
