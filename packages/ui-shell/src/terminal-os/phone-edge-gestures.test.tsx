@@ -557,11 +557,10 @@ test("1394 Wave 24: PhoneStatusBar bottom home-edge drag targets the active Desk
     fire("touchstart", 216, 904, 100)
     fire("touchmove", 216, 840, 220)
   })
-  assert.equal(activeHome.dataset.homeDragging, "true", "active Desk 2 inert home layer must enter dragging state")
-  assert.equal(activeHome.hasAttribute("inert"), true, "active Desk 2 home layer stays inert while dragging")
+  assert.equal(activeHome.hasAttribute("inert"), false, "row 1394: the Desk is in use from the touch on, so it is not worked out a second time at the change to it")
   assert.equal(activeFrame.dataset.homeDragging, "true", "active Desk 2 frame must enter dragging state")
   assert.match(activeFrame.style.transform, /translate3d\(0, -\d+px, 0\) scale\(0\.\d+\)/)
-  assert.equal(inactiveHome.dataset.homeDragging, undefined, "retained Desk 1 home must not be modified")
+  assert.equal(inactiveHome.hasAttribute("inert"), true, "retained Desk 1 home must not be modified")
   assert.equal(inactiveFrame.dataset.homeDragging, undefined, "retained Desk 1 frame must not be modified")
   assert.equal(inactiveFrame.style.transform, "")
 
@@ -577,6 +576,7 @@ test("1394 Wave 24: PhoneStatusBar bottom home-edge drag targets the active Desk
     activeFrame.dispatchEvent(Object.assign(back, { propertyName: "transform" }))
   })
   assert.equal(shell.getAttribute("data-phone-window"), "true", "a swipe taken back keeps the window")
+  assert.equal(activeHome.hasAttribute("inert"), true, "and the Desk behind it is out of use again")
   await act(async () => {
     fire("touchstart", 216, 904, 700)
     fire("touchmove", 216, 800, 780)
@@ -588,7 +588,7 @@ test("1394 Wave 24: PhoneStatusBar bottom home-edge drag targets the active Desk
   await act(async () => { fire("touchstart", 216, 904, 900) })
   assert.equal(shell.getAttribute("data-phone-window"), null, "a second touch on the way brings the Desk at once")
   assert.deepEqual(bars(), ["", "", ""], "the Desk's own rules hold the bars again")
-  assert.equal(activeHome.dataset.homeDragging, undefined)
+  assert.equal(activeHome.hasAttribute("inert"), false)
   assert.equal(activeFrame.dataset.homeDragging, undefined)
 })
 

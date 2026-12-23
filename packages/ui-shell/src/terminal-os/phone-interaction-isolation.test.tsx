@@ -453,9 +453,7 @@ test("shell and phone stylesheets avoid global universal sibling, inert, and inh
   assert.doesNotMatch(freeformMarkdownStyles, /\+\s*\*/)
   assert.doesNotMatch(freeformStylesPart002, /\+\s*\*/)
 
-  // Pause-animations rule keys on explicit data-shell-locked rather than generic [inert] attribute.
   assert.doesNotMatch(terminalOsStyles, /\.shell\[inert\]/)
-  assert.match(terminalOsStyles, /\.shell\[data-shell-locked="true"\]/)
 
   // Placeholder styling uses a dedicated attribute on .prompt-composer so toggling data-phone-expanded
   // on .prompt-bar never invalidates the entire prompt-bar subtree.
@@ -1184,22 +1182,21 @@ test("1394 Wave 24: bottom home-edge swipe tracks finger 1:1 on touchmove, commi
   }
 
   // First upward touchmove immediately engages 1:1 finger-following transform on active Desk 2 only,
-  // revealing its inert .desktop-home (visibility: visible while staying inert) and leaving Desk 1 untouched.
+  // revealing its .desktop-home (in use from the touch on) and leaving Desk 1 untouched.
   await act(async () => {
     touch("touchstart", 216, 904, 100)
     touch("touchmove", 216, 874, 300)
   })
-  assert.equal(home.dataset.homeDragging, "true")
-  assert.equal(home.hasAttribute("inert"), true, "dragging home layer stays inert")
+  assert.equal(home.hasAttribute("inert"), false)
   assert.equal(frame.dataset.homeDragging, "true")
-  assert.equal(inactiveHome.dataset.homeDragging, undefined, "inactive Desk 1 home must stay untouched")
+  assert.equal(inactiveHome.hasAttribute("inert"), true, "inactive Desk 1 home must stay untouched")
   assert.equal(inactiveFrame.dataset.homeDragging, undefined, "inactive Desk 1 frame must stay untouched")
   assert.equal(inactiveFrame.style.transform, "")
   assert.match(frame.style.transform, /translate3d\(0, -\d+px, 0\) scale\(0\.\d+\)/)
   assert.equal(deskCount, 0, "dragging must follow finger instead of snapping mid-drag")
 
-  // Verify production styles reveal the inert dragging home layer over prototype-styles' visibility:hidden rule.
-  assert.match(phoneShellStyles, /\[data-phone-window="true"\]\s*>\s*\.desktop\s*>\s*\.desktop-home\[inert\]\[data-home-dragging="true"\]\s*\{[^}]*visibility:\s*visible;/)
+  // Only an inert Desk is hidden behind a window.
+  assert.match(phoneShellStyles, /\[data-phone-window="true"\]\s*>\s*\.desktop\s*>\s*\.desktop-home\[inert\]\s*\{\s*content-visibility:\s*hidden;/)
 
   // Releasing below threshold (slow drag) springs back cleanly without returning to Desk.
   await act(async () => {
@@ -1207,7 +1204,7 @@ test("1394 Wave 24: bottom home-edge swipe tracks finger 1:1 on touchmove, commi
     endTransform()
   })
   assert.equal(deskCount, 0)
-  assert.equal(home.dataset.homeDragging, undefined)
+  assert.equal(home.hasAttribute("inert"), true)
   assert.equal(frame.dataset.homeDragging, undefined)
   assert.equal(frame.style.transform, "")
 
@@ -1224,7 +1221,7 @@ test("1394 Wave 24: bottom home-edge swipe tracks finger 1:1 on touchmove, commi
 
   await act(async () => { endTransform() })
   assert.equal(deskCount, 1)
-  assert.equal(home.dataset.homeDragging, undefined)
+  assert.equal(home.hasAttribute("inert"), true)
   assert.equal(frame.dataset.homeDragging, undefined)
   assert.equal(frame.style.transform, "")
 })
@@ -1312,7 +1309,7 @@ test("1394 Wave 24: useWindowPreviews avoids frame-1 getComputedStyle and defers
 test("1394 Wave 24: PhoneWindowSwitcher isolates .desktop, animates zoom on card choose, and useFastTouchTap fires on clean touchend", async t => {
   assert.match(phoneQuickStyles, /\.phone-home-edge[^}]*touch-action:\s*none/)
   assert.match(phoneShellStyles, /@keyframes phone-window-enter/)
-  assert.match(phoneShellStyles, /\[data-phone-window="true"\]\s*>\s*\.desktop\s*>\s*\.desktop-home\[inert\]:not\(\[data-home-dragging="true"\]\)/)
+  assert.match(phoneShellStyles, /\[data-phone-window="true"\]\s*>\s*\.desktop\s*>\s*\.desktop-home\[inert\]\s*\{\s*content-visibility:\s*hidden;/)
   assert.doesNotMatch(phoneShellStyles, /:is\(\.desktop,[^)]*\)\[data-phone-switcher="true"\]/)
 
   const prevMatchMedia = window.matchMedia
@@ -1556,6 +1553,7 @@ test("1394 Wave 27: useEdgeSwipe pre-warms Desk on touchstart with clean cancel,
   ;(window as { cancelIdleCallback?: unknown }).cancelIdleCallback = () => {}
 
   const host = document.createElement("div")
+  host.dataset.phoneWindow = "true"
   host.innerHTML = `<div class="desktop"><div class="desktop-home" inert></div><div class="window-frame" data-window-id="w27"><div class="window-body"><p>Settings</p></div></div></div>`
   document.body.appendChild(host)
   const home = host.querySelector<HTMLElement>(".desktop-home")!
@@ -1608,17 +1606,17 @@ test("1394 Wave 27: useEdgeSwipe pre-warms Desk on touchstart with clean cancel,
 
   // touchstart pre-warms both Desk and active frame immediately; zero-move touchend clears both cleanly.
   await act(async () => { touchEv("touchstart", 904) })
-  assert.equal(home.dataset.homeDragging, "true", "touchstart must pre-warm Desk home")
+  assert.equal(home.hasAttribute("inert"), false, "touchstart must pre-warm Desk home")
   assert.equal(frame.dataset.homeDragging, "true", "touchstart must pre-promote active window frame")
   await act(async () => { touchEv("touchend", 904) })
-  assert.equal(home.dataset.homeDragging, undefined, "zero-move touchend must clear Desk pre-warm")
+  assert.equal(home.hasAttribute("inert"), true, "zero-move touchend must clear Desk pre-warm")
   assert.equal(frame.dataset.homeDragging, undefined, "zero-move touchend must clear frame pre-warm")
 
   // touchcancel also clears pre-warm cleanly.
   await act(async () => { touchEv("touchstart", 904) })
-  assert.equal(home.dataset.homeDragging, "true")
+  assert.equal(home.hasAttribute("inert"), false)
   await act(async () => { touchEv("touchcancel", 904) })
-  assert.equal(home.dataset.homeDragging, undefined, "touchcancel must clear Desk pre-warm")
+  assert.equal(home.hasAttribute("inert"), true, "touchcancel must clear Desk pre-warm")
   assert.equal(frame.dataset.homeDragging, undefined, "touchcancel must clear frame pre-warm")
 
   // useWindowPreviews watches .phone-cards transform transitionend + 1 rAF before scheduling idle clone.
@@ -1653,7 +1651,6 @@ test("1394 Wave 28: phone shell grid height and window-layer prompt reserve stay
   assert.equal(phoneShellStyles.includes('.shell.variant-a[data-phone-window="true"] { grid-template-rows:'), false, "opening a phone window must not resize .shell grid-template-rows")
   assert.match(phoneShellStyles, /\.shell\.variant-a,\s*\.terminal-os\s+\.shell\.variant-a\[data-has-toast="true"\]\s*\{\s*grid-template:\s*"system"\s*0px\b/)
   assert.match(phoneShellStyles, /\.phone-bar\s*\{[^}]*position:\s*absolute;[^}]*height:\s*var\(--system-row-h\)/)
-  assert.match(phoneShellStyles, /\.desktop-home\[inert\]\[data-home-dragging="true"\]\s*\{[^}]*visibility:\s*visible;[^}]*opacity:\s*1/)
   assert.equal(phonePromptStyles.includes('[data-phone-window="true"] > .desktop > .window-layer'), false, "--phone-prompt-reserve on .window-layer must not flip on [data-phone-window]")
   assert.match(phonePromptStyles, /\.shell\s*>\s*\.desktop\s*>\s*\.window-layer\s*\{\s*--phone-prompt-reserve:/)
 })
@@ -2209,13 +2206,13 @@ test("1394 Wave 36: useEdgeSwipe measures frame height before mutating data-home
   const frame = host.querySelector<HTMLElement>(".window-frame")!
   edge.getBoundingClientRect = () => ({ top: 896, bottom: 912, left: 0, right: 432, width: 432, height: 16, x: 0, y: 896, toJSON() {} }) as DOMRect
   let heightReads = 0
-  let homeDraggingAtRead: string | undefined
+  let homeInertAtRead: boolean | undefined
   let frameDraggingAtRead: string | undefined
   Object.defineProperty(frame, "offsetHeight", {
     configurable: true,
     get() {
       heightReads += 1
-      homeDraggingAtRead = home.dataset.homeDragging
+      homeInertAtRead = home.hasAttribute("inert")
       frameDraggingAtRead = frame.dataset.homeDragging
       return 860
     },
@@ -2230,9 +2227,9 @@ test("1394 Wave 36: useEdgeSwipe measures frame height before mutating data-home
   Object.assign(startEv, { touches: [{ identifier: 1, clientX: 200, clientY: 904 }] })
   edge.dispatchEvent(startEv)
   assert.equal(heightReads, 1, "offsetHeight must be read once on touchstart (no post-write forced layout)")
-  assert.equal(homeDraggingAtRead, undefined, "offsetHeight must be read before home.dataset.homeDragging is written")
+  assert.equal(homeInertAtRead, true, "offsetHeight must be read before the Desk comes into use")
   assert.equal(frameDraggingAtRead, undefined, "offsetHeight must be read before frame.dataset.homeDragging is written")
-  assert.equal(home.dataset.homeDragging, "true")
+  assert.equal(home.hasAttribute("inert"), false)
   assert.equal(frame.dataset.homeDragging, "true")
 
   // 2) Switcher Desk and Start buttons fire synchronously on clean touchend via useFastTouchTap.

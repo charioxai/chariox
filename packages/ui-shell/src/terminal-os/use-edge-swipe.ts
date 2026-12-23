@@ -74,7 +74,8 @@ export function useEdgeSwipe(
         controls.style.removeProperty("transition")
         controls.style.removeProperty("opacity")
       }
-      if (home) delete home.dataset.homeDragging
+      // Not at the Desk after all: the Desk behind the window is out of use again.
+      if (home?.closest("[data-phone-window='true']")) home.setAttribute("inert", "")
       if (dock) delete dock.dataset.homeDragging
     }
 
@@ -137,7 +138,8 @@ export function useEdgeSwipe(
         const frameHeight = targets?.frame ? targets.frame.offsetHeight : 0
         if (targets?.frame && allowsMotion(targets.frame, frameHeight)) {
           // Pre-warm Desk and promote the active window on touchstart so the first upward touchmove paints immediately (Row 1394).
-          if (targets.home) targets.home.dataset.homeDragging = "true"
+          // The Desk is worked out here in any case. In use from now on, it is not worked out a second time while the bars move to their places.
+          targets.home?.removeAttribute("inert")
           targets.frame.dataset.homeDragging = "true"
           drag = {
             home: targets.home,
@@ -175,8 +177,6 @@ export function useEdgeSwipe(
         if (upward <= 0 && !drag.engaged) return
         if (!drag.engaged) {
           drag.engaged = true
-          if (drag.home) drag.home.dataset.homeDragging = "true"
-          drag.frame.dataset.homeDragging = "true"
           drag.frame.style.transition = "none"
           drag.frame.style.transformOrigin = "50% 100%"
           if (drag.controls) drag.controls.style.transition = "none"
