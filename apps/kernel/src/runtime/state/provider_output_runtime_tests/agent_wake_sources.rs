@@ -3859,9 +3859,9 @@ async fn a_degraded_wake_deadman_check_never_holds_the_pass_and_still_works() {
         f.notices()
     );
     assert_eq!(f.wake_state("wake-a"), "lost");
-    // The released probe cleared the outstanding mark: a later pass runs a fresh check
-    // that ends on its own, and the recovery is reported once.
-    f.runtime.sweep_agent_lifecycle().await.unwrap();
+    // The released probe clears the outstanding mark as it ends, which may be after the room was
+    // told; a pass before that starts no probe. A later pass runs a fresh check that ends on its
+    // own, and the recovery is reported once.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while !_capture
         .records()
@@ -3869,6 +3869,7 @@ async fn a_degraded_wake_deadman_check_never_holds_the_pass_and_still_works() {
         .any(|record| record.contains("the wake source probes recovered"))
         && std::time::Instant::now() < deadline
     {
+        f.runtime.sweep_agent_lifecycle().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert!(
