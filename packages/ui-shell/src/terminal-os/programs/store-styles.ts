@@ -364,6 +364,36 @@ const STORE_CSS = `
   gap: var(--density-gap);
   justify-items: center;
 }
+/* The button, the ring and Open take turns in one place of one size: as wide as its widest label, as high as the ring. */
+.store-action {
+  display: grid;
+  align-items: center;
+  justify-items: end;
+  min-width: 0;
+  min-height: calc(var(--px) * 36);
+}
+.store-action > *,
+.store-action::before {
+  grid-area: 1 / 1;
+}
+.store-action::before {
+  content: attr(data-widest);
+  height: 0;
+  max-width: 100%;
+  overflow: hidden;
+  visibility: hidden;
+  padding-inline: calc(var(--px) * 14);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.store-window[data-compact="true"] .store-action {
+  min-height: var(--touch-target);
+}
+/* On a phone the App's action has its own row, whatever it holds. */
+.store-window[data-compact="true"] .store-detail-top > .store-action {
+  flex: 1 0 100%;
+  justify-items: start;
+}
 .store-install-progress {
   display: inline-flex;
   align-items: center;

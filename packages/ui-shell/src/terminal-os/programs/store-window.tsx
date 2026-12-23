@@ -240,7 +240,7 @@ export const StoreWindow = memo(function StoreWindow({
                   </div>
                 </div>
 
-                <div>
+                <div className="store-action" data-widest={`Install on ${targetKernel.name}`}>
                   {detail.status === "installed" && detail.installationId ? (
                     <button
                       type="button"
@@ -359,7 +359,7 @@ export const StoreWindow = memo(function StoreWindow({
                         <small className="store-card-summary">{app.summary}</small>
                         <small className="store-card-sub">{app.category} · v{app.version}</small>
                       </div>
-                      <div>
+                      <div className="store-action" data-widest="Update">
                         {app.status === "installed" && app.installationId ? (
                           <button
                             type="button"
