@@ -9936,6 +9936,9 @@ inside that place. The page paints that colour over the video (the hole) and dec
   how many it showed since. `{film: false, refused}` is an answer, not an error: `not_this_screen` (another device, a
   locked phone, no single screen program), `no_native_region`, `unsupported` (the screen program cannot do it),
   `not_now` (a protected field, a page that is not still, a covered Tab) or what the screen said.
+- A picture is copied once inside Chariox: the Browser's X server writes it straight into the memory the screen program
+  shows (MIT-SHM 1.2, `libX11-xcb.so.1` and `libxcb-shm.so.0`). Where that is missing the picture worker copies it, as it
+  does for the short time in which the encoded stream still runs beside the film.
 - One picture waits in reserve while the screen still draws the one before, so two pictures within one turn of the screen
   take two turns instead of one being lost. A picture is at most one turn later for it, and a waiting one is dropped with
   the film.
@@ -9952,4 +9955,4 @@ inside that place. The page paints that colour over the video (the hole) and dec
 
 Focused checks: `cargo test -p chariox-kernel --lib row1363`, `cargo test -p chariox-kernel-display --features
 native-display below`, `kernel-browser-film-below.test.mjs`, `browser-mirror2-film-below.test.ts` and
-`browser-mirror2-film-hole.browser-test.mjs`.
+`browser-mirror2-film-hole.browser-test.mjs`, and `native-capture-film.test.mjs` for the one copy.

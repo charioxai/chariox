@@ -5,6 +5,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::fd::IntoRawFd;
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixListener;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -409,6 +410,81 @@ fn row1363_a_picture_that_comes_early_fills_the_screens_next_turn() {
     assert_eq!(direct.film_state(1500.), FilmState::default());
     assert_eq!(next(&screen), Glass::Clear);
     nothing_new(&screen);
+}
+
+#[test]
+fn row1363_the_browsers_screen_writes_a_picture_where_the_glass_shows_it() {
+    let (_dir, screen) = screen(PHONE);
+    let (mut direct, mut node) = worker(&screen);
+    allow(&mut direct, 1);
+    let length = picture(0).len();
+    // Stands in for the X server: it writes through the file, as another program with the same memory does.
+    let memory = std::cell::RefCell::new(None);
+    let share = |fd: RawFd, pool: *mut u8| {
+        let own = unsafe { OwnedFd::from_raw_fd(libc::dup(fd)) };
+        *memory.borrow_mut() = Some((std::fs::File::from(own), pool as usize));
+        true
+    };
+    let write = |shade: u8| {
+        let memory = &memory;
+        move |out: *mut u8, before: *const u8| {
+            let memory = memory.borrow();
+            let (file, pool) = memory.as_ref().unwrap();
+            file.write_all_at(&picture(shade), (out as usize - pool) as u64)
+                .unwrap();
+            let same = !before.is_null()
+                && unsafe { std::slice::from_raw_parts(before, length) } == picture(shade);
+            i32::from(!same)
+        }
+    };
+    let turn = |direct: &mut Direct| {
+        screen.orders.send(Order::Draw).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        direct.film_state(1000.)
+    };
+    let now = || 1000.;
+    assert_eq!(direct.film_read(now, share, write(1)), Some(1));
+    assert_eq!(direct.film_news.take(), Some(true));
+    assert_eq!(next(&screen), Glass::Picture(picture(1)));
+    let asked = |_: RawFd, _: *mut u8| -> bool { panic!("asked twice") };
+    for shade in 2..12 {
+        // The next one waits; the stand-in screen reads each picture when it is handed over, so it must still be whole.
+        assert_eq!(direct.film_read(now, asked, write(shade)), Some(1));
+        nothing_new(&screen);
+        assert!(turn(&mut direct).ready);
+        assert_eq!(next(&screen), Glass::Picture(picture(shade)));
+    }
+    // The same picture again is not shown again.
+    turn(&mut direct);
+    assert_eq!(direct.film_read(now, asked, write(11)), Some(0));
+    nothing_new(&screen);
+    // Node takes the film back while the picture is being written: it is never seen.
+    let mut late = |out: *mut u8, before: *const u8| {
+        node.write_all(b"1\n").unwrap();
+        write(12)(out, before)
+    };
+    assert_eq!(direct.film_read(now, asked, &mut late), Some(1));
+    assert_eq!(next(&screen), Glass::Clear);
+    nothing_new(&screen);
+    // The film comes again: its first picture is shown even if it is the one from before.
+    allow(&mut direct, 2);
+    assert_eq!(direct.film_read(now, asked, write(12)), Some(1));
+    assert_eq!(next(&screen), Glass::Picture(picture(12)));
+    // The source is gone.
+    assert_eq!(direct.film_read(now, asked, |_, _| -1), Some(-1));
+}
+
+#[test]
+fn row1363_a_screen_that_cannot_write_there_is_asked_once_and_the_picture_is_copied() {
+    let (_dir, screen) = screen(PHONE);
+    let (mut direct, _node) = worker(&screen);
+    allow(&mut direct, 1);
+    let read = |_: *mut u8, _: *const u8| -> i32 { panic!("read without shared memory") };
+    assert_eq!(direct.film_read(|| 1000., |_, _| false, read), None);
+    let asked = |_: RawFd, _: *mut u8| -> bool { panic!("asked twice") };
+    assert_eq!(direct.film_read(|| 1000., asked, read), None);
+    direct.film_show(&picture(1), 1000.);
+    assert_eq!(next(&screen), Glass::Picture(picture(1)));
 }
 
 #[test]

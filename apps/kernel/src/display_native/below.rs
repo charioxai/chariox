@@ -88,6 +88,9 @@ pub(super) struct Below {
     buffers: [u32; BUFFERS],
     busy: [bool; BUFFERS],
     pixels: Pixels,
+    memory: OwnedFd,
+    /// Whether the Browser's screen writes into this memory itself; unknown until it was asked.
+    written: Option<bool>,
     picture: usize,
     size: (i32, i32),
     place: Place,
@@ -101,6 +104,8 @@ pub(super) struct Below {
     /// The next picture, waiting in this buffer until the screen has drawn the one before. A film and the screen never
     /// tick alike: without it a picture that comes a moment early is lost and the screen's next turn stays empty.
     reserve: Option<usize>,
+    /// The buffer of the newest picture. It is not written again before the next one is there.
+    last: Option<usize>,
     /// The question that is not answered yet.
     asked: Option<u32>,
     showing: bool,
@@ -184,6 +189,8 @@ impl Below {
             buffers: [0; BUFFERS],
             busy: [false; BUFFERS],
             pixels,
+            memory,
+            written: None,
             picture,
             size,
             place: Place::default(),
@@ -193,12 +200,13 @@ impl Below {
             configured: false,
             drawing: None,
             reserve: None,
+            last: None,
             asked: None,
             showing: false,
             until_ms: 0.,
             missed: false,
         };
-        film.start(&memory, spot)?;
+        film.start(spot)?;
         Ok(film)
     }
 
@@ -209,7 +217,7 @@ impl Below {
         })
     }
 
-    fn start(&mut self, memory: &OwnedFd, spot: Spot) -> Result<(), String> {
+    fn start(&mut self, spot: Spot) -> Result<(), String> {
         self.send(Request::new(DISPLAY, 1).uint(REGISTRY))?;
         let mut offered = Vec::new();
         self.answer(&mut offered)?;
@@ -257,7 +265,8 @@ impl Below {
 
         let pool = self.id();
         let length = self.pixels.length as i32;
-        self.send_with(Request::new(shm, 0).uint(pool).int(length), Some(memory))?;
+        let request = Request::new(shm, 0).uint(pool).int(length);
+        self.send_with(request, true)?;
         let (w, h) = self.size;
         for index in 0..BUFFERS {
             self.buffers[index] = self.id();
@@ -354,6 +363,7 @@ impl Below {
         if let Some(index) = self.reserve.take() {
             self.busy[index] = false;
         }
+        self.last = None;
         if !std::mem::take(&mut self.showing) {
             return Ok(());
         }
@@ -381,7 +391,45 @@ impl Below {
 
     /// There is room for a picture: on the screen's next turn, or for the turn after it.
     pub(super) fn ready(&self) -> bool {
-        self.showing && self.reserve.is_none() && self.busy.contains(&false)
+        self.showing && self.room().is_some()
+    }
+
+    fn room(&self) -> Option<usize> {
+        let free = |index: &usize| !self.busy[*index] && self.last != Some(*index);
+        (0..BUFFERS).find(|index| self.reserve.is_none() && free(index))
+    }
+
+    /// Asks once, through `share`, whether the Browser's screen can write into the film's memory itself.
+    pub(super) fn written(&mut self, share: impl FnOnce(RawFd, *mut u8) -> bool) -> bool {
+        let (memory, address) = (self.memory.as_raw_fd(), self.pixels.address);
+        *self.written.get_or_insert_with(|| share(memory, address))
+    }
+
+    /// Lets `read` write the current picture straight into its place, with the picture before (or null) to compare: above
+    /// 0 it is another one and waits for `follow`, 0 the same, below 0 the source is gone.
+    pub(super) fn fill(&mut self, read: impl FnOnce(*mut u8, *const u8) -> i32) -> i32 {
+        if !self.showing {
+            return 0;
+        }
+        let Some(index) = self.room() else {
+            self.missed = true;
+            return 0;
+        };
+        let place = |index: usize| unsafe { self.pixels.address.add(index * self.picture) };
+        let last = self.last.map_or(std::ptr::null_mut(), place);
+        let changed = read(place(index), last);
+        if changed > 0 {
+            self.keep(index);
+        } else if changed == 0 {
+            self.missed = false;
+        }
+        changed
+    }
+
+    fn keep(&mut self, index: usize) {
+        self.busy[index] = true;
+        self.missed = false;
+        (self.reserve, self.last) = (Some(index), Some(index));
     }
 
     /// There is room, and the film still lacks the current picture.
@@ -398,8 +446,7 @@ impl Below {
         if !self.showing {
             return Ok(false);
         }
-        let free = self.busy.iter().position(|busy| !busy);
-        let (None, Some(index)) = (self.reserve, free) else {
+        let Some(index) = self.room() else {
             self.missed = true;
             return Ok(false);
         };
@@ -410,9 +457,7 @@ impl Below {
                 self.picture,
             );
         }
-        self.busy[index] = true;
-        self.missed = false;
-        self.reserve = Some(index);
+        self.keep(index);
         self.follow()
     }
 
@@ -578,10 +623,11 @@ impl Below {
     }
 
     fn send(&mut self, request: Request) -> Result<(), String> {
-        self.send_with(request, None)
+        self.send_with(request, false)
     }
 
-    fn send_with(&mut self, request: Request, file: Option<&OwnedFd>) -> Result<(), String> {
+    /// `file`: the memory of the pictures goes along.
+    fn send_with(&mut self, request: Request, file: bool) -> Result<(), String> {
         let bytes = request.finish();
         let mut sent = 0;
         while sent < bytes.len() {
@@ -593,7 +639,7 @@ impl Below {
             message.msg_iov = &mut part;
             message.msg_iovlen = 1;
             let mut control = [0u64; 4]; // aligned room for one file
-            if let (Some(file), 0) = (file, sent) {
+            if file && sent == 0 {
                 unsafe {
                     message.msg_control = control.as_mut_ptr().cast();
                     message.msg_controllen = libc::CMSG_SPACE(4) as _;
@@ -603,7 +649,7 @@ impl Below {
                     (*head).cmsg_len = libc::CMSG_LEN(4) as _;
                     libc::CMSG_DATA(head)
                         .cast::<RawFd>()
-                        .write_unaligned(file.as_raw_fd());
+                        .write_unaligned(self.memory.as_raw_fd());
                 }
             }
             let wrote = unsafe { libc::sendmsg(self.fd(), &message, libc::MSG_NOSIGNAL) };

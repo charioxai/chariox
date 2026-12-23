@@ -164,6 +164,9 @@ extern "C" {
     pub(super) fn cx_capture_damage(c: *mut c_void) -> i32;
     pub(super) fn cx_capture_read(c: *mut c_void, out: *mut u8, bounds: *mut i32) -> i32;
     pub(super) fn cx_capture_read_fast(c: *mut c_void, out: *mut u8, bounds: *mut i32) -> i32;
+    pub(super) fn cx_capture_film_attach(c: *mut c_void, fd: i32, pool: *mut u8) -> i32;
+    pub(super) fn cx_capture_film_detach(c: *mut c_void);
+    pub(super) fn cx_capture_read_film(c: *mut c_void, out: *mut u8, last: *const u8) -> i32;
     pub(super) fn cx_codec_row_y(height: i32, count: i32, index: i32) -> i32;
     pub(super) fn cx_codec_open(
         width: i32,

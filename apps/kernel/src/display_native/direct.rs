@@ -190,6 +190,32 @@ impl Direct {
         self.film_count(shown == Some(true));
     }
 
+    /// One readback for the film without any copy in this program: `read` writes into the memory the screen shows (see
+    /// `Below::fill`). `None`: that way is not there. A retire or an ended permission during `read` still wins.
+    pub(super) fn film_read(
+        &mut self,
+        now: impl Fn() -> f64,
+        share: impl FnOnce(RawFd, *mut u8) -> bool,
+        read: impl FnOnce(*mut u8, *const u8) -> i32,
+    ) -> Option<i32> {
+        self.drain();
+        let (_, film) = self.film.as_mut()?;
+        if !film.written(share) {
+            return None;
+        }
+        let changed = self.with_film(|film| {
+            Ok(if film.allowed(now())? {
+                film.fill(read)
+            } else {
+                0
+            })
+        });
+        self.drain();
+        let shown = self.with_film(|film| Ok(film.allowed(now())? && film.follow()?));
+        self.film_count(shown == Some(true));
+        Some(changed.unwrap_or(0))
+    }
+
     fn film_count(&mut self, shown: bool) {
         if shown {
             self.film_pictures = self.film_pictures.saturating_add(1);

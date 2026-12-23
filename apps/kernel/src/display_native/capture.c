@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
 #include <time.h>
@@ -36,6 +37,8 @@ struct Capture {
     Damage damage;
     XImage *image;
     XShmSegmentInfo shm;
+    /* Row 1363: the film's own picture memory, shared with the screen program. */
+    XShmSegmentInfo film;
     int attached, event, width, height, window_width, window_height, xoffset, offset, redirected, redirect_mode, desktop, retired;
     unsigned long insets[4];
     unsigned long owner;
@@ -101,11 +104,17 @@ static int bound_surface(struct Capture *c) {
         attributes.width!=c->window_width||attributes.height!=c->window_height)return 0;
     return c->desktop||(window_pid(c->display,c->window)==c->owner&&normal_window(c)&&frame_insets(c->display,c->window,insets)&&!memcmp(insets,c->insets,sizeof(insets)));
 }
+void cx_capture_film_detach(struct Capture *c) {
+    if(!c->film.shmseg)return;
+    XShmDetach(c->display,&c->film);XSync(c->display,False);
+    memset(&c->film,0,sizeof(c->film));
+}
 void cx_capture_close(struct Capture *c) {
     if (!c) return;
     if (c->display && c->pixmap && !c->desktop) XFreePixmap(c->display,c->pixmap);
     if (c->display && c->redirected && !c->retired) XCompositeUnredirectWindow(c->display,c->window,c->redirect_mode);
     if (c->display && c->damage && !c->retired) XDamageDestroy(c->display,c->damage);
+    cx_capture_film_detach(c);
     if (c->display && c->attached) { XShmDetach(c->display,&c->shm); XSync(c->display,False); }
     if (c->image) { c->image->data = NULL; XDestroyImage(c->image); }
     if (c->shm.shmaddr && c->shm.shmaddr != (void *)-1) shmdt(c->shm.shmaddr);
@@ -657,6 +666,31 @@ int cx_capture_read_fast(struct Capture *c, uint8_t *out, int *bounds) {
 }
 
 /* MP-08/MP-10/MP-11: exact sparse damage, not the union's collateral pixels. */
+/* Row 1363: the Browser's screen writes a film's picture straight into the memory `fd` that the phone's screen program
+ * shows, mapped here at `pool`. 0: this X server or its libraries cannot, and the caller copies as before. */
+int cx_capture_film_attach(struct Capture *c,int fd,uint8_t *pool) {
+    int major=0,minor=0;Bool pixmaps;
+    cx_capture_film_detach(c);
+    pthread_once(&film_once,film_load);
+    if(!film_x.attach||!film_x.version(c->display,&major,&minor,&pixmaps)||major<1||(major==1&&minor<2))return 0;
+    void *connection=film_x.connection(c->display);
+    int own=fcntl(fd,F_DUPFD_CLOEXEC,3); /* the request closes the file it sends */
+    if(!connection||own<0){if(own>=0)close(own);return 0;}
+    uint32_t segment=film_x.id(connection);
+    void *error=film_x.check(connection,film_x.attach(connection,segment,own,0));
+    if(error||segment==UINT32_MAX){free(error);return 0;}
+    c->film.shmseg=segment;c->film.shmid=-1;c->film.shmaddr=(char*)pool;
+    return 1;
+}
+/* One readback into `out` inside the film's memory: the X server's own write is the only copy. `last` is the film's
+ * picture before (or NULL), only read. Returns like cx_capture_read_fast, whose comparison base stays as it was. */
+int cx_capture_read_film(struct Capture *c,uint8_t *out,const uint8_t *last) {
+    if(!c->film.shmseg||!surface_current(c))return -1;
+    XImage image=*c->image;image.data=(char*)out;image.obdata=(XPointer)&c->film;
+    if(!XShmGetImage(c->display,c->pixmap,&image,c->xoffset,c->offset,AllPlanes)||!surface_current(c))return -1;
+    return !last||memcmp(out,last,(size_t)c->width*4*c->height)!=0;
+}
+
 int cx_capture_tiles(struct Capture *c,int *out){if(c->tile_count>0)memcpy(out,c->tiles,c->tile_count*4*sizeof(int));return c->tile_count;}
 int cx_capture_adjacent_tiles(struct Capture *c,int *out){if(c->adjacent_count>0)memcpy(out,c->adjacent,c->adjacent_count*4*sizeof(int));return c->adjacent_count;}
 void cx_capture_admit(struct Capture *c,const uint8_t *pixels){

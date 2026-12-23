@@ -783,6 +783,7 @@ pub(super) fn run() -> Result<(), String> {
     let mut admitted = 0u64;
     let exact = ExactWorker::new();
     let mut dirty = true;
+    let mut film_written = false;
     let mut refresh = true;
     let mut last = Instant::now() - Duration::from_secs(1);
     let mut wake = None;
@@ -926,6 +927,31 @@ pub(super) fn run() -> Result<(), String> {
         let held = held || film_only && !film.ready;
         let paused_now = paused && !film.showing;
         let due = !held && !paused_now && readback_due(dirty, wake.is_some(), last.elapsed());
+        if film_written && locked_direct(&direct).film_fd() < 0 {
+            film_written = false;
+            unsafe { ffi::cx_capture_film_detach(capture.0) };
+        }
+        if due && film_only {
+            // The Browser's screen writes the picture where the phone's screen shows it: one copy, none of them here.
+            let changed = locked_direct(&direct).film_read(
+                epoch,
+                |memory, pool| {
+                    film_written =
+                        unsafe { ffi::cx_capture_film_attach(capture.0, memory, pool) } == 1;
+                    film_written
+                },
+                |out, before| unsafe { ffi::cx_capture_read_film(capture.0, out, before) },
+            );
+            if let Some(changed) = changed {
+                if changed < 0 {
+                    return Err("MP-11: native window retired".into());
+                }
+                last = Instant::now();
+                // The end of the pause reads everything back again.
+                (dirty, refresh, wake) = (false, false, None);
+                continue;
+            }
+        }
         if due {
             if let Some(slot) = slots.iter_mut().find(|s| s.available()) {
                 let at = epoch();
