@@ -40,6 +40,7 @@ export const prototypeStyles = `
 .terminal-os * { box-sizing: border-box; }
 .terminal-os *, .terminal-os *::before, .terminal-os *::after { box-shadow: none !important; text-shadow: none !important; }
 .terminal-os :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.terminal-os :is(.desktop, .window-frame):focus-visible { outline: 0; }
 .terminal-os :focus-visible:where(input:not([type="checkbox"], [type="radio"], [type="range"]), select, textarea) { outline-offset: -1px; border-color: var(--accent); }
 .terminal-os button, .terminal-os input, .terminal-os textarea { font: inherit; }
 .terminal-os button { color: inherit; }

@@ -1,0 +1,92 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act } from "react"
+
+import { mount } from "./shell-test-support.js"
+
+test("the keyboard is never left on nothing when a window opens, goes away or closes", async t => {
+  const shell = await mount(t)
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 572 }) })
+  const at = () => shell.doc.activeElement?.closest("[data-window-id]")?.getAttribute("data-window-feature") ?? shell.doc.activeElement?.className ?? null
+  const press = async (selector: string) => {
+    const control = shell.doc.querySelector<HTMLElement>(selector)
+    assert.ok(control, `nothing matches ${selector}`)
+    control.focus()
+    await shell.click(selector)
+  }
+  await press("[data-desktop-builtin='machines']")
+  assert.equal(at(), "machines", "a window opened from the Desktop has the keyboard")
+  await press("[data-dock-item='files']")
+  await press("[data-window-feature='files'] [data-action='close-window']")
+  assert.equal(at(), "machines", "the window in front takes over from the closed one")
+  await press("[data-window-feature='machines'] [data-action='minimize-window']")
+  assert.equal(at(), "desktop", "with no window left it is on the Desktop")
+  await press("[data-dock-item='files']")
+  const gone = shell.doc.createElement("button")
+  gone.addEventListener("click", () => gone.remove())
+  shell.doc.querySelector("[data-window-feature='files'] .window-body")!.append(gone)
+  gone.focus()
+  await act(async () => { gone.click(); await new Promise(done => setTimeout(done, 200)) })
+  assert.equal(at(), "files", "a control that goes with its own press leaves the keyboard in its window")
+})
+
+test("a window opened from the dock takes the keyboard from it", async t => {
+  const shell = await mount(t)
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 572 }) })
+  for (const feature of ["files", "settings", "files"]) {
+    const tile = shell.doc.querySelector<HTMLElement>(`[data-dock-item='${feature}']`)
+    assert.ok(tile !== null)
+    tile.focus()
+    await shell.click(`[data-dock-item='${feature}']`)
+    assert.equal(shell.doc.activeElement?.closest("[data-window-id]")?.getAttribute("data-window-feature") ?? null, feature)
+  }
+})
+
+test("a button that is off while it works has the keyboard again afterwards, and a press beside it does not bring it back", async t => {
+  const shell = await mount(t)
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 572 }) })
+  await shell.click("[data-dock-item='files']")
+  const save = shell.doc.createElement("button")
+  save.addEventListener("click", () => { save.disabled = true; save.blur(); setTimeout(() => { save.disabled = false }, 20) })
+  shell.doc.querySelector("[data-window-feature='files'] .window-body")!.append(save)
+  save.focus()
+  await act(async () => { save.click(); await new Promise(done => setTimeout(done, 200)) })
+  assert.ok(shell.doc.activeElement === save)
+  save.blur()
+  await act(async () => { shell.doc.querySelector<HTMLElement>(".desktop")!.click(); await new Promise(done => setTimeout(done, 450)) })
+  assert.ok(shell.doc.activeElement !== save)
+})
+
+test("a finger on the dock or on a tab puts the keyboard nowhere, so the window takes it", async t => {
+  const shell = await mount(t)
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 572 }) })
+  const tap = async (selector: string) => {
+    (shell.doc.activeElement as HTMLElement | null)?.blur()
+    await shell.click(selector)
+    await act(async () => { await new Promise(done => setTimeout(done, 200)) })
+  }
+  const inFront = () => shell.doc.activeElement?.closest("[data-window-id]")?.getAttribute("data-window-feature") ?? null
+  shell.doc.querySelector<HTMLElement>(".desktop")!.focus()
+  await tap("[data-dock-item='files']"); assert.equal(inFront(), "files")
+  await tap("[data-dock-item='settings']"); assert.equal(inFront(), "settings")
+  await tap("[data-dock-item='files']"); assert.equal(inFront(), "files")
+  await tap("[data-window-feature='files'] .window-body"); assert.equal(inFront(), "files")
+  // A menu that is closed but still in the page is not in the way.
+  const closed = shell.doc.createElement("div"); closed.setAttribute("role", "menu"); closed.hidden = true
+  shell.doc.querySelector("[data-window-feature='files'] .window-body")!.append(closed)
+  await tap("[data-window-feature='files'] .window-body"); assert.equal(inFront(), "files")
+})
+
+test("a pressed row that goes away inside an open menu leaves the keyboard in that menu", async t => {
+  const shell = await mount(t)
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 572 }) })
+  const menu = shell.doc.createElement("div"); menu.setAttribute("role", "menu"); menu.innerHTML = "<button type='button' data-row>Provider</button><button type='button'>Model</button>"
+  shell.doc.querySelector(".shell")!.append(menu)
+  const row = menu.querySelector("button")!
+  row.addEventListener("click", () => row.remove()); row.focus()
+  await shell.click("[data-row]")
+  await act(async () => { await new Promise(done => setTimeout(done, 200)) })
+  assert.equal(shell.doc.activeElement, menu)
+})

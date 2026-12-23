@@ -19,6 +19,7 @@ import { Splitter } from "./splitter.js"
 import { useTileLongPress } from "./use-tile-long-press.js"
 import { prewarmHiddenPhoneFeature, useFastTouchTap } from "./use-fast-touch-tap.js"
 import { preloadPhoneFeatureChunk } from "./programs/program-windows-chunk.js"
+import { useWindowFocus } from "./use-window-focus.js"
 import { useWindowSwap } from "./use-window-swap.js"
 import { useTabDrag, type TabDragActions } from "./use-tab-drag.js"
 import { windowIcon } from "./window-title.js"
@@ -188,6 +189,7 @@ export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps,
     [tabDrag.drag, tabDrag.begin, tabDrag.consumeClick],
   )
   const beginSwap = useWindowSwap(desk, actions, active)
+  useWindowFocus(area, desk, active)
   const layout = desktopLayout(desk, { compact })
   const visited = useRef(new Set<string>())
   const placementCache = useRef(new Map<string, PlacedWindow>())
@@ -225,7 +227,7 @@ export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps,
   const onOpenApp = useCallback((app: MachineAppEntry) => openAppRef.current(app), [])
   const onFavoriteActions = useCallback(() => favoriteActionsRef.current, [])
   return (
-    <main ref={area} className="desktop" aria-label="Desktop" data-desk-active={active} aria-hidden={active ? undefined : true} inert={!active}>
+    <main ref={area} className="desktop" tabIndex={-1} aria-label="Desktop" data-desk-active={active} aria-hidden={active ? undefined : true} inert={!active}>
       <div className="desktop-home" inert={phone ? !!desk.focusedWindowId : layout.tiles.length > 0}>
         <DesktopHomeGrid
           visible={visible}

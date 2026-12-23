@@ -1,0 +1,103 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useEffect, useRef, type RefObject } from "react"
+
+import type { Desk } from "@chariox/terminal-os-model"
+
+// When a press has been answered: after the menus and dialogs that hand the focus back themselves, and again for an answer the machine takes longer for. The next press ends the wait.
+const answeredMs = [120, 400, 1200, 2500]
+const openLayers = ".shell-overlay, [role='dialog'], [role='menu'], [role='listbox'].provider-menu"
+
+// A menu may stay in the page while it is closed; only one on the screen keeps the keyboard for itself.
+const layerOpen = (doc: Document) => [...doc.querySelectorAll(openLayers)].some(layer => !layer.closest("[hidden], [inert]"))
+
+/**
+ * A control that goes away with what it does (a window that closes, a row that is hidden, a button its own press replaces) takes the focus
+ * with it, and the browser then leaves the keyboard on nothing. It goes to the nearest place around that control that is still there, else to
+ * the window in front, else to the Desktop. A focus that is somewhere stays, and so does a page the person has not put it anywhere on.
+ */
+export function useWindowFocus(area: RefObject<HTMLElement | null>, desk: Desk, active: boolean): void {
+  const front = useRef(desk.focusedWindowId)
+  front.current = desk.focusedWindowId
+  const around = useRef<readonly HTMLElement[]>([])
+  const lastPress = useRef<Element | null>(null)
+  const restore = useRef((_pressed?: Node | null) => {})
+  restore.current = pressed => {
+    const desktop = area.current, doc = desktop?.ownerDocument
+    if (!active || !desktop || !doc) return
+    const at = doc.activeElement
+    if (at && at !== doc.body && !at.closest("[inert], [hidden]")) return
+    // The dock of a phone goes away by its style alone.
+    const usable = (node: HTMLElement) => node.isConnected && !node.closest("[inert], [hidden]") && node.checkVisibility?.({ visibilityProperty: true }) !== false
+    const [control] = around.current
+    // A finger puts the keyboard nowhere when it presses a button: the window it pressed in keeps it.
+    const own = (pressed as Element | null | undefined)?.closest?.<HTMLElement>("[data-window-id]")
+    if (control && control !== desktop && usable(control) && !control.matches(":disabled")) {
+      // Switched off while it did its work, it lost the keyboard; a press anywhere else put it down on purpose.
+      if (pressed && control.contains(pressed)) control.focus({ preventScroll: true })
+      else if (own && usable(own)) own.focus({ preventScroll: true })
+      return
+    }
+    const near = around.current.find(node => node !== control && node !== desktop && node.hasAttribute("tabindex") && usable(node))
+    const windows = [...desktop.querySelectorAll<HTMLElement>("[data-window-id]")]
+    ;(near ?? (own && usable(own) ? own : undefined) ?? windows.find(node => node.dataset.windowId === front.current && usable(node)) ?? desktop).focus({ preventScroll: true })
+  }
+  useEffect(() => {
+    const doc = area.current?.ownerDocument, view = doc?.defaultView
+    if (!active || !doc || !view) return
+    const timers = new Set<number>()
+    const focused = (event: FocusEvent) => {
+      const path: HTMLElement[] = []
+      for (let node = event.target as HTMLElement | null; node?.parentElement; node = node.parentElement) path.push(node)
+      around.current = path
+    }
+    const pressed = (event: Event) => {
+      if (event.type === "keydown" && !/^(?:Enter| |Escape|Delete|Backspace)$/.test((event as KeyboardEvent).key)) return
+      lastPress.current = event.target as Element | null
+      // The person has gone on: what an earlier press still wanted to give back would pull the keyboard away from here.
+      for (const timer of timers) view.clearTimeout(timer)
+      timers.clear()
+      const menu = lastPress.current?.closest<HTMLElement>("[role='menu'], [role='dialog']")
+      for (const wait of answeredMs) {
+        const timer = view.setTimeout(() => {
+          timers.delete(timer)
+          if (!layerOpen(doc)) restore.current(event.target as Node | null)
+          // A list inside an open menu that took the pressed row away: the keyboard stays in that menu.
+          else if (menu && doc.activeElement === doc.body && menu.isConnected && !menu.closest("[hidden], [inert]")) {
+            if (!menu.hasAttribute("tabindex")) menu.tabIndex = -1
+            menu.focus({ preventScroll: true })
+          }
+        }, wait)
+        timers.add(timer)
+      }
+    }
+    doc.addEventListener("focusin", focused)
+    doc.addEventListener("click", pressed, true)
+    doc.addEventListener("keydown", pressed, true)
+    return () => {
+      for (const timer of timers) view.clearTimeout(timer)
+      doc.removeEventListener("focusin", focused)
+      doc.removeEventListener("click", pressed, true)
+      doc.removeEventListener("keydown", pressed, true)
+    }
+  }, [area, active])
+  // A window opened or brought forward from the dock, the bar or the list of agents takes the keyboard with it, unless its own content already has it.
+  const inFront = useRef(desk.focusedWindowId)
+  useEffect(() => {
+    if (inFront.current === desk.focusedWindowId) return
+    inFront.current = desk.focusedWindowId
+    const desktop = area.current, focus = desktop?.ownerDocument.activeElement
+    const at = focus && focus !== desktop?.ownerDocument.body ? focus : lastPress.current
+    if (!active || !desktop || !at?.closest(".dock, .system-bar, .agents-panel") || at.matches("input, textarea") || layerOpen(desktop.ownerDocument)) return
+    const frame = [...desktop.querySelectorAll<HTMLElement>("[data-window-id]")].find(node => node.dataset.windowId === desk.focusedWindowId)
+    if (frame && !frame.closest("[inert], [hidden]")) frame.focus({ preventScroll: true })
+  }, [area, active, desk.focusedWindowId])
+  // The windows themselves: at once, also when something else than a press took one away.
+  const shown = `${desk.id} ${desk.focusedWindowId} ${desk.windows.map(frame => `${frame.id}:${frame.minimized ? "away" : ""}`).join(" ")}`
+  const before = useRef(shown)
+  useEffect(() => {
+    if (before.current === shown) return
+    before.current = shown
+    restore.current()
+  }, [shown])
+}
