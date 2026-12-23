@@ -11,7 +11,7 @@ pub(crate) use internal_prompts::{
 mod metaagent_task;
 mod owner;
 mod prompt_queue;
-pub(crate) use prompt_queue::KERNEL_PROMPT_CLIENT_PREFIX;
+pub(crate) use prompt_queue::{PromptWriter, KERNEL_PROMPT_CLIENT_PREFIX};
 mod prompt_runtime;
 mod queued_agent_message;
 pub use queued_agent_message::QueuedAgentMessage;
@@ -111,8 +111,8 @@ pub use types::{
     CreateSessionRequest, HandoffChangeLine, HandoffChangeOp, HandoffKind, HandoffReason,
     HandoffTarget, MetaagentTask, MetaagentTaskStatus, PromptAttachment, PromptCancellation,
     PromptCompletion, PromptOrigin, PromptQueueItem, PromptStatus, PromptSubmissionOutcome,
-    PromptWriter, QueuedMetaagentTask, ResponsibleForWorkflow, ResponsibleNotice,
-    ResponsibleNoticeKind, RuntimeHandoff, RuntimeInteraction, RuntimeInteractionBrowserRect,
+    QueuedMetaagentTask, ResponsibleForWorkflow, ResponsibleNotice, ResponsibleNoticeKind,
+    RuntimeHandoff, RuntimeInteraction, RuntimeInteractionBrowserRect,
     RuntimeInteractionBrowserRegion, RuntimeInteractionBrowserVerification,
     RuntimeInteractionBrowserVerificationOutcome, RuntimeInteractionBrowserVerificationResult,
     RuntimeInteractionChoice, RuntimeInteractionChoiceStyle, RuntimeInteractionCustomChoice,
