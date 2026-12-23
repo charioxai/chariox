@@ -3,7 +3,7 @@
 import "../test-dom.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
-import { act, useRef, useState } from "react"
+import { act, useLayoutEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { createDataStore, type KernelsState, type Navigator } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
@@ -121,6 +121,18 @@ for (const phone of [false, true]) test(`a tab and a row in one command: the tab
   assert.equal(code(await machines.view({ tab: "machines", expand: "Nowhere" })), "node_not_found")
   assert.equal(code(await machines.view({ tab: "images", expand: "Studio" })), "invalid_input")
   assert.deepEqual(await machines.view({ tab: "images" }), { ok: true, detail: { tab: "images" } })
+})
+
+test("the table answers a command from the moment it is on screen", async t => {
+  let sent: ReturnType<typeof sendMachineCommand> | undefined
+  function Opened() {
+    useLayoutEffect(() => { sent ??= sendMachineCommand(document, { kind: "view", toggle: "Studio" }) }, [])
+    return <Table/>
+  }
+  const table = await show(t, <Opened/>)
+  assert.deepEqual(await sent, { ok: true, detail: { toggle: "Studio" } })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.ok(table.shown().includes("k-studio"))
 })
 
 test("on a phone a row opens as its own page, and the Images tab closes it", async t => {

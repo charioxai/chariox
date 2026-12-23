@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Commands for the Machines & Kernels surfaces (S5 UI actions).
 // Each command runs the component's own real React handler; no synthetic clicks.
-import { useEffect, type RefObject } from "react"
+import { useLayoutEffect, type RefObject } from "react"
 
 export type MachineCommand =
   | {
@@ -157,9 +157,10 @@ export function runMachinesTabCommand(envelope: MachineCommandEnvelope, doc: Doc
   })())
 }
 
-/** Listens for Machines & Kernels commands on the owning document while the component's element is mounted. */
+/** Listens for Machines & Kernels commands on the owning document while the component's element is mounted. It listens from the moment the
+ * component is on screen: a command that waited for the tab goes to its table right then. */
 export function useMachineCommands(ref: RefObject<HTMLElement | null>, run: (envelope: MachineCommandEnvelope) => void): void {
-  useEffect(() => {
+  useLayoutEffect(() => {
     const doc = ref.current?.ownerDocument
     if (!doc) return
     const listener = (event: Event) => run((event as CustomEvent<MachineCommandEnvelope>).detail)
