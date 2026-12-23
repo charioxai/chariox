@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { exactDateTime } from "../clock-time.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
@@ -70,8 +71,8 @@ test("providerUsageView and agentContextView reuse cached Intl formatters and pr
   let numLocaleCalls = 0
   const resetsAt = Date.UTC(2026, 10, 24, 16, 0, 0)
   const observedAt = Date.UTC(2026, 10, 24, 15, 30, 0)
-  const expectedResets = new Date(resetsAt).toLocaleString()
-  const expectedObserved = new Date(observedAt).toLocaleString()
+  const expectedResets = exactDateTime(resetsAt)
+  const expectedObserved = exactDateTime(observedAt)
   const expectedTokens = `${(123_456).toLocaleString()} / ${(200_000).toLocaleString()} tokens`
 
   Date.prototype.toLocaleString = function (...args: Parameters<Date["toLocaleString"]>) {

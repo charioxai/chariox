@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
+import { clockTime } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
@@ -27,7 +28,6 @@ const wholeDate = (date: Date) => Date.UTC(date.getFullYear(), date.getMonth(), 
 const shortDateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })
 const monthYearFormat = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" })
 const fullDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "full" })
-const shortTimeFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" })
 const shortDate = (date: Date) => shortDateFormat.format(date)
 const WEEKDAYS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] as const
 
@@ -56,7 +56,7 @@ const Agenda = memo(function Agenda({ events, date }: { events: readonly Calenda
   }, [events, date])
   function row(event: typeof selected[number]) {
     const start = new Date(event.start)
-    const time = event.allDay ? "All day" : shortTimeFormat.format(start)
+    const time = event.allDay ? "All day" : clockTime(start)
     return <div key={event.id} className="agent-option-row">
       <span>{event.start < dayStart ? "Ongoing" : event.start >= tomorrow ? shortDate(start) + " · " + time : time}</span>
       <div className="room-footer-value">{event.title}</div>

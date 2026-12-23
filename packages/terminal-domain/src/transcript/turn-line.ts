@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { clockTime, dateAndClockTime } from "../clock-time.js"
 import { activityCountsSummary, editedFilesInTitle, toolActivityKind } from "./activity-label.js"
 import { parseToolDisplay } from "./tool-display.js"
 
@@ -12,9 +13,6 @@ export interface TurnLineItem {
   readonly blob?: { readonly callId?: string; readonly title: string }
 }
 
-// Building a formatter costs far more than using one, and every render of a turn line formats its time.
-let sentTimeFormat: Intl.DateTimeFormat | undefined
-let sentDayFormat: Intl.DateTimeFormat | undefined
 let cachedDayStart = Number.NaN
 let cachedDayEnd = Number.NaN
 
@@ -30,8 +28,7 @@ function isSameLocalDay(timestampMs: number, nowMs: number): boolean {
 
 /** When a prompt was sent, as a chat says it: the time for today, the day and time before that. */
 export function formatSentAt(timestampMs: number, nowMs = Date.now()): string {
-  if (isSameLocalDay(timestampMs, nowMs)) return (sentTimeFormat ??= new Intl.DateTimeFormat(undefined, { timeStyle: "short" })).format(timestampMs)
-  return (sentDayFormat ??= new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })).format(timestampMs)
+  return isSameLocalDay(timestampMs, nowMs) ? clockTime(timestampMs) : dateAndClockTime(timestampMs)
 }
 
 export function formatTurnDuration(durationMs: number): string {

@@ -17,6 +17,7 @@ import {
   IconUrgent,
   IconVolume,
 } from "@tabler/icons-react"
+import { clockTime } from "@chariox/terminal-domain"
 import type {
   DeviceLockState,
   KernelId,
@@ -62,11 +63,10 @@ const EMERGENCY_KEYS: readonly { readonly key: string; readonly letters: string 
   { key: "#", letters: "" },
 ]
 
-let lockTimeFormat: Intl.DateTimeFormat | null = null
 let lockDateFormat: Intl.DateTimeFormat | null = null
 
 function formatClock(now: Date): { readonly time: string; readonly date: string } {
-  const time = (lockTimeFormat ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false })).format(now)
+  const time = clockTime(now)
   const date = (lockDateFormat ??= new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" })).format(now)
   return { time, date }
 }

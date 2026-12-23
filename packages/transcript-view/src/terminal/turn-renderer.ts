@@ -861,6 +861,7 @@ export function formatSystemDateTime(
   return options.formatDateTime?.(timestampMs) ?? formatLocalInstant(timestampMs, {
     dateStyle: "short",
     timeStyle: "medium",
+    hourCycle: "h23",
   }) ?? ""
 }
 

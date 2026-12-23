@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Fragment, createContext, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
-import type { OutlineKernel, VaultEntry } from "@chariox/terminal-domain"
+import { dateAndClockTime, type OutlineKernel, type VaultEntry } from "@chariox/terminal-domain"
 import { DataTable, type DataTableColumn } from "../data-table.js"
 import { PhoneSheet } from "../phone-sheet.js"
 import { Overlay } from "../overlay.js"
@@ -12,8 +12,7 @@ import { Icon } from "../icon.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
 
 export type VaultEntryAction = "details" | "activity" | "replace" | "delete"
-const entryDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
-const date = (value: number | null) => value === null ? "—" : entryDateFormat.format(value)
+const date = (value: number | null) => value === null ? "—" : dateAndClockTime(value)
 
 const RowActions = memo(function RowActions({ entry, choose }: { readonly entry: VaultEntry; readonly choose: (action: VaultEntryAction) => void }) {
   const compact = useCompact()

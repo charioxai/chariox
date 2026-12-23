@@ -5,6 +5,7 @@
 // attribution, failed-send inline retry, and incoming-SMS rules.
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
 import {
+  clockTime,
   dictationSetupKey,
   insertDictatedWords,
   type ClientStorage,
@@ -52,13 +53,12 @@ export interface MessagesWindowProps {
 
 type ViewMode = "threads" | "compose" | "rules"
 
-let messageTimeFormat: Intl.DateTimeFormat | null = null
 let messageDateFormat: Intl.DateTimeFormat | null = null
 
 function formatShortTime(timestampMs: number, nowMs: number): string {
   const diffDays = Math.floor((nowMs - timestampMs) / 86_400_000)
   if (diffDays <= 0) {
-    return (messageTimeFormat ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" })).format(timestampMs)
+    return clockTime(timestampMs)
   }
   return (messageDateFormat ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })).format(timestampMs)
 }

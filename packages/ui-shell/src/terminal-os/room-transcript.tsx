@@ -5,7 +5,7 @@
 import { memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
-import { type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, mergeTerminalToolCallAndOutputSnapshots, parseToolSnapshotRecord, readNonEmptyString, turnRows, type LongMessage, parseToolDisplay, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId } from "@chariox/terminal-domain"
+import { clockTime, dayAndClockTime, type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, mergeTerminalToolCallAndOutputSnapshots, parseToolSnapshotRecord, readNonEmptyString, turnRows, type LongMessage, parseToolDisplay, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId } from "@chariox/terminal-domain"
 import { agentMessageDisplay, renderFreeformTranscriptEntry, steeredTag } from "../terminal/freeform-transcript-renderer.js"
 import { projectTerminalHistoryEntry } from "../terminal/history-output-records.js"
 import { entryHistorySequences, mergeTerminalOutputEntry } from "../terminal/output-entry-state.js"
@@ -114,7 +114,7 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
     return historyEntries(ordered, agentId, "room-notices")
   }, [agentId, roomNotices, showStart, transcript.notices])
   return <PaneMentionContext.Provider value={context}><PaneOpenRowsContext.Provider value={session}>
-    {transcript.paging ? <div className="ap-skeleton" role="status" aria-label="Loading earlier turns"><i /><b /><b /></div> : showStart ? <p className="ap-start">Start of conversation{transcript.turns.length > 0 ? ` · ${startFormat().format(transcript.turns[0]!.started_at_ms)}` : ""}</p> : null}
+    {transcript.paging ? <div className="ap-skeleton" role="status" aria-label="Loading earlier turns"><i /><b /><b /></div> : showStart ? <p className="ap-start">Start of conversation{transcript.turns.length > 0 ? ` · ${dayAndClockTime(transcript.turns[0]!.started_at_ms)}` : ""}</p> : null}
     {leadingNotices.length > 0 ? <div className="ap-notices" data-room-notices>{leadingNotices.map(entry => entry.role === "error" ? <p key={entry.key} data-entry-key={entry.key} className="pane-transcript-progress" role="alert">{entry.text}</p> : <TranscriptEntry key={entry.key} entry={entry} />)}</div> : null}
     {whole ? null : <span hidden ref={mark} data-transcript-progress />}
     {transcript.turns.map(turn => {
@@ -124,10 +124,6 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
     })}
   </PaneOpenRowsContext.Provider></PaneMentionContext.Provider>
 })
-
-// Building a formatter costs far more than using one; the conversation's start is formatted on every render.
-let start: Intl.DateTimeFormat | undefined
-const startFormat = () => start ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
 
 const record = (value: unknown): Record<string, unknown> | undefined => value && typeof value === "object" ? value as Record<string, unknown> : undefined
 
@@ -597,8 +593,6 @@ const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false }:
 const markdownSourceHtml = (state: "loading" | "failed") => (text: string) => `<div class="ap-md"${state === "loading" ? " data-markdown-pending" : ""}>${text.split(/\n{2,}/).map(paragraph => `<p>${escapeHtml(paragraph)}</p>`).join("")}</div>`
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, character => `&#${character.charCodeAt(0)};`)
 
-const clockFormat = () => clock ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
-let clock: Intl.DateTimeFormat | undefined
 
 /**
  * Claude summarising the conversation to free context. Running it is a live call row, so the agent never looks stuck;
@@ -612,7 +606,7 @@ const CompactionRow = memo(function CompactionRow({ entry }: { readonly entry: T
   }
   const summary = compaction.summary.trim()
   return <details data-entry-key={entry.key} className="ap-compaction">
-    <summary>Context compacted{entry.createdAtMs ? <time dateTime={new Date(entry.createdAtMs).toISOString()}> · {clockFormat().format(entry.createdAtMs)}</time> : null}</summary>
+    <summary>Context compacted{entry.createdAtMs ? <time dateTime={new Date(entry.createdAtMs).toISOString()}> · {clockTime(entry.createdAtMs)}</time> : null}</summary>
     {summary ? <pre className="ap-compaction-summary">{summary}</pre> : <p className="ap-compaction-summary missing">Summary unavailable</p>}
   </details>
 })
