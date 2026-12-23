@@ -4,8 +4,8 @@ const SHOWN_FOR_MS = 6000;
 
 /**
  * The bar that offers to bring the last deleted photo or video back. It shows for a moment after a deletion, by the
- * person or by an agent, and once when Camera opens. Its time runs only while the album is in view (`isInView`) and
- * neither the pointer nor the keyboard is on the bar. After an Undo that failed it stays, so the person can try again.
+ * person or by an agent, and once when Camera opens. It goes by itself only while the person can see it (`isInView`) and
+ * neither the pointer nor the keyboard is on it. After an Undo that failed it stays, so the person can try again.
  */
 export function createUndoBar({
   bar,
@@ -25,7 +25,10 @@ export function createUndoBar({
   const hold = () => clearTimer(timer);
   const run = () => {
     hold();
-    if (offered && !stays && isInView()) timer = setTimer(hide, SHOWN_FOR_MS);
+    if (offered && !stays && isInView()) timer = setTimer(expire, SHOWN_FOR_MS);
+  };
+  const expire = () => {
+    if (isInView()) hide();
   };
   const hide = () => {
     hold();
@@ -60,7 +63,7 @@ export function createUndoBar({
         hide();
       }
     },
-    /** The album came into view. */
+    /** The bar came into view: its time starts anew. */
     run,
   };
 }

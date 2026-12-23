@@ -81,6 +81,19 @@ test('row 1762: the bar waits under the pointer, the keyboard and out of view, a
   assert.equal(bar.hidden, true, 'an agent brought it back');
 });
 
+test('row 1762: the bar is still there when the person comes back after its time ran out unseen', () => {
+  const { bar, seen, undoBar } = makeBar();
+  undoBar.follow([deletion('a.jpg', 10)]);
+  seen.inView = false;
+  seen.timer.run();
+  assert.equal(bar.hidden, false);
+  seen.inView = true;
+  undoBar.run();
+  assert.equal(seen.timer.ms, 6000);
+  seen.timer.run();
+  assert.equal(bar.hidden, true);
+});
+
 test('row 1762: camera_undo_delete is declared for agents and the person and asks the machine for that file', async () => {
   register('data:text/javascript,' + encodeURIComponent(`
 export async function resolve(specifier, context, next) {

@@ -253,7 +253,7 @@ const undoBar = createUndoBar({
   text: el('undo-text'),
   undo: el('btn-undo'),
   dismiss: el('btn-undo-dismiss'),
-  isInView: isGalleryGridVisible,
+  isInView: () => !document.hidden && isGalleryGridVisible(),
   onUndo: undoDelete,
 });
 
@@ -724,6 +724,7 @@ function wireEvents() {
         .catch(() => {});
       return;
     }
+    undoBar.run();
     const wasPausedByHide = state.viewfinderPausedByHide === true;
     state.viewfinderPausedByHide = false;
     previewLoop.start();
