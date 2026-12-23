@@ -45,7 +45,7 @@ test("the kiosk follows its own machine's device feed across windows and hides m
   assert.deepEqual(kernel.resourceWatches.filter(w => w.resource === "device_area").map(w => w.params.area).sort(), ["lock", "network"])
 })
 
-test("the Wi-Fi bars follow the link: full from -67 dBm, and no weak bar while the strength is not measured", async t => {
+test("the Wi-Fi bars follow the link: full from about -67 dBm, and no weak bar while the strength is not measured", async t => {
   const { doc, kernel } = await mount(t, { compact: true, url, entries: [...entries] })
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
   const push = async (area: string, result: unknown) => {
@@ -59,10 +59,10 @@ test("the Wi-Fi bars follow the link: full from -67 dBm, and no weak bar while t
     const icon = doc.querySelector(".phone-status-bar [aria-label^='Wi-Fi']")!
     return [icon.getAttribute("aria-label"), ...[...icon.querySelectorAll("path")].map(arc => Number(arc.getAttribute("opacity")))]
   }
-  assert.deepEqual(await drawn(55), ["Wi-Fi 55 percent, 4 of 4 bars", 1, 1, 1])
-  assert.deepEqual(await drawn(54), ["Wi-Fi 54 percent, 3 of 4 bars", 1, 1, .25])
-  assert.deepEqual(await drawn(39), ["Wi-Fi 39 percent, 2 of 4 bars", 1, .25, .25])
-  assert.deepEqual(await drawn(24), ["Wi-Fi 24 percent, 1 of 4 bars", .25, .25, .25])
+  assert.deepEqual(await drawn(53), ["Wi-Fi 53 percent, 4 of 4 bars", 1, 1, 1])
+  assert.deepEqual(await drawn(52), ["Wi-Fi 52 percent, 3 of 4 bars", 1, 1, .25])
+  assert.deepEqual(await drawn(44), ["Wi-Fi 44 percent, 2 of 4 bars", 1, .25, .25])
+  assert.deepEqual(await drawn(37), ["Wi-Fi 37 percent, 1 of 4 bars", .25, .25, .25])
   assert.deepEqual(await drawn(0), ["Wi-Fi connected", .6, .6, .6])
 })
 

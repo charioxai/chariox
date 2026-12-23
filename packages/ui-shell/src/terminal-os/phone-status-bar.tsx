@@ -39,9 +39,10 @@ const SimLockedIcon = memo(function SimLockedIcon({ label }: { label: string }) 
   </svg>
 })
 
-/** Percent from which 2, 3 and 4 of the bars are drawn. NetworkManager's percent falls in a straight line from -40 dBm (100)
- * to -100 dBm (0), so a very good link of -67 dBm is only 55 %: even quarters would show it as half. */
-const WIFI_BARS_FROM = [25, 40, 55]
+/** Percent from which 2, 3 and 4 of the bars are drawn. NetworkManager has two scales: a scan gives -40 dBm = 100 and -100 dBm = 0,
+ * a joined network can also be measured by its driver, with -20 dBm = 100 and -90 dBm = 30. On both, these limits mean about
+ * -80, -74 and -67 dBm; even quarters would draw a very good link of -67 dBm as three bars and never a weak one. */
+const WIFI_BARS_FROM = [38, 45, 53]
 
 const Wifi = memo(function Wifi({ strength }: { strength: number }) {
   // A joined network with 0 has no measured strength: NetworkManager names no access point for a while after a move.
