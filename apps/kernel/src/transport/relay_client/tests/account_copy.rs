@@ -101,6 +101,16 @@ async fn wait_for_copy_peer(registry: Arc<RwLock<chariox_relay::server::RelayReg
     }
     panic!("account-copy peer did not register in its enrolled realm");
 }
+/// The relay lists a kernel a moment before that kernel knows it is connected. Only then does it search other machines.
+async fn wait_until_connected(state: &RwLock<crate::transport::relay_client::RelayClientState>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.read().await.connected() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the kernel must learn that its relay connection is up");
+}
 async fn source_request(
     router: &CommandRouter,
     request: serde_json::Value,
@@ -2767,7 +2777,7 @@ fn account_copy_pull_and_push_newer_peer_decode_refusals_through_encrypted_relay
         let (stop_local, stopped_local) = watch::channel(false);
         let local_task = tokio::spawn(run_daemon_relay_connector_with_router_and_static_relay(
             local_router.clone(),
-            local_state,
+            local_state.clone(),
             stopped_local,
             url.clone(),
             local.relay_token.clone().unwrap(),
@@ -2906,7 +2916,7 @@ fn account_copy_pull_and_push_newer_peer_decode_refusals_through_encrypted_relay
             }
         });
 
-        wait_for_copy_peer(registry.clone(), &local.daemon_id).await;
+        wait_until_connected(&local_state).await;
         wait_for_copy_peer(registry.clone(), &peer_cfg.daemon_id).await;
 
         let peer_thumb =
@@ -2986,6 +2996,44 @@ fn account_copy_pull_and_push_newer_peer_decode_refusals_through_encrypted_relay
         let _ = cloud_task.await;
         let _ = stop_relay.send(());
         let _ = relay_task.await;
+    });
+}
+
+/// Row 1834: a copy asked for before this machine is connected names the connection, not a missing account.
+#[test]
+fn a_copy_asked_for_before_this_machine_is_connected_says_so() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("account-copy-not-connected", move || async move {
+        let _home = RelayTestHome::new();
+        let root = PathBuf::from(std::env::var_os("CHARIOX_HOME").unwrap());
+        let local = config(&root, "local-kernel");
+        let peer = config(&root, "remote-peer");
+        let app = Arc::new(Mutex::new(DaemonApp::bootstrap(local).unwrap()));
+        let router = CommandRouter::with_interactive_capacity_from_app(app, 16);
+        let refused = source_request(
+            &router,
+            serde_json::json!({
+                "CopyProviderAccountFromKernel": {
+                    "provider": "claude",
+                    "account_profile": "source-claude-profile",
+                    "operation_id": "pull-before-connected",
+                    "source_kernel_id": peer.daemon_id,
+                    "source_key_thumbprint":
+                        crate::runtime::terminal_pairings::public_key_thumbprint(&peer.relay_public_key),
+                    "replace": false,
+                }
+            }),
+        )
+        .await
+        .expect_err("nothing can be copied before this machine is connected");
+        let public = crate::transport::kernel_protocol::map_kernel_error(&refused);
+        assert_eq!(public.code, "provider_account_copy_unavailable");
+        assert!(public.retryable);
+        assert!(
+            public.message.contains("This machine is not connected"),
+            "{}",
+            public.message
+        );
     });
 }
 
@@ -3114,7 +3162,7 @@ fn row1003_copy_offers_name_each_kernel_machine_in_full() {
         let (stop_local, stopped_local) = watch::channel(false);
         let local_task = tokio::spawn(run_daemon_relay_connector_with_router_and_static_relay(
             local_router.clone(),
-            local_state,
+            local_state.clone(),
             stopped_local,
             url.clone(),
             local.relay_token.clone().unwrap(),
@@ -3189,7 +3237,7 @@ fn row1003_copy_offers_name_each_kernel_machine_in_full() {
         let (stop_a, task_a) = spawn_peer(peer_a.clone(), url.clone());
         let (stop_b, task_b) = spawn_peer(peer_b.clone(), url.clone());
 
-        wait_for_copy_peer(registry.clone(), &local.daemon_id).await;
+        wait_until_connected(&local_state).await;
         wait_for_copy_peer(registry.clone(), &peer_a.daemon_id).await;
         wait_for_copy_peer(registry.clone(), &peer_b.daemon_id).await;
 
