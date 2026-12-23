@@ -141,6 +141,20 @@ for (const phone of [false, true]) test(`a tab and a row in one command: the tab
   assert.deepEqual(await machines.view({ tab: "images" }, () => machines.host.querySelector("[data-tab='images']") !== null, "Images tab shown"), { ok: true, detail: { tab: "images" } })
 })
 
+test("the machine table takes a command from the moment its tab shows", async t => {
+  const machines = await show(t, <Window/>)
+  const frame = machines.host.querySelector("[data-tab]")!
+  // A mutation is reported right after React put the tab on screen, before the effects that run later.
+  const first = new Promise<Awaited<ReturnType<typeof sendMachineCommand>>>(resolve => {
+    const observer = new window.MutationObserver(() => { observer.disconnect(); resolve(sendMachineCommand(document, { kind: "view", expand: "Studio" })) })
+    observer.observe(frame, { attributes: true, attributeFilter: ["data-tab"] })
+    t.after(() => observer.disconnect())
+  })
+  await sendMachineCommand(document, { kind: "view", tab: "machines" })
+  assert.deepEqual(await first, { ok: true, detail: { expand: "Studio" } })
+  await machines.waitFor(() => machines.shown().includes("k-studio"), "Studio expanded")
+})
+
 test("on a phone a row opens as its own page, and the Images tab closes it", async t => {
   const media = window.matchMedia
   Object.assign(window, { matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }) })
