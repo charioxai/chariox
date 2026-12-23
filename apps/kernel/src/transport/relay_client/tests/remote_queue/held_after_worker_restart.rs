@@ -129,6 +129,35 @@ impl RemoteQueueFixture {
             .count()
     }
 
+    async fn wait_until_the_turn_is_over(&self) {
+        for _ in 0..200 {
+            if self.home_active_prompt().await.is_none() {
+                return;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the turn goes on: {:?}", self.home_active_prompt().await);
+    }
+
+    async fn wait_until_the_task_ended(&self, prompt: &str, what: &str) {
+        let store = self.app_home.lock().await.durable_state_store();
+        let limit = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let task = store
+                .agent_turn_task(&self.session_id, &self.agent_id, prompt)
+                .expect("the task should load")
+                .expect("every message has a task");
+            if task.state != crate::durable_state::agent_lifecycle::ExecutionState::Working {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < limit,
+                "the task of {what} is still open: {task:?}"
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn wait_until_not_queued(&self, text: &str) {
         let limit = tokio::time::Instant::now() + HOLD_ENDS_WITHIN;
         while self.queued_prompt_texts().await.contains(&text.to_string()) {
@@ -412,6 +441,132 @@ fn stop_on_an_idle_agent_loses_no_waiting_message() {
             "{answer:?}"
         );
         fixture.finish().await;
+        unsafe { std::env::remove_var("CHARIOX_ROOM_AGENT_TOOLS") };
+    });
+}
+
+/// The hold ended, but the first try to start what waits came too early (the end of the turn was
+/// still being written) and nobody tried again: the agent stood idle with a waiting message.
+#[test]
+fn what_waits_starts_although_nothing_started_it_when_the_hold_ended() {
+    crate::test_support::isolated_env_test!();
+    held_test("held-nobody-started", |fixture| async move {
+        let held = fixture.hold_a_message(true).await;
+        let run = fixture.complete_worker_turn().await;
+        fixture.project_first_completion(&held.first, run).await;
+        fixture.wait_until_the_turn_is_over().await;
+        {
+            // The held message left the queue; the shown copy of the queue still names it.
+            let app = fixture.app_home.lock().await;
+            let session = app.sessions().get_session(&fixture.session_id).unwrap();
+            assert!(app
+                .prompt_state_owner()
+                .remove_queued_prompt(&session, &fixture.agent_id, &held.id)
+                .is_some());
+        }
+        fixture.ask_for_the_receipt(&held);
+        fixture.wait_until_the_worker_ran(BEHIND).await;
+        sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(fixture.worker_deliveries_of(BEHIND).await, 1);
+        assert_eq!(fixture.worker_deliveries_of(HELD).await, 0);
+        fixture.finish().await;
+    });
+}
+
+/// The live fault: 48 ms after the turn, its end was still publishing the queue it had read
+/// before the hold ended. The start of what waits read that older queue, found the held message
+/// in front and gave up without a word.
+#[test]
+fn what_waits_starts_while_the_ending_still_shows_the_older_queue() {
+    crate::test_support::isolated_env_test!();
+    held_test("held-older-queue", |fixture| async move {
+        let held = fixture.hold_a_message(true).await;
+        RemoteLeaseRuntime::new(&mut *fixture.app_worker.lock().await)
+            .mark_leased_prompt_steer_accepted(
+                &held.leased_agent,
+                &held.id,
+                &held.first,
+                &held.worker_run,
+            )
+            .expect("the agent's program took the message");
+        let run = fixture.complete_worker_turn().await;
+        fixture.project_first_completion(&held.first, run).await;
+        fixture.wait_until_the_turn_is_over().await;
+        let (shown, owner, session) = {
+            let app = fixture.app_home.lock().await;
+            (
+                app.agent_runtime_projection_store(),
+                app.prompt_state_owner(),
+                app.sessions().get_session(&fixture.session_id).unwrap(),
+            )
+        };
+        let agent = fixture.agent_id.clone();
+        let front = owner.state_parts(&session, &agent).1[0].clone();
+        assert_eq!(front.id(), held.id);
+        let ending = std::thread::spawn(move || {
+            let limit = std::time::Instant::now() + HOLD_ENDS_WITHIN;
+            let mut left = None;
+            // Until shortly after the held message left the queue.
+            while left.is_none_or(|left: std::time::Instant| left.elapsed().as_millis() < 300)
+                && std::time::Instant::now() < limit
+            {
+                shown.update_agent_prompt_state(session.id(), &agent, None, Some(front.clone()), 2);
+                let queued = owner.state_parts(&session, &agent).1;
+                if left.is_none() && queued.iter().all(|prompt| prompt.id() != front.id()) {
+                    left = Some(std::time::Instant::now());
+                }
+            }
+        });
+        fixture.ask_for_the_receipt(&held);
+        fixture.wait_until_the_worker_ran(BEHIND).await;
+        sleep(Duration::from_millis(1_500)).await;
+        ending.join().expect("the ending's thread");
+        assert_eq!(fixture.worker_deliveries_of(BEHIND).await, 1);
+        assert_eq!(fixture.worker_deliveries_of(HELD).await, 0);
+        assert_eq!(fixture.conversation_entries_with(HELD).await, 1);
+        fixture.finish().await;
+    });
+}
+
+/// A message whose hold ends after its turn has no turn of its own and no turn left to end with:
+/// its task ends with the hold. Left open, Stop took it for work, and two minutes later the
+/// conversation said "Stopped" about a turn that never was.
+#[test]
+fn the_task_of_a_message_whose_hold_ends_after_its_turn_ends_too() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("held-task", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        unsafe { std::env::set_var("CHARIOX_ROOM_AGENT_TOOLS", "1") };
+        for confirmed in [true, false] {
+            let mut fixture = RemoteQueueFixture::start("held-task").await;
+            let held = fixture.hold_a_message(confirmed).await;
+            if confirmed {
+                RemoteLeaseRuntime::new(&mut *fixture.app_worker.lock().await)
+                    .mark_leased_prompt_steer_accepted(
+                        &held.leased_agent,
+                        &held.id,
+                        &held.first,
+                        &held.worker_run,
+                    )
+                    .expect("the agent's program took the message");
+            } else {
+                fixture.lose_the_worker().await;
+            }
+            fixture
+                .project_first_completion(&held.first, held.worker_run.clone())
+                .await;
+            fixture.wait_until_the_turn_is_over().await;
+            fixture
+                .wait_until_the_task_ended(&held.first, "the turn")
+                .await;
+            fixture.ask_for_the_receipt(&held);
+            fixture.wait_until_not_queued(HELD).await;
+            fixture
+                .wait_until_the_task_ended(&held.id, "the message")
+                .await;
+            fixture.finish().await;
+        }
         unsafe { std::env::remove_var("CHARIOX_ROOM_AGENT_TOOLS") };
     });
 }

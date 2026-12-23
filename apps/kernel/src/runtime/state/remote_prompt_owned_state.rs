@@ -2180,6 +2180,40 @@ mod tests {
         std::fs::remove_dir_all(vault.parent().unwrap()).unwrap();
     }
 
+    /// The queue is read before the ending is written. A held message that leaves the queue in
+    /// between must not take the turn of the one behind it.
+    #[tokio::test]
+    async fn the_ending_starts_what_waits_now_not_what_waited_before() {
+        let (runtime, session, agent, attachment, binding) =
+            mp11_fixture(crate::DaemonConfig::for_tests()).await;
+        let first = mp11_submit(&runtime, &session, &agent, &attachment, "first");
+        let held = mp11_submit(&runtime, &session, &agent, &attachment, "held");
+        let behind = mp11_submit(&runtime, &session, &agent, &attachment, "behind");
+        let room = runtime.owned.session_store.get_session(&session).unwrap();
+        assert!(runtime
+            .owned
+            .prompt_state_owner
+            .remove_queued_prompt(&room, &agent, held.id())
+            .is_some());
+        let completion = runtime
+            .owned
+            .complete_remote_prompt_owner_for_receipt(
+                &session,
+                &agent,
+                "worker-run-1",
+                Some(&held),
+                None,
+                None,
+                None,
+                Some((first.id(), &binding)),
+            )
+            .expect("the ending does not fail over a message that left the queue");
+        assert_eq!(
+            completion.started_next.as_ref().map(PromptQueueItem::id),
+            Some(behind.id())
+        );
+    }
+
     #[tokio::test]
     async fn mp11_completion_receipt_cannot_settle_successor_or_rebound_prompt() {
         let (runtime, session, agent, attachment, binding) =

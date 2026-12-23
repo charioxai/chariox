@@ -1200,13 +1200,20 @@ async fn wake_reaches_a_leased_agent_after_its_worker_restarts() {
 
 #[test]
 fn an_urgent_message_the_worker_lost_inside_its_delivery_ends_with_the_restart() {
-    run_test(urgent_message_the_worker_lost_inside_its_delivery_ends_with_the_restart);
+    run_test(|| urgent_message_the_worker_lost_inside_its_delivery_ends(false));
+}
+
+/// The agent already has another lease when the home asks: nobody can answer for the old one.
+/// Base: the message stayed uncertain for ever and held every later one.
+#[test]
+fn an_urgent_message_whose_lease_is_gone_ends_too() {
+    run_test(|| urgent_message_the_worker_lost_inside_its_delivery_ends(true));
 }
 
 /// The worker restarts while it hands an agent's urgent message to the running turn: nobody
 /// knows whether the turn had it. It ends as undelivered, is not sent again, and the next
 /// message goes on. Base: the home asked the worker for ever and held every later message.
-async fn urgent_message_the_worker_lost_inside_its_delivery_ends_with_the_restart() {
+async fn urgent_message_the_worker_lost_inside_its_delivery_ends(lease_replaced: bool) {
     let _tools = with_room_tools();
     let mut fixture = LiveWorker::start().await;
     let worker = start_agent_worker(&fixture, agent_worker_state(&fixture)).await;
@@ -1257,7 +1264,22 @@ async fn urgent_message_the_worker_lost_inside_its_delivery_ends_with_the_restar
         .agent_event_for_prompt(&room, &leased, &steer)
         .unwrap()
         .map(|event| event.state);
-    let worker = worker.restart(&fixture).await;
+    let worker = if lease_replaced {
+        let mut replacement = remote.clone();
+        replacement.leased_agent_id = "leased-agent-after-a-new-lease".into();
+        replacement.active_worker_provider_run_id = None;
+        fixture
+            .home
+            .app
+            .lock()
+            .await
+            .agents()
+            .bind_remote_execution(&leased, replacement)
+            .unwrap();
+        worker
+    } else {
+        worker.restart(&fixture).await
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     let ended = loop {
         let event = store
