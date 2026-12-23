@@ -52,18 +52,72 @@ export function queuedJobWaitLabel(state: Waiting): string {
   return `waiting for ${state.reason === "disk" ? "disk space" : "memory"}, ${place}`
 }
 
-export function queuedJobRate(estimate: NonNullable<SessionProcess["estimate"]>): { rate: string; rateDetail: string } {
-  const money = (amount: number) => {
-    const safe = Number.isFinite(amount) && amount >= 0 ? amount : 0
-    try {
-      return new Intl.NumberFormat("en-US", { style: "currency", currency: estimate.currency, maximumSignificantDigits: 2 }).format(safe)
-    } catch {
-      const code = typeof estimate.currency === "string" && estimate.currency.trim() ? estimate.currency.trim() : "USD"
-      return `${safe.toFixed(2)} ${code}`
+const rentalPriceFormatters = new Map<string, Intl.NumberFormat>()
+const MAX_RENTAL_PRICE_FORMATTERS = 32
+
+function rentalCurrencyFormatter(currency: string, fractionDigits: number): Intl.NumberFormat {
+  const key = `${currency}:${fractionDigits}`
+  let formatter = rentalPriceFormatters.get(key)
+  if (!formatter) {
+    formatter = new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency,
+      minimumFractionDigits: fractionDigits,
+      maximumFractionDigits: fractionDigits,
+    })
+    if (rentalPriceFormatters.size >= MAX_RENTAL_PRICE_FORMATTERS) {
+      const oldest = rentalPriceFormatters.keys().next().value
+      if (oldest !== undefined) rentalPriceFormatters.delete(oldest)
     }
+    rentalPriceFormatters.set(key, formatter)
   }
-  const amount = Number.isFinite(estimate.amount_micros) && estimate.amount_micros >= 0 ? estimate.amount_micros / 1_000_000 : 0
-  const rate = estimate.kind === "estimate" && amount < 0.01 ? `< ${money(0.01)}` : money(amount)
+  return formatter
+}
+
+/**
+ * Formats a rental price in micros without ever rounding below the real amount:
+ * zero and amounts >= 1.00 always use two decimal places (rounded up to cents);
+ * positive amounts < 1.00 keep as many decimal places as the real price needs,
+ * at least two decimals, never rounded below the real price.
+ */
+export function formatRentalMicros(amountMicros: number, currency: string): string {
+  const micros = Number.isFinite(amountMicros) && amountMicros > 0 ? Math.ceil(amountMicros) : 0
+  let value: number
+  let fractionDigits: number
+  if (micros === 0) {
+    value = 0
+    fractionDigits = 2
+  } else if (micros >= 1_000_000) {
+    const cents = Math.floor((micros + 9_999) / 10_000)
+    value = cents / 100
+    fractionDigits = 2
+  } else {
+    const frac = String(micros).padStart(6, "0").replace(/0+$/, "")
+    fractionDigits = Math.max(2, frac.length)
+    value = micros / 1_000_000
+  }
+  try {
+    return rentalCurrencyFormatter(currency, fractionDigits).format(value)
+  } catch {
+    const code = typeof currency === "string" && currency.trim() ? currency.trim() : "USD"
+    return `${value.toFixed(fractionDigits)} ${code}`
+  }
+}
+
+/** Formats a rental price in currency units without ever rounding below the real amount. */
+export function formatRentalPrice(amount: number, currency: string): string {
+  const safe = Number.isFinite(amount) && amount > 0 ? amount : 0
+  const scaled = safe * 1_000_000
+  const nearest = Math.round(scaled)
+  const micros = Math.abs(scaled - nearest) <= 1e-6 ? nearest : Math.ceil(scaled)
+  return formatRentalMicros(micros, currency)
+}
+
+export function queuedJobRate(estimate: NonNullable<SessionProcess["estimate"]>): { rate: string; rateDetail: string } {
+  const micros = Number.isFinite(estimate.amount_micros) && estimate.amount_micros >= 0 ? estimate.amount_micros : 0
+  const rate = estimate.kind === "estimate" && micros < 10_000
+    ? `< ${formatRentalMicros(10_000, estimate.currency)}`
+    : formatRentalMicros(micros, estimate.currency)
   const memoryGb = Number.isFinite(estimate.memory_mib) && estimate.memory_mib > 0 ? Math.max(1, Math.ceil(estimate.memory_mib / 1024)) : 1
   const memory = `${memoryGb} GB`
   const minutes = typeof estimate.minutes === "number" && Number.isFinite(estimate.minutes) && estimate.minutes >= 0
