@@ -27,6 +27,28 @@ impl OpenCodeClient {
         allow_native_bash: bool,
         steering: bool,
     ) -> Result<(), DaemonError> {
+        let selected_model = self.validated_model(model)?;
+        let parsed_model = parse_model(selected_model.as_deref()).map_err(|model| {
+            self.protocol_error(
+                "opencode_prompt_model",
+                format!(
+                    "OpenCode model `{model}` must be provider-qualified as `<provider>/<model>`"
+                ),
+            )
+        })?;
+        if self.is_version_2() {
+            return self.v2_submit_prompt(
+                session_id,
+                message_id,
+                prompt,
+                attachments,
+                hidden_system_context,
+                parsed_model,
+                variant,
+                execution_mode,
+                steering,
+            );
+        }
         let mut parts = Vec::new();
         if !prompt.is_empty() {
             parts.push(json!({
@@ -53,15 +75,6 @@ impl OpenCodeClient {
         {
             body["system"] = json!(system);
         }
-        let selected_model = self.validated_model(model)?;
-        let parsed_model = parse_model(selected_model.as_deref()).map_err(|model| {
-            self.protocol_error(
-                "opencode_prompt_model",
-                format!(
-                    "OpenCode model `{model}` must be provider-qualified as `<provider>/<model>`"
-                ),
-            )
-        })?;
         if let Some((provider_id, model_id)) = parsed_model {
             body["model"] = json!({
                 "providerID": provider_id,
@@ -91,7 +104,9 @@ impl OpenCodeClient {
     }
 }
 
-fn opencode_agent_for_execution_mode(execution_mode: AgentExecutionMode) -> &'static str {
+pub(super) fn opencode_agent_for_execution_mode(
+    execution_mode: AgentExecutionMode,
+) -> &'static str {
     match execution_mode {
         AgentExecutionMode::Build => "build",
         AgentExecutionMode::Plan => "plan",

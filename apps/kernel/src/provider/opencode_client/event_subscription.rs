@@ -89,6 +89,9 @@ impl OpenCodeClient {
 
         let output_notifier = crate::provider::output_ready::ProviderEventNotifier::default();
         let notifier = output_notifier.clone();
+        let mut version_2 = self
+            .is_version_2()
+            .then(super::v2_turn::EventTranslation::default);
         thread::spawn(move || {
             let mut reader = BufReader::new(Cursor::new(buffered_body).chain(stream));
             let mut data_lines = Vec::new();
@@ -113,7 +116,13 @@ impl OpenCodeClient {
 
                             let payload = data_lines.join("\n");
                             data_lines.clear();
-                            if let Some(event) = parse_sse_event(&payload, &provider_run_id) {
+                            let events = match version_2.as_mut() {
+                                Some(translation) => translation.translate(&payload),
+                                None => parse_sse_event(&payload, &provider_run_id)
+                                    .into_iter()
+                                    .collect(),
+                            };
+                            for event in events {
                                 // MP-08 / MP-10: reasoning parts also use a `text`
                                 // delta field. Classify from native part metadata,
                                 // with bounded diagnostic state and no content.
@@ -161,7 +170,7 @@ impl OpenCodeClient {
                                     );
                                 }
                                 if notifier.send(&tx, event).is_err() {
-                                    break;
+                                    return;
                                 }
                             }
                             continue;

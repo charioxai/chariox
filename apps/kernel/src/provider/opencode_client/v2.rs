@@ -81,11 +81,11 @@ pub(super) fn location_query(directory: &Path) -> String {
 }
 
 impl OpenCodeClient {
-    pub(super) fn is_version_2(&self) -> bool {
+    pub(in crate::provider) fn is_version_2(&self) -> bool {
         crate::provider::opencode::server_access::is_version_2(&self.base_url)
     }
 
-    fn v2_data<T: DeserializeOwned>(&self, path: &str) -> Result<T, DaemonError> {
+    pub(super) fn v2_data<T: DeserializeOwned>(&self, path: &str) -> Result<T, DaemonError> {
         self.send_json_request::<Answer<T>>("GET", path, None)
             .map(|answer| answer.data)
     }

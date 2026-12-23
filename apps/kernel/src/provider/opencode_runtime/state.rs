@@ -68,6 +68,9 @@ pub(crate) struct OpenCodeRuntimeState {
     pub(super) active_prompt_usage_dirty: bool,
     adopted_turn: bool,
     adopted_reconcile_pending: bool,
+    /// What the person allowed for this conversation, in the kernel's rule form. OpenCode 2
+    /// would keep its own "always" for the whole project and beyond this conversation.
+    pub(in crate::provider) session_allowed: Vec<serde_json::Value>,
 }
 
 impl OpenCodeRuntimeState {
@@ -109,6 +112,7 @@ impl OpenCodeRuntimeState {
             active_prompt_usage_dirty: false,
             adopted_turn: false,
             adopted_reconcile_pending: false,
+            session_allowed: Vec::new(),
         }
     }
 
@@ -123,6 +127,10 @@ impl OpenCodeRuntimeState {
     /// Follows a tool part: a command OpenCode shows as running is watched
     /// until its part says otherwise.
     pub(super) fn note_tool_part(&mut self, part: &crate::provider::opencode_client::OpenCodePart) {
+        // Version 2 reports a command that was ended from outside by itself.
+        if crate::provider::opencode::server_access::is_version_2(&self.base_url) {
+            return;
+        }
         self.running_tools
             .note(part, Instant::now(), crate::session::unix_epoch_ms());
     }

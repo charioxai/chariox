@@ -41,13 +41,14 @@ pub(super) fn new_password() -> String {
 /// Every later request to `base_url` carries this password.
 pub(crate) fn remember_password(base_url: &str, password: &str) {
     with_servers(|servers| {
-        servers.insert(
-            base_url.to_string(),
-            Server {
+        let server = servers.entry(base_url.to_string()).or_default();
+        // Another password is another server; what is known of the earlier one is over.
+        if server.password.as_ref().map(|known| known.as_str()) != Some(password) {
+            *server = Server {
                 password: Some(Zeroizing::new(password.to_string())),
                 version_2: false,
-            },
-        );
+            };
+        }
     });
 }
 

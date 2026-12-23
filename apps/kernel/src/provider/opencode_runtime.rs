@@ -31,7 +31,7 @@ pub(crate) use handover::{hand_over_opencode_turn, OpenCodeHandover};
 pub(crate) use state::OpenCodeRuntimeState;
 pub use state::{OpenCodeAssistantCompletion, OpenCodeOutputChunk};
 
-pub(super) const NATIVE_PERMISSION_DENIED: &str =
+pub(in crate::provider) const NATIVE_PERMISSION_DENIED: &str =
     "The user rejected permission to use this specific tool call.";
 
 #[cfg(test)]

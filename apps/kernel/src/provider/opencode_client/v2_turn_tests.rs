@@ -1,0 +1,224 @@
+use super::*;
+
+/// One turn as OpenCode 2.6.7 reports it, shortened: thoughts, a command the
+/// person is asked about, and the end.
+const ASKED: &str = r#"
+{"type":"session.inbox.delivered","created":1,"data":{"sessionID":"s","inboxID":"m1"}}
+{"type":"session.execution.started","created":2,"data":{"sessionID":"s"}}
+{"type":"session.step.started","created":3,"data":{"sessionID":"s","agent":"build","model":{"id":"big-pickle","providerID":"opencode","variant":"default"},"assistantMessageID":"a1"}}
+{"type":"session.reasoning.started","created":4,"data":{"sessionID":"s","assistantMessageID":"a1","ordinal":0}}
+{"type":"session.reasoning.delta","created":4,"data":{"sessionID":"s","assistantMessageID":"a1","ordinal":0,"delta":"Look"}}
+{"type":"session.text.started","created":5,"data":{"sessionID":"s","assistantMessageID":"a1","ordinal":0}}
+{"type":"session.text.delta","created":5,"data":{"sessionID":"s","assistantMessageID":"a1","ordinal":0,"delta":"One moment"}}
+{"type":"session.text.ended","created":5,"data":{"sessionID":"s","assistantMessageID":"a1","ordinal":0,"text":"One moment"}}
+{"type":"session.tool.input.started","created":6,"data":{"sessionID":"s","assistantMessageID":"a1","id":"t1","name":"shell"}}
+{"type":"session.tool.called","created":7,"data":{"sessionID":"s","assistantMessageID":"a1","id":"t1","input":{"command":"cat note.txt"},"executed":false}}
+{"type":"permission.asked","created":8,"data":{"id":"p1","sessionID":"s","action":"shell","resources":["cat note.txt"],"save":["cat *"],"source":{"type":"tool","messageID":"a1","id":"t1"}}}"#;
+
+fn follow(translation: &mut EventTranslation, lines: &str) -> Vec<OpenCodeEvent> {
+    lines
+        .lines()
+        .filter(|line| !line.is_empty())
+        .flat_map(|line| translation.translate(line))
+        .collect()
+}
+
+fn infos(events: &[OpenCodeEvent]) -> Vec<&OpenCodeMessageInfo> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            OpenCodeEvent::MessageUpdated { info } => Some(info),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tools(events: &[OpenCodeEvent]) -> Vec<&OpenCodePart> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            OpenCodeEvent::MessagePartUpdated { part } if part.kind == "tool" => Some(&**part),
+            _ => None,
+        })
+        .collect()
+}
+
+fn statuses(events: &[OpenCodeEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            OpenCodeEvent::SessionStatus { status, .. } => Some(status.kind.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_turn_becomes_the_kernels_messages_parts_and_question() {
+    let mut translation = EventTranslation::default();
+    let events = follow(&mut translation, ASKED);
+    let infos_seen = infos(&events);
+    assert_eq!(infos_seen[0].id, "m1");
+    assert_eq!(infos_seen[0].role, "user");
+    assert_eq!(infos_seen[1].parent_id.as_deref(), Some("m1"));
+    assert_eq!(
+        infos_seen[1].resolved_model().as_deref(),
+        Some("opencode/big-pickle")
+    );
+    assert_eq!(
+        infos_seen[1].variant, None,
+        "\"default\" is no choice of a variant"
+    );
+    let deltas = events
+        .iter()
+        .filter_map(|event| match event {
+            OpenCodeEvent::MessagePartDelta { part_id, delta, .. } => {
+                Some((part_id.as_str(), delta.as_str()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        deltas,
+        [("a1:reasoning:0", "Look"), ("a1:text:0", "One moment")]
+    );
+    let tool = tools(&events)[1];
+    assert_eq!(tool.tool, "bash", "the kernel's screens know this name");
+    let state = tool.state.as_ref().unwrap();
+    assert_eq!(state.status, "running");
+    assert_eq!(state.input["command"], "cat note.txt");
+    let Some(OpenCodeEvent::PermissionAsked { request }) = events.last() else {
+        panic!("the last event asks the person");
+    };
+    assert_eq!(request.permission, "bash");
+    assert_eq!(request.command.as_deref(), Some("cat note.txt"));
+    assert_eq!(request.message_id.as_deref(), Some("a1"));
+    assert_eq!(request.patterns, ["cat note.txt"]);
+    assert_eq!(request.session_patterns, ["cat *"]);
+
+    let events = follow(
+        &mut translation,
+        r#"
+{"type":"session.tool.success","created":9,"data":{"sessionID":"s","assistantMessageID":"a1","id":"t1","content":[{"type":"text","text":"blue lamp"}],"metadata":{"exit":0}}}
+{"type":"session.step.ended","created":10.5,"data":{"sessionID":"s","assistantMessageID":"a1","finish":"stop","tokens":{"input":5,"output":2,"reasoning":1,"cache":{"read":3,"write":0}}}}
+{"type":"session.execution.succeeded","created":11,"data":{"sessionID":"s"}}"#,
+    );
+    let state = tools(&events)[0].state.as_ref().unwrap();
+    assert_eq!(
+        (state.status.as_str(), state.output.as_str()),
+        ("completed", "blue lamp")
+    );
+    assert_eq!(state.input["command"], "cat note.txt");
+    let ended = infos(&events)[0];
+    assert!(ended.is_terminal_assistant_completion());
+    assert_eq!(ended.time.completed, Some(10));
+    let usage = ended.model_turn_usage().expect("the use of the turn");
+    assert_eq!(usage.model, "opencode/big-pickle");
+    assert_eq!(usage.tokens.input_tokens, 8);
+    assert_eq!(statuses(&events), ["idle"]);
+    assert!(translation.tools.is_empty());
+}
+
+#[test]
+fn a_refused_command_is_no_error_of_the_turn() {
+    let mut translation = EventTranslation::default();
+    follow(&mut translation, ASKED);
+    let events = follow(
+        &mut translation,
+        r#"
+{"type":"session.tool.failed","created":9,"data":{"sessionID":"s","assistantMessageID":"a1","id":"t1","error":{"type":"aborted","message":"The user declined this tool call"}}}
+{"type":"session.step.failed","created":10,"data":{"sessionID":"s","assistantMessageID":"a1","error":{"type":"aborted","message":"Step interrupted"},"tokens":{"input":5,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}}}
+{"type":"session.execution.interrupted","created":11,"data":{"sessionID":"s","reason":"user"}}"#,
+    );
+    let refused = crate::provider::opencode_runtime::NATIVE_PERMISSION_DENIED;
+    assert_eq!(tools(&events)[0].state.as_ref().unwrap().error, refused);
+    let step = infos(&events)[0];
+    assert_eq!(step.error, None);
+    assert!(step.model_turn_usage().is_some());
+    assert_eq!(statuses(&events), ["idle"]);
+
+    let listed = messages(
+        "s",
+        &[
+            json!({"id":"m1","type":"user","text":"Read it"}),
+            json!({"id":"a1","type":"assistant","model":{"id":"big-pickle","providerID":"opencode"},
+                "time":{"created":3},"error":{"type":"aborted","message":"Step interrupted"},
+                "content":[{"type":"tool","id":"t1","name":"shell","time":{"ran":7,"completed":9},
+                    "state":{"status":"error","input":{"command":"cat note.txt"},"content":[],
+                        "error":{"type":"aborted","message":"The user declined this tool call"}}}]}),
+        ],
+    );
+    assert_eq!(listed[1].info.error, None);
+    assert!(!listed[1].info.is_terminal_assistant_completion());
+    assert_eq!(listed[1].parts[0].state.as_ref().unwrap().error, refused);
+}
+
+#[test]
+fn listed_messages_carry_the_same_ids_as_the_events() {
+    let listed = messages(
+        "s",
+        &[
+            json!({"id":"m1","type":"user","text":"Change it"}),
+            json!({"id":"x","type":"system"}),
+            json!({"id":"a1","type":"assistant","finish":"stop","time":{"created":3,"completed":9.5},
+                "model":{"id":"big-pickle","providerID":"opencode","variant":"high"},
+                "tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}},
+                "content":[{"type":"text","text":"First"},{"type":"reasoning","text":"Hm"},
+                    {"type":"tool","id":"t1","name":"edit","time":{"ran":4,"completed":5},"state":{"status":"completed",
+                        "input":{"path":"note.txt","oldString":"blue","newString":"green"},
+                        "content":[{"type":"text","text":"Edited"},{"type":"file","mime":"image/png","uri":"data:image/png;base64,AA=="}]}},
+                    {"type":"text","text":"Second"}]}),
+        ],
+    );
+    assert_eq!(listed.len(), 2);
+    let reply = &listed[1];
+    assert_eq!(reply.info.parent_id.as_deref(), Some("m1"));
+    assert_eq!(reply.info.variant.as_deref(), Some("high"));
+    assert!(reply.info.is_terminal_assistant_completion());
+    let ids = reply.parts.iter().map(|part| part.id.as_str());
+    assert_eq!(
+        ids.collect::<Vec<_>>(),
+        ["a1:text:0", "a1:reasoning:0", "a1:tool:t1", "a1:text:1"]
+    );
+    let state = reply.parts[2].state.as_ref().unwrap();
+    assert_eq!(state.input["filePath"], "note.txt");
+    assert_eq!(state.output, "Edited");
+    assert_eq!(state.attachments[0].mime, "image/png");
+}
+
+#[test]
+fn a_failed_turn_names_its_cause_and_a_retry_its_reason() {
+    let mut translation = EventTranslation::default();
+    follow(&mut translation, ASKED);
+    let events = follow(
+        &mut translation,
+        r#"
+{"type":"session.retry.scheduled","created":9,"data":{"sessionID":"s","assistantMessageID":"a1","attempt":1,"at":99,"error":{"type":"api_error","status":429,"message":"Wait","response":{"body":"FreeUsageLimitError"}}}}
+{"type":"session.execution.failed","created":10,"data":{"sessionID":"s","error":{"type":"api_error","status":401,"message":"No access"}}}"#,
+    );
+    let OpenCodeEvent::SessionStatus { status, .. } = &events[0] else {
+        panic!("a retry is a status");
+    };
+    assert_eq!(status.kind, "retry");
+    assert!(format!("{status:?}").contains("free_tier_limit"));
+    let error = infos(&events)[0].terminal_error_message().unwrap();
+    assert!(
+        error.contains("unauthorized") && error.contains("No access"),
+        "{error}"
+    );
+    assert_eq!(statuses(&events), ["retry", "idle"]);
+}
+
+#[test]
+fn unknown_and_unreadable_events_are_passed_over() {
+    let mut translation = EventTranslation::default();
+    for payload in [
+        "",
+        "{",
+        r#"{"type":"server.connected","data":{}}"#,
+        r#"{"type":"session.new-thing","data":{"sessionID":"s"}}"#,
+        r#"{"type":"session.tool.success","data":{"sessionID":"s","id":"earlier"}}"#,
+    ] {
+        assert!(translation.translate(payload).is_empty(), "{payload}");
+    }
+}

@@ -288,7 +288,7 @@ fn is_retryable_request(method: &'static str, path: &str) -> bool {
     method == "GET"
         // OpenCode prompt submission is retried because the body carries Chariox's stable
         // messageID, so a retry can be deduplicated by the provider side.
-        || (method == "POST" && path.ends_with("/prompt_async"))
+        || (method == "POST" && (path.ends_with("/prompt_async") || path.ends_with("/prompt")))
         // OpenCode can briefly accept TCP connections before the app server is ready
         // to complete MCP connect requests. Connecting an already-connected MCP is
         // idempotent for Chariox's runtime initialization path.
@@ -380,14 +380,22 @@ fn method_to_operation(method: &str, path: &str) -> &'static str {
         ("GET", "/event") => "event_subscribe",
         ("POST", "/session") => "session_create",
         ("GET", "/session/status") => "session_status",
-        _ if method == "POST" && path.ends_with("/prompt_async") => "session_prompt",
+        _ if method == "POST" && (path.ends_with("/prompt_async") || path.ends_with("/prompt")) => {
+            "session_prompt"
+        }
         _ if method == "POST" && path.ends_with("/message") => "session_prompt",
-        _ if method == "POST" && path.ends_with("/abort") => "session_abort",
+        _ if method == "POST" && (path.ends_with("/abort") || path.ends_with("/interrupt")) => {
+            "session_abort"
+        }
         _ if method == "POST" && is_mcp_connect_path(path) => "mcp_connect",
         _ if method == "GET" && path.split('?').next().unwrap_or(path).ends_with("/message") => {
             "session_messages"
         }
-        _ if method == "PATCH" && path.starts_with("/session/") => "session_permissions",
+        _ if method == "PATCH"
+            && (path.starts_with("/session/") || path.starts_with("/api/session/")) =>
+        {
+            "session_permissions"
+        }
         _ => "opencode_http",
     }
 }

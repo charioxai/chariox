@@ -122,6 +122,9 @@ impl OpenCodeClient {
     }
 
     pub fn abort_session(&self, session_id: &str) -> Result<(), DaemonError> {
+        if self.is_version_2() {
+            return self.v2_abort_session(session_id);
+        }
         self.send_json_request::<serde_json::Value>(
             "POST",
             &format!("/session/{session_id}/abort"),
@@ -135,6 +138,9 @@ impl OpenCodeClient {
         session_id: &str,
         permission: Value,
     ) -> Result<(), DaemonError> {
+        if self.is_version_2() {
+            return self.v2_update_permissions(session_id, &permission);
+        }
         let _: Value = self.send_json_request(
             "PATCH",
             &format!("/session/{session_id}"),
@@ -149,6 +155,9 @@ impl OpenCodeClient {
         permission_id: &str,
         response: &str,
     ) -> Result<(), DaemonError> {
+        if self.is_version_2() {
+            return self.v2_reply_permission(session_id, permission_id, response);
+        }
         let _: bool = self.send_json_request(
             "POST",
             &format!("/session/{session_id}/permissions/{permission_id}"),
@@ -165,6 +174,9 @@ impl OpenCodeClient {
     }
 
     pub fn session_status(&self, session_id: &str) -> Result<OpenCodeSessionStatus, DaemonError> {
+        if self.is_version_2() {
+            return self.v2_session_status(session_id);
+        }
         let mut status_map: BTreeMap<String, OpenCodeSessionStatus> =
             self.send_json_request("GET", "/session/status", None)?;
         // OpenCode removes idle sessions from SessionStatus.list(), so omission means idle.
@@ -174,6 +186,9 @@ impl OpenCodeClient {
     }
 
     pub fn recent_messages(&self, session_id: &str) -> Result<Vec<OpenCodeMessage>, DaemonError> {
+        if self.is_version_2() {
+            return self.v2_recent_messages(session_id);
+        }
         self.send_json_request(
             "GET",
             &format!("/session/{session_id}/message?limit={RECENT_MESSAGE_LIMIT}"),

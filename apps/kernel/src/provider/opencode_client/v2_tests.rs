@@ -62,7 +62,23 @@ fn answer(line: &str, look: usize) -> (u16, String) {
         ),
         "POST /api/session" => (200, r#"{"data":{"id":"ses_1"}}"#),
         "GET /api/session/active" => (200, r#"{"data":{"ses_1":{"type":"running"}}}"#),
-        "POST /api/experimental/mcp/chariox/connect" => (204, ""),
+        "POST /api/experimental/mcp/chariox/connect"
+        | "POST /api/session/ses_1/agent"
+        | "POST /api/session/ses_1/model"
+        | "PATCH /api/session/ses_1"
+        | "POST /api/session/ses_1/permission/per_1/reply"
+        | "PUT /api/experimental/session/ses_1/instructions/entries/chariox"
+        | "DELETE /api/experimental/session/ses_1/instructions/entries/chariox" => (204, ""),
+        "POST /api/session/ses_1/prompt" => (200, r#"{"data":{"id":"msg_1"}}"#),
+        "POST /api/session/ses_1/interrupt" => (200, r#"{"data":null}"#),
+        "POST /api/session/ses_2/prompt" => (404, r#"{"message":"Session not found: ses_2"}"#),
+        _ if line.contains("/session/ses_2") => (204, ""),
+        "GET /api/session/ses_1/message" => (
+            200,
+            r#"{"data":[{"id":"a1","type":"assistant","time":{"created":1},"content":[],
+              "retry":{"attempt":2,"at":9.5,"error":{"type":"api_error","status":503,"message":"Busy"}}},
+              {"id":"m1","type":"user","text":"Hi"}]}"#,
+        ),
         _ => (200, "<!doctype html><title>OpenCode</title>"),
     };
     (code, body.to_string())
@@ -263,4 +279,90 @@ fn an_agent_starts_with_its_tool_server_and_its_rules() {
             {"action": "subagent", "resource": "*", "effect": "deny"},
         ]})]
     );
+}
+
+#[test]
+fn a_prompt_sets_agent_model_and_context_before_the_message() {
+    let server = Server::start();
+    let client = server.healthy_client();
+    let submit = |session: &str, context: Option<&str>, steering: bool| {
+        client.v2_submit_prompt(
+            session,
+            "msg_1",
+            "Hello",
+            &[],
+            context,
+            Some(("opencode", "big-pickle")),
+            Some("high"),
+            crate::provider::AgentExecutionMode::Plan,
+            steering,
+        )
+    };
+    submit("ses_1", Some("Hidden"), false).unwrap();
+    assert_eq!(
+        server.sent("POST /api/session/ses_1/agent"),
+        [json!({"agent": "plan"})]
+    );
+    assert_eq!(
+        server.sent("POST /api/session/ses_1/model"),
+        [json!({"model": {"providerID": "opencode", "id": "big-pickle", "variant": "high"}})]
+    );
+    let entry = "/api/experimental/session/ses_1/instructions/entries/chariox";
+    assert_eq!(
+        server.sent(&format!("PUT {entry}")),
+        [json!({"value": "Hidden"})]
+    );
+    submit("ses_1", None, false).unwrap();
+    assert_eq!(
+        server.sent(&format!("DELETE {entry}")).len(),
+        1,
+        "an earlier context does not stay"
+    );
+    submit("ses_1", None, true).unwrap();
+    let sent = server.sent("POST /api/session/ses_1/prompt");
+    assert_eq!(
+        sent[0],
+        json!({"id": "msg_1", "text": "Hello", "delivery": "queue"})
+    );
+    assert_eq!(sent[2]["delivery"], "steer");
+    assert_eq!(
+        server.sent("POST /api/session/ses_1/agent").len(),
+        2,
+        "words added to a turn change nothing about it"
+    );
+    assert!(matches!(
+        submit("ses_2", None, true),
+        Err(DaemonError::OpenCodeSteerConflict)
+    ));
+    assert!(submit("ses_2", None, false)
+        .unwrap_err()
+        .to_string()
+        .contains("Session not found"));
+}
+
+#[test]
+fn rules_answers_and_stop_use_the_new_form() {
+    let server = Server::start();
+    let client = server.healthy_client();
+    client
+        .update_session_permissions(
+            "ses_1",
+            json!([{"permission": "bash", "pattern": "cat *", "action": "allow"}]),
+        )
+        .unwrap();
+    assert_eq!(
+        server.sent("PATCH /api/session/ses_1"),
+        [json!({"permissions": [{"action": "shell", "resource": "cat *", "effect": "allow"}]})]
+    );
+    client.reply_permission("ses_1", "per_1", "once").unwrap();
+    assert_eq!(
+        server.sent("POST /api/session/ses_1/permission/per_1/reply"),
+        [json!({"decision": "once"})]
+    );
+    client.abort_session("ses_1").unwrap();
+    assert_eq!(server.sent("POST /api/session/ses_1/interrupt").len(), 1);
+    assert_eq!(client.session_status("ses_1").unwrap().kind, "retry");
+    assert_eq!(client.session_status("ses_2").unwrap().kind, "idle");
+    let listed = client.recent_messages("ses_1").unwrap();
+    assert_eq!(listed[0].info.id, "m1", "oldest first");
 }

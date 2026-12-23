@@ -44,6 +44,8 @@ pub struct OpenCodePermissionRequest {
     pub cwd: Option<String>,
     pub reason: Option<String>,
     pub patterns: Vec<String>,
+    /// What "Allow for session" covers, when the kernel has to keep that promise itself.
+    pub session_patterns: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,6 +186,7 @@ pub(super) fn parse_sse_event(payload: &str, provider_run_id: &str) -> Option<Op
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     patterns: properties.patterns,
+                    session_patterns: Vec::new(),
                 },
             })
         }

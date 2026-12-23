@@ -224,6 +224,20 @@ fn ensure_configured_mcp_servers_connected(
     Ok(())
 }
 
+/// The run's own rules, then what the person allowed for this conversation: the last match counts.
+pub(super) fn session_rules(
+    run: &RuntimeProviderRun,
+    allowed: &[serde_json::Value],
+) -> serde_json::Value {
+    let mut rules = opencode_session_permission_rules(run);
+    if !run.read_only_discovery() {
+        if let Some(rules) = rules.as_array_mut() {
+            rules.extend_from_slice(allowed);
+        }
+    }
+    rules
+}
+
 fn opencode_session_permission_rules(run: &RuntimeProviderRun) -> serde_json::Value {
     if run.read_only_discovery() {
         return opencode_read_only_permission_rules();
@@ -542,9 +556,10 @@ pub(super) fn submit_opencode_prompt(
     }
     // A resumed native session can still carry an earlier permission policy.
     // Sync it before execution while preserving the session and transcript.
-    if let Err(error) = OpenCodeClient::new(run.id(), state.base_url())?
-        .update_session_permissions(state.session_id(), opencode_session_permission_rules(run))
-    {
+    if let Err(error) = OpenCodeClient::new(run.id(), state.base_url())?.update_session_permissions(
+        state.session_id(),
+        session_rules(run, &state.session_allowed),
+    ) {
         if can_redispatch_idle_managed_opencode_run(run, state, envelope, &error) {
             return Err(DaemonError::IdleProviderProcessExited {
                 provider_run_id: run.id().to_string(),

@@ -33,6 +33,8 @@ pub(crate) struct OpenCodeHandover {
     active_prompt_message_usage: BTreeMap<String, ModelTurnUsage>,
     active_prompt_usage_dirty: bool,
     #[serde(default)]
+    session_allowed: Vec<serde_json::Value>,
+    #[serde(default)]
     version_2: bool,
     // The server's password. Passed through memory, never through the handover file.
     #[serde(skip)]
@@ -94,6 +96,7 @@ pub(crate) fn hand_over_opencode_turn(
         session_errors_require_prompt_match: state.session_errors_require_prompt_match,
         active_prompt_message_usage: std::mem::take(&mut state.active_prompt_message_usage),
         active_prompt_usage_dirty: state.active_prompt_usage_dirty,
+        session_allowed: std::mem::take(&mut state.session_allowed),
         version_2: crate::provider::opencode::server_access::is_version_2(&state.base_url),
         credentials: crate::provider::opencode::server_access::credentials(&state.base_url),
     };
@@ -129,6 +132,7 @@ pub(in crate::provider) fn adopt_opencode_state(
     state.session_errors_require_prompt_match = handover.session_errors_require_prompt_match;
     state.active_prompt_message_usage = handover.active_prompt_message_usage;
     state.active_prompt_usage_dirty = handover.active_prompt_usage_dirty;
+    state.session_allowed = handover.session_allowed;
     state
 }
 
