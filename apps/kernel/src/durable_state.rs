@@ -113,6 +113,7 @@ pub(crate) mod notification_target;
 mod steered_prompts;
 mod trigger_firings;
 pub(crate) mod trigger_resends;
+pub(crate) mod trigger_visitors;
 pub(crate) mod workflow_dispatch_intents;
 pub(crate) mod workflow_gate;
 pub(crate) mod workflow_notifications;
@@ -378,6 +379,7 @@ enum DurableWriterRequest {
 enum DurableWriteOperation {
     AcquiredMachine(acquired_machines::AcquiredMachineWrite),
     AcquireChoice(acquire_choices::AcquireChoiceTransition),
+    TriggerVisitor(trigger_visitors::TriggerVisitorWrite),
     RoomEnvironment(room_environment::RoomEnvironmentWrite),
     Call(calls::CallWrite),
     RoomSetup(room_setup::RoomSetupWrite),
@@ -784,6 +786,10 @@ impl DurableKernelStateStore {
         })?;
         trigger_firings::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.trigger_firings",
+            message: error.to_string(),
+        })?;
+        trigger_visitors::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.trigger_visitors",
             message: error.to_string(),
         })?;
         acquired_machines::initialize(&connection).map_err(|error| {
@@ -2396,6 +2402,9 @@ fn commit_durable_write_batch(
             }
             DurableWriteOperation::AcquireChoice(transition) => {
                 acquire_choices::apply(&transaction, transition)
+            }
+            DurableWriteOperation::TriggerVisitor(write) => {
+                trigger_visitors::apply(&transaction, write)
             }
             DurableWriteOperation::RoomSetup(write) => room_setup::apply(&transaction, write),
             DurableWriteOperation::RoomSetupStorageFailure {

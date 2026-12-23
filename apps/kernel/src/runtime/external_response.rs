@@ -524,6 +524,7 @@ response_policies! {
         PromptSettingPreview,
         PromptSettingsReset,
         AgentTriggerInvoked,
+        AgentTriggerVisitorOpened,
         AgentTriggerTranscript,
         AgentTriggerReplyRead,
         AgentTriggerHttpOptionsRead,

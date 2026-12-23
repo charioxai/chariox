@@ -24,7 +24,7 @@ export const AgentTriggerMenu = memo(function AgentTriggerMenu({ kind, anchor, a
   return createPortal(<div ref={panel} className="provider-menu agent-trigger-menu workflow-settings" role="dialog" aria-label={kind === "http" ? "HTTP trigger" : "Schedule trigger"} tabIndex={-1}>
     <PhoneSheet back={close} opener={anchor} deferFocus={compact} />
     {kind === "http"
-      ? <HttpTriggerFields run={run} add={choice => add(createAgentHttpTriggerRequest(agent.sessionId, agent.agentId, choice))} />
+      ? <HttpTriggerFields run={run} records={<p className="workflow-settings-muted">People who use this address talk to the same agent. It may repeat what others wrote.</p>} add={choice => add(createAgentHttpTriggerRequest(agent.sessionId, agent.agentId, choice))} />
       : <ScheduleTriggerFields label="Agent schedule" preview={preview} run={run} add={(trigger, prompt, overlap, maxRuns) => add(createAgentScheduleTriggerRequest(agent.sessionId, agent.agentId, trigger, prompt, overlap, maxRuns))} />}
   </div>, anchor.closest(".shell") ?? anchor.ownerDocument.body)
 })

@@ -292,6 +292,7 @@ fn local_daemon_protocol_trigger_delivery_shape_is_versioned() {
         crate::local::ResendTriggerDeliveryRequest {
             session_id: "session-1".into(),
             prompt_id: "prompt-7".into(),
+            visitor: None,
         }
     ));
     assert_eq!(
@@ -1313,21 +1314,93 @@ fn local_daemon_protocol_http_agent_trigger_shape_is_versioned() {
             body_base64: "e30=".into(),
             content_type: "application/json".into(),
         }),
+        visitor: Some("v1".into()),
     });
     assert_eq!(
         serde_json::to_value(invoke).unwrap(),
         serde_json::json!({"InvokeAgentTrigger":{"session_id":"s1","trigger_id":"h1","input":{"prompt":"Hello"},
-            "http":{"body_base64":"e30=","content_type":"application/json"}}})
+            "http":{"body_base64":"e30=","content_type":"application/json"},"visitor":"v1"}})
     );
     let read =
         LocalDaemonRequest::ReadAgentTriggerReply(crate::local::ReadAgentTriggerReplyRequest {
             session_id: "s1".into(),
             trigger_id: "h1".into(),
             prompt_id: "p1".into(),
+            visitor: "v1".into(),
         });
     assert_eq!(
         serde_json::to_value(read).unwrap(),
-        serde_json::json!({"ReadAgentTriggerReply":{"session_id":"s1","trigger_id":"h1","prompt_id":"p1"}})
+        serde_json::json!({"ReadAgentTriggerReply":{"session_id":"s1","trigger_id":"h1","prompt_id":"p1","visitor":"v1"}})
+    );
+    let trigger = || ("s1".to_string(), "h1".to_string());
+    for (request, shape) in [
+        (
+            LocalDaemonRequest::OpenAgentTriggerVisitor(
+                crate::local::OpenAgentTriggerVisitorRequest {
+                    session_id: trigger().0,
+                    trigger_id: trigger().1,
+                    visitor: None,
+                },
+            ),
+            serde_json::json!({"OpenAgentTriggerVisitor":{"session_id":"s1","trigger_id":"h1"}}),
+        ),
+        (
+            LocalDaemonRequest::ReadAgentTriggerTranscript(
+                crate::local::ReadAgentTriggerTranscriptRequest {
+                    session_id: trigger().0,
+                    trigger_id: trigger().1,
+                    visitor: Some("v1".into()),
+                    before: Some(7),
+                },
+            ),
+            serde_json::json!({"ReadAgentTriggerTranscript":{"session_id":"s1","trigger_id":"h1","visitor":"v1","before":7}}),
+        ),
+        (
+            LocalDaemonRequest::ReadAgentTriggerPicture(
+                crate::local::ReadAgentTriggerPictureRequest {
+                    session_id: trigger().0,
+                    trigger_id: trigger().1,
+                    visitor: "v1".into(),
+                    prompt_id: "p1".into(),
+                    image: 0,
+                },
+            ),
+            serde_json::json!({"ReadAgentTriggerPicture":{"session_id":"s1","trigger_id":"h1","visitor":"v1","prompt_id":"p1","image":0}}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(request).unwrap(), shape);
+    }
+    assert_eq!(
+        serde_json::to_value(LocalDaemonResponse::AgentTriggerTranscript {
+            page: crate::local::AgentTriggerVisitorPage {
+                ingress_id: "i1".into(),
+                agent_id: "a1".into(),
+                agent_alias: "Front desk".into(),
+                enabled: true,
+                online: true,
+                turns: vec![crate::local::AgentTriggerVisitorTurn {
+                    position: 3,
+                    prompt_id: "p1".into(),
+                    input: serde_json::json!({"prompt":"Hello"}),
+                    sent_at_ms: 1,
+                    state: crate::local::AgentTriggerVisitorTurnState::Done,
+                    finished_at_ms: Some(2),
+                    answers: vec![crate::local::AgentTriggerVisitorAnswer {
+                        text: "Hi.".into(),
+                        at_ms: 2,
+                    }],
+                    answered_elsewhere: false,
+                    not_confirmed: false,
+                    images: vec![],
+                }],
+                next_before: None,
+            },
+        })
+        .unwrap(),
+        serde_json::json!({"AgentTriggerTranscript":{"page":{"ingress_id":"i1","agent_id":"a1","agent_alias":"Front desk",
+            "enabled":true,"online":true,"next_before":null,"turns":[{"position":3,"prompt_id":"p1",
+            "input":{"prompt":"Hello"},"sent_at_ms":1,"state":"done","finished_at_ms":2,
+            "answers":[{"text":"Hi.","at_ms":2}],"answered_elsewhere":false,"not_confirmed":false,"images":[]}]}}})
     );
     for (reply, shape) in [
         (
@@ -1339,6 +1412,12 @@ fn local_daemon_protocol_http_agent_trigger_shape_is_versioned() {
                 text: "Done.".into(),
             },
             serde_json::json!({"status":"completed","text":"Done."}),
+        ),
+        (
+            crate::local::AgentTriggerReply::AnsweredElsewhere {
+                text: String::new(),
+            },
+            serde_json::json!({"status":"answered_elsewhere","text":""}),
         ),
         (
             crate::local::AgentTriggerReply::Failed {

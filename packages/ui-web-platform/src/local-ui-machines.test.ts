@@ -8,7 +8,7 @@ import type { KernelEventRecord, KernelId, KernelLink, KernelLinkStatus, KernelR
 import { localUiMachines } from "./local-ui-machines.js"
 
 const own = "kernel-phone" as KernelId
-const machine = (kernels: readonly string[], presence = "online") => ({ machine_id: "machine-studio", display_name: "Studio", presence, kernels: kernels.map(kernel_id => ({ kernel_id, local_protocol: 1051 })) })
+const machine = (kernels: readonly string[], presence = "online") => ({ machine_id: "machine-studio", display_name: "Studio", presence, kernels: kernels.map(kernel_id => ({ kernel_id, local_protocol: 1070 })) })
 
 const never = () => new Promise<void>(() => {})
 
@@ -26,7 +26,7 @@ function ownLink(answer: (request: KernelRequest) => unknown) {
   const settle = () => new Promise(resolve => setImmediate(resolve))
   return {
     link, sent, settle,
-    ready: async () => { status = { state: "ready", protocol: 1051 }; for (const listener of statusListeners) listener(status); await settle() },
+    ready: async () => { status = { state: "ready", protocol: 1070 }; for (const listener of statusListeners) listener(status); await settle() },
     event: (event: unknown) => { for (const listener of eventListeners) listener(event as KernelEventRecord) },
   }
 }

@@ -360,6 +360,14 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
             LocalRequestMetadata::new("agent_trigger.resend_delivery", Interactive)
                 .session(&request.session_id)
         }
+        LocalDaemonRequest::OpenAgentTriggerVisitor(request) => {
+            LocalRequestMetadata::new("agent_trigger.open_visitor", Background)
+                .session(&request.session_id)
+        }
+        LocalDaemonRequest::ReadAgentTriggerPicture(request) => {
+            LocalRequestMetadata::new("agent_trigger.image", Background)
+                .session(&request.session_id)
+        }
         LocalDaemonRequest::ReadAgentTriggerTranscript(request) => {
             LocalRequestMetadata::new("agent_trigger.transcript", Background)
                 .session(&request.session_id)
@@ -1179,6 +1187,8 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::DeleteAgentTrigger(_) => "agent_trigger.delete",
         LocalDaemonRequest::InvokeAgentTrigger(_) => "agent_trigger.invoke",
         LocalDaemonRequest::ResendTriggerDelivery(_) => "agent_trigger.resend_delivery",
+        LocalDaemonRequest::OpenAgentTriggerVisitor(_) => "agent_trigger.open_visitor",
+        LocalDaemonRequest::ReadAgentTriggerPicture(_) => "agent_trigger.image",
         LocalDaemonRequest::ReadAgentTriggerTranscript(_) => "agent_trigger.transcript",
         LocalDaemonRequest::ReadAgentTriggerReply(_) => "agent_trigger.reply",
         LocalDaemonRequest::ReadAgentTriggerHttpOptions(_) => "agent_trigger.http_options",

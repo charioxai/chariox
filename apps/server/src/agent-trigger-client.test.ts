@@ -1,60 +1,88 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import type { SessionHistoryPageEntry, SessionHistoryOutlineTurn } from "@chariox/kernel-client/kernel-types"
-import { renderTerminalEntriesByTurn, type TerminalTurnState } from "@chariox/transcript-view"
+import { renderTerminalEntriesByTurn } from "@chariox/transcript-view"
 import { AgentTriggerClient } from "@chariox/agent-trigger-gateway"
-import { buildAgentTriggerServer } from "@chariox/agent-trigger-gateway/server"
-import { agentTriggerHistoryEntries } from "./agent-trigger-client.js"
-function row(entry_index: number, kind: "user_prompt" | "provider_output", text: string): SessionHistoryPageEntry {
-  return { entry_index, fragment_start: 0, fragment_end: text.length, total_chars: text.length, entry: { kind, text, timestamp_ms: entry_index } }
-}
-test("MP-08/MP-10/MP-11: pre-trigger prompts and summaries retain distinct canonical entry identities", () => {
-  const turns: SessionHistoryOutlineTurn[] = [1, 3].map(n => ({ turn_id: `turn-${n}`, prompt_id: `prompt-${n}`, started_at_ms: n,
-    completed_at_ms: n + 1, lifecycle: "completed", user_prompt: row(n, "user_prompt", `Question ${n}`),
-    entries: [], summary: row(n + 1, "provider_output", `Answer ${n}`), blobs: [] }))
-  const entries = agentTriggerHistoryEntries("agent", turns, new Map())
-  assert.deepEqual(entries.map(e => [e.key, e.role, e.text]), [["1", "user", "Question 1"], ["2", "assistant", "Answer 1"], ["3", "user", "Question 3"], ["4", "assistant", "Answer 3"]])
-  assert.equal(entries.filter(e => e.historyTurnSummary).length, 2)
-})
-test("MP-08/MP-10/MP-11: a final answer past the inline limit is rebuilt from its blob rows", () => {
-  const first = "a".repeat(10_000), second = "b".repeat(10_000)
-  const inline = (first + second).slice(0, 16_384)
-  const turn: SessionHistoryOutlineTurn = { turn_id: "turn-1", prompt_id: "prompt-1", started_at_ms: 1, completed_at_ms: 9, lifecycle: "completed",
-    user_prompt: row(1, "user_prompt", "Question"), entries: [],
-    summary: { ...row(2, "provider_output", inline), fragment_end: inline.length, total_chars: 20_000 },
-    blobs: [{ blob_id: "2:3", title: "assistant output", summary: "", preview: null } as unknown as SessionHistoryOutlineTurn["blobs"][number]] }
-  const entries = agentTriggerHistoryEntries("agent", [turn], new Map([["2:3", [row(2, "provider_output", first), row(3, "provider_output", second)]]]))
-  assert.deepEqual(entries.map(e => [e.key, e.role]), [["1", "user"], ["2", "assistant"]])
-  assert.equal(entries[1]!.text, first + second)
-  assert.equal(entries[1]!.historyTurnSummary, true)
-})
-test("MP-08/MP-10/MP-11: commentary before a tool call stays beside the final answer", () => {
-  const turn: SessionHistoryOutlineTurn = { turn_id: "turn-1", prompt_id: "prompt-1", started_at_ms: 1, completed_at_ms: 9, lifecycle: "completed",
-    user_prompt: row(1, "user_prompt", "Question"), entries: [row(2, "provider_output", "Let me look."), row(3, "provider_output", "(tool)")],
-    summary: row(4, "provider_output", "Done."), blobs: [] }
-  const entries = agentTriggerHistoryEntries("agent", [turn], new Map())
-  assert.deepEqual(entries.map(e => e.text), ["Question", "Let me look.", "(tool)", "Done."])
-  assert.deepEqual(entries.filter(e => e.historyTurnSummary).map(e => e.text), ["Done."])
-})
-test("MP-08/MP-10/MP-11: a page that cannot undo or fork a turn renders no Undo or Fork", () => {
-  const entries = agentTriggerHistoryEntries("agent", [{ turn_id: "turn-1", prompt_id: "prompt-1", started_at_ms: 1, completed_at_ms: 2, lifecycle: "completed",
-    user_prompt: row(1, "user_prompt", "Question"), entries: [], summary: row(2, "provider_output", "Answer"), blobs: [] }], new Map())
-  const turn: TerminalTurnState = { id: "turn-1", agentId: "agent", startedAtMs: 1, lastEntryAtMs: 2, completedAtMs: 2, kernelObservedActive: false, kernelSettled: true, kernelSettlementStatus: "completed", expanded: false }
-  const options = { turns: new Map([[turn.id, turn]]), escapeHtml: (v: string) => v, renderTranscriptHtml: (v: string) => v, renderEntry: (e: { text: string }) => e.text }
-  assert.match(renderTerminalEntriesByTurn(entries, options), /data-freeform-turn-action="fork"/)
-  assert.doesNotMatch(renderTerminalEntriesByTurn(entries, { ...options, turnActions: false }), /data-freeform-turn-action/)
-})
-test("MP-08/MP-10: a trigger prompt in history keeps the origin the kernel labelled it with", () => {
-  const prompt = row(1, "user_prompt", "Check the build.")
-  prompt.entry.prompt_origin = "schedule"
-  const entries = agentTriggerHistoryEntries("agent", [{ turn_id: "turn-1", prompt_id: "prompt-1", started_at_ms: 1, completed_at_ms: 2, lifecycle: "completed",
-    user_prompt: prompt, entries: [], summary: row(2, "provider_output", "Done."), blobs: [] }], new Map())
-  assert.deepEqual(entries.map(entry => entry.promptOrigin ?? null), ["schedule", null])
+import type { VisitorPage, VisitorTurn } from "@chariox/agent-trigger-gateway/types"
+import { visitorConversation } from "./agent-trigger-client.js"
+
+const turn = (position: number, changes: Partial<VisitorTurn> = {}): VisitorTurn => ({ position, prompt_id: `p${position}`, input: { prompt: `Question ${position}` }, sent_at_ms: position * 100, state: "done", finished_at_ms: position * 100 + 50,
+  answers: [{ text: `Answer ${position}`, at_ms: position * 100 + 40 }], answered_elsewhere: false, not_confirmed: false, images: [], ...changes })
+const page = (turns: VisitorTurn[]): VisitorPage => ({ ingress_id: "desk", agent_id: "agent", agent_alias: "Desk", enabled: true, online: true, turns, next_before: null })
+const texts = (turns: VisitorTurn[]) => visitorConversation(page(turns)).entries.map(entry => [entry.role, entry.text])
+
+test("row 1855: a page holds the visitor's requests as they were written and the answers below them", () => {
+  assert.deepEqual(texts([turn(1), turn(2, { input: { headers: { host: "x" }, body: { ticket: 7, team: "core" }, query: {} }, answers: [] }), turn(3, { input: {}, answers: [] })]),
+    [["user", "Question 1"], ["assistant", "Answer 1"], ["user", "ticket: 7\nteam: core"], ["user", "Empty request"]])
 })
 
+test("row 1855: an answer that belongs to another conversation is one plain line, after the text up to there", () => {
+  assert.deepEqual(texts([turn(1, { answered_elsewhere: true, answers: [], finished_at_ms: null })]), [["user", "Question 1"], ["assistant", "Answered in another conversation."]])
+  assert.deepEqual(texts([turn(1, { answered_elsewhere: true, answers: [{ text: "First.", at_ms: 110 }, { text: "Then this.", at_ms: 120 }] })]),
+    [["user", "Question 1"], ["assistant", "First."], ["assistant", "Then this.\n\nAnswered in another conversation."]])
+})
+
+test("row 1855: the page's state is the visitor's own: idle, waiting or working", () => {
+  const activity = (...turns: VisitorTurn[]) => visitorConversation(page(turns)).activity
+  const waiting = turn(2, { state: "waiting", finished_at_ms: null, answers: [] })
+  assert.equal(activity(turn(1)), "idle")
+  assert.equal(activity(turn(1), waiting), "waiting")
+  assert.equal(activity(turn(1, { state: "working", finished_at_ms: null }), waiting), "working")
+})
+
+test("row 1855: a waiting request shows no working time, a stopped one says so, and the page offers no Undo or Fork", () => {
+  const conversation = visitorConversation(page([turn(1), turn(2, { state: "stopped", answers: [] }), turn(3, { state: "waiting", finished_at_ms: null, answers: [] })]))
+  const html = renderTerminalEntriesByTurn(conversation.entries, { turns: new Map(conversation.turns.map(item => [item.id, item])), turnActions: false,
+    escapeHtml: value => value, renderTranscriptHtml: value => value, renderEntry: entry => `[${entry.text}]` })
+  assert.match(html, /worked for/)
+  assert.match(html, /cancelled after/)
+  assert.doesNotMatch(html, /running|data-freeform-turn-action/)
+  assert.match(html, /\[Question 3\]/)
+})
+
+test("row 1855: unconfirmed requests and pictures of the page are named by the request they belong to", () => {
+  const conversation = visitorConversation(page([turn(1, { not_confirmed: true }), turn(2, { images: ["charts/a.png", "b.png"] })]))
+  assert.deepEqual(conversation.unconfirmed, [{ prompt_id: "p1", prompt: "Question 1" }])
+  assert.deepEqual(conversation.pictures, [{ reference: "charts/a.png", prompt_id: "p2", image: 0 }, { reference: "b.png", prompt_id: "p2", image: 1 }])
+})
+
+test("row 1855: every read and action for a page names its visitor to the kernel, and output says only that something changed", async () => {
+  const sent: Array<Record<string, unknown>> = []
+  let kernelEvent: (event: { event: string; records?: Array<Record<string, unknown>> }) => void = () => {}
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("chart")])
+  const client = new AgentTriggerClient("session", "trigger", {
+    async send<T>(request: Record<string, unknown>): Promise<T> {
+      sent.push(request)
+      const kind = Object.keys(request)[0]!
+      return ({ ReadAgentTriggerTranscript: { AgentTriggerTranscript: { page: page([turn(1)]) } }, OpenAgentTriggerVisitor: { AgentTriggerVisitorOpened: { visitor: "v" } },
+        InvokeAgentTrigger: { AgentTriggerInvoked: { invocation: { status: "accepted", prompt_id: "p1", outcome: "started", visitor: "v" } } },
+        ReadAgentTriggerReply: { AgentTriggerReplyRead: { reply: { status: "pending" } } },
+        ReadAgentTriggerPicture: { WorkspaceFileContent: { content: { content_base64: png.toString("base64"), truncated: false, size_bytes: png.length } } } } as Record<string, unknown>)[kind] as T
+    },
+    async subscribeToKernelEvents() {}, onKernelEvent(callback) { kernelEvent = callback; return () => {} }, async close() {},
+  })
+  await client.conversation("v", 7)
+  await client.open(undefined)
+  await client.invoke({ prompt: "x" }, null, "v")
+  await client.invoke({ prompt: "x" }, null)
+  await client.reply("p1", "v")
+  await client.resend("p1", "v")
+  assert.deepEqual(await client.picture("p1", 0, "v"), { mime: "image/png", bytes: png })
+  const trigger = { session_id: "session", trigger_id: "trigger" }
+  assert.deepEqual(sent, [
+    { ReadAgentTriggerTranscript: { ...trigger, visitor: "v", before: 7 } }, { OpenAgentTriggerVisitor: trigger },
+    { InvokeAgentTrigger: { ...trigger, input: { prompt: "x" }, visitor: "v" } }, { InvokeAgentTrigger: { ...trigger, input: { prompt: "x" } } },
+    { ReadAgentTriggerReply: { ...trigger, prompt_id: "p1", visitor: "v" } }, { ResendTriggerDelivery: { session_id: "session", prompt_id: "p1", visitor: "v" } },
+    { ReadAgentTriggerPicture: { ...trigger, visitor: "v", prompt_id: "p1", image: 0 } },
+  ])
+  const changes: unknown[][] = []
+  client.onChange((...values) => changes.push(values))
+  kernelEvent({ event: "terminal_output", records: [{ agent_id: "other", bytes: [1] }] })
+  kernelEvent({ event: "terminal_output", records: [{ agent_id: "agent", bytes: [1] }] })
+  kernelEvent({ event: "session_snapshot" })
+  assert.deepEqual(changes, [[true], [false]])
+})
 
 test("separate HTTP viewers keep separate kernel attachments", async () => {
-  const { AgentTriggerClient: GatewayClient } = await import("@chariox/agent-trigger-gateway")
   const ids: string[] = []
   const kernel = {
     async send<T>(request: unknown): Promise<T> {
@@ -63,75 +91,9 @@ test("separate HTTP viewers keep separate kernel attachments", async () => {
     },
     async subscribeToKernelEvents() {}, onKernelEvent() { return () => {} }, async close() {},
   }
-  await new GatewayClient("session", "trigger", kernel).subscribe()
-  await new GatewayClient("session", "trigger", kernel).subscribe()
+  await new AgentTriggerClient("session", "trigger", kernel).subscribe()
+  await new AgentTriggerClient("session", "trigger", kernel).subscribe()
   assert.equal(new Set(ids).size, 2)
-})
-test("MP-08/MP-10: a prompt past the inline limit is shown whole, read from its own history blob", async () => {
-  const text = "p".repeat(20_000)
-  const cut = text.slice(0, 16_384)
-  const prompt = { ...row(1, "user_prompt", cut), fragment_end: cut.length, total_chars: text.length }
-  const turn: SessionHistoryOutlineTurn = { turn_id: "turn-1", prompt_id: "prompt-1", started_at_ms: 1, completed_at_ms: 3, lifecycle: "completed",
-    user_prompt: prompt, entries: [], summary: row(2, "provider_output", "Done."), blobs: [] }
-  const requested: string[][] = []
-  const kernel = { send: async (request: Record<string, any>) => {
-    if (request.GetSessionHistoryBlobContents) {
-      requested.push(request.GetSessionHistoryBlobContents.blob_ids)
-      return { SessionHistoryBlobContents: { blobs: [{ blob_id: "history:1:1", entries: [row(1, "user_prompt", text)] }] } }
-    }
-    return { AgentTriggerTranscript: { trigger: { agent_id: "agent", enabled: true }, agent_alias: "a", online: true, busy: false, deliveries: [],
-      history: { SessionHistoryOutline: { agents: [{ agent_id: "agent", turns: [turn], next_cursor: null }] } } } }
-  } }
-  const conversation = await new AgentTriggerClient("session", "trigger", kernel as never).conversation()
-  assert.deepEqual(requested, [["history:1:1"]])
-  assert.equal(conversation.entries[0]!.text, text)
-})
-
-test("#1263 P2 a workspace picture is read through the kernel from the trigger agent's own worktree, and nothing outside it", async () => {
-  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("chart")])
-  const reads: Array<Record<string, unknown>> = []
-  const kernel = {
-    async send<T>(request: Record<string, unknown>): Promise<T> {
-      if ("ReadAgentTriggerTranscript" in request) return { AgentTriggerTranscript: { trigger: { agent_id: "agent-1", enabled: true, source: { kind: "http", ingress_id: "chart" } }, agent_alias: "a", online: true, busy: false, history: { SessionHistoryOutline: { agents: [] } }, deliveries: [] } } as T
-      if ("ReadAgentTriggerHttpOptions" in request) return { AgentTriggerHttpOptionsRead: { enabled: true, options: { route: "/", methods: ["GET", "POST"], parser: { kind: "json" }, mode: "async" } } } as T
-      if ("GetSessionState" in request) return { SessionState: { session: { workspace_id: "/work/default", worktree_id: "/work/default-wt", agents: [{ id: "other", workspace_id: "/elsewhere", worktree_id: null }, { id: "agent-1", workspace_id: "/work/repo", worktree_id: "/work/repo-wt" }] } } } as T
-      reads.push(request.GetWorkspaceFileContent as Record<string, unknown>)
-      return { WorkspaceFileContent: { content: { content_base64: png.toString("base64"), truncated: false, size_bytes: png.length } } } as T
-    },
-    async subscribeToKernelEvents() {}, onKernelEvent() { return () => {} }, async close() {},
-  }
-  const client = new AgentTriggerClient("session", "trigger", kernel)
-  const image = await client.workspaceImage("./charts/cost.png")
-  assert.equal(image?.mime, "image/png")
-  assert.deepEqual(image?.bytes, png)
-  assert.equal(await client.workspaceImage("/work/repo-wt/charts/cost.png").then(found => found?.mime), "image/png")
-  assert.deepEqual(reads.map(read => [read.workspace_id, read.worktree_id, read.path]), [["/work/repo", "/work/repo-wt", "charts/cost.png"], ["/work/repo", "/work/repo-wt", "charts/cost.png"]])
-  for (const outside of ["../secret.png", "/etc/passwd", "charts//x.png"]) assert.equal(await client.workspaceImage(outside), null, outside)
-  assert.equal(reads.length, 2, "nothing outside the worktree is asked for")
-  const app = await buildAgentTriggerServer(client, "127.0.0.1")
-  try {
-    const served = await app.inject({ method: "GET", url: "/chart/workspace-image?path=charts%2Fcost.png" })
-    assert.equal(served.statusCode, 200)
-    assert.equal(served.headers["content-type"], "image/png")
-    assert.deepEqual(served.rawPayload, png)
-  } finally { await app.close() }
-})
-
-test("#1263 P2 workspace pictures use the session defaults for absent agent overrides", async () => {
-  for (const overrides of [{}, { workspace_id: "/work/agent" }, { worktree_id: "/work/agent-wt" }]) {
-    let read: Record<string, unknown> | undefined
-    const client = new AgentTriggerClient("session", "trigger", {
-      async send<T>(request: Record<string, unknown>): Promise<T> {
-        if ("ReadAgentTriggerTranscript" in request) return { AgentTriggerTranscript: { trigger: { agent_id: "agent" } } } as T
-        if ("GetSessionState" in request) return { SessionState: { session: { workspace_id: "/work/default", worktree_id: "/work/default-wt", agents: [{ id: "agent", workspace_id: null, worktree_id: null, ...overrides }] } } } as T
-        read = request.GetWorkspaceFileContent as Record<string, unknown>
-        return { WorkspaceFileContent: { content: null } } as T
-      },
-      async subscribeToKernelEvents() {}, onKernelEvent() { return () => {} }, async close() {},
-    })
-    await client.workspaceImage("charts/cost.png")
-    assert.deepEqual(read && [read.workspace_id, read.worktree_id, read.path], [overrides.workspace_id ?? "/work/default", overrides.worktree_id ?? "/work/default-wt", "charts/cost.png"])
-  }
 })
 
 test("#1263 P2 workspace image reads share redraws, invalidate on completion and discard late old blobs", async t => {

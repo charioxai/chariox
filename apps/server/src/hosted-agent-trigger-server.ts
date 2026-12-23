@@ -81,7 +81,7 @@ export function buildHostedAgentTriggerServer(options: Options) {
       const row = admitted.get(request)!.row, base = `/agent-triggers/${encodeURIComponent(row.id)}/`
       const path = (request.params as {"*"?: string})["*"] ?? ""
       if (["events", "history", "resend"].includes(path)) return reply.code(410).send({error: "Runtime history uses the browser's encrypted kernel connection"})
-      if (access(request) === "read") return reply.header("Cache-Control", "private, no-cache").type("text/html; charset=utf-8").send(agentTriggerPage({alias: "Chariox", online: false, busy: false, enabled: true, entries: [], turns: [], nextCursor: null, unconfirmed: []}, base, undefined, {scriptUrl: "/assets/agent-trigger-viewer.js", deploymentId: row.id}))
+      if (access(request) === "read") return reply.header("Cache-Control", "private, no-cache").type("text/html; charset=utf-8").send(agentTriggerPage({alias: "Chariox", online: false, enabled: true, activity: "idle", entries: [], turns: [], nextBefore: null, unconfirmed: [], pictures: []}, base, undefined, {scriptUrl: "/assets/agent-trigger-viewer.js", deploymentId: row.id}))
       const now = performance.now(), limit = limits.get(row.id) ?? {tokens: 3, at: now}
       limit.tokens = Math.min(3, limit.tokens + Math.max(0, now - limit.at) / 10_000); limit.at = now
       if (!limits.has(row.id) && limits.size >= MAX_LIMIT_BUCKETS) {

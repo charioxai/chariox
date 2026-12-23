@@ -66,9 +66,6 @@ pub enum AgentTriggerSource {
         port: std::num::NonZeroU16,
         #[serde(flatten)]
         options: super::AgentHttpOptions,
-        /// The latest firings this trigger delivered: a sync response reads only their replies.
-        #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
-        recent_firings: std::collections::VecDeque<String>,
     },
     Schedule {
         trigger: WorkflowScheduleTrigger,
@@ -298,7 +295,6 @@ impl AgentTrigger {
                 ingress_id: id,
                 port,
                 options,
-                recent_firings: std::collections::VecDeque::new(),
             },
             busy_policy: policy,
             prompt,
@@ -601,21 +597,6 @@ impl AgentTrigger {
         }
     }
 
-    /// Remembers an HTTP firing so its caller can read the reply; older ones are forgotten.
-    pub(crate) fn note_http_firing(&mut self, prompt_id: &str) {
-        if let AgentTriggerSource::Http { recent_firings, .. } = &mut self.source {
-            if recent_firings.len() == HTTP_FIRINGS_KEPT {
-                recent_firings.pop_front();
-            }
-            recent_firings.push_back(prompt_id.to_string());
-        }
-    }
-
-    pub(crate) fn fired_over_http(&self, prompt_id: &str) -> bool {
-        matches!(&self.source, AgentTriggerSource::Http { recent_firings, .. }
-            if recent_firings.iter().any(|known| known == prompt_id))
-    }
-
     /// Records whether a notification trigger's source can reach this kernel; true when it changed.
     pub(crate) fn set_notification_source_available(&mut self, available: bool) -> bool {
         match &mut self.source {
@@ -658,9 +639,6 @@ impl AgentTrigger {
         };
     }
 }
-
-/// HTTP firings whose replies a sync response can still read.
-const HTTP_FIRINGS_KEPT: usize = 64;
 
 /// A session's triggers, serialized as `agent_triggers`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,4 +683,6 @@ pub struct AgentTriggerDispatch {
     /// The notification occurrence this firing delivers; its prompt carries it so
     /// later occurrences of the same trigger can join that prompt while it waits.
     pub(crate) notification: Option<crate::session::QueuedNotification>,
+    /// Who sent an HTTP request; the firing is recorded as theirs before it is submitted.
+    pub(crate) sender: Option<crate::durable_state::trigger_visitors::VisitorSender>,
 }

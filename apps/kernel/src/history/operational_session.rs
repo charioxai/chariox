@@ -533,6 +533,56 @@ impl OperationalHistoryStore {
         Ok(events)
     }
 
+    /// One prompt's own turns: its boundaries, what was steered into them and what the agent
+    /// answered, up to the next prompt. Rows of any other prompt are left out.
+    pub(crate) fn prompt_turn_events(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Vec<HistoryEvent>, DaemonError> {
+        self.delay_read_if_configured();
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
+            session_id: Some(session_id.to_string()),
+            operation: "load prompt turn",
+            message: error.to_string(),
+        };
+        let mut statement = connection
+            .prepare_cached(
+                "WITH boundary AS (
+                    SELECT sequence AS first, COALESCE((
+                        SELECT MIN(next.sequence) FROM history_events AS next
+                        WHERE next.session_id = ?1 AND next.agent_id = ?2
+                          AND next.sequence > history_events.sequence
+                          AND next.kind = 'user_prompt'
+                          AND (next.merge_key IS NULL OR next.merge_key NOT LIKE ?6)
+                    ), 9223372036854775807) AS past
+                    FROM history_events
+                    WHERE session_id = ?1 AND agent_id = ?2 AND merge_key IN (?4, ?5)
+                      AND kind = 'user_prompt'
+                 )
+                 SELECT row.event_json FROM boundary
+                 JOIN history_events AS row
+                   ON row.sequence >= boundary.first AND row.sequence < boundary.past
+                 WHERE row.session_id = ?1 AND row.agent_id = ?2 AND row.prompt_id = ?3
+                   AND row.kind IN ('user_prompt', 'provider_output')
+                 ORDER BY row.sequence",
+            )
+            .map_err(read_error)?;
+        let mut rows = statement
+            .query(params![
+                session_id,
+                agent_id,
+                prompt_id,
+                format!("prompt:{prompt_id}"),
+                super::resumed_prompt_merge_key(prompt_id),
+                format!("{STEERING_PROMPT_MERGE_KEY_PREFIX}%"),
+            ])
+            .map_err(read_error)?;
+        read_history_events_from_rows(session_id, &mut rows)
+    }
+
     pub(crate) fn load_prompt_settlement_event(
         &self,
         session_id: &str,

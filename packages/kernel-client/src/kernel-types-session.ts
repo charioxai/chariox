@@ -159,7 +159,7 @@ export type AgentHttpTriggerOptions = {
   input_schema?: unknown
 }
 
-export type AgentTriggerSource = AgentHttpTriggerOptions & { kind: "http"; ingress_id: string; port: number; recent_firings?: string[] } | {
+export type AgentTriggerSource = AgentHttpTriggerOptions & { kind: "http"; ingress_id: string; port: number } | {
   kind: "schedule"
   /** Protocol 1006: the Workflows panel's schedule: an interval, or a six-field cron in a timezone. */
   trigger: { kind: "interval"; every_seconds: number } | { kind: "cron"; expression: string; timezone: string }

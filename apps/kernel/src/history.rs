@@ -414,10 +414,8 @@ impl HistoryEvent {
     }
 
     /// The id of the prompt a steering row carries into a running turn.
-    fn steering_prompt_id(&self) -> Option<&str> {
-        self.metadata
-            .get("merge_key")
-            .and_then(serde_json::Value::as_str)?
+    pub(crate) fn steering_prompt_id(&self) -> Option<&str> {
+        self.merge_key()?
             .strip_prefix(STEERING_PROMPT_MERGE_KEY_PREFIX)
     }
 
@@ -451,6 +449,12 @@ impl HistoryEvent {
     pub fn session_history_entry_text(&self) -> Option<&str> {
         self.session_history_entry_kind()?;
         Some(self.content.as_deref().unwrap_or_default())
+    }
+
+    pub(crate) fn merge_key(&self) -> Option<&str> {
+        self.metadata
+            .get("merge_key")
+            .and_then(serde_json::Value::as_str)
     }
 
     pub fn is_external_provider_observed(&self) -> bool {

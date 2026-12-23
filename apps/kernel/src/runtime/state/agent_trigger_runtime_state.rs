@@ -243,6 +243,22 @@ impl KernelRuntimeState {
             caller_user_id,
             "resend trigger delivery",
         )?;
+        if let Some(value) = &request.visitor {
+            let store = &self.owned.durable_state_store;
+            let (session_id, trigger_id) = (&request.session_id, delivery.trigger_id());
+            let theirs = match store.trigger_visitor(session_id, trigger_id, value)? {
+                Some(visitor) => store
+                    .visitor_request(session_id, trigger_id, &visitor, &request.prompt_id)?
+                    .is_some(),
+                None => false,
+            };
+            if !theirs {
+                return Err(DaemonError::LocalTransport {
+                    operation: "resend trigger delivery",
+                    message: "this visitor sent no such request".into(),
+                });
+            }
+        }
         let key = (request.session_id.clone(), request.prompt_id.clone());
         let claims = Arc::clone(&self.owned.trigger_resend_claims);
         let reserved = claims
@@ -298,6 +314,7 @@ impl KernelRuntimeState {
             busy_policy: delivery.busy_policy(),
             responsible: false,
             notification: None,
+            sender: None,
         };
         self.deliver_agent_trigger_prompt(
             &dispatch,
@@ -597,6 +614,25 @@ impl KernelRuntimeState {
             .owned
             .ensure_agent_trigger_attachment(&dispatch.session_id)?;
         let prompt_id = self.owned.session_store.reserve_prompt_id();
+        let store = &self.owned.durable_state_store;
+        let sent_at_ms = crate::session::unix_epoch_ms();
+        if let Some(original_prompt_id) = resend_of {
+            store.record_visitor_resend(
+                &dispatch.session_id,
+                original_prompt_id,
+                &prompt_id,
+                sent_at_ms,
+            )?;
+        } else if let (Some(sender), Some(payload)) = (&dispatch.sender, &dispatch.payload) {
+            store.record_visitor_request(
+                &dispatch.session_id,
+                &dispatch.trigger_id,
+                sender,
+                &prompt_id,
+                &payload["input"],
+                sent_at_ms,
+            )?;
+        }
         // A resent firing already carries its quoted input in the text.
         let template_id = match origin {
             crate::session::PromptOrigin::Notification => "runtime/notification",
@@ -755,7 +791,14 @@ impl KernelRuntimeState {
         if resend_of.is_some() {
             self.resume_idle_agent_trigger_queue(&dispatch.session_id, &dispatch.agent_id)?;
         }
-        if dispatch.busy_policy == AgentTriggerBusyPolicy::Queue {
+        if dispatch.busy_policy == AgentTriggerBusyPolicy::Queue
+            || !self.owned.visitor_request_may_join_turn(
+                &dispatch.session_id,
+                &dispatch.trigger_id,
+                &dispatch.agent_id,
+                &queued_prompt_id,
+            )?
+        {
             return Ok(AgentTriggerFiring::Fired {
                 prompt_id: queued_prompt_id.clone(),
                 outcome: AgentTriggerOutcome::Queued,
@@ -2614,6 +2657,7 @@ pub(super) mod tests {
                     crate::local::ResendTriggerDeliveryRequest {
                         session_id: session_id.clone(),
                         prompt_id: original.prompt_id().into(),
+                        visitor: None,
                     },
                     owner.owner_user_id()
                 )
@@ -2941,6 +2985,7 @@ pub(super) mod tests {
                 crate::local::ResendTriggerDeliveryRequest {
                     session_id: session_id.clone(),
                     prompt_id: "original-firing".into(),
+                    visitor: None,
                 },
                 owner.owner_user_id(),
             )
@@ -2978,6 +3023,7 @@ pub(super) mod tests {
                     crate::local::ResendTriggerDeliveryRequest {
                         session_id: session_id.clone(),
                         prompt_id: "original-firing".into(),
+                        visitor: None,
                     },
                     owner.owner_user_id(),
                 )
@@ -3011,6 +3057,7 @@ pub(super) mod tests {
             let request = crate::local::ResendTriggerDeliveryRequest {
                 session_id: session_id.clone(),
                 prompt_id: "original-firing".into(),
+                visitor: None,
             };
             runtime
                 .resend_trigger_delivery(request.clone(), owner.owner_user_id())
@@ -3107,6 +3154,7 @@ pub(super) mod tests {
             let request = crate::local::ResendTriggerDeliveryRequest {
                 session_id: session_id.clone(),
                 prompt_id: "original-firing".into(),
+                visitor: None,
             };
             let before = runtime
                 .owned
@@ -3291,6 +3339,7 @@ pub(super) mod tests {
             let request = crate::local::ResendTriggerDeliveryRequest {
                 session_id: session_id.clone(),
                 prompt_id: delivery.prompt_id().to_string(),
+                visitor: None,
             };
             let runtime = runtime.clone();
             let owner_user_id = owner.owner_user_id().to_string();

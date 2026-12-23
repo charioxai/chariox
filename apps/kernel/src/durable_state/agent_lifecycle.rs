@@ -1445,6 +1445,18 @@ impl DurableKernelStateStore {
             .map_err(sql)?;
         rows.collect::<Result<_, _>>().map_err(sql)
     }
+    /// Whether everything this prompt delivered from the inbox is for `task`. True for a prompt
+    /// that delivered nothing from there.
+    pub(crate) fn prompt_delivers_only_for_task(
+        &self,
+        prompt: &str,
+        task: &AgentTaskExecution,
+    ) -> Result<bool, DaemonError> {
+        Ok(self
+            .agent_events_for_prompt(&task.room_id, &task.agent_id, prompt)?
+            .iter()
+            .all(|event| delivery::names_task(event, task)))
+    }
     /// The batch a prompt delivered, in sequence order.
     pub(crate) fn agent_events_for_prompt(
         &self,

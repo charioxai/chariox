@@ -1180,7 +1180,7 @@ pub(crate) fn woken_task<'a>(
 
 /// Whether `e` is for `t`'s wait: a row other than a message that names it by `task_id` or
 /// among its `task_ids`.
-fn names_task(e: &InboxEvent, t: &AgentTaskExecution) -> bool {
+pub(super) fn names_task(e: &InboxEvent, t: &AgentTaskExecution) -> bool {
     e.kind != "message"
         && t.room_id == e.room_id
         && t.agent_id == e.agent_id

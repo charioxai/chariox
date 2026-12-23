@@ -13,8 +13,8 @@ function ingressKernel(kernel: TriggerIngressConnection, binding: AgentTriggerBi
   const trigger = {session_id: binding.sessionId, trigger_id: binding.triggerId}
   return {
     options: async () => (await kernel.send<{AgentTriggerHttpOptionsRead: {enabled: boolean; options: AgentHttpOptions}}>({ReadAgentTriggerHttpOptions: trigger})).AgentTriggerHttpOptionsRead,
-    invoke: async (input, http) => (await kernel.send<{AgentTriggerInvoked: {invocation: Invocation}}>({InvokeAgentTrigger: {...trigger, input, ...(http ? {http} : {})}})).AgentTriggerInvoked.invocation,
-    reply: async promptId => (await kernel.send<{AgentTriggerReplyRead: {reply: TriggerReply}}>({ReadAgentTriggerReply: {...trigger, prompt_id: promptId}})).AgentTriggerReplyRead.reply,
+    invoke: async (input, http, visitor) => (await kernel.send<{AgentTriggerInvoked: {invocation: Invocation}}>({InvokeAgentTrigger: {...trigger, input, ...(http ? {http} : {}), ...(visitor === undefined ? {} : {visitor})}})).AgentTriggerInvoked.invocation,
+    reply: async (promptId, visitor) => (await kernel.send<{AgentTriggerReplyRead: {reply: TriggerReply}}>({ReadAgentTriggerReply: {...trigger, prompt_id: promptId, visitor}})).AgentTriggerReplyRead.reply,
   }
 }
 

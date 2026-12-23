@@ -494,6 +494,7 @@ export function invokeAgentTriggerRequest(sessionId: string, triggerId: string, 
   return { InvokeAgentTrigger: { session_id: sessionId, trigger_id: triggerId, input, ...(http ? { http } : {}) } }
 }
 
-export function readAgentTriggerTranscriptRequest(sessionId: string, triggerId: string, cursor: { before_sequence: number } | null = null) {
-  return { ReadAgentTriggerTranscript: { session_id: sessionId, trigger_id: triggerId, cursor } }
+/** Protocol 1070: what one visitor of the trigger's page may read; `before` pages back through their own requests. */
+export function readAgentTriggerTranscriptRequest(sessionId: string, triggerId: string, visitor: string, before: number | null = null) {
+  return { ReadAgentTriggerTranscript: { session_id: sessionId, trigger_id: triggerId, visitor, before } }
 }

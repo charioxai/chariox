@@ -227,6 +227,7 @@ impl SessionService {
             busy_policy: trigger.busy_policy(),
             responsible: trigger.responsible_for().is_some(),
             notification: None,
+            sender: None,
         }))
     }
 
@@ -313,6 +314,7 @@ impl SessionService {
                         busy_policy: trigger.busy_policy(),
                         responsible: false,
                         notification: None,
+                        sender: None,
                     });
                 }
             }
@@ -331,23 +333,6 @@ impl SessionService {
         self.settle_agent_trigger(session_id, trigger_id, |trigger| {
             trigger.mark_fired(now_ms, outcome, steer_refusal)
         })
-    }
-
-    pub(crate) fn note_agent_trigger_http_firing(
-        &mut self,
-        session_id: &str,
-        trigger_id: &str,
-        prompt_id: &str,
-    ) -> Result<(), DaemonError> {
-        if let Some(trigger) = self
-            .agent_trigger_session_mut(session_id)?
-            .agent_triggers_mut()
-            .iter_mut()
-            .find(|trigger| trigger.id() == trigger_id)
-        {
-            trigger.note_http_firing(prompt_id);
-        }
-        Ok(())
     }
 
     pub fn mark_agent_trigger_failed(

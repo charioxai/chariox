@@ -1077,7 +1077,8 @@ impl PromptStateOwner {
                     message: TARGET_BUSY_MESSAGE.to_string(),
                 });
             }
-            let pending_prompt_id = if prompt.durable_operation_id().is_some() {
+            let keeps_id = prompt.durable_operation_id().is_some() || prompt.is_visitor_request();
+            let pending_prompt_id = if keeps_id {
                 prompt.id().to_string()
             } else {
                 owner.next_pending_prompt_id()

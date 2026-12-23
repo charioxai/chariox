@@ -10,17 +10,19 @@ export type AgentHttpOptions = {
   poll_ms?: number
   input_schema?: unknown
 }
-export type Invocation = { status: "accepted"; prompt_id: string; outcome: "started" | "queued" | "steered" }
+/** `visitor` names whoever sent the request: the kernel answers a read about it only to them. */
+export type Invocation = { status: "accepted"; prompt_id: string; outcome: "started" | "queued" | "steered"; visitor: string }
   | { status: "offline" | "disabled" | "busy" | "payload_too_large" }
   | { status: "invalid_input"; message: string }
-export type TriggerReply = { status: "pending" } | { status: "completed"; text: string } | { status: "failed"; message: string }
+export type TriggerReply = { status: "pending" } | { status: "completed"; text: string } | { status: "answered_elsewhere"; text: string } | { status: "failed"; message: string }
 export type HttpBody = { body_base64: string; content_type: string }
 
 /** What a gateway asks the kernel for one firing; the local gateway and the hosted ingress both answer it. */
 export type HttpTriggerKernel = {
   options(): Promise<{ enabled: boolean; options: AgentHttpOptions }>
-  invoke(input: unknown, http: HttpBody | null): Promise<Invocation>
-  reply(promptId: string): Promise<TriggerReply>
+  /** Without `visitor` a program calls, and the kernel answers it alone; a page sends the value it has, or an empty one. */
+  invoke(input: unknown, http: HttpBody | null, visitor?: string): Promise<Invocation>
+  reply(promptId: string, visitor: string): Promise<TriggerReply>
 }
 
 /** A request below the trigger's base address; `path` starts with `/`. */
@@ -33,8 +35,16 @@ export type HttpTriggerRequest = {
   body: unknown
   raw: Buffer
   contentType: string
+  /** The visitor a browser is known as, if it is. */
+  visitor?: string
 }
-export type HttpTriggerResponse = { status: number; headers: Record<string, string>; body: unknown }
+/** `visitor` is for the browser that sent the request; it never stands in the body. */
+export type HttpTriggerResponse = { status: number; headers: Record<string, string>; body: unknown; visitor?: string }
+
+/** The answer, or what is left of it, belongs to somebody else's conversation. */
+export function answeredElsewhere(text: string): string {
+  return [text.trimEnd(), "Answered in another conversation."].filter(Boolean).join("\n\n")
+}
 
 /** The path under the base that takes requests: the route, or its path prompt template. */
 export function invocationPath(options: AgentHttpOptions): string {
@@ -71,9 +81,12 @@ export async function invokeHttpTrigger(request: HttpTriggerRequest, kernel: Htt
   }
   if (!limit.admit()) return json(429, { error: "too many requests; retry shortly" }, { "retry-after": "10" })
   const http = request.method === "POST" ? { body_base64: request.raw.toString("base64"), content_type: request.contentType } : null
-  const result = await kernel.invoke(input, http)
+  // A browser that opens the address reads the answer on the page, so its request belongs to the page's visitor.
+  const browser = acceptsHtml(request.headers.accept)
+  const result = await kernel.invoke(input, http, browser ? request.visitor ?? "" : undefined)
   if (result.status === "offline") limit.refund()
-  return answer(result, options, kernel, request, base, sleep)
+  const response = await answer(result, options, kernel, request, base, sleep)
+  return browser && result.status === "accepted" ? { ...response, visitor: result.visitor } : response
 }
 
 /** The body of a request as the parsers read it: JSON, form or plain text; GET has none. */
@@ -89,9 +102,9 @@ export function decodeBody(method: string, raw: Buffer, contentType: string): { 
 }
 
 /** The trigger page's own message box: its text is the input, whatever the route and parser are. */
-export async function sendPageMessage(prompt: string, kernel: HttpTriggerKernel): Promise<HttpTriggerResponse> {
-  const result = await kernel.invoke({ prompt }, null)
-  return result.status === "accepted" ? json(202, { firing_id: result.prompt_id, prompt_id: result.prompt_id, outcome: result.outcome }) : refusal(result)
+export async function sendPageMessage(prompt: string, kernel: HttpTriggerKernel, visitor = ""): Promise<HttpTriggerResponse> {
+  const result = await kernel.invoke({ prompt }, null, visitor)
+  return result.status === "accepted" ? { ...json(202, { firing_id: result.prompt_id, prompt_id: result.prompt_id, outcome: result.outcome }), visitor: result.visitor } : refusal(result)
 }
 
 const DEFAULT_SYNC_TIMEOUT_MS = 300_000
@@ -133,8 +146,9 @@ async function answer(result: Invocation, options: AgentHttpOptions, kernel: Htt
     : DEFAULT_POLL_MS
   const deadline = Date.now() + timeout
   for (;;) {
-    const reply = await kernel.reply(result.prompt_id)
+    const reply = await kernel.reply(result.prompt_id, result.visitor)
     if (reply.status === "completed") return json(200, { ...firing, status: "completed", reply: reply.text })
+    if (reply.status === "answered_elsewhere") return json(200, { ...firing, status: "answered_elsewhere", reply: answeredElsewhere(reply.text) })
     if (reply.status === "failed") return json(502, { ...firing, status: "failed", error: reply.message })
     const left = deadline - Date.now()
     if (left <= 0) return json(202, { ...firing, status: "timeout", error: `no reply within ${timeout} ms; the agent keeps working` })

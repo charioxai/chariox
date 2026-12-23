@@ -15,11 +15,22 @@ export function loopbackHost(value: string): string {
   return value
 }
 
-export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "metadata" | "options" | "subscribe" | "invoke" | "reply" | "resend" | "conversation" | "workspaceImage" | "onChange" | "close">, host: string, options: { base?: string; localOriginGuard?: boolean; csrfToken?: string } = {}) {
+/** While an answer is being written, a page is read this often at most. */
+const PAGE_READ_MS = 250
+const VISITOR_COOKIE = "chariox_visitor"
+
+/** The value the kernel gave this browser. It stays in the cookie: the page's own script never sees it. */
+function visitorCookie(request: FastifyRequest): string | undefined {
+  for (const pair of (request.headers.cookie ?? "").split(";")) {
+    const [name, value] = pair.trim().split("=", 2)
+    if (name === VISITOR_COOKIE && value && /^[\w.-]{1,256}$/.test(value)) return value
+  }
+  return undefined
+}
+
+export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "ingress" | "open" | "options" | "subscribe" | "invoke" | "reply" | "resend" | "conversation" | "picture" | "onChange" | "close">, host: string, options: { base?: string; localOriginGuard?: boolean; csrfToken?: string } = {}) {
   loopbackHost(host)
-  const meta = await client.metadata()
-  if (meta.trigger.source.kind !== "http") throw Error("only an HTTP trigger has a gateway")
-  const ingress = meta.trigger.source.ingress_id
+  const ingress = await client.ingress()
   const base = options.base ?? `/${ingress}/`
   const app = Fastify({ bodyLimit: 65_536, logger: false })
   installRawBodyParsers(app)
@@ -33,41 +44,35 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     }
   }
   await readAssets(assetRoot)
-  type Viewer = { response: ServerResponse; blocked: boolean; stale: boolean }
+  // Every page gets a read of its own: the kernel gives it that visitor's requests and answers, and only a changed page is sent.
+  type Viewer = { response: ServerResponse; visitor: string | undefined; sent: string; working: boolean; blocked: boolean; pending: boolean; reading: boolean; timer?: ReturnType<typeof setTimeout> }
   const viewers = new Set<Viewer>()
-  const sendEvent = (viewer: Viewer, event: string) => {
-    if (viewer.response.destroyed || viewer.response.writableEnded) return
-    if (viewer.blocked) { viewer.stale = true; return }
-    if (!viewer.response.write(event)) {
-      viewer.blocked = true
-      viewer.response.once("drain", () => {
-        viewer.blocked = false
-        if (viewer.stale) { viewer.stale = false; void refresh() }
-      })
+  const write = (viewer: Viewer, event: string) => {
+    if (viewer.sent === event || viewer.response.destroyed || viewer.response.writableEnded) return
+    viewer.sent = event
+    if (viewer.response.write(event)) return
+    viewer.blocked = true
+    viewer.response.once("drain", () => { viewer.blocked = false; if (viewer.pending) schedule(viewer) })
+  }
+  const read = async (viewer: Viewer) => {
+    viewer.pending = false
+    viewer.reading = true
+    try {
+      const conversation = await client.conversation(viewer.visitor)
+      viewer.working = conversation.activity !== "idle"
+      write(viewer, `event: conversation\ndata: ${JSON.stringify(conversation)}\n\n`)
+    } catch { write(viewer, "event: offline\ndata: {}\n\n") } finally {
+      viewer.reading = false
+      if (viewer.pending) schedule(viewer)
     }
   }
-  let refreshing = false, refreshPending = false
-  const refresh = async () => {
-    refreshPending = true
-    if (refreshing || !viewers.size) return
-    refreshing = true
-    try {
-      while (refreshPending && viewers.size) {
-        refreshPending = false
-        const conversation = await client.conversation()
-        const event = `event: conversation\ndata: ${JSON.stringify(conversation)}\n\n`
-        for (const viewer of viewers) sendEvent(viewer, event)
-      }
-    } catch {
-      for (const viewer of viewers) sendEvent(viewer, 'event: offline\ndata: {}\n\n')
-    } finally { refreshing = false }
+  const schedule = (viewer: Viewer) => {
+    viewer.pending = true
+    if (viewer.reading || viewer.blocked || viewer.timer || !viewers.has(viewer)) return
+    viewer.timer = setTimeout(() => { delete viewer.timer; if (viewers.has(viewer)) void read(viewer) }, PAGE_READ_MS)
   }
-  const unsubscribe = client.onChange(records => {
-    if (records) {
-      const event = `event: output\ndata: ${JSON.stringify(records)}\n\n`
-      for (const viewer of viewers) sendEvent(viewer, event)
-    } else { void refresh() }
-  })
+  // A piece of an answer changes only the page of a visitor who waits for one.
+  const unsubscribe = client.onChange(output => { for (const viewer of viewers) if (!output || viewer.working) schedule(viewer) })
   let tokens = 3, lastRefill = performance.now()
   const admit = () => {
     const now = performance.now()
@@ -83,8 +88,13 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     if (String(request.headers.accept).includes("text/html")) return reply.type("text/html; charset=utf-8").send(agentTriggerErrorPage(error, base, hint))
     return { error }
   }
-  const kernel: HttpTriggerKernel = { options: () => client.options(), invoke: (input, http) => client.invoke(input, http), reply: id => client.reply(id) }
+  const kernel: HttpTriggerKernel = { options: () => client.options(), invoke: (input, http, visitor) => client.invoke(input, http, visitor), reply: (id, visitor) => client.reply(id, visitor) }
+  // Lax: a link to this page still opens the visitor's own conversation; another website's request does not carry it.
+  const remember = (request: FastifyRequest, reply: FastifyReply, visitor: string | undefined) => {
+    if (visitor && visitor !== visitorCookie(request)) reply.header("Set-Cookie", `${VISITOR_COOKIE}=${visitor}; Path=${base}; Max-Age=31536000; HttpOnly; SameSite=Lax`)
+  }
   const respond = (request: FastifyRequest, reply: FastifyReply, result: HttpTriggerResponse) => {
+    remember(request, reply, result.visitor)
     if (result.status >= 400) {
       for (const [name, value] of Object.entries(result.headers)) reply.header(name, value)
       return failure(request, reply, result.status, (result.body as { error: string }).error)
@@ -99,7 +109,7 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     const raw = Buffer.from((request.raw as { charioxRawBody?: string }).charioxRawBody ?? "", "utf8")
     return respond(request, reply, await invokeHttpTrigger({ method: request.method, path: url.pathname.slice(base.length - 1), search: url.search,
       query: request.query as Record<string, unknown>, headers: request.headers, body: request.body ?? null, raw,
-      contentType: String(request.headers["content-type"] ?? "text/plain") }, kernel, base, limit))
+      contentType: String(request.headers["content-type"] ?? "text/plain"), visitor: visitorCookie(request) }, kernel, base, limit))
   }
   app.addHook("onRequest", async (request, reply) => {
     const reason = options.localOriginGuard === false ? null : foreignRequestReason(request, base)
@@ -116,7 +126,9 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     return reply.type(type).send(bytes)
   })
   const viewer = async (request: FastifyRequest, reply: FastifyReply) => {
-    const conversation = await client.conversation()
+    const visitor = request.method === "HEAD" ? undefined : await client.open(visitorCookie(request))
+    const conversation = await client.conversation(visitor)
+    remember(request, reply, visitor)
     if (!conversation.online) reply.header("Retry-After", "5")
     reply.code(!conversation.enabled ? 403 : !conversation.online ? 503 : 200).header("Cache-Control", "no-store").type("text/html; charset=utf-8")
     return agentTriggerPage(conversation, base, options.csrfToken)
@@ -135,7 +147,7 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     const prompt = (request.body as { prompt?: unknown } | null)?.prompt
     if (typeof prompt !== "string" || !prompt.trim()) return failure(request, reply, 400, "invalid request body")
     if (!admit()) { reply.header("Retry-After", "10"); return failure(request, reply, 429, "too many requests; retry shortly") }
-    const result = await sendPageMessage(prompt, kernel)
+    const result = await sendPageMessage(prompt, kernel, visitorCookie(request))
     if (result.status === 503) limit.refund()
     return respond(request, reply, result)
   })
@@ -144,33 +156,34 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     if (typeof promptId !== "string" || !promptId) return failure(request, reply, 400, "invalid request body")
     if (!admit()) { reply.header("Retry-After", "10"); return failure(request, reply, 429, "too many requests; retry shortly") }
     // The kernel sends a firing again once; a second click or an old page finds it already handled.
-    try { await client.resend(promptId) } catch { return failure(request, reply, 409, "this message is no longer waiting to be sent again") }
+    try { await client.resend(promptId, visitorCookie(request) ?? "") } catch { return failure(request, reply, 409, "this message is no longer waiting to be sent again") }
     reply.header("Cache-Control", "no-store")
     return reply.code(202).send({ prompt_id: promptId })
   })
-  // Pictures a reply references in the agent's workspace, so this page shows them as the web terminal does.
+  // A picture is named by the answer it stands in, never by a path the browser sends.
   app.get(base + "workspace-image", async (request, reply) => {
-    const path = (request.query as { path?: unknown }).path
-    if (typeof path !== "string" || !path) return reply.code(400).send({ error: "invalid image path" })
-    const image = await client.workspaceImage(path).catch(() => null)
-    if (!image) return reply.code(404).header("Cache-Control", "no-store").send({ error: "image unavailable" })
-    return reply.header("Cache-Control", "no-store").header("X-Content-Type-Options", "nosniff").type(image.mime).send(image.bytes)
+    const { prompt_id: promptId, image } = request.query as { prompt_id?: unknown; image?: unknown }
+    if (typeof promptId !== "string" || !promptId || typeof image !== "string" || !/^\d{1,4}$/.test(image)) return reply.code(400).send({ error: "invalid picture" })
+    const visitor = visitorCookie(request)
+    const picture = visitor === undefined ? null : await client.picture(promptId, Number(image), visitor).catch(() => null)
+    if (!picture) return reply.code(404).header("Cache-Control", "no-store").send({ error: "image unavailable" })
+    return reply.header("Cache-Control", "no-store").header("X-Content-Type-Options", "nosniff").type(picture.mime).send(picture.bytes)
   })
   app.get(base + "history", async (request, reply) => {
     const cursor = (request.query as { before?: string }).before
     const before = cursor === undefined ? null : Number(cursor)
     if (before !== null && (!Number.isSafeInteger(before) || before < 0)) return reply.code(400).send({ error: "invalid history cursor" })
-    return client.conversation(before === null ? null : { before_sequence: before })
+    return reply.header("Cache-Control", "no-store").send(await client.conversation(visitorCookie(request), before))
   })
   app.get(base + "events", (request, reply) => {
     reply.hijack()
     reply.raw.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-store", Connection: "keep-alive" })
     reply.raw.write(": connected\n\n")
-    const viewer = { response: reply.raw, blocked: false, stale: false }
+    const viewer: Viewer = { response: reply.raw, visitor: visitorCookie(request), sent: "", working: false, blocked: false, pending: false, reading: false }
     viewers.add(viewer)
     const heartbeat = setInterval(() => { if (!reply.raw.destroyed) reply.raw.write(": keepalive\n\n") }, 15_000)
-    request.raw.once("close", () => { clearInterval(heartbeat); viewers.delete(viewer) })
-    void refresh()
+    request.raw.once("close", () => { clearInterval(heartbeat); viewers.delete(viewer); clearTimeout(viewer.timer) })
+    void read(viewer)
   })
   app.setErrorHandler((error, request, reply) => {
     const code = error && typeof error === "object" && "statusCode" in error ? Number(error.statusCode) : 503
@@ -180,7 +193,7 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
   })
   app.addHook("onClose", async () => {
     unsubscribe()
-    for (const viewer of viewers) viewer.response.end()
+    for (const viewer of viewers) { clearTimeout(viewer.timer); viewer.response.end() }
     viewers.clear()
     await client.close()
   })

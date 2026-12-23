@@ -6410,6 +6410,28 @@ create request sends `{"kind": "http"}` and the kernel picks both), `InvokeAgent
 The `schedule`, `http` and `notification` prompt origins also travel in
 `SubmitLeasedPrompt.git_context.prompt_origin`: the home refuses a worker below peer 381 instead of sending one. `local_daemon_protocol_http_agent_trigger_shape_is_versioned` pins the shapes.
 
+Allocated 1070 (relay peer unchanged, row 1855) makes an HTTP trigger's page a visitor's own: a
+visitor sees their own requests and the answers to them, the Room stays the owner's full view.
+`OpenAgentTriggerVisitor {session_id, trigger_id, visitor?}` answers `AgentTriggerVisitorOpened
+{visitor}`: the value given, or a new one when the kernel does not know it for this trigger. The
+kernel keeps only its hash; the page server keeps the value in an `HttpOnly` cookie for the page's
+path. `InvokeAgentTrigger` takes `visitor?` (a page sends the value it has or an empty one, a
+program none and is a visitor of its own for that request) and `accepted` returns `visitor`.
+`ReadAgentTriggerTranscript {session_id, trigger_id, visitor?, before?}` answers
+`AgentTriggerTranscript {page: {ingress_id, agent_id, agent_alias, enabled, online, turns,
+next_before}}` with up to 20 of the visitor's requests, oldest first: `{position, prompt_id, input,
+sent_at_ms, state: waiting|working|done|stopped, finished_at_ms, answers: [{text, at_ms}],
+answered_elsewhere, not_confirmed, images}`. Answers carry the agent's text, without its reasoning
+and tools. `answered_elsewhere` says that the answer, or the rest of it, belongs to another
+conversation; `ReadAgentTriggerReply` takes `visitor` and has the matching reply
+`answered_elsewhere {text}`. `ReadAgentTriggerPicture {session_id, trigger_id, visitor, prompt_id,
+image}` answers `WorkspaceFileContent` for the picture at that place in the turn's `images`.
+`ResendTriggerDelivery` takes `visitor?`; without it the owner resends. A `steer` request from a
+page joins a running turn only when that whole turn is the same visitor's, otherwise it waits for a
+turn of its own. Requests from before 1070 stay in the Room only. A stored `http` source no longer
+carries `recent_firings`. The shapes are pinned by
+`local_daemon_protocol_http_agent_trigger_shape_is_versioned`.
+
 Allocated 1006 (relay peer 445) gives agent triggers the Workflows panel's trigger options. A
 `schedule` source is `{"kind": "schedule", "trigger": {"kind": "interval", "every_seconds"} |
 {"kind": "cron", "expression", "timezone"}, "repeat": "once"|"every", "overlap_policy"?:
@@ -6427,7 +6449,7 @@ default both), `parser` (`{"kind": "path_template", "template"}` with a `:prompt
 `recent_firings` (the last 64 HTTP firings). `InvokeAgentTrigger` is now `{session_id, trigger_id,
 input, http?: {body_base64, content_type}}`: `input` is what the gateway's parser (the publication
 parser) made of the request; a non-conforming `input` answers `invalid_input {message}` and
-delivers nothing. `ReadAgentTriggerHttpOptions {session_id, trigger_id}` answers
+delivers nothing. (1070 drops `recent_firings` and names the visitor.) `ReadAgentTriggerHttpOptions {session_id, trigger_id}` answers
 `AgentTriggerHttpOptionsRead {enabled, options}` for the local gateway and the hosted ingress, and
 `ReadAgentTriggerReply {session_id, trigger_id, prompt_id}` answers `AgentTriggerReplyRead {reply:
 pending | completed {text} | failed {message}}` for a sync response, only for the trigger's own
@@ -6451,8 +6473,7 @@ Relay peer 380 carries the new `schedule` and `notification` origins in a leased
 `prompt_origin`: a worker below 380 cannot read them, so the home refuses it instead of sending one.
 Once admitted, it stays `resent` even after the replacement finishes, a later processing error,
 or a restart from a stale session event or snapshot. Whoever may prompt the agent may resend. An HTTP
-trigger's `AgentTriggerTranscript` also carries `deliveries`, the `not_confirmed` entries of that
-trigger, for the local trigger page. The shape is
+trigger's page shows a visitor their own `not_confirmed` requests (1070). The shape is
 pinned by `local_daemon_protocol_trigger_delivery_shape_is_versioned`.
 
 The TUI advertises `/trigger resend <prompt-id>` and shows unconfirmed firings

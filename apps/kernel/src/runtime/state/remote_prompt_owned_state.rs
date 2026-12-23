@@ -361,6 +361,7 @@ impl KernelRuntimeOwnedState {
         let prompt = if will_queue
             || self.config_projection.snapshot().room_agent_tools
             || crate::session::is_internal_prompt_echo_id(prompt.id())
+            || prompt.is_visitor_request()
         {
             prompt
         } else {

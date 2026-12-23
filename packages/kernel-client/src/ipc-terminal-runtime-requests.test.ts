@@ -39,7 +39,7 @@ test("MP-08 MP-10 exact cancellation forwards the home prompt with protocol499",
   })
 })
 
-test("MP-08/MP-10/MP-11: HTTP trigger client contracts preserve payload and history cursor", async () => {
+test("MP-08/MP-10/MP-11: HTTP trigger client contracts preserve payload, visitor and history position", async () => {
   const r = await import("./ipc-terminal-runtime-requests.js")
   assert.deepEqual(r.createAgentHttpTriggerRequest({ sessionId: "s", agentId: "a", busyPolicy: "steer", prompt: " Input " }), {
     CreateAgentTrigger: { session_id: "s", agent_id: "a", source: { kind: "http" }, busy_policy: "steer", prompt: "Input" },
@@ -48,8 +48,8 @@ test("MP-08/MP-10/MP-11: HTTP trigger client contracts preserve payload and hist
   assert.deepEqual(r.invokeAgentTriggerRequest("s", "t", input), { InvokeAgentTrigger: { session_id: "s", trigger_id: "t", input } })
   const http = { body_base64: "e30=", content_type: "application/json" }
   assert.deepEqual(r.invokeAgentTriggerRequest("s", "t", input, http), { InvokeAgentTrigger: { session_id: "s", trigger_id: "t", input, http } })
-  assert.deepEqual(r.readAgentTriggerTranscriptRequest("s", "t", { before_sequence: 100 }), {
-    ReadAgentTriggerTranscript: { session_id: "s", trigger_id: "t", cursor: { before_sequence: 100 } },
+  assert.deepEqual(r.readAgentTriggerTranscriptRequest("s", "t", "v", 100), {
+    ReadAgentTriggerTranscript: { session_id: "s", trigger_id: "t", visitor: "v", before: 100 },
   })
 })
 

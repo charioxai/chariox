@@ -1379,6 +1379,12 @@ impl PromptQueueItem {
         self.prompt_origin
     }
 
+    /// A request from an agent's address. It is recorded under its id before it is submitted, so
+    /// it keeps that id whether it starts at once or waits.
+    pub(crate) fn is_visitor_request(&self) -> bool {
+        self.prompt_origin == PromptOrigin::Http
+    }
+
     pub fn is_external(&self) -> bool {
         self.prompt_origin == PromptOrigin::External
     }

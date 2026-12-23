@@ -619,7 +619,7 @@ impl CommandRouter {
                     // Keep it outside the session command lane, like ordinary history reads.
                     let caller = command_caller_user_id(&command);
                     self.runtime_state
-                        .read_agent_trigger_transcript(request, &caller, self.history_store.clone())
+                        .read_agent_trigger_transcript(request, &caller)
                         .await
                 })
             }
@@ -628,6 +628,18 @@ impl CommandRouter {
                 let caller = command_caller_user_id(&command);
                 self.runtime_state
                     .read_agent_trigger_reply(request, &caller)
+                    .await
+            }),
+            LocalDaemonRequest::OpenAgentTriggerVisitor(request) => boxed_handler(|| async move {
+                let caller = command_caller_user_id(&command);
+                self.runtime_state
+                    .open_agent_trigger_visitor(request, &caller)
+            }),
+            LocalDaemonRequest::ReadAgentTriggerPicture(request) => boxed_handler(|| async move {
+                let caller = command_caller_user_id(&command);
+                self.runtime_state
+                    .read_agent_trigger_picture(request, &caller)
+                    .await
             }),
             LocalDaemonRequest::ReadAgentTriggerHttpOptions(request) => {
                 boxed_handler(|| async move {

@@ -89,78 +89,6 @@ impl KernelRuntimeState {
         Ok(LocalDaemonResponse::AgentTriggerCreated { trigger, session })
     }
 
-    pub(crate) async fn read_agent_trigger_transcript(
-        &self,
-        request: crate::local::ReadAgentTriggerTranscriptRequest,
-        caller: &str,
-        history_store: crate::history::SessionHistoryStore,
-    ) -> Result<LocalDaemonResponse, DaemonError> {
-        self.ensure_agent_trigger_access(
-            &request.session_id,
-            &request.trigger_id,
-            caller,
-            "read agent trigger",
-        )?;
-        let session = self.owned.session_store.get_session(&request.session_id)?;
-        let trigger = session
-            .agent_triggers()
-            .iter()
-            .find(|t| t.id() == request.trigger_id)
-            .cloned()
-            .ok_or_else(|| http_error("the HTTP trigger no longer exists"))?;
-        let agent = self.owned.agent_store.get_agent(trigger.agent_id())?;
-        let online = self
-            .owned
-            .provider_run_projection
-            .get_for_agent(&request.session_id, trigger.agent_id())
-            .is_some_and(|run| {
-                matches!(
-                    run.state(),
-                    crate::provider::ProviderRunState::Running
-                        | crate::provider::ProviderRunState::Parked
-                )
-            });
-        let busy = self
-            .owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, trigger.agent_id())
-            .is_some();
-        let history = Box::pin(crate::runtime::history_executor::execute_history_request(
-            history_store,
-            self.owned.operational_history_store.clone(),
-            self,
-            &self.owned.config_projection,
-            crate::local::LocalDaemonRequest::GetSessionHistoryOutline(
-                crate::local::GetSessionHistoryOutlineRequest {
-                    session_id: request.session_id,
-                    agent_ids: Some(vec![trigger.agent_id().into()]),
-                    latest_prompt_count: Some(20),
-                    cursor: request.cursor,
-                    after_sequence: None,
-                    include_prefetched_content: true,
-                },
-            ),
-        ))
-        .await?;
-        let deliveries = session
-            .trigger_deliveries()
-            .iter()
-            .filter(|delivery| {
-                delivery.trigger_id() == trigger.id()
-                    && delivery.state() == crate::session::TriggerDeliveryState::NotConfirmed
-            })
-            .cloned()
-            .collect();
-        Ok(LocalDaemonResponse::AgentTriggerTranscript {
-            trigger,
-            agent_alias: agent.alias().unwrap_or(agent.id()).into(),
-            online,
-            busy,
-            history: Box::new(history),
-            deliveries,
-        })
-    }
-
     pub(crate) async fn invoke_agent_trigger(
         &self,
         request: crate::local::InvokeAgentTriggerRequest,
@@ -173,6 +101,7 @@ impl KernelRuntimeState {
             "invoke agent trigger",
         )?;
         let response = |invocation| LocalDaemonResponse::AgentTriggerInvoked { invocation };
+        let from_page = request.visitor.is_some();
         let mut payload = serde_json::json!({ "input": request.input });
         if let Some(http) = request.http {
             payload["http"] = serde_json::json!({
@@ -198,18 +127,7 @@ impl KernelRuntimeState {
         if let Err(message) = options.check_input(&payload["input"]) {
             return Ok(response(AgentTriggerInvocation::InvalidInput { message }));
         }
-        if self
-            .owned
-            .provider_run_projection
-            .get_for_agent(&request.session_id, trigger.agent_id())
-            .is_none_or(|run| {
-                !matches!(
-                    run.state(),
-                    crate::provider::ProviderRunState::Running
-                        | crate::provider::ProviderRunState::Parked
-                )
-            })
-        {
+        if !self.trigger_agent_online(&request.session_id, trigger.agent_id()) {
             return Ok(response(AgentTriggerInvocation::Offline));
         }
         let (active, queued) = self
@@ -225,7 +143,19 @@ impl KernelRuntimeState {
         {
             return Ok(response(AgentTriggerInvocation::Busy));
         }
-        let Some(dispatch) = self.owned.session_store.write().claim_input_agent_trigger(
+        let store = &self.owned.durable_state_store;
+        let known = match request.visitor {
+            Some(value) => store
+                .trigger_visitor(&request.session_id, &request.trigger_id, &value)?
+                .map(|visitor| (value, visitor)),
+            None => None,
+        };
+        // A program is a visitor of its own for each request: it reads that answer only.
+        let (value, visitor) = match known {
+            Some(known) => known,
+            None => store.new_trigger_visitor(&request.session_id, &request.trigger_id)?,
+        };
+        let Some(mut dispatch) = self.owned.session_store.write().claim_input_agent_trigger(
             &request.session_id,
             &request.trigger_id,
             crate::session::TriggerInputKind::Http,
@@ -234,6 +164,8 @@ impl KernelRuntimeState {
         else {
             return Ok(response(AgentTriggerInvocation::Busy));
         };
+        dispatch.sender =
+            Some(crate::durable_state::trigger_visitors::VisitorSender { visitor, from_page });
         let now = crate::session::unix_epoch_ms();
         let result = self.fire_agent_trigger(&dispatch).await;
         let invocation = match result {
@@ -242,35 +174,24 @@ impl KernelRuntimeState {
                 outcome,
                 steer_refusal,
             }) => {
-                let mut sessions = self.owned.session_store.write();
-                sessions.mark_agent_trigger_fired(
+                self.owned.session_store.write().mark_agent_trigger_fired(
                     &request.session_id,
                     &request.trigger_id,
                     now,
                     outcome,
                     steer_refusal,
                 )?;
-                sessions.note_agent_trigger_http_firing(
-                    &request.session_id,
-                    &request.trigger_id,
-                    &prompt_id,
-                )?;
-                AgentTriggerInvocation::Accepted { prompt_id, outcome }
-            }
-            Ok(AgentTriggerFiring::Settled { prompt_id }) => {
-                self.owned
-                    .session_store
-                    .write()
-                    .note_agent_trigger_http_firing(
-                        &request.session_id,
-                        &request.trigger_id,
-                        &prompt_id,
-                    )?;
                 AgentTriggerInvocation::Accepted {
                     prompt_id,
-                    outcome: crate::session::AgentTriggerOutcome::Steered,
+                    outcome,
+                    visitor: value,
                 }
             }
+            Ok(AgentTriggerFiring::Settled { prompt_id }) => AgentTriggerInvocation::Accepted {
+                prompt_id,
+                outcome: crate::session::AgentTriggerOutcome::Steered,
+                visitor: value,
+            },
             Ok(
                 AgentTriggerFiring::Skipped
                 | AgentTriggerFiring::Coalesced
@@ -330,97 +251,6 @@ impl KernelRuntimeState {
             enabled: trigger.enabled(),
             options,
         })
-    }
-
-    /// The reply to one firing of this trigger, read while a sync response waits for it.
-    pub(crate) fn read_agent_trigger_reply(
-        &self,
-        request: crate::local::ReadAgentTriggerReplyRequest,
-        caller: &str,
-    ) -> Result<LocalDaemonResponse, DaemonError> {
-        self.ensure_agent_trigger_access(
-            &request.session_id,
-            &request.trigger_id,
-            caller,
-            "read agent trigger reply",
-        )?;
-        let session = self.owned.session_store.get_session(&request.session_id)?;
-        let trigger = session
-            .agent_triggers()
-            .iter()
-            .find(|t| t.id() == request.trigger_id)
-            .ok_or_else(|| http_error("the HTTP trigger no longer exists"))?;
-        if !trigger.fired_over_http(&request.prompt_id) {
-            return Err(http_error(format!(
-                "`{}` is not a recent firing of this HTTP trigger",
-                request.prompt_id
-            )));
-        }
-        // A steered firing is answered by the turn that received it. A firing that began a task
-        // is that task's id for good; a continuation replaces the task's prompt id, so the
-        // prompt id of the firing no longer names it.
-        let store = &self.owned.durable_state_store;
-        let task_id = store
-            .steered_into_task(&request.session_id, &request.prompt_id)?
-            .unwrap_or_else(|| request.prompt_id.clone());
-        let reply = store
-            .agent_task(&task_id)?
-            .filter(|task| {
-                task.room_id == request.session_id && task.agent_id == trigger.agent_id()
-            })
-            .map(|task| self.owned.agent_trigger_reply(&task))
-            .transpose()?
-            .unwrap_or(crate::local::AgentTriggerReply::Pending);
-        Ok(LocalDaemonResponse::AgentTriggerReplyRead { reply })
-    }
-}
-
-/// The longest reply a sync response returns; a longer one keeps its end.
-const SYNC_REPLY_CHARS: usize = 65_536;
-
-impl KernelRuntimeOwnedState {
-    fn agent_trigger_reply(
-        &self,
-        task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
-    ) -> Result<crate::local::AgentTriggerReply, DaemonError> {
-        use crate::durable_state::agent_lifecycle::ExecutionState;
-        use crate::local::AgentTriggerReply;
-        match task.state {
-            ExecutionState::Done => {
-                let entries = self
-                    .operational_history_store
-                    .load_session_history_entries(&task.room_id, Some(&task.agent_id))?
-                    .into_iter()
-                    .map(|entry| {
-                        self.room_secret_observations
-                            .protect_transcript_entry(entry)
-                    })
-                    .collect::<Vec<_>>();
-                let output = super::agent_task_projection::task_public_outputs(
-                    &entries,
-                    &task.prompt_id,
-                    super::agent_task_projection::task_answer_history_run(
-                        task.provider_run_id.as_deref(),
-                    ),
-                )
-                .concat();
-                let text =
-                    super::agent_task_projection::answer_tail(output.trim(), SYNC_REPLY_CHARS);
-                Ok(AgentTriggerReply::Completed {
-                    text: crate::secret_redaction::redact_secrets(&text).into_owned(),
-                })
-            }
-            ExecutionState::Cancelled => {
-                let message = self
-                    .public_agent_task_answer(task)?
-                    .and_then(|answer| answer["recovery"].as_str().map(str::to_string))
-                    .unwrap_or_else(|| "The turn was stopped before the agent answered.".into());
-                Ok(AgentTriggerReply::Failed { message })
-            }
-            ExecutionState::Working | ExecutionState::Waiting | ExecutionState::Blocked => {
-                Ok(AgentTriggerReply::Pending)
-            }
-        }
     }
 }
 
@@ -487,6 +317,7 @@ mod tests {
             trigger_id: trigger_id.into(),
             input,
             http,
+            visitor: None,
         }
     }
 
@@ -857,7 +688,10 @@ mod tests {
         assert_eq!(session.agent_triggers()[0].fired(), 0);
 
         let LocalDaemonResponse::AgentTriggerInvoked {
-            invocation: AgentTriggerInvocation::Accepted { prompt_id, .. },
+            invocation:
+                AgentTriggerInvocation::Accepted {
+                    prompt_id, visitor, ..
+                },
         } = runtime
             .invoke_agent_trigger(
                 invocation(
@@ -872,14 +706,16 @@ mod tests {
         else {
             panic!("a conforming request is accepted");
         };
-        let read = |prompt_id: &str| crate::local::ReadAgentTriggerReplyRequest {
+        let read = |prompt_id: &str, visitor: &str| crate::local::ReadAgentTriggerReplyRequest {
             session_id: session_id.clone(),
             trigger_id: trigger.id().into(),
             prompt_id: prompt_id.into(),
+            visitor: visitor.into(),
         };
         assert_eq!(
             runtime
-                .read_agent_trigger_reply(read(&prompt_id), "local")
+                .read_agent_trigger_reply(read(&prompt_id, &visitor), "local")
+                .await
                 .unwrap(),
             LocalDaemonResponse::AgentTriggerReplyRead {
                 reply: crate::local::AgentTriggerReply::Pending
@@ -893,20 +729,18 @@ mod tests {
             .to_string();
         assert!(
             runtime
-                .read_agent_trigger_reply(read(&other), "local")
+                .read_agent_trigger_reply(read(&other, &visitor), "local")
+                .await
                 .is_err(),
-            "a sync response reads only this trigger's own firings"
+            "a sync response reads only its own firing"
         );
         assert!(runtime
-            .read_agent_trigger_reply(read(&prompt_id), "someone-else")
+            .read_agent_trigger_reply(read(&prompt_id, &visitor), "someone-else")
+            .await
             .is_err());
         let saved = runtime.owned.session_snapshot(&session_id).unwrap();
         let restored: crate::session::RuntimeSession =
             serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
-        assert!(
-            restored.agent_triggers()[0].fired_over_http(&prompt_id),
-            "the firing is still readable after a restart"
-        );
         assert_eq!(
             restored.agent_triggers()[0].http_options(),
             saved.agent_triggers()[0].http_options()
@@ -934,7 +768,10 @@ mod tests {
             )
             .unwrap();
         let LocalDaemonResponse::AgentTriggerInvoked {
-            invocation: AgentTriggerInvocation::Accepted { prompt_id, .. },
+            invocation:
+                AgentTriggerInvocation::Accepted {
+                    prompt_id, visitor, ..
+                },
         } = runtime
             .invoke_agent_trigger(
                 invocation(
@@ -949,12 +786,13 @@ mod tests {
         else {
             panic!("the request is accepted");
         };
-        let owner = runtime
-            .owned
-            .session_snapshot(&session_id)
-            .unwrap()
-            .owner_user_id()
-            .to_string();
+        let session = runtime.owned.session_snapshot(&session_id).unwrap();
+        let owner = session.owner_user_id().to_string();
+        // Its turn starts, so it leaves the queue.
+        let prompts = &runtime.owned.prompt_state_owner;
+        assert!(prompts
+            .remove_queued_prompt(&session, &agent_id, &prompt_id)
+            .is_some());
         let store = &runtime.owned.durable_state_store;
         let now = crate::session::unix_epoch_ms();
         let begin = |prompt: &str, run: &str| Operation::Begin {
@@ -1012,106 +850,12 @@ mod tests {
                         session_id: session_id.clone(),
                         trigger_id: trigger.id().into(),
                         prompt_id,
+                        visitor,
                     },
                     "local",
                 )
+                .await
                 .unwrap(),
-            LocalDaemonResponse::AgentTriggerReplyRead {
-                reply: crate::local::AgentTriggerReply::Completed { .. }
-            }
-        ));
-    }
-
-    /// A sync firing steered into the running turn has no turn of its own; its reply is the
-    /// answer of the turn that received it, read with the id the firing returned.
-    #[tokio::test]
-    async fn http_trigger_reply_of_a_steered_firing_is_the_receiving_turns_answer() {
-        use crate::durable_state::agent_lifecycle::Operation;
-        let (_root, runtime, session_id, agent_id, _, active_prompt_id, run_id) =
-            runtime_with_active_prompt().await;
-        let trigger = runtime
-            .owned
-            .session_store
-            .write()
-            .create_agent_http_trigger(
-                &session_id,
-                &agent_id,
-                "local",
-                std::num::NonZeroU16::new(32123).unwrap(),
-                default_options(),
-                AgentTriggerBusyPolicy::Steer,
-                Some("Decide what to do".into()),
-            )
-            .unwrap();
-        let owner = runtime
-            .owned
-            .session_snapshot(&session_id)
-            .unwrap()
-            .owner_user_id()
-            .to_string();
-        let store = &runtime.owned.durable_state_store;
-        let now = crate::session::unix_epoch_ms();
-        store
-            .agent_lifecycle(Operation::Begin {
-                owner,
-                room: session_id.clone(),
-                agent: agent_id.clone(),
-                prompt: active_prompt_id.clone(),
-                run: Some(run_id.clone()),
-                now,
-            })
-            .unwrap();
-        let LocalDaemonResponse::AgentTriggerInvoked {
-            invocation: AgentTriggerInvocation::Accepted { prompt_id, outcome },
-        } = runtime
-            .invoke_agent_trigger(
-                invocation(
-                    session_id.clone(),
-                    trigger.id(),
-                    serde_json::json!({"n": 1}),
-                ),
-                "local",
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("the request is accepted");
-        };
-        assert_eq!(outcome, AgentTriggerOutcome::Steered);
-        let read_reply = || {
-            runtime
-                .read_agent_trigger_reply(
-                    crate::local::ReadAgentTriggerReplyRequest {
-                        session_id: session_id.clone(),
-                        trigger_id: trigger.id().into(),
-                        prompt_id: prompt_id.clone(),
-                    },
-                    "local",
-                )
-                .unwrap()
-        };
-        assert!(
-            matches!(
-                read_reply(),
-                LocalDaemonResponse::AgentTriggerReplyRead {
-                    reply: crate::local::AgentTriggerReply::Pending
-                }
-            ),
-            "the receiving turn is still working"
-        );
-        store
-            .agent_lifecycle(Operation::Settle {
-                room: session_id.clone(),
-                agent: agent_id.clone(),
-                prompt: active_prompt_id,
-                run: run_id,
-                has_answer: true,
-                cancelled: false,
-                now,
-            })
-            .unwrap();
-        assert!(matches!(
-            read_reply(),
             LocalDaemonResponse::AgentTriggerReplyRead {
                 reply: crate::local::AgentTriggerReply::Completed { .. }
             }
@@ -1124,7 +868,8 @@ mod tests {
             crate::local::ReadAgentTriggerTranscriptRequest {
                 session_id: "session".into(),
                 trigger_id: "trigger".into(),
-                cursor: None,
+                visitor: None,
+                before: None,
             },
         );
         assert!(

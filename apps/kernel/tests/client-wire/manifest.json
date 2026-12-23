@@ -108,7 +108,7 @@
       "sha256": "44cdb1d07fd2bfbcf6b5131b1c4f724323404dc6843d71672a8a32d5c112e4ef"
     }
   },
-  "local_protocol": 1051,
+  "local_protocol": 1070,
   "placeholders": {
     "1767225600000": [
       "every catalog snapshot /ClientCatalogSnapshot/snapshot/provider_accounts/*/last_validated_at_ms and */usage/observed_at_ms",

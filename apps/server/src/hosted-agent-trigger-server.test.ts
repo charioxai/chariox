@@ -25,7 +25,7 @@ async function fixture(options: AgentHttpOptions = {route: "/", methods: ["GET",
     return {send: async (value: unknown) => {
       if (Object.hasOwn(value as object, "ReadAgentTriggerHttpOptions")) {reads.push(value);return {AgentTriggerHttpOptionsRead: {enabled: true, options}}}
       if (Object.hasOwn(value as object, "ReadAgentTriggerReply")) {reads.push(value);return {AgentTriggerReplyRead: {reply: replies.shift() ?? {status: "pending"}}}}
-      requests.push(value);return {AgentTriggerInvoked: {invocation: {status: "accepted", prompt_id: `prompt-${requests.length}`, outcome: "queued"}}}
+      requests.push(value);return {AgentTriggerInvoked: {invocation: {status: "accepted", prompt_id: `prompt-${requests.length}`, outcome: "queued", visitor: `visitor-${requests.length}`}}}
     }, close: async () => {closed++}}
   }) as never})
   return {app, metadata, requests, reads, replies, closed: () => closed, deny: (status: number) => {denied = status}, close: async () => {await app.close();await control.close()}}
@@ -109,6 +109,8 @@ test("AT-30: the hosted ingress honours the trigger's route, methods, parser and
     f.replies.push({status: "pending"}, {status: "completed", text: "Deployed."})
     const done = await f.app.inject({method: "POST", url: "/agent-triggers/deployment/hooks/build?run=9", headers: owner, payload: JSON.stringify({ref: "main"})})
     assert.equal(done.statusCode, 200);assert.equal(done.json().reply, "Deployed.")
+    assert.deepEqual(f.reads.at(-1), {ReadAgentTriggerReply: {session_id: "session", trigger_id: "trigger", prompt_id: "prompt-1", visitor: "visitor-1"}}, "row 1855: only its own request's reply")
+    assert(!done.body.includes("visitor"), "the value stays in the ingress")
     const input = (f.requests.at(-1) as {InvokeAgentTrigger: {input: {headers: Record<string, string>; body: unknown; query: unknown}}}).InvokeAgentTrigger.input
     assert.deepEqual(input.body, {ref: "main"});assert.deepEqual(input.query, {run: "9"});assert.equal(input.headers["x-hub-signature-256"], "sha256=abc")
     const wrong = await f.app.inject({method: "GET", url: "/agent-triggers/deployment/hooks/build?prompt=x", headers: owner})
@@ -125,5 +127,6 @@ test("AT-30: the hosted ingress honours the trigger's route, methods, parser and
     const sent = await paths.app.inject({method: "POST", url: "/agent-triggers/deployment/send", headers: {"x-chariox-browser-session": "owner", "content-type": "application/json"}, payload: JSON.stringify({prompt: "from the page"})})
     assert.equal(sent.statusCode, 202)
     assert.deepEqual((paths.requests[1] as {InvokeAgentTrigger: {input: unknown}}).InvokeAgentTrigger.input, {prompt: "from the page"})
+    assert.deepEqual(paths.requests.map(request => (request as {InvokeAgentTrigger: {visitor?: string}}).InvokeAgentTrigger.visitor), [undefined, ""], "a program, then a visitor of a page")
   } finally {await paths.close()}
 })

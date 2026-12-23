@@ -1761,6 +1761,7 @@ async fn trigger_resend_idle_remote_admission_failure_retries_one_peer_submissio
     let request = crate::local::ResendTriggerDeliveryRequest {
         session_id: session_id.clone(),
         prompt_id: "original-firing".into(),
+        visitor: None,
     };
     let connection = rusqlite::Connection::open(runtime.owned.durable_state_store.path()).unwrap();
     connection
