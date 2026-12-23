@@ -138,7 +138,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
             : banner.triggerId ? <ActionControl action="agent.trigger"><button {...inspectProps}><span>{banner.text}</span></button></ActionControl>
             : banner.processId ? <ActionControl action="room.job"><button {...inspectProps}><span>{banner.text}</span></button></ActionControl>
             : banner.revokeId ? <ActionControl action="room.sudo"><button {...inspectProps}><span>{banner.text}</span></button></ActionControl>
-            : <PhoneLocalButton data-phone-local="work-inspect" {...inspectProps}><span>{banner.text}</span></PhoneLocalButton>
+            : <PhoneLocalButton data-phone-local="work-inspect" {...inspectProps}><span>{detail && banner.id.startsWith("audit:") ? `${detail}: ${banner.text}` : banner.text}</span></PhoneLocalButton>
         ) : banner.goal ? (
           <button type="button" className="work-copy" data-action="inspect-work" aria-haspopup="dialog" aria-label={`Open ${banner.label}: ${banner.text}`} title={banner.need ?? banner.text} onClick={event => { event.currentTarget.focus(); inspect(banner.id) }}>
             <span>

@@ -22,8 +22,8 @@ test("row 1733: two Apps granted at once stay two stripes while neither has its 
   assert.equal(labels([granted("app", "app_1"), granted("app", "app_2")]).length, 2)
 })
 
-test("row 1733: the agent's pane names an App without a view of its own", async t => {
-  const shell = await mount(t)
+for (const compact of [false, true]) test(`row 1733: the agent's pane names an App without a view of its own${compact ? ", on the phone too" : ""}`, async t => {
+  const shell = await mount(t, { compact })
   const original = shell.kernel.send.bind(shell.kernel)
   shell.kernel.send = async <T,>(request: Parameters<typeof original>[0]): Promise<T> => {
     if ("ListHomeExtensionAudit" in request) return { HomeExtensionAuditListed: { events: [granted("app", "app_2714030b", Date.now())] } } as T
