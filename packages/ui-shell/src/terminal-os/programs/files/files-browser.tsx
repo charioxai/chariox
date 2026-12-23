@@ -452,7 +452,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
         else dispatch({ type: "start", kernel: kernel.id, folder: path })
         setLocations(false)
       }}><Icon name="folder" />{path}</button></ActionControl>)}</nav>}
-      <FilesLayouts view={state.view} mode={state.mode} setView={view => { dispatch({ type: "view", kernel: kernel.id, view }); setLocations(false) }} setMode={mode => { dispatch({ type: "mode", mode }); setLocations(false) }} />
+      <FilesLayouts phone view={state.view} mode={state.mode} setView={view => { dispatch({ type: "view", kernel: kernel.id, view }); setLocations(false) }} setMode={mode => { dispatch({ type: "mode", mode }); setLocations(false) }} />
       {state.view === "editor" && machine?.tabs.map(path => <div key={path} className="phone-file-row">
         <ActionControl action="files.tab"><button type="button" data-files-tab={path} onClick={() => { dispatch({ type: "reveal", kernel: kernel.id, path }); setLocations(false) }}>{nameOf(path)}</button></ActionControl>
         <ActionControl action="files.tab"><button type="button" aria-label={`Close ${nameOf(path)}`} onClick={() => dispatch({ type: "closeTab", kernel: kernel.id, path, followActive: true })}><Icon name="close" /></button></ActionControl>

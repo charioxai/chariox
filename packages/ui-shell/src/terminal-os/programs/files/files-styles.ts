@@ -180,6 +180,7 @@ export const phoneFilesStyles = `
   .terminal-os .shell > .phone-bar-host[data-has-window-menu="true"] ~ .desktop .files-window[data-cached-window=files] .files-toolbar [data-phone-service-menu] { display: none; }
   .terminal-os .phone-files-navigation .files-switch button { min-height: var(--touch-target); }
   .terminal-os .phone-files-navigation .files-switch { margin-block: var(--density-gap); }
+  .terminal-os .phone-files-navigation .files-switch + .files-switch { margin-left: 0; }
   .terminal-os .phone-file-row [aria-pressed=true] { background: var(--surface-selected); }
   .terminal-os .files-window .files-viewer-pane { padding-bottom: var(--phone-prompt-reserve,4rem); box-sizing: border-box; }
   .terminal-os .files-toolbar, .terminal-os .files-path { overflow-x: auto; flex-wrap: nowrap; flex-shrink: 0; }

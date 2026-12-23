@@ -66,9 +66,12 @@ export const FilesToolbar = memo(function FilesToolbar(props: ToolbarProps) {
   </div>
 })
 
-export const FilesLayouts = memo(function FilesLayouts(props: Pick<ToolbarProps, "view" | "mode" | "setView" | "setMode">) {
+const layouts = [{ id: "columns", label: "Columns" }, { id: "list", label: "List" }, { id: "icons", label: "Icons" }] as const
+
+/** `phone`: the phone has no columns; a folder set to columns is drawn there as a list. */
+export const FilesLayouts = memo(function FilesLayouts({ phone = false, ...props }: Pick<ToolbarProps, "view" | "mode" | "setView" | "setMode"> & { readonly phone?: boolean }) {
   return <>
     <Switch label="View" value={props.view} attribute="data-files-view-toggle" choose={props.setView} options={[{ id: "finder", label: "Finder" }, { id: "editor", label: "Editor" }]} />
-    {props.view === "finder" ? <Switch label="Layout" value={props.mode} attribute="data-files-mode" choose={props.setMode} options={[{ id: "columns", label: "Columns" }, { id: "list", label: "List" }, { id: "icons", label: "Icons" }]} /> : null}
+    {props.view === "finder" ? <Switch label="Layout" value={phone && props.mode === "columns" ? "list" : props.mode} attribute="data-files-mode" choose={props.setMode} options={phone ? layouts.filter(({ id }) => id !== "columns") : layouts} /> : null}
   </>
 })
