@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1967: the words of a phone call are kept in one place, the call in Recents. The call agent gets and speaks them
 //! in its turn; its Room keeps that there was a call, which tools it used, and a row that leads to the call.
-use super::call_read::{other_side, without_words, CALL_TEXT_ROW};
+use std::borrow::Cow;
+
+use super::call_read::{other_side, row_without_call_words, without_words, CALL_TEXT_ROW};
 use super::*;
+use crate::calls::CallService;
 use crate::local::CallSnapshot;
 use crate::provider::ProviderPromptChunk;
 use crate::session::PromptQueueItem;
@@ -18,39 +21,74 @@ pub(super) fn call_turn_id(prompt_id: &str) -> String {
 
 /// Leaves of an agent's output on a call which tools it used, and an error: all it writes or thinks is about the call.
 pub(super) fn take_out_call_words(chunks: &mut Vec<ProviderPromptChunk>) {
-    chunks.retain_mut(|chunk| match chunk.kind {
-        TerminalOutputKind::ProviderError => true,
-        TerminalOutputKind::ProviderTool => {
-            let row = serde_json::from_slice(&chunk.bytes)
-                .ok()
-                .and_then(without_words);
-            row.map(|row| chunk.bytes = row).is_some()
-        }
-        _ => false,
+    chunks.retain_mut(|chunk| {
+        let kept = kept_of_a_call(&chunk.kind, &chunk.bytes).map(Cow::into_owned);
+        kept.map(|kept| chunk.bytes = kept).is_some()
     });
 }
 
+fn kept_of_a_call<'a>(kind: &TerminalOutputKind, bytes: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+    match kind {
+        TerminalOutputKind::ProviderError => Some(bytes.into()),
+        TerminalOutputKind::ProviderTool => serde_json::from_slice(bytes)
+            .ok()
+            .and_then(without_words)
+            .map(Cow::Owned),
+        _ => None,
+    }
+}
+
+/// What the Room keeps of one piece of an agent's output, for the ways into the history that do not take whole
+/// batches (the interactive Claude program, a provider's own window). `None`: nothing of it.
+pub(crate) fn room_keeps<'a>(
+    calls: &CallService,
+    session_id: &str,
+    agent_id: Option<&str>,
+    prompt: Option<&PromptQueueItem>,
+    kind: &TerminalOutputKind,
+    bytes: &'a [u8],
+) -> Option<Cow<'a, [u8]>> {
+    match kind {
+        // The program's screen is only shown. An echo is the heading that the Room has for the turn.
+        TerminalOutputKind::ProviderTerminal | TerminalOutputKind::PromptEcho => Some(bytes.into()),
+        _ if agent_id
+            .is_some_and(|agent| turn_holds_call_words(calls, session_id, agent, prompt)) =>
+        {
+            kept_of_a_call(kind, bytes)
+        }
+        _ => Some(row_without_call_words(kind, bytes).map_or(bytes.into(), Cow::Owned)),
+    }
+}
+
+/// Whether what the agent puts out now belongs to a call: while it is on one, and in the turn the kernel started for
+/// one. When the person asked, in their own message or by writing into the turn, they get the answer once the call is
+/// over.
+fn turn_holds_call_words(
+    calls: &CallService,
+    session_id: &str,
+    agent_id: &str,
+    prompt: Option<&PromptQueueItem>,
+) -> bool {
+    if calls.active_agent_call_of(session_id, agent_id).is_some() {
+        return true;
+    }
+    match prompt {
+        Some(prompt) => {
+            prompt.id().starts_with(CALL_TURN_PREFIX) && prompt.person_asked_at_ms().is_none()
+        }
+        // What comes after the turn has ended is still its own, until the agent has left its summary.
+        None => calls.agent_call_of(session_id, agent_id).is_some(),
+    }
+}
+
 impl KernelRuntimeState {
-    /// Whether what the agent puts out now belongs to a call: while it is on one, and in the turn the kernel started
-    /// for one. When the person asked, in their own message or by writing into the turn, they get the answer once the
-    /// call is over.
     pub(super) fn turn_holds_call_words(
         &self,
         session_id: &str,
         agent_id: &str,
         prompt: Option<&PromptQueueItem>,
     ) -> bool {
-        let calls = &self.owned.calls;
-        if calls.active_agent_call_of(session_id, agent_id).is_some() {
-            return true;
-        }
-        match prompt {
-            Some(prompt) => {
-                prompt.id().starts_with(CALL_TURN_PREFIX) && prompt.person_asked_at_ms().is_none()
-            }
-            // What comes after the turn has ended is still its own, until the agent has left its summary.
-            None => calls.agent_call_of(session_id, agent_id).is_some(),
-        }
+        turn_holds_call_words(&self.owned.calls, session_id, agent_id, prompt)
     }
 
     /// Calls from before row 1967 left their words in the Room; after the first start there are none.

@@ -1392,6 +1392,8 @@ impl PromptQueueItem {
             sent_by_an_agent: private.sent_by_an_agent,
             person_joined_at_ms: private.person_joined_at_ms.clone(),
             pending_goal: private.pending_goal.clone(),
+            // Never written to a file, so nothing comes back.
+            text_for_provider: None,
         }));
         self.restore_remote_steer_outcome_uncertainty(private.remote_steer_uncertainty.clone());
     }

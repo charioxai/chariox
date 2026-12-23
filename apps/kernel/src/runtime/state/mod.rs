@@ -165,6 +165,7 @@ mod visual_preview;
 pub(crate) mod voice_slices_tools;
 pub(crate) use agent_process_watch::{WatchedHandover, WatchedProcessTransfer};
 pub(crate) use call_read::CALL_TEXT_ROW;
+pub(crate) use call_room::room_keeps;
 pub(crate) use card_action_state::APPROVE_CHOICE_ID;
 #[cfg(test)]
 pub(crate) use critical_approval_passkey::critical_approval_audit_payload;

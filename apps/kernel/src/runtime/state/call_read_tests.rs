@@ -270,6 +270,14 @@ fn row_1967_the_call_agents_room_keeps_what_it_did_without_a_word_of_the_call() 
                 "id": "t1", "tool": tool, "status": "completed", "input": input, "output": output, "raw": "WORDS",
             })
         };
+        // A refused tool made no call: its reason stays, and nothing says that a text is in Recents.
+        let mut refused = row("call_agent_only: only the call agent places calls".into());
+        refused["status"] = "error".into();
+        let refused = kept(refused).unwrap().to_string();
+        assert!(
+            refused.contains("call_agent_only") && !refused.contains("WORDS"),
+            "{tool}: {refused}"
+        );
         let done =
             kept(row(serde_json::json!({ "heard": "WORDS" }))).unwrap_or_else(|| panic!("{tool}"));
         assert!(!done.to_string().contains("WORDS"), "{tool}: {done}");

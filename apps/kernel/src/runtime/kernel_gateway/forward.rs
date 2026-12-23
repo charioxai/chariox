@@ -105,9 +105,14 @@ pub(crate) async fn forward_audited(
     if let Ok(response) = &mut answered {
         gateway.note_forwarded(kernel, origin, request, response);
         if matches!(request, LocalDaemonRequest::Call(_)) {
+            // A name is known by its id at the latest once that machine has answered.
+            let there = gateway
+                .directory
+                .known_kernel_id(kernel)
+                .unwrap_or_else(|| kernel_id.clone());
             router
                 .runtime_state()
-                .show_calls_read_there(&caller.grant_id, response);
+                .show_calls_read_there(&caller.grant_id, &there, response);
         }
         gateway
             .follow_forwarded(follow_origin, kernel, request, response)

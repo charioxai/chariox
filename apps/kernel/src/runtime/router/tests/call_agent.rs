@@ -3031,6 +3031,8 @@ const VAULT_WORDS: &str = "words for a test";
 fn rig_with_vault(dir: &crate::test_support::TestTempDir) -> (Rig, std::path::PathBuf) {
     let vault = dir.path().join("vault.json");
     let mut config = phone_config();
+    // As a phone runs: a turn that starts at once keeps the id that says it is a call's.
+    config.room_agent_tools = true;
     config.user_config.credential_vault.backend =
         crate::config::CredentialVaultBackend::CharioxEncrypted;
     config.user_config.credential_vault.path = vault.display().to_string();
@@ -3246,6 +3248,39 @@ fn row_1967_the_words_of_a_call_are_only_in_recents_and_the_person_can_still_ask
             .to_string(),
         ),
     ]);
+    // The interactive Claude program's output takes another way into the Room.
+    rig.harness.with_app_mut(|app| {
+        for (key, kind, text) in [
+            (
+                "n1",
+                TerminalOutputKind::ProviderOutput,
+                "SECRETWORD nine".to_owned(),
+            ),
+            (
+                "n2",
+                TerminalOutputKind::ProviderReasoning,
+                "SECRETWORD ten".to_owned(),
+            ),
+            (
+                "n3",
+                TerminalOutputKind::ProviderTool,
+                serde_json::json!({
+                    "id": "search-2", "tool": "WebSearch", "status": "completed",
+                    "input": { "query": "SECRETWORD eleven" }, "output": "SECRETWORD twelve",
+                })
+                .to_string(),
+            ),
+        ] {
+            app.fan_out_output(
+                &rig.session_id,
+                &run_id,
+                kind,
+                Some(key.into()),
+                Vec::new(),
+                text.as_bytes(),
+            );
+        }
+    });
     let speak = rig.tool(
         "chariox.call.speak",
         serde_json::json!({"text": "SECRETWORD six?"}),
@@ -3268,7 +3303,9 @@ fn row_1967_the_words_of_a_call_are_only_in_recents_and_the_person_can_still_ask
         .expect("the Room leads to the call");
     assert_eq!(row["input"]["call_id"], ringing.call_id.as_str(), "{row}");
     assert_eq!(row["input"]["kept"], "recents", "{row}");
-    assert!(!files_with("search-1").is_empty(), "the tools stay visible");
+    for tool in ["search-1", "search-2"] {
+        assert!(!files_with(tool).is_empty(), "{tool} stays visible");
+    }
     assert_eq!(files_with("SECRETWORD"), Vec::<String>::new());
 
     let ends_call_turn = rig.harness.with_app(|app| {

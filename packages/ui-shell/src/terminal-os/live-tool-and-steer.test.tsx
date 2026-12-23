@@ -138,6 +138,7 @@ test("row 1967: the Room's line about a phone call opens exactly that call, next
       tool(2, { id: "s1", tool: "chariox.call.speak", status: "completed", input: {}, output: "The text of this call is in Recents." }),
       tool(3, { id: "call-room:call-7", tool: "chariox.call.text", status: "completed", input: { with: "Mia Berg", call_started_at_ms: 2_000, call_id: "call-7", kept: "recents" } }),
       tool(4, { id: "s2", tool: "chariox.call.note", status: "completed", input: {}, output: "The text of this call is in Recents." }),
+      tool(5, { id: "call-text:call-8:p", tool: "chariox.call.text", status: "completed", input: { with: "Ben Kohl", call_started_at_ms: 3_000, call_id: "call-8", kernel_id: "phone-2" } }),
     ],
   } as unknown as SessionHistoryOutlineTurn
   const opened: unknown[] = []
@@ -154,9 +155,12 @@ test("row 1967: the Room's line about a phone call opens exactly that call, next
       />
     </OpenPhoneContext.Provider>)
   })
-  const row = host.querySelector<HTMLButtonElement>("[data-phone-call-row]")
-  assert.ok(row, host.innerHTML)
+  const row = host.querySelector<HTMLButtonElement>("[data-phone-call-row='call-7']")
+  const there = host.querySelector<HTMLButtonElement>("[data-phone-call-row='call-8']")
+  assert.ok(row && there, host.innerHTML)
   assert.equal(row.textContent, "The text of this call is in Recents")
   await act(async () => { row.click() })
   assert.deepEqual(opened, [["k1", "recents", "call-7"]])
+  await act(async () => { there.click() })
+  assert.deepEqual(opened[1], ["phone-2", "recents", "call-8"], "a call of another machine's phone opens there")
 })

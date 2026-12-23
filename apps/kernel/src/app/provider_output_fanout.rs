@@ -29,6 +29,7 @@ pub(crate) struct ProviderOutputFanout {
     terminal: TerminalStreamStore,
     metaagent_trace_subscriptions: crate::runtime::metaagent_trace::MetaagentTraceSubscriptionStore,
     voice: std::sync::Arc<crate::voice::VoiceService>,
+    calls: std::sync::Arc<crate::calls::CallService>,
 }
 
 /// Where `ProviderOutputFanout::append_history_entry` stored a row.
@@ -73,6 +74,7 @@ impl ProviderOutputFanout {
             terminal: app.terminal.clone(),
             metaagent_trace_subscriptions: app.metaagent_trace_subscription_store(),
             voice: std::sync::Arc::clone(&app.voice),
+            calls: std::sync::Arc::clone(&app.calls),
         }
     }
 
@@ -242,6 +244,22 @@ impl ProviderOutputFanout {
         history: HistoryRow<'_>,
         replaces: bool,
     ) -> TerminalOutputRecord {
+        // The words of a phone call stay out of the Room (row 1967).
+        let prompt = agent_id.and_then(|agent_id| {
+            let session = self.session_store.get_session(session_id).ok()?;
+            self.prompt_state_owner
+                .active_prompt_for_agent(&session, agent_id)
+        });
+        let kept = crate::runtime::state::room_keeps(
+            &self.calls,
+            session_id,
+            agent_id,
+            prompt.as_ref(),
+            &kind,
+            bytes,
+        )
+        .unwrap_or_default();
+        let bytes: &[u8] = &kept;
         let delta_bytes = terminal_output_delta_bytes(
             session_id,
             provider_run_id,

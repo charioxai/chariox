@@ -1120,9 +1120,11 @@ async fn keep_another_call(
 }
 
 fn row_of(room: &PhoneSurfaceRoom) -> Option<serde_json::Value> {
-    room.router
-        .runtime_state()
-        .latest_kernel_row_for_test(&room.session_id, &room.agent_id, "call-text:")
+    room.router.runtime_state().latest_kernel_row_for_test(
+        &room.session_id,
+        &room.agent_id,
+        "call-text:",
+    )
 }
 
 /// Row 1802: the person asks, the agent reads the last call that was answered, and the Room says so.
@@ -1254,10 +1256,12 @@ async fn row_1802_the_room_shows_a_call_read_with_a_command_or_from_another_mach
         "call": { "call_id": "call-there", "contact_name": "Ben Kohl", "started_at_ms": 7 },
     } } });
     let state = room.router.runtime_state();
-    state.show_calls_read_there("grant-of-a-terminal", &answer);
+    state.show_calls_read_there("grant-of-a-terminal", "kernel-phone", &answer);
     assert_eq!(row_of(&room).unwrap()["input"]["with"], "Mia Berg");
-    state.show_calls_read_there(&format!("reach:{run}"), &answer);
+    assert!(row_of(&room).unwrap()["input"].get("kernel_id").is_none());
+    state.show_calls_read_there(&format!("reach:{run}"), "kernel-phone", &answer);
     let row = row_of(&room).unwrap();
     assert_eq!(row["input"]["with"], "Ben Kohl", "{row}");
+    assert_eq!(row["input"]["kernel_id"], "kernel-phone", "{row}");
     assert!(!row.to_string().contains("WORDS"), "{row}");
 }

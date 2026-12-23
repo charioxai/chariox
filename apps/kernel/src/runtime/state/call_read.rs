@@ -230,6 +230,8 @@ struct ReadCall {
     call_id: String,
     with: String,
     started_at_ms: u64,
+    /// The machine whose phone has the call, when it is not this one.
+    kernel_id: Option<String>,
 }
 
 impl From<&CallSnapshot> for ReadCall {
@@ -238,6 +240,7 @@ impl From<&CallSnapshot> for ReadCall {
             call_id: call.call_id.clone(),
             with: other_side(call).to_owned(),
             started_at_ms: call.started_at_ms,
+            kernel_id: None,
         }
     }
 }
@@ -265,6 +268,7 @@ fn calls_read(result: &serde_json::Value) -> Vec<ReadCall> {
                 .or_else(|| text(&call["number"]))
                 .unwrap_or_else(|| WITHHELD.to_owned()),
             started_at_ms: call["started_at_ms"].as_u64()?,
+            kernel_id: None,
         })
     };
     match result["event"].as_str() {
@@ -398,12 +402,15 @@ impl KernelRuntimeState {
         {
             return;
         }
-        let row = serde_json::json!({
+        let mut row = serde_json::json!({
             "tool": CALL_TEXT_ROW, "id": key, "status": "completed",
             "input": {
                 "with": call.with, "call_started_at_ms": call.started_at_ms, "call_id": call.call_id,
             },
         });
+        if let Some(kernel_id) = &call.kernel_id {
+            row["input"]["kernel_id"] = kernel_id.as_str().into();
+        }
         self.owned
             .write_kernel_tool_row(session_id, agent_id, run_id, &key, row);
     }
@@ -415,13 +422,18 @@ impl KernelRuntimeState {
             return;
         }
         if let Ok(result) = serde_json::to_value(result) {
-            self.show_calls_read(reach, &result);
+            self.show_calls_read(reach, None, &result);
         }
     }
 
     /// And for an agent of this machine that read a call of another machine's phone.
-    pub(crate) fn show_calls_read_there(&self, reach: &str, answer: &serde_json::Value) {
-        self.show_calls_read(reach, &answer["Call"]["result"]);
+    pub(crate) fn show_calls_read_there(
+        &self,
+        reach: &str,
+        kernel_id: &str,
+        answer: &serde_json::Value,
+    ) {
+        self.show_calls_read(reach, Some(kernel_id), &answer["Call"]["result"]);
     }
 
     #[cfg(test)]
@@ -436,8 +448,11 @@ impl KernelRuntimeState {
             .map(|(_, _, row)| row)
     }
 
-    fn show_calls_read(&self, reach: &str, result: &serde_json::Value) {
-        let read = calls_read(result);
+    fn show_calls_read(&self, reach: &str, kernel_id: Option<&str>, result: &serde_json::Value) {
+        let mut read = calls_read(result);
+        for call in &mut read {
+            call.kernel_id = kernel_id.map(str::to_owned);
+        }
         if read.is_empty() {
             return;
         }
@@ -493,8 +508,16 @@ pub(super) fn row_without_call_words(
 /// A tool's row on a call: which tool it was and how it ended. It comes first without an answer, already with what the
 /// agent says.
 pub(super) fn without_words(mut row: serde_json::Value) -> Option<Vec<u8>> {
+    // The kernel's own refusal of a call tool ("call_invalid_number …") says why, in the kernel's words.
+    let refused = matches!(row["status"].as_str(), Some("error" | "failed"))
+        && works_on_a_call(&row)
+        && !row["output"].to_string().contains("call_id");
     let fields = row.as_object_mut()?;
     fields.retain(|field, _| ROW_WITHOUT_WORDS.contains(&field.as_str()));
+    if refused {
+        fields.insert("input".into(), serde_json::json!({}));
+        return serde_json::to_vec(&row).ok();
+    }
     for (field, words) in [
         ("input", serde_json::json!({})),
         ("output", IN_RECENTS.into()),
