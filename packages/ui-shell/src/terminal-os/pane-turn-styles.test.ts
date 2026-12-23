@@ -31,3 +31,16 @@ test("MP-08 settled turns with content-visibility: auto leave room for multi-dig
   assert.ok(ffOlEm && Number(ffOlEm[1]) >= 2.6, `.freeform-markdown ol needs >= 2.6em padding-left, got ${ffOl[1]}`)
   assert.match(freeformMarkdownStyles, /\.freeform-markdown\s+ul\s*\{[^}]*padding-left:\s*1\.5em;/, ".freeform-markdown ul keeps 1.5em")
 })
+
+// Row 1722: at 390 px "sent at 7:14 AM · cancelled after 12s" was cut in both parts at once, because the hidden Edit button kept its
+// own place at the end of the line. On a phone the words get the whole width and wrap when they need more; nothing of them is cut.
+test("row 1722: on a phone the line under a prompt wraps instead of cutting its words, and Edit takes no width of its own", () => {
+  const phone = /@media \(max-width: 700px\) \{\n(\.ap-info > \.ap-meta [\s\S]*?)\n\}\n/.exec(paneStyles)?.[1]
+  assert.ok(phone, "the phone has its own rules for the line")
+  assert.match(phone, /\.ap-info > \.ap-meta \{ flex-wrap: wrap;/)
+  // 4 px padding on both sides of the icon, 7 px gap to the clock, 4 px pulled out to the left: together no width.
+  assert.match(phone, /\.ap-edit \{ order: -1; margin-left: -4px; margin-right: calc\(-11px - var\(--ap-icon\)\); \}/)
+  assert.match(paneStyles, /\.ap-info \.ap-edit \{[^}]*padding: 4px;/)
+  assert.match(paneStyles, /\.ap-meta \{[^}]*gap: 7px;/)
+  assert.match(phone, /:has\(> \.ap-edit\) > svg \{ visibility: hidden; \}/, "the clock gives its place while Edit shows")
+})

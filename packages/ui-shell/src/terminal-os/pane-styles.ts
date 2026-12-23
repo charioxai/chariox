@@ -83,6 +83,14 @@ margin-bottom: var(--ap-gap-small);
 .ap-meta svg { width: var(--ap-icon); height: var(--ap-icon); flex: 0 0 auto; }
 .ap-meta-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ap-meta > .ap-meta-text + .ap-meta-text::before { content: "·"; margin-right: 7px; }
+/* On a phone the line gives its words the whole width: what does not fit goes to a second line, never cut, and Edit takes the clock's place instead of one of its own. */
+@media (max-width: 700px) {
+.ap-info > .ap-meta { flex-wrap: wrap; row-gap: 0; }
+.ap-info > .ap-meta > .ap-meta-text + .ap-meta-text::before { content: none; }
+.ap-info > .ap-meta > .ap-meta-text:has(+ .ap-meta-text)::after { content: "·"; margin-left: 7px; }
+.ap-info > .ap-meta > .ap-edit { order: -1; margin-left: -4px; margin-right: calc(-11px - var(--ap-icon)); }
+.ap-turn:is(:hover, :focus-within) > .ap-info > .ap-meta:has(> .ap-edit) > svg { visibility: hidden; }
+}
 .ap .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .ap-clock {
 display: flex;
