@@ -4163,7 +4163,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
       } else fill()
     }
     const pending = request(action.kind === 'drag' ? { op: 'input', tab_id: binding.tab_id, generation: binding.generation, input: action } : { op: 'mirror_input', tab_id: binding.tab_id, generation: binding.generation, document_id: epoch.document_id, subscription_id, sequence: epoch.sequence, action: mirrorTransportAction(action)! }, () => { onWritten?.(); refill() })
-    void pending.finally(refill)
+    void pending.then(refill, refill) // the caller below handles a refusal; this branch must not raise it a second time
     try { const reply = await pending; if(retried===true)handlers.diagnostic?.('mirror_input_retried','input_retried',epoch.sequence); return reply } catch(error) { if(!closed){handlers.diagnostic?.('mirror_input_refused',error,epoch.sequence);if(retried===false&&staleMirrorInput(error))throw new Mirror2InputStale(error);handlers.inputFailure?.(error)} throw error } }, retention)
   const retentionToken = retention ? Symbol('mirror2-retention') : undefined
   const releaseRetention = () => { if (retentionToken) retention?.release(retentionToken) }
