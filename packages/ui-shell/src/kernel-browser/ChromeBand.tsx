@@ -96,76 +96,96 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
     const interruption = interruptionNotice(message => inputError.current(message))
     const started = performance.now()
     // Input taken while the display reconnects, or refused because the band's Tab just closed, waits (bounded) and goes out in order once a frame is observed again.
-    let ready = false, lastDrain = 0, heldAt: number | null = null
+    let ready = false, draining = false, lastDrain = 0, heldAt: number | null = null
     const aimOf = (viewport: BrowserViewport | null) => viewport ? `${viewport.width}x${viewport.height}` : undefined
     const markAway = () => { ready = false; outbox.away() }
     const unwatchTransport = client.onKernelEvent?.(event => {
       if (active && (event.event === "display_transport_lost" || event.event === "transport_closed")) markAway()
     })
     const unwatchReady = displayReady?.subscribe(ok => { if (active && !ok) markAway() })
-    const deliver = (input: KernelBrowserInput): Promise<boolean> => {
+    const deliver = (input: KernelBrowserInput, requeueOnRefusal = true): Promise<"ok" | "requeue" | "failed"> => {
       const target = display
       if (!target) {
         if (active) {
           markAway()
-          outbox.push(input, aimOf(lastViewport.current))
+          if (requeueOnRefusal) outbox.push(input, aimOf(lastViewport.current))
         }
-        return Promise.resolve(false)
+        return Promise.resolve("requeue")
       }
       return target.input(input).then(reply => {
         notice.accepted()
         if (supportsWarmOmniboxList(client.localDaemonProtocolVersion)) replied.current?.(reply, input)
-        return true
+        return "ok" as const
       }).catch(error => {
         const reason = browserFailureReason(error)
         if (active && queueableRefusal(reason, input)) {
           if (input.kind === "scroll") {
             const aim = display?.viewport ?? lastViewport.current
             if (aim) wheelHold.push(input, aim)
-            return false
+            return "failed" as const
           }
           markAway()
+          if (!requeueOnRefusal) {
+            setTimeout(() => { if (active && outbox.pending) inputError.current(browserInputWaiting(reason)) }, 3000)
+            return "requeue" as const
+          }
           if (outbox.push(input, aimOf(lastViewport.current))) {
             setTimeout(() => { if (active && outbox.pending) inputError.current(browserInputWaiting(reason)) }, 3000)
-            return false
+            return "failed" as const
           }
         }
         notice.failed(browserInputInterrupted(reason))
-        return false
+        return "failed" as const
       })
     }
-    const deliverBatch = (batch: KernelBrowserInput[]) => {
-      if (!batch.some(item => item.kind === "click")) {
-        for (const item of batch) void deliver(item)
+    const deliverBatch = (initial: KernelBrowserInput[]) => {
+      if (initial.length === 0) return
+      if (!draining && !initial.some(item => item.kind === "click")) {
+        for (const item of initial) void deliver(item)
         return
       }
+      draining = true
       void (async () => {
-        for (let i = 0; i < batch.length; i += 1) {
-          const item = batch[i]!
-          const ok = await deliver(item)
-          if (!ok) {
-            if (active) {
-              const aim = aimOf(lastViewport.current)
-              for (let j = i + 1; j < batch.length; j += 1) outbox.push(batch[j]!, aim)
+        try {
+          let batch = initial
+          while (active && batch.length > 0) {
+            for (let i = 0; i < batch.length; i += 1) {
+              if (!ready || !display) {
+                if (active) outbox.prepend(batch.slice(i), aimOf(lastViewport.current))
+                return
+              }
+              const item = batch[i]!
+              const outcome = await deliver(item, false)
+              if (outcome !== "ok") {
+                if (active) {
+                  const aim = aimOf(lastViewport.current)
+                  const rest = outcome === "requeue" ? batch.slice(i) : batch.slice(i + 1)
+                  outbox.prepend(rest, aim)
+                }
+                return
+              }
             }
-            return
+            if (!active || !ready || !display || !outbox.pending) break
+            batch = outbox.drain(aimOf(display.viewport ?? lastViewport.current))
           }
+        } finally {
+          draining = false
         }
       })()
     }
     const send = (input: KernelBrowserInput, notify = true) => {
       if (notify) sent.current?.(input)
-      if (!display || !ready || outbox.pending) {
+      if (!display || !ready || draining || outbox.pending) {
         if (input.kind === "scroll") {
           const aim = display?.viewport ?? lastViewport.current
           if (aim) wheelHold.push(input, aim)
           return
         }
-        if (heldAt === null) { heldAt = performance.now(); emitBrowserDiagnostic(screen,{stage:"band_input_held",reason:!display?"no_display":!ready?"not_ready":"pending",elapsed_ms:Math.round(heldAt-started)}) }
+        if (heldAt === null) { heldAt = performance.now(); emitBrowserDiagnostic(screen,{stage:"band_input_held",reason:!display?"no_display":!ready?"not_ready":draining?"draining":"pending",elapsed_ms:Math.round(heldAt-started)}) }
         if (!outbox.push(input, aimOf(lastViewport.current))) inputError.current(browserInputWaiting(lastFailure))
         return
       }
-      deliver(input)
+      void deliver(input)
     }
     // Keys typed while a navigation swaps documents wait here; they go through `send` (in order) once the viewer reports the new document live.
     const route = (input: KernelBrowserInput) => {
@@ -202,9 +222,9 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
           deadline = firstFrameDeadline(watched)
           while (active) { if (await (painted ? display.next() : deadline.within(display.next()))) { painted = true; matchToolbar(screen); lastViewport.current = display.viewport ?? lastViewport.current; ready = true
             // Input a refusal sent back waits for a later frame (at most one retry per 250 ms), so a refusal never strands the queue.
-            if (outbox.pending && performance.now() - lastDrain >= 250) { lastDrain = performance.now(); deliverBatch(outbox.drain(aimOf(display.viewport)))
+            if (!draining && outbox.pending && performance.now() - lastDrain >= 250) { lastDrain = performance.now(); deliverBatch(outbox.drain(aimOf(display.viewport)))
               if (heldAt !== null) { emitBrowserDiagnostic(screen,{stage:"band_input_released",reason:"drained",elapsed_ms:Math.round(lastDrain-started),duration_ms:Math.round(lastDrain-heldAt)}); heldAt = null } }
-            if (!outbox.pending && wheelHold.pending && display.viewport) {
+            if (!draining && !outbox.pending && wheelHold.pending && display.viewport) {
               const queuedWheel = wheelHold.drain(display.viewport)
               if (queuedWheel) deliver(queuedWheel)
             }

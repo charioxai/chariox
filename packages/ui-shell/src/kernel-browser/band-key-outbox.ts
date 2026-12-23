@@ -81,6 +81,21 @@ export class BandKeyOutbox {
     return true
   }
 
+  /** Re-queues items from an interrupted drain ahead of fresher input while preserving original deadlines. */
+  prepend(items: readonly KernelBrowserInput[], aim?: string): boolean {
+    if (items.length === 0) return true
+    this.prune()
+    const existing = this.held
+    this.held = []
+    let accepted = true
+    for (const item of items) accepted = this.push(item, aim) && accepted
+    for (const entry of existing) {
+      if (typeof entry.input === "function") this.place(entry.input)
+      else this.push(entry.input, entry.aim)
+    }
+    return accepted
+  }
+
   /** A primary click with no band size yet (`aim` ""): the keys typed after it wait behind it. */
   place(click: UnplacedClick): void {
     this.prune()

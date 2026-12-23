@@ -342,6 +342,25 @@ test("MP-08/MP-10 Row 1549 (#434): a delayed away() after a second display loss 
   assert.equal(outbox.pending, false, "a pause after the second reconnect still lifts the fence")
 })
 
+test("MP-08/MP-10 Row 1549 (o#3652): prepend keeps remaining batch items ahead of fresher input and preserves original deadlines", () => {
+  let now = 100
+  const outbox = new BandKeyOutbox({ now: () => now, maxAgeMs: 15_000, max: 8, pointerMaxAgeMs: 2000 })
+  const click = { kind: "click", x: 520, y: 63 } as const
+  const a = { kind: "text", text: "a" } as const
+  const b = { kind: "text", text: "b" } as const
+  outbox.push(click, "1280x87")
+  outbox.push(a)
+  outbox.push(b)
+  const batch = outbox.drain("1280x87")
+  now = 250
+  outbox.push({ kind: "text", text: "d" })
+  outbox.prepend(batch, "1280x87")
+  assert.deepEqual(
+    outbox.drain("1280x87").map(item => (item.kind === "text" ? item.text : item.kind)),
+    ["click", "a", "b", "d"],
+  )
+})
+
 test("MP-08/MP-10 Row 1549 (#434): ChromeBand calls outbox.away() immediately on transport loss and serializes drained clicks ahead of keys", async () => {
   const { readFile } = await import("node:fs/promises")
   const source = await readFile(new URL("../../src/kernel-browser/ChromeBand.tsx", import.meta.url), "utf8")
