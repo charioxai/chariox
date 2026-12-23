@@ -16,6 +16,7 @@ const bundle = await build({
 
 const css = '*{margin:0}body{font:16px/1.37 sans-serif}#side,#main{position:relative}#side{float:left;width:200px}#main{margin-left:220px}p{padding:3px 0}.ad{height:0}#head{position:sticky;top:0;height:50px;background:#eee}'
 const rows = (tag, n, height) => Array.from({ length: n }, (_, i) => [`${tag}${i}`, `height:${height}px`])
+// `own`: a rule only Chrome's own scroll anchoring keeps, not the stand-in for browsers without it.
 // Each: the page's blocks as [id, parent, style], where it is scrolled to, and the changes as [id, style].
 const main = rows('m', 40, 90.4), side = rows('s', 60, 60)
 const page = [['side', 'body', ''], ...side.map(([id, style]) => [id, 'side', style]), ['main', 'body', ''], ['ad', 'main', 'height:0'], ...main.map(([id, style]) => [id, 'main', style])]
@@ -24,17 +25,18 @@ const CASES = {
   'a column beside the first one grows': { page, at: 1000, changes: [['ad', 'height:250px']] },
   'the first column grows above the view': { page, at: 1000, changes: [['s2', 'height:200px']] },
   'an ad opens above by a part of a pixel': { page: single, at: 1000, changes: [['ad', 'height:43.81px']] },
-  'two ads open one after the other': { page: single, at: 1000, changes: [['ad', 'height:33.3px'], ['ad2', 'height:70.45px']] },
+  'two ads open one after the other': { page: single, at: 1000, own: true, changes: [['ad', 'height:33.3px'], ['ad2', 'height:70.45px']] },
+  'a menu above leaves the flow of the page': { page: single.map(block => block[0] === 'ad' ? ['ad', 'main', 'height:44px'] : block), at: 1000, own: true, changes: [['ad', 'height:44px;position:fixed'], ['ad2', 'height:30px']] },
   'an ad above opens and closes': { page: single, at: 1000, changes: [['ad', 'height:250px'], ['ad', 'height:0']] },
   'the space for a header is left out': { page: single, at: 1000, root: 'html{scroll-padding-top:120px}', changes: [['m10', 'height:160px']] },
   'the block cut by the top edge grows': { page: single, at: 1000, changes: [['m11', 'height:160px']] },
   'what is in view grows below its start': { page: single, at: 1000, changes: [['m14', 'height:300px']] },
 }
 
-test('the page keeps its place as in Chrome', async t => {
+for (const native of [true, false]) test(`the page keeps its place as in Chrome${native ? '' : ', in a browser without scroll anchoring'}`, async t => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage'] })
   t.after(() => browser.close())
-  for (const [name, { page: blocks, at, changes, root = '' }] of Object.entries(CASES)) await t.test(name, async t => {
+  for (const [name, { page: blocks, at, changes, root = '' }] of Object.entries(CASES).filter(([, { own }]) => native || !own)) await t.test(name, async t => {
     const context = await browser.newContext({ viewport: { width: 800, height: 600 } })
     t.after(() => context.close())
     const plain = await context.newPage()
@@ -52,6 +54,7 @@ test('the page keeps its place as in Chrome', async t => {
       ? route.fulfill({ contentType: 'text/html', body: '<!doctype html><style>*{margin:0}#pane{--mirror-frame-width:800px;--mirror-frame-height:600px;width:800px;height:600px}</style><div id="pane"></div>' })
       : route.abort())
     await viewer.goto('https://viewer.invalid/')
+    if (!native) await viewer.evaluate(() => { CSS.supports = () => false })
     await viewer.addScriptTag({ content: bundle.outputFiles[0].text })
     const ours = await viewer.evaluate(async ({ blocks, at, changes, css }) => {
       const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -62,7 +65,7 @@ test('the page keeps its place as in Chrome', async t => {
       await view.apply({ ...base, base_sequence: null, sequence: 1, reset: true, snapshot_complete: true, root: 'n1', page_wheel: false, nodes: [
         { id: 'n1', kind: 'document', parent: null }, { id: 'n2', kind: 'element', tag: 'html', parent: 'n1' }, { id: 'n3', kind: 'element', tag: 'head', parent: 'n2' },
         { id: 'n4', kind: 'element', tag: 'style', parent: 'n3', css }, { id: 'n5', kind: 'element', tag: 'body', parent: 'n2' },
-        ...blocks.map(([id, parent, style]) => ({ id: ids.get(id), kind: 'element', tag: 'div', parent: ids.get(parent), attrs: { style } })),
+        ...blocks.map(([id, parent, style]) => ({ id: ids.get(id), kind: 'element', tag: 'div', parent: ids.get(parent), attrs: { id, style } })),
       ] })
       for (let i = 0; i < 40 && !view.painted; i++) await wait(10)
       const seen = []; let sequence = 1
@@ -74,4 +77,35 @@ test('the page keeps its place as in Chrome', async t => {
     }, { blocks, at, changes, css: css + root })
     assert.deepEqual(ours, expected)
   })
+})
+
+test('a wheel scroll goes its whole way when something above changes under it', async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage'] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 800, height: 600 } })
+  await page.route('**/*', route => route.request().url() === 'https://viewer.invalid/'
+    ? route.fulfill({ contentType: 'text/html', body: '<!doctype html><style>*{margin:0}#pane{--mirror-frame-width:800px;--mirror-frame-height:600px;width:800px;height:600px}</style><div id="pane"></div>' })
+    : route.abort())
+  await page.goto('https://viewer.invalid/')
+  await page.addScriptTag({ content: bundle.outputFiles[0].text })
+  await page.evaluate(async ({ blocks, css }) => {
+    const view = window.view = new Mirror.BrowserMirror2Renderer(document.querySelector('#pane'), async () => ({ accepted: true }))
+    await view.ready()
+    const ids = new Map([['body', 'n5']]); blocks.forEach(([id], i) => ids.set(id, `n${10 + i}`))
+    await view.apply({ wire: 2, subscription_id: 's', tab_id: 't', generation: 1, document_id: 'd', css_width: 800, css_height: 600, device_scale_factor: 1, scroll: [0, 1000], focused: null, selection: null, resources: [], tiles: [],
+      base_sequence: null, sequence: 1, reset: true, snapshot_complete: true, root: 'n1', page_wheel: false, nodes: [
+        { id: 'n1', kind: 'document', parent: null }, { id: 'n2', kind: 'element', tag: 'html', parent: 'n1' }, { id: 'n3', kind: 'element', tag: 'head', parent: 'n2' },
+        { id: 'n4', kind: 'element', tag: 'style', parent: 'n3', css }, { id: 'n5', kind: 'element', tag: 'body', parent: 'n2' },
+        ...blocks.map(([id, parent, style]) => ({ id: ids.get(id), kind: 'element', tag: 'div', parent: ids.get(parent), attrs: { id, style } })),
+      ] })
+    view.setInteractive?.(true)
+    for (let i = 0; i < 40 && !view.painted; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    // A picture or font that arrives between two packets: the layout changes on the first frame of the scroll.
+    const { contentWindow: win, contentDocument: doc } = view.frame
+    win.addEventListener('scroll', () => { if (win.scrollY > 1000) doc.getElementById('ad').style.height = '80px' })
+  }, { blocks: single, css })
+  await page.mouse.move(400, 300)
+  await page.mouse.wheel(0, 120)
+  await page.waitForTimeout(700)
+  assert.equal(await page.evaluate(() => view.frame.contentWindow.scrollY), 1200)
 })

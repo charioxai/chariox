@@ -1,11 +1,11 @@
-// Which content Chrome keeps in place when a page changes above it (its scroll anchoring), for a view that owns the scroll
-// position of the page it shows. A choice other than Chrome's leaves the page a few pixels, or a whole banner, off.
+// Which content Chrome keeps in place when a page changes above it (its scroll anchoring), for a browser that has none (Safari).
 export interface ScrollAnchor { node: Element | Text; top: number }
 
 const px = (value: string, size: number): number => value.endsWith('%') ? parseFloat(value) * size / 100 : parseFloat(value) || 0
 
 const topOf = (node: Element | Text): number | null => {
-  if (node.nodeType === 1) return (node as Element).getBoundingClientRect().top
+  // Hidden, itself or with what it stands in: no box.
+  if (node.nodeType === 1) return node.isConnected && (node as Element).getClientRects().length ? (node as Element).getBoundingClientRect().top : null
   const range = node.ownerDocument.createRange(); range.selectNodeContents(node)
   const rect = range.getBoundingClientRect()
   return rect.width > 0 && rect.height > 0 ? rect.top : null
@@ -16,8 +16,6 @@ export const anchorShift = (anchors: readonly ScrollAnchor[]): number => {
   const view = anchors[0]?.node.ownerDocument.defaultView, scale = view?.devicePixelRatio || 1
   const pixel = (value: number): number => Math.floor((value + (view?.scrollY ?? 0)) * scale + 0.5) / scale
   for (const { node, top } of anchors) {
-    if (!node.isConnected) continue
-    if (node.nodeType === 1 && node.ownerDocument.defaultView?.getComputedStyle(node as Element).display === 'none') continue
     const now = topOf(node)
     if (now !== null) return pixel(now) - pixel(top)
   }
@@ -61,7 +59,7 @@ export const scrollAnchors = (doc: Document, opaque: (el: Element, style: CSSSty
         const style = view.getComputedStyle(el)
         if (style.display === 'none') continue
         if (style.display === 'contents') { if (style.overflowAnchor !== 'none') walk(el); continue }
-        if (style.overflowX === 'visible' && style.overflowY === 'visible') rect.bottom = Math.max(rect.bottom, box.top + el.clientTop + el.scrollHeight)
+        if (style.overflowX === 'visible' && style.overflowY === 'visible' || el === doc.body && root.overflowX === 'visible' && root.overflowY === 'visible') rect.bottom = Math.max(rect.bottom, box.top + el.clientTop + el.scrollHeight)
       }
       const shown = seen(rect)
       if (!shown) continue

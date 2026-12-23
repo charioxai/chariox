@@ -153,6 +153,7 @@ const SPECIAL_KEYS = ['Tab', 'Enter', 'Escape', 'Backspace', 'Delete', 'ArrowLef
 const GRAPHEME_SEGMENTER = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
   : null
+const SCROLL_ANCHORING = typeof CSS !== 'undefined' && CSS.supports?.('overflow-anchor', 'auto') === true
 const SHIFTED_KEYS = ['Enter', 'Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']
 const SCROLL_KEYS = new Set(['Home', 'End', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '])
 // Syncing kernel scroll positions must bypass page CSS `scroll-behavior: smooth` so the viewer
@@ -536,7 +537,7 @@ export class BrowserMirror2Renderer {
   private deferredFlushTimer: ReturnType<typeof setTimeout> | undefined
   private atRestAnchor: { base: [number, number]; timer: ReturnType<typeof setTimeout> } | null = null
   private scrollCooldownSuppressed = false // after a click/key handoff: the in-flight scroll_to answer ends viewer ownership at once
-  private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle))
+  private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle), el => this.placeKept && el.ownerDocument === this.doc)
   private scrollPendingForDoc(): boolean {
     return [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId)
       || this.queue.some(q => q.action.kind === 'scroll_to' && q.epoch.document_id === this.documentId)
@@ -1916,18 +1917,30 @@ export class BrowserMirror2Renderer {
     }
     return remaining > 0 ? remaining : 0
   }
-  private keptAnchors: { anchors: readonly ScrollAnchor[]; y: number } | null = null
   private targetScrolling(target: Node): boolean { return this.targetScrollRemainingMs(target) > 0 }
   private rootScrolling(): boolean { return this.doc ? this.targetScrolling(this.doc) : performance.now() - this.localRootScrollAt < 500 || !this.kernelOwnsScroll && ([...this.rootScrollReplies].some(q => q.epoch.document_id === this.documentId) || this.queue.some(q => q.action.kind === 'scroll_to' && q.action.node_id === null && q.epoch.document_id === this.documentId)) }
-  // While the viewer owns root scroll, take Chrome's own scroll anchor before applying DOM/CSS deltas, so an insertion or
-  // resize above it (an ad) keeps the visible content where it is. Like Chrome, one anchor stays until the page is scrolled.
+  // While the viewer owns root scroll, what is in view stays where it is when something above it changes (an ad), by
+  // Chrome's own rules: Chrome does it (scroll anchoring) while `placeKept`. At rest the kernel's position holds, and a late
+  // picture or font must not turn into user input.
+  private placeKept = false
+  private refusesAnchoring(html: Element): boolean {
+    const id = this.ids.get(html), authored = id ? this.styled.get(`${id}#style`) : undefined
+    return authored?.kind === 'attr' && /\boverflow-anchor\s*:\s*none\b/i.test(authored.raw)
+  }
+  private scrollAnchoring(doc: Document): void {
+    const html = doc.documentElement
+    if (doc === this.doc && this.placeKept && !this.refusesAnchoring(html)) html.style.removeProperty('overflow-anchor')
+    else html.style.setProperty('overflow-anchor', 'none', 'important')
+  }
+  private keepPlace(on: boolean): void {
+    if (!this.doc || this.placeKept === on) return
+    this.placeKept = on; this.scrollAnchoring(this.doc)
+  }
+  // A browser without scroll anchoring (Safari): the anchors Chrome would choose, before DOM/CSS deltas are applied.
   private pickScrollAnchors(doc: Document, packetOps?: readonly Mirror2Op[]): readonly ScrollAnchor[] {
     const view = doc.defaultView, html = doc.documentElement, body = doc.body
     if (!view || !html || !body || view.scrollY <= 0) return []
-    const htmlId = this.ids.get(html), htmlAuthored = htmlId ? this.styled.get(`${htmlId}#style`) : undefined
-    if (htmlAuthored?.kind === 'attr' && /\boverflow-anchor\s*:\s*none\b/i.test(htmlAuthored.raw)) return []
-    const kept = this.keptAnchors
-    if (kept && kept.y === view.scrollY && kept.anchors[0]!.node.ownerDocument === doc && kept.anchors[0]!.node.isConnected) return kept.anchors
+    if (this.refusesAnchoring(html)) return []
     const packetScrollTargets = new Set<Element>()
     for (const op of packetOps ?? []) {
       if (op.op === 'scroll') {
@@ -2713,7 +2726,7 @@ export class BrowserMirror2Renderer {
     const at = performance.now()
     this.localScrollAt = at; this.kernelOwnsScroll = false; this.scrollCooldownSuppressed = false; this.scrollTargets.add(target)
     this.localScrollByTarget.set(target, at); this.kernelOwnsByTarget.set(target, false)
-    if (target === this.doc) this.localRootScrollAt = at
+    if (target === this.doc) { this.localRootScrollAt = at; this.keepPlace(SCROLL_ANCHORING) }
     // Flush the first scroll in a frame via microtask (avoiding an extra +16.7ms rAF delay after
     // Mirror2Wheel's own rAF step), then pace follow-up scrolls within the same frame to the next rAF.
     if (!this.scrollFrame && !this.scrollFlushQueued) {
@@ -2860,7 +2873,7 @@ export class BrowserMirror2Renderer {
   }
   private restyle(entry: Styled): void {
     if (entry.kind === 'css') { if (entry.fontStyle) entry.fontStyle.paint(text => this.substitute(text)); else entry.node.textContent = this.substitute(entry.raw) }
-    else if (entry.kind === 'attr') { entry.node.setAttribute('style', this.substitute(entry.raw)); if (entry.node === entry.node.ownerDocument?.documentElement) (entry.node as HTMLElement).style.setProperty('overflow-anchor', 'none', 'important'); const record = this.records.get(this.ids.get(entry.node) ?? ''); if (record) this.opaqueLayout(record, entry.node); keepRegionSurfaceLayout(entry.node as HTMLElement) }
+    else if (entry.kind === 'attr') { entry.node.setAttribute('style', this.substitute(entry.raw)); if (entry.node === entry.node.ownerDocument?.documentElement) this.scrollAnchoring(entry.node.ownerDocument); const record = this.records.get(this.ids.get(entry.node) ?? ''); if (record) this.opaqueLayout(record, entry.node); keepRegionSurfaceLayout(entry.node as HTMLElement) }
     else {
       const adoptedEntry = entry as Extract<Styled, { kind: 'adopted' }>
       const { node: root, raw } = adoptedEntry
@@ -3335,8 +3348,7 @@ export class BrowserMirror2Renderer {
     return out
   }
   private csp(doc: Document): void {
-    // Resource hydration must not turn scroll anchoring into user input.
-    doc.documentElement.style.setProperty('overflow-anchor', 'none', 'important')
+    this.scrollAnchoring(doc)
     const head = doc.head ?? doc.documentElement.insertBefore(doc.createElement('head'), doc.documentElement.firstChild)
     let meta = Array.from(head.children).find((el): el is HTMLMetaElement => !this.ids.has(el) && el.matches('meta[http-equiv]'))
     if (!meta) { meta = doc.createElement('meta'); meta.httpEquiv = 'Content-Security-Policy'; meta.content = mirror2SandboxCsp; head.prepend(meta) }
@@ -3594,7 +3606,9 @@ export class BrowserMirror2Renderer {
       const canAnchorAtRest = this.currentSettled && packet.snapshot_complete !== false && hasDomLayoutOps
       if (packet.reset) this.rootScrollExpected = 0 // a rebuilt page starts at the kernel's position; a scroll still under way is sent again below
       const outdatedScroll = includedScroll !== undefined && includedScroll < this.rootScrollExpected
-      const anchors = !this.navigation.holding && (outdatedScroll || this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest) ? this.pickScrollAnchors(this.doc, packet.ops) : []
+      const mayAnchor = !this.navigation.holding && (outdatedScroll || this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest)
+      const anchors = mayAnchor && !SCROLL_ANCHORING ? this.pickScrollAnchors(this.doc, packet.ops) : [], placeBefore = this.doc.defaultView?.scrollY ?? 0
+      this.keepPlace(SCROLL_ANCHORING && mayAnchor)
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       if (!packet.reset && complete.length > 0) {
@@ -3615,8 +3629,8 @@ export class BrowserMirror2Renderer {
       for (const element of states) this.uaState(element)
       this.targets(packet.fragment ?? null)
       if (packet.reset) {
-        this.doc.documentElement.style.setProperty('overflow-anchor', 'none', 'important')
-        for (const id of this.frameDocuments) { const d = this.dom.get(id) as Document | undefined; if (d?.nodeType === 9) d.documentElement.style.setProperty('overflow-anchor', 'none', 'important') }
+        this.scrollAnchoring(this.doc)
+        for (const id of this.frameDocuments) { const d = this.dom.get(id) as Document | undefined; if (d?.nodeType === 9) this.scrollAnchoring(d) }
       }
       // The viewer owns scroll while it scrolls; the kernel's positions (the latest per
       // scroller, kept while deferred) apply on reset or once the viewer settles.
@@ -3646,6 +3660,8 @@ export class BrowserMirror2Renderer {
       if (!outdatedScroll) this.lastKernelRootScroll = [packet.scroll[0]!, packet.scroll[1]!]
       if (!this.navigation.holding || packet.snapshot_complete === true || packet.snapshot_viewport_complete === true) {
         const force = packet.reset === true
+        // The layout of what this packet changed, with Chrome's correction of the position.
+        const held = this.placeKept && this.doc.documentElement.offsetHeight ? this.doc.defaultView!.scrollY - placeBefore : 0
         this.applyDeferredScrolls(force)
         const view = this.frame.contentWindow!, position = rootScroll ?? packet.scroll, prevRoot = this.applied.get(this.doc)
         const kernelRootChanged = !prevKernelRoot || prevKernelRoot[0] !== packet.scroll[0] || prevKernelRoot[1] !== packet.scroll[1]
@@ -3653,8 +3669,7 @@ export class BrowserMirror2Renderer {
         const applyScrollAnchor = (syncKernel: boolean): boolean => {
           const dy = anchorShift(anchors), beforeY = view.scrollY
           if (dy) scrollInstantly(view, view.scrollX, Math.max(0, beforeY + dy))
-          this.keptAnchors = anchors.length ? { anchors, y: view.scrollY } : null
-          const actualDy = view.scrollY - beforeY
+          const actualDy = held || view.scrollY - beforeY
           if (!actualDy) return false
           this.wheel.shift(this.doc!, 0, actualDy)
           this.applied.set(this.doc!, [view.scrollX, view.scrollY])
@@ -3675,7 +3690,7 @@ export class BrowserMirror2Renderer {
           } else if (holdActive) {
             // Keep the bounded speculative at-rest anchor across interleaved non-shifting packets
             // until Blink's deferred scroll reconciliation arrives or the timer reconciles back.
-          } else if (force || rootScroll || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
+          } else if (force || rootScroll || held || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
             scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY])
           }
         } else {
@@ -3688,6 +3703,7 @@ export class BrowserMirror2Renderer {
         this.outdatedRoot = outdatedScroll && (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1)
         this.scheduleDeferredScrollFlush()
       }
+      this.keepPlace(SCROLL_ANCHORING && this.targetScrolling(this.doc))
       mark('apply_scroll')
       this.navigation.present(packet.snapshot_complete === true || packet.snapshot_viewport_complete === true)
       mark('apply_present')
@@ -3871,7 +3887,7 @@ export class BrowserMirror2Renderer {
           else element.setAttribute(op.name, attrValue(element, op.name, op.value))
         }
         if (op.name === 'style' && op.value === null) { this.opaqueLayout(record, element); keepRegionSurfaceLayout(element as HTMLElement) }
-        if (op.name === 'style' && element === element.ownerDocument.documentElement) (element as HTMLElement).style.setProperty('overflow-anchor', 'none', 'important')
+        if (op.name === 'style' && element === element.ownerDocument.documentElement) this.scrollAnchoring(element.ownerDocument)
         if (op.name === 'href' && record.res !== undefined && element.localName === 'use') this.image(op.id, element, record.res) // its sprite file + the new fragment
         if (op.name === 'chariox-density' && record.res !== undefined && element.localName === 'img') this.image(op.id, element, record.res)
         if (op.name === 'chariox-intrinsic' && record.res !== undefined && element.localName === 'img' && !this.resources.has(record.res)) this.image(op.id, element, record.res)
