@@ -1062,7 +1062,6 @@ export const AppViewWindow = memo(function AppViewWindow({
           </div>
         </div>
       ) : null}
-      <AppRequestCards navigator={navigator} inbox={inbox} kernelId={kernelId} installationId={installationId} roomId={effectiveRoomId} />
       {recovery ? (
         <div className="app-view-recovery" role="region" aria-label="Draft recovery" data-app-view-recovery={recovery.reason}>
           <span className="app-view-recovery-text">{recovery.message}</span>
@@ -1084,6 +1083,7 @@ export const AppViewWindow = memo(function AppViewWindow({
         </div>
       ) : null}
       <div className={`app-view-workspace placement-${agentPane.placement}`} data-app-view-workspace>
+        <AppRequestCards navigator={navigator} inbox={inbox} kernelId={kernelId} installationId={installationId} roomId={effectiveRoomId} />
         {agentPane.placement === "left" ? agentPaneElement : null}
         <div className="app-view-stage" inert={fenced || undefined}>
           <div

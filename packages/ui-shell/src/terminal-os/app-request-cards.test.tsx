@@ -13,6 +13,7 @@ import type { InboxEntry } from "./data/use-person-inbox.js"
 import { NotificationBanners } from "./notification-banner.js"
 import { NotificationCenterWindow } from "./notification-center/notification-center-window.js"
 import { AppRequestCards } from "./programs/app-request-cards.js"
+import { appViewStyles } from "./programs/app-view-styles.js"
 
 const kernel = { id: "k1", name: "Desk", machineName: "Desk", shared: false, availability: { listed: true, state: "ready" }, connectivity: { state: "connected", protocol: 1053 }, projects: [] } as unknown as OutlineKernel
 const offered = { "host_action:op-link": { kind: "open_link", url: "https://example.org/a" }, "host_action:op-copy": { kind: "clipboard_write", text: "copied words" } } as const
@@ -128,4 +129,39 @@ test("a request the App's window in front shows raises no banner, until that win
   const banner = async (front: Parameters<typeof bannerEntries>[1]) => (await show(t, <NotificationBanners waiting={[{ entries: [], loadedKernels, ...quiet }]} entries={bannerEntries([link()], front)} loadedKernels={loadedKernels} {...quiet} hidden={false} compact={false} targets={targets} />)).host.textContent ?? ""
   assert.equal(await banner(app("docs")), "", "its own window shows it with its buttons")
   for (const front of [null, app("other-app"), app("docs", "k2"), { id: "w", kind: "room", title: "Docs" } as unknown as Parameters<typeof bannerEntries>[1]]) assert.match(await banner(front), /wants to open a link/)
+})
+
+test("a link or a text an App asks about is told once, with the exact address or text on a line of its own", () => {
+  const said = (request: InboxEntry) => request.card.kind === "needs_you" ? [request.card.interaction.title, request.card.interaction.message] : []
+  assert.deepEqual(said(link()), ["Docs wants to open a link on this device", "https://example.org/a"])
+  assert.deepEqual(said(copy()), ["Docs wants to copy a text on this device", "\"copied words\""])
+})
+
+test("on a computer an App's question lies over its page, which does not move", async t => {
+  const style = document.createElement("style")
+  style.textContent = appViewStyles
+  document.head.appendChild(style)
+  t.after(() => style.remove())
+  const { host } = await show(t, <div className="terminal-os"><div className="workspace-app-view">{window_(machine().navigator, [link()])}</div></div>)
+  assert.equal(window.getComputedStyle(host.querySelector(".app-view-requests")!).position, "absolute")
+})
+
+test("on the phone an App's questions are sheets, one after the other, and putting one aside is no answer", async t => {
+  const before = window.matchMedia
+  window.matchMedia = ((query: string) => ({ matches: query.includes("max-width: 700px"), media: query, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
+  t.after(() => { window.matchMedia = before })
+  const opened = tabs(t), { navigator, sent } = machine()
+  const { host } = await show(t, window_(navigator, [link(), copy()]))
+  assert.equal(host.textContent, "", "nothing takes a place in the App's window")
+  const sheets = () => [...document.querySelectorAll<HTMLElement>("[role=dialog].short-sheet")]
+  const buttons = () => [...sheets()[0]!.querySelectorAll<HTMLButtonElement>(".dialog-actions > button")]
+  assert.equal(sheets().length, 1)
+  assert.match(sheets()[0]!.textContent ?? "", /wants to open a link on this device.*https:\/\/example\.org\/a/)
+  assert.deepEqual(buttons().map(button => button.dataset.choiceId), ["decline", "accept_host_action"])
+  await act(async () => { buttons()[1]!.click(); await new Promise(done => setTimeout(done, 20)) })
+  assert.deepEqual(opened.map(tab => tab.location.href), ["https://example.org/a"])
+  assert.deepEqual(sent, [{ AcceptAppHostAction: { session_id: "", operation_id: "op-link" } }])
+  await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+  assert.match(sheets()[0]?.textContent ?? "", /wants to copy a text on this device/, "the next one shows")
+  assert.equal(sent.length, 1, "putting a sheet aside sends no answer")
 })

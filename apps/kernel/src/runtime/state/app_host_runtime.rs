@@ -207,7 +207,7 @@ fn visible_text(text: &str) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn host_cards_say_who_asks_for_what_on_which_machine_without_ids_or_commands() {
+    fn host_cards_say_once_who_asks_for_what_without_ids_or_commands() {
         let names = AppRequestNames {
             app: "Mail".into(),
             machine: "Desk".into(),
@@ -224,8 +224,8 @@ mod tests {
         };
         let wire = serde_json::to_value(host_interaction(&offer, &names)).unwrap();
         assert_eq!(wire["kernel_operation_id"], "host_action:op");
-        assert_eq!(wire["title"], "Mail wants to open a link");
-        assert_eq!(wire["message"], "Mail on Desk asks for this. The link opens on the device where you press Open link.\n\nhttps://example.org/a?x=%20#y");
+        assert_eq!(wire["title"], "Mail wants to open a link on this device");
+        assert_eq!(wire["message"], "https://example.org/a?x=%20#y");
         let choices = wire["choices"].as_array().unwrap();
         assert_eq!(
             choices
@@ -242,7 +242,10 @@ mod tests {
             text: "\u{1b}]52;c;evil\n\u{202e}{app}".into(),
         };
         let prompt = host_interaction(&offer, &names);
-        assert_eq!(prompt.title(), Some("Mail wants to copy text"));
+        assert_eq!(
+            prompt.title(),
+            Some("Mail wants to copy a text on this device")
+        );
         assert!(!prompt.message().contains('\u{1b}'));
         assert!(!prompt.message().contains('\u{202e}'));
         assert!(prompt.message().contains("\\n"));
@@ -250,7 +253,6 @@ mod tests {
             prompt.message().contains("{app}"),
             "the App's text stays as it is"
         );
-        assert!(prompt.message().contains("Mail on Desk asks for this."));
     }
 
     #[test]
@@ -269,9 +271,10 @@ mod tests {
                 expires_ms: 1,
             };
             let card = host_interaction(&offer, &names);
-            assert!(
-                card.message().ends_with(&format!("\n\n{url}")),
-                "the full address comes last, where it hides nothing"
+            assert_eq!(
+                card.message().lines().last(),
+                Some(url),
+                "the full address comes last, on a line of its own, where it hides nothing"
             );
             card.message().to_owned()
         };

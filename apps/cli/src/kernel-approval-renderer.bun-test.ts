@@ -211,9 +211,9 @@ test("App clipboard and link offers show the payload, explicit typed acceptance 
   const surface = createKernelApprovalRenderer(harness.renderer, { show() {}, choose() {} })
   surface.assign(box)
   try {
-    for (const [title, payload] of [["Mail wants to open a link", "https://example.org/a?x=%20"], ["Mail wants to copy text", '"copy\\ntext"']] as const) {
-      surface.render({ ...view, open: true, choices: [{ id: "decline", label: "Decline", reply: "deny" }], interaction: { surface: "card", card_type: title === "Mail wants to open a link" ? "app_open_link" : "app_clipboard_write", id: "app_host_0123456789abcdef0123456789abcdef", kernel_operation_id: "host_action:0123456789abcdef0123456789abcdef", kind: "permission", level: "warning", requested_at_ms: 1, title,
-        message: `Mail on Desk asks for this.\n\n${payload}`, choices: [{ id: "decline", label: "Decline", reply: "deny" }] } }, { width: 100, height: 26 })
+    for (const [title, payload] of [["Mail wants to open a link on this device", "https://example.org/a?x=%20"], ["Mail wants to copy a text on this device", '"copy\\ntext"']] as const) {
+      surface.render({ ...view, open: true, choices: [{ id: "decline", label: "Decline", reply: "deny" }], interaction: { surface: "card", card_type: title === "Mail wants to open a link on this device" ? "app_open_link" : "app_clipboard_write", id: "app_host_0123456789abcdef0123456789abcdef", kernel_operation_id: "host_action:0123456789abcdef0123456789abcdef", kind: "permission", level: "warning", requested_at_ms: 1, title,
+        message: payload, choices: [{ id: "decline", label: "Decline", reply: "deny" }] } }, { width: 100, height: 26 })
       await harness.renderOnce()
       const frame = harness.captureCharFrame()
       assert.ok(frame.includes(title!))
