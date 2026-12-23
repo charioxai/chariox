@@ -372,6 +372,12 @@ fn a_card_that_comes_back_after_its_contact_was_deleted_is_a_contact_again() {
 fn a_deleted_contact_keeps_its_details_while_a_card_still_belongs_to_it() {
     let mut phone = Phone::new();
     let uid = phone.save(None, &card("Person A", &["TEL:+99 100 20001"]));
+    let followed = crate::durable_state::person_contacts::BookExchange {
+        copy: "before".into(),
+        since_ms: NOW,
+        ended: false,
+    };
+    phone.change(vec![ContactChange::BeginExchange(followed)]);
     phone.exchange(usize::MAX).unwrap();
     phone.change(vec![ContactChange::Delete {
         id: "contact-00001".into(),

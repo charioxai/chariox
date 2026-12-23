@@ -864,6 +864,19 @@ fn a_contact_never_enters_the_persisted_cache() {
         import("BEGIN:VCARD\r\nFN:Ana García\r\nEND:VCARD"),
         import("BEGIN:VCARD\r\nFN:Ben Okafor\r\nEND:VCARD")
     );
+    // Nor does the receipt of a change, which is kept on disk.
+    let receipt = |name: &str, number: &str| {
+        let request: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+            "PersonContacts": {"command": {"action": "create", "contact": details(name, number)}}
+        }))
+        .unwrap();
+        let command = KernelCommand::from_local_request("create-1", None, None, &request);
+        CommandFingerprint::for_app_control(&command, &request)
+    };
+    assert_eq!(
+        receipt("Ana García", "+34 612 345 678"),
+        receipt("Ben Okafor", "+44 20 7946 0018")
+    );
     // What is not the person's still tells two requests apart.
     assert_ne!(
         update("one", "Ana García", "+34 612 345 678"),

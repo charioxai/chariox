@@ -148,6 +148,7 @@ impl CommandFingerprint {
                     | LocalDaemonRequest::Dictation(_)
                     | LocalDaemonRequest::Call(_)
                     | LocalDaemonRequest::Messages(_)
+                    | LocalDaemonRequest::PersonContacts(_)
                     | LocalDaemonRequest::Voice(_)
                     | LocalDaemonRequest::VoiceConversation(_)
             )
@@ -160,11 +161,13 @@ impl CommandFingerprint {
 
 fn receipt_request_bytes(command: &KernelCommand, request: &LocalDaemonRequest) -> Vec<u8> {
     // A fingerprint is written to disk, and the hash of a four-digit SIM PIN gives the PIN to
-    // whoever reads it, as the hash of a contact gives a phone number. A device request is told
-    // apart by its payload, which holds neither a typed secret nor a contact.
+    // whoever reads it, as the hash of a contact gives a phone number. These requests are told
+    // apart by their payload, which holds neither a typed secret nor a contact.
     if matches!(
         request,
-        LocalDaemonRequest::Device(_) | LocalDaemonRequest::Messages(_)
+        LocalDaemonRequest::Device(_)
+            | LocalDaemonRequest::Messages(_)
+            | LocalDaemonRequest::PersonContacts(_)
     ) {
         return serde_json::to_vec(&command.payload).expect("command payload serializes");
     }
