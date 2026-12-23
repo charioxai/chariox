@@ -24,7 +24,7 @@ type AgentActivity = KernelBrowserAgentActivity
 const DIVERGENCE_MS = 2500
 export type ChromePopup = { auxiliary_id: number; x: number; y: number; width: number; height: number }
 export type ChromeWindow = { window_generation: number; active_tab_id: string | null; auxiliary?: ChromePopup[] }
-type Result = { revision?: string; unchanged?: true; dialogs?: KernelBrowserDialog[]; active_tab_id?: string | null; generation: number; tabs: Tab[]; tab_id?: string; agent_activity?: AgentActivity | null; chrome_window?: ChromeWindow | null; browser_lockdown?: "managed" | "unavailable" | null; mirror_subscription?: Record<string, unknown> }
+type Result = { revision?: string; /** A navigation whose server has not answered yet. */ still_loading?: true; unchanged?: true; dialogs?: KernelBrowserDialog[]; active_tab_id?: string | null; generation: number; tabs: Tab[]; tab_id?: string; agent_activity?: AgentActivity | null; chrome_window?: ChromeWindow | null; browser_lockdown?: "managed" | "unavailable" | null; mirror_subscription?: Record<string, unknown> }
 export type BrowserView = { tab: Tab; generation: number; client: UserAppKernelClient; deviceScaleFactor: 1 | 2; attachmentRevision?: number; /** Row 486 / 1066: warmed in the background: fetches while hidden. */ warming?: true; /** Protocol 1024: inline Mirror2 subscription returned by foreground `open`. */ initialMirrorSubscription?: Record<string, unknown> }
 
 /** Validate new metadata once; legacy kernels never select a Tab by an unknown field. */
@@ -199,6 +199,8 @@ export class KernelBrowserController {
   error: string | null = null
   /** Last failure caused by a direct user action (open, navigate, close, history, mute), distinct from background polls. */
   actionError: { readonly id: number; readonly message: string } | null = null
+  /** The latest navigation's server has not answered yet: Chrome keeps loading and the page appears by itself. */
+  stillLoading = false
   private actionErrorSeq = 0
   private deliveredActionErrorSeq = 0
   private failAction(message: string): void {
@@ -1239,7 +1241,7 @@ export class KernelBrowserController {
     const navigation = op === "navigate" ? ++this.navigations : this.navigations
     const current = () => revision === this.revision && navigation === this.navigations
     ++this.mutations
-    this.binding = binding; this.client = client; this.error = null; this.actionError = null
+    this.binding = binding; this.client = client; this.error = null; this.actionError = null; this.stillLoading = false
     if (op === "open" || op === "close") { this.accessWait?.abort(); this.stateRevision = ""; this.lastState = null }
     const busy = op !== "navigate" ? ++this.busyToken : 0
     let idle = () => {}
@@ -1306,6 +1308,7 @@ export class KernelBrowserController {
         if (op === "open") { this.stateRevision = ""; this.lastState = null }
         const tab = op === "open" ? this.tabs.find(tab => tab.tab_id === result?.tab_id) : this.tabs.find(tab => tab.tab_id === old!.tab.tab_id)
         if (!tab || !Number.isSafeInteger(result?.generation) || result!.generation <= 0) { closeInlineSubscription(); throw new Error("Browser tab unavailable.") }
+        this.stillLoading = result?.still_loading === true
         if (op === "navigate" && v2 && this.current === old && old) { old.tab = tab }
         else {
           // Opening a Tab must retain the page it leaves, just like selecting another Tab.

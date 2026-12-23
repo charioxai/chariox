@@ -10,7 +10,7 @@ import { CompositorSource } from "./kernel-browser-compositor.mjs";
 import { PassThrough } from "node:stream";
 import readline from "node:readline";
 import { BrowserInputCapture } from './browser-controller-input.mjs';
-import { BrowserCdpClient } from "./browser-controller-cdp.mjs";
+import { BrowserCdpClient, BrowserControllerError } from "./browser-controller-cdp.mjs";
 import { BrowserMemory } from "./browser-memory.mjs";
 import { BrowserControllerStdioServer } from "./browser-controller.mjs";
 import path from "node:path";
@@ -1339,6 +1339,47 @@ test('MP-08/MP-10 an address typed while the home page commits during the page r
   await host.request({ op: 'navigate', tab_id: opened.tab_id, generation: opened.generation, url: 'https://example.com/typed' });
   assert.equal(pages.get(host.tabs.get(opened.tab_id).target_id).url, 'https://example.com/typed');
 }));
+
+// Chrome answers an address once its server did. A server slower than the request limit is still loading for the person.
+for (const agent of [false, true]) test(`an address whose server answers late is ${agent ? 'reported to an agent' : 'still loading for the person'}`, () => using(async ({ host, pages, connection, handlers }) => {
+  const opened = await host.request({ op: 'open', url: 'about:blank' }), send = connection.send, target = host.tabs.get(opened.tab_id).target_id;
+  let slow = 'Page.navigate';
+  connection.send = async (method, params, session) => {
+    if (method === slow) throw new BrowserControllerError('browser_cdp_timeout', `browser CDP method ${method} timed out after 5000ms`);
+    return send(method, params, session);
+  };
+  const navigate = () => host.request({ op: 'navigate', tab_id: opened.tab_id, generation: opened.generation, url: 'https://slow.example/', ...(agent ? { focused_agent: true } : {}) });
+  if (agent) return assert.rejects(navigate(), { code: 'browser_cdp_timeout' });
+  const reply = await navigate();
+  assert.equal(reply.still_loading, true);
+  assert.equal(reply.tabs[0].tab_id, opened.tab_id);
+  pages.set(target, { url: 'https://slow.example/', document_id: 'doc-slow' });
+  for (const handler of [...handlers]) handler({ method: 'Page.frameNavigated', sessionId: `session-${target}`, params: { frame: { id: 'frame', url: 'https://slow.example/', loaderId: 'doc-slow' } } });
+  assert.equal((await host.request({ op: 'state' })).tabs[0].url, 'https://slow.example/', 'the page appears by itself once its server answered');
+  // Another request that timed out never reached the page: that stays a failure.
+  slow = null;
+  host.browser.navigate = async () => { throw new BrowserControllerError('browser_cdp_timeout', 'browser CDP method Page.getFrameTree timed out after 5000ms'); };
+  await assert.rejects(navigate(), { code: 'browser_cdp_timeout' });
+}, { realCdp: true }));
+
+test('Back to a slow page of a restored tab keeps the browser running', () => using(async ({ host, connection }) => {
+  const other = await host.request({ op: 'open', url: 'https://example.com/other' });
+  const opened = await host.request({ op: 'open', url: 'https://example.com/current' });
+  const tab = host.tabs.get(opened.tab_id), generation = host.generation, send = connection.send;
+  host.tabHistory.restoreTab(tab.tab_id, { history_back: ['https://slow.example/'], history_forward: [] });
+  host.tabHistory.noteTabCreated(tab.tab_id, 'https://example.com/current');
+  let asked = 0;
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ id: 1, url: 'https://example.com/current' }] };
+    if (method === 'Page.navigate') { asked++; throw new BrowserControllerError('browser_cdp_timeout', 'browser CDP method Page.navigate timed out after 5000ms'); }
+    return send(method, params, session);
+  };
+  await host.request({ op: 'input', tab_id: tab.tab_id, generation, document_id: tab.document_id, input: { kind: 'key', key: 'BrowserBack' } });
+  assert.equal(asked, 1);
+  assert.equal(host.generation, generation, 'a slow server never restarts the browser');
+  assert.ok(host.tabs.has(other.tab_id));
+  assert.deepEqual(host.tabHistory.serialize(tab.tab_id, 'https://slow.example/').forward, ['https://example.com/current'], 'the step back counts');
+}, { realCdp: true }));
 
 // MP-08/MP-10 (review #1009 @ec754ee48 P2): a redirect commits another address; the navigation reply,
 // the saved Tab and later tab-scoped reads report the committed URL, not the requested one.

@@ -233,7 +233,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const linkNavigation = useLinkNavigation(paintMode, current?.tab.document_id, modeReports, current?.tab.url)
   // The phone header's own navigations (address, Back, Forward, Reload) show its loading sign until the page paints.
   const headerNavigation = useBandNavigation(paintMode, current?.tab.document_id, modeReports, current?.tab.url)
-  const cancelHeaderNavigation = headerNavigation.cancel
+  const cancelHeaderNavigation = headerNavigation.cancel, keepHeaderNavigation = headerNavigation.keepWaiting
   useEffect(() => { if (controller.error) cancelHeaderNavigation() }, [controller.error, cancelHeaderNavigation])
   const navigationStarts=bandNavigation.started+linkNavigation.started+headerNavigation.started,bandStarts=bandNavigation.starts,linkStarts=linkNavigation.starts,headerStarts=headerNavigation.starts
   const previewing=previewShowing(preview,current?viewKey(current):null,navigationStarts)
@@ -381,7 +381,10 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const startHeaderNavigation = (action: () => Promise<void>) => {
     const token = headerNavigation.begin()
     void action().then(
-      () => { if (controller.error || controller.busy) cancelHeaderNavigation(token) },
+      () => {
+        if (controller.error || controller.busy) cancelHeaderNavigation(token)
+        else if (controller.stillLoading) keepHeaderNavigation(token)
+      },
       () => { cancelHeaderNavigation(token) },
     )
   }

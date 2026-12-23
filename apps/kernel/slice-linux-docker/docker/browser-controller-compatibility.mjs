@@ -15,6 +15,10 @@ export class BrowserCompatibilityError extends Error {
   }
 }
 
+/** Chrome answers Page.navigate once the page's server did: past the request limit the page is still loading, nothing failed. */
+export const navigationStillLoading = error => error?.code === "browser_cdp_timeout"
+  && /^browser CDP method Page\.navigate timed out/.test(error.message);
+
 export function classifyNavigationLoadError({ errorText, httpStatus, statusText, url } = {}) {
   const cleanUrl = typeof url === "string" ? url : "";
   const err = typeof errorText === "string" ? errorText.trim() : "";

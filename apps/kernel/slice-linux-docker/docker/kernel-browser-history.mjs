@@ -1,4 +1,5 @@
 // Row 664: per-Tab navigation history trimming, persistence, and restored back/forward traversal.
+import { navigationStillLoading } from "./browser-controller-compatibility.mjs";
 import { redactObservation } from "./browser-controller-snapshot.mjs";
 import { blockedUrl } from "./kernel-browser-policy.mjs";
 
@@ -327,6 +328,7 @@ export class TabHistoryRegistry {
         }
       }
     } catch (error) {
+      if (committed && navigationStillLoading(error)) return;
       restore();
       throw error;
     }

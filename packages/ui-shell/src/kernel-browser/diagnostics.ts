@@ -46,14 +46,14 @@ export function browserFailureReason(error:unknown):string {
  if(error instanceof BrowserRequestError||error instanceof BrowserMutationError)return Number.isInteger(error.status)&&error.status>=400&&error.status<=599?'cloud_request_http_'+error.status:'cloud_request_failed'
  const message=error instanceof Error?error.message:typeof error==='string'?error:''
  // the host emits only public reason tokens and source basenames.
- // Pull that bounded suffix out of the Rust/local-transport/relay wrappers.
+ // Pull that bounded suffix out of the Rust/local-transport/relay wrappers. A timeout joins its callers' positions with " < ".
  const clean=message.replace(/(?: \(code=[a-z_]+(?: retryable=(?:true|false))?\))+$/,'')
  if(clean==='Watching, reconnecting or retired tab; input stays with the current controller.')return 'browser_view_retired'
  if(clean==='resize acknowledgement differed')return 'resize_acknowledgement_mismatch'
  const resizeRefusal=resizeRefusalReasons.get(clean)??resizeRefusalReasons.get(/\bfailed with kernel_browser_failed: (.+)$/.exec(clean)?.[1]??'')
  if(resizeRefusal)return resizeRefusal
  const host=/\bMD-2: browser operation failed: ([A-Za-z0-9_ .:-]{1,256})$/.exec(clean)?.[1]
-  ?? /\bMD-2: host browser operation failed; refresh state or check host browser readiness \(([A-Za-z0-9_ .:-]{1,256})\)$/.exec(clean)?.[1]
+  ?? /\bMD-2: host browser operation failed; refresh state or check host browser readiness \(([A-Za-z0-9_ .:<-]{1,256})\)$/.exec(clean)?.[1]
  if(host)return host
  if(/\bMP-11: stale mirror input epoch\b/.test(clean))return 'input_epoch_stale'
  if(/\bdisplay disabled\b/.test(clean))return 'protected_video_disabled'
