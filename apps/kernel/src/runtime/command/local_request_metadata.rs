@@ -797,6 +797,10 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::Device(crate::local::DeviceRequest {
             command: crate::local::DeviceCommand::Location(_),
         }) => "device.location",
+        // The devices signed in with this phone, and a code that still waits.
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::SignIns(_),
+        }) => "device.sign_ins",
         LocalDaemonRequest::Device(_) => "device",
         LocalDaemonRequest::Call(_) => "call",
         LocalDaemonRequest::Voice(_) => "voice",

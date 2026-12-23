@@ -1262,3 +1262,16 @@ fn location_current_is_cached_in_memory_only_and_never_persisted() {
         assert!(!should_persist_completed_result(&fingerprint));
     }
 }
+
+#[test]
+fn a_waiting_code_and_the_signed_in_devices_are_never_persisted() {
+    for command in [
+        serde_json::json!({"op": "sign_ins", "action": "approve", "code": "KTRW-4H7M", "pin": "2580"}),
+        serde_json::json!({"op": "sign_ins", "action": "sign_out", "id": "s1"}),
+    ] {
+        let request: LocalDaemonRequest =
+            serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap();
+        let fingerprint = CommandResultCache::fingerprint_for_test(&request);
+        assert!(!should_persist_completed_result(&fingerprint));
+    }
+}

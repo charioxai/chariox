@@ -1,9 +1,10 @@
-//! Row 1926: a device that was signed in with a phone, told in the Inbox of this machine, against
-//! a stand-in Cloud that counts what this machine asks it.
+//! Row 1926: the person signs in another device at their phone's screen, and every machine tells it
+//! in the Inbox. Against a stand-in Cloud that keeps what this machine asks it.
 use super::*;
 use crate::local::{
-    GetPersonInboxRequest, InboxCardActionRun, InboxCardChange, ListInboxCardsRequest,
-    PersonInboxCardBody, SetInboxCardStateRequest,
+    DeviceCommand, DevicePin, DeviceRequest, DeviceResult, GetPersonInboxRequest,
+    InboxCardActionRun, InboxCardChange, ListInboxCardsRequest, LockCommand, PersonInboxCardBody,
+    SetInboxCardStateRequest, SignInsCommand, SignInsPermission, SignInsResult,
 };
 use std::io::{Read, Write};
 use std::sync::Mutex as StdMutex;
@@ -15,6 +16,8 @@ struct Cloud {
     open: Vec<(&'static str, &'static str)>,
     asked: Vec<String>,
     refuses: bool,
+    /// The phone may sign in other devices.
+    allowed: bool,
 }
 
 impl Cloud {
@@ -57,6 +60,47 @@ impl Cloud {
                     200,
                     serde_json::json!({ "notices": notices.collect::<Vec<_>>() }),
                 )
+            }
+            "GET /v1/phone-sign-ins" => {
+                let sign_ins = self.open.iter().map(|(_, id)| {
+                    serde_json::json!({
+                        "id": id, "device": "Firefox on Windows", "place": "Ghent, Belgium",
+                        "phoneName": "Sam's phone", "signedInAt": "2026-12-23T19:21:00.000Z",
+                        "expiresAt": "2027-01-22T19:21:00.000Z",
+                    })
+                });
+                let permission = if self.allowed { "on" } else { "waiting" };
+                (
+                    200,
+                    serde_json::json!({
+                        "permission": permission, "signIns": sign_ins.collect::<Vec<_>>(),
+                    }),
+                )
+            }
+            "GET /v1/phone-sign-ins/code?userCode=KTRW-4H7M" => (
+                200,
+                serde_json::json!({
+                    "userCode": "KTRW-4H7M", "device": "Firefox on Windows", "place": null,
+                    "requestedAt": "2026-12-23T19:20:00.000Z",
+                    "expiresAt": "2026-12-23T19:30:00.000Z", "signedInForDays": 30,
+                }),
+            ),
+            "GET /v1/phone-sign-ins/code?userCode=AAAA%20BBBB" => (
+                404,
+                serde_json::json!({ "error": {
+                    "code": "not_found",
+                    "message": "No device is waiting with this code. Nothing was approved.",
+                } }),
+            ),
+            "POST /v1/phone-sign-ins/code" => {
+                if body["decision"] == "approve" {
+                    self.open.push(("signed_in", "s1"));
+                }
+                (200, serde_json::json!({ "device": "Firefox on Windows" }))
+            }
+            "POST /v1/phone-sign-ins/permission" => {
+                self.allowed = body["allowed"] == true;
+                (200, serde_json::json!({ "permission": "on" }))
             }
             "POST /v1/phone-sign-ins/end" => leaves(&body["signInId"], &mut self.open),
             "POST /v1/phone-sign-ins/notices/clear" => leaves(&body["id"], &mut self.open),
@@ -336,4 +380,237 @@ async fn a_card_dismissed_here_leaves_the_other_machines_and_does_not_come_back(
     assert_eq!(machine.asked("POST /v1/phone-sign-ins/notices/clear"), 2);
     machine.checks_in().await;
     assert!(machine.cards().await.is_empty());
+}
+
+const PIN: &str = "2580";
+
+impl Machine {
+    /// This machine is a phone with a PIN; the Cloud has been asked nothing yet.
+    async fn phone(open: &[(&'static str, &'static str)]) -> Self {
+        let phone = Self::linked(open);
+        let new_pin = DevicePin::new(PIN);
+        let set = LockCommand::SetPin {
+            current_pin: None,
+            new_pin,
+        };
+        phone.at_the_screen(DeviceCommand::Lock(set)).await.unwrap();
+        phone
+    }
+
+    async fn at_the_screen(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
+        self.device(command, true, None).await
+    }
+
+    async fn device(
+        &self,
+        command: DeviceCommand,
+        at_the_screen: bool,
+        agent: Option<&str>,
+    ) -> Result<DeviceResult, DaemonError> {
+        let request = LocalDaemonRequest::Device(DeviceRequest { command });
+        let mut command = KernelCommand::from_local_request("phone", None, None, &request);
+        command.same_computer = at_the_screen;
+        command.caller.metaagent_id = agent.map(str::to_owned);
+        match self.router.dispatch(command, request).await? {
+            LocalDaemonResponse::Device { result } => Ok(result),
+            other => panic!("expected a device answer, got {other:?}"),
+        }
+    }
+
+    async fn sign_ins(&self, command: SignInsCommand) -> Result<SignInsResult, DaemonError> {
+        match self.at_the_screen(DeviceCommand::SignIns(command)).await? {
+            DeviceResult::SignIns { sign_ins } => Ok(sign_ins),
+            other => panic!("expected the sign-ins, got {other:?}"),
+        }
+    }
+}
+
+fn refusal_code<T: std::fmt::Debug>(answer: Result<T, DaemonError>) -> String {
+    match answer {
+        Err(DaemonError::MachineRequest { code, .. }) => code,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn approve(pin: &str) -> SignInsCommand {
+    SignInsCommand::Approve {
+        code: "KTRW-4H7M".into(),
+        pin: DevicePin::new(pin),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_person_at_the_phone_signs_a_device_in_with_the_pin() {
+    let phone = Machine::phone(&[]).await;
+    let code = "KTRW-4H7M".to_owned();
+    let SignInsResult::Waiting { waiting } = phone
+        .sign_ins(SignInsCommand::ShowCode { code })
+        .await
+        .unwrap()
+    else {
+        panic!("expected the waiting device")
+    };
+    assert_eq!(waiting.device, "Firefox on Windows");
+    assert_eq!((waiting.place, waiting.signed_in_for_days), (None, 30));
+
+    assert_eq!(
+        refusal_code(phone.sign_ins(approve("1111")).await),
+        "pin_incorrect"
+    );
+    const DECIDED: &str = "POST /v1/phone-sign-ins/code";
+    assert_eq!(phone.asked(DECIDED), 0, "a wrong PIN asks nobody anything");
+
+    let device = "Firefox on Windows".to_owned();
+    assert_eq!(
+        phone.sign_ins(approve(PIN)).await.unwrap(),
+        SignInsResult::Approved { device }
+    );
+    assert_eq!(phone.asked(DECIDED), 1);
+    let asked = phone.cloud.lock().unwrap().asked.join("\n");
+    assert!(!asked.contains(PIN), "the PIN stays on the phone: {asked}");
+
+    // Told on the phone at once, before its next check-in.
+    for _ in 0..50 {
+        if !phone.cards().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(phone.cards().await.len(), 1);
+    assert_eq!(phone.asked("POST /kernels/presence"), 0);
+
+    let id = "s1".to_owned();
+    phone
+        .sign_ins(SignInsCommand::SignOut { id })
+        .await
+        .unwrap();
+    let SignInsResult::State { devices, .. } =
+        phone.sign_ins(SignInsCommand::Status {}).await.unwrap()
+    else {
+        panic!("expected the state")
+    };
+    assert!(devices.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_but_the_person_at_the_unlocked_phone_may_ask() {
+    let phone = Machine::phone(&[("signed_in", "s1")]).await;
+    let every = || {
+        let code = || "KTRW-4H7M".to_owned();
+        [
+            SignInsCommand::Status {},
+            SignInsCommand::ShowCode { code: code() },
+            approve(PIN),
+            SignInsCommand::Refuse { code: code() },
+            SignInsCommand::Allow {
+                pin: DevicePin::new(PIN),
+            },
+            SignInsCommand::Disallow {},
+            SignInsCommand::SignOut { id: "s1".into() },
+        ]
+    };
+    for command in every() {
+        let command = DeviceCommand::SignIns(command);
+        for (at_the_screen, agent) in [(false, None), (true, Some("agent-1"))] {
+            let answer = phone.device(command.clone(), at_the_screen, agent).await;
+            assert!(answer.is_err(), "{command:?} from {agent:?}");
+        }
+    }
+    phone
+        .at_the_screen(DeviceCommand::Lock(LockCommand::Lock))
+        .await
+        .unwrap();
+    for command in every() {
+        assert!(
+            phone.sign_ins(command.clone()).await.is_err(),
+            "{command:?}"
+        );
+    }
+    assert_eq!(phone.asked(""), 0, "our Cloud was asked nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_permission_needs_the_pin_on_the_phone() {
+    let without_pin = Machine::linked(&[]);
+    let state = without_pin.sign_ins(SignInsCommand::Status {}).await;
+    assert_eq!(
+        state.unwrap(),
+        SignInsResult::State {
+            permission: SignInsPermission::Waiting,
+            pin_configured: false,
+            devices: Vec::new(),
+        }
+    );
+    let allow = |pin: &str| SignInsCommand::Allow {
+        pin: DevicePin::new(pin),
+    };
+    assert_eq!(
+        refusal_code(without_pin.sign_ins(allow(PIN)).await),
+        "pin_not_set"
+    );
+
+    let phone = Machine::phone(&[]).await;
+    assert_eq!(
+        refusal_code(phone.sign_ins(allow("1111")).await),
+        "pin_incorrect"
+    );
+    assert!(!phone.cloud.lock().unwrap().allowed);
+    phone.sign_ins(allow(PIN)).await.unwrap();
+    assert!(phone.cloud.lock().unwrap().allowed);
+    phone.sign_ins(SignInsCommand::Disallow {}).await.unwrap();
+    assert!(!phone.cloud.lock().unwrap().allowed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_phone_says_what_happened_when_it_did_not_work() {
+    let phone = Machine::phone(&[]).await;
+    let code = "AAAA BBBB".to_owned();
+    match phone.sign_ins(SignInsCommand::ShowCode { code }).await {
+        Err(DaemonError::MachineRequest { code, message }) => {
+            assert_eq!(code, "not_found");
+            assert_eq!(
+                message,
+                "No device is waiting with this code. Nothing was approved."
+            );
+        }
+        other => panic!("expected our Cloud's own sentence, got {other:?}"),
+    }
+
+    phone.cloud.lock().unwrap().refuses = true;
+    assert_eq!(
+        refusal_code(phone.sign_ins(SignInsCommand::Status {}).await),
+        "sign_ins_server_down"
+    );
+    assert_eq!(
+        refusal_code(phone.sign_ins(approve(PIN)).await),
+        "sign_ins_unsure",
+        "it was sent and nobody knows whether it worked"
+    );
+
+    let state = &phone.router.runtime_state;
+    let mut profile = state.config_snapshot().await.cloud_relay.clone().unwrap();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    profile.api_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let answer =
+        crate::runtime::cloud_api_client::decide_phone_code(profile, "KTRW-4H7M", true).await;
+    assert_eq!(refusal_code(answer), "sign_ins_offline");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_machine_with_its_own_screen_says_that_it_signs_in_devices() {
+    let machine = Machine::linked(&[]);
+    machine.checks_in().await;
+    machine
+        .router
+        .runtime_state
+        .device_services()
+        .set_own_screen_for_test();
+    machine.checks_in().await;
+    let asked = machine.cloud.lock().unwrap().asked.clone();
+    let said: Vec<_> = asked
+        .iter()
+        .map(|asked| asked.contains(r#""signs_in_devices":true"#))
+        .collect();
+    assert_eq!(said, [false, true]);
 }

@@ -47,14 +47,14 @@ impl Drop for OpenPairingCard<'_> {
     }
 }
 
-fn refusal(code: &str, message: impl Into<String>) -> DaemonError {
+pub(super) fn refusal(code: &str, message: impl Into<String>) -> DaemonError {
     DaemonError::MachineRequest {
         code: code.into(),
         message: message.into(),
     }
 }
 
-fn is_agent_caller(caller: &KernelCommand) -> bool {
+pub(super) fn is_agent_caller(caller: &KernelCommand) -> bool {
     matches!(
         caller.caller.connection_class,
         Some(KernelConnectionClass::KernelAgent | KernelConnectionClass::ExternalAgent)
@@ -175,6 +175,11 @@ impl KernelRuntimeState {
     ) -> Result<DeviceResult, DaemonError> {
         if let DeviceCommand::Location(location) = command {
             return self.location_request(services, caller, location).await;
+        }
+        if let DeviceCommand::SignIns(sign_ins) = command {
+            return self
+                .sign_ins_request(services, caller, from_device_screen, sign_ins)
+                .await;
         }
         if let DeviceCommand::Camera(camera) = command {
             return self

@@ -185,6 +185,17 @@ pub(crate) async fn set_inbox_card_state(
     Ok(answer)
 }
 
+fn told_or_logged(told: Result<(), DaemonError>) -> bool {
+    if let Err(error) = &told {
+        crate::logging::warn_with_fields(
+            "cloud.phone_sign_in_notices",
+            "could not read which devices were signed in with a phone; trying again at the next check-in",
+            serde_json::json!({ "error": error.to_string() }),
+        );
+    }
+    told.is_ok()
+}
+
 impl OwnedInbox {
     /// What those of these cards that are the caller's own and tell of a phone sign-in tell.
     fn phone_sign_ins(&self, card_ids: &[String]) -> Vec<(&'static str, String)> {
@@ -232,19 +243,29 @@ impl KernelRuntimeState {
         }
         let (runtime_state, profile) = (self.clone(), profile.clone());
         tokio::spawn(async move {
-            let read = match &mark {
-                Some(_) => read_phone_sign_in_notices(profile).await,
-                None => Ok(Vec::new()),
+            let told = match &mark {
+                Some(_) => runtime_state.tell_phone_sign_ins(profile).await,
+                None => runtime_state.reconcile_phone_sign_ins(&[]),
             };
-            match read.and_then(|notices| runtime_state.reconcile_phone_sign_ins(&notices)) {
-                Ok(()) => *last = Some(mark),
-                Err(error) => crate::logging::warn_with_fields(
-                    "cloud.phone_sign_in_notices",
-                    "could not read which devices were signed in with a phone; trying again at the next check-in",
-                    serde_json::json!({ "error": error.to_string() }),
-                ),
-            }
+            *last = told_or_logged(told).then_some(mark);
         });
+    }
+
+    /// The person changed something about them on this phone. The next check-in compares anew.
+    pub(crate) fn phone_sign_in_notices_changed(&self, profile: &PersistedCloudRelayProfile) {
+        let (runtime_state, profile) = (self.clone(), profile.clone());
+        tokio::spawn(async move {
+            let mut last = runtime_state.phone_sign_in_notices_read.lock().await;
+            *last = None;
+            told_or_logged(runtime_state.tell_phone_sign_ins(profile).await);
+        });
+    }
+
+    async fn tell_phone_sign_ins(
+        &self,
+        profile: PersistedCloudRelayProfile,
+    ) -> Result<(), DaemonError> {
+        self.reconcile_phone_sign_ins(&read_phone_sign_in_notices(profile).await?)
     }
 
     fn reconcile_phone_sign_ins(&self, notices: &[PhoneSignInNotice]) -> Result<(), DaemonError> {

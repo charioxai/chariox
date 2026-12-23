@@ -75,6 +75,8 @@ pub enum DeviceCommand {
     /// Camera listing, settings, viewfinder, photo/video capture, gallery and agent rules.
     Camera(CameraCommand),
     Location(LocationCommand),
+    /// The person's other devices that this phone signs in. Only from this device's own screen.
+    SignIns(SignInsCommand),
 }
 
 /// Capturing a photo or short video may wait for sensor warm-up, countdown timer, and encoding.
@@ -114,6 +116,7 @@ impl DeviceCommand {
                         | ContactsCommand::ExportVcard { .. },
                 )
                 | Self::Lock(LockCommand::Status)
+                | Self::SignIns(SignInsCommand::Status {} | SignInsCommand::ShowCode { .. })
                 | Self::Location(
                     LocationCommand::Status {}
                         | LocationCommand::Summary {}
@@ -128,10 +131,11 @@ impl DeviceCommand {
         )
     }
 
-    /// The area whose state the command reads or changes; listing the areas belongs to none.
+    /// The area whose state the command reads or changes; listing the areas and signing in other
+    /// devices belong to none.
     pub fn area(&self) -> Option<DeviceArea> {
         Some(match self {
-            Self::Areas => return None,
+            Self::Areas | Self::SignIns(_) => return None,
             Self::Wifi(_) => DeviceArea::Network,
             Self::Bluetooth(_) => DeviceArea::Bluetooth,
             Self::Mobile(_) => DeviceArea::Modem,
@@ -568,6 +572,86 @@ pub enum LockCommand {
     },
 }
 
+/// Signing in the person's other devices with this phone (row 1926). The connected service decides;
+/// the PIN is checked on this device and never leaves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SignInsCommand {
+    /// Whether this phone may sign in other devices, and the devices that are signed in.
+    Status {},
+    /// The device that waits with this code. Approves nothing.
+    ShowCode { code: String },
+    /// Signs in the device that waits with this code.
+    Approve { code: String, pin: DevicePin },
+    /// Turns the device that waits with this code away.
+    Refuse { code: String },
+    /// Confirms the permission that the person turned on in a browser.
+    Allow { pin: DevicePin },
+    /// Takes this phone's permission away.
+    Disallow {},
+    /// Signs one device out.
+    SignOut { id: String },
+}
+
+/// Whether this phone may sign in other devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInsPermission {
+    Off,
+    /// Turned on in a browser; the person has not confirmed it on this phone yet.
+    Waiting,
+    On,
+}
+
+/// One device that a phone of the person signed in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedInDevice {
+    pub id: String,
+    /// What the device says it is, for example "Firefox on Windows".
+    pub device: String,
+    /// The town of its internet address; absent when it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    pub phone_name: String,
+    pub signed_in_at: String,
+    pub expires_at: String,
+}
+
+/// The device that waits with a code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingDevice {
+    pub code: String,
+    pub device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    pub requested_at: String,
+    pub expires_at: String,
+    pub signed_in_for_days: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SignInsResult {
+    /// The state after the command.
+    State {
+        permission: SignInsPermission,
+        /// Without a PIN this phone can approve nothing.
+        pin_configured: bool,
+        devices: Vec<SignedInDevice>,
+    },
+    Waiting {
+        waiting: WaitingDevice,
+    },
+    Approved {
+        device: String,
+    },
+    Refused {
+        device: String,
+    },
+    /// The permission was changed, or the device was signed out.
+    Done {},
+}
+
 /// A device screen-lock PIN the person typed. Redacted in `Debug`, request logs and replays;
 /// zeroed on drop.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -665,6 +749,9 @@ pub enum DeviceResult {
     },
     Location {
         location: Box<LocationResult>,
+    },
+    SignIns {
+        sign_ins: SignInsResult,
     },
     /// The camera state, capture result, preview frame or gallery output.
     Camera {

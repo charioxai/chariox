@@ -247,6 +247,17 @@ impl LockController {
         };
     }
 
+    /// Whether the person uses Chariox on this machine's own screen, as on a phone.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn has_own_screen(&self) -> bool {
+        self.lock_runtime().screen_use != ScreenUse::NoKiosk
+    }
+
+    #[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn set_own_screen_for_test(&self) {
+        self.set_screen_use(ScreenUse::Idle { uses: 1 });
+    }
+
     /// An open phone call keeps the device from locking itself, however long it takes.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn set_call_active(&self, active: bool) {
@@ -475,6 +486,32 @@ impl LockController {
                 Ok(self.snapshot())
             }
         }
+    }
+
+    /// Checks the PIN of the person at this device for something other than the lock itself. Wrong
+    /// tries count together with those of the lock screen.
+    pub(crate) async fn confirm_pin(&self, pin: DevicePin) -> Result<(), DaemonError> {
+        let (salt_b64, hash_b64) = {
+            let guard = self.lock_runtime();
+            check_backoff(&guard, crate::session::unix_epoch_ms())?;
+            let (Some(salt), Some(hash)) = (
+                guard.persisted.pin_salt_b64.clone(),
+                guard.persisted.pin_hash_b64.clone(),
+            ) else {
+                return Err(DaemonError::MachineRequest {
+                    code: "pin_not_set".into(),
+                    message: "Set a PIN for the lock screen first.".into(),
+                });
+            };
+            (salt, hash)
+        };
+        if !verify_pin_async(pin, salt_b64, hash_b64).await? {
+            return Err(self.record_wrong_pin());
+        }
+        let mut guard = self.lock_runtime();
+        guard.failed_attempts = 0;
+        guard.locked_until_ms = None;
+        Ok(())
     }
 
     fn record_wrong_pin(&self) -> DaemonError {

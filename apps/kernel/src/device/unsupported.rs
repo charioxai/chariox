@@ -70,6 +70,21 @@ impl DeviceServices {
         }
     }
 
+    pub(crate) fn has_own_screen(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn is_pin_configured(&self) -> bool {
+        self.lock.is_pin_configured()
+    }
+
+    pub(crate) async fn confirm_pin(
+        &self,
+        pin: crate::local::DevicePin,
+    ) -> Result<(), DaemonError> {
+        self.lock.confirm_pin(pin).await
+    }
+
     pub(crate) async fn mobile_data_cut(&self) -> bool {
         false
     }
@@ -255,6 +270,7 @@ impl DeviceServices {
             | DeviceCommand::Power(_)
             | DeviceCommand::Contacts(_)
             | DeviceCommand::Location(_)
+            | DeviceCommand::SignIns(_)
             | DeviceCommand::Camera(_) => Err(DaemonError::MachineRequest {
                 code: "device_unsupported".to_owned(),
                 message: NEEDS_LINUX.to_owned(),

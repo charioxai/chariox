@@ -255,6 +255,7 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
                     | crate::local::DeviceCommand::Camera(
                         crate::local::CameraCommand::SetPolicy { .. }
                     )
+                    | crate::local::DeviceCommand::SignIns(_)
             })
             | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
             | LocalDaemonRequest::GetCredential(_)

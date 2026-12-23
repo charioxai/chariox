@@ -555,6 +555,11 @@ fn parse_settings(rest: &[String]) -> Result<Value, DaemonError> {
             "Screen-lock PIN unlock, set_pin, and clear_pin are human-only.",
         ));
     }
+    if matches!(cmd, DeviceCommand::SignIns(_)) {
+        return Err(invalid(
+            "Signing in other devices is human-only, on the phone's own screen.",
+        ));
+    }
     wrap_kernel_request(
         LocalDaemonRequest::Device(DeviceRequest { command: cmd }),
         kernel,

@@ -546,6 +546,7 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                         | crate::local::DeviceCommand::Camera(
                             crate::local::CameraCommand::SetPolicy { .. }
                         )
+                        | crate::local::DeviceCommand::SignIns(_)
                 })
                 | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
                 // Single-entry credential fetches can carry literal injection headers; listing

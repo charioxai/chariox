@@ -291,6 +291,24 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
             }
         }),
         LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::SignIns(sign_ins),
+        }) => {
+            use crate::local::SignInsCommand as S;
+            // A code that still waits, and the PIN, stay out of every record.
+            let action = match sign_ins {
+                S::Status {} => "status",
+                S::ShowCode { .. } => "show_code",
+                S::Approve { .. } => "approve",
+                S::Refuse { .. } => "refuse",
+                S::Allow { .. } => "allow",
+                S::Disallow {} => "disallow",
+                S::SignOut { .. } => "sign_out",
+            };
+            serde_json::json!({
+                "Device": { "command": { "op": "sign_ins", "action": action } }
+            })
+        }
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
             command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Unlock { .. }),
         }) => serde_json::json!({
             "Device": {

@@ -360,8 +360,9 @@ pub use api::{
     DeviceResult, DisplayCommand, DisplayState, LocationCommand, LocationPoint, LocationResult,
     LocationSource, LocationTrack, MobileAccessTechnology, MobileCommand, MobileRegistration,
     MobileState, NotChargingReason, NotificationsCommand, NotificationsState, PowerCommand,
-    PowerState, RingerState, SimPin, SimPuk, SimState, SoundCommand, SoundDevice, SoundState,
-    SoundTarget, WifiCommand, WifiNetwork, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT,
+    PowerState, RingerState, SignInsCommand, SignInsPermission, SignInsResult, SignedInDevice,
+    SimPin, SimPuk, SimState, SoundCommand, SoundDevice, SoundState, SoundTarget, WaitingDevice,
+    WifiCommand, WifiNetwork, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT,
     BLUETOOTH_PAIR_ANSWER_WAIT, CAMERA_CAPTURE_WAIT, CONTACTS_LIST_LIMIT, CONTACTS_LIST_LIMIT_MAX,
     WIFI_JOIN_WAIT, WIFI_PASSWORD_WAIT,
 };

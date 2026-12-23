@@ -1208,6 +1208,8 @@ fn should_persist_completed_result(fingerprint: &CommandFingerprint) -> bool {
             // contacts and messages keep their own durable stores, and location stays in memory only.
             | "device.contacts"
             | "device.location"
+            // The devices signed in with this phone are the person's own.
+            | "device.sign_ins"
             | "messages"
             | "credential_enrollment.interaction.request"
             | "interaction.respond"

@@ -67,6 +67,10 @@ impl CommandRouter {
             body["metadata"]["direct_signal_url"] = route.url.as_str().into();
             body["metadata"]["direct_signal_network"] = route.network.as_str().into();
         }
+        if self.runtime_state.device_services().has_own_screen() {
+            // Settings in a browser then offers that this phone may sign in other devices.
+            body["metadata"]["signs_in_devices"] = true.into();
+        }
         if !online {
             let relay = self.relay_state.read().await;
             let url = config.relay_url.as_deref();

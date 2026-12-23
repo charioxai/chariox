@@ -754,6 +754,28 @@ impl DeviceServices {
         self.lock.set_shell_observation(Some(locked), None);
     }
 
+    /// Whether the person uses Chariox on this machine's own screen, as on a phone.
+    pub(crate) fn has_own_screen(&self) -> bool {
+        self.lock.has_own_screen()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_own_screen_for_test(&self) {
+        self.lock.set_own_screen_for_test();
+    }
+
+    pub(crate) fn is_pin_configured(&self) -> bool {
+        self.lock.is_pin_configured()
+    }
+
+    /// Checks the PIN of the person at this device for something other than the lock itself.
+    pub(crate) async fn confirm_pin(
+        &self,
+        pin: crate::local::DevicePin,
+    ) -> Result<(), DaemonError> {
+        self.lock.confirm_pin(pin).await
+    }
+
     pub(crate) fn record_device_screen_thumbprint(&self, thumbprint: &str) {
         self.lock.record_screen_thumbprint(thumbprint);
     }
@@ -1011,6 +1033,7 @@ impl DeviceServices {
                 Ok(DeviceResult::Lock { lock })
             }
             DeviceCommand::Location(command) => self.location_for(command, None).await,
+            DeviceCommand::SignIns(_) => Err(sign_ins_elsewhere()),
             DeviceCommand::Camera(command) => {
                 let camera = self.handle_camera_for_actor(command, "ui").await?;
                 Ok(DeviceResult::Camera {
@@ -1286,6 +1309,14 @@ fn timed_out(error: &zbus::Error) -> bool {
 }
 
 /// The D-Bus error name of a service's refusal.
+/// The person's sign-ins belong to the runtime, which has the account and knows who asks.
+fn sign_ins_elsewhere() -> DaemonError {
+    DaemonError::MachineRequest {
+        code: "sign_ins_refused".into(),
+        message: "Other devices are signed in on this phone's own screen only.".into(),
+    }
+}
+
 fn refusal_name(error: &zbus::Error) -> Option<String> {
     match error {
         zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
