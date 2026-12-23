@@ -212,7 +212,7 @@ impl KernelRuntimeState {
 
     /// The worker took `prompt` but its binding changed before the acknowledgement: the prompt
     /// stays pending, neither replayed nor cancelled, and its delivery is shown uncertain.
-    pub(super) fn report_uncertain_remote_dispatch(
+    fn report_uncertain_remote_dispatch(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
         prompt: &crate::session::PromptQueueItem,

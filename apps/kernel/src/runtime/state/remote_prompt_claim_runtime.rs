@@ -1388,6 +1388,13 @@ impl KernelRuntimeState {
                     session_id: dispatch.session_id.clone(),
                 }),
             };
+            if matches!(
+                self.owned.session_store.get_session(&dispatch.session_id),
+                Err(DaemonError::SessionNotFound { .. })
+            ) {
+                // Row 923: a deleted Room has no prompt left to settle.
+                return;
+            }
             match receipt {
                 Ok(provider_run_id) => {
                     match self

@@ -1258,208 +1258,53 @@ impl KernelRuntimeState {
             self.retry_remote_prompt_settlement(session_id, completion.completed.id());
         }
         if let Some(started_next) = completion.started_next.as_ref() {
-            let agent = self.owned.agent_store.get_agent(target_agent_id)?;
-            let remote_prompt = started_next.prompt().to_string();
-            let attachments = self
-                .with_app_side_effect(|app| {
-                    app.serialize_remote_prompt_attachments(started_next.attachments())
-                })
-                .await?;
-            let workflow_context = if crate::scheduler::runtime::is_workflow_prompt_attachment(
-                started_next.source_attachment_id(),
-            ) {
-                Some(
-                    self.with_app_side_effect(|app| {
-                        crate::app::RemoteWorkflowTurnContextResolver::new(app)
-                            .remote_workflow_turn_context_for_prompt(
-                                session_id,
-                                target_agent_id,
-                                started_next,
-                            )
-                    })
-                    .await?,
-                )
-            } else {
-                None
-            };
-            let session = owned.session_store.get_session(session_id)?;
-            let mut dispatch = crate::app::KernelRemotePromptDispatch {
-                session_id: session_id.to_string(),
-                agent_id: target_agent_id.to_string(),
-                prompt_id: started_next.id().to_string(),
-                worker_kernel_id: remote_execution.worker_kernel_id.clone(),
-                leased_agent_id: remote_execution.leased_agent_id.clone(),
-                relay_url: remote_execution.relay_url.clone(),
-                relay_token: remote_execution.relay_token.clone(),
-                source_attachment_id: started_next.source_attachment_id().to_string(),
-                prompt: remote_prompt.clone(),
-                hidden_system_context: started_next.hidden_system_context().to_string(),
-                attachments: started_next.attachments().to_vec(),
-                workspace_live_sync_mode: Some(
-                    crate::provider::provider_workspace_live_sync_mode_for_session(
-                        agent.provider(),
-                        &owned.config_projection.snapshot(),
-                        Some(&session),
-                    ),
-                ),
-                prompt_origin: started_next.prompt_origin(),
-                external_provider: started_next.external_provider().map(str::to_string),
-                external_provider_session_id: started_next
-                    .external_provider_session_id()
-                    .map(str::to_string),
-                external_provider_turn_id: started_next
-                    .external_provider_turn_id()
-                    .map(str::to_string),
-                workflow_context,
-            };
-            let Some(provider_run_id) = super::remote_prompt_worker_submission_runtime::submit_remote_prompt_to_worker_with_binding_refresh(
-                self,
-                &mut dispatch,
-                remote_prompt,
-                attachments,
-            )
-            .await?
-            else {
-                // The send boundary withdrew it and ended it; the queue already moved on.
-                return Ok(completion);
-            };
-            // The worker accepted the successor: its acknowledgement retries on the same run
-            // until it is written, without another submission.
-            if let Err(error) = self.acknowledge_inline_successor(&dispatch, &provider_run_id) {
+            if let Err(error) = self
+                .start_successor_of_ended_remote_prompt(session_id, target_agent_id, started_next)
+                .await
+            {
                 crate::logging::warn_with_fields(
                     "daemon.remote_prompt_dispatch",
-                    "worker accepted the next prompt but its acknowledgement could not be written yet; retrying",
+                    "the next prompt after an ended leased turn could not start",
                     serde_json::json!({
-                        "session_id": dispatch.session_id,
-                        "agent_id": dispatch.agent_id,
-                        "prompt_id": dispatch.prompt_id,
+                        "session_id": session_id,
+                        "agent_id": target_agent_id,
+                        "prompt_id": started_next.id(),
                         "error": error.to_string(),
                     }),
                 );
-                self.retry_inline_successor_acknowledgement(dispatch, provider_run_id);
             }
         }
         finished?;
         Ok(completion)
     }
 
-    /// Acknowledged like any dispatch: the successor's delivery, its worker run and the agent
-    /// state it leaves (out of a failed predecessor's Error) commit in one write under the
-    /// ending's ownership locks.
-    fn acknowledge_inline_successor(
+    /// The successor an ending activated starts like any promoted queued prompt: its ordinary
+    /// dispatch owns the acknowledgement, a refusal or an uncertain submission, and follows
+    /// the turn it started.
+    async fn start_successor_of_ended_remote_prompt(
         &self,
-        dispatch: &crate::app::KernelRemotePromptDispatch,
-        provider_run_id: &str,
+        session_id: &str,
+        agent_id: &str,
+        started_next: &crate::session::PromptQueueItem,
     ) -> Result<(), DaemonError> {
-        use super::remote_prompt_owned_state::RemotePromptDispatchSettlement;
-        let owned = &self.owned;
-        match owned.settle_remote_dispatch_if_current(dispatch, Ok(provider_run_id))? {
-            RemotePromptDispatchSettlement::Settled(delivered) => {
-                owned.settle_prompt_delivery(
-                    &owned.session_store.get_session(&dispatch.session_id)?,
-                    &dispatch.agent_id,
-                    &delivered,
-                );
-                owned.provider_process_projection.invalidate();
-                let _ = owned.session_snapshot(&dispatch.session_id)?;
-                let projected_provider_run_id = crate::provider::projected_leased_provider_run_id(
-                    &dispatch.leased_agent_id,
-                    provider_run_id,
-                );
-                owned.echo_promoted_queued_prompt_to_attachments(
-                    &dispatch.session_id,
-                    &projected_provider_run_id,
-                    &dispatch.prompt_id,
-                    &dispatch.source_attachment_id,
-                    &dispatch.prompt,
-                    &dispatch.attachments,
-                );
-            }
-            RemotePromptDispatchSettlement::BindingChanged(prompt) => {
-                self.report_uncertain_remote_dispatch(dispatch, &prompt);
-            }
-            // The successor already ended or was cancelled; that path carries it.
-            RemotePromptDispatchSettlement::Superseded
-            | RemotePromptDispatchSettlement::Stopping
-            | RemotePromptDispatchSettlement::Rejected(_) => {}
-        }
-        Ok(())
-    }
-
-    fn retry_inline_successor_acknowledgement(
-        &self,
-        dispatch: crate::app::KernelRemotePromptDispatch,
-        provider_run_id: String,
-    ) {
-        let state = self.clone();
-        tokio::spawn(async move {
-            let mut attempt = 0_u32;
-            loop {
-                attempt = attempt.saturating_add(1);
-                tokio::time::sleep(
-                    super::remote_prompt_claim_runtime::remote_prompt_recovery_delay(attempt),
-                )
-                .await;
-                match state.acknowledge_inline_successor(&dispatch, &provider_run_id) {
-                    Ok(()) => return,
-                    Err(error) if is_terminal_inline_successor_ack_error(&error) => return,
-                    Err(error) if attempt.is_multiple_of(12) => {
-                        crate::logging::warn_with_fields(
-                            "daemon.remote_prompt_dispatch",
-                            "an accepted prompt's acknowledgement could not be written yet; retrying",
-                            serde_json::json!({
-                                "session_id": dispatch.session_id,
-                                "prompt_id": dispatch.prompt_id,
-                                "attempt": attempt,
-                                "error": error.to_string(),
-                            }),
-                        );
-                    }
-                    Err(_) => {}
-                }
-            }
-        });
-    }
-}
-
-/// Row 923: stop retrying an inline successor acknowledgement once its Room or Agent is gone.
-fn is_terminal_inline_successor_ack_error(error: &DaemonError) -> bool {
-    matches!(
-        error,
-        DaemonError::SessionNotFound { .. }
-            | DaemonError::AgentNotFound { .. }
-            | DaemonError::AgentNotInSession { .. }
-    )
-}
-
-#[cfg(test)]
-mod row_923_tests {
-    use super::*;
-
-    #[test]
-    fn row_923_terminal_inline_successor_ack_errors_stop_retry() {
-        assert!(is_terminal_inline_successor_ack_error(
-            &DaemonError::SessionNotFound {
-                session_id: "gone-room".into(),
-            }
-        ));
-        assert!(is_terminal_inline_successor_ack_error(
-            &DaemonError::AgentNotFound {
-                agent_id: "gone-agent".into(),
-            }
-        ));
-        assert!(is_terminal_inline_successor_ack_error(
-            &DaemonError::AgentNotInSession {
-                session_id: "room".into(),
-                agent_id: "gone-agent".into(),
-            }
-        ));
-        assert!(!is_terminal_inline_successor_ack_error(
-            &DaemonError::LocalTransport {
-                operation: "sqlite",
-                message: "database is locked".into(),
-            }
-        ));
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
+        let Some(dispatch) = self
+            .remote_prompt_recovery_dispatch(&agent)?
+            .filter(|dispatch| dispatch.prompt_id == started_next.id())
+        else {
+            // It already ended or was cancelled; that path moved the queue on.
+            return Ok(());
+        };
+        self.start_promoted_remote_prompt(crate::app::KernelPromptSubmission {
+            outcome: crate::session::PromptSubmissionOutcome::Started {
+                prompt: started_next.clone(),
+            },
+            session: self.owned.session_snapshot(session_id)?,
+            dispatch: None,
+            remote_dispatch: Some(dispatch),
+        })
+        .await
+        .map(drop)
     }
 }
 

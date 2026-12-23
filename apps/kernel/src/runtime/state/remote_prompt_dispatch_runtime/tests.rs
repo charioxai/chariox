@@ -23,8 +23,8 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
 
 mod harvest_route;
-mod inline_acknowledgement;
 mod rejection_settlement_tests;
+mod successor_acknowledgement;
 
 #[derive(Clone)]
 struct ClaimTestRelayLifecycleProbe {
