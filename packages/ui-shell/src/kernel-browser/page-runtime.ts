@@ -345,11 +345,19 @@ export function startBrowserPage(options: {
     const scheduleWarm = () => {
       if (warmed || !snapshotComplete || !watched.value || options.videoFallback === false || (options.client.localDaemonProtocolVersion ?? 0) < 720) return
       warmed = true
-      warmTimer = setTimeout(() => {
+      // Row 1448: a preparation that failed, or found the page or its display busy, comes again. Without it the next
+      // switch to video starts a stream from nothing, about a second instead of a tenth.
+      let attempts = 0
+      const prepare = () => {
         warmTimer = undefined
-        if (active && current && watched.value && !transition?.active && displayReady?.value !== false) ensureTransition().warm()
-        else if (!watched.value) warmed = false
-      }, 200)
+        if (!active || !current) return
+        if (!watched.value) { warmed = false; return }
+        const free = !transition?.active && displayReady?.value !== false
+        if (free && !ensureTransition().warm()) return
+        if (free) attempts++
+        if (attempts < 5) warmTimer = setTimeout(prepare, free ? 1000 * 2 ** (attempts - 1) : 500)
+      }
+      warmTimer = setTimeout(prepare, 200)
     }
     const unwatchWarm = watched.subscribe(value => {
       if (!active || !current) return
