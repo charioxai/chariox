@@ -95,3 +95,27 @@ test("a tap on a card opens that card, and a sideways or short swipe does nothin
   assert.equal(await lock.stage(), "pin")
   assert.equal(await lock.page.getByText("Enter your PIN to open").count(), 1)
 })
+
+test("the lock screen leaves the phone's status bar readable", async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return }
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await (await browser.newContext({ viewport: { width: 412, height: 800 }, isMobile: true, hasTouch: true })).newPage()
+  const styles = await build({ stdin: { contents: `
+export { lockScreenStyles } from "@chariox/ui-shell/terminal-os/lock-screen-styles"
+export { phoneShellStyles } from "@chariox/ui-shell/terminal-os/phone-shell-styles"`, resolveDir: join(import.meta.dirname, "../../packages/ui-shell") }, bundle: true, write: false, format: "iife", globalName: "styles", platform: "browser", target: "es2022" })
+  await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width">
+    <style>:root { --px: 1px; --density-gap: 8px; --z-toast: 10; --phone-status-height: 32px; --ink: #111; --paper: #fff; --panel: #fff; --chrome: #fff } body { margin: 0 }</style>
+    <div class="terminal-os" data-look="opal-light" data-phone-status-bar="true"><div class="phone-status-bar" data-locked="true" style="height: 32px"><span>Restart phone</span></div><div class="device-lock-screen" hidden></div></div>`)
+  await page.addScriptTag({ content: styles.outputFiles[0].text })
+  await page.evaluate(() => { for (const css of Object.values(globalThis.styles)) document.head.append(Object.assign(document.createElement("style"), { textContent: css })) })
+  const bar = () => page.screenshot({ clip: { x: 0, y: 0, width: 412, height: 32 } })
+  const lock = page.locator(".device-lock-screen")
+  await lock.evaluate(element => { element.style.display = "none" })
+  const alone = await bar()
+  for (const stage of ["cover", "pin", "emergency"]) {
+    await lock.evaluate((element, stage) => { element.hidden = false; element.style.display = ""; element.dataset.lockStage = stage }, stage)
+    assert.ok(alone.equals(await bar()), `nothing of the ${stage} page lies over the status bar`)
+    assert.equal(await lock.evaluate(element => element.getBoundingClientRect().bottom), 800, `the ${stage} page ends with the screen`)
+  }
+})

@@ -33,7 +33,8 @@ function useModemAvailability(kernel: KernelId | null) {
   const voiceAvailable = voice.state === "data" ? voice.data.voice_capable : undefined
   const availability = areas.state === "data" ? areas.data.find(row => row.area === "modem")?.availability : undefined
   const modem = availability?.state
-  const stopped = availability?.state === "absent" && availability.reason === MODEM_STOPPED ? MODEM_STOPPED : null
+  // Remembered from before a restart, it says nothing: the restart may have helped.
+  const stopped = areas.state === "data" && areas.fresh && availability?.state === "absent" && availability.reason === MODEM_STOPPED ? MODEM_STOPPED : null
   useEffect(() => {
     if (!kernel || !store) return
     const saved = store.view(deviceMobileResource, kernel, undefined)

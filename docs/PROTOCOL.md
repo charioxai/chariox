@@ -6116,7 +6116,12 @@ ModemManager and UPower by the D-Bus signals of the properties the panel shows (
 strength or a modem signal quality counts once it moved 5 points); sound by one
 `pw-dump --monitor` process; the screen by inotify on the backlight's files, which the Linux
 backlight class notifies on every change; the address book by an EDS book view
-(`ObjectsAdded`, `ObjectsModified`, `ObjectsRemoved`). A change made through the `Device`
+(`ObjectsAdded`, `ObjectsModified`, `ObjectsRemoved`). On the phone image `device_areas` also
+follows the modem guard's file `/sys/kernel/chariox_modem_guard/state` by inotify. While it reads
+`dead` (the modem's program crashed twice, and the guard leaves the modem off), `modem` is
+`absent` with the reason `Calls and Wi-Fi stopped. Restart your phone.`, even though ModemManager
+still runs. With any other word, or without the file, `modem` again follows ModemManager; the guard
+leaves `dead` only when the phone restarts. A change made through the `Device`
 request is told to the same follower, so the snapshot follows the reply. Off Linux `device_areas`
 answers every area absent and each `device_area` but `contacts` is refused with
 `device_unsupported`.

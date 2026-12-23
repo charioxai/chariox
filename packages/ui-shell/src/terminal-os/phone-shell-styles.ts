@@ -44,6 +44,11 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os[data-phone-status-bar="true"] dialog:modal::backdrop { top: var(--phone-status-height); }
   .terminal-os[data-phone-status-bar="true"] .center-view:popover-open { margin-top: var(--phone-status-height); }
   .terminal-os[data-phone-status-bar="true"] > :is(.phone-model-sheet-scrim, .device-lock-screen) { top: var(--phone-status-height); }
+  .terminal-os[data-phone-status-bar="true"] > .device-lock-screen::before { top: var(--phone-status-height); }
+  .terminal-os[data-phone-status-bar="true"] > .device-lock-screen { height: auto; }
+  /* A stopped modem is said on the locked phone too, between the bar and the lock screen. */
+  .terminal-os[data-phone-status-bar="true"] > [data-modem-stopped] ~ .device-lock-screen,
+  .terminal-os[data-phone-status-bar="true"] > [data-modem-stopped] ~ .device-lock-screen::before { top: calc(var(--phone-status-height) + var(--touch-target)); }
   .terminal-os .shell.variant-a { --phone-dock-height: 4rem; --dock-column: 0px; --dock-room: 0px; --top-h: calc(var(--touch-target) + env(safe-area-inset-top)); --system-row-h: var(--top-h); }
   .terminal-os .shell.variant-a, .terminal-os .shell.variant-a[data-has-toast="true"] {
     grid-template: "system" 0px "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
