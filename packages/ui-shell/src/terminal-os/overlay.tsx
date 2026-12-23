@@ -19,6 +19,13 @@ function outsideOpenerOf(active: HTMLElement | null): HTMLElement | null {
   return parentOverlay && overlayOutsideOpeners.has(parentOverlay) ? (overlayOutsideOpeners.get(parentOverlay) ?? null) : null
 }
 
+/** The page behind the top sheet takes no input. A browser that does not know `inert` has it only as a property. */
+function takesNoInput(node: Element): boolean {
+  if (node.closest("[inert]")) return true
+  for (let at = node as HTMLElement | null; at; at = at.parentElement) if (at.inert) return true
+  return false
+}
+
 export const Overlay = memo(function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, deferFocus = false, prewarm = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; readonly deferFocus?: boolean | "after-transition"; readonly prewarm?: boolean; readonly Sheet?: ComponentType<ComponentProps<typeof PhoneSheet>>; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
   const active = open && !prewarm
   const panel = useRef<HTMLDivElement | null>(null)
@@ -32,13 +39,14 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
   close.current = onClose
   // A provider can replace a focused startup control. Dismissal still belongs to its modal.
   const key = (event: KeyboardEvent | ReactKeyboardEvent) => {
-    if (event.defaultPrevented || !active || !panel.current || panel.current.closest("[inert]")) return
+    if (event.defaultPrevented || !active || !panel.current || takesNoInput(panel.current)) return
     if (scoped) {
       if (!panel.current.contains(document.activeElement)) return
     } else {
       const focusedSheet = document.activeElement?.closest("[data-phone-sheet]")
       // A revisited inspector can precede its opener in DOM order while it is the active sheet.
-      const top = focusedSheet ?? [...document.querySelectorAll(".shell-overlay > [aria-modal='true']")].filter(node => !node.closest("[inert]")).at(-1)
+      // A sheet that has just opened takes the focus a frame later: until then the focus is still in the one below, which takes no input.
+      const top = focusedSheet && !takesNoInput(focusedSheet) ? focusedSheet : [...document.querySelectorAll(".shell-overlay > [aria-modal='true']")].filter(node => !takesNoInput(node)).at(-1)
       if (top !== panel.current) return
     }
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close.current(); return }
