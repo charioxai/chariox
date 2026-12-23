@@ -261,7 +261,9 @@ impl KernelRuntimeState {
             let mut payload = serde_json::json!({
                 "child_agent_id": child.id(),
                 "child_alias": child.alias(),
-                "task_id": task.task_id,
+                // Not `task_id`: that key names a task of the recipient, and a notice about work
+                // its recipient does not have open expires instead of waking it.
+                "child_task_id": task.task_id,
                 "reason": crate::terminal::public_task_failure_reason(&task.reason),
                 "unblock": unblock.steps,
                 "needs_answer": false,

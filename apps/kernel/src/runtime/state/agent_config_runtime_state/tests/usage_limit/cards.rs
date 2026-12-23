@@ -354,7 +354,8 @@ async fn row777_a_parent_hears_at_once_that_a_worker_with_open_work_reached_the_
         let events = told();
         assert_eq!(events.len(), 1, "told when the turn ends: {events:?}");
         assert_eq!(events[0].kind, "child_blocked");
-        assert_eq!(events[0].payload["task_id"], task_id.as_str());
+        assert_eq!(events[0].payload["child_task_id"], task_id.as_str());
+        assert_ne!(events[0].state, "expired", "the parent hears of it");
         let unblock = events[0].payload["unblock"].as_str().unwrap();
         assert!(unblock.starts_with(says), "{unblock}");
         for command in ["resume_command", "cancel_command"] {

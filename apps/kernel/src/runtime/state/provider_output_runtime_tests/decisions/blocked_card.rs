@@ -200,7 +200,8 @@ async fn a_blocked_helper_tells_its_parent_what_it_owes_and_raises_no_card() {
     let events = t.blocked_events(&t.p);
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].payload["needs_answer"], false);
-    assert_eq!(events[0].payload["task_id"], task.task_id);
+    assert_eq!(events[0].payload["child_task_id"], task.task_id);
+    assert_ne!(events[0].state, "expired", "the parent hears of it");
     let unblock = events[0].payload["unblock"].as_str().unwrap();
     for named in ["wake-blk", "wait for review", "chariox.events.cancel_wake"] {
         assert!(unblock.contains(named), "{named} in {unblock}");

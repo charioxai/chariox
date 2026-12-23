@@ -1469,7 +1469,7 @@ A blocked task is status, not a card (Local 1015, the Landing 14 union). The pro
 while the task is `blocked`, for a task the owner settles by command): what unblocks it, `agent resume <agent>` and
 `agent resume cancel <agent>`. The agent's row shows blocked, the reason and these words. A helper's parent is told
 once, with an urgent `child_blocked` inbox event
-`{child_agent_id, child_alias, task_id, reason, unblock, resume_command, cancel_command, needs_answer: false}`;
+`{child_agent_id, child_alias, child_work_id, reason, unblock, resume_command, cancel_command, needs_answer: false}`;
 a root agent has no one to tell. A task that the usage limit leaves blocked is told the same way when its turn ends, and
 `unblock` says when it goes on by itself; under Ask me it says that the person decides, and both commands are absent. A resume the provider refuses again is not told again. The person (`chariox agent resume [cancel] <agent>`, `UpdateAgentConfig.usage_limit`)
 and the agents above the blocked agent resume (`agent resume <agent>`) or cancel (`agent resume cancel <agent>`)
