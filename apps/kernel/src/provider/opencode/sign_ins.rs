@@ -91,6 +91,8 @@ fn with_account<T>(
 impl Account<'_> {
     /// `--standalone`: OpenCode otherwise starts a background service of its own and leaves it behind.
     fn run(&self, arguments: &[&str]) -> Result<Vec<u8>, DaemonError> {
+        // Isolated, OpenCode may write only to folders that are there.
+        std::fs::create_dir_all(self.data_home).map_err(|error| failed(error.to_string()))?;
         let mut environment = self.environment.clone();
         environment.insert("OPENCODE_DISABLE_MODELS_FETCH".into(), "1".into());
         let mut command = crate::provider::managed_isolated_utility_command(
@@ -263,7 +265,13 @@ pub(crate) fn hand_over_opencode_sign_ins(
 pub(crate) fn refresh_opencode_sign_ins(
     environment: &BTreeMap<String, String>,
 ) -> Result<(), DaemonError> {
-    with_account(environment, |account| account.refresh())
+    with_account(environment, |account| {
+        // An account without its folder has no sign-in to ask for, and a check creates none.
+        if !account.data_home.is_dir() {
+            return Ok(());
+        }
+        account.refresh()
+    })
 }
 
 /// The same before the file leaves this machine. A file OpenCode never had cannot be out of date.

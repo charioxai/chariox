@@ -192,7 +192,7 @@ mod tests {
         let outside = fixture.root.join("outside");
         fs::create_dir(&root).unwrap();
         fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("auth.json"), b"outside-marker").unwrap();
+        fs::write(outside.join("credentials.json"), b"outside-marker").unwrap();
         let file = ReplicaFile::open(&root, Path::new("data/opencode/credentials.json")).unwrap();
         file.replace(Some(b"old-auth")).unwrap();
         let previous = file.read(64).unwrap().unwrap();
@@ -201,11 +201,17 @@ mod tests {
         symlink(&outside, root.join("data/opencode")).unwrap();
 
         file.replace(Some(b"new-auth")).unwrap();
-        assert_eq!(fs::read(original.join("auth.json")).unwrap(), b"new-auth");
-        file.replace(Some(&previous)).unwrap();
-        assert_eq!(fs::read(original.join("auth.json")).unwrap(), b"old-auth");
         assert_eq!(
-            fs::metadata(original.join("auth.json"))
+            fs::read(original.join("credentials.json")).unwrap(),
+            b"new-auth"
+        );
+        file.replace(Some(&previous)).unwrap();
+        assert_eq!(
+            fs::read(original.join("credentials.json")).unwrap(),
+            b"old-auth"
+        );
+        assert_eq!(
+            fs::metadata(original.join("credentials.json"))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -213,9 +219,9 @@ mod tests {
             0o600
         );
         file.replace(None).unwrap();
-        assert!(!original.join("auth.json").exists());
+        assert!(!original.join("credentials.json").exists());
         assert_eq!(
-            fs::read(outside.join("auth.json")).unwrap(),
+            fs::read(outside.join("credentials.json")).unwrap(),
             b"outside-marker"
         );
         assert!(ReplicaFile::open(&root, Path::new("data/opencode/credentials.json")).is_err());

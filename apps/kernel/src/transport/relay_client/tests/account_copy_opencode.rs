@@ -67,7 +67,8 @@ pub(super) async fn check_opencode_copy(
     std::env::set_var("CHARIOX_OPENCODE_BIN", &executable);
     let canary = "synthetic-opencode-copy";
     let login = format!(
-        r#"[{{"id":"cred_openai","integrationID":"openai","value":{{"type":"key","key":"{canary}"}}}}]"#
+        // As OpenCode gives it back, so the copy is the same text.
+        r#"[{{"active":true,"id":"cred_openai","integrationID":"openai","value":{{"key":"{canary}","type":"key"}}}}]"#
     );
     let (source, source_auth) = source_login(source_profiles, "Native source", login.as_bytes());
     // The target already holds its own default OpenCode profile; count what a copy adds.
@@ -293,7 +294,7 @@ pub(super) async fn check_machine_enrolled_receiver_pulls(
     std::env::set_var("CHARIOX_OPENCODE_BIN", &executable);
     let canary = "synthetic-machine-pull";
     let login = format!(
-        r#"[{{"id":"cred_openai","integrationID":"openai","value":{{"type":"key","key":"{canary}"}}}}]"#
+        r#"[{{"active":true,"id":"cred_openai","integrationID":"openai","value":{{"key":"{canary}","type":"key"}}}}]"#
     );
     let (profile, _) = source_login(source_profiles, "Pulled", login.as_bytes());
     // The source publishes its new login to the relay in the background.

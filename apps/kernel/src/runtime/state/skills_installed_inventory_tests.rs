@@ -531,6 +531,9 @@ args = sys.argv[1:]
 if "--version" in args:
     print("1.19.0")
     sys.exit(0)
+if args[:1] == ["auth"]:
+    print("[]")
+    sys.exit(0)
 host = "127.0.0.1"
 port = 0
 for i, arg in enumerate(args):

@@ -230,6 +230,10 @@ fn plain_shell_session_succeeds_with_unauthenticated_opencode_default() {
 fn starting_default_agent_on_unauthenticated_account_names_agent_default_and_account() {
     crate::test_support::isolated_env_test!();
     let worktree = crate::test_support::TestWorktree::new("default-agent-unauth-refusal");
+    std::env::set_var(
+        "CHARIOX_OPENCODE_BIN",
+        crate::test_support::opencode_2::write_program(worktree.path()),
+    );
     let harness = LocalRouterTestHarness::new();
     let profile = ensure_unauthenticated_profile(&harness, "opencode", "opencode-1", true);
     set_config(&harness, "providers.default", "opencode");
@@ -312,6 +316,10 @@ fn starting_default_agent_on_unauthenticated_account_names_agent_default_and_acc
 fn spawning_named_agent_on_unauthenticated_account_names_agent_and_account() {
     crate::test_support::isolated_env_test!();
     let worktree = crate::test_support::TestWorktree::new("named-agent-unauth-refusal");
+    std::env::set_var(
+        "CHARIOX_OPENCODE_BIN",
+        crate::test_support::opencode_2::write_program(worktree.path()),
+    );
     let harness = LocalRouterTestHarness::new();
     let LocalDaemonResponse::SessionCreated { session, .. } = harness
         .dispatch(LocalDaemonRequest::CreateSession(
