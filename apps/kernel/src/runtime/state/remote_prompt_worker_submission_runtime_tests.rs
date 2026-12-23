@@ -580,7 +580,8 @@ impl NoRoomWorker {
         {
             let mut relay = runtime.owned.relay_state.write().await;
             relay.test_set_connected_sender(outgoing, CANCELLATION_GUARD_RELAY_URL);
-            relay.remember_peer_public_key(
+            // A worker that has answered before: a refusal does not make the home ask for its key.
+            relay.pin_peer_public_key(
                 CANCELLATION_GUARD_WORKER_ID,
                 worker.relay_public_key.clone(),
             );
