@@ -13,9 +13,14 @@ const internalIdentifier = /`[^`]*[0-9a-f]{8,}[^`]*`|\b[0-9a-f]{12,}\b/i
 export interface RollbackNoticeDetails {
   readonly machineName?: string | null | undefined
   readonly revertedTo?: string | null | undefined
+  /** The reason in plain words for an answer only this action knows; null leaves it to the general wording. */
+  readonly reason?: ((raw: string, machineName?: string | null) => string | null) | undefined
 }
 
-function machineReason(error: unknown, machineName?: string | null): string {
+/** Something the machine's own system misses (a file, a program, a container) says nothing about the thing the person acted on. */
+const systemMisses = /\bos error \d+|\bno such (?:file|container|image|network|volume|process|device|host)\b|\bcommand not found\b|\bnot found at \//i
+
+function machineReason(error: unknown, machineName?: string | null, reason?: RollbackNoticeDetails["reason"]): string {
   const raw = error instanceof Error ? error.message : typeof error === "string" ? error : ""
   const machine = machineName?.trim() || "the machine"
   if (isKernelAwayMessage(raw) || /\b(?:not connected|disconnected|offline|client closed|websocket)\b/i.test(raw)) {
@@ -24,7 +29,9 @@ function machineReason(error: unknown, machineName?: string | null): string {
   if (/\b(?:timed out|timeout)\b/i.test(raw)) {
     return `${machine} didn’t answer in time.`
   }
-  if (/\b(?:was not found|not found|does not exist|no such|unknown (?:subscription|trigger|workflow|agent))\b/i.test(raw)) {
+  const known = reason?.(raw, machineName)
+  if (known) return known
+  if (!systemMisses.test(raw) && /\b(?:was not found|not found|does not exist|no such|unknown (?:subscription|trigger|workflow|agent|slice))\b/i.test(raw)) {
     return "it no longer exists."
   }
   const plain = plainFailureText(error, "").replace(/\bkernel\b/gi, match => match[0] === "K" ? "Machine" : "machine").trim()
@@ -41,7 +48,7 @@ function machineReason(error: unknown, machineName?: string | null): string {
  */
 export function formatRollbackReason(fallback: string, error: unknown, details?: RollbackNoticeDetails): string {
   const summary = fallback.replace(/[.:\s]+$/, "")
-  const why = machineReason(error, details?.machineName)
+  const why = machineReason(error, details?.machineName, details?.reason)
   const back = details?.revertedTo?.trim()
   const base = why.toLowerCase() === `${summary.toLowerCase()}.` ? `${summary}.` : `${summary}: ${why}`
   return back ? `${base} It’s back to ${back}.` : base
