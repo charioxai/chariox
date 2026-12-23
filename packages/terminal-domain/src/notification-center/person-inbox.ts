@@ -75,6 +75,8 @@ export type PersonInboxNoticeAction =
       readonly itemData: unknown
       readonly label: string
     }
+  /** Signs out the device that the person signed in with their phone and that this card tells of. */
+  | { readonly kind: "sign_out_device"; readonly label: string }
 
 export interface PersonInboxNotice {
   readonly cardType?: string
@@ -206,6 +208,10 @@ function readNoticeAction(value: unknown): PersonInboxNoticeAction | null {
     if (!kernelId || !appId || !label) return null
     const itemData = "item_data" in value ? value.item_data : "itemData" in value ? value.itemData : null
     return { kind: "open_app", kernelId, appId, itemId: text(value.item_id) ?? text(value.itemId) ?? null, itemData: itemData ?? null, label }
+  }
+  if (value.kind === "sign_out_device") {
+    const label = text(value.label)
+    return label ? { kind: "sign_out_device", label } : null
   }
   return null
 }
@@ -413,8 +419,10 @@ export type InboxCardChange =
   | { readonly seen: true }
   | { readonly snoozeUntilMs: number | null }
   | { readonly dismiss: true }
+  | { readonly signOut: true }
 
-/** Marks cards read/unread/seen, snoozes them until a time (`null` ends the snooze), or dismisses notices across every client. */
+/** Marks cards read/unread/seen, snoozes them until a time (`null` ends the snooze), dismisses notices across every client, or signs out
+ *  the device a card tells of. */
 export function setInboxCardStateRequest(cardIds: readonly string[], change: InboxCardChange) {
   const wire = "read" in change
     ? { read: { read: change.read } }
@@ -422,7 +430,9 @@ export function setInboxCardStateRequest(cardIds: readonly string[], change: Inb
       ? { seen: {} }
       : "dismiss" in change
         ? { dismiss: {} }
-        : { snooze: { until_ms: change.snoozeUntilMs } }
+        : "signOut" in change
+          ? { sign_out: {} }
+          : { snooze: { until_ms: change.snoozeUntilMs } }
   return { SetInboxCardState: { card_ids: [...cardIds], change: wire } }
 }
 

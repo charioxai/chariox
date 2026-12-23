@@ -80,7 +80,7 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
     : notice.action?.kind === "open_phone" ? "Missed call"
       : notice.action?.kind === "open_messages" ? "Message"
         : notice.action?.kind === "open_app" ? (kindLabel ?? "App")
-          : notice.action ? "Sign in"
+          : notice.action?.kind === "provider_sign_in" ? "Sign in"
             : "Notice"
   const actionLabel = notice.action?.kind === "open_phone"
     ? runtimeCardCopy.missed_call_notice_origin_app.call_back_label
@@ -108,9 +108,9 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
   const showAction = Boolean(notice.action && onAction)
   const showOpenLink = Boolean(link && !held)
   const showReadIt = Boolean(!showOpenLink && !showAction && notice.body)
-  const showMarkRead = Boolean(!notice.read && !notice.action && onMarkRead)
+  const showMarkRead = Boolean(!notice.read && (!notice.action || notice.action.kind === "sign_out_device") && onMarkRead)
   const hasFooter = showAction || showOpenLink || showReadIt || showMarkRead || Boolean(onDismiss)
-  const tapOpensAction = Boolean((onOpenTarget || (showAction && notice.action?.kind !== "provider_sign_in")) && !held)
+  const tapOpensAction = Boolean((onOpenTarget || (showAction && notice.action?.kind !== "provider_sign_in" && notice.action?.kind !== "sign_out_device")) && !held)
   const onTapBody = onOpenTarget ?? onAction
 
   return <article ref={root} className={`center-card${notice.read ? " is-read" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-card-id={cardId} data-notice-card-id={cardId} aria-label={centerWords}>

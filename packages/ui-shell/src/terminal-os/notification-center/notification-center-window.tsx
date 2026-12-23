@@ -153,7 +153,8 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
       onOpenLink={() => { if (!notice.read) void actionsRef.current.change.run([entry], { read: true }) }}
       onMarkRead={() => void actionsRef.current.change.run([entry], { read: true })}
       onDismiss={() => void actionsRef.current.change.run([entry], { dismiss: true })}
-      onAction={notice.action ? () => { actionsRef.current.openTargetAndMarkRead(entry) } : undefined}
+      onAction={notice.action?.kind === "sign_out_device" ? () => void actionsRef.current.change.run([entry], { signOut: true })
+        : notice.action ? () => { actionsRef.current.openTargetAndMarkRead(entry) } : undefined}
       onOpenTarget={hasDirectTarget ? () => { actionsRef.current.openTargetAndMarkRead(entry) } : undefined}
       menu={rowMenu(items)}
     />

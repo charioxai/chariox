@@ -44,6 +44,8 @@ export interface InboxEntry {
   readonly appIcon?: string | null
   /** Additional duplicate kernel card_ids collapsed into this entry so dismiss/read/snooze clears all of them together. */
   readonly duplicateCardIds?: readonly string[]
+  /** The person's other connected machines that show the same card, so a change clears it on all of them. */
+  readonly alsoOn?: readonly KernelId[]
 }
 
 /** Needs-you cards that are not snoozed. */
@@ -202,6 +204,9 @@ function stableJson(value: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(",")}}`
 }
 
+/** A device signed in with a phone is told on every machine of the person, as one card with one id. */
+const toldOnEveryMachine = (card: PersonInboxCard): boolean => card.kind === "notice" && card.notice.agentId.startsWith("phone-sign-in:")
+
 function noticeDedupeKey(kernelId: KernelId, card: PersonInboxCard): string | null {
   if (card.kind !== "notice") return null
   const { notice } = card
@@ -278,7 +283,7 @@ export function inboxEntries(
         : rawCard
       const appMode = resolveKernelAppMode(card, inbox?.appRules)
       return {
-        key: `${kernel.id}\u0000${card.roomId}\u0000${card.cardId}`,
+        key: toldOnEveryMachine(card) ? card.cardId : `${kernel.id}\u0000${card.roomId}\u0000${card.cardId}`,
         kernel,
         card,
         roomTitle: card.roomId === "kernel-access" ? null : card.origin?.roomTitle ?? rooms.find(entry => entry.room.id === card.roomId)?.room.title ?? null,
@@ -289,11 +294,17 @@ export function inboxEntries(
         ...(matchedApp?.icon ? { appIcon: matchedApp.icon } : {}),
       } satisfies InboxEntry
     })
-  }).sort((a, b) => high(b) - high(a) || cardTime(b.card) - cardTime(a.card) || a.key.localeCompare(b.key))
+  }).sort((a, b) => high(b) - high(a) || cardTime(b.card) - cardTime(a.card) || a.key.localeCompare(b.key) || Number(b.answerable) - Number(a.answerable))
 
   const deduped: InboxEntry[] = []
   const byNoticeOrigin = new Map<string, number>()
   for (const entry of sorted) {
+    if (toldOnEveryMachine(entry.card)) {
+      const at = deduped.findIndex(told => told.key === entry.key), told = deduped[at]
+      if (!told) deduped.push(entry)
+      else if (entry.answerable) deduped[at] = { ...told, alsoOn: [...(told.alsoOn ?? []), entry.kernel.id] }
+      continue
+    }
     const dedupeKey = noticeDedupeKey(entry.kernel.id, entry.card)
     if (dedupeKey === null) {
       deduped.push(entry)
@@ -316,6 +327,7 @@ export function inboxEntries(
 
 const inboxChangeFailure = (update: InboxCardChange): string =>
   "dismiss" in update ? "Couldn’t dismiss notification"
+    : "signOut" in update ? "Couldn’t sign the device out"
     : "seen" in update ? "Couldn’t record seen notifications"
       : "snoozeUntilMs" in update ? "Couldn’t snooze notification"
         : update.read ? "Couldn’t mark notification read" : "Couldn’t mark notification unread"
@@ -328,6 +340,8 @@ export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNo
     itemKey: (_kernelId, cardIds) => `cards:${[...cardIds].sort().join(",")}`,
     predict: (previous, _kernelId, cardIds, update) => {
       if (!previous) return undefined
+      // The card stays until the machine confirms that the device is signed out.
+      if ("signOut" in update) return previous
       const ids = new Set(cardIds)
       if ("dismiss" in update && update.dismiss) {
         return { ...previous, cards: previous.cards.filter(card => !ids.has(card.cardId)) }
@@ -362,7 +376,7 @@ export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNo
       const byKernel = new Map<KernelId, string[]>()
       for (const entry of entries) {
         const ids = [entry.card.cardId, ...(entry.duplicateCardIds ?? [])]
-        byKernel.set(entry.kernel.id, [...(byKernel.get(entry.kernel.id) ?? []), ...ids])
+        for (const kernelId of [entry.kernel.id, ...(entry.alsoOn ?? [])]) byKernel.set(kernelId, [...(byKernel.get(kernelId) ?? []), ...ids])
       }
       const results = await Promise.all([...byKernel].map(([kernelId, cardIds]) => runKernelRef.current(kernelId, cardIds, update)))
       return results.every(Boolean)
