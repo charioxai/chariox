@@ -46,6 +46,10 @@ export interface InboxEntry {
   readonly duplicateCardIds?: readonly string[]
 }
 
+/** The question whether to turn battery saving on belongs to the device whose battery is short: no other screen that shows its machine asks it. */
+export const askedOnThisDevice = (entry: InboxEntry, localKernelId: KernelId | null): boolean =>
+  entry.card.kind !== "notice" || entry.card.notice.action?.kind !== "turn_on_battery_saving" || entry.kernel.id === localKernelId
+
 /** Needs-you cards that are not snoozed. */
 export const needsYouCount = (entries: readonly InboxEntry[]): number => entries.filter(entry => entry.card.kind === "needs_you").length
 

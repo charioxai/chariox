@@ -107,7 +107,7 @@ const deviceSectionLooks: Readonly<Record<DeviceSettingsSection, { readonly labe
   sound: { label: "Sound", icon: "mic" },
   display: { label: "Display", icon: "eye" },
   location: { label: "Location", icon: "location" },
-  power: { label: "Power", icon: "bolt" },
+  power: { label: "Battery", icon: "battery" },
   about: { label: "About", icon: "info" },
 }
 

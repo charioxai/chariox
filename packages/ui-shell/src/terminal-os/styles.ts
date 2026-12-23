@@ -338,6 +338,8 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .settings-kernel :is(.nav-row, .status-row) { flex: 1 1 auto; min-width: 0; }
 .terminal-os .settings-kernel-name { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .settings-kernel .nav-row-count { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .settings-kernel.settings-row-wraps .nav-row-count { max-width: 70%; overflow: visible; white-space: normal; text-align: right; }
+.terminal-os .settings-kernel.settings-row-wraps .kernel-choice-name > small { overflow: visible; white-space: normal; }
 .terminal-os .settings-add-kernel { display: grid; gap: 10px; }
 .terminal-os .settings-add-kernel .room-setup-row :is(.ui-input, .ui-textarea) { grid-column: 3 / -1; }
 .terminal-os .settings-accounts-kernel { border-bottom: var(--rule); }
@@ -445,6 +447,9 @@ html[data-route-shell="terminal"] { line-height: normal; }
 
 .terminal-os .camera-in-use-pill { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); height: calc(var(--px) * 24); padding: 0 calc(var(--px) * 10); border-radius: calc(var(--px) * 999); border: var(--rule); border-color: color-mix(in srgb, var(--status-idle) 55%, var(--line)); background: color-mix(in srgb, var(--status-idle) 16%, var(--panel)); color: var(--ink); font-weight: 600; white-space: nowrap; flex-shrink: 0; }
 .terminal-os .camera-in-use-pill.compact { height: calc(var(--px) * 24); gap: calc(var(--px) * 4); padding: 0 calc(var(--px) * 7); margin-left: calc(var(--px) * 4); }
+.terminal-os .battery-saving-sign { display: inline-flex; align-items: center; padding: 0 var(--density-gap); }
+.terminal-os .battery-saving-leaf { flex: none; }
+.terminal-os .settings-kernel[data-readout]:hover { background: transparent; }
 .terminal-os .camera-in-use-icon { display: block; flex-shrink: 0; }
 .terminal-os .camera-in-use-dot { width: calc(var(--px) * 8); height: calc(var(--px) * 8); border-radius: 50%; background: var(--status-idle); flex-shrink: 0; }
 .terminal-os .phone-camera-indicator { display: inline-flex; align-items: center; justify-content: center; padding: 0 calc(var(--px) * 2); }

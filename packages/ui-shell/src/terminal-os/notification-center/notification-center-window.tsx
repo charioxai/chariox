@@ -9,6 +9,7 @@ import { navigatorOutline, personInboxResource, type ClientStorage, type KernelI
 import { useNotificationPreferences } from "../data/use-notification-preferences.js"
 
 import { useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
+import { useTurnOnBatterySaving } from "../data/use-turn-on-battery-saving.js"
 import {
   inboxEntries,
   isAppNotification,
@@ -519,7 +520,12 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   }, [passkeys, askingKernels])
 
   const targetHandlers = { openRoom, openAssistant, openPhone, openMessages, openApp, openAccounts }
+  const turnOnBatterySaving = useTurnOnBatterySaving(navigator, notify)
   const openTargetAndMarkRead = (entry: InboxEntry) => {
+    if (entry.card.kind === "notice" && entry.card.notice.action?.kind === "turn_on_battery_saving") {
+      void turnOnBatterySaving.run(entry.kernel.id)
+      return
+    }
     const opened = openInboxTarget(entry, targetHandlers)
     if (opened && entry.card.kind === "notice" && !entry.card.notice.read && entry.answerable) {
       void change.run([entry], { read: true })

@@ -80,11 +80,13 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
     : notice.action?.kind === "open_phone" ? "Missed call"
       : notice.action?.kind === "open_messages" ? "Message"
         : notice.action?.kind === "open_app" ? (kindLabel ?? "App")
+          : notice.action?.kind === "turn_on_battery_saving" ? "Battery"
           : notice.action ? "Sign in"
             : "Notice"
   const actionLabel = notice.action?.kind === "open_phone"
     ? runtimeCardCopy.missed_call_notice_origin_app.call_back_label
     : notice.action?.label
+  const dismissLabel = notice.action?.kind === "turn_on_battery_saving" ? notice.action.dismissLabel : "Dismiss"
   const detail = reading && notice.body ? <Overlay label={notice.title} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setReading(false)}>
     <div data-notice-detail={cardId}><div className="app-popup-body"><p className="interaction-message">{notice.body}</p></div></div>
   </Overlay> : null
@@ -98,7 +100,7 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
         {time ? <time className="work-countdown" title={sentTitle}>{time}</time> : null}
         {link && !held ? <ShellLink className="button-secondary button-compact" data-action="open-link" href={link} target="_blank" rel="noopener noreferrer" onClick={onOpenLink}>Open link</ShellLink> : null}
         {notice.action && onAction ? <ActionControl action="settings.open"><button type="button" className="button-inverted button-compact" data-action="notice-action" disabled={held} onClick={onAction}>{actionLabel}</button></ActionControl> : null}
-        {onDismiss ? <ActionControl action="notifications.card"><button type="button" className="button-secondary button-compact" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>Dismiss</button></ActionControl> : null}
+        {onDismiss ? <ActionControl action="notifications.card"><button type="button" className="button-secondary button-compact" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>{dismissLabel}</button></ActionControl> : null}
         {menu}
       </span>
       {detail}
@@ -110,7 +112,7 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
   const showReadIt = Boolean(!showOpenLink && !showAction && notice.body)
   const showMarkRead = Boolean(!notice.read && !notice.action && onMarkRead)
   const hasFooter = showAction || showOpenLink || showReadIt || showMarkRead || Boolean(onDismiss)
-  const tapOpensAction = Boolean((onOpenTarget || (showAction && notice.action?.kind !== "provider_sign_in")) && !held)
+  const tapOpensAction = Boolean((onOpenTarget || (showAction && notice.action?.kind !== "provider_sign_in" && notice.action?.kind !== "turn_on_battery_saving")) && !held)
   const onTapBody = onOpenTarget ?? onAction
 
   return <article ref={root} className={`center-card${notice.read ? " is-read" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-card-id={cardId} data-notice-card-id={cardId} aria-label={centerWords}>
@@ -143,7 +145,7 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
         {showOpenLink ? <ShellLink className="work-icon-action work-choice" data-action="open-link" href={link!} target="_blank" rel="noopener noreferrer" onClick={onOpenLink}>Open link</ShellLink> : null}
         {showReadIt ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="read-notice-action" onClick={() => setReading(true)}>Read it</button></ActionControl> : null}
         {showMarkRead ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="mark-read" disabled={held} onClick={onMarkRead}>Mark read</button></ActionControl> : null}
-        {onDismiss ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>Dismiss</button></ActionControl> : null}
+        {onDismiss ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>{dismissLabel}</button></ActionControl> : null}
       </div> : null}
     </div>
     {detail}

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Phone Settings > Power (GNOME Mobile structure in Chariox patterns, row 1041).
+// Settings > Battery (GNOME Mobile structure in Chariox patterns, row 1041).
 import { memo } from "react"
 import type { PowerState } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
@@ -49,7 +49,7 @@ export const PowerPanel = memo(function PowerPanel({ navigator, kernelId }: { re
 
   return (
     <div className="settings-window" data-device-panel="power">
-      <h2 className="settings-window-title" data-owner-view-row>Power</h2>
+      <h2 className="settings-window-title" data-owner-view-row>Battery</h2>
       {!state ? (
         <SettingsRow
           label="Loading battery state…"
@@ -57,10 +57,17 @@ export const PowerPanel = memo(function PowerPanel({ navigator, kernelId }: { re
         />
       ) : (
         <div className="settings-kernels" aria-label="Battery status">
-          {warning ? <SettingsRow label={warning} data-power-warning={state.warning} /> : null}
-          <SettingsRow label="Battery" value={`${state.battery_percent}%`} />
-          <SettingsRow label="State" value={batteryStateLabel(state)} />
-          <SettingsRow label="Power source" value={state.on_external_power ? "External power" : "Battery"} />
+          {warning ? <SettingsRow data-readout label={warning} data-power-warning={state.warning} /> : null}
+          {state.battery_saving === undefined ? null : <SettingsRow
+            label="Battery saving"
+            className="settings-row-wraps"
+            detail="Simpler movement on the screen, so the battery lasts longer. Goes off by itself at 80% while charging."
+            action={<input type="checkbox" className="device-switch" role="switch" aria-label="Battery saving" checked={state.battery_saving} disabled={power.busy}
+              onChange={event => { void power.setBatterySaving(event.target.checked) }} />}
+          />}
+          <SettingsRow data-readout label="Charge" value={`${state.battery_percent}%`} />
+          <SettingsRow data-readout label="State" className="settings-row-wraps" value={batteryStateLabel(state)} />
+          <SettingsRow data-readout label="Power source" value={state.on_external_power ? "External power" : "Battery"} />
         </div>
       )}
     </div>

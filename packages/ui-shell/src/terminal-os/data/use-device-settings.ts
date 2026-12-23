@@ -22,6 +22,7 @@ import { deviceSectionsForAreas, type DeviceSettingsSection } from "@chariox/ter
 
 import { reportBackgroundReadError, reportUiError } from "../ui-error.js"
 import { useOptionalDataStore } from "./data-context.js"
+import { useAction } from "./use-action.js"
 import { useOptionalResource } from "./use-resource.js"
 
 /** Strip trailing country-code suffixes (e.g. "o2 - de" -> "o2") and suppress raw numeric MCC/MNC codes. */
@@ -352,11 +353,16 @@ export function useDisplayArea(navigator: Navigator, kernelId: KernelId, enabled
 export function usePowerArea(navigator: Navigator, kernelId: KernelId, enabled: boolean) {
   const device = useMemo(() => startKernelDevice((id, req) => navigator.requestKernel(id, req)), [navigator])
   const { view, data, set } = useWatchedDeviceArea(navigator, devicePowerResource, "power", kernelId, enabled)
+  // The person reads a refusal in a notice, not only in the error log.
+  const setBatterySavingAction = useAction("device-settings.power.battery-saving", async (on: boolean) => { set(await device.power.setBatterySaving(kernelId, on)) }, {
+    failureMessage: on => on ? "Couldn’t turn on battery saving" : "Couldn’t turn off battery saving",
+  })
   const refreshAction = useDeviceMutation("device-settings.power.status", "Could not read power state.", set, () => device.power.status(kernelId))
   return {
     view,
     data,
-    busy: refreshAction.busy,
+    busy: setBatterySavingAction.busy || refreshAction.busy,
+    setBatterySaving: setBatterySavingAction.run,
     refresh: refreshAction.run,
   }
 }

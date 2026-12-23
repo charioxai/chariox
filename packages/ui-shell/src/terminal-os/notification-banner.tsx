@@ -7,6 +7,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import type { InboxEntry } from "./data/use-person-inbox.js"
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { BANNER_AUTO_HIDE_MS, bannerContent, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound } from "./notification-banner-state.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
@@ -27,6 +28,10 @@ export interface BannerTargets {
   readonly openRoom: (room: RoomLaunch) => Promise<void>
   readonly openNotifications: () => void
   readonly onMarkRead?: (entry: InboxEntry) => void
+  /** Dismisses the card itself, not only its banner. */
+  readonly onDismiss?: (entry: InboxEntry) => void
+  /** True once the machine has turned battery saving on. */
+  readonly turnOnBatterySaving?: (kernelId: KernelId) => Promise<boolean>
 }
 
 function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
@@ -218,7 +223,7 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
   const openEntry = useCallback((item: InboxEntry) => openBannerTarget(item, targets), [targets])
   // Checked again as the banner draws: the queue catches up with a Do Not Disturb change one render later.
   if (hidden || !entry || quiet) return null
-  return <NotificationBanner entry={entry} compact={compact} audible={audible} onOpen={openEntry} onClose={dismiss} />
+  return <NotificationBanner entry={entry} compact={compact} audible={audible} onOpen={openEntry} onClose={dismiss} targets={targets} />
 })
 
 export const NotificationBanner = memo(function NotificationBanner({
@@ -228,6 +233,7 @@ export const NotificationBanner = memo(function NotificationBanner({
   autoHideMs = BANNER_AUTO_HIDE_MS,
   onOpen,
   onClose,
+  targets,
 }: {
   readonly entry: InboxEntry
   readonly compact: boolean
@@ -235,20 +241,24 @@ export const NotificationBanner = memo(function NotificationBanner({
   readonly autoHideMs?: number
   readonly onOpen: (entry: InboxEntry) => void
   readonly onClose: (key: string) => void
+  readonly targets?: Pick<BannerTargets, "onDismiss" | "turnOnBatterySaving">
 }) {
+  const [answering, setAnswering] = useState(false)
   const [paused, setPaused] = useState(false)
   useHeadStyle("notification-banner", notificationBannerStyles)
   const content = bannerContent(entry)
+  const action = entry.card.kind === "notice" ? entry.card.notice.action : null
+  const question = action?.kind === "turn_on_battery_saving" && targets?.onDismiss && targets.turnOnBatterySaving ? action : null
 
   useEffect(() => {
     setPaused(false)
   }, [entry.key])
 
   useEffect(() => {
-    if (paused || autoHideMs <= 0) return
+    if (paused || answering || autoHideMs <= 0) return
     const timer = window.setTimeout(() => onClose(entry.key), autoHideMs)
     return () => window.clearTimeout(timer)
-  }, [entry.key, paused, autoHideMs, onClose])
+  }, [entry.key, paused, answering, autoHideMs, onClose])
 
   return (
     <div
@@ -290,7 +300,7 @@ export const NotificationBanner = memo(function NotificationBanner({
             <span className="notification-banner-copy">
               <span className="notification-banner-origin" data-banner-origin>
                 <span className="notification-banner-sender" data-banner-sender>{content.senderLabel}</span>
-                {content.machineLabel ? <small className="notification-banner-machine" data-banner-machine>{`· ${content.machineLabel}`}</small> : null}
+                {content.machineLabel ? <small className="notification-banner-machine" data-banner-machine><span>{content.machineLabel}</span></small> : null}
               </span>
               <span className="notification-banner-title" data-banner-title>{content.title}</span>
               {content.preview ? <small className="notification-banner-preview" data-banner-preview>{content.preview}</small> : null}
@@ -305,6 +315,16 @@ export const NotificationBanner = memo(function NotificationBanner({
           >
             <Icon name="close" />
           </button>
+          {question ? <div className="notification-banner-answers" data-banner-answers>
+            <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice primary" data-action="notice-action" disabled={answering || !entry.answerable} onClick={() => {
+              setAnswering(true)
+              void targets?.turnOnBatterySaving?.(entry.kernel.id).then(done => { if (done) onClose(entry.key) }).finally(() => setAnswering(false))
+            }}>{question.label}</button></ActionControl>
+            <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="dismiss-notice" disabled={answering || !entry.answerable} onClick={() => {
+              targets?.onDismiss?.(entry)
+              onClose(entry.key)
+            }}>{question.dismissLabel}</button></ActionControl>
+          </div> : null}
         </div>
       </div>
   )

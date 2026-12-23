@@ -93,7 +93,7 @@ const batteryState = oneOf<PowerState["state"]>("charging", "discharging", "full
 const batteryWarning = oneOf<PowerState["warning"]>("none", "low", "critical", "shutdown_imminent")
 export const powerStateOf: Read<PowerState> = value => {
   if (!isRecord(value) || !percent(value.battery_percent) || !batteryState(value.state)) return undefined
-  if (!optional(value.not_charging_reason, chargingReason)) return undefined
+  if (!optional(value.not_charging_reason, chargingReason) || !optional(value.battery_saving, flag)) return undefined
   if (!optional(value.seconds_to_empty, whole) || !optional(value.seconds_to_full, whole) || !flag(value.on_external_power) || !batteryWarning(value.warning)) return undefined
   return {
     battery_percent: value.battery_percent,
@@ -101,6 +101,7 @@ export const powerStateOf: Read<PowerState> = value => {
     ...given("seconds_to_empty", value.seconds_to_empty),
     ...given("seconds_to_full", value.seconds_to_full),
     ...given("not_charging_reason", value.not_charging_reason),
+    ...given("battery_saving", value.battery_saving),
     on_external_power: value.on_external_power,
     warning: value.warning,
   }

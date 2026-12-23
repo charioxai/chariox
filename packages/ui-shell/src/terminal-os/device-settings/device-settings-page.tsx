@@ -25,7 +25,7 @@ const panelTitles: Readonly<Record<DeviceSettingsSection, string>> = {
   bluetooth: "Bluetooth",
   sound: "Sound",
   display: "Display",
-  power: "Power",
+  power: "Battery",
   location: "Location",
   about: "About",
 }

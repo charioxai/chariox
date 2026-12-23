@@ -84,9 +84,10 @@ export const notificationBannerStyles = `
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  column-gap: calc(var(--density-gap) * 0.6);
+  column-gap: calc(var(--density-gap) * 1.2);
   row-gap: calc(var(--px) * 1);
   min-width: 0;
+  overflow: hidden;
   line-height: 1.25;
 }
 .terminal-os .notification-banner-sender {
@@ -97,13 +98,54 @@ export const notificationBannerStyles = `
   overflow-wrap: anywhere;
 }
 .terminal-os .notification-banner-machine {
+  position: relative;
   color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
+}
+.terminal-os .notification-banner-machine > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The dot stands in the gap before the name, so it is outside the line when the name begins one. */
+.terminal-os .notification-banner-machine::before {
+  content: "·" / "";
+  position: absolute;
+  right: 100%;
+  width: calc(var(--density-gap) * 1.2);
+  text-align: center;
+}
+.terminal-os .notification-banner-answers {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: calc(var(--density-gap) * 0.75);
+}
+/* The answers look as they do on the card in the notification center. */
+.terminal-os .notification-banner .work-icon-action.work-choice {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  height: var(--density-row-compact);
+  padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block) / 4);
+  border-radius: calc(var(--density-radius) * 0.75);
+}
+.terminal-os .notification-banner .work-icon-action.work-choice.primary {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--paper);
+}
+.terminal-os .notification-banner .work-icon-action.work-choice.primary:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--ink) 85%, var(--paper));
+  color: var(--paper);
+  opacity: 1;
+}
+.terminal-os .notification-banner-layer[data-compact="true"] .work-icon-action.work-choice {
+  min-height: var(--touch-target);
+  flex: 1 1 0;
 }
 .terminal-os .notification-banner-title {
   color: var(--ink);

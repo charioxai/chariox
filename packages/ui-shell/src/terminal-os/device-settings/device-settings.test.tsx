@@ -30,7 +30,7 @@ import {
 } from "@chariox/terminal-domain"
 import { phoneSettingsSections, settingsSections, type ShellState } from "@chariox/terminal-os-model"
 
-import { DataProvider } from "../data/data-context.js"
+import { ActionNoticeProvider, DataProvider } from "../data/data-context.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { SelectedMachineContext, type SelectedMachine } from "../selected-machine.js"
 import { SettingsWindow, type SettingsServices } from "../settings-window.js"
@@ -268,6 +268,7 @@ function makeHarness(t: test.TestContext, options: {
       }
       if (deviceReq.op === "sound") return { Device: { result: { op: "sound", sound: sampleSound } } }
       if (deviceReq.op === "display") return { Device: { result: { op: "display", display: sampleDisplay } } }
+      if (deviceReq.op === "power" && refusal.power) throw new Error(refusal.power)
       if (deviceReq.op === "power") return { Device: { result: { op: "power", power: samplePower } } }
       return {}
     },
@@ -279,6 +280,7 @@ function makeHarness(t: test.TestContext, options: {
     reset: async () => {},
   } as unknown as LookHost
 
+  const refusal: { power: string | null } = { power: null }
   let currentSelected: KernelId | null | undefined = options.selectedKernelId
   let currentKernels: readonly OutlineKernel[] = options.kernels
   // The shell's one selected machine (the top-bar chip): Settings reads it and has no picker of its own.
@@ -326,25 +328,29 @@ function makeHarness(t: test.TestContext, options: {
     },
   })
 
+  const notices: string[] = []
+  const note = (text: string) => { notices.push(text) }
   const render = async (nextSelected?: KernelId | null, nextKernels?: readonly OutlineKernel[]) => {
     if (nextSelected !== undefined) currentSelected = nextSelected
     if (nextKernels !== undefined) currentKernels = nextKernels
     await act(async () => root.render(
       <DataProvider store={data}>
-        <SelectedMachineContext.Provider value={selectedMachine()}>
-          <SettingsWindow
-            services={servicesFor()}
-            programs={{ navigator, shell: {} as ShellState, current: true, openApp: () => {} }}
-            request={null}
-            section="appearance"
-          />
-        </SelectedMachineContext.Provider>
+        <ActionNoticeProvider notify={note}>
+          <SelectedMachineContext.Provider value={selectedMachine()}>
+            <SettingsWindow
+              services={servicesFor()}
+              programs={{ navigator, shell: {} as ShellState, current: true, openApp: () => {} }}
+              request={null}
+              section="appearance"
+            />
+          </SelectedMachineContext.Provider>
+        </ActionNoticeProvider>
       </DataProvider>,
     ))
     await flush()
   }
 
-  return { shell, data, storage, sent, pushSnapshot, render, unmount: () => act(async () => root.unmount()) }
+  return { shell, data, storage, sent, notices, refusal, pushSnapshot, render, unmount: () => act(async () => root.unmount()) }
 }
 
 test("C1041-1: desktop top-bar selection Mac -> Linux laptop -> phone -> b3 drives real capabilities with NO machine name/label in Settings, clean About, and silent Apply-to-all", async t => {
@@ -494,7 +500,7 @@ test("C1041-1 & C1041-2: sidebar shows no machine name/label + names-only rows, 
   assert.equal(sectionButtons.some(el => el.querySelector(".nav-row-count") !== null), false, "sidebar rows carry names only, never inline values")
   assert.deepEqual(
     sectionButtons.map(el => el.textContent),
-    ["Wi-Fi", "Mobile", "Bluetooth", "Sound", "Display", "Power", "Location", "About", "Appearance", "Notifications", "Machines", "Lock screen", "Software Update", "Apps", "Accounts", "Voice", "Archived Rooms", "Extensions", "Skills", "Slices"],
+    ["Wi-Fi", "Mobile", "Bluetooth", "Sound", "Display", "Battery", "Location", "About", "Appearance", "Notifications", "Machines", "Lock screen", "Software Update", "Apps", "Accounts", "Voice", "Archived Rooms", "Extensions", "Skills", "Slices"],
   )
 
   // Wi-Fi links cleanly into row 1040 slot
@@ -519,6 +525,24 @@ test("C1041-1 & C1041-2: sidebar shows no machine name/label + names-only rows, 
     })
   })
   assert.match(harness.shell.querySelector("[data-device-panel='power']")!.textContent ?? "", /87%/)
+  const savingSwitch = () => harness.shell.querySelector<HTMLInputElement>("[data-device-panel='power'] input[role='switch']")
+  assert.ok(savingSwitch() === null, "a machine that does not know battery saving has no switch")
+  const powered = (battery_saving: boolean) => act(async () => {
+    harness.pushSnapshot("k-phone" as KernelId, "device_area", "power", { result: { op: "power", power: { ...samplePower, battery_saving } } })
+  })
+  await powered(false)
+  assert.equal(savingSwitch()!.getAttribute("aria-label"), "Battery saving")
+  assert.equal(savingSwitch()!.checked, false)
+  await act(async () => savingSwitch()!.click())
+  assert.deepEqual(harness.sent.at(-1), { kernelId: "k-phone", command: { op: "power", action: "set_battery_saving", enabled: true } })
+  await powered(true)
+  assert.equal(savingSwitch()!.checked, true)
+  assert.deepEqual(harness.notices, [])
+  harness.refusal.power = "Could not read or save device settings. Check the kernel's storage and try again. (code=device_settings_unavailable)"
+  await act(async () => savingSwitch()!.click())
+  await flush()
+  assert.deepEqual(harness.notices, ["Couldn’t turn off battery saving: Could not read or save device settings. Check the machine's storage and try again."])
+  assert.equal(savingSwitch()!.checked, true, "a refused change leaves the switch as the machine has it")
 
   // About shows Name + Model only (shared SettingsRow, no Kernel ID, Protocol, or Hardware services)
   await act(async () => harness.shell.querySelector<HTMLButtonElement>("[data-phone-page-back]")!.click())

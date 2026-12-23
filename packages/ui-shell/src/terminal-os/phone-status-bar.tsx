@@ -11,6 +11,7 @@ import { answerInboxCard } from "./data/use-inbox-answer.js"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { QuickSettings } from "./phone-quick-settings.js"
 import type { QuickSettingsSection } from "./settings-window.js"
+import { BatterySavingLeaf } from "./battery-saving.js"
 import { PhoneBattery } from "./phone-battery.js"
 import { useEdgeSwipe } from "./use-edge-swipe.js"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
@@ -322,7 +323,8 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
             <span className="camera-in-use-dot" aria-hidden="true" />
           </span>
         ) : null}
-        {power && <span role="img" aria-label={`Battery ${power.battery_percent} percent${charging ? ", charging" : ""}`}>
+        {power && <span role="img" aria-label={`Battery ${power.battery_percent} percent${charging ? ", charging" : ""}${power.battery_saving ? ", battery saving on" : ""}`}>
+          {power.battery_saving ? <BatterySavingLeaf /> : null}
           <PhoneBattery power={power} />
           {power.battery_percent}%
         </span>}

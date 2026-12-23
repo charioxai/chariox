@@ -62,6 +62,8 @@ export interface PowerState {
   readonly on_external_power: boolean
   readonly warning: BatteryWarning
   readonly not_charging_reason?: NotChargingReason
+  /** Absent from a machine that does not know battery saving. */
+  readonly battery_saving?: boolean
 }
 
 export type ContactPhoneLabel = "mobile" | "home" | "work" | "other"
@@ -157,7 +159,7 @@ export type SoundCommand =
   | { readonly action: "set_muted"; readonly target: SoundTarget; readonly muted: boolean }
   | { readonly action: "set_default"; readonly target: SoundTarget; readonly id: number }
 export type DisplayCommand = { readonly action: "status" } | { readonly action: "set_brightness"; readonly percent: number }
-export type PowerCommand = { readonly action: "status" }
+export type PowerCommand = { readonly action: "status" } | { readonly action: "set_battery_saving"; readonly enabled: boolean }
 export type ContactsCommand =
   | { readonly action: "list"; readonly query?: string; readonly limit?: number; readonly offset?: number }
   | { readonly action: "get" | "delete"; readonly id: string }

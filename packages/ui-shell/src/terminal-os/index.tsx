@@ -102,6 +102,7 @@ import { sameOutlineKernelChoices } from "./kernel-status.js"
 import { MachineChip, machineChipFocusedRoom, machineChipInSettings, type MachineChipFocusedRoom } from "./machine-chip.js"
 import { AgentPresenceLayer, AgentPresencePill } from "./ui-actions/agent-presence-chunk.js"
 import { CameraInUsePill } from "./camera-indicator.js"
+import { BatterySavingSign, DeviceBatteryMode } from "./battery-saving.js"
 import { noPresence } from "./ui-actions/ui-presence.js"
 import type { PanelChoice } from "./ui-actions/shell-ui-actions.js"
 import type { PanelShows } from "./ui-actions/shell-ui-state.js"
@@ -139,7 +140,7 @@ import { useAppViews } from "./programs/app-views.js"
 import { installedAppDockId, useMachineApps, type MachineAppEntry } from "./machine-apps.js"
 import { SelectedMachineContext, useSelectedMachine, useSelectedMachineState } from "./selected-machine.js"
 import type { UninstallAppTarget, WatchReinstall } from "./uninstall-app-confirm.js"
-import { useInboxCardState, usePersonInboxWithLoaded, waitingCount, type InboxEntry } from "./data/use-person-inbox.js"
+import { askedOnThisDevice, useInboxCardState, usePersonInboxWithLoaded, waitingCount, type InboxEntry } from "./data/use-person-inbox.js"
 import { useNotificationBanners } from "./use-notification-banners.js"
 import { useComponentUpdates } from "./data/use-component-updates.js"
 import { StoreAvailable, useReachableStores } from "./data/use-store-availability.js"
@@ -147,6 +148,7 @@ import { NonSmsKernels, SmsKernels, useMessagesUnread } from "./data/use-message
 import { MachineServicesContext, useMachineServices } from "./data/use-machine-services.js"
 import { useActiveAgentCalls } from "./data/use-active-agent-calls.js"
 import { useInboxAnswer } from "./data/use-inbox-answer.js"
+import { useTurnOnBatterySaving } from "./data/use-turn-on-battery-saving.js"
 import { PersonNoticesContext, usePersonNotices } from "./data/person-notices.js"
 import { ScreenBlankedContext, ScreenLockedContext } from "./screen-lock-context.js"
 import { setPageScreenBlanked } from "./page-screen-blank.js"
@@ -278,9 +280,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   }), [announcement])
   const { entries: cards, loadedKernels: inboxLoadedKernels } = usePersonInboxWithLoaded(navigator, outline)
   const activeAgentCalls = useActiveAgentCalls(navigator, kernelChoicesOutline, cards, announce)
-  // One array per Inbox change: the banner keeps each change until its chunk is in.
-  const inbox = useMemo(() => cards.filter(entry => entry.card.kind !== "needs_you" ||
-    (entry.card.interaction.cardType !== "incoming_call" && !activeAgentCalls.entries.some(call => call.handover === entry))), [cards, activeAgentCalls.entries])
   const inboxCardState = useInboxCardState(navigator, announce)
   const inboxAnswer = useInboxAnswer(navigator)
   const [answeringCalls, setAnsweringCalls] = useState<ReadonlySet<string>>(() => new Set())
@@ -310,6 +309,9 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   const phone = useKioskPhone(kiosk, href, local)
   const topInset = phone?.height
   const localKernelId = local ?? (phone?.machine as KernelId | undefined) ?? null
+  // One array per Inbox change: the banner keeps each change until its chunk is in.
+  const inbox = useMemo(() => cards.filter(entry => askedOnThisDevice(entry, localKernelId) && (entry.card.kind !== "needs_you" ||
+    (entry.card.interaction.cardType !== "incoming_call" && !activeAgentCalls.entries.some(call => call.handover === entry)))), [cards, activeAgentCalls.entries, localKernelId])
   const handset = compact && topInset ? localKernelId : null
   const rawSelectedMachine = useSelectedMachineState(storage, shellPrincipal, kernelChoicesOutline, localKernelId, !!handset)
   const change = session.status === "ready" ? session.change : null
@@ -1247,8 +1249,9 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
         openProject={onPanelOpenProject} toggleProjectPin={onPanelToggleProjectPin} />
       : null
   ), [shellPrincipal, providerUsageState, focusedAgentKey, showPanel, onPanelOpenArchive, panelChoice, onPanelChoiceApplied, navigator, layout, openRoomByPerson, startButton, setPanelUsageOpen, assistantRows, assistantMachines, panelSelectedAssistant, openAssistant, createAssistant, onPanelNewRoom, roomFavorites, onPanelToggleFavorite, pinnedProjects, onPanelOpenProject, onPanelToggleProjectPin])
-  const bannerTargetsRef = useRef({ openMessages, openPhone, openAssistantForInbox, openAccounts, openRoom, actions, inboxCardState })
-  bannerTargetsRef.current = { openMessages, openPhone, openAssistantForInbox, openAccounts, openRoom, actions, inboxCardState }
+  const turnOnBatterySaving = useTurnOnBatterySaving(navigator, announce)
+  const bannerTargetsRef = useRef({ openMessages, openPhone, openAssistantForInbox, openAccounts, openRoom, actions, inboxCardState, turnOnBatterySaving })
+  bannerTargetsRef.current = { openMessages, openPhone, openAssistantForInbox, openAccounts, openRoom, actions, inboxCardState, turnOnBatterySaving }
   const bannerTargets = useMemo<BannerTargets>(() => ({
     openMessages: (kernelId, threadId) => bannerTargetsRef.current.openMessages(kernelId, threadId),
     openPhone: (kernelId, tab) => bannerTargetsRef.current.openPhone(kernelId, tab),
@@ -1266,6 +1269,8 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
         void bannerTargetsRef.current.inboxCardState.change.run([entry], { read: true })
       }
     },
+    onDismiss: entry => { void bannerTargetsRef.current.inboxCardState.change.run([entry], { dismiss: true }) },
+    turnOnBatterySaving: kernelId => bannerTargetsRef.current.turnOnBatterySaving.run(kernelId),
   }), [])
   const onPhoneStatusDesk = useCallback(() => shellChromeHandlersRef.current.onDesk(), [])
   const onPhoneStatusSettings = useCallback((section: SettingsRequest["section"], kernelId: KernelId | null) => shellChromeHandlersRef.current.onSettingsSection(section, kernelId), [])
@@ -1310,6 +1315,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     <OpenAccountsContext.Provider value={openAccounts}><OpenAssistantContext.Provider value={openAssistantForInbox}><OpenPhoneContext.Provider value={openPhone}><OpenContactsContext.Provider value={openContacts}><OpenMessagesContext.Provider value={openMessages}><StoreAvailable.Provider value={stores.length > 0}><SmsKernels.Provider value={capable}><NonSmsKernels.Provider value={nonSms}><OpenMachinesRowContext.Provider value={openMachinesRow}>
     <DownloadAnnouncementContext.Provider value={downloadAnnouncements}>
     <CarryProvider key={session.status === "ready" ? session.principal : identity.lastPrincipal() ?? "loading"} state={session.status === "ready" ? session.state : null} change={change ?? undefined} navigator={navigator} controlsRef={carryRef}>
+    <DeviceBatteryMode navigator={navigator} kernel={localKernelId} host={host} />
     {compact && topInset && !popouts.child ? <Suspense fallback={null}><PhoneStatusBar navigator={navigator} kernel={phoneKernel}
       calendar={phoneCalendar}
       openApp={onDockOpenInstalled} height={topInset} locked={Boolean(enforcedLock)} onDesk={onPhoneStatusDesk} onSettings={onPhoneStatusSettings} onSimNotice={announce} cards={cards} /></Suspense> : null}
@@ -1343,7 +1349,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
           navigator, app: desktopCalendar,
           openCalendar: () => openShellAppView(desktopCalendar.kernelId, desktopCalendar.installationId, desktopCalendar.name, desktopCalendar.windowMode),
         }} />}
-        status={<><AgentPresencePill presence={uiPresence} /><CameraInUsePill navigator={navigator} kernelId={selectedUpdateKernel} />{audibleSources.length > 0 ? <Suspense fallback={null}><LazyBrowserAudioPill sources={audibleSources} onReveal={revealAudibleSource} onMuteAll={muteAllBrowserAudio} /></Suspense> : null}</>} isPoppedOut={popouts.isPoppedOut} navigator={navigator} storage={storage} principal={session.status === "ready" ? session.principal : null} kernels={kernelChoicesOutline} updateBadge={componentUpdates.countForKernel} desk={shown ? activeDesk(shown) : null} deskOverviewOpen={overlay === "desks"} windowAudio={windowAudioFor} hiddenDeskAudio={hiddenDeskAudio}
+        status={<><BatterySavingSign navigator={navigator} kernel={localKernelId} /><AgentPresencePill presence={uiPresence} /><CameraInUsePill navigator={navigator} kernelId={selectedUpdateKernel} />{audibleSources.length > 0 ? <Suspense fallback={null}><LazyBrowserAudioPill sources={audibleSources} onReveal={revealAudibleSource} onMuteAll={muteAllBrowserAudio} /></Suspense> : null}</>} isPoppedOut={popouts.isPoppedOut} navigator={navigator} storage={storage} principal={session.status === "ready" ? session.principal : null} kernels={kernelChoicesOutline} updateBadge={componentUpdates.countForKernel} desk={shown ? activeDesk(shown) : null} deskOverviewOpen={overlay === "desks"} windowAudio={windowAudioFor} hiddenDeskAudio={hiddenDeskAudio}
         topBarAutoHide={topBarAutoHide} onToggleTopBar={toggleTopBar} headersHidden={headersHidden} onToggleHeaders={toggleHeaders} fullscreen={fullscreen.active} onToggleFullscreen={fullscreen.toggle}
         onClose={windowClose.requestClose} onReveal={windowId => { if (!popouts.focus(windowId)) change?.(state => revealWindow(state, windowId)) }} onDesks={() => setOverlay("desks")} onShortcuts={() => setOverlay("shortcuts")} dockHidden={dock.preferences.hidden} onToggleDock={dock.toggleHidden} topBarRight={topBarRight} topBarSlotContext={topBarSlotContext} />}
       {!compact && topBarAutoHide ? <ActionControl action="bar.fixed"><button type="button" className="transient-chrome-reveal" aria-label="Show top bar"><span className="transient-chrome-pill" /></button></ActionControl> : null}

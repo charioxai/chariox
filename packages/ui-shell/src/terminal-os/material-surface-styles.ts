@@ -109,14 +109,14 @@ ${shell} :is(.tab-subwindow,.app-dev-mode-panel,.app-view-agent-pane.placement-f
   box-shadow: var(--lift) !important;
 }
 /* New & late-mounted surfaces: keep glass parity above lazy <style> blocks. */
-${shell} .center-view .center-card .work-icon-action.work-choice:not(.primary):not(:hover):not(:focus-visible) {
+${shell} :is(.center-view .center-card, .notification-banner) .work-icon-action.work-choice:not(.primary):not(:hover):not(:focus-visible) {
   background: var(--mist);
   border-color: var(--edge);
   border-radius: var(--button-curve);
   corner-shape: var(--cut, round);
   box-shadow: var(--glass-shine-top);
 }
-${shell} .center-view .center-card .work-icon-action.work-choice {
+${shell} :is(.center-view .center-card, .notification-banner) .work-icon-action.work-choice {
   border-radius: var(--button-curve);
   corner-shape: var(--cut, round);
 }

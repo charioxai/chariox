@@ -75,6 +75,7 @@ export interface KernelDevice {
   }
   readonly power: {
     status(kernelId: KernelId): Promise<PowerState>
+    setBatterySaving(kernelId: KernelId, enabled: boolean): Promise<PowerState>
   }
   readonly location: {
     status(kernelId: KernelId): Promise<LocationState>
@@ -164,7 +165,10 @@ export function startKernelDevice(request: Request): KernelDevice {
       status: kernelId => ask(kernelId, { op: "display", action: "status" }, displayStateOf),
       setBrightness: (kernelId, percent) => ask(kernelId, { op: "display", action: "set_brightness", percent }, displayStateOf),
     },
-    power: { status: kernelId => ask(kernelId, { op: "power", action: "status" }, powerStateOf) },
+    power: {
+      status: kernelId => ask(kernelId, { op: "power", action: "status" }, powerStateOf),
+      setBatterySaving: (kernelId, enabled) => ask(kernelId, { op: "power", action: "set_battery_saving", enabled }, powerStateOf),
+    },
     location: {
       status: kernelId => ask(kernelId, { op: "location", action: "status" }, locationStateOf),
       setEnabled: (kernelId, enabled) => ask(kernelId, { op: "location", action: "set_enabled", enabled }, locationStateOf),

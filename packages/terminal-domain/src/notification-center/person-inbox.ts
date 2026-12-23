@@ -46,7 +46,7 @@ export interface AppNotificationRuleEntry {
   readonly rule: AppNotificationRule
 }
 
-/** A kernel-owned action a notice carries: sign in to a provider account, open Phone, open Messages, or open an installed App. */
+/** A kernel-owned action a notice carries: sign in to a provider account, open Phone, open Messages, open an installed App, or turn battery saving on. */
 export type PersonInboxNoticeAction =
   | {
       readonly kind: "provider_sign_in"
@@ -74,6 +74,12 @@ export type PersonInboxNoticeAction =
       readonly itemId: string | null
       readonly itemData: unknown
       readonly label: string
+    }
+  | {
+      readonly kind: "turn_on_battery_saving"
+      readonly kernelId: string
+      readonly label: string
+      readonly dismissLabel: string
     }
 
 export interface PersonInboxNotice {
@@ -206,6 +212,10 @@ function readNoticeAction(value: unknown): PersonInboxNoticeAction | null {
     if (!kernelId || !appId || !label) return null
     const itemData = "item_data" in value ? value.item_data : "itemData" in value ? value.itemData : null
     return { kind: "open_app", kernelId, appId, itemId: text(value.item_id) ?? text(value.itemId) ?? null, itemData: itemData ?? null, label }
+  }
+  if (value.kind === "turn_on_battery_saving") {
+    const kernelId = text(value.kernel_id) ?? text(value.kernelId), label = text(value.label), dismissLabel = text(value.dismiss_label) ?? text(value.dismissLabel)
+    return kernelId && label && dismissLabel ? { kind: "turn_on_battery_saving", kernelId, label, dismissLabel } : null
   }
   return null
 }
