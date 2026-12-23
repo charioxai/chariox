@@ -80,6 +80,10 @@ struct Worker {
     said: Vec<Said>,
     /// How many of them the home acknowledged.
     acknowledged: u64,
+    /// How many of them the home was sent.
+    said_sent: usize,
+    /// How many of them belong to the turns before the latest prompt.
+    said_before: usize,
     /// The questions for output answered with nothing new.
     asked_in_vain: usize,
 }
@@ -205,7 +209,12 @@ impl Worker {
         acknowledged: u64,
     ) -> RelayPeerResponse {
         self.acknowledged = self.acknowledged.max(acknowledged);
-        let said = self.said.get(self.acknowledged as usize).cloned();
+        let next = self.acknowledged as usize;
+        let said = self.said.get(next).cloned();
+        if said.is_some() {
+            self.overlapped |= next < self.said_before;
+            self.said_sent = self.said_sent.max(next + 1);
+        }
         self.asked_in_vain += usize::from(said.is_none());
         let projection_sequence = said.is_some().then_some(self.acknowledged + 1);
         let (output_chunks, completion) = said.unzip();
@@ -260,7 +269,8 @@ impl Worker {
                 self.overlapped |= !first
                     && (!self.first_run_over
                         || (self.rest && !self.rest_sent)
-                        || self.acknowledged < self.said.len() as u64);
+                        || self.said_sent < self.said.len());
+                self.said_before = self.said.len();
                 self.submitted.push(home_prompt_id.clone());
                 if first && self.first_submit == Answer::Never {
                     return None;
@@ -569,6 +579,8 @@ impl StopWorld {
             ends_before_stop: false,
             said: Vec::new(),
             acknowledged: 0,
+            said_sent: 0,
+            said_before: 0,
             asked_in_vain: 0,
         }));
         let (stop_worker_tx, mut stop_worker_rx) = oneshot::channel::<()>();
@@ -1558,8 +1570,15 @@ async fn the_run_that_outlives_a_stop_holds_a_later_background_command(ends_befo
         sleep(Duration::from_millis(20)).await;
     }
     let waiting = world.message(WAITING).await;
-    world.worker.lock().unwrap().ends_before_stop = ends_before_stop;
+    {
+        // The turn's own ending is on its way while the home ends the turn: an ending that arrives
+        // in time settles it before Stop has to.
+        let mut worker = world.worker.lock().unwrap();
+        worker.ends_before_stop = ends_before_stop;
+        worker.holds_completion = ends_before_stop;
+    }
     world.stop_turn(&first).await;
+    world.worker.lock().unwrap().holds_completion = false;
     if !ends_before_stop {
         // The run settles only after the home has ended the turn.
         world.worker.lock().unwrap().end_first_turn_of_one_run();
