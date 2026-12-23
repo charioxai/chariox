@@ -263,18 +263,20 @@ impl KernelRuntimeState {
     }
 
     /// Asks until every run is over and its rest is taken. `Some`: why one of them is not, once
-    /// the patience is used up.
+    /// the patience is used up. A worker that said each time in all of it that it has no such turn
+    /// is believed: one that restores its turns has done so by then.
     async fn settle_stopped_runs(
         &self,
         runs: Vec<UnstoppedWorkerRun>,
         next_prompt_id: Option<&str>,
     ) -> Result<Option<&'static str>, DaemonError> {
-        let started = tokio::time::Instant::now();
-        let mut open = runs;
+        // Counted from the end of the first round, so that every run was asked for all of it.
+        let mut all_asked_at = None;
+        let mut open: Vec<_> = runs.into_iter().map(|run| (run, true)).collect();
         loop {
             let mut unfinished = Vec::new();
             let mut silent = false;
-            for mut run in open {
+            for (mut run, mut always_absent) in open {
                 let known_over = self
                     .stops_not_over_where(|other| same_stop(other, &run))?
                     .is_empty();
@@ -292,19 +294,33 @@ impl KernelRuntimeState {
                     .take_rest_of_stopped_run(&run, asked, next_prompt_id)
                     .await?;
                 silent |= answer == WorkerStopAnswer::Silent;
+                always_absent &= answer == WorkerStopAnswer::Absent;
                 if answer == WorkerStopAnswer::Stopped
                     || (answer == WorkerStopAnswer::Absent && run.taken)
                 {
                     self.discharge_worker_stop(run)?;
                 } else {
-                    unfinished.push(run);
+                    unfinished.push((run, always_absent));
                 }
+            }
+            let patience_is_over = all_asked_at
+                .get_or_insert_with(tokio::time::Instant::now)
+                .elapsed()
+                >= EARLIER_RUN_STOP_PATIENCE;
+            if patience_is_over {
+                let (over, rest): (Vec<_>, Vec<_>) = unfinished
+                    .into_iter()
+                    .partition(|(_, always_absent)| *always_absent);
+                for (run, _) in over {
+                    self.discharge_worker_stop(run)?;
+                }
+                unfinished = rest;
             }
             if unfinished.is_empty() {
                 return Ok(None);
             }
             open = unfinished;
-            if started.elapsed() >= EARLIER_RUN_STOP_PATIENCE {
+            if patience_is_over {
                 return Ok(Some(if silent {
                     "The machine this agent works on does not answer"
                 } else {
