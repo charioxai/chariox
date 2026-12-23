@@ -185,6 +185,16 @@ const WHEEL_STEP_MAX = 10000
 // B3: the pointer's own actions (a hover move, a leave): the newest replaces a queued one, and nothing waits for them.
 const pointerOnly = (action: Mirror2Input): boolean => action.kind === 'move' || action.kind === 'leave'
 const HISTORY: Record<string, Chord> = { historyUndo: { kind: 'key', key: 'z', modifiers: 2 }, historyRedo: { kind: 'key', key: 'z', modifiers: 10 } }
+// A key kept with its modifiers for the video, as this copy sends it. Null: the copy has no such combination.
+const keptChord = ({ key, modifiers }: Chord): Mirror2Action | Chord | null => {
+  if (!modifiers) return { kind: 'key', key }
+  if (modifiers === 8) return shiftedKey(key)
+  const shift = (modifiers & 8) > 0
+  if (modifiers & 1) return null
+  if (/^z$/i.test(key)) return HISTORY[shift ? 'historyRedo' : 'historyUndo']!
+  if (shift) return null
+  return /^y$/i.test(key) ? HISTORY.historyRedo! : /^k$/i.test(key) ? { kind: 'key', key: 'k', modifiers: 2 } : key === 'Enter' ? { kind: 'key', key, modifiers: 2 } : null
+}
 // Controls whose state the viewer's own UI commits (its popup or picker); protocol 492 `set` carries the result.
 const PICKED = new Set('date time datetime-local month week color range'.split(' '))
 const LIVE_PICKED = new Set(['range', 'color'])
@@ -601,9 +611,10 @@ export class BrowserMirror2Renderer {
   typeFor(document_id: string, action: Mirror2Action | Chord): void {
     // One letter is a key press, as when it is typed on the page: a page without a field of its own hears it too.
     // A key kept with its Shift for the video goes by the name it has here.
-    const named = action.kind === 'text' ? keyAction(action.text, false)
-      : 'modifiers' in action && action.modifiers === 8 ? shiftedKey(action.key) : null
-    this.typeAhead.push({ action: named ?? action, at: performance.now(), page: document_id })
+    const named = action.kind === 'text' ? keyAction(action.text, false) ?? action : 'modifiers' in action ? keptChord(action) : action
+    // The copy has no name for this combination: sent as it is, it would arrive as an undo.
+    if (!named) { this.onInputDropped?.('chord'); return }
+    this.typeAhead.push({ action: named, at: performance.now(), page: document_id })
     this.flushTypeAhead()
   }
   releaseTypeAhead(): void { if (this.typeAhead.length) this.flushTypeAhead() }

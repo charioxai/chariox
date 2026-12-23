@@ -201,3 +201,12 @@ test("row 1698: a letter that waited reaches the copy as a key press, so a page 
   // Named keys only: a key that still carried its modifiers here would be sent as one of the undo and redo chords.
   assert.deepEqual(copy.typeAhead.map(({ action, page }) => ({ action, page })), [{ kind: "key", key: "c" }, { kind: "key", key: "Enter" }, { kind: "key", key: "Shift+Enter" }, { kind: "key", key: "Shift+ArrowLeft" }, { kind: "key", key: "Shift+PageUp" }, { kind: "key", key: "Shift+PageDown" }, { kind: "key", key: "Shift+Space" }, { kind: "key", key: "Backspace" }, { kind: "text", text: "pasted words" }].map(action => ({ action, page: "new" })))
 })
+
+test("row 1698: a key kept with Ctrl for the video is no undo on the page's copy", () => {
+  const dropped: string[] = [], copy = { typeAhead: [] as { action: object }[], flushTypeAhead() {}, onInputDropped: (why: string) => dropped.push(why) }
+  const press = (key: string, modifiers: number) => BrowserMirror2Renderer.prototype.typeFor.call(copy as never, "new", { kind: "key", key, modifiers })
+  press("a", 2); press("ArrowLeft", 2); press("ArrowLeft", 10); press("x", 4); press("Tab", 1)
+  assert.deepEqual(copy.typeAhead, []); assert.equal(dropped.length, 5)
+  press("z", 2); press("Z", 10); press("y", 2); press("k", 2); press("Enter", 2); press("Enter", 0)
+  assert.deepEqual(copy.typeAhead.map(({ action }) => action), [{ kind: "key", key: "z", modifiers: 2 }, { kind: "key", key: "z", modifiers: 10 }, { kind: "key", key: "z", modifiers: 10 }, { kind: "key", key: "k", modifiers: 2 }, { kind: "key", key: "Enter", modifiers: 2 }, { kind: "key", key: "Enter" }])
+})
