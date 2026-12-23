@@ -757,6 +757,21 @@ mod tests {
         let threads = store.list_sms_threads("owner", 10, None).unwrap();
         assert_eq!(threads.len(), 1);
         assert_eq!(threads[0].last_message_preview, "KEPTWORDS");
+
+        // A restart brings nothing back, neither from the log nor from the file.
+        drop(store);
+        let store = DurableKernelStateStore::open(dir.path().join("state.sqlite3")).unwrap();
+        assert!(!holds(dir.path(), "GONEWORDS"));
+        assert!(store.find_sms_thread("owner", "0001").unwrap().is_none());
+        assert!(store.get_sms_message("owner", "two").unwrap().is_none());
+        assert_eq!(
+            store.get_sms_message("owner", "one").unwrap().unwrap().body,
+            "KEPTWORDS"
+        );
+        let notices = store
+            .person_inbox_all_notices("owner", 1_900_000_000_001)
+            .unwrap();
+        assert!(notices.is_empty(), "{notices:?}");
     }
 
     /// An older kernel wrote the texts into the log. The first start takes them out, also after a while on the older
