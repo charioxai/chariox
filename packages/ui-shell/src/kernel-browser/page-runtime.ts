@@ -19,7 +19,7 @@ import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.j
 import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure, isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
 import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type TypingAction } from "../kernel/mirror-typing-hold.js"
 import { captureRecoveryTyping, type RecoveryCapture } from "./recovery-typing.js"
-import { pageOfFrame } from "../kernel/mirror-input-page.js"
+import { pageOfFrame, staysOnSite } from "../kernel/mirror-input-page.js"
 import { LinkProbe } from "@chariox/kernel-transport/link-probe"
 import { Mirror2RegionConsumer, pageRegionMinimumProtocolVersion, type Mirror2RegionBinding } from '../kernel/browser-mirror2-regions.js'
 import { BrowserMirrorFlow, MirrorAttachmentChanged, MirrorFlowClosed } from "./mirror-transport.js"
@@ -246,7 +246,9 @@ export function startBrowserPage(options: {
   const displayInputs=new Set<Promise<unknown>>()
   // Typing that arrives while the video has no displayed document (a new subscription before its first frame, or a
   // reconnect) is kept in order and sent once a document shows, as the mirror keeps what is typed while it reconnects.
-  const heldTyping:KernelBrowserInput[]=[]
+  const heldTyping:{value:KernelBrowserInput;page:string|undefined}[]=[]
+  // The document last on screen, as copy or as video: what is typed while the video has none was typed for it.
+  let shownDocument:string|undefined
   let heldTimer:ReturnType<typeof setTimeout>|undefined
   const dropHeldTyping=()=>{heldTyping.length=0;clearTimeout(heldTimer);heldTimer=undefined}
   const teardownMs=options.teardownMs??3000
@@ -431,6 +433,7 @@ export function startBrowserPage(options: {
       mirrorPixels={width:mirrorViewport.width*packet.device_scale_factor,height:mirrorViewport.height*packet.device_scale_factor}
       if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.hidden=true
       videoPainted=false
+      shownDocument=packet.document_id
       dropHeldTyping()
       options.onMode("mirror")
       const position = JSON.stringify([packet.scroll, packet.focused, packet.selection, packet.fragment])
@@ -815,7 +818,9 @@ export function startBrowserPage(options: {
     return false
   }
   // A display that reports documents is ready once it names one; one that does not report any always is.
-  const videoShowsDocument=()=>Boolean(transition?.showing||display&&(!("documentId" in display)||display.documentId))
+  const videoDocument=():string|undefined=>transition?.showing?transition.shownDocument:display?.documentId
+  const videoReportsDocuments=()=>Boolean(transition?.showing||display&&"documentId" in display)
+  const videoShowsDocument=()=>Boolean(transition?.showing||display&&(!videoReportsDocuments()||display.documentId))
   const sendDisplayInput=(value:KernelBrowserInput)=>{
     if(!active||options.inputAllowed?.()===false)return
     const pending=transition?.showing?transition.input(value):display!.input(value)
@@ -824,7 +829,13 @@ export function startBrowserPage(options: {
   }
   // Sent without waiting for replies, like live typing: the kernel takes display input in arrival order.
   const flushHeldTyping=()=>{
-    while(active&&heldTyping.length&&videoShowsDocument())sendDisplayInput(heldTyping.shift()!)
+    let lost=false
+    while(active&&heldTyping.length&&videoShowsDocument()){
+      const {value,page}=heldTyping.shift()!
+      if(!videoReportsDocuments()||staysOnSite(page,videoDocument()))sendDisplayInput(value);else lost=true
+    }
+    if(lost)options.onError("Another page opened, so what you typed was dropped. Type it again.")
+    shownDocument=videoDocument()??shownDocument
     if(!heldTyping.length){clearTimeout(heldTimer);heldTimer=undefined}
   }
   const done=run().finally(async()=>{releaseHeld();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{})})
@@ -887,7 +898,7 @@ export function startBrowserPage(options: {
       if(!active||options.inputAllowed?.()===false)return
       if(active&&(value.kind==="text"||value.kind==="key")&&(heldTyping.length||!videoShowsDocument())){
         if(heldTyping.length>=HELD_TYPING_LIMIT){options.onError("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
-        heldTyping.push(value)
+        heldTyping.push({value,page:shownDocument})
         heldTimer??=setTimeout(()=>{dropHeldTyping();if(active)options.onError("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
         flushHeldTyping()
         return

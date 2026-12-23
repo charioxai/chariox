@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
+import { notePageSite } from "../kernel/mirror-input-page.js"
 import { startBrowserPage } from "./page-runtime.js"
 
 const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0))
@@ -308,4 +309,43 @@ test("MP-08/MP-10 runtime.close() during an active background probe closes both 
   await runtime.close()
   assert.equal(displayClosed, true, "live video must close on runtime.close()")
   assert.equal(probeClosed, true, "in-flight background probe must close on runtime.close()")
+})
+
+for (const site of ["same", "other", "unknown"] as const) test(`row 1667: typing kept while the video reconnects ${site === "same" ? "goes on to the same page" : `never reaches ${site === "other" ? "another site" : "a page whose site is unknown"}, and the person is told`}`, async () => {
+  const { container, canvas } = fakeSurface()
+  Object.assign(canvas, { hidden: true, focus() {} })
+  const sent: string[] = [], lost: string[] = [], shown: ((changed: boolean) => void)[] = []
+  let handlers: any, document: string | undefined = "kept-1"
+  notePageSite("kept-1", "https://shop.example/"); notePageSite("kept-2", "https://bank.example/")
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError: message => { if (message) lost.push(message) }, onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        handlers ??= h
+        return { renderer: { frame: { focus() {} }, painted: true, documentId: "kept-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
+      }) as any,
+      display: (async () => ({
+        tabDisplay: true, viewport: { width: 910, height: 460 }, get documentId() { return document }, park: async () => {},
+        next: () => new Promise<boolean>(resolve => { shown.push(resolve) }),
+        input: async (value: { text?: string }) => { sent.push(String(value.text)) }, close: async () => {},
+      })) as any,
+    },
+  )
+  await tick()
+  handlers.packet({ wire: 2, sequence: 1, document_id: "kept-1", reset: true, snapshot_complete: true, css_width: 910, css_height: 460, scroll: [0, 0] })
+  await new Promise(resolve => setTimeout(resolve, 260))
+  handlers.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+  await tick(); shown.at(-1)!(true); await tick(); await tick()
+  document = undefined
+  runtime.input({ kind: "text", text: "secret" }); await tick()
+  assert.deepEqual(sent, [], "the video has no page now")
+  document = { same: "kept-1", other: "kept-2", unknown: "kept-3" }[site]
+  for (let i = 0; i < 40 && !sent.length && !lost.length; i++) { shown.at(-1)!(true); await new Promise(resolve => setTimeout(resolve, 20)) }
+  assert.deepEqual(sent, site === "same" ? ["secret"] : [])
+  assert.equal(lost.length, site === "same" ? 0 : 1)
+  const closing = runtime.close(); for (const resolve of shown) resolve(false); await closing
 })
