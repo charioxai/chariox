@@ -4,6 +4,7 @@
 // Consumes the kernel's PersonInbox projection directly: once per terminal and card, hides on close/auto-hide
 // without touching the center, and hides everywhere when answered/withdrawn/handled.
 import type { PersonInboxCard } from "@chariox/terminal-domain"
+import { appInstallNoticeSummary } from "@chariox/terminal-domain/passkeys/app-install"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 
@@ -153,6 +154,19 @@ export function bannerContent(entry: InboxEntry, options?: { readonly locked?: b
 
   if (entry.card.kind === "needs_you") {
     const { interaction } = entry.card
+    if (interaction.appInstall) {
+      const installNotice = appInstallNoticeSummary(interaction.appInstall, projected.originName)
+      const appMeta = appSenderMeta(projected.appId ?? "app", installNotice.displayName)
+      return {
+        icon: appMeta.icon,
+        senderLabel: appMeta.label,
+        machineLabel: machine,
+        originLabel: joinOrigin(appMeta.label, machine),
+        title: installNotice.heading,
+        preview: installNotice.summary || null,
+        kindLabel: "Needs you",
+      }
+    }
     const isSmsReply = interaction.id.startsWith("sms-reply-")
     // Only an access request comes from an external agent; the kernel-wide board also holds this machine's own cards.
     const isExternalAccess = interaction.cardType === "kernel_access_grant"

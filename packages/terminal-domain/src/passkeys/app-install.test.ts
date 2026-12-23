@@ -3,7 +3,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { appInstallAccounts, appInstallFromWire, appInstallSummary } from "./app-install.js"
+import { appInstallAccounts, appInstallDisplayName, appInstallFromWire, appInstallNoticeSummary, appInstallSummary } from "./app-install.js"
 import { appAccountGranted, appInstallFailureReason, grantAppAccountRequest, readAppInstallOperation, readRaisedAccountBindings } from "./app-install-follow.js"
 import { appInstallVoiceAccess, appInstallVoiceCapabilities, appVoiceProviderBound, appVoiceProviderFailureReason, bindAppVoiceProviderRequest, filterVoiceProvidersForApp, parseVoiceCapabilitiesFromWire } from "./app-install-voice.js"
 import { passkeyPromptsFromEvent } from "./passkey-prompts.js"
@@ -85,6 +85,32 @@ test("an update and a reinstall say so, and an App with no capabilities says it 
   assert.equal(appInstallSummary(appInstallFromWire({ ...wire, operation: "update" })!).heading, "Update dev.acme.notes")
   assert.equal(appInstallSummary(appInstallFromWire({ ...wire, operation: "reinstall" })!).heading, "Reinstall dev.acme.notes")
   assert.deepEqual(appInstallSummary(appInstallFromWire({ ...wire, review: { ...review, capabilities: {} } })!).access, ["No access beyond its own data"])
+})
+
+test("row 1668: appInstallDisplayName and appInstallNoticeSummary use human names and plain capability text for install, update and reinstall", () => {
+  const mailReview = {
+    appId: "com.chariox.mail",
+    version: "0.1.1",
+    publisherName: "Chariox",
+    capabilities: { tcp: { allowedPorts: [143, 443, 465, 587, 993, 2525], allowDynamicHosts: true } },
+  }
+  assert.equal(appInstallDisplayName(mailReview), "Mail")
+  assert.equal(appInstallDisplayName({ ...mailReview, displayName: "Chariox Mail" }), "Chariox Mail")
+  assert.equal(appInstallDisplayName({ ...mailReview, displayName: "Chariox Mail" }, "Mail"), "Mail")
+  assert.equal(appInstallDisplayName({ appId: "com.example.my-notes" }), "My Notes")
+
+  const installNotice = appInstallNoticeSummary(appInstallFromWire({ request_id: "i1", operation: "install", review: mailReview })!)
+  assert.equal(installNotice.heading, "Install Mail?")
+  assert.equal(installNotice.summary, "Connects to any server (ports 143, 443, 465, 587, 993, 2525).")
+  assert.equal(installNotice.oneLine, "Install Mail? Connects to any server (ports 143, 443, 465, 587, 993, 2525).")
+
+  const updateNotice = appInstallNoticeSummary(appInstallFromWire({ request_id: "i2", operation: "update", review: mailReview })!)
+  assert.equal(updateNotice.heading, "Update Mail?")
+  assert.equal(updateNotice.oneLine, "Update Mail? Connects to any server (ports 143, 443, 465, 587, 993, 2525).")
+
+  const reinstallNotice = appInstallNoticeSummary(appInstallFromWire({ request_id: "i3", operation: "reinstall", review: { appId: "com.chariox.camera", capabilities: { deviceCamera: true } } })!)
+  assert.equal(reinstallNotice.heading, "Reinstall Camera?")
+  assert.equal(reinstallNotice.oneLine, "Reinstall Camera? Use this machine's camera.")
 })
 
 test("capabilities.tcp and capabilities.deviceCamera report actual access in plain words", () => {

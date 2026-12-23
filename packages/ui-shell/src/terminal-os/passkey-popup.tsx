@@ -14,7 +14,7 @@ import { UNTIL_AGENT_EXITS, type AccessLifetime } from "@chariox/terminal-domain
 import type { InteractionPasskeyProof, InteractionSecretAnswer } from "@chariox/terminal-domain"
 import type { KernelId, PasskeyPopupEntry, PasskeyPopupState } from "@chariox/terminal-domain"
 import { createStore, kernelsResource, storeCatalogResource } from "@chariox/terminal-domain"
-import { appInstallSummary } from "@chariox/terminal-domain/passkeys/app-install"
+import { appInstallDisplayName, appInstallSummary } from "@chariox/terminal-domain/passkeys/app-install"
 import { appInstallVoiceAccess, appInstallVoiceCapabilities, bindInstalledAppVoiceProvider, filterVoiceProvidersForApp, queryKernelVoiceProviders, type VoiceCapabilityProvider } from "@chariox/terminal-domain/passkeys/app-install-voice"
 import { useOptionalResource } from "./data/use-resource.js"
 import { resolveAccessCardCopy, splitAccessRequester } from "./access-card-copy.js"
@@ -244,10 +244,7 @@ const PasskeyPopupActive = memo(function PasskeyPopupActive({
   const storeMatch = installAppId && storeCatalogView.state === "data"
     ? storeCatalogView.data.apps.find(candidate => candidate.appId === installAppId) ?? null
     : null
-  const reviewDisplayName = prompt.appInstall && typeof prompt.appInstall.review["displayName"] === "string" && prompt.appInstall.review["displayName"].trim()
-    ? prompt.appInstall.review["displayName"].trim()
-    : null
-  const installDisplayName = storeMatch?.displayName ?? reviewDisplayName ?? installAppId ?? ""
+  const installDisplayName = prompt.appInstall ? appInstallDisplayName(prompt.appInstall.review, storeMatch?.displayName) : ""
   const installHeadingTemplate = prompt.appInstall?.operation === "update"
     ? runtimeCardCopy.app_install.update_heading
     : prompt.appInstall?.operation === "reinstall"

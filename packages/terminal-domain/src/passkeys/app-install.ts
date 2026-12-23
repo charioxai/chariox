@@ -114,6 +114,49 @@ function networkAccessLines(network: unknown): string[] {
 
 const installCopy = runtimeCardCopy.app_install
 
+function friendlyAppIdName(appId: string): string {
+  const trimmed = appId.trim()
+  if (!trimmed.includes(".")) return trimmed
+  const segment = trimmed.split(".").filter(Boolean).at(-1) ?? trimmed
+  const words = segment.split(/[-_]+/).filter(Boolean).map(word => `${word.slice(0, 1).toUpperCase()}${word.slice(1)}`)
+  return words.length > 0 ? words.join(" ") : trimmed
+}
+
+/** The App's display name for cards and notices: preferred catalog/origin name, signed review name, or a readable fallback from its reverse-DNS id. */
+export function appInstallDisplayName(review: Readonly<Record<string, unknown>>, preferredName?: string | null): string {
+  const appId = text(review["appId"]) ? review["appId"].trim() : ""
+  if (text(preferredName) && preferredName.trim() !== appId) return preferredName.trim()
+  if (text(review["displayName"])) return review["displayName"].trim()
+  if (text(review["display_name"])) return review["display_name"].trim()
+  return appId ? friendlyAppIdName(appId) : ""
+}
+
+export interface AppInstallNoticeSummary {
+  readonly displayName: string
+  /** "Install Mail?", "Update Mail?" or "Reinstall Mail?". */
+  readonly heading: string
+  /** Plain-language capabilities in one short sentence matching the install card. */
+  readonly summary: string
+  /** One-line combination of heading and capabilities for notification rows. */
+  readonly oneLine: string
+}
+
+/** Short plain-language summary for notice banners and notification rows, matching the approval card without raw JSON. */
+export function appInstallNoticeSummary(install: AppInstallPrompt, preferredName?: string | null): AppInstallNoticeSummary {
+  const displayName = appInstallDisplayName(install.review, preferredName)
+  const template = install.operation === "update"
+    ? installCopy.update_heading
+    : install.operation === "reinstall"
+      ? installCopy.reinstall_heading
+      : installCopy.install_heading
+  const heading = template.replace("{name}", displayName)
+  const { access } = appInstallSummary(install)
+  const joined = access.join("; ").trim()
+  const summary = joined ? (/[.!?]$/.test(joined) ? joined : `${joined}.`) : ""
+  const oneLine = summary ? `${heading} ${summary}` : heading
+  return { displayName, heading, summary, oneLine }
+}
+
 function tcpAccessLine(tcp: unknown): string | null {
   if (!record(tcp)) return null
   const dynamic = tcp["allowDynamicHosts"] === true

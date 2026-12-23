@@ -9,6 +9,7 @@ import { parseVaultUnlockDuration, type VaultUnlockDuration } from "../vault/unl
 import { isPaymentCardInteraction, readPaymentApproval, type PaymentApproval } from "../vault/payment-approval.js"
 import { isAppConfirmationInteraction, readAppConfirmation, type AppConfirmation } from "./app-confirmation.js"
 import { kernelAccessRequester, type KernelAccessRequester } from "../passkeys/kernel-access-requester.js"
+import { appInstallFromWire, type AppInstallPrompt } from "../passkeys/app-install-wire.js"
 import { sudoPresentation, type SudoRequestPresentation } from "../passkeys/passkey-prompts.js"
 import { readJobEstimate, type JobEstimate } from "./remote-jobs.js"
 import { isStripeUsageLimitCard, readUsageLimit, type RoomUsageLimit } from "./usage-limit-stop.js"
@@ -187,6 +188,8 @@ export interface RoomInteraction {
   readonly fileExport?: { readonly operationId: string }
   /** Structured sudo presentation carried by the kernel on `sudo_task_approval` cards. */
   readonly sudoRequest?: SudoRequestPresentation
+  /** Structured App install/update/reinstall review carried by the kernel on `app_install` cards. */
+  readonly appInstall?: AppInstallPrompt
 }
 function readBrowserTabId(raw:Record<string,unknown>):string {
   const view=record(raw.view)
@@ -568,8 +571,9 @@ function readInteractionPresentation(raw: Record<string, unknown>): RoomInteract
   const requester = kernelAccessRequester(raw.requester)
   const payment = isPaymentCardInteraction(id) ? readPaymentApproval(raw.payment) : undefined
   const appConfirmation = isAppConfirmationInteraction(id) ? readAppConfirmation(raw.app_confirmation) : undefined
+  const appInstall = appInstallFromWire(raw.app_install)
   const sudoRequest = sudoPresentation(raw.sudo_request)
-  return { cardType: text(raw.card_type), id, agentId, shownInAgentId: text(raw.shown_in_agent_id) || agentId || text(raw.related_agent_id) || null, askerName: text(raw.asker_name) || null, kind: raw.kind === "permission" ? "permission" as const : "choice" as const, level, title: text(raw.title), message, requestedAtMs: typeof raw.requested_at_ms === "number" ? raw.requested_at_ms : 0, choices, customChoice, ...(call ? { call } : {}), ...(requester ? { requester } : {}), ...(browserRegion ? { browserRegion, ...(readRoomBrowserBinding(raw.view) ? { browserRoom: readRoomBrowserBinding(raw.view)! } : {}) } : {}), ...(browserTabId ? { browserTabId } : {}), ...(payment ? { payment } : {}), ...(appConfirmation ? { appConfirmation } : {}), ...(sudoRequest ? { sudoRequest } : {}) }
+  return { cardType: text(raw.card_type), id, agentId, shownInAgentId: text(raw.shown_in_agent_id) || agentId || text(raw.related_agent_id) || null, askerName: text(raw.asker_name) || null, kind: raw.kind === "permission" ? "permission" as const : "choice" as const, level, title: text(raw.title), message, requestedAtMs: typeof raw.requested_at_ms === "number" ? raw.requested_at_ms : 0, choices, customChoice, ...(call ? { call } : {}), ...(requester ? { requester } : {}), ...(browserRegion ? { browserRegion, ...(readRoomBrowserBinding(raw.view) ? { browserRoom: readRoomBrowserBinding(raw.view)! } : {}) } : {}), ...(browserTabId ? { browserTabId } : {}), ...(payment ? { payment } : {}), ...(appConfirmation ? { appConfirmation } : {}), ...(appInstall ? { appInstall } : {}), ...(sudoRequest ? { sudoRequest } : {}) }
 }
 
 /** The live sudo windows of one Room from the kernel's access-grant list; a malformed entry is left out. */

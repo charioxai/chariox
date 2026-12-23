@@ -10,6 +10,7 @@ import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import { reportUiError } from "./ui-error.js"
 import { copyWording, customReplyProblem, isBlockedWorkDecision, isStoppedWork, sudoCardContent, vaultUnlockDurationKey, type RoomInteraction, type RoomInteractionChoice, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
+import { appInstallNoticeSummary, appInstallSummary } from "@chariox/terminal-domain/passkeys/app-install"
 import { resolveAccessCardCopy, splitAccessRequester } from "./access-card-copy.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
 import { ActionControl } from "./action-control.js"
@@ -54,6 +55,7 @@ const isMachineRequest = (interaction: RoomInteraction) => interaction.id.starts
 export function cardText(interaction: RoomInteraction): string {
   // A blocked task's card says what happened in its own words; the stripe's kind already says what it is.
   if (isBlockedWorkDecision(interaction)) return interaction.message
+  if (interaction.appInstall) return appInstallNoticeSummary(interaction.appInstall).oneLine
   if (interaction.cardType === "sudo_task_approval" || interaction.sudoRequest) {
     const sudo = sudoCardContent({ title: interaction.title, message: interaction.message, sudoRequest: interaction.sudoRequest })
     return sudo.request ? `${sudo.title} · ${sudo.request}` : sudo.title
@@ -115,7 +117,7 @@ export const InlineReply = memo(function InlineReply({ custom, primary, disabled
 })
 
 /** What a request asks, apart from where its page region currently is: a request the kernel changed under the same id differs. */
-const requestSignature = (interaction: RoomInteraction) => JSON.stringify([interaction.requestedAtMs, interaction.kind, interaction.level, interaction.title, interaction.message, interaction.choices.map(choice => [choice.id, choice.label]), interaction.customChoice, interaction.payment ?? null, interaction.appConfirmation ?? null, interaction.filePick?.operationId ?? null])
+const requestSignature = (interaction: RoomInteraction) => JSON.stringify([interaction.requestedAtMs, interaction.kind, interaction.level, interaction.title, interaction.message, interaction.choices.map(choice => [choice.id, choice.label]), interaction.customChoice, interaction.payment ?? null, interaction.appConfirmation ?? null, interaction.appInstall?.requestId ?? null, interaction.filePick?.operationId ?? null])
 
 export interface InteractionCardRenderContext {
   readonly interaction: RoomInteraction
@@ -219,7 +221,7 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
         const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && (!confirming || inlineConfirm || isAppConfirmationCancelChoice(choice)) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles))
         const leading = leadingChoice(interaction)
 
-        const shortenedMessage = words !== null && !words.includes(interaction.message)
+        const shortenedMessage = !interaction.appInstall && words !== null && !words.includes(interaction.message)
         const hasInlineReply = Boolean(interaction.customChoice && !unlock && !interaction.customChoice.secret)
         const hasWorkChoice = Boolean(
           (interaction.kind === "choice" && !unlock && tabId && actions.showPage)
@@ -271,17 +273,23 @@ const InteractionDetail = memo(function InteractionDetail({ browser, interaction
   // The kernel counts a reply's characters, so the field has no length attribute that would count UTF-16 units.
   const tooShort = custom !== null && (reply.trim().length === 0 || customReplyProblem(custom, reply) !== null)
   const hasBrowserRegion = Boolean(interaction.browserRegion && browser)
+  const appInstallNotice = interaction.appInstall ? appInstallNoticeSummary(interaction.appInstall) : null
+  const appInstallDetail = interaction.appInstall ? appInstallSummary(interaction.appInstall) : null
   const sudo = (interaction.cardType === "sudo_task_approval" || interaction.sudoRequest)
     ? sudoCardContent({ title: interaction.title, message: interaction.message, sudoRequest: interaction.sudoRequest, sessionAlias: room })
     : null
   const sudoLabels = sudo ? [room ?? sudo.room, machine].filter((value): value is string => Boolean(value)) : []
   return (
-    <Overlay label={sudo ? sudo.title : (resolved.title || kindLabel(interaction))} className={hasBrowserRegion ? "app-popup work-editor-popup browser-region-popup" : "app-popup work-editor-popup"} layer={hasBrowserRegion ? "app-popup-layer browser-region-popup-layer" : "app-popup-layer"} deferFocus={compact ? "after-transition" : false} onClose={onClose}>
+    <Overlay label={appInstallNotice ? appInstallNotice.heading : sudo ? sudo.title : (resolved.title || kindLabel(interaction))} className={hasBrowserRegion ? "app-popup work-editor-popup browser-region-popup" : "app-popup work-editor-popup"} layer={hasBrowserRegion ? "app-popup-layer browser-region-popup-layer" : "app-popup-layer"} deferFocus={compact ? "after-transition" : false} onClose={onClose}>
       <div data-interaction-detail={interaction.id}>
         <div className="app-popup-body">
           {showAccessOrigin && machine ? <p className="passkey-popup-meta" data-interaction-target-machine><strong>{runtimeCardCopy.kernel_access_grant.target_machine_label}:</strong> {machine}</p> : null}
           {isMachineRequest(interaction) && interaction.title ? <p className="interaction-message">{interaction.title}</p> : null}
-          {interaction.appConfirmation ? <AppConfirmationDetail confirmation={interaction.appConfirmation} asker={asker} title={(() => { const base = appConfirmationTitle(interaction, asker); return askedByName && !base.includes(askedByName) ? `${askedByName} · ${base}` : base })()} {...(onInspectFullInput ? { onInspectFullInput } : {})} /> : interaction.payment ? <PaymentDetail payment={interaction.payment} asker={asker} room={room} /> : sudo ? <>
+          {appInstallNotice && appInstallDetail ? <>
+            <h3 className="app-install-heading" data-app-install-heading>{appInstallNotice.heading}</h3>
+            {appInstallDetail.detail ? <p className="passkey-popup-meta">{appInstallDetail.detail}</p> : null}
+            <ul className="passkey-popup-meta" data-app-install-access>{appInstallDetail.access.map(line => <li key={line}>{line}</li>)}</ul>
+          </> : interaction.appConfirmation ? <AppConfirmationDetail confirmation={interaction.appConfirmation} asker={asker} title={(() => { const base = appConfirmationTitle(interaction, asker); return askedByName && !base.includes(askedByName) ? `${askedByName} · ${base}` : base })()} {...(onInspectFullInput ? { onInspectFullInput } : {})} /> : interaction.payment ? <PaymentDetail payment={interaction.payment} asker={asker} room={room} /> : sudo ? <>
             <p className="sudo-card-title" data-sudo-title>{sudo.title}</p>
             {sudoLabels.length > 0 ? <div className="sudo-card-labels" data-sudo-labels>{sudoLabels.map(value => <small key={value} className="sudo-card-label">{value}</small>)}</div> : null}
             {sudo.request ? <p className="interaction-message" data-sudo-request>{sudo.request}</p> : null}

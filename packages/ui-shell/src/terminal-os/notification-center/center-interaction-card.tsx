@@ -3,6 +3,7 @@
 import { memo, type ReactNode } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { isStoppedWork, sudoCardContent, type RoomInteraction } from "@chariox/terminal-domain"
+import { appInstallNoticeSummary } from "@chariox/terminal-domain/passkeys/app-install"
 import { ActionControl } from "../action-control.js"
 import type { InteractionActions } from "../interaction-stripes.js"
 import { AppConfirmationPreviewRows, appConfirmationTitle, hasInlineAppConfirmationPreview, isAppConfirmationCancelChoice } from "../app-confirmation-card.js"
@@ -54,14 +55,15 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
   const unlock = Boolean(interaction.customChoice?.secret && interaction.choices.some(choice => choice.unlock !== null))
   const tabId = interaction.browserTabId ?? interaction.browserRegion?.tab_id
   const confirming = interaction.appConfirmation
+  const appInstallNotice = interaction.appInstall ? appInstallNoticeSummary(interaction.appInstall) : null
   const sudo = (interaction.cardType === "sudo_task_approval" || interaction.sudoRequest)
     ? sudoCardContent({ title: interaction.title, message: interaction.message, sudoRequest: interaction.sudoRequest, sessionAlias: roomName })
     : null
   const inlineConfirm = hasInlineAppConfirmationPreview(interaction)
   const asker = "An agent"
   const confirmTitle = confirming ? appConfirmationTitle(interaction, asker) : ""
-  const label = confirming ? confirmTitle : interaction.payment ? `${asker} wants to pay` : sudo ? sudo.title : (interaction.title || kindLabel(interaction))
-  const words = confirming ? confirmTitle : interaction.payment ? `${asker} wants to pay at ${interaction.payment.origin.replace(/^https:\/\//, "")}` : interaction.title && requestedCommand(interaction.message) ? null : cardText(interaction)
+  const label = confirming ? confirmTitle : appInstallNotice ? appInstallNotice.heading : interaction.payment ? `${asker} wants to pay` : sudo ? sudo.title : (interaction.title || kindLabel(interaction))
+  const words = confirming ? confirmTitle : appInstallNotice ? appInstallNotice.oneLine : interaction.payment ? `${asker} wants to pay at ${interaction.payment.origin.replace(/^https:\/\//, "")}` : interaction.title && requestedCommand(interaction.message) ? null : cardText(interaction)
   const sudoLabels = sudo ? [roomName ?? (machineName !== undefined ? sudo.room : null), machineName].filter((value): value is string => Boolean(value)) : []
   const time = formatRecentTimestamp(interaction.requestedAtMs, now)
   const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && (!confirming || inlineConfirm || isAppConfirmationCancelChoice(choice)) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles))
