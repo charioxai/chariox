@@ -488,10 +488,13 @@
     display: none;
   }
 
-  /* Safe-area bottom padding on toast bar */
+  /* A notice is as wide as the page, above Compose or the buttons of the open message */
   .toast-bar {
-    bottom: calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
-    max-width: calc(100vw - var(--space-5));
+    right: var(--space-4);
+    bottom: calc(52px + 2 * var(--space-4) + env(safe-area-inset-bottom, 0px));
+    left: var(--space-4);
+    max-width: none;
+    transform: none;
   }
 }
 

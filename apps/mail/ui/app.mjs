@@ -172,12 +172,13 @@ function setStatus(text) {
 
 let toastTimer = null;
 /** `undoToken`: what the machine takes back; `undo`: what this page takes back, and says so itself. */
-function showToast(text, { undoToken = null, undo = null } = {}) {
+function showToast(text, { undoToken = null, undo = null, tone = null } = {}) {
   const bar = el('toast-bar');
   const txt = el('toast-text');
   const undoBtn = el('btn-toast-undo');
   if (!bar || !txt) return;
   txt.textContent = text;
+  bar.classList.toggle('tone-danger', tone === 'danger');
   state.lastUndo = undo ?? (undoToken ? () => undoOnMachine(undoToken) : null);
   undoBtn?.classList.toggle('hidden', !state.lastUndo);
   bar.classList.remove('hidden');
@@ -549,7 +550,7 @@ async function answer(mode, message) {
       await fetchRest(callBackend, message, ['to', 'cc']);
       await fetchRest(callBackend, message, ['text'], MAX_QUOTED_BYTES);
     } catch (err) {
-      showToast(`The whole email could not be loaded, so nothing was opened. ${err?.message || ''}`.trim());
+      showToast(`The whole email could not be loaded, so nothing was opened. ${err?.message || ''}`.trim(), { tone: 'danger' });
       return;
     } finally {
       setStatus('');
@@ -599,7 +600,7 @@ const reader = createReaderView({
         showToast(`Pictures from ${senderEmail} are always shown`);
         reader.render(state);
       } catch (err) {
-        showToast(err?.message || 'This was not saved.');
+        showToast(err?.message || 'This was not saved.', { tone: 'danger' });
       }
     },
     async onOpenExternalLink(link) {
@@ -624,7 +625,7 @@ const reader = createReaderView({
       try {
         await fetchRest(callBackend, message, ['text', 'html']);
       } catch (err) {
-        showToast(`The rest of this email was not loaded. ${err?.message || ''}`.trim());
+        showToast(`The rest of this email was not loaded. ${err?.message || ''}`.trim(), { tone: 'danger' });
       } finally {
         setStatus('');
         reader.render(state);
@@ -635,7 +636,7 @@ const reader = createReaderView({
       try {
         showToast(`Saved ${await saveReceivedFile(callBackend, messageId, file)}`);
       } catch (err) {
-        showToast(`${file.filename} was not saved. ${err?.message || ''}`.trim());
+        showToast(`${file.filename} was not saved. ${err?.message || ''}`.trim(), { tone: 'danger' });
       } finally {
         setStatus('');
       }
@@ -708,6 +709,7 @@ const composer = createComposerController({
   readReceiptEl: el('cmp-read-receipt'),
   scheduleInputEl: el('cmp-schedule'),
   autosaveStatusEl: el('compose-autosave'),
+  problemEl: el('compose-problem'),
   correspondentDatalistEl: el('correspondent-list'),
   saveDraftBtnEl: el('btn-save-draft'),
   discardBtnEl: el('btn-discard-draft'),
@@ -747,7 +749,7 @@ const composer = createComposerController({
       if (!refused) showToast(text);
       await refreshAll();
       // The bar above the list says it and stays; the same words again would only cover the buttons.
-      if (refused && el('global-banner-text').textContent !== text) showToast(text);
+      if (refused && el('global-banner-text').textContent !== text) showToast(text, { tone: 'danger' });
     },
     onOutboxUpdated: async (done, { edit = false } = {}) => {
       if (edit && done?.draftId) {
@@ -809,7 +811,7 @@ const settings = createSettingsController({
             state.identitiesByAccount[accountId] = [patch.identity];
           }
         } catch (err) {
-          showToast(err?.message || 'The account was not saved.');
+          showToast(err?.message || 'The account was not saved.', { tone: 'danger' });
           return;
         }
       }
@@ -840,7 +842,7 @@ const settings = createSettingsController({
             state.remoteImagePolicy.revokeSender(senderAddress, accountId);
           }
         } catch (err) {
-          showToast(err?.message || 'This was not saved.');
+          showToast(err?.message || 'This was not saved.', { tone: 'danger' });
           return;
         }
       } else {
@@ -913,7 +915,7 @@ async function updatePreferences(patch) {
     applyDocumentTokens();
     renderAll();
     if (settings.isOpen()) settings.render(state);
-    showToast(`The setting was not saved. ${err?.message || ''}`.trim());
+    showToast(`The setting was not saved. ${err?.message || ''}`.trim(), { tone: 'danger' });
   }
 }
 
@@ -1020,7 +1022,7 @@ async function openDraftById(draftId, { title = null } = {}) {
   try {
     hydrated = await callBackend('mail_draft_get', { draftId });
   } catch (err) {
-    showToast(err?.message || 'Draft is no longer available');
+    showToast(err?.message || 'Draft is no longer available', { tone: 'danger' });
     return false;
   }
   if (composer.isOpen()) {
@@ -1109,7 +1111,7 @@ async function openConversation(msg) {
   } catch (err) {
     if (turn !== openingTurn) return;
     setStatus('');
-    showToast(`This mail was not opened. ${err?.message || ''}`.trim());
+    showToast(`This mail was not opened. ${err?.message || ''}`.trim(), { tone: 'danger' });
   }
 }
 
@@ -1443,7 +1445,7 @@ if (window.chariox?.onNavigate) {
       settings.open(state, nav.params?.tab || 'setup');
     } else if (nav.route === 'notification_action' && nav.params && phoneController) {
       void phoneController.handleNotificationAction(nav.params).then(() => refreshAll()).catch((err) => {
-        showToast(err?.message || 'That did not work.');
+        showToast(err?.message || 'That did not work.', { tone: 'danger' });
       });
     }
   });

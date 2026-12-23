@@ -47,6 +47,7 @@ function createChipField(containerEl, inputEl, datalistId, onChange) {
           renderChips();
           inputEl.value = addr;
           inputEl.focus();
+          onChange();
         });
         span.classList.add('invalid');
         span.append(wrong);
@@ -130,6 +131,7 @@ export function createComposerController({
   readReceiptEl,
   scheduleInputEl,
   autosaveStatusEl,
+  problemEl,
   correspondentDatalistEl,
   saveDraftBtnEl,
   discardBtnEl,
@@ -157,6 +159,7 @@ export function createComposerController({
   let typingSince = 0;
   let saving = Promise.resolve();
   let autosaveTimer = null;
+  let fieldProblem = null;
   let activeDraftId = null;
   let activeDraftVersion = 0;
   let replyContext = { inReplyTo: null, references: [], replyToMessageId: null, replyAll: false };
@@ -177,9 +180,42 @@ export function createComposerController({
     },
   });
 
-  const toField = createChipField(toWrapEl, toInputEl, correspondentDatalistEl?.id, markDirty);
-  const ccField = createChipField(ccWrapEl, ccInputEl, correspondentDatalistEl?.id, markDirty);
-  const bccField = createChipField(bccWrapEl, bccInputEl, correspondentDatalistEl?.id, markDirty);
+  const toField = createChipField(toWrapEl, toInputEl, correspondentDatalistEl?.id, () => edited(toWrapEl));
+  const ccField = createChipField(ccWrapEl, ccInputEl, correspondentDatalistEl?.id, () => edited(ccWrapEl));
+  const bccField = createChipField(bccWrapEl, bccInputEl, correspondentDatalistEl?.id, () => edited(bccWrapEl));
+
+  /** What is going on, in a word or two beside the title. */
+  function showStatus(text) {
+    if (!autosaveStatusEl) return;
+    autosaveStatusEl.textContent = text;
+    autosaveStatusEl.title = text;
+  }
+
+  /** What went wrong: under the field it is about, or above the buttons. It stays until it is put right. */
+  function showProblem(text, fieldEl = null) {
+    clearFieldProblem();
+    if (problemEl) problemEl.textContent = fieldEl ? '' : text;
+    if (!text) return;
+    showStatus('');
+    if (!fieldEl) return;
+    const line = document.createElement('span');
+    line.className = 'field-error';
+    line.setAttribute('role', 'alert');
+    line.textContent = text;
+    fieldEl.after(line);
+    fieldProblem = { fieldEl, line };
+    fieldEl.parentElement?.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  function clearFieldProblem() {
+    fieldProblem?.line.remove();
+    fieldProblem = null;
+  }
+
+  function edited(fieldEl) {
+    if (fieldProblem?.fieldEl === fieldEl) clearFieldProblem();
+    markDirty();
+  }
 
   function setDirty(value) {
     dirty = value;
@@ -190,7 +226,7 @@ export function createComposerController({
     edits += 1;
     if (!dirty || !autosaveTimer) typingSince = Date.now();
     setDirty(true);
-    if (autosaveStatusEl) autosaveStatusEl.textContent = 'Unsaved changes';
+    showStatus('Not saved yet');
     clearTimeout(autosaveTimer);
     // After a pause, and every few seconds while the person goes on typing.
     autosaveTimer = setTimeout(() => void saveUnsaved({ whileTyping: true }), Math.max(0, Math.min(AUTOSAVE_PAUSE_MS, typingSince + AUTOSAVE_LATEST_MS - Date.now())));
@@ -526,7 +562,7 @@ export function createComposerController({
   /** A message is sent or closed only with all its files, never quietly without one. */
   async function filesArrived() {
     const arriving = () => stagedParts.filter((part) => part.arriving);
-    if (autosaveStatusEl && (listing || arriving().length)) autosaveStatusEl.textContent = 'Loading files…';
+    if (listing || arriving().length) showStatus('Loading files…');
     await listing;
     listing = null;
     while (arriving().length) await Promise.all(arriving().map((part) => part.arriving));
@@ -574,7 +610,7 @@ export function createComposerController({
 
   async function stageFiles(fileList) {
     for (const file of Array.from(fileList || [])) {
-      if (autosaveStatusEl) autosaveStatusEl.textContent = `Adding ${file.name}…`;
+      showStatus(`Adding ${file.name}…`);
       try {
         const buf = new Uint8Array(await file.arrayBuffer());
         const res = await stageAttachmentChunks(callBackend, buf, {
@@ -593,9 +629,9 @@ export function createComposerController({
           renderAttachments();
           markDirty();
         }
-        if (autosaveStatusEl) autosaveStatusEl.textContent = `Added ${file.name}`;
+        showStatus(`Added ${file.name}`);
       } catch (err) {
-        if (autosaveStatusEl) autosaveStatusEl.textContent = err?.message || `${file.name} was not added.`;
+        showProblem(err?.message || `${file.name} was not added.`);
       }
     }
   }
@@ -757,7 +793,7 @@ export function createComposerController({
       const saved = edits;
       const unfinished = whileTyping && [toField, ccField, bccField].some((field) => field.isTyping());
       const openThen = opened;
-      if (!silent && autosaveStatusEl) autosaveStatusEl.textContent = 'Saving draft…';
+      if (!silent) showStatus('Saving draft…');
       const res = await callBackend('mail_draft', input);
       if (openThen !== opened) return res;
       activeDraftId = res.draftId;
@@ -765,10 +801,12 @@ export function createComposerController({
       // What was typed while this ran is saved by the timer that typing started. An address not finished yet, or a file
       // still on its way, is not in the draft: that is saved when the message closes.
       if (saved === edits) setDirty(unfinished || filesMissing());
-      if (autosaveStatusEl) autosaveStatusEl.textContent = 'Draft saved';
+      // A wrong address stays marked until it is corrected.
+      if (problemEl) problemEl.textContent = '';
+      showStatus('Draft saved');
       return res;
     } catch (err) {
-      if (autosaveStatusEl) autosaveStatusEl.textContent = silent ? `Not saved yet. ${err?.message || ''}`.trim() : err?.message || 'The draft was not saved.';
+      showProblem(silent ? `Not saved yet. ${err?.message || ''}`.trim() : err?.message || 'The draft was not saved.');
       throw err;
     }
   }
@@ -776,12 +814,13 @@ export function createComposerController({
   async function sendMail() {
     try {
       if (toField.getValues().length === 0) {
-        if (autosaveStatusEl) autosaveStatusEl.textContent = 'Add at least one recipient in To.';
+        showProblem('Add at least one recipient.', toWrapEl);
         return;
       }
       const wrong = [toField, ccField, bccField].flatMap((field) => field.getValues()).find((address) => !isEmailAddress(address));
       if (wrong) {
-        if (autosaveStatusEl) autosaveStatusEl.textContent = `${wrong} is not an email address.`;
+        const field = [toField, ccField, bccField].find((one) => one.getValues().includes(wrong));
+        showProblem(`${wrong} is not an email address.`, field === toField ? toWrapEl : field === ccField ? ccWrapEl : bccWrapEl);
         return;
       }
       let sendAfterMs = null;
@@ -789,13 +828,13 @@ export function createComposerController({
       if (rawSchedule) {
         const parsed = Date.parse(rawSchedule);
         if (!Number.isFinite(parsed) || parsed <= Date.now()) {
-          if (autosaveStatusEl) autosaveStatusEl.textContent = 'Choose a time in the future.';
+          showProblem('Choose a time in the future.', scheduleInputEl);
           return;
         }
         sendAfterMs = Math.floor(parsed);
       }
       await filesArrived();
-      if (autosaveStatusEl) autosaveStatusEl.textContent = sendAfterMs ? 'Scheduling…' : 'Sending…';
+      showStatus(sendAfterMs ? 'Scheduling…' : 'Sending…');
       const draft = await saveDraft({ silent: true });
       const sendPayload = sendAfterMs
         ? { ...draft.sendSnapshot, sendAfterMs }
@@ -804,7 +843,7 @@ export function createComposerController({
       close();
       callbacks.onSent?.(res);
     } catch (err) {
-      if (autosaveStatusEl) autosaveStatusEl.textContent = err?.message || 'The message was not sent.';
+      showProblem(err?.message || 'The message was not sent.');
     }
   }
 
@@ -919,7 +958,8 @@ export function createComposerController({
 
     if (readReceiptEl) readReceiptEl.checked = false;
     if (scheduleInputEl) scheduleInputEl.value = '';
-    if (autosaveStatusEl) autosaveStatusEl.textContent = '';
+    showProblem('');
+    showStatus('');
     resetDictationState();
     if (!restoreDraft && plainTextareaEl?.value?.startsWith('\n')) {
       nextPlainCaret = 0;
@@ -965,9 +1005,7 @@ export function createComposerController({
       try {
         await saveDraft({ silent: false, asCopy: saveAsCopy });
       } catch (err) {
-        if (autosaveStatusEl) {
-          autosaveStatusEl.textContent = ['The draft was not saved.', err?.message?.replace(/[^.!?]$/, '$&.'), 'Keep writing, or discard it.'].filter(Boolean).join(' ');
-        }
+        showProblem(['The draft was not saved.', err?.message?.replace(/[^.!?]$/, '$&.'), 'Keep writing, or discard it.'].filter(Boolean).join(' '));
         return false;
       }
     }
@@ -986,9 +1024,7 @@ export function createComposerController({
       try {
         await callBackend('mail_undo', { undoToken: `draft:${draftIdToDelete}` });
       } catch (err) {
-        if (autosaveStatusEl) {
-          autosaveStatusEl.textContent = err?.message || 'Failed to delete saved draft';
-        }
+        showProblem(err?.message || 'The draft was not deleted.');
         return false;
       }
     }

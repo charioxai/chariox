@@ -561,7 +561,7 @@ window.__viewReady = view.ready.then(() => 'mounted');
     expression: `(async () => {
       const deadline = Date.now() + 4000;
       while (Date.now() < deadline) {
-        const status = document.getElementById('compose-autosave')?.textContent || '';
+        const status = document.getElementById('compose-problem')?.textContent || '';
         if (status.includes('The draft was not saved')) {
           return {
             open: !document.getElementById('compose-modal').classList.contains('hidden'),
@@ -572,7 +572,7 @@ window.__viewReady = view.ready.then(() => 'mounted');
         }
         await new Promise((r) => setTimeout(r, 80));
       }
-      return { open: false, subject: '', body: '', status: document.getElementById('compose-autosave')?.textContent || '' };
+      return { open: false, subject: '', body: '', status: document.getElementById('compose-problem')?.textContent || '' };
     })()`,
   }, appCtx.sessionId);
   assert.equal(keptOnSaveError.result.value.open, true, 'Compose must stay open when saving dirty edits fails');

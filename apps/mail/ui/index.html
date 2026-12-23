@@ -327,8 +327,8 @@
     <div class="modal-card wide">
       <div class="modal-header">
         <h2 id="compose-title">New Message</h2>
+        <span id="compose-autosave" class="compose-autosave" role="status"></span>
         <div class="reader-toolbar-group">
-          <span id="compose-autosave" class="compose-autosave"></span>
           <button id="btn-compose-mode" type="button" class="btn-ghost">Rich text</button>
           <button id="btn-compose-close" type="button" class="btn-icon" aria-label="Close composer">×</button>
         </div>
@@ -409,6 +409,7 @@
           </label>
         </div>
       </div>
+      <div id="compose-problem" class="compose-problem" role="alert"></div>
       <div class="modal-footer">
         <div class="reader-toolbar-group">
           <button id="btn-save-draft" type="button" class="btn-secondary">Save draft</button>

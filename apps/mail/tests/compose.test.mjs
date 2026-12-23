@@ -186,7 +186,7 @@ describe('what the person typed', inChrome, () => {
     await write('The next one');
     await page.evaluate(() => { window.refuse = 'mail_draft'; });
     await mail.click('#btn-toast-undo');
-    await mail.locator('#compose-autosave', { hasText: 'The draft was not saved. The call did not complete. Keep writing, or discard it.' }).waitFor({ timeout: 2000 });
+    await mail.locator('#compose-problem', { hasText: 'The draft was not saved. The call did not complete. Keep writing, or discard it.' }).waitFor({ timeout: 2000 });
     assert.match(await text(mail), /^The next one/, 'what cannot be saved stays open');
     await page.evaluate(() => { window.refuse = null; });
     await mail.click('#btn-toast-undo');
@@ -238,7 +238,7 @@ describe('a wrong address', inChrome, () => {
     await mail.press('#cmp-to-input', 'Enter');
     assert.equal(await mail.locator('#cmp-to-wrap .addr-chip').count(), 2);
     await mail.click('#btn-send-mail');
-    await mail.locator('#compose-autosave', { hasText: 'carol@example is not an email address.' }).waitFor({ timeout: 2000 });
+    await mail.locator('#cmp-to-wrap + .field-error', { hasText: 'carol@example is not an email address.' }).waitFor({ timeout: 2000 });
     assert.deepEqual(await calls('mail_send'), []);
     await mail.getByRole('button', { name: 'Correct carol@example' }).click();
     assert.equal(await mail.locator('#cmp-to-input').inputValue(), 'carol@example');

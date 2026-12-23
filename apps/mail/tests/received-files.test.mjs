@@ -169,7 +169,7 @@ test('a forwarded mail carries its files, and goes only when all are there', inC
   await mail.fill('#cmp-to-input', 'carol@example.com');
   await mail.press('#cmp-to-input', 'Enter');
   await mail.click('#btn-send-mail');
-  await mail.locator('#compose-autosave', { hasText: 'offer.pdf is not loaded' }).waitFor({ timeout: 2000 });
+  await mail.locator('#compose-problem', { hasText: 'offer.pdf is not loaded' }).waitFor({ timeout: 2000 });
   assert.deepEqual(await calls('mail_send'), [], 'it does not go without its file');
 
   await page.evaluate(() => {

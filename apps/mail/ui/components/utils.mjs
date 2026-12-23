@@ -112,6 +112,9 @@ export function getMonogram(label) {
   return clean.slice(0, 2).toUpperCase();
 }
 
+/** The colour of an account, the same everywhere it is shown. */
+export const accountColor = (account) => account.color || colorForString(account.email || account.id);
+
 export function colorForString(seed) {
   const s = String(seed || '');
   let hash = 0;

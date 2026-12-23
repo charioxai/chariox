@@ -5,7 +5,7 @@
 import {
   ACCOUNT_AVATAR_ICONS,
   buildFolderTree,
-  colorForString,
+  accountColor,
   describeAccountError,
   getMonogram,
   summarizeOutboxCounts,
@@ -22,10 +22,9 @@ const UNIFIED_FOLDERS = Object.freeze([
 
 function renderAvatarEl(account) {
   const avatar = account.avatar || {};
-  const color = account.color || colorForString(account.email || account.id);
   const el = document.createElement('span');
-  el.className = 'account-avatar';
-  el.style.borderColor = color;
+  el.className = 'account-avatar ring';
+  el.style.borderColor = accountColor(account);
   if (avatar.mode === 'image' && avatar.imageUrl) {
     const img = document.createElement('img');
     img.src = avatar.imageUrl;

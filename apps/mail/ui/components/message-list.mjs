@@ -6,7 +6,7 @@
  */
 import { createCharioxMenu } from './menu.mjs';
 import {
-  colorForString,
+  accountColor,
   filterVisibleMessageLabels,
   formatCount,
   formatFolderDisplayName,
@@ -412,7 +412,7 @@ export function createMessageListView({
     }
 
     const dateMode = state.uiPrefs.dateFormat || 'contextual';
-    const showAccountChip = (state.accounts?.length ?? 0) > 1;
+    const showAccountRing = (state.accounts?.length ?? 0) > 1;
     const isSentFolder = String(state.selectedFolder || '').toLowerCase() === 'sent';
     const selectedMessageId = state.selectedMessage?.id ?? null;
     const selectedThreadId = state.selectedThreadId ?? null;
@@ -454,6 +454,13 @@ export function createMessageListView({
       const avatar = document.createElement('span');
       avatar.className = 'account-avatar';
       avatar.textContent = getMonogram(correspondent);
+      // With several accounts the ring says which one the email is in, as beside the account's name in the rail.
+      if (showAccountRing) {
+        const acc = accountsById.get(m.accountId);
+        avatar.classList.add('ring');
+        avatar.style.borderColor = accountColor(acc ?? { id: m.accountId });
+        avatar.title = acc ? `${acc.displayName} <${acc.email}>` : m.accountId;
+      }
 
       // Col 3: Content
       const main = document.createElement('div');
@@ -461,15 +468,6 @@ export function createMessageListView({
 
       const top = document.createElement('div');
       top.className = 'msg-top-line';
-
-      if (showAccountChip) {
-        const acc = accountsById.get(m.accountId);
-        const chip = document.createElement('span');
-        chip.className = 'account-chip';
-        chip.style.background = acc?.color || colorForString(m.accountId);
-        chip.title = acc ? `${acc.displayName} <${acc.email}>` : m.accountId;
-        top.append(chip);
-      }
 
       const sender = document.createElement('span');
       sender.className = 'msg-sender';
