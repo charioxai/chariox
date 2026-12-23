@@ -76,14 +76,16 @@ test("a first refusal that arrives after the original deadline and its extension
   assert.ok(address && typeof address === "object")
   let refusalSent = false
   let latest: { socket: import("ws").WebSocket, requestId: string } | null = null
-  // A slow slice save: the kernel answers nothing until 900 ms, past the 200 ms deadline plus the
-  // 300 ms extension, then refuses the pending replay while its answer throttle is closed.
+  // A slow slice save: the kernel answers nothing until 400 ms past the deadline plus the extension,
+  // then refuses the pending replay while its answer throttle is closed. The first attempt stalls at half
+  // the deadline, so a machine that pauses the client for a moment still leaves it time for that replay.
+  const deadlineMs = 4_000, extensionMs = 300
   setTimeout(() => {
     assert.ok(latest)
     refusalSent = true
     latest.socket.send(JSON.stringify({ type: "response", request_id: latest.requestId, response: null,
       error: { code: "duplicate_command_unavailable", message: "original duplicate command result was unavailable", retryable: true } }))
-  }, 900)
+  }, deadlineMs + extensionMs + 400)
   server.on("connection", socket => {
     socket.on("message", payload => {
       const frame = JSON.parse(String(payload))
@@ -95,12 +97,14 @@ test("a first refusal that arrives after the original deadline and its extension
     })
   })
   const client = new LocalIpcClient(`ws://127.0.0.1:${address.port}`, {
-    controlRequestRetryDeadlineMs: 200, duplicateAnswerRetryMs: 300, controlResponseStallMs: 100, reconnectJitterMs: 0,
+    controlRequestRetryDeadlineMs: deadlineMs, duplicateAnswerRetryMs: extensionMs, controlResponseStallMs: deadlineMs / 2, reconnectJitterMs: 0,
   })
   t.after(() => {
     client.destroy()
     for (const socket of server.clients) socket.terminate()
     return new Promise<void>(resolve => server.close(() => resolve()))
   })
+  const started = Date.now()
   assert.deepEqual(await client.send({ CreateSession: { name: "long mutation" } }), { ok: true })
+  assert.ok(Date.now() - started > deadlineMs + extensionMs, "the answer came after the deadline and its extension")
 })
