@@ -317,7 +317,10 @@ pub(super) fn prepare_claude_native_tui_files(
             "BASH_MAX_TIMEOUT_MS": "7200000"
         }
     });
-    let shell = super::command_shell::materialize(root.path()).map_err(|error| {
+    let chosen = super::state_path::for_launch(Some(request))
+        .ok()
+        .and_then(|state_file| super::command_shell::chosen_in_settings(&state_file));
+    let shell = super::command_shell::materialize(root.path(), chosen).map_err(|error| {
         DaemonError::LocalTransport {
             operation: "prepare claude command shell",
             message: error.to_string(),
@@ -618,8 +621,9 @@ mod tests {
         // Row 1964: its commands run in the kernel's front for the shell, with an empty input.
         #[cfg(unix)]
         {
-            let shell = PathBuf::from(settings["env"]["CLAUDE_CODE_SHELL"].as_str().unwrap());
-            assert_eq!(shell.parent(), files.settings_file.parent());
+            let shell =
+                std::path::PathBuf::from(settings["env"]["CLAUDE_CODE_SHELL"].as_str().unwrap());
+            assert_eq!(shell.parent(), native.settings_file.parent());
             assert!(shell.is_file());
         }
         assert_eq!(settings["env"]["BASH_MAX_TIMEOUT_MS"], "7200000");
