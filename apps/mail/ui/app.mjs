@@ -581,7 +581,7 @@ const reader = createReaderView({
     },
     onLoadImagesOnce(messageId) {
       // The person asks again: what failed for a passing reason is tried once more.
-      imageLoader.reset();
+      imageLoader.askAgain();
       state.remoteImagePolicy.loadOnce(messageId);
       reader.render(state);
     },

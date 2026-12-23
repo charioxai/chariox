@@ -54,6 +54,20 @@ describe('Remote image loading in the reader (row 961 review)', () => {
     assert.equal(h.loaded.get('https://a.example/2.png').status, 'too_large');
   });
 
+  it('tells the person who asked how many pictures are missing, and nobody else', async () => {
+    const h = harness((urls) => ({ images: urls.map((url) => ({ url, status: 'failed', reason: url.endsWith('1.png') ? 'server_refused' : 'timeout' })) }));
+    const urls = ['https://a.example/1.png', 'https://a.example/2.png'];
+    await h.loader.request(urls);
+    assert.deepEqual(h.notices, [], 'opening the mail says nothing');
+    h.loader.askAgain();
+    await h.loader.request(urls);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(h.notices, ['2 of 2 pictures could not be loaded.']);
+    h.loader.askAgain();
+    await h.loader.request([urls[0]]);
+    assert.equal(h.notices[1], 'The picture could not be loaded.', 'also when the answer is already known');
+  });
+
   it('asks again for deferred images within the same request', async () => {
     const h = harness((urls) => ({
       images: urls.map((url, i) => (i === 0 ? { url, status: 'loaded', data_url: 'data:image/png;base64,AA==' } : { url, status: 'deferred' })),
