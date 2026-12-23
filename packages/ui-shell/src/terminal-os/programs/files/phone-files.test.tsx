@@ -6,7 +6,9 @@ import test from "node:test"
 import { cleanup, fireEvent, render } from "@testing-library/react"
 import type { FileEntry } from "@chariox/terminal-domain"
 
+import { fileViewerStyles } from "./file-viewer-styles.js"
 import { phoneFilesStyles } from "./files-styles.js"
+import { TextPane } from "./file-viewer-text.js"
 import { PhoneFiles } from "./phone-files.js"
 import type { EntryContext } from "./files-entry.js"
 import type { FolderRead } from "./use-folders.js"
@@ -101,4 +103,35 @@ test("Row 1662: phone file preview Back works even when opened directly without 
 
   fireEvent.click(backButton)
   assert.deepEqual(restored, [{ folder, active: null }])
+})
+
+test("Row 1662: plain text and Markdown wrap at the edge while code keeps horizontal scroll", () => {
+  const info = { path: "/var/tmp/note.txt", kind: "file" as const, size: 120, modifiedMs: 1_700_000_000_000, revision: "1", mode: 0o644 }
+  const text = "A very long plain text line that should wrap cleanly inside a phone viewport without running off the right edge.\n"
+  const paged = {
+    state: "ready" as const,
+    pages: [{ index: 0, pages: 1, startOffset: 0, endOffset: text.length, text }],
+    total: 1,
+    error: null,
+    startOf: () => ({ lineEnds: 0, continued: false }),
+    previous: () => false,
+    next: () => false,
+    first: () => {},
+    last: () => {},
+    clearError: () => {},
+  }
+
+  const plain = render(<TextPane paged={paged} info={info} name="note.txt" language={null} />)
+  assert.equal(plain.container.querySelector("[data-files-text]")?.getAttribute("data-files-wrap"), "true", "plain text must enable wrapping")
+  cleanup()
+
+  const md = render(<TextPane paged={paged} info={{ ...info, path: "/var/tmp/readme.md" }} name="readme.md" language="markdown" />)
+  assert.equal(md.container.querySelector("[data-files-text]")?.getAttribute("data-files-wrap"), "true", "Markdown source must enable wrapping")
+  cleanup()
+
+  const code = render(<TextPane paged={paged} info={{ ...info, path: "/var/tmp/app.ts" }} name="app.ts" language="typescript" />)
+  assert.equal(code.container.querySelector("[data-files-text]")?.getAttribute("data-files-wrap"), null, "code files must keep horizontal scrolling")
+
+  assert.match(fileViewerStyles, /\.files-viewer-text\[data-files-wrap="true"\]\s+code\s*\{[^}]*white-space:\s*pre-wrap/)
+  assert.match(fileViewerStyles, /\.files-viewer-text\[data-files-wrap="true"\]\s+code\s*\{[^}]*width:\s*100%/)
 })

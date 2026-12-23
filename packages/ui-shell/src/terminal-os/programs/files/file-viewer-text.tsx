@@ -230,7 +230,7 @@ export const TextPane = memo(function TextPane({ paged, info, name, language, li
   if (pages.length === 0) return error === null ? <DelayedLoadingMark /> : <p className="files-viewer-error" role="alert">{error}</p>
   const shown = pages.find(page => page.index === top) ?? pages[0]!
   return <>
-    <div ref={scroller} className="files-viewer-text" data-files-text data-files-page={pages[pages.length - 1]!.index} data-files-first-page={first} data-files-pages={total} role="region" aria-label={name} tabIndex={0} onScroll={event => onScroll(event.currentTarget)} onKeyDown={onKeyDown} onWheel={stopGoing} onPointerDown={stopGoing} onTouchStart={stopGoing}>
+    <div ref={scroller} className="files-viewer-text" data-files-text data-files-wrap={language === null || language === "markdown" ? "true" : undefined} data-files-page={pages[pages.length - 1]!.index} data-files-first-page={first} data-files-pages={total} role="region" aria-label={name} tabIndex={0} onScroll={event => onScroll(event.currentTarget)} onKeyDown={onKeyDown} onWheel={stopGoing} onPointerDown={stopGoing} onTouchStart={stopGoing}>
       {pages.map(page => <TextPageBlock key={page.index} page={page} language={highlight} />)}
     </div>
     {total > 1 || error !== null ? <div className="files-viewer-status">

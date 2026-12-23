@@ -10,6 +10,7 @@ export const fileViewerStyles = `
 .terminal-os [data-files-viewer] .files-viewer-text { position: relative; flex: 1; min-height: 0; overflow: auto; padding: calc(var(--density-gap) + var(--density-pad-block)) calc(var(--density-gap) * 2); font-family: var(--font-mono); line-height: 1.55; tab-size: 2; outline: none; }
 .terminal-os [data-files-viewer] .files-viewer-text:focus-visible { outline: var(--px) solid var(--line); outline-offset: calc(var(--px) * -1); }
 .terminal-os [data-files-viewer] .files-viewer-text code { display: block; width: max-content; min-width: 100%; white-space: pre; font: inherit; }
+.terminal-os [data-files-viewer] .files-viewer-text[data-files-wrap="true"] code { width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
 .terminal-os [data-files-viewer] code span { color: var(--hl, inherit); }
 :root[data-theme="dark"] .terminal-os [data-files-viewer] code span { color: var(--hd, inherit); }
 .terminal-os [data-files-viewer] .files-viewer-status { display: flex; flex: 0 0 auto; align-items: center; gap: var(--density-gap); min-height: calc(var(--density-row) + var(--density-pad-block)); padding: 0 var(--density-pad-inline) 0 calc(var(--density-gap) * 2); border-top: var(--rule); color: var(--muted); white-space: nowrap; }
@@ -25,7 +26,7 @@ export const fileViewerStyles = `
 .terminal-os [data-files-viewer] .files-viewer-tabs .window-tab::before, .terminal-os [data-files-viewer] .files-viewer-tabs .window-tab::after { display: none; }
 .terminal-os [data-files-viewer] .files-viewer-tabs .window-tab:hover { background: var(--surface-hover); color: var(--ink); }
 .terminal-os [data-files-viewer] .files-viewer-tabs .window-tab.active { border-bottom-color: var(--ink); background: transparent; color: var(--ink); font-weight: 600; }
-.terminal-os [data-files-viewer] .files-viewer-rendered { flex: 1; min-height: 0; overflow: auto; padding: calc(var(--density-gap) * 1.5) calc(var(--density-gap) * 2); line-height: 1.6; color: var(--ink); }
+.terminal-os [data-files-viewer] .files-viewer-rendered { flex: 1; min-height: 0; overflow: auto; padding: calc(var(--density-gap) * 1.5) calc(var(--density-gap) * 2); line-height: 1.6; color: var(--ink); overflow-wrap: anywhere; }
 .terminal-os [data-files-viewer] .files-media-preview:not([hidden]) { display: contents; }
 .terminal-os [data-files-viewer] .files-viewer-image { display: grid; flex: 1; min-height: 0; place-items: center; overflow: auto; padding: calc(var(--density-gap) * 1.5); }
 .terminal-os [data-files-viewer] .files-viewer-image img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
