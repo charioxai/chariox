@@ -1263,6 +1263,13 @@ impl KernelRuntimeState {
                 })
             });
         if stored.is_err() {
+            // It may stand in the queue although writing it down failed. The caller repeats the
+            // request in another way, so this copy must not run as well.
+            if let Ok(session) = owned.session_store.get_session(session_id) {
+                owned
+                    .prompt_state_owner
+                    .remove_queued_prompt(&session, agent_id, &repeat_id);
+            }
             owned.withdraw_agent_task(&repeat_id)?;
         }
         stored.map(|_| ())
