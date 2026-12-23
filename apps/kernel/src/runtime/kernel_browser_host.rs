@@ -918,7 +918,7 @@ impl KernelBrowserHost {
                 }
             } else if !matches!(
                 params["op"].as_str(),
-                Some("state" | "unsubscribe" | "mirror_close" | "stop")
+                Some("state" | "signed_in_sites" | "unsubscribe" | "mirror_close" | "stop")
             ) {
                 self.inner
                     .lock()

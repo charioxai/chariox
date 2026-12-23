@@ -127,8 +127,9 @@ test("Row 1637: Settings > Apps shows Browser as Stopped when signed-in sites re
   store.put(appInstallationsResource, kernelId, undefined, [])
 
   let browserReply: unknown = { KernelBrowser: { result: { state: "stopped", sites: [] } } }
+  let opened = 0
   const host = {
-    open: () => ({
+    open: () => (opened++, {
       client: Promise.resolve({
         send: async () => browserReply,
       }),
@@ -137,7 +138,10 @@ test("Row 1637: Settings > Apps shows Browser as Stopped when signed-in sites re
   } as unknown as Parameters<typeof AppsSettings>[0]["host"]
   const navigator = {
     watchKernelResource: () => () => {},
-    requestKernel: async () => { throw Error("unknown variant") },
+    requestKernel: async (_kernel: KernelId, request: object) => {
+      if ("KernelBrowser" in request) return browserReply
+      throw Error("unknown variant")
+    },
   } as unknown as Navigator
 
   const container = document.createElement("div")
@@ -146,7 +150,7 @@ test("Row 1637: Settings > Apps shows Browser as Stopped when signed-in sites re
   t.after(async () => { await act(async () => root.unmount()); container.remove() })
   // The sites arrive from the machine: wait for the hint they bring, however long that takes.
   const shown = async (hint: string) => {
-    while (!container.querySelector(hint)) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    while (!t.signal.aborted && !container.querySelector(hint)) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   }
 
   await act(async () => {
@@ -173,4 +177,5 @@ test("Row 1637: Settings > Apps shows Browser as Stopped when signed-in sites re
     "Running",
     "Browser state label says Running when browser is ready",
   )
+  assert.equal(opened, 1, "asking again uses the connection that is open anyway")
 })

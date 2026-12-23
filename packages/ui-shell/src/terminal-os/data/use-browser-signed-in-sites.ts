@@ -7,6 +7,7 @@ import {
   parseBrowserSignedInSitesReply,
   type BrowserSignedInSite,
   type KernelId,
+  type Navigator,
 } from "@chariox/terminal-domain"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { pollWhileVisible } from "../visible-poll.js"
@@ -22,7 +23,7 @@ const hasKnownSites = (state: BrowserSitesState | undefined): boolean =>
   state?.status === "ready" || state?.status === "stopped"
 
 /** Row 745: read signed-in sites from each connected kernel browser and sign out one site on demand. */
-export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kernelIds: readonly KernelId[]) {
+export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kernelIds: readonly KernelId[], navigator?: Pick<Navigator, "requestKernel">) {
   const [byKernel, setByKernel] = useState<ReadonlyMap<KernelId, BrowserSitesState>>(new Map())
   const [signingOut, setSigningOut] = useState<ReadonlySet<string>>(new Set())
   const idsKey = kernelIds.join("\0")
@@ -50,18 +51,22 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
     })
   }, [])
 
-  /** Says whether the machine answered. A repeated read (`again`) shows nothing until its answer is there. */
-  const loadOne = useCallback(async (id: KernelId, again = false): Promise<boolean> => {
+  /**
+   * Says whether the machine answered. A repeated read goes over the connection that is open anyway (`shared`) and
+   * shows nothing until its answer is there.
+   */
+  const loadOne = useCallback(async (id: KernelId, shared?: Pick<Navigator, "requestKernel">): Promise<boolean> => {
     if (!host) return false
     const seq = (seqRef.current.get(id) ?? 0) + 1
     seqRef.current.set(id, seq)
     const isCurrent = () => mountedRef.current && hostRef.current === host && activeIdsRef.current.has(id) && seqRef.current.get(id) === seq
     // Keep last-known site rows visible during background refreshes instead of flashing empty loading.
-    if (!again) updateKernelState(id, previous => (hasKnownSites(previous) ? previous! : { status: "loading", sites: [] }))
-    const link = host.open(id)
+    if (!shared) updateKernelState(id, previous => (hasKnownSites(previous) ? previous! : { status: "loading", sites: [] }))
+    const link = shared ? undefined : host.open(id)
     try {
-      const client = await link.client
-      const reply = await client.send(browserSignedInSitesRequest, { timeoutMs: 15_000, retryOnTimeout: false })
+      const reply = link
+        ? await (await link.client).send(browserSignedInSitesRequest, { timeoutMs: 15_000, retryOnTimeout: false })
+        : await shared!.requestKernel(id, browserSignedInSitesRequest)
       if (!isCurrent()) return true
       const parsed = parseBrowserSignedInSitesReply(reply)
       updateKernelState(id, () => ({ status: parsed.state, sites: parsed.sites }))
@@ -72,7 +77,7 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
       updateKernelState(id, previous => (hasKnownSites(previous) ? previous! : { status: "error", sites: [] }))
       return false
     } finally {
-      await link.close().catch(() => {})
+      await link?.close().catch(() => {})
     }
   }, [host, updateKernelState])
 
@@ -120,13 +125,13 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
 
   // The machine does not tell when its Browser starts or stops: ask again while the person looks at the page.
   useEffect(() => {
-    if (!host || !idsKey) return
+    if (!host || !navigator || !idsKey) return
     const ids = idsKey.split("\0") as KernelId[]
     return pollWhileVisible(async () => {
-      const answered = await Promise.all(ids.map(id => loadOne(id, true)))
+      const answered = await Promise.all(ids.map(id => loadOne(id, navigator)))
       if (!answered.includes(true)) throw Error("no machine answered")
     }, { intervalMs: 5000, immediate: false })
-  }, [host, idsKey, loadOne])
+  }, [host, idsKey, loadOne, navigator])
 
   const markSigningOut = (key: string, active: boolean) => setSigningOut(previous => {
     const next = new Set(previous)

@@ -180,7 +180,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
   const allRestartable = host ? kernels.filter(kernel => !kernel.shared && kernelSupportsBrowserRestart(kernel)) : []
   const restartable = allRestartable.filter(kernel => kernel.id === selected?.id)
   const siteKernels = restartable.filter(kernelSupportsBrowserSignedInSites)
-  const { byKernel, signingOut, refresh, signOut } = useBrowserSignedInSites(host, siteKernels.map(kernel => kernel.id))
+  const { byKernel, signingOut, refresh, signOut } = useBrowserSignedInSites(host, siteKernels.map(kernel => kernel.id), navigator)
   useSettingsCommands(root, envelope => {
     if (envelope.command.kind !== "restartBrowser") return
     const kernelId = envelope.command.kernelId

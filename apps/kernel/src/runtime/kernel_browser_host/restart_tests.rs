@@ -225,3 +225,25 @@ fn row_1362_idle_empty_browser_is_reaped_and_restarts_on_demand_while_active_sta
 
     host.shutdown().ok();
 }
+
+#[test]
+fn asking_for_signed_in_sites_does_not_keep_an_empty_browser_running() {
+    let temp = crate::test_support::TestTempDir::new("row-1637-browser-idle-sites");
+    let root = temp.path().to_path_buf();
+    let script = root.join("controller.sh");
+    std::fs::write(&script, IDLE_REAP_CONTROLLER).unwrap();
+    std::fs::write(root.join("empty"), b"1").unwrap();
+    let host = KernelBrowserHost::new(root.clone());
+    host.install_fixture_backend("alice", &script, &root);
+    let timeout = Duration::from_secs(20);
+
+    request(&host, "start").unwrap();
+    let started = std::time::Instant::now();
+    // Settings > Apps asks this every few seconds while it is open.
+    request(&host, "signed_in_sites").unwrap();
+    assert_eq!(
+        host.reap_idle_browsers_at(started + timeout, timeout),
+        1,
+        "the question is not use of the Browser: it stops when its idle time is over"
+    );
+}
