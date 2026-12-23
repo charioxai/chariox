@@ -308,7 +308,10 @@ mod linux_dbus {
 
         fn lock(&self) {
             self.lock_calls.fetch_add(1, Ordering::SeqCst);
-            self.locked_hint.store(true, Ordering::SeqCst);
+            // logind only passes the request on; the desktop sets the hint, and a text login has none.
+            if *self.session_type.lock().unwrap() != "tty" {
+                self.locked_hint.store(true, Ordering::SeqCst);
+            }
         }
     }
 

@@ -15,15 +15,15 @@ pub(crate) struct PrivateBus {
 
 impl PrivateBus {
     pub(crate) fn start(dir: &std::path::Path, name: &str) -> Self {
-        let socket = dir.join(name);
         // The isolated Vault environment can nest TMPDIR beyond the Unix socket
         // path limit. Both the daemon and the client use the same short Linux path.
         let handle = std::fs::File::open(dir).unwrap();
-        let address = format!(
-            "unix:path=/proc/{}/fd/{}/{name}",
+        let path = format!(
+            "/proc/{}/fd/{}/{name}",
             std::process::id(),
             handle.as_raw_fd()
         );
+        let address = format!("unix:path={path}");
         // The standard session config lists the host's activatable services, including its
         // address book. Only services supplied by the test should exist on this bus.
         let config = dir.join(format!("{name}.conf"));
@@ -50,10 +50,11 @@ impl PrivateBus {
             .spawn()
             .expect("device tests need dbus-daemon (Debian package dbus-daemon)");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !socket.exists() {
+        // The socket file is there a moment before the daemon listens on it.
+        while std::os::unix::net::UnixStream::connect(&path).is_err() {
             assert!(
                 Instant::now() < deadline,
-                "dbus-daemon did not open {socket:?}"
+                "dbus-daemon does not listen on {path}"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
