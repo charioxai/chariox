@@ -49,7 +49,8 @@ function deviceAccount(view: Window, storage: ClientStorage, principal: string, 
   const pages = new BroadcastChannel("chariox-local-account")
   const openAnew = (change: (state: ShellState) => ShellState) => {
     saveShellState(storage, principal, change(loadShellState(storage, principal).state))
-    view.location.reload()
+    // An agent that signed in or out hears so before this page goes, as with its own reload of the page.
+    view.setTimeout(() => view.location.reload(), 50)
   }
   // Each page keeps its own windows, so each closes those of the machines it no longer reaches.
   const signedOut = () => openAnew(state => closeOtherMachineWindows(state, kernelId))

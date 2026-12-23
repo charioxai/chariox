@@ -179,7 +179,8 @@ export async function runSettingsUiAction(context: SettingsUiContext, action: st
       const kernel = machine !== undefined ? kernelNamed(context, machine) : undefined
       const mounted = await dispatch(context, "[data-settings-window], [data-settings-kernel-inventory]", { kind: "kernel", action: what, ...(kernel ? { kernelId: kernel.id } : {}), ...(confirm ? { confirm: true } : {}) })
       if (mounted.ok) return mounted.detail ?? { action: what, ...(kernel ? { machine: kernel.name } : {}) }
-      if (what === "remove" && confirm && kernel && context.navigator.forgetKernel) {
+      // Only without an open machine list: a removal the list has tried and failed is not started again behind it.
+      if (notOnScreenYet(mounted) && what === "remove" && confirm && kernel && context.navigator.forgetKernel) {
         const result = await context.navigator.forgetKernel(kernel.id)
         if (!result.changed) fail("kernel_remove_failed", result.reason)
         return { action: "remove", machine: kernel.name, removed: true }

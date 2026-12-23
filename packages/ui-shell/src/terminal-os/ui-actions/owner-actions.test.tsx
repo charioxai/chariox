@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row #456: agents may sign a device in and out of Cloud, delete a Room, and remove a machine through the page's UI actions.
 import "../test-dom.js"
-import { createStore, type KernelId, type OutlineKernel, type OutlineRoom } from "@chariox/terminal-domain"
+import { createDataStore, createStore, type KernelId, type OutlineKernel, type OutlineRoom } from "@chariox/terminal-domain"
 import { initialShellState } from "@chariox/terminal-os-model"
 import { localUiAccount } from "@chariox/ui-web-platform/local-ui-account"
 import assert from "node:assert/strict"
@@ -10,7 +10,9 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 
+import { DataProvider } from "../data/data-context.js"
 import { CloudAccount } from "../settings-cloud-account.js"
+import { SettingsKernelInventory } from "../settings-kernel-inventory.js"
 import { sendSettingsCommand } from "./settings-commands.js"
 import type { ShellUiContext } from "./shell-ui-actions.js"
 import { createShellUiHost } from "./shell-ui-host.js"
@@ -150,4 +152,66 @@ test("#456 agent deletes a Room, undoes delete, and removes a machine through sh
       `${blocked} must stay refused`,
     )
   }
+})
+
+test("#456 with Settings open, an agent hears that a removal failed and never that it was done", async t => {
+  const kernel = {
+    id: "kernel-2" as KernelId,
+    name: "Studio",
+    connectivity: { state: "offline" },
+    heartbeatAt: null,
+    roomList: { state: "ready" },
+    projects: [],
+  } as unknown as OutlineKernel
+  let refuse = true
+  let started = 0
+  let behind = 0
+  let release = () => {}
+  const remove = async () => {
+    started += 1
+    if (refuse) throw new Error("Cloud could not be reached")
+    await new Promise<void>(resolve => { release = resolve })
+  }
+  const hostEl = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(hostEl)
+  t.after(async () => { await act(async () => { root.unmount() }); hostEl.remove() })
+  await act(async () => {
+    root.render(
+      <DataProvider store={createDataStore({ principal: "person-1", persistence: null })}>
+        <SettingsKernelInventory kernels={[kernel]} remove={remove} />
+      </DataProvider>,
+    )
+  })
+  await settle()
+  const context = {
+    state: initialShellState(),
+    outline: [kernel],
+    currentKernel: kernel,
+    navigator: { forgetKernel: async () => { behind += 1; return { changed: true } } },
+    settingsCommand: (selector: string, command: Parameters<typeof sendSettingsCommand>[2]) => sendSettingsCommand(hostEl, selector, command),
+  } as unknown as ShellUiContext
+  const uiHost = makeHost(hostEl, context)
+  const removeNow = () => uiHost.run(call("settings.kernel", { action: "remove", machine: "Studio", confirm: true }), new AbortController().signal)
+
+  await act(async () => { await assert.rejects(removeNow(), /Could not remove Studio/, "a refused removal is reported as failed") })
+  assert.equal(started, 1)
+  await act(async () => {
+    await assert.rejects(
+      uiHost.run(call("settings.kernel", { action: "retry" }), new AbortController().signal),
+      /Could not remove Studio/,
+      "a second refusal is reported too",
+    )
+  })
+  assert.equal(started, 2)
+
+  refuse = false
+  await act(async () => {
+    const first = removeNow()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await assert.rejects(removeNow(), /Could not remove Studio/, "the same removal under way is not answered as done")
+    release()
+    assert.deepEqual(await first, { action: "remove", machine: "Studio", removed: true })
+  })
+  assert.equal(started, 3)
+  assert.equal(behind, 0, "a removal the open list refused is not started again behind it")
 })

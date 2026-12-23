@@ -67,6 +67,11 @@ export const SettingsKernelInventory = memo(function SettingsKernelInventory({ k
   useEffect(() => {
     const host = root.current?.closest<HTMLElement>("[data-settings-window]") ?? root.current
     if (!host) return
+    // `run` never throws: it answers false when the request failed or the same one is still under way. The agent hears that, as the person sees it.
+    const settle = async (envelope: SettingsCommandEnvelope, run: Promise<boolean>, code: string, message: string, done?: Readonly<Record<string, unknown>>) => {
+      if (await run) { if (done) envelope.detail = { ...envelope.detail, ...done } }
+      else { envelope.code = code; envelope.message = message }
+    }
     const listener = (event: Event) => {
       const envelope = (event as CustomEvent<SettingsCommandEnvelope>).detail
       if (envelope.command.kind !== "kernel") return
@@ -77,8 +82,8 @@ export const SettingsKernelInventory = memo(function SettingsKernelInventory({ k
         envelope.handled = true
         if (confirm) {
           setConfirmation(null)
-          envelope.detail = { action, machine: target.name, removed: true }
-          envelope.pending = removal.run(target).then(() => undefined)
+          envelope.detail = { action, machine: target.name }
+          envelope.pending = settle(envelope, removal.run(target), "kernel_remove_failed", `Could not remove ${target.name}.`, { removed: true })
         } else {
           requestRemove(target)
           envelope.detail = { action, machine: target.name }
@@ -88,7 +93,7 @@ export const SettingsKernelInventory = memo(function SettingsKernelInventory({ k
         const target = confirmation.kernel
         setConfirmation(null)
         envelope.detail = { action, machine: target.name }
-        envelope.pending = removal.run(target).then(() => undefined)
+        envelope.pending = settle(envelope, removal.run(target), "kernel_remove_failed", `Could not remove ${target.name}.`, { removed: true })
       } else if (action === "cancel_remove" && confirmation) {
         envelope.handled = true
         const target = confirmation.kernel
@@ -99,12 +104,14 @@ export const SettingsKernelInventory = memo(function SettingsKernelInventory({ k
         if (!entry) return
         envelope.handled = true
         envelope.detail = { action, machine: entry.kernelName }
-        envelope.pending = undoRemoval.run(entry).then(() => undefined)
+        envelope.pending = settle(envelope, undoRemoval.run(entry), "kernel_undo_failed", `Could not undo removal of ${entry.kernelName}.`)
       } else if (action === "retry" && failure) {
         envelope.handled = true
         const again = failure.again
         envelope.detail = { action, kind: again.kind }
-        envelope.pending = (again.kind === "remove" ? removal.run(again.kernel) : undoRemoval.run(again.entry)).then(() => undefined)
+        envelope.pending = again.kind === "remove"
+          ? settle(envelope, removal.run(again.kernel), "kernel_remove_failed", `Could not remove ${again.kernel.name}.`, { removed: true })
+          : settle(envelope, undoRemoval.run(again.entry), "kernel_undo_failed", `Could not undo removal of ${again.entry.kernelName}.`)
       }
     }
     host.addEventListener(SETTINGS_COMMAND_EVENT, listener)
