@@ -632,6 +632,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     "nothing to wait on: every source you named has ended and its outcome is in your inbox; read it and reply with the final answer",
                 ));
             }
+            super::wakes::tell_cancelled_exits(tx, &selected)?;
             let mut ids: Vec<String> = selected.iter().map(|r| r.id.clone()).collect();
             for id in taken {
                 if !ids.contains(&id) {
