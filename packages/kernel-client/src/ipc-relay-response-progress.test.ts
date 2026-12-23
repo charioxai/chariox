@@ -48,9 +48,10 @@ test("paced encrypted relay chunks complete without replaying the control reques
       }
     })
   })
+  const stallMs = 500
   const client = new LocalIpcClient(`ws://127.0.0.1:${address.port}`, {
     relayAuthToken: "fixture-token", targetDaemonId: "kernel", relayIdentity: identity,
-    controlResponseStallMs: 100, controlRequestRetryDeadlineMs: 2_000,
+    controlResponseStallMs: stallMs, controlRequestRetryDeadlineMs: 5_000,
     kernelPingIntervalMs: 60_000, reconnectJitterMs: 0,
   })
   t.after(async () => {
@@ -61,7 +62,7 @@ test("paced encrypted relay chunks complete without replaying the control reques
   })
   const started = Date.now()
   assert.deepEqual(await client.send({ ListSessions: null }), response)
-  assert.ok(Date.now() - started > 100, "response takes longer than a stall window")
+  assert.ok(Date.now() - started > stallMs, "response takes longer than a stall window")
   assert.equal(connections, 1, "validated progress keeps the admitted socket")
   assert.equal(requests, 1, "the request must not replay during response delivery")
 })

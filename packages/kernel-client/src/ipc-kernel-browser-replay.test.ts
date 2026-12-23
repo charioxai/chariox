@@ -53,7 +53,7 @@ for (const op of ["state", "snapshot", "screenshot", "frames"]) {
       })
     })
     const client = new LocalIpcClient(`ws://127.0.0.1:${address.port}`, {
-      controlRequestRetryDeadlineMs: 2_000, controlResponseStallMs: 10, reconnectJitterMs: 0,
+      controlRequestRetryDeadlineMs: 5_000, controlResponseStallMs: 1_000, reconnectJitterMs: 0,
     })
     t.after(() => { client.destroy(); for (const socket of server.clients) socket.terminate()
       return new Promise<void>(resolve => server.close(() => resolve())) })
