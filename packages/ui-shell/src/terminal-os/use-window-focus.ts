@@ -21,8 +21,8 @@ export function useWindowFocus(area: RefObject<HTMLElement | null>, desk: Desk, 
   front.current = desk.focusedWindowId
   const around = useRef<readonly HTMLElement[]>([])
   const lastPress = useRef<Element | null>(null)
-  const restore = useRef((_pressed?: Node | null) => {})
-  restore.current = pressed => {
+  const restore = useRef((_pressed?: Node | null, _own?: HTMLElement | null) => {})
+  restore.current = (pressed, own) => {
     const desktop = area.current, doc = desktop?.ownerDocument
     if (!active || !desktop || !doc) return
     const at = doc.activeElement
@@ -30,8 +30,6 @@ export function useWindowFocus(area: RefObject<HTMLElement | null>, desk: Desk, 
     // The dock of a phone goes away by its style alone.
     const usable = (node: HTMLElement) => node.isConnected && !node.closest("[inert], [hidden]") && node.checkVisibility?.({ visibilityProperty: true }) !== false
     const [control] = around.current
-    // A finger puts the keyboard nowhere when it presses a button: the window it pressed in keeps it.
-    const own = (pressed as Element | null | undefined)?.closest?.<HTMLElement>("[data-window-id]")
     if (control && control !== desktop && usable(control) && !control.matches(":disabled")) {
       // Switched off while it did its work, it lost the keyboard; a press anywhere else put it down on purpose.
       if (pressed && control.contains(pressed)) control.focus({ preventScroll: true })
@@ -58,10 +56,12 @@ export function useWindowFocus(area: RefObject<HTMLElement | null>, desk: Desk, 
       for (const timer of timers) view.clearTimeout(timer)
       timers.clear()
       const menu = lastPress.current?.closest<HTMLElement>("[role='menu'], [role='dialog']")
+      // A finger puts the keyboard nowhere when it presses a button: the window it pressed in keeps it, also when the pressed row is gone by then.
+      const own = lastPress.current?.closest<HTMLElement>("[data-window-id]") ?? null
       for (const wait of answeredMs) {
         const timer = view.setTimeout(() => {
           timers.delete(timer)
-          if (!layerOpen(doc)) restore.current(event.target as Node | null)
+          if (!layerOpen(doc)) restore.current(event.target as Node | null, own)
           // A list inside an open menu that took the pressed row away: the keyboard stays in that menu.
           else if (menu && doc.activeElement === doc.body && menu.isConnected && !menu.closest("[hidden], [inert]")) {
             if (!menu.hasAttribute("tabindex")) menu.tabIndex = -1

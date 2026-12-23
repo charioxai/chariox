@@ -77,6 +77,10 @@ test("a finger on the dock or on a tab puts the keyboard nowhere, so the window 
   const closed = shell.doc.createElement("div"); closed.setAttribute("role", "menu"); closed.hidden = true
   shell.doc.querySelector("[data-window-feature='files'] .window-body")!.append(closed)
   await tap("[data-window-feature='files'] .window-body"); assert.equal(inFront(), "files")
+  // A folder's row makes way for what is in the folder.
+  const row = shell.doc.createElement("button"); row.dataset.folder = ""; row.addEventListener("click", () => row.remove())
+  shell.doc.querySelector("[data-window-feature='files'] .window-body")!.append(row)
+  await tap("[data-folder]"); assert.equal(inFront(), "files")
 })
 
 test("a pressed row that goes away inside an open menu leaves the keyboard in that menu", async t => {
@@ -88,5 +92,5 @@ test("a pressed row that goes away inside an open menu leaves the keyboard in th
   row.addEventListener("click", () => row.remove()); row.focus()
   await shell.click("[data-row]")
   await act(async () => { await new Promise(done => setTimeout(done, 200)) })
-  assert.equal(shell.doc.activeElement, menu)
+  assert.ok(shell.doc.activeElement === menu)
 })
