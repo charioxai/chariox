@@ -369,3 +369,16 @@ async fn row_1409_the_locked_phone_knows_its_owner_by_one_sentence() {
         "a deleted voice opens nothing"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn row_1409_a_press_that_nobody_follows_with_words_keeps_no_model_in_memory() {
+    let temp = TestTempDir::new("owner-voice-idle");
+    let (voice, model) = service(temp.path());
+    voice.record("owner", &speech(21, true)).unwrap();
+    let released = model.released.load(Ordering::SeqCst);
+    drop(voice.check_for_microphone("owner").unwrap());
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    }
+    assert_eq!(model.released.load(Ordering::SeqCst), released + 1);
+}

@@ -315,9 +315,15 @@ impl OwnerVoice {
             return None;
         }
         let voice = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            // The answer to silence is of no use; the model stays loaded.
-            let _ = voice.vector(&vec![0.0; SHORTEST], false);
+        tokio::spawn(async move {
+            let warmed = Arc::clone(&voice);
+            // The answer to silence is of no use; the model is loaded now.
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = warmed.vector(&vec![0.0; SHORTEST], false);
+            })
+            .await;
+            // Perhaps nobody speaks, and nothing is compared.
+            voice.release_when_idle();
         });
         Some(Arc::new(OwnerCheck {
             voice: Arc::clone(self),
