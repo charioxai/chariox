@@ -66,11 +66,12 @@ export class BrowserHeaderState {
   // change during the read retires its answer. The event for that page has already woken the viewer, so without
   // this its Back button stays grey until something else happens in the browser.
   askAgain(id, entry) {
-    setTimeout(() => {
+    entry.retry = setTimeout(() => {
       if (this.tabs.get(id) !== entry) return;
       entry.checked = -Infinity;
       this.changed();
-    }, entry.retryMs).unref();
+    }, entry.retryMs);
+    entry.retry.unref();
     entry.retryMs = Math.min(entry.retryMs * 2, MAX_RETRY_MS);
   }
   update(tabs, active, browser, groups) {
@@ -80,7 +81,7 @@ export class BrowserHeaderState {
     for (const tab of tabs) {
       const key = JSON.stringify([tab.target_id, tab.document_id, tab.url]);
       let entry = this.tabs.get(tab.tab_id);
-      if (entry?.key !== key) { entry = { key, checked: -Infinity, iconChecked: -Infinity, historyPending: false, iconPending: false, retryMs: FIRST_RETRY_MS, value: empty() }; this.tabs.set(tab.tab_id, entry); }
+      if (entry?.key !== key) { entry = { key, checked: -Infinity, iconChecked: -Infinity, historyPending: false, iconPending: false, retry: null, retryMs: FIRST_RETRY_MS, value: empty() }; this.tabs.set(tab.tab_id, entry); }
       const interval = tab.tab_id === active ? 250 : 5000;
       const now = performance.now();
       // History is independent of a slow icon. Retired documents discard late
@@ -143,6 +144,8 @@ export class BrowserHeaderState {
             this.commit(tab.tab_id, entry, { can_go_back: null, can_go_forward: null, back_url: null, forward_url: null });
           }).finally(() => {
             entry.historyPending = false;
+            // One waiting question per Tab: another event may have asked before the last one was due.
+            clearTimeout(entry.retry);
             if (!unanswered) entry.retryMs = FIRST_RETRY_MS;
             else if (tab.tab_id === active) this.askAgain(tab.tab_id, entry);
           });

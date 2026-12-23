@@ -817,7 +817,7 @@ function viewerOf(tab) {
   };
   const header = new BrowserHeaderState(() => header.update([tab], tab.tab_id, browser));
   header.update([tab], tab.tab_id, browser);
-  return { header, reads, revisions };
+  return { header, reads, revisions, update: () => header.update([tab], tab.tab_id, browser) };
 }
 
 for (const [what, settle] of [
@@ -844,14 +844,28 @@ for (const [what, settle] of [
   });
 }
 
-test("Row 2003: a page that keeps refusing its history is asked ever less often", async t => {
+test("Row 2003: a page that keeps refusing its history is asked ever less often, also after other events", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const viewer = viewerOf({ tab_id: "tab-1", target_id: "t1", document_id: "doc-1", url: "https://example.com/b" });
-  for (let ms = 0; ms < 60_000; ms += 50) {
-    await settled();
-    viewer.reads.at(-1).reject(new Error("Not attached to an active page"));
-    await settled();
-    t.mock.timers.tick(50);
-  }
-  assert.ok(viewer.reads.length < 25, `${viewer.reads.length} reads in a minute`);
+  // The header spaces its questions by this clock.
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const tab = { tab_id: "tab-1", target_id: "t1", document_id: "doc-1", url: "https://example.com/b" };
+  const viewer = viewerOf(tab);
+  const refuseFor = async (ms, event = () => {}) => {
+    const before = viewer.reads.length;
+    for (const end = now + ms; now < end;) {
+      await settled();
+      viewer.reads.at(-1).reject(new Error("Not attached to an active page"));
+      await settled();
+      now += 50;
+      t.mock.timers.tick(50);
+      if (now % 1_000 === 0) event();
+    }
+    return viewer.reads.length - before;
+  };
+  const alone = await refuseFor(60_000);
+  assert.ok(alone < 25, `${alone} reads in a minute`);
+  await refuseFor(20_000, () => viewer.update());
+  const afterwards = await refuseFor(60_000);
+  assert.ok(afterwards <= 13, `${afterwards} reads in the minute after other events`);
 });
