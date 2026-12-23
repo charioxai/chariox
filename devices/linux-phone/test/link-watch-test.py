@@ -951,7 +951,7 @@ esac""")
         self.pause = lambda: self.put(wwan="disabled")
         for step in ("radio", "driver"):
             self.put(wifi="enabled", wwan="enabled")
-            self.assertEqual(mod.NmSystem().step(step, HUNG), (False, mod.WIFI_IS_OFF))
+            self.assertEqual(mod.NmSystem().step(step, HUNG), (False, mod.AIRPLANE_MODE))
             self.assertEqual((self.says("wifi"), self.says("driver")), ("disabled", "loaded"))
 
     def test_the_driver_step_still_runs_when_the_radio_step_could_not_switch_it_on(self):
@@ -970,6 +970,25 @@ esac""")
         (self.dir / "mute").unlink()
         system.finish_step()
         self.assertEqual((self.says("wifi"), system.step_open), ("disabled", False))
+
+    def test_airplane_mode_during_the_driver_step_still_counts_as_a_reload(self):
+        self.pause = lambda: self.put(wwan="disabled")
+        system = mod.NmSystem()
+        system.observe, system.leave_out = lambda: HUNG, lambda _device, _bssid: True
+        watcher = mod.Watcher(system)
+        with unittest.mock.patch.object(mod, "DEGRADED_POLLS", 1), unittest.mock.patch.object(mod, "LADDER", ("driver",)):
+            watcher.tick()
+        self.assertEqual((self.says("wifi"), self.says("driver")), ("disabled", "loaded"))
+        self.assertEqual(watcher.last_driver_reload, self.now, "not again within half an hour")
+
+    def test_a_stop_before_the_note_is_written(self):
+        for step in ("radio", "driver"):
+            self.ladder = (step,)
+            with unittest.mock.patch.object(mod.NmSystem, "_keep_note", side_effect=SystemExit(0)), \
+                    unittest.mock.patch.object(mod.AccessPointGuard, "close") as close:
+                self.run_watch()
+            close.assert_called_once()
+            self.assertEqual(self.says("wifi"), "enabled")
 
     def test_a_ladder_ends_when_a_person_has_switched_wifi_off(self):
         system = FakeSystem([HUNG])

@@ -82,7 +82,8 @@ STEP_FILE = os.path.join(os.environ.get("STATE_DIRECTORY", "/var/lib/chariox-lin
 BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
 # The service starts again 10 s after a crash. If a note of this boot is older than this, a person may have switched Wi-Fi since.
 STEP_NOTE_SECS = 180.0
-WIFI_IS_OFF = "Wi-Fi was switched off by hand or by airplane mode"
+WIFI_IS_OFF = "Wi-Fi was switched off by hand or by airplane mode"  # the step was not taken
+AIRPLANE_MODE = "airplane mode was switched on meanwhile"
 CONNECTIVITY_URI = os.environ.get("CHARIOX_LINK_PROBE_URI", "http://network-test.debian.org/nm")
 CONNECTIVITY_RESPONSE = "NetworkManager is online"
 PROBE_TIMEOUT_SECS = 5
@@ -633,12 +634,12 @@ class Watcher:
                 continue
             started = self.system.now()
             _, detail = self._run(name, seen)
-            if detail == WIFI_IS_OFF:
+            if name == "driver" and detail != WIFI_IS_OFF:
+                self.last_driver_reload = started
+            if detail in (WIFI_IS_OFF, AIRPLANE_MODE):
                 self.bad_polls, self.failed_ladders = 0, 0
                 self._health("degraded", self.system.observe())
                 return
-            if name == "driver":
-                self.last_driver_reload = started
             seen = self._wait_for_step(name, STEP_WAIT[name])
             if seen.wifi_recovered:
                 break
@@ -1157,9 +1158,9 @@ class NmSystem:
         wifi_on, wwan_on = self._radios()
         if wifi_on is False and self._note is None:
             return False, WIFI_IS_OFF  # switched off since the last look
-        if self._note is None:
-            self._note = {"wwan": wwan_on, "plane": False}
-        self._keep_note(step=name)
+        # In one go: a stop may come at any moment and reads it.
+        self._note = {"wwan": wwan_on, "plane": False, "at": self.now(), **(self._note or {}), "step": name}
+        self._keep_note()
         self._run("nmcli", "radio", "wifi", "off")
         if name == "driver":
             self._run("modprobe", "-r", *WIFI_DRIVER_MODULES)
@@ -1178,7 +1179,7 @@ class NmSystem:
             if not note["plane"]:
                 self._keep_note(plane=True)
                 logging.info("link-watch: airplane mode was switched on during step=%s; Wi-Fi stays off until it ends", note["step"])
-            return False, WIFI_IS_OFF
+            return False, AIRPLANE_MODE
         if note["plane"] and not wifi_on:
             # Whoever ends airplane mode sets Wi-Fi to what it was then, off, and checks that. So not at the same moment.
             self._keep_note(plane=False)
