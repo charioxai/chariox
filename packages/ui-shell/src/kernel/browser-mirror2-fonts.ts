@@ -323,7 +323,5 @@ export async function mirror2FontsWithin(check: Promise<Mirror2FontsReady>, ms: 
 }
 
 /** A handover that has waited this long for images, fonts or resource slices goes ahead: those load into the live copy afterwards. */
-export const MIRROR2_HANDOVER_CAP_MS = 12000
-/** With no native preview on screen the old page is what the person sees: nothing is worth waiting for. */
-export const MIRROR2_HANDOVER_HURRY_MS = 3000
-export function mirror2HandoverOverdue(now: number, documentAt: number, hurry = false): boolean { return documentAt > 0 && now - documentAt >= (hurry ? MIRROR2_HANDOVER_HURRY_MS : MIRROR2_HANDOVER_CAP_MS) }
+export const MIRROR2_HANDOVER_CAP_MS = 3000
+export function mirror2HandoverOverdue(now: number, documentAt: number): boolean { return documentAt > 0 && now - documentAt >= MIRROR2_HANDOVER_CAP_MS }

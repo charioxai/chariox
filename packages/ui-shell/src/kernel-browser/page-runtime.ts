@@ -356,7 +356,7 @@ export function startBrowserPage(options: {
       replacementChecking = true
       try {
         const settled = mirrorViewportSettled(packet, candidate.renderer)
-        const ready = settled && await candidate.renderer.readyForHandover?.(true, true)
+        const ready = settled && await candidate.renderer.readyForHandover?.(true)
         if (ready && active && current && mirror2 === candidate && replacementPacket === packet && !transition?.active) {
           replacementReady = true
           candidate.renderer.handover?.()
@@ -386,7 +386,7 @@ export function startBrowserPage(options: {
         void (async () => {
           try {
             if (own?.renderer.readyForHandover && own.renderer.handover) {
-              const ready = await own.renderer.readyForHandover(true, true)
+              const ready = await own.renderer.readyForHandover(true)
               if (!ready || !active || !current || !bgMode) return
               own.renderer.handover()
             }

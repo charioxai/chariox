@@ -3463,13 +3463,12 @@ export class BrowserMirror2Renderer {
   }
   /** `progressive`: with no picture of the page on screen, a navigation's handover shows it as soon as its DOM text and sheets are applied;
    * images, fonts and resource slices keep arriving into the live copy (fallback fonts swap when theirs come), as they do in the native page. */
-  async readyForHandover(hurry = false, progressive = false): Promise<boolean> {
+  async readyForHandover(progressive = false): Promise<boolean> {
     const doc = this.doc, documentId = this.documentId, proofSequence = this.sequence
     if (!doc || !this.navigation.readyToPresent) { this.handoverDiagnostic('wait_content'); return false }
     if (progressive) { this.handoverDiagnostic('ready'); return !this.disposed && this.doc === doc }
     // The quiet windows below re-arm on every arriving resource: a page that never stops loading would hold forever.
-    const overdue = mirror2HandoverOverdue(performance.now(), this.documentAt, hurry)
-    if (!overdue && this.slices.size) { this.handoverDiagnostic('wait_slices'); return false }
+    const overdue = mirror2HandoverOverdue(performance.now(), this.documentAt)
     // An image the page never loads (failed or never fetched, <img> or CSS) holds the switch only
     // until resources stop arriving for a while.
     const imageHold = !overdue && performance.now() - Math.max(this.documentAt, this.resourceAt) < IMAGE_HOLD_MS
@@ -3525,7 +3524,7 @@ export class BrowserMirror2Renderer {
     const decoded = overdue || !imagesToDecode.length || await Promise.race([Promise.all(imagesToDecode.map(image => image.decode().catch(() => {}))).then(() => true), new Promise<boolean>(resolve => { decodeTimer = setTimeout(() => resolve(false), FONT_CHECK_MS) })])
     clearTimeout(decodeTimer)
     if (!decoded && imageHold) { this.handoverDiagnostic('wait_decode'); return false }
-    const ready = !this.disposed && this.doc === doc && this.documentId === documentId && this.sequence === proofSequence && fontVersion === this.fontRequirementsVersion && (overdue || !this.slices.size)
+    const ready = !this.disposed && this.doc === doc && this.documentId === documentId && this.sequence === proofSequence && fontVersion === this.fontRequirementsVersion
     this.handoverDiagnostic(ready ? 'ready' : 'wait_document')
     return ready
   }

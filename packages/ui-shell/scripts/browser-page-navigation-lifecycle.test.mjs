@@ -260,7 +260,7 @@ test("a picture of the page stays until the copy has its images and fonts; witho
   }
   const nav = new BrowserNavigationTransition({
     canvas, container, attach: async () => display, video() {}, mirrorPaint() { painted++ }, diagnostic() {},
-    mirror: () => ({ renderer: { documentId: "doc-1", readyForHandover: async (_hurry, progressive) => { asked.push(progressive); return progressive && nav.showing || ready }, handover() {} }, synchronize: async () => packet }),
+    mirror: () => ({ renderer: { documentId: "doc-1", readyForHandover: async progressive => { asked.push(progressive); return progressive && nav.showing || ready }, handover() {} }, synchronize: async () => packet }),
   })
   try {
     nav.begin(packet); nav.packet(packet)
