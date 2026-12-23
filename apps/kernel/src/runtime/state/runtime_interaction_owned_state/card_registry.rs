@@ -106,37 +106,32 @@ pub(crate) fn antigravity_native_question_card(
 pub(crate) fn app_folder_request_card(
     operation_id: &str,
     installation_id: &str,
-    app_name: &str,
+    names: &crate::runtime::state::app_request_card::AppRequestNames,
     reason: &str,
     path: Option<String>,
     mode: crate::local::AppFolderAccessMode,
 ) -> RuntimeInteraction {
-    let mode_label = match mode {
-        crate::local::AppFolderAccessMode::ReadOnly => "read-only",
-        crate::local::AppFolderAccessMode::ReadWrite => "read-write",
-    };
-    let display_name = {
-        let trimmed = app_name.trim();
-        if trimmed.is_empty() {
-            installation_id
-        } else {
-            trimmed
-        }
-    };
-    let trimmed_reason = reason.trim();
-    let message = if trimmed_reason.is_empty() {
-        format!("{display_name} asks for {mode_label} access to a folder on this machine.")
-    } else {
-        format!("{display_name} asks for {mode_label} access to a folder on this machine.\n\n{trimmed_reason}")
-    };
+    let copy = |key: &str, values: &[(&str, &str)]| names.copy("card_action", key, values);
+    let mut message = copy(
+        match mode {
+            crate::local::AppFolderAccessMode::ReadOnly => "app_folder_message_read",
+            crate::local::AppFolderAccessMode::ReadWrite => "app_folder_message_write",
+        },
+        &[],
+    );
+    // The App's own words, said as such.
+    if !reason.trim().is_empty() {
+        message.push_str("\n\n");
+        message.push_str(&copy("app_folder_reason", &[("reason", reason.trim())]));
+    }
     RuntimeInteraction::for_kernel_operation(
         format!("app_folder_request_{operation_id}"),
         format!("folder_grant:{operation_id}"),
-        "Folder access request",
+        copy("app_folder_title", &[]),
         message,
         vec![RuntimeInteractionChoice::new(
             "decline",
-            "Decline",
+            copy("app_folder_decline", &[]),
             "deny",
             Some(crate::session::RuntimeInteractionChoiceStyle::Secondary),
         )],
@@ -144,12 +139,12 @@ pub(crate) fn app_folder_request_card(
     .with_question_reply(
         crate::session::RuntimeInteractionCustomChoice::new(
             "approve_folder",
-            "Approve",
+            copy("app_folder_approve", &[]),
             Some("~/Documents/Notes".to_string()),
             Some(1),
             Some(4096),
         )
-        .with_description("Kernel folder path on this machine"),
+        .with_description(copy("app_folder_path", &[])),
     )
     .with_card_type("card_action")
     .with_installation_id(installation_id)

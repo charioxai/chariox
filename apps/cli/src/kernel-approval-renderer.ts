@@ -1,5 +1,5 @@
 import { BoxRenderable, ScrollBoxRenderable, TextRenderable, MouseButton, TextAttributes, type CliRenderer } from "@opentui/core"
-import type { KernelApprovalView } from "./kernel-approval-controller.js"
+import { appRequestCommand, type KernelApprovalView } from "./kernel-approval-controller.js"
 import { approvalShortcutLabel } from "./approval-shortcuts.js"
 import { theme } from "./theme.js"
 import { handoffChangeLines, handoffReasonLabel } from "@chariox/kernel-client/owner-handoff"
@@ -111,6 +111,11 @@ export function createKernelApprovalRenderer(renderer: CliRenderer, actions: {
         text(body, `Expires ${new Date(handoff.expires_at_ms).toLocaleTimeString()}. Only you can act; the agent sees only the outcome.`)
       } else {
         text(body, view.interaction.message)
+        const command = appRequestCommand(view.interaction)
+        if (command) {
+          text(body, "To take it in this terminal, press Esc and type:", true)
+          text(body, command)
+        }
       }
       if (view.interaction.choices.some(choice => choice.requires_passkey)) {
         text(body, "Critical — passkey needed. Select an approval choice to enter your passkey.", true)

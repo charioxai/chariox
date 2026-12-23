@@ -5,6 +5,7 @@ import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { act, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { createDataStore, personInboxResource, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { DataProvider } from "./data/data-context.js"
 import type { InboxEntry } from "./data/use-person-inbox.js"
@@ -16,12 +17,14 @@ const kernel = { id: "k1", name: "Desk", machineName: "Desk", shared: false, ava
 const offered = { "host_action:op-link": { kind: "open_link", url: "https://example.org/a" }, "host_action:op-copy": { kind: "clipboard_write", text: "copied words" } } as const
 
 /** An App's request as the machine lists it while the person has the App open: it belongs to no Room. */
-function entry(operation: string, cardType: string, message: string, choice: string, installation = "docs"): InboxEntry {
+function entry(operation: string, cardType: "app_open_link" | "app_clipboard_write" | "app_file_export", values: Record<string, string>, choice: string, installation = "docs"): InboxEntry {
+  const filled: Record<string, string> = { app: "Docs", machine: "Desk", ...values }
+  const words = (text: string) => text.replace(/\{(\w+)\}/g, (_, name: string) => filled[name]!), title = words(runtimeCardCopy[cardType].title), message = words(runtimeCardCopy[cardType].message)
   const inbox = personInboxResource.sanitize({ mutes: [], cards: [{
     card_id: `card-${operation}`, session_id: "", snoozed_until_ms: null, delivery: "banner_and_sound",
     origin: { kind: "app", label: "Docs", app_id: "com.example.docs", app_name: "Docs", item_target: { kind: "open_app", kernel_id: "k1", app_id: "com.example.docs" } },
     body: { needs_you: { interaction: {
-      surface: "card", card_type: cardType, id: `card-${operation}`, kind: "permission", level: "info", title: "From an App", message, requested_at_ms: 2_000,
+      surface: "card", card_type: cardType, id: `card-${operation}`, kind: "permission", level: "info", title, message, requested_at_ms: 2_000,
       kernel_operation_id: operation, installation_id: installation,
       choices: [{ id: choice, label: "Accept", reply: choice, style: "primary" }, { id: "decline", label: "Decline", reply: "deny" }],
     } } },
@@ -30,9 +33,9 @@ function entry(operation: string, cardType: string, message: string, choice: str
   assert.ok(card, "the screen reads the machine's card")
   return { key: `k1:${card.cardId}`, kernel, card, roomTitle: null, reconnecting: false, answerable: true, muted: false }
 }
-const link = () => entry("host_action:op-link", "app_open_link", "Exact URL: https://example.org/a", "accept_host_action")
-const copy = () => entry("host_action:op-copy", "app_clipboard_write", "Text (12 UTF-8 bytes)", "accept_host_action")
-const file = () => entry("file_export:op-file", "app_file_export", "File: notes.md", "save_file")
+const link = () => entry("host_action:op-link", "app_open_link", { url: "https://example.org/a" }, "accept_host_action")
+const copy = () => entry("host_action:op-copy", "app_clipboard_write", { text: "\"copied words\"" }, "accept_host_action")
+const file = () => entry("file_export:op-file", "app_file_export", { file: "notes.md", size: "2 bytes" }, "save_file")
 
 function machine() {
   const sent: Record<string, any>[] = []
@@ -102,7 +105,7 @@ for (const [place, view] of [["the notification center", center], ["the App's ow
 
 test("an App's window shows only its own requests", async t => {
   const { navigator } = machine()
-  const { host } = await show(t, window_(navigator, [entry("host_action:op-link", "app_open_link", "Exact URL: https://example.org/a", "accept_host_action", "other-app")]))
+  const { host } = await show(t, window_(navigator, [entry("host_action:op-link", "app_open_link", { url: "https://example.org/a" }, "accept_host_action", "other-app")]))
   assert.equal(host.textContent, "")
 })
 

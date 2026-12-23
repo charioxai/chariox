@@ -19,7 +19,7 @@ pub(crate) fn folder_request_interaction_id(operation_id: &str) -> String {
 struct FolderRequestCardSpec {
     owner: String,
     installation_id: String,
-    app_name: String,
+    names: super::app_request_card::AppRequestNames,
     session_id: String,
     operation_id: String,
     reason: String,
@@ -221,30 +221,10 @@ impl KernelRuntimeState {
                 Ok(false) => continue,
                 Err(_) => continue,
             }
-            let store = self.owned.durable_state_store.clone();
-            let owner_lookup = req.owner_id.clone();
-            let inst_lookup = req.installation_id.clone();
-            let active_name = tokio::task::spawn_blocking(move || {
-                store
-                    .get_app_installation(&owner_lookup, &inst_lookup)
-                    .ok()
-                    .and_then(|inst| {
-                        let active = inst.active?;
-                        let display = active
-                            .release
-                            .display_name
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|name| !name.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or(inst.app_id);
-                        Some(display)
-                    })
-            })
-            .await
-            .ok()
-            .flatten();
-            let Some(app_name) = active_name else {
+            let Some(app_name) = self
+                .active_app_name(&req.owner_id, &req.installation_id)
+                .await
+            else {
                 continue;
             };
             let Some(session_id) = self.validation_session(&req.owner_id) else {
@@ -253,7 +233,7 @@ impl KernelRuntimeState {
             self.admit_folder_request_card(FolderRequestCardSpec {
                 owner: req.owner_id,
                 installation_id: req.installation_id,
-                app_name,
+                names: self.names_of_app(app_name),
                 session_id,
                 operation_id: req.operation_id,
                 reason: req.reason,
@@ -299,7 +279,7 @@ impl KernelRuntimeState {
         let FolderRequestCardSpec {
             owner,
             installation_id,
-            app_name,
+            names,
             session_id,
             operation_id,
             reason,
@@ -309,7 +289,7 @@ impl KernelRuntimeState {
         let card = crate::runtime::state::runtime_interaction_owned_state::app_folder_request_card(
             &operation_id,
             &installation_id,
-            &app_name,
+            &names,
             &reason,
             suggested_path,
             mode,
@@ -432,7 +412,7 @@ impl KernelRuntimeState {
                             crate::runtime::state::runtime_interaction_owned_state::app_folder_request_card(
                                 &operation_id,
                                 &installation_id,
-                                &app_name,
+                                &names,
                                 &reason,
                                 (!reply_path.trim().is_empty()).then_some(reply_path),
                                 mode,

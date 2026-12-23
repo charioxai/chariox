@@ -25,7 +25,7 @@ export function offerActions(host: OfferHost): Required<Pick<InteractionActions,
       const operationId = interaction.hostAction?.operationId
       if (!operationId) throw new Error("This offer is not an App action. Refresh before trying again.")
       // A link opens in a tab the click itself reserves (this runs before any await), so the browser still counts the gesture.
-      const reserved = !host.kioskLink && interaction.message.includes("Exact URL:") ? window.open("", "_blank") as unknown as OfferTab | null : null
+      const reserved = !host.kioskLink && interaction.cardType === "app_open_link" ? window.open("", "_blank") as unknown as OfferTab | null : null
       let offer, offers
       // The chunk that carries the offer out loads first: the kernel's offer is taken once, so a chunk that fails to load leaves it to accept again.
       try { offers = await import("./app-offers.js"); offer = await host.take(operationId) } catch (error) { reserved?.close(); throw error }

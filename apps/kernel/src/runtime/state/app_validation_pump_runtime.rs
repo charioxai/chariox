@@ -2,12 +2,14 @@
 //! content and the agent-operated Environment) and records the human decision.
 //! An App can only request; neither App code, an App view click nor an agent
 //! reply can answer a kernel-operation approval.
+use super::app_request_card::{one_line_label, AppRequestNames};
 use super::KernelRuntimeState;
 use crate::durable_state::app_validations::{ValidationCommand, ValidationOperation};
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice};
 
 /// Installations considered per pass; each shows its oldest pending operation.
 const PAGE: usize = 64;
+const CARD_TYPE: &str = "app_validation";
 
 impl KernelRuntimeState {
     pub(crate) fn schedule_app_validation_pump(&self) {
@@ -59,14 +61,18 @@ impl KernelRuntimeState {
             };
             // The prompt closes no later than the operation expires.
             let remaining_sec = operation.expires_ms.saturating_sub(now_ms) / 1000;
-            let requested_by = requester(&operation.callers, &operation.owner, |agent_id| {
-                let agent = self.owned.agent_store.get_agent(agent_id).ok()?;
-                agent
-                    .alias()
-                    .and_then(one_line_label)
-                    .or_else(|| one_line_label(agent.agent_ref()))
-            });
-            let interaction = validation_interaction(&operation, &requested_by)
+            let names = self
+                .app_request_names(&operation.owner, &operation.installation)
+                .await;
+            let requested_by =
+                requester(&operation.callers, &operation.owner, &names, |agent_id| {
+                    let agent = self.owned.agent_store.get_agent(agent_id).ok()?;
+                    agent
+                        .alias()
+                        .and_then(one_line_label)
+                        .or_else(|| one_line_label(agent.agent_ref()))
+                });
+            let interaction = validation_interaction(&operation, &requested_by, &names)
                 .with_timeout_sec(remaining_sec.clamp(1, 300));
             let receiver = match self
                 .create_kernel_operation_interaction(
@@ -140,34 +146,20 @@ impl KernelRuntimeState {
     }
 }
 
-/// An agent's alias inside the trusted approval: one bounded line, without
-/// control or invisible format characters (bidi overrides and the like).
-fn one_line_label(text: &str) -> Option<String> {
-    let invisible = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-    };
-    let words: Vec<String> = text
-        .split_whitespace()
-        .map(|word| word.chars().filter(|c| !invisible(*c)).collect())
-        .filter(|word: &String| !word.is_empty())
-        .collect();
-    let line = words.join(" ");
-    match line.chars().count() {
-        0 => None,
-        count if count > 48 => Some(format!("{}…", line.chars().take(47).collect::<String>())),
-        _ => Some(line),
-    }
-}
-
 /// Whom the App was working for when it asked: the callers of the calls it
 /// was handling, as the kernel recorded them with the request (never
 /// App-supplied). The kernel cannot tell which call, if any, made the App
 /// ask, so the text says "while handling" and names every caller.
-fn requester(callers: &str, owner: &str, agent_label: impl Fn(&str) -> Option<String>) -> String {
+fn requester(
+    callers: &str,
+    owner: &str,
+    names: &AppRequestNames,
+    agent_label: impl Fn(&str) -> Option<String>,
+) -> String {
+    let copy = |key: &str, values: &[(&str, &str)]| names.copy(CARD_TYPE, key, values);
     // An operation recorded before callers were has none to name.
     let Ok(callers) = serde_json::from_str::<Vec<serde_json::Value>>(callers) else {
-        return "Callers: not recorded.".to_owned();
+        return copy("callers_unknown", &[]);
     };
     let named: Vec<String> = callers
         .iter()
@@ -175,31 +167,25 @@ fn requester(callers: &str, owner: &str, agent_label: impl Fn(&str) -> Option<St
             let id = actor["id"].as_str()?;
             Some(match actor["kind"].as_str()? {
                 "agent" => match agent_label(id) {
-                    Some(label) => format!("agent {id} ({label}), through its App tools"),
-                    None => format!("agent {id}, through its App tools"),
+                    Some(label) => copy("caller_agent", &[("agent", label.as_str())]),
+                    None => copy("caller_agent_unnamed", &[]),
                 },
-                "human" if id == owner => format!("you ({id}), in the App's view"),
-                "human" => format!("{id}, in the App's view"),
-                "background" => match id.strip_prefix("inbox:") {
-                    Some(route) => format!("background work: an event on inbox route {route}"),
-                    None if id == "schedule" => "background work: the App's scheduled wake".into(),
-                    None => format!("background work ({id})"),
-                },
+                "human" if id == owner => copy("caller_you", &[]),
+                "human" => copy("caller_person", &[]),
+                "background" if id.starts_with("inbox:") => copy("caller_event", &[]),
+                "background" if id == "schedule" => copy("caller_schedule", &[]),
+                "background" => copy("caller_background", &[]),
                 _ => return None,
             })
         })
         .collect();
-    let view = callers.iter().any(|actor| actor["kind"] == "human");
-    let mut text = match named.as_slice() {
-        [] => "Requested while the App was handling no call with a named caller (its own or background work).".to_owned(),
-        [one] => format!("Requested while the App was handling a call from: {one}."),
-        many => format!(
-            "Requested while the App was handling calls from: {}.",
-            many.join("; ")
-        ),
-    };
-    if view {
-        text.push_str(" An agent that operates the App's view in the Room is shown the same way.");
+    if named.is_empty() {
+        return copy("callers_none", &[]);
+    }
+    let mut text = copy("callers", &[("callers", named.join("; ").as_str())]);
+    if callers.iter().any(|actor| actor["kind"] == "human") {
+        text.push(' ');
+        text.push_str(&copy("callers_window", &[]));
     }
     text
 }
@@ -207,65 +193,103 @@ fn requester(callers: &str, owner: &str, agent_label: impl Fn(&str) -> Option<St
 fn validation_interaction(
     operation: &ValidationOperation,
     requested_by: &str,
+    names: &AppRequestNames,
 ) -> RuntimeInteraction {
+    let copy = |key: &str, values: &[(&str, &str)]| names.copy(CARD_TYPE, key, values);
     RuntimeInteraction::for_kernel_operation(
         format!("app_validation_{}", operation.operation_id),
         format!("validation:{}", operation.operation_id),
-        "Approve App action",
-        format!(
-            "An App asks to perform a protected action.\n\nInstallation: {}\nAction: {}\nParameters: {}\n{requested_by}\n\nOnly {} (the App's owner) can answer. Approve only if you expect this exact action with these exact parameters. Approving needs your Chariox passkey.",
-            operation.installation, operation.action, operation.parameters, operation.owner
+        copy("title", &[]),
+        copy(
+            "message",
+            &[
+                ("action", operation.action.as_str()),
+                ("details", operation.parameters.as_str()),
+                ("callers", requested_by),
+            ],
         ),
         vec![
-            RuntimeInteractionChoice::new("deny", "Deny", "deny", None),
+            RuntimeInteractionChoice::new("deny", copy("deny", &[]), "deny", None),
             // A critical approval: the human proves presence with the passkey.
-            RuntimeInteractionChoice::new("approve", "Approve", "allow", None).requiring_passkey(),
+            RuntimeInteractionChoice::new("approve", copy("approve", &[]), "allow", None)
+                .requiring_passkey(),
         ],
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::requester;
+    use super::*;
+
+    fn names() -> AppRequestNames {
+        AppRequestNames {
+            app: "Shop".into(),
+            machine: "Desk".into(),
+        }
+    }
 
     fn named(callers: &str) -> String {
-        requester(callers, "local", |agent| {
+        requester(callers, "local", &names(), |agent| {
             (agent == "agent-1").then(|| "fresh-todo".into())
         })
     }
 
     #[test]
-    fn the_approval_names_whom_the_app_was_working_for() {
-        assert_eq!(
-            named(r#"[{"kind":"agent","id":"agent-1"}]"#),
-            "Requested while the App was handling a call from: agent agent-1 (fresh-todo), through its App tools."
-        );
-        assert_eq!(
-            named(r#"[{"kind":"agent","id":"agent-9"}]"#),
-            "Requested while the App was handling a call from: agent agent-9, through its App tools."
-        );
-        assert_eq!(
-            named(r#"[{"kind":"human","id":"local"}]"#),
-            "Requested while the App was handling a call from: you (local), in the App's view. An agent that operates the App's view in the Room is shown the same way."
-        );
-        assert_eq!(
-            named(r#"[{"kind":"background","id":"inbox:steps"}]"#),
-            "Requested while the App was handling a call from: background work: an event on inbox route steps."
-        );
-        assert_eq!(
-            named(r#"[{"kind":"background","id":"schedule"}]"#),
-            "Requested while the App was handling a call from: background work: the App's scheduled wake."
-        );
-        assert_eq!(
-            named(r#"[{"kind":"agent","id":"agent-1"},{"kind":"background","id":"inbox:steps"}]"#),
-            "Requested while the App was handling calls from: agent agent-1 (fresh-todo), through its App tools; background work: an event on inbox route steps."
-        );
-        // No named call in progress, or an operation recorded before callers were.
-        assert_eq!(
-            named("[]"),
-            "Requested while the App was handling no call with a named caller (its own or background work)."
-        );
-        assert_eq!(named(""), "Callers: not recorded.");
+    fn the_approval_names_whom_the_app_was_working_for_without_ids() {
+        for (callers, text) in [
+            (
+                r#"[{"kind":"agent","id":"agent-1"}]"#,
+                "Shop asked while it was working for the agent fresh-todo.",
+            ),
+            (
+                r#"[{"kind":"agent","id":"agent-9"}]"#,
+                "Shop asked while it was working for an agent without a name.",
+            ),
+            (
+                r#"[{"kind":"human","id":"local"}]"#,
+                "Shop asked while it was working for you, in the App's window. An agent that uses the App's window is shown the same way.",
+            ),
+            (
+                r#"[{"kind":"background","id":"inbox:steps"}]"#,
+                "Shop asked while it was working for an event it received.",
+            ),
+            (
+                r#"[{"kind":"background","id":"schedule"}]"#,
+                "Shop asked while it was working for its own schedule.",
+            ),
+            (
+                r#"[{"kind":"agent","id":"agent-1"},{"kind":"background","id":"inbox:steps"}]"#,
+                "Shop asked while it was working for the agent fresh-todo; an event it received.",
+            ),
+            // No named call in progress, or an operation recorded before callers were.
+            (
+                "[]",
+                "Shop asked on its own. It was not working for anyone it can name.",
+            ),
+            ("", "It was not recorded whom Shop was working for."),
+        ] {
+            assert_eq!(named(callers), text);
+        }
+    }
+
+    #[test]
+    fn the_approval_shows_the_exact_action_and_no_ids() {
+        let operation = ValidationOperation {
+            operation_id: "validation-op".into(),
+            owner: "local".into(),
+            installation: "app_0123".into(),
+            action: "orders.pay".into(),
+            // The App chooses these: what looks like a placeholder stays as it is.
+            parameters: r#"{"note":"{callers}"}"#.into(),
+            generation: 1,
+            digest: String::new(),
+            state: crate::durable_state::app_validations::ValidationState::Pending,
+            expires_ms: 1,
+            callers: "[]".into(),
+        };
+        let card = validation_interaction(&operation, "Shop asked on its own.", &names());
+        assert_eq!(card.title(), Some("Allow Shop to do this?"));
+        assert_eq!(card.message(), "Shop on Desk asks for your approval. Shop asked on its own.\n\nApprove only if you expect exactly this. You need your Chariox passkey to approve.\n\nAction: orders.pay\nDetails: {\"note\":\"{callers}\"}");
     }
 
     #[test]

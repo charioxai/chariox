@@ -126,13 +126,29 @@ pub(crate) fn note_call_card_answer_origin(
 
 /// A call card's wording from its registered copy (docs/runtime-card-types.json), with its `{placeholders}` filled.
 pub(crate) fn card_copy(card_type: &str, key: &str, values: &[(&str, &str)]) -> String {
-    let template = crate::session::runtime_card_copy(card_type, key)
+    let mut rest = crate::session::runtime_card_copy(card_type, key)
         .unwrap_or_else(|| panic!("card {card_type} has no registered copy `{key}`"));
-    values
-        .iter()
-        .fold(template.to_string(), |text, (name, value)| {
-            text.replace(&format!("{{{name}}}"), value)
-        })
+    // One pass: a value that itself reads like a placeholder (an App chooses some of them) stays as it is.
+    let mut text = String::with_capacity(rest.len());
+    while let Some(at) = rest.find('{') {
+        text.push_str(&rest[..at]);
+        let open = &rest[at + 1..];
+        let filled = values
+            .iter()
+            .find_map(|(name, value)| Some((value, open.strip_prefix(name)?.strip_prefix('}')?)));
+        match filled {
+            Some((value, after)) => {
+                text.push_str(value);
+                rest = after;
+            }
+            None => {
+                text.push('{');
+                rest = open;
+            }
+        }
+    }
+    text.push_str(rest);
+    text
 }
 
 impl crate::local::CallCard {

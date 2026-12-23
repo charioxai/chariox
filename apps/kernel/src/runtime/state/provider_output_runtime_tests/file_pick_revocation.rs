@@ -725,7 +725,7 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
             .find(|interaction| interaction.id() == card_id_1)
             .expect("folder request card must be admitted into session");
         assert_eq!(card.card_type(), "card_action");
-        assert_eq!(card.title(), Some("Folder access request"));
+        assert_eq!(card.title(), Some("Docs asks for a folder"));
         assert_eq!(
             card.kernel_operation_id(),
             Some(format!("folder_grant:{op_1}").as_str())

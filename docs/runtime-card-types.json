@@ -161,7 +161,14 @@
       "bluetooth_pair_enter": "Enter the code {device} shows.",
       "bluetooth_pair_code_label": "Code",
       "bluetooth_pair_allow": "Pair",
-      "bluetooth_pair_deny": "Don't pair"
+      "bluetooth_pair_deny": "Don't pair",
+      "app_folder_title": "{app} asks for a folder",
+      "app_folder_message_read": "{app} wants to read a folder on {machine}.",
+      "app_folder_message_write": "{app} wants to read and change a folder on {machine}.",
+      "app_folder_reason": "{app} says: {reason}",
+      "app_folder_path": "The folder on {machine}",
+      "app_folder_approve": "Approve",
+      "app_folder_decline": "Decline"
     }
   },
   {
@@ -289,7 +296,24 @@
   },
   {
     "type": "app_validation",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "Allow {app} to do this?",
+      "message": "{app} on {machine} asks for your approval. {callers}\n\nApprove only if you expect exactly this. You need your Chariox passkey to approve.\n\nAction: {action}\nDetails: {details}",
+      "callers": "{app} asked while it was working for {callers}.",
+      "callers_none": "{app} asked on its own. It was not working for anyone it can name.",
+      "callers_unknown": "It was not recorded whom {app} was working for.",
+      "callers_window": "An agent that uses the App's window is shown the same way.",
+      "caller_agent": "the agent {agent}",
+      "caller_agent_unnamed": "an agent without a name",
+      "caller_you": "you, in the App's window",
+      "caller_person": "another person, in the App's window",
+      "caller_event": "an event it received",
+      "caller_schedule": "its own schedule",
+      "caller_background": "its own background work",
+      "approve": "Approve",
+      "deny": "Deny"
+    }
   },
   {
     "type": "app_deployment_consent",
@@ -297,19 +321,48 @@
   },
   {
     "type": "app_clipboard_write",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "{app} wants to copy text",
+      "message": "{app} on {machine} asks for this. The text is copied on the device where you press Copy text. {app} does not see what you copied before.\n\n{text}",
+      "accept": "Copy text",
+      "decline": "Decline"
+    }
   },
   {
     "type": "app_open_link",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "{app} wants to open a link",
+      "message": "{app} on {machine} asks for this. The link opens on the device where you press Open link.\n\n{url}",
+      "message_site": "{app} on {machine} asks for this. The link opens on the device where you press Open link.\n\nThe address below leads to {site}.\n\n{url}",
+      "accept": "Open link",
+      "decline": "Decline"
+    }
   },
   {
     "type": "app_file_pick",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "{app} asks for a file",
+      "title_many": "{app} asks for files",
+      "message": "Choose a file to share with {app} on {machine}.",
+      "message_many": "Choose one or more files to share with {app} on {machine}.",
+      "kinds": "It takes these kinds: {kinds}.",
+      "privacy": "{app} gets a copy. It does not see where the file is stored.",
+      "choose": "Choose files",
+      "decline": "Decline"
+    }
   },
   {
     "type": "app_file_export",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "{app} offers you a file",
+      "message": "{file} ({size}) from {app} on {machine}.\n\nSave file puts a copy on the device you are using.",
+      "save": "Save file",
+      "decline": "Decline"
+    }
   },
   {
     "type": "app_view_action",

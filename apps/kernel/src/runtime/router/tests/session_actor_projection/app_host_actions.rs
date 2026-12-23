@@ -359,6 +359,13 @@ async fn an_offer_raised_while_an_app_is_open_shows_in_its_owners_inbox_until_an
     assert_eq!(cards.len(), 1, "{cards:?}");
     assert_eq!(cards[0].card_id, "app_host_seen");
     assert_eq!(cards[0].session_id, "", "the card belongs to no Room");
+    let words = serde_json::to_value(&cards[0].body).unwrap()["needs_you"]["interaction"].clone();
+    assert_eq!(words["title"], "An App wants to copy text");
+    let message = words["message"].as_str().unwrap();
+    assert!(message.contains("copy fixture"), "{message}");
+    for hidden in ["docs", "seen", "alice", "/app "] {
+        assert!(!message.contains(hidden), "`{hidden}` in: {message}");
+    }
     assert_eq!(
         cards[0].delivery,
         crate::local::PersonInboxDelivery::BannerAndSound

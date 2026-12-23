@@ -5065,7 +5065,8 @@ a failed host action or lost reply requires a new App request.
 
 The offer's card carries **Accept** (`accept_host_action`) next to **Decline**: a client's Accept sends `AcceptAppHostAction`
 (the same request `/app host accept` sends) and does the action it returns; answering the card with that choice id through
-`RespondToInteraction` is refused. The file-share card likewise carries **Choose files** (`choose_files`, answered by
+`RespondToInteraction` is refused. These cards say who asks, for what and on which machine, in the sentences of
+`docs/runtime-card-types.json`; a text terminal adds its own command line. The file-share card likewise carries **Choose files** (`choose_files`, answered by
 `GrantAppFile`) and the file-save card **Save file** (`save_file`, answered by `SaveAppFileExport`); neither is a reply.
 
 The accepting terminal performs the action on its own machine. TUI users type
