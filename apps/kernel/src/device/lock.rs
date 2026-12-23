@@ -81,6 +81,7 @@ impl LockRuntime {
 
 struct LockInner {
     state_path: PathBuf,
+    spoken_turns: super::spoken_turns::SpokenTurns,
     runtime: Mutex<LockRuntime>,
     policy_changes: tokio::sync::watch::Sender<u64>,
     lock_changes: tokio::sync::watch::Sender<bool>,
@@ -102,6 +103,9 @@ impl LockController {
         let (policy_changes, _) = tokio::sync::watch::channel(0u64);
         let (lock_changes, _) = tokio::sync::watch::channel(initially_locked);
         Self(Arc::new(LockInner {
+            spoken_turns: super::spoken_turns::SpokenTurns::load(
+                state_path.with_file_name("spoken-turns"),
+            ),
             state_path,
             runtime: Mutex::new(LockRuntime {
                 persisted,
@@ -124,6 +128,10 @@ impl LockController {
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk_to: Mutex::new(None),
         }))
+    }
+
+    pub(crate) fn spoken_turns(&self) -> &super::spoken_turns::SpokenTurns {
+        &self.0.spoken_turns
     }
 
     /// Follows the double press of the power key: its moment, or `None` once the phone is to stop listening.
@@ -841,12 +849,12 @@ impl UnusedSince {
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(super) mod linux {
     use super::super::{
-        Bus, DeviceEnvironment, LOGIND, Tell, display, log_debug, log_info, signals, uncached,
+        display, log_debug, log_info, signals, uncached, Bus, DeviceEnvironment, Tell, LOGIND,
     };
     use super::{LockController, ScreenUse};
     use std::path::Path;
-    use zbus::Connection;
     use zbus::zvariant::OwnedObjectPath;
+    use zbus::Connection;
 
     pub(in crate::device) const SCREENSAVER: (&str, &str) =
         ("org.gnome.ScreenSaver", "ScreenSaver");

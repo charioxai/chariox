@@ -140,10 +140,6 @@ pub struct PromptQueueItem {
     launch_wait: Option<String>,
     #[serde(default)]
     prompt_origin: PromptOrigin,
-    /// Row 1409: the owner spoke it on this locked phone. What the turn may do waits for the unlock
-    /// where [`crate::runtime::action_facts`] says so.
-    #[serde(default, skip_serializing_if = "is_false_bool")]
-    spoken_while_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt_author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -411,8 +407,6 @@ pub struct PendingPromptSubmission {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch_wait: Option<String>,
     prompt_origin: PromptOrigin,
-    #[serde(default, skip_serializing_if = "is_false_bool")]
-    spoken_while_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt_author: Option<String>,
     external_provider: Option<String>,
@@ -440,7 +434,6 @@ impl PendingPromptSubmission {
             remote_steer_reservation: prompt.remote_steer_reservation,
             launch_wait: prompt.launch_wait,
             prompt_origin: prompt.prompt_origin,
-            spoken_while_locked: prompt.spoken_while_locked,
             prompt_author: prompt.prompt_author,
             external_provider: prompt.external_provider,
             external_provider_session_id: prompt.external_provider_session_id,
@@ -465,7 +458,6 @@ impl PendingPromptSubmission {
             status: PromptStatus::Queued,
             launch_wait: self.launch_wait,
             prompt_origin: self.prompt_origin,
-            spoken_while_locked: self.spoken_while_locked,
             prompt_author: self.prompt_author,
             external_provider: self.external_provider,
             external_provider_session_id: self.external_provider_session_id,
@@ -499,7 +491,6 @@ impl PromptQueueItem {
             status,
             launch_wait: None,
             prompt_origin: PromptOrigin::Chariox,
-            spoken_while_locked: false,
             prompt_author: None,
             external_provider: None,
             external_provider_session_id: None,
@@ -816,16 +807,6 @@ impl PromptQueueItem {
     pub fn with_prompt_origin(mut self, prompt_origin: PromptOrigin) -> Self {
         self.prompt_origin = prompt_origin;
         self
-    }
-
-    /// Only the machine sets it, never a page.
-    pub(crate) fn with_spoken_while_locked(mut self, spoken_while_locked: bool) -> Self {
-        self.spoken_while_locked = spoken_while_locked;
-        self
-    }
-
-    pub(crate) fn spoken_while_locked(&self) -> bool {
-        self.spoken_while_locked
     }
 
     pub fn with_external_observed_id(

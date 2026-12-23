@@ -510,7 +510,7 @@ impl KernelRuntimeState {
                 crate::scheduler::runtime::workflow_prompt_source_attachment_id(run)
             });
             let prompt_id = event.transport_prompt_id(leased);
-            let spoken = &self.owned.spoken_turns;
+            let spoken = self.owned.device.spoken_turns();
             if work.as_deref().is_some_and(|work| spoken.has(work))
                 || std::iter::once(&event)
                     .chain(&batch)

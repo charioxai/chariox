@@ -1851,9 +1851,11 @@ async fn row_1409_talking_while_locked_is_off_until_the_person_says_yes() {
     let temp = TestTempDir::new("device-lock-talk-setting");
     let path = temp.path().join("lock.json");
     let set = async |lock: &LockController, on: bool| {
-        lock.run_command(LockCommand::SetTalkWhileLocked { on }, None, async { false })
-            .await
-            .unwrap()
+        lock.run_command(LockCommand::SetTalkWhileLocked { on }, None, async {
+            false
+        })
+        .await
+        .unwrap()
     };
     let lock = LockController::new(path.clone());
     assert!(!lock.talks_while_locked());

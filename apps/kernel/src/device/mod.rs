@@ -71,6 +71,7 @@ mod signals;
 mod sound;
 #[cfg(test)]
 mod sound_tests;
+mod spoken_turns;
 mod telephony_health;
 #[cfg(test)]
 mod telephony_health_tests;
@@ -731,6 +732,10 @@ impl DeviceServices {
         timeout: Duration,
     ) -> (bool, u64) {
         self.camera.wait_for_change(since_revision, timeout).await
+    }
+
+    pub(crate) fn spoken_turns(&self) -> &spoken_turns::SpokenTurns {
+        self.lock.spoken_turns()
     }
 
     pub(crate) fn is_locked(&self) -> bool {

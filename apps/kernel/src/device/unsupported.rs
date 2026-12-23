@@ -36,6 +36,8 @@ mod pairing;
 mod panel;
 #[path = "phone_number.rs"]
 mod phone_number;
+#[path = "spoken_turns.rs"]
+mod spoken_turns;
 pub(crate) use pairing::{
     PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT,
 };
@@ -110,6 +112,10 @@ impl DeviceServices {
         _snapshot: connectivity_guard::PendingConnectivityRevert,
     ) -> Result<(), (connectivity_guard::PendingConnectivityRevert, DaemonError)> {
         Ok(())
+    }
+
+    pub(crate) fn spoken_turns(&self) -> &spoken_turns::SpokenTurns {
+        self.lock.spoken_turns()
     }
 
     pub(crate) fn is_locked(&self) -> bool {

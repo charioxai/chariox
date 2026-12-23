@@ -7,7 +7,10 @@ use std::time::Duration;
 fn locked_with_spoken_turn() -> Fixture {
     let f = Fixture::with_child_provider("dev-stub");
     f.runtime.device_services().set_shell_lock_for_test(true);
-    f.runtime.owned.spoken_turns.add("parent-turn");
+    f.runtime
+        .device_services()
+        .spoken_turns()
+        .add("parent-turn");
     f
 }
 
@@ -44,11 +47,9 @@ async fn only_the_spoken_turn_waits_and_only_while_the_phone_is_locked() {
     let typed = Fixture::with_child_provider("dev-stub");
     let device = typed.runtime.device_services();
     device.set_shell_lock_for_test(true);
-    assert!(
-        !typed
-            .runtime
-            .turn_waits_for_unlock(&typed.room, &typed.parent)
-    );
+    assert!(!typed
+        .runtime
+        .turn_waits_for_unlock(&typed.room, &typed.parent));
     tokio::time::timeout(
         Duration::from_secs(1),
         typed
@@ -82,35 +83,19 @@ async fn an_agent_told_by_a_spoken_turn_waits_as_well() {
         submit_epoch: None,
         resumed_at_ms: None,
     };
-    let sent = f.runtime.owned.durable_state_store.agent_lifecycle(Operation::Send {
-        task: "parent-turn".into(),
-        prompt: "parent-turn".into(),
-        event,
-    });
+    let sent = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Send {
+            task: "parent-turn".into(),
+            prompt: "parent-turn".into(),
+            event,
+        });
     assert!(matches!(sent.unwrap(), Outcome::Event(_)));
     f.runtime
         .deliver_agent_inbox(&f.room, &f.child)
         .await
         .unwrap();
     assert!(f.runtime.turn_waits_for_unlock(&f.room, &f.child));
-}
-
-#[test]
-fn what_a_spoken_turn_hands_on_is_known_and_nothing_else() {
-    let spoken = super::locked_turn::SpokenTurns::default();
-    let from = |key: &str, id: &str| serde_json::json!({ key: id });
-    assert!(!spoken.sent(&from("sender_prompt_id", "turn")));
-    spoken.add("turn");
-    for key in ["sender_prompt_id", "task_id", "work_id"] {
-        assert!(spoken.sent(&from(key, "turn")), "{key}");
-        assert!(!spoken.sent(&from(key, "another")), "{key}");
-        assert!(spoken.sent(&serde_json::json!({ "public_answer": { key: "turn" } })));
-    }
-    // Words that only look like it are words.
-    assert!(!spoken.sent(&from("message", "turn")));
-    spoken.hand_on("turn", "next");
-    spoken.hand_on("typed", "typed-next");
-    assert!(spoken.has("next") && !spoken.has("typed-next"));
-    spoken.clear();
-    assert!(!spoken.has("turn") && !spoken.has("next"));
 }

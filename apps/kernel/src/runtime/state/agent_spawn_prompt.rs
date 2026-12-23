@@ -40,7 +40,7 @@ impl KernelRuntimeState {
             .parent_agent_id()
             .is_some_and(|parent| self.turn_waits_for_unlock(room, parent))
         {
-            self.owned.spoken_turns.add(agent.id());
+            self.owned.device.spoken_turns().add(agent.id());
         }
         let attachment = self.ensure_agent_message_attachment(room, agent)?;
         let prompt = PromptQueueItem::new(

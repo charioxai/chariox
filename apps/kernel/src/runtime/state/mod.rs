@@ -455,8 +455,6 @@ struct KernelRuntimeOwnedState {
     messages_changes: Arc<RuntimeChangeSignal>,
     voice: Arc<crate::voice::VoiceService>,
     voice_conversations: Arc<crate::voice::conversation::VoiceConversations>,
-    /// Row 1409: the turns spoken on the locked phone, and the turns and agents they gave work to.
-    spoken_turns: locked_turn::SpokenTurns,
     leased_computer_changes: Arc<std::sync::Mutex<()>>,
     leased_computer_grants: Arc<
         std::sync::Mutex<BTreeMap<String, crate::transport::relay_peer::LeasedComputerGrant>>,
@@ -944,8 +942,6 @@ mod declined_workspace_trust_runtime;
 // Device events come only from the Linux device services.
 #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 mod device_events;
-#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
-mod press_to_talk;
 #[cfg(test)]
 mod device_events_tests;
 pub(crate) mod device_runtime;
@@ -965,6 +961,8 @@ mod leased_mid_turn_settings_tests;
 #[cfg(test)]
 mod leased_worker_route_tests;
 mod notes_runtime;
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+mod press_to_talk;
 mod provider_turn_adoption;
 mod skills_catalog_runtime;
 mod voice_runtime;
@@ -1545,7 +1543,6 @@ impl KernelRuntimeState {
                 kernel_browser_host,
                 dictation,
                 // Conversations talk on the same live voice engine as calls.
-                spoken_turns: Default::default(),
                 voice_conversations: crate::voice::conversation::VoiceConversations::new(
                     Arc::clone(calls.live_voice_sessions()),
                     device.subscribe_lock_changes(),
