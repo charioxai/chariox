@@ -127,8 +127,8 @@ test("Store window browses, searches, inspects Details with no Uninstall button,
   await settle()
 
   await shell.click("[data-desktop-builtin='store']")
-  await settle()
-  await settle()
+  // The window's code loads on first use; how long that takes depends on the machine.
+  for (let i = 0; i < 100 && !shell.doc.querySelector("[data-store-card='com.chariox.todo']"); i++) await settle()
 
   assert.ok(shell.doc.querySelector("[data-store-window]") !== null, "Store window opened")
   assert.ok(shell.doc.querySelector("[data-store-machine-picker]") !== null, "Chariox machine picker rendered")
