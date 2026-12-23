@@ -2330,3 +2330,112 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
         );
     }
 }
+
+#[tokio::test]
+async fn row_1628_forwarded_assistant_origin_is_recorded_on_target_kernel() {
+    crate::test_support::isolated_env_test!();
+    let root = TestRoot::new();
+    let mut config = root.config();
+    config.relay_url = None;
+    config.relay_token = None;
+    let app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
+    let owner = crate::runtime::self_host_terminal_grants::owner_user_id(app.config());
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+
+    let record_req =
+        LocalDaemonRequest::RecordPairedClient(crate::local::RecordPairedClientRequest {
+            client_id: "forwarded-assistant-cli".into(),
+            public_key_thumbprint: "c".repeat(64),
+            alias: Some("Forwarded Phone".into()),
+            paired_at_ms: None,
+            terminal_type: Some(crate::local::TerminalType::Cli),
+        });
+
+    // Ordinary forwarded Room agent (assistant: false) stays refused.
+    let sitter_origin = crate::local::OnBehalfOf {
+        origin_kernel: "kernel-origin".into(),
+        origin_name: Some("Studio/main".into()),
+        grant_id: "reach:run-sitter-1".into(),
+        harness: "claude".into(),
+        assistant: false,
+    };
+    let refused = dispatch_on_behalf_of(
+        &router,
+        &AtomicU64::new(1),
+        KernelCaller::for_relay_request(Some(caller(&owner)))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        record_req.clone(),
+        Some("gw-r1628-sitter".into()),
+        &CommandResultCache::default(),
+        &sitter_origin,
+        "paired-gateway-key",
+    )
+    .await;
+    match refused {
+        RelayDispatchOutcome::RelayError(_) => {}
+        RelayDispatchOutcome::Response(value) => {
+            panic!("ordinary forwarded agent must stay refused RecordPairedClient: {value}");
+        }
+    }
+
+    // Forwarded Assistant (assistant: true) succeeds and stores its forwarded origin on the target kernel.
+    let assistant_origin = crate::local::OnBehalfOf {
+        origin_kernel: "kernel-origin".into(),
+        origin_name: Some("Studio/main".into()),
+        grant_id: "reach:run-assistant-1".into(),
+        harness: "claude".into(),
+        assistant: true,
+    };
+    let recorded = dispatch_on_behalf_of(
+        &router,
+        &AtomicU64::new(2),
+        KernelCaller::for_relay_request(Some(caller(&owner)))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        record_req,
+        Some("gw-r1628-assistant".into()),
+        &CommandResultCache::default(),
+        &assistant_origin,
+        "paired-gateway-key",
+    )
+    .await;
+    let recorded_value = match recorded {
+        RelayDispatchOutcome::Response(value) => value,
+        RelayDispatchOutcome::RelayError(error) => {
+            panic!("forwarded Assistant RecordPairedClient must succeed: {error:?}")
+        }
+    };
+    let approved_by = recorded_value["PairedClientRecorded"]["client"]["approved_by"]
+        .as_str()
+        .expect("forwarded Assistant RecordPairedClient must carry approved_by");
+    assert!(
+        approved_by.contains("Studio/main") && approved_by.contains("reach:run-assistant-1"),
+        "expected forwarded Assistant origin, got: {approved_by}"
+    );
+
+    // Listing paired clients on the target kernel shows the stored forwarded Assistant origin.
+    let listed = dispatch_relay_client_request(
+        &router,
+        &AtomicU64::new(3),
+        KernelCaller::for_relay_request(Some(caller(&owner)))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        LocalDaemonRequest::ListPairedClients(crate::local::ListPairedClientsRequest),
+        None,
+        &CommandResultCache::default(),
+        false,
+    )
+    .await;
+    let listed_value = match listed {
+        RelayDispatchOutcome::Response(value) => value,
+        RelayDispatchOutcome::RelayError(error) => {
+            panic!("ListPairedClients must succeed: {error:?}")
+        }
+    };
+    let stored = listed_value["PairedClientsListed"]["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["client_id"] == "forwarded-assistant-cli")
+        .expect("forwarded paired client must be listed on target kernel");
+    assert_eq!(stored["approved_by"].as_str(), Some(approved_by));
+}

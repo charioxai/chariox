@@ -567,6 +567,12 @@ pub(crate) async fn execute_join_terminal_pairing_link_request(
             kernel_pairing: request.public_key_thumbprint.is_some(),
         });
     }
+    let pending_approved_by = token.terminal_id.as_deref().and_then(|pending_id| {
+        crate::config::DaemonConfig::client_pairing_entries()
+            .into_iter()
+            .find(|entry| entry.client_id == pending_id)
+            .and_then(|entry| entry.approved_by)
+    });
     let relay_token = if request.public_key_thumbprint.is_some() {
         if joined_thumbprint.len() != 64
             || !joined_thumbprint
@@ -623,7 +629,7 @@ pub(crate) async fn execute_join_terminal_pairing_link_request(
         request.alias.clone(),
         now_ms,
         terminal_type.as_str(),
-        approved_by,
+        approved_by.or(pending_approved_by),
     )?;
     let terminal = terminal_record(client);
     Ok(LocalDaemonResponse::TerminalPairingLinkJoined {

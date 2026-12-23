@@ -1337,7 +1337,7 @@ impl KernelRuntimeState {
             }
             return Some(format!("Assistant ({})", agent.id()));
         }
-        None
+        command.forwarded_assistant_origin.clone()
     }
 }
 

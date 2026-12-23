@@ -1191,8 +1191,17 @@ async fn dispatch_on_behalf_of(
         );
         return remote_assistant_outcome(router, &command, &request, on_behalf_of).await;
     }
+    let forwarded_assistant_origin = on_behalf_of.assistant.then(|| {
+        let origin_label = on_behalf_of
+            .origin_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(on_behalf_of.origin_kernel.as_str());
+        format!("Assistant on {} ({})", origin_label, on_behalf_of.grant_id)
+    });
     if is_repeatable(&request) {
-        let mut outcome = dispatch_relay_client_request(
+        let mut outcome = dispatch_relay_client_request_with_assistant_origin(
             router,
             command_sequence,
             caller,
@@ -1200,6 +1209,7 @@ async fn dispatch_on_behalf_of(
             command_id,
             command_result_cache,
             false,
+            forwarded_assistant_origin,
         )
         .await;
         if let RelayDispatchOutcome::Response(ref mut value) = outcome {
@@ -1241,7 +1251,7 @@ async fn dispatch_on_behalf_of(
             } else if !from_the_person && crate::runtime::state::is_sms_send(&request) {
                 approved_agent_text_outcome(router, &command, request).await
             } else {
-                dispatch_relay_client_request(
+                dispatch_relay_client_request_with_assistant_origin(
                     router,
                     command_sequence,
                     caller,
@@ -1249,6 +1259,7 @@ async fn dispatch_on_behalf_of(
                     Some(command_id.clone()),
                     command_result_cache,
                     false,
+                    forwarded_assistant_origin.clone(),
                 )
                 .await
             };
@@ -1371,6 +1382,33 @@ async fn dispatch_relay_client_request(
     command_result_cache: &CommandResultCache,
     same_computer: bool,
 ) -> RelayDispatchOutcome {
+    dispatch_relay_client_request_with_assistant_origin(
+        router,
+        command_sequence,
+        caller,
+        request,
+        command_id,
+        command_result_cache,
+        same_computer,
+        None,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "One relay dispatch seam shared with gateway-forwarded Assistant origin"
+)]
+async fn dispatch_relay_client_request_with_assistant_origin(
+    router: &CommandRouter,
+    command_sequence: &AtomicU64,
+    caller: KernelCaller,
+    request: LocalDaemonRequest,
+    command_id: Option<String>,
+    command_result_cache: &CommandResultCache,
+    same_computer: bool,
+    forwarded_assistant_origin: Option<String>,
+) -> RelayDispatchOutcome {
     let sequence = command_sequence.fetch_add(1, Ordering::Relaxed);
     let command_id = command_id.unwrap_or_else(|| {
         format!(
@@ -1387,6 +1425,7 @@ async fn dispatch_relay_client_request(
         &request,
     );
     command.same_computer = same_computer;
+    command.forwarded_assistant_origin = forwarded_assistant_origin;
     // MD-3: replay must not bypass current terminal admission. Caller identity
     // comes from relay authentication, never the request or command ID.
     if (matches!(

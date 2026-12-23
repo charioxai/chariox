@@ -752,6 +752,146 @@ fn assistant_pairs_devices_with_origin_and_person_sees_and_revokes_it() {
 }
 
 #[test]
+fn assistant_pairing_link_preserves_origin_when_ordinary_terminal_redeems_it() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant_pairing_redeem");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    config.relay_url = Some("wss://relay.example.test".into());
+                    config.relay_token = Some("shared-test-token".into());
+                    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+                        api_url: "https://cloud.example.test".into(),
+                        email: "owner@example.test".into(),
+                        account_id: "acct-1".into(),
+                        user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                        account_slug: "owner".into(),
+                        realm_id: "realm-1".into(),
+                        relay_url: "wss://relay.example.test".into(),
+                        issuer_id: "issuer-1".into(),
+                        kernel_credential: None,
+                        ..Default::default()
+                    });
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (assistant, assistant_token, _) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    // Assistant creates a hosted terminal pairing link.
+                    let created = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "CreateTerminalPairingLink": {
+                                "terminal_type": "cli",
+                                "alias": "Redeemed Laptop"
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant creates hosted terminal pairing link");
+                    let terminal_id = created["TerminalPairingLinkCreated"]["pairing"]
+                        ["terminal_id"]
+                        .as_str()
+                        .expect("terminal_id")
+                        .to_string();
+                    let pairing_link = created["TerminalPairingLinkCreated"]["pairing"]
+                        ["pairing_link"]
+                        .as_str()
+                        .expect("pairing_link")
+                        .to_string();
+
+                    // An ordinary terminal redeems the link (approved_by = None on the Join request).
+                    let joined = serde_json::to_value(
+                        owner(
+                            &router,
+                            serde_json::json!({
+                                "JoinTerminalPairingLink": {
+                                    "pairing_link": pairing_link,
+                                    "alias": "Redeemed Laptop"
+                                }
+                            }),
+                        )
+                        .await
+                        .expect("ordinary terminal redeems Assistant-created link"),
+                    )
+                    .unwrap();
+                    assert!(
+                        joined["TerminalPairingLinkJoined"]["terminal"]["approved_by"]
+                            .as_str()
+                            .is_some_and(|by| by.contains(&assistant.assistant_id)),
+                        "redemption response must preserve Assistant origin: {joined}"
+                    );
+
+                    // Both ListTerminals and ListPairedClients still show the Assistant origin after redemption.
+                    let terminals = serde_json::to_value(
+                        owner(&router, serde_json::json!({ "ListTerminals": null }))
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let listed_terminal = terminals["TerminalsListed"]["terminals"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|t| t["terminal_id"] == terminal_id)
+                        .expect("redeemed terminal must remain listed");
+                    assert!(
+                        listed_terminal["approved_by"]
+                            .as_str()
+                            .is_some_and(|by| by.contains(&assistant.assistant_id)),
+                        "ListTerminals must preserve Assistant origin after redemption: {listed_terminal}"
+                    );
+
+                    let clients = serde_json::to_value(
+                        owner(&router, serde_json::json!({ "ListPairedClients": null }))
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let listed_client = clients["PairedClientsListed"]["clients"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|c| c["client_id"] == terminal_id)
+                        .expect("redeemed client must remain listed");
+                    assert!(
+                        listed_client["approved_by"]
+                            .as_str()
+                            .is_some_and(|by| by.contains(&assistant.assistant_id)),
+                        "ListPairedClients must preserve Assistant origin after redemption: {listed_client}"
+                    );
+
+                    let revoked = owner(
+                        &router,
+                        serde_json::json!({
+                            "RevokePairedClient": { "client_id": terminal_id }
+                        }),
+                    )
+                    .await
+                    .expect("person revokes redeemed terminal");
+                    assert!(matches!(
+                        revoked,
+                        LocalDaemonResponse::PairedClientRevoked { client } if client.revoked
+                    ));
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+#[test]
 fn assistant_is_still_refused_payments() {
     crate::test_support::isolated_env_test!();
     std::thread::Builder::new()

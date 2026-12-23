@@ -102,7 +102,8 @@ impl DaemonConfig {
             entry.terminal_type = terminal_type;
             entry.paired_at_ms = paired_at_ms;
             entry.revoked = false;
-            entry.approved_by = normalized_optional(approved_by);
+            entry.approved_by =
+                normalized_optional(approved_by).or_else(|| entry.approved_by.clone());
             Ok(entry.clone())
         })
     }
