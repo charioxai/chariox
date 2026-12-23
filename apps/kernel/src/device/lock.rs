@@ -79,10 +79,6 @@ impl LockRuntime {
     }
 }
 
-/// Without the check of the owner's voice anybody could talk to the locked phone. The change that brings the check
-/// takes this away; until then nobody is asked and nobody can turn it on.
-const OWNER_VOICE_CHECK: bool = cfg!(test);
-
 struct LockInner {
     state_path: PathBuf,
     spoken_turns: super::spoken_turns::SpokenTurns,
@@ -174,7 +170,7 @@ impl LockController {
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn talks_while_locked(&self) -> bool {
-        OWNER_VOICE_CHECK && self.lock_runtime().persisted.talk_while_locked == Some(true)
+        self.lock_runtime().persisted.talk_while_locked == Some(true)
     }
 
     /// Returns whether the lock screen has something new to show.
@@ -415,13 +411,6 @@ impl LockController {
                 Ok(self.snapshot())
             }
             LockCommand::SetTalkWhileLocked { on } => {
-                if on && !OWNER_VOICE_CHECK {
-                    return Err(DaemonError::MachineRequest {
-                        code: "talk_while_locked_unavailable".into(),
-                        message: "This version cannot tell your voice from others yet.".into(),
-                        retryable: false,
-                    });
-                }
                 let to_save = {
                     let mut guard = self.lock_runtime();
                     guard.persisted.talk_while_locked = Some(on);
@@ -662,11 +651,7 @@ fn snapshot_from(guard: &LockRuntime, now_ms: u64) -> LockState {
         do_not_disturb: false,
         cards: Vec::new(),
         talk: None,
-        talk_while_locked: if OWNER_VOICE_CHECK {
-            guard.persisted.talk_while_locked
-        } else {
-            Some(false)
-        },
+        talk_while_locked: guard.persisted.talk_while_locked,
     }
 }
 
