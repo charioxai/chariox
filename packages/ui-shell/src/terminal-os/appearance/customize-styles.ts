@@ -10,7 +10,7 @@ export const customizeStyles = `
 .terminal-os [data-customize-tree] > .nav-row-action:first-child > .nav-row { color: var(--muted); }
 .terminal-os .customize-title .customize-pick-button { width: auto; flex: none; white-space: nowrap; }
 .terminal-os .customize-title .customize-pick-button[aria-pressed="true"] { background: var(--surface-selected); }
-@container (max-width: 34rem) { .terminal-os .customize-title > .appearance-value, .terminal-os .customize-title > .appearance-trail { flex: none; } }
+@container (max-width: 34em) { .terminal-os .customize-title > .appearance-value, .terminal-os .customize-title > .appearance-trail { flex: 0 1 auto; } }
 @media (max-width: 700px) { .terminal-os .customize-title > .appearance-value, .terminal-os .customize-title > .appearance-trail { flex: none; } }
 .terminal-os .window-frame[data-pick-aside] { visibility: hidden; pointer-events: none; }
 .terminal-os[data-picking-screen] .shell[data-phone-window="true"] > .prompt-bar { visibility: hidden; pointer-events: none; }

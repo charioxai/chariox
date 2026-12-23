@@ -224,3 +224,78 @@ test("the terminal screen uses the really computed pixel text size without overl
     await page.close()
   }
 })
+
+// Row 1653: Settings > Appearance rows keep readable labels and unclipped colour/font values in a narrow desktop window at both 14 px and 20 px text sizes.
+test("Settings Appearance rows stay unclipped in a narrow window at normal and large text sizes", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const { appearanceStyles } = await import("@chariox/ui-shell/terminal-os/appearance/appearance-styles")
+  const { customizeStyles } = await import("@chariox/ui-shell/terminal-os/appearance/customize-styles")
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  const rowsMarkup = `
+    <div class="settings-kernel-inventory">
+      <div class="settings-kernel settings-kernel-management-row appearance-row" data-token="ui-font">
+        <span class="kernel-choice-name"><span>Font</span><small>ui-font</small></span>
+        <span class="appearance-value"><button type="button" class="workflow-settings-button" data-token-value><span class="customize-font"><span>Instrument Sans</span></span></button></span>
+        <span class="appearance-trail"></span>
+      </div>
+      <div class="settings-kernel settings-kernel-management-row appearance-row" data-token="mono-font">
+        <span class="kernel-choice-name"><span>Code font</span><small>mono-font</small></span>
+        <span class="appearance-value"><button type="button" class="workflow-settings-button" data-token-value><span class="customize-font"><span>SFMono-Regular</span></span></button></span>
+        <span class="appearance-trail"></span>
+      </div>
+      <div class="settings-kernel settings-kernel-management-row appearance-row" data-token="ui-text">
+        <span class="kernel-choice-name"><span>Text size</span><small>ui-text</small></span>
+        <span class="appearance-value"><button type="button" class="workflow-settings-button" data-token-value><span>20px</span></button></span>
+        <span class="appearance-trail"><button type="button" class="workflow-settings-button" data-action="reset-token">Reset</button></span>
+      </div>
+      <div class="settings-kernel settings-kernel-management-row appearance-row" data-token="accent">
+        <span class="kernel-choice-name"><span>Accent</span><small>accent</small></span>
+        <span class="appearance-value"><button type="button" class="workflow-settings-button" data-token-value><span class="customize-swatch" style="background:#75513c"></span><span>#75513c</span></button></span>
+        <span class="appearance-trail"></span>
+      </div>
+      <div class="settings-kernel settings-kernel-management-row appearance-row" data-token="paper">
+        <span class="kernel-choice-name"><span>Page background</span><small>paper</small></span>
+        <span class="appearance-value"><button type="button" class="workflow-settings-button" data-token-value><span class="customize-swatch" style="background:#f8f7ef"></span><span>#f8f7ef</span></button></span>
+        <span class="appearance-trail"></span>
+      </div>
+    </div>`
+  for (const spec of [
+    { name: "narrow-20px", width: 300, textSize: "20px", expectSingleRow: false },
+    { name: "narrow-14px", width: 300, textSize: "14px", expectSingleRow: false },
+    { name: "wide-14px", width: 680, textSize: "14px", expectSingleRow: true },
+  ]) {
+    await page.setContent(`<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}\n${appearanceStyles}\n${customizeStyles}</style></head>
+      <body style="margin:0"><div class="terminal-os" data-look="opal-light" style="--ui-text:${spec.textSize};--ui-text-user:${spec.textSize};font-size:${spec.textSize}">
+        <div class="shell variant-a" style="display:block;width:${spec.width}px;overflow:hidden">
+          <div class="settings-window workflow-settings appearance-page customize-page" style="width:${spec.width}px;box-sizing:border-box">${rowsMarkup}</div>
+        </div>
+      </div></body></html>`)
+    const report = await page.evaluate(() => {
+      const box = document.querySelector(".appearance-page").getBoundingClientRect()
+      return [...document.querySelectorAll(".appearance-row")].map(row => {
+        const label = row.querySelector(".kernel-choice-name > span")
+        const valueBtn = row.querySelector(".appearance-value > button")
+        const labelRect = label.getBoundingClientRect()
+        const valueRect = valueBtn.getBoundingClientRect()
+        return {
+          token: row.getAttribute("data-token"),
+          labelClipped: label.scrollWidth > label.clientWidth + 1,
+          labelWidth: Math.round(labelRect.width),
+          valueRightOverflow: Math.round(valueRect.right - box.right),
+          valueClipped: valueBtn.scrollWidth > valueBtn.clientWidth + 1,
+          sameLine: Math.abs(labelRect.top - valueRect.top) < 12,
+        }
+      })
+    })
+    for (const row of report) {
+      assert.equal(row.labelClipped, false, `${spec.name} ${row.token} label clipped (${JSON.stringify(row)})`)
+      assert.ok(row.valueRightOverflow <= 1, `${spec.name} ${row.token} value overflows right edge (${JSON.stringify(row)})`)
+      assert.equal(row.valueClipped, false, `${spec.name} ${row.token} value text clipped (${JSON.stringify(row)})`)
+      assert.equal(row.sameLine, spec.expectSingleRow, `${spec.name} ${row.token} row alignment (${JSON.stringify(row)})`)
+    }
+  }
+  await page.close()
+})
