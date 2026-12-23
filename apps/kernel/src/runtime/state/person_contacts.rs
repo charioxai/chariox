@@ -1,5 +1,6 @@
 //! This machine's contacts while it runs: read from memory, written through the store.
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::durable_state::person_contacts::ContactChange;
@@ -22,6 +23,8 @@ pub(crate) struct PersonContactsLive {
     shown: RwLock<Option<Arc<ShownContacts>>>,
     /// Moves with every stored change: the `person_contacts` resource watches wake on it.
     changes: RuntimeChangeSignal,
+    /// Moves when photos of contacts that are here already came from another machine: a window asks for those again.
+    photos: AtomicU64,
     /// The latest imports, for an undo. In memory only.
     imports: Mutex<VecDeque<(String, ImportUndo)>>,
     #[cfg(test)]
@@ -250,10 +253,20 @@ impl KernelRuntimeState {
         self.owned.person_contacts.changes.record_change();
     }
 
+    /// Photos of contacts came from another machine.
+    pub(super) fn contact_photos_came(&self) {
+        self.owned
+            .person_contacts
+            .photos
+            .fetch_add(1, Ordering::SeqCst);
+        self.person_contacts_moved();
+    }
+
     /// What the `person_contacts` resource says: that something moved, and nothing of a contact.
     pub(crate) fn person_contacts_resource(&self) -> Result<serde_json::Value, DaemonError> {
         Ok(serde_json::json!({
             "sequence": self.person_contacts()?.sequence,
+            "photos": self.owned.person_contacts.photos.load(Ordering::SeqCst),
             "book": self.address_book_state()?,
         }))
     }

@@ -15,7 +15,8 @@ export type Contact = Omit<ContactDetails, "phones" | "emails" | "aliases" | "ha
   & { readonly id: string }
 
 /** The kernel's `person_contacts` resource: it moves with every change of the contacts. */
-export interface ContactsFeed { readonly sequence: number; readonly book: ContactBookState }
+/** `sequence` moves with every change of a contact, `photos` when photos came after their contacts. */
+export interface ContactsFeed { readonly sequence: number; readonly photos: number; readonly book: ContactBookState }
 
 const phoneLabel = oneOf<ContactPhoneLabel>("mobile", "home", "work", "other")
 const emailLabel = oneOf<ContactEmailLabel>("home", "work", "other")
@@ -81,9 +82,9 @@ export const contactsListDecoder: ResourceDecoder<readonly Contact[]> = {
 
 export const contactsFeedDecoder: ResourceDecoder<ContactsFeed> = {
   sanitize: value => {
-    if (!isRecord(value) || !whole(value.sequence)) return undefined
+    if (!isRecord(value) || !whole(value.sequence) || !whole(value.photos)) return undefined
     const book = contactBookStateOf(value.book)
-    return book ? { sequence: value.sequence, book } : undefined
+    return book ? { sequence: value.sequence, photos: value.photos, book } : undefined
   },
   merge: mergeValue,
 }

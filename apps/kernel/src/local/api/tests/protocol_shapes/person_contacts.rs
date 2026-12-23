@@ -9,7 +9,7 @@ fn person_contacts_1052_snapshot() {
     let bytes = include_bytes!("person-contacts-1052.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "b77c74255366d2a580a835812b23e6290c1c461f31a2c1e8ae0b55a0e8eb9d45"
+        "a6c70b4c01bcbf24615195c7649c66caf8903f8abb9794a7c4fa16980d3214c5"
     );
     let snapshot: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(bytes).unwrap();

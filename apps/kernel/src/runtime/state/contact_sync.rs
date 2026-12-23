@@ -233,7 +233,7 @@ impl KernelRuntimeState {
         }
         if kept {
             // Windows read the photo now, and the phone's address book gets it.
-            self.person_contacts_moved();
+            self.contact_photos_came();
         }
         Ok(())
     }

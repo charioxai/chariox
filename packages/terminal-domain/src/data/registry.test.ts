@@ -116,7 +116,7 @@ const fixtures: Readonly<Record<string, unknown>> = {
   "phone.history": [{ call_id: "c2", direction: "outbound", number: "+491705550101", state: "ended", handler: { kind: "person" }, muted: false, speaker: false, started_at_ms: 1_000, ended_at_ms: 2_000, password: secret }],
   "messages.status": { sms_capable: true, modem_name: "OnePlus 6", unread_count: 2, threads_revision: 4, rules: { default_rule: { mode: "off", instruction: "" }, contact_rules: [] }, api_key: secret },
   "contacts.list": [{ id: "c-1", name: "Ana", phones: [{ number: "+1 555 0102", label: "mobile", token: secret }], emails: [{ address: "ana@example.org", label: "home", password: secret }], aliases: ["Anita"], handles: [{ namespace: "example.chat", value: "ana1", token: secret }], favorite: true, is_me: false, api_key: secret }],
-  "person_contacts": { sequence: 4, book: { state: "taken_over", since_ms: 1_000, token: secret }, secret },
+  "person_contacts": { sequence: 4, photos: 1, book: { state: "taken_over", since_ms: 1_000, token: secret }, secret },
 }
 
 test("dp-S2 every resource declares what the layer needs to remember it safely", () => {

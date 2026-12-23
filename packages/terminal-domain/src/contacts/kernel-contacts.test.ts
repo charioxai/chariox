@@ -193,10 +193,10 @@ test("the contacts stay in memory only, and a photo is the name of a file and ne
   assert.deepEqual(contactsListResource.sanitize([contact]), [contact])
   assert.equal(contactsListResource.sanitize([{ ...contact, photo: "javascript:alert(1)" }]), undefined)
   const { snapshot } = shapes.person_contacts_changed_event!.body as { snapshot: { data: unknown } }
-  assert.deepEqual(contactsFeedResource.sanitize(snapshot.data), { sequence: 7, book: { state: "no_address_book" } })
-  const manyGone = { sequence: 8, book: { state: "many_gone", since_ms: 1, known: 40, gone: 31 } }
+  assert.deepEqual(contactsFeedResource.sanitize(snapshot.data), { sequence: 7, photos: 0, book: { state: "no_address_book" } })
+  const manyGone = { sequence: 8, photos: 2, book: { state: "many_gone", since_ms: 1, known: 40, gone: 31 } }
   assert.deepEqual(contactsFeedResource.sanitize(manyGone), manyGone)
-  assert.equal(contactsFeedResource.sanitize({ sequence: 8, book: { state: "many_gone", since_ms: 1 } }), undefined)
+  assert.equal(contactsFeedResource.sanitize({ sequence: 8, photos: 2, book: { state: "many_gone", since_ms: 1 } }), undefined)
 })
 
 test("a machine from before the person's own contacts says it needs an update", () => {

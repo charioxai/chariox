@@ -7507,8 +7507,9 @@ that there is something to read, and `ReadContactPhoto { sha256 }` answers a pho
 every other one when it starts, when its relay link is up and every 30 minutes. Only kernels of the same owner are
 answered; slices and leased workers neither ask nor answer.
 
-The kernel resource `person_contacts` (no parameters) is `{ sequence, book }` and holds no contact: `sequence` moves with
-every change, whoever made it, and a client reads its list again then. `list`, `get`, `by_number`, `maybe_one`,
+The kernel resource `person_contacts` (no parameters) is `{ sequence, photos, book }` and holds no contact: `sequence`
+moves with every change, whoever made it, and a client reads its list again then. `photos` moves when photos came from
+another machine after their contacts, and a client asks again for those it could not read. `list`, `get`, `by_number`, `maybe_one`,
 `preview_import`, `export_vcard` and `book_status` are reads; they run again on a retry and are neither cached nor audited.
 Every other command is a change with a receipt.
 
