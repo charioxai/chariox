@@ -59,3 +59,12 @@ test("row 1394: the movement of a chosen window goes on when the page shows it",
   assert.ok(tapped)
   assert.equal(tapped, shown, "another name or time would start the movement again")
 })
+
+test("row 1394: a chosen window comes in over the open one and stays when the page is slow to show it", () => {
+  const rule = (mark: string) => new RegExp(`(\\.terminal-os \\.shell \\.window-frame\\[hidden\\]\\[data-phone-${mark}="true"\\][^{]*)\\{([^}]*)\\}`).exec(phoneShellStyles)!
+  const unseen = rule("prewarm"), arriving = rule("arriving")
+  assert.match(unseen[2]!, /opacity: 0\.001/)
+  assert.match(arriving[2]!, /[^-]opacity: 1;/, "both marks stand on the window until the list is gone")
+  assert.ok(arriving.index > unseen.index && arriving[1]!.replace("arriving", "prewarm") === unseen[1], "of two rules as strong, the later one holds")
+  assert.match(arriving[2]!, /z-index: 2 !important/, "a put-away window has z-index -1 on itself")
+})
