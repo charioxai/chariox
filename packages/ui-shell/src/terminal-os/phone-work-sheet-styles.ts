@@ -59,6 +59,8 @@ export const phoneWorkSheetStyles = `
   .terminal-os [data-phone-sheet] :is(.agent-option-choices,.app-popup-body) { max-height: none; overflow: visible; }
   .terminal-os [data-phone-sheet] :is(.nav-row,.agent-option-choice,.work-icon-action,.work-editor-actions button,.work-editor-delete,.work-editor-save) { min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }
   .terminal-os [data-phone-sheet] .agent-option-choice span { white-space: normal; }
+  /* The invite's access rights take the whole width, so their lines stay short and Create link stays in view. */
+  .terminal-os [data-phone-sheet] [data-room-invite] .agent-option-choices { grid-column: 1 / -1; }
   /* Skip off-screen card layout/paint and drop multi-card shadows in phone overview sheets (Rooms/Workflows/Desks). */
   .terminal-os .overview-sheet[data-phone-sheet] .overview-grid > .window-card { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 280); box-shadow: none !important; }
   @media (prefers-reduced-motion: no-preference) {
