@@ -125,6 +125,124 @@ async fn a_folded_receipt_replaces_its_initial_history_outcome_after_reopen() {
     );
 }
 
+/// Row 1732: a goal's turn stopped by Pause goes on after Resume in turns of the kernel's own, whose
+/// answers show under the person's prompt. The turn ends as the last of them did, also when another
+/// message was sent in between; a turn nobody resumed, or another task's follow-up, stays as it was.
+#[test]
+fn a_paused_turn_that_was_resumed_ends_as_its_follow_up_did() {
+    // (the settled turns after the first: id, status, at), the first turn's expected end.
+    for (later, lifecycle, completed_at_ms) in [
+        (vec![], "cancelled", 2_000),
+        (
+            vec![("goal-continue-prompt-1-3", "completed", 9_000)],
+            "completed",
+            9_000,
+        ),
+        (
+            vec![("task-resume-prompt-1-7", "completed", 9_000)],
+            "completed",
+            9_000,
+        ),
+        (
+            vec![
+                ("goal-continue-prompt-1-3", "cancelled", 6_000),
+                ("goal-continue-prompt-1-4", "completed", 9_000),
+            ],
+            "completed",
+            9_000,
+        ),
+        (
+            vec![
+                ("goal-continue-prompt-1-3", "completed", 6_000),
+                ("goal-continue-prompt-1-4", "cancelled", 9_000),
+            ],
+            "cancelled",
+            9_000,
+        ),
+        (
+            vec![
+                ("prompt-2", "completed", 6_000),
+                ("goal-continue-prompt-1-3", "completed", 9_000),
+            ],
+            "completed",
+            9_000,
+        ),
+        (
+            vec![("goal-continue-prompt-1-1-3", "completed", 9_000)],
+            "cancelled",
+            2_000,
+        ),
+        (
+            vec![("goal-check-prompt-1-1-1", "completed", 9_000)],
+            "cancelled",
+            2_000,
+        ),
+    ] {
+        let context = |prompt: &str| HistoryEventTurnContext {
+            session_id: Some("session-1".into()),
+            agent_id: Some("agent-1".into()),
+            turn_id: Some(prompt.into()),
+            prompt_id: Some(prompt.into()),
+            provider_run_id: Some("run-1".into()),
+            ..HistoryEventTurnContext::default()
+        };
+        let mut events = Vec::new();
+        for (prompt, status, at) in
+            std::iter::once(&("prompt-1", "cancelled", 2_000_u64)).chain(&later)
+        {
+            let sequence = events.len() as u64 + 1;
+            let mut row =
+                SessionHistoryEntry::user_prompt("session-1", "attachment-1", "agent-1", "work");
+            row.timestamp_ms = at - 1_000;
+            events.push(HistoryEvent::transcript(sequence, &row, context(prompt)));
+            let mut settlement = HistoryEvent::operational(
+                sequence + 1,
+                HistoryEventKind::ProviderStatus,
+                Some(crate::history::HistoryEventRole::System),
+                None,
+                BTreeMap::from([
+                    (
+                        crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY.into(),
+                        serde_json::json!(at),
+                    ),
+                    (
+                        crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY.into(),
+                        serde_json::json!(status),
+                    ),
+                    (
+                        crate::history::TURN_OUTCOME_METADATA_KEY.into(),
+                        serde_json::json!({ "kind": status, "retryable": false, "reason": "" }),
+                    ),
+                ]),
+                context(prompt),
+            );
+            settlement.timestamp_ms = *at;
+            events.push(settlement);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "chariox-resumed-outline-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let store = OperationalHistoryStore::open(path.clone()).expect("open history");
+        store.append_many(&events).expect("persist turns");
+        let outline = load_scoped_agent_outline(&store, "session-1", "agent-1", 4, None, None)
+            .expect("outline");
+        drop(store);
+        for end in ["db", "db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(path.with_extension(end));
+        }
+        let turn = serde_json::to_value(&outline.turns[0]).expect("serialize turn");
+        assert_eq!(turn["prompt_id"], "prompt-1", "{later:?}");
+        assert_eq!(turn["lifecycle"], lifecycle, "{later:?}: {turn}");
+        assert_eq!(turn["outcome"]["kind"], lifecycle, "{later:?}: {turn}");
+        assert_eq!(
+            turn["completed_at_ms"], completed_at_ms,
+            "{later:?}: {turn}"
+        );
+    }
+}
+
 /// The turn as the outline reports it after the store reopens, settled as `status` with
 /// `saved` as the only other settlement metadata.
 async fn settled_turn_after_store_reopen(

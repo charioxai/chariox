@@ -542,6 +542,53 @@ impl OperationalHistoryStore {
         self.load_settlement_event(session_id, agent_id, Some(prompt_id))
     }
 
+    /// How the last kernel follow-up turn of the task that prompt `prompt_id` began ended, when it
+    /// ended after `after_sequence`.
+    pub(crate) fn load_follow_up_settlement_event(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        after_sequence: u64,
+    ) -> Result<Option<HistoryEvent>, DaemonError> {
+        self.delay_read_if_configured();
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
+            session_id: Some(session_id.to_string()),
+            operation: "load follow-up settlement history event",
+            message: error.to_string(),
+        };
+        // A follow-up's id is one of the prefixes and a number, so a task whose own id starts with
+        // this one's is not taken for it.
+        let mut statement = connection
+            .prepare(
+                "SELECT event_json FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2 AND sequence > ?3
+                   AND kind = 'provider_status'
+                   AND EXISTS(SELECT 1 FROM json_each(?4) AS prefix
+                              WHERE substr(prompt_id, 1, length(prefix.value)) = prefix.value
+                                AND substr(prompt_id, length(prefix.value) + 1) GLOB '[0-9]*'
+                                AND substr(prompt_id, length(prefix.value) + 1) NOT GLOB '*[^0-9]*')
+                   AND json_extract(event_json, ?5) IS NOT NULL
+                 ORDER BY sequence DESC LIMIT 1",
+            )
+            .map_err(read_error)?;
+        let prefixes =
+            crate::durable_state::agent_lifecycle::goals::follow_up_prompt_prefixes(prompt_id);
+        let mut rows = statement
+            .query(params![
+                session_id,
+                agent_id,
+                i64::try_from(after_sequence).unwrap_or(i64::MAX),
+                serde_json::json!(prefixes).to_string(),
+                format!("$.metadata.{}", super::PROMPT_SETTLED_AT_MS_METADATA_KEY),
+            ])
+            .map_err(read_error)?;
+        Ok(read_history_events_from_rows(session_id, &mut rows)?
+            .into_iter()
+            .next())
+    }
+
     pub(crate) fn load_latest_agent_settlement_event(
         &self,
         session_id: &str,

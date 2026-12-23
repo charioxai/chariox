@@ -335,6 +335,26 @@ fn load_scoped_agent_outline(
             if let Some(settlement) =
                 operational_history.load_prompt_settlement_event(session_id, agent_id, prompt_id)?
             {
+                // A turn that was stopped or failed can go on: a paused goal is resumed. The kernel
+                // continues it in turns of its own, shown under this prompt, so it ended as the
+                // last of them did.
+                let follow_up = if settled_as(&settlement, "completed") {
+                    None
+                } else {
+                    operational_history.load_follow_up_settlement_event(
+                        session_id,
+                        agent_id,
+                        prompt_id,
+                        settlement.sequence,
+                    )?
+                };
+                let settlement = match follow_up {
+                    Some(follow_up) => {
+                        events.retain(|event| persisted_prompt_settlement_at_ms(event).is_none());
+                        follow_up
+                    }
+                    None => settlement,
+                };
                 if !events
                     .iter()
                     .any(|event| event.event_id == settlement.event_id)
@@ -999,6 +1019,15 @@ fn history_event_merge_key(event: &HistoryEvent) -> Option<&str> {
         .and_then(|value| value.as_str())
 }
 
+/// Whether `event` is a prompt's settlement with this `status`.
+fn settled_as(event: &HistoryEvent, status: &str) -> bool {
+    event
+        .metadata
+        .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+        .and_then(serde_json::Value::as_str)
+        == Some(status)
+}
+
 fn outline_turn_lifecycle(
     completed_at_ms: Option<u64>,
     events: &[HistoryEvent],
@@ -1006,22 +1035,10 @@ fn outline_turn_lifecycle(
     if completed_at_ms.is_none() {
         return SessionHistoryOutlineTurnLifecycle::Open;
     }
-    if events.iter().any(|event| {
-        event
-            .metadata
-            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
-            .and_then(serde_json::Value::as_str)
-            == Some("failed")
-    }) {
+    if events.iter().any(|event| settled_as(event, "failed")) {
         return SessionHistoryOutlineTurnLifecycle::Failed;
     }
-    if events.iter().any(|event| {
-        event
-            .metadata
-            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
-            .and_then(serde_json::Value::as_str)
-            == Some("cancelled")
-    }) {
+    if events.iter().any(|event| settled_as(event, "cancelled")) {
         return SessionHistoryOutlineTurnLifecycle::Cancelled;
     }
     SessionHistoryOutlineTurnLifecycle::Completed
