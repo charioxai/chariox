@@ -86,6 +86,9 @@ test("row 1723: the machine's Apps have their places in the menu before the Room
     kernel.send = async <T,>(request: Parameters<typeof original>[0]): Promise<T> => {
       if (!("ListAppInstallations" in request)) return original<T>(request)
       const app = (installation_id: string, display_name: string, more = {}) => ({ installation_id, app_id: `com.example.${installation_id}`, display_name, generation: "1", active_release: { version: "1.0.0" }, ...more })
+      // The Room's own list comes with its answer; the machine's list, which the Desktop shows, is there before.
+      const { session_id } = (request as { readonly ListAppInstallations: { readonly session_id?: string | null } }).ListAppInstallations
+      if (session_id) { await kernel.stateGate; return { AppInstallationsListed: { installations: [app("notes", "Notes")], next_cursor: null } } as T }
       return { AppInstallationsListed: { installations: [app("notes", "Notes"), app("draft", "Draft", { channel: "dev", dev_room_id: "another-room" })], next_cursor: null } } as T
     }
   } })
@@ -94,5 +97,5 @@ test("row 1723: the machine's Apps have their places in the menu before the Room
   const apps = () => [...shell.doc.querySelectorAll<HTMLButtonElement>("[data-open-room-app]")].map(row => `${row.textContent}${row.disabled ? " disabled" : ""}`)
   assert.deepEqual(apps(), ["Notes disabled"], "an App in development in another Room is not expected here")
   await act(async () => { answer(); await new Promise(resolve => setTimeout(resolve, 50)) })
-  assert.ok(apps().includes("Notes"))
+  assert.deepEqual(apps(), ["Notes"])
 })
