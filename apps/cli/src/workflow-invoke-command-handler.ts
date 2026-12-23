@@ -34,6 +34,13 @@ export type WorkflowInvokeCommandDeps = {
   flashFooter: (message: string, tone: FooterTone) => void
 }
 
+function hasOwnKey(value: unknown, key: string): boolean {
+  return typeof value === "object"
+    && value !== null
+    && !Array.isArray(value)
+    && Object.prototype.hasOwnProperty.call(value, key)
+}
+
 export async function handleWorkflowInvokeCommand(
   deps: WorkflowInvokeCommandDeps,
   context: WorkflowInvokeCommandContext,
@@ -42,10 +49,18 @@ export async function handleWorkflowInvokeCommand(
   const firstArg = args[1]
   const explicitWorkflowRef = context.firstWorkflowArgIsExplicit(firstArg) ? firstArg : null
   const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
-  const endpointRef = explicitWorkflowRef ? args[2] : firstArg
+  const endpointRef = (explicitWorkflowRef ? args[2] : firstArg)?.trim()
   const promptArgs = args.slice(explicitWorkflowRef ? 3 : 2)
   const queueFlagIndex = promptArgs.findIndex((arg) => arg === "--queue")
-  const queueRef = queueFlagIndex >= 0 ? promptArgs[queueFlagIndex + 1] : null
+  let queueRef: string | null = null
+  if (queueFlagIndex >= 0) {
+    const rawQueueRef = promptArgs[queueFlagIndex + 1]?.trim()
+    if (!rawQueueRef || promptArgs.indexOf("--queue", queueFlagIndex + 1) >= 0) {
+      deps.flashFooter("usage: /workflow run|start [workflow-ref] <endpoint-ref> [--queue <queue-ref>] [prompt]", "error")
+      return
+    }
+    queueRef = rawQueueRef
+  }
   const prompt = promptArgs
     .filter((_, index) => queueFlagIndex < 0 || (index !== queueFlagIndex && index !== queueFlagIndex + 1))
     .join(" ")
@@ -59,22 +74,26 @@ export async function handleWorkflowInvokeCommand(
     return
   }
   const payload = await deps.invokeWorkflowEndpoint(workflowRef, endpointRef, prompt || null, queueRef)
-  if ("entry" in payload) {
-    deps.flashFooter(`workflow entry ${payload.entry.entry_id} [${payload.entry.disposition}]`, "info")
+  if (hasOwnKey(payload, "entry")) {
+    const entryPayload = payload as { entry: WorkflowGateEntry }
+    deps.flashFooter(`workflow entry ${entryPayload.entry.entry_id} [${entryPayload.entry.disposition}]`, "info")
     return
   }
-  deps.applySessionState(payload.session)
-  deps.upsertWorkflowDefinition(payload.workflow)
-  deps.selectWorkflowCanvas(payload.workflow.id)
+  const runPayload = payload as Exclude<WorkflowRunInvokePayload, { entry: WorkflowGateEntry }>
+  deps.applySessionState(runPayload.session)
+  deps.upsertWorkflowDefinition(runPayload.workflow)
+  deps.selectWorkflowCanvas(runPayload.workflow.id)
   deps.showWorkflowScreen()
-  if ("workflow_run" in payload) {
+  if (hasOwnKey(runPayload, "workflow_run")) {
+    const started = runPayload as Extract<typeof runPayload, { workflow_run: WorkflowRun }>
     deps.flashFooter(
-      `started workflow run ${payload.workflow_run.id} [${String(payload.workflow_run.status).toLowerCase()}]`,
+      `started workflow run ${started.workflow_run.id} [${String(started.workflow_run.status).toLowerCase()}]`,
       "info",
     )
   } else {
+    const queued = runPayload as Extract<typeof runPayload, { queued_prompt: WorkflowQueuedPrompt }>
     deps.flashFooter(
-      `queued workflow prompt ${payload.queued_prompt.id}`,
+      `queued workflow prompt ${queued.queued_prompt.id}`,
       "info",
     )
   }

@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Stop this installation's kernel and remove only unchanged release files.
 set -euo pipefail
 umask 022
@@ -84,10 +86,10 @@ fi
 [ ! -e "$AGENT" ] || act "remove $AGENT" rm -f -- "$AGENT"
 
 
-# 3. Binaries and the slice build context.
+# 3. Binaries, built-in Apps and the slice build context.
 if [ -f "$MANIFEST" ]; then
   while read -r sum path; do
-    case "$path" in /usr/local/bin/chariox*) ;; *) die "unexpected entry in $MANIFEST: $path" ;; esac
+    case "$path" in /usr/local/bin/chariox*|/usr/local/share/chariox/apps/*) ;; *) die "unexpected entry in $MANIFEST: $path" ;; esac
     file="$R$path"
     [ -f "$file" ] && [ ! -L "$file" ] || continue
     now=$(shasum -a 256 "$file")
@@ -116,6 +118,7 @@ if [ -d "$CONTEXT" ]; then
   act "remove the emptied directories of $CONTEXT" find "$CONTEXT" -type d -empty -delete
   [ ! -d "$CONTEXT" ] || [ "$dry_run" = 1 ] || say "kept $CONTEXT: it is not empty"
 fi
+prune "$R/usr/local/share/chariox/apps"
 prune "$R/usr/local/share/chariox"
 
 # 4. The package itself. Keep /tmp admission lock inodes: another installation
@@ -126,7 +129,7 @@ if [ -e "$ADMISSION_DAEMON" ]; then
   fi
   act "remove $ADMISSION_DAEMON" rm -f -- "$ADMISSION_DAEMON"
 fi
-for file in "$PACKAGE/provision-docker-admission-locks.py" "$INSTALLER" "$PACKAGE/start-kernel.sh" "$MANIFEST" "$CONTEXT_MANIFEST" "$PACKAGE/uninstall.sh"; do
+for file in "$PACKAGE/provision-docker-admission-locks.py" "$PACKAGE/start-kernel.sh" "$PACKAGE/LICENSE" "$PACKAGE/THIRD_PARTY_LICENSES.md" "$MANIFEST" "$CONTEXT_MANIFEST" "$PACKAGE/uninstall.sh"; do
   [ ! -e "$file" ] || act "remove $file" rm -f -- "$file"
 done
 [ ! -d "$PACKAGE/staging" ] || act "remove $PACKAGE/staging" rm -rf -- "$PACKAGE/staging"

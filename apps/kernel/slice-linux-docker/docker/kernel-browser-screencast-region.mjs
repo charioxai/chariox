@@ -4,6 +4,7 @@
 import {randomUUID} from 'node:crypto';
 import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 import {assertNotCancelled} from './browser-controller-actions.mjs';
+import {regionCodecs} from './kernel-browser-display-admission.mjs';
 import {DisplayStream,PortableEncoder} from './kernel-browser-display.mjs';
 import {BrowserEncoder} from './kernel-browser-webcodecs.mjs';
 import {DirectVideoCapture,DirectVideoEncoder} from './kernel-browser-direct-video.mjs';
@@ -32,14 +33,14 @@ function warmSpareEncoder(host){
 export async function subscribeScreencastRegion(host,command,scope,signal,{Screencast}){
  const target=command.target,tab=await host.displayTarget(command),policy=host.protection,generation=host.generation;
  if(tab.tab_id!==command.tab_id||!host.mirror.v2?.regions||typeof host.screencastFor!=='function')refuse();
- const {kind,...reference}=target;
+ const {kind,...reference}=target,codec=regionCodecs.find(value=>command.codecs.includes(value));
  const lease=await host.mirror.v2.regions.resolve({...reference,generation},scope,{signal});
  let source,stream,encoder=null,usedDirect=false;
  const pickBrowserEncoder=async()=>{
   if(!host.browser?.resolvePageTarget||!tab.target_id)return null;
   const candidate=new BrowserEncoder(host.browser,tab.target_id,null,{preferSoftware:process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1'});
   try{
-   if(await candidate.probe('avc1.420033'))return candidate;
+   if(await candidate.probe(codec))return candidate;
   }catch{}
   await candidate.close().catch(()=>{});
   return null;
@@ -82,7 +83,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    const sampled=typeof lease.pageOrigin==='function'?lease.pageOrigin():null;
    if(sampled&&!(sampled.scale===1&&Number.isFinite(sampled.pageX)&&Number.isFinite(sampled.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});
    const factor=scale/(host.scales.get(tab.tab_id)??1);
-   // The lease rect is in viewport coordinates, a CDP clip in page ones: offset by the visual viewport's page origin, read
+   // The lease rect is in viewport coordinates: the clip carries the visual viewport's page origin it was measured at, read
    // around the capture and verified against the co-sampled origin from the live region check; an unzoomed viewport only,
    // and one that moved before or during the capture refuses as `busy` so the refiner retries cleanly.
    const targetConn=getTarget();
@@ -90,8 +91,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
     if(!(v?.scale===1&&Number.isFinite(v.pageX)&&Number.isFinite(v.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});return v;};
    const before=await origin();
    if(sampled&&!originMatches(before,sampled))throw Object.assign(Error('MP-08: screencast region viewport origin moved before exact capture'),{busy:true});
-   const clipOrigin=sampled??before;
-   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:clipOrigin.pageX+snapLeft/motion,y:clipOrigin.pageY+snapTop/motion,width:width/motion,height:height/motion,scale:factor},true,'png',false,true);
+   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:snapLeft/motion,y:snapTop/motion,width:width/motion,height:height/motion,scale:factor,origin:sampled??before},true,'png',false,true);
    const after=await origin();
    if(after.pageX!==before.pageX||after.pageY!==before.pageY||(sampled&&!originMatches(after,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
    // Row 1301: a scroll performed inside requestAnimationFrame paints in that frame (visible to
@@ -130,7 +130,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   if(directTarget&&!(directClipped&&(width<16||height<16))&&allowed(policy)){
    host.directVideoRegions??=new Set();
    const candidate=new DirectVideoCapture({
-    ...directTarget,tab,width,height,bitrate:command.bitrate,codec:'avc1.420033',policy,allowed,
+    ...directTarget,tab,width,height,bitrate:command.bitrate,codec,policy,allowed,
     clipped:directClipped,
     cropX:directClipped?placement.x:0,
     cropY:directClipped?placement.y:0,
@@ -176,10 +176,12 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   }
   if(host.protection!==policy||!await lease.isCurrent())refuse();
   const result={source_kind:'region',binding_id:lease.binding_id,document_id:lease.document_id,sequence:lease.sequence,generation,
-   subscription_id:`host-display-${randomUUID()}`,codec:'avc1.420033',bitrate:command.bitrate,device_scale_factor:scale,
+   subscription_id:`host-display-${randomUUID()}`,codec,bitrate:command.bitrate,device_scale_factor:scale,
    css_width:source.region.css_width,css_height:source.region.css_height,region_offset:placement};
   stream=new DisplayStream({...result,tab_id:tab.tab_id,observed_by:scope,relay_binary:command.codecs.includes('chariox-relay-binary-v96'),
    dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:false},{timing:host.timing,encoder});
+  stream.viewFocused = command.focused !== false;
+  host.cpuGovernor?.register(stream.subscription_id, { focused: stream.viewFocused, parked: Boolean(stream.parked) });
   // A screencast region has no window: its frames are current while its source is (policy, document and fences).
   // Row 1218: wire steady-state publishCurrent (4 Hz + immediate on attr/scroll) for per-frame publication checks
   // like headed regions do, keeping full live isCurrent for startup and input.
@@ -240,8 +242,9 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   let closing;
   stream.close=()=>closing??=(async()=>{
    const failedBeforeClose=encoderFailed(encoder);
+   host.cpuGovernor?.unregister(stream.subscription_id);
    try{const errors=(await Promise.allSettled([close(),source.close()])).filter(r=>r.status==='rejected').map(r=>r.reason);if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: region teardown failed');}
-   finally{if(failedBeforeClose)host.portableEncoderUnavailable=true;await lease.close();if(!usedDirect&&!host.portableEncoderUnavailable)warmSpareEncoder(host);}
+   finally{if(failedBeforeClose)host.portableEncoderUnavailable=true;await lease.close();if(!usedDirect&&!host.portableEncoderUnavailable&&host.generation===generation&&!host.stopping&&!host.stopped)warmSpareEncoder(host);}
   })();
   lease.attachDisplay(stream);host.armDisplayExpiry(stream);
   return result;

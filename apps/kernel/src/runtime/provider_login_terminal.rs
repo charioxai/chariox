@@ -14,27 +14,40 @@ pub(super) fn launch(
     method: Option<&str>,
     environment: std::collections::BTreeMap<String, String>,
 ) -> Result<crate::provider::ProviderLaunchResult, DaemonError> {
-    let (program, args, environment) = match (provider, operation) {
-        ("claude", crate::runtime::state::ProviderAuthProcessOperation::Login) => (
-            crate::provider::resolve_claude_executable()?,
-            super::provider_auth_control::terminal_provider_auth_args(provider, operation, method),
-            environment,
-        ),
-        ("opencode", crate::runtime::state::ProviderAuthProcessOperation::Login) => (
-            crate::provider::resolve_opencode_executable()?,
-            super::provider_auth_control::terminal_provider_auth_args(provider, operation, method),
-            environment,
-        ),
-        ("opencode", crate::runtime::state::ProviderAuthProcessOperation::Logout) => (
-            crate::provider::resolve_opencode_executable()?,
-            super::provider_auth_control::terminal_provider_auth_args(provider, operation, None),
-            environment,
-        ),
-        ("antigravity", crate::runtime::state::ProviderAuthProcessOperation::Login) => (
-            crate::provider::resolve_antigravity_executable()?,
-            crate::provider::antigravity_acp_login_args(&environment),
-            crate::provider::antigravity_acp_profile_env(&environment),
-        ),
+    let Some(descriptor) = crate::provider::provider_descriptor(provider) else {
+        unreachable!();
+    };
+    let program = crate::provider::resolve_provider_executable(descriptor.id)
+        .expect("registered provider resolves an executable")?;
+    let (args, environment) = match operation {
+        crate::runtime::state::ProviderAuthProcessOperation::Login
+            if descriptor.id == crate::provider::ANTIGRAVITY.id =>
+        {
+            (
+                crate::provider::antigravity_acp_login_args(&environment),
+                crate::provider::antigravity_acp_profile_env(&environment),
+            )
+        }
+        crate::runtime::state::ProviderAuthProcessOperation::Login
+            if descriptor.capabilities.native_login_command =>
+        {
+            (
+                super::provider_auth_control::terminal_provider_auth_args(
+                    provider, operation, method,
+                ),
+                environment,
+            )
+        }
+        crate::runtime::state::ProviderAuthProcessOperation::Logout
+            if descriptor.id == crate::provider::OPENCODE.id =>
+        {
+            (
+                super::provider_auth_control::terminal_provider_auth_args(
+                    provider, operation, None,
+                ),
+                environment,
+            )
+        }
         _ => unreachable!(),
     };
     let auth_label = match operation {
@@ -52,7 +65,7 @@ pub(super) fn launch(
         None,
         &auth_label,
     )?;
-    if provider == "antigravity" {
+    if descriptor.id == crate::provider::ANTIGRAVITY.id {
         launch
             .pty_env_remove
             .extend(crate::provider::antigravity_provider_env_remove(None));

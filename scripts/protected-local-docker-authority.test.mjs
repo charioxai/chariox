@@ -106,7 +106,7 @@ test("actual provisioner compatibility uses worker revision while first-boot pro
 test("local DEV installer requires an explicit provider sandbox compatibility grant", async () => {
   const {spawnSync} = await import("node:child_process")
   const installer = new URL("../deploy/local-linux/install-local-docker-dev.py", import.meta.url)
-  const result = spawnSync("python3", [installer.pathname], {encoding: "utf8"})
+  const result = spawnSync("python3", ["-B", installer.pathname], {encoding: "utf8"})
   assert.notEqual(result.status, 0)
   assert.match(result.stderr, /required:.*--allow-provider-sandbox-compatibility/)
 })

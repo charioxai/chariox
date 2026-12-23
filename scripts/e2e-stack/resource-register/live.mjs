@@ -10,21 +10,19 @@ import { Fixture, until } from '../room-exec/fixture.mjs'
 import { startKeyService } from './service.mjs'
 import { signInValidation } from '/w/valenv/scripts/sign-in.mjs'
 import * as req from '../../../packages/kernel-client/dist/ipc-requests.js'
+import { enrollResourceRegisterProviders, resolveResourceRegisterProviders } from './provider-setup.mjs'
 
 const options = new Map()
 for (let i = 2; i < process.argv.length; i += 2) options.set(process.argv[i], process.argv[i + 1])
 const required = name => { const value = options.get(name); if (!value) throw new Error(`missing ${name}`); return path.resolve(value) }
 const home = required('--home'), evidence = required('--evidence'), cloud = required('--cloud')
 const kernelBinary = required('--kernel-bin'), relayBinary = required('--relay-bin')
-const codexScope = options.has('--codex-scope') ? required('--codex-scope') : null
 const stack = options.get('--stack')
 if (!stack || !/^[a-z0-9-]+$/.test(stack)) throw new Error('set --stack to your owned valenv stack name')
 const expectedRed = options.get('--expected-red') === 'yes'
 const dprs = options.has('--dprs') ? options.get('--dprs').split(',').map(Number) : expectedRed ? [1] : [1,2]
 if (!dprs.length || dprs.some(dpr => ![1,2].includes(dpr))) throw new Error('--dprs accepts 1,2')
-const providers = (options.get('--providers') ?? 'codex,claude-p').split(',')
-if (providers.some(provider => !['codex','claude-p'].includes(provider))) throw new Error('validation providers are codex and claude-p')
-if (providers.includes('codex') && !codexScope) throw new Error('set --codex-scope for Codex')
+const providerConfigs = resolveResourceRegisterProviders(options)
 const { chromium } = await import(pathToFileURL(path.join(cloud, 'node_modules/playwright-core/index.mjs')))
 const fixture = new Fixture({ home, evidence, kernelBinary, relayBinary })
 let browser, page, service, context
@@ -158,24 +156,15 @@ try {
     assert.ok(report.relay_url.startsWith('wss://'), 'client uses the hosted relay')
   } finally { await enrollment.close() }
   console.log('MP-08 / MP-09 / MP-10 / MP-11: kernel enrolled on owned hosted WSS stack')
-  let codex, claude
-  if (providers.includes('codex')) {
-    codex = (await fixture.A.send({ LinkProviderAccountProfile: { provider: 'codex', label: 'AU-11 Codex', path: codexScope } })).ProviderAccountProfile.profile.profile_id
-    const verified = (await fixture.A.send({ RefreshProviderAccountProfile: { provider: 'codex', account_profile: codex } })).ProviderAccountProfile.profile
-    if (verified.auth_state === 'Unauthorized') throw new Error('Codex provider 401/unauthorized during product profile verification; report to coordinator')
-  }
-  if (providers.includes('claude-p')) {
-    claude = (await fixture.A.send({ CreateProviderAccountProfile: { provider: 'claude', label: 'AU-11 Claude' } })).ProviderAccountProfile.profile.profile_id
-    let input = ''
-    process.stdin.setEncoding('utf8')
-    for await (const chunk of process.stdin) { input += chunk; if (input.length > 4096) throw new Error('setup-token input exceeds 4096 characters') }
-    const setupToken = input.trim()
-    privateValues.push(setupToken)
-    if (!setupToken.startsWith('sk-ant-oat01-')) throw new Error('feed the coordinator setup token on stdin')
-    await fixture.A.send({ SetProviderAccountCredential: { session_id: null, agent_id: null, provider: 'claude', account_profile: claude, value: setupToken, run: false, overwrite: false } })
-    const verified = (await fixture.A.send({ RefreshProviderAccountProfile: { provider: 'claude', account_profile: claude } })).ProviderAccountProfile.profile
-    if (verified.auth_state === 'Unauthorized') throw new Error('Claude provider 401/unauthorized during product profile verification; report to coordinator')
-  }
+  const enrolledByFamily = await enrollResourceRegisterProviders(fixture.A, providerConfigs, {
+    readSetupToken: async () => {
+      let input = ''
+      process.stdin.setEncoding('utf8')
+      for await (const chunk of process.stdin) { input += chunk; if (input.length > 4096) throw new Error('setup-token input exceeds 4096 characters') }
+      return input
+    },
+    privateValues,
+  })
   report.drill_sha256 = createHash('sha256').update(await readFile(fileURLToPath(import.meta.url))).digest('hex')
   const webAsset = (await readdir(path.join(stackRoot, 'web-dist/assets'))).find(name => /^terminal-os\..*\.js$/.test(name))
   if (!webAsset) throw new Error('owned stack has no production terminal-os asset')
@@ -183,10 +172,10 @@ try {
   report.web_sha256 = createHash('sha256').update(await readFile(path.join(stackRoot, 'web-dist/assets', webAsset))).digest('hex')
   report.kernel_sha256 = createHash('sha256').update(await readFile(kernelBinary)).digest('hex')
   let sequence = 0
-  for (const provider of providers) for (const dpr of dprs) {
+  for (const config of providerConfigs) for (const dpr of dprs) {
     ++sequence
-    const model = provider === 'codex' ? 'gpt-6-luna' : 'claude-haiku-5-5'
-    const profile = provider === 'codex' ? codex : claude
+    const { provider, family, model } = config
+    const profile = enrolledByFamily.get(family)
     const alias = `vreg-${provider}-${Date.now()}`
     const work = path.join(home, 'A/work')
     const made = (await fixture.A.send(req.createSessionRequest(work, work, alias, {

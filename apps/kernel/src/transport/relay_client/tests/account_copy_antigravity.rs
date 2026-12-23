@@ -129,7 +129,6 @@ fn agy_copy_end_to_end_over_encrypted_relay() {
                 (source.relay_token.clone().unwrap(), claim(&source)),
                 (target.relay_token.clone().unwrap(), claim(&target)),
             ]),
-            BTreeMap::new(),
             None,
         );
         let relay = RelayServer::with_auth_verifier(

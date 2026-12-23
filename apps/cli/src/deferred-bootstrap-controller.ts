@@ -13,7 +13,7 @@ import { formatTranscriptPreview } from "@chariox/kernel-client/session-history-
 import { reindexTranscriptEntries } from "@chariox/kernel-client/transcript-entry-state"
 
 export type DeferredBootstrapControllerDeps = {
-  applyWaitingRoomDefaults?: (defaults: { provider?: string; model?: string; effort?: string }) => void
+  applyRoomListDefaults?: (defaults: { provider?: string; model?: string; effort?: string }) => void
   reconcileLaunchState?: () => void
   getDeferred: () => BootstrapDeferredState | undefined
   currentAttachmentSessionId: () => string | null
@@ -55,8 +55,12 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
 
   const applyAttachedHistory = async (
     history: Awaited<NonNullable<BootstrapDeferredState["attachedHistory"]>>,
+    startupAttachmentId: string | null,
   ) => {
-    if (deps.currentAttachmentSessionId() !== history.sessionId) {
+    if (
+      deps.currentAttachmentId() !== startupAttachmentId
+      || deps.currentAttachmentSessionId() !== history.sessionId
+    ) {
       return
     }
     if (history.includesPromptHistory !== false) {
@@ -68,15 +72,22 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
       return
     }
 
-    for (const [agentId, entries] of Object.entries(history.agentEntries)) {
-      const preparedAgentEntries = cloneTranscriptEntries(entries)
-      deps.setAgentPaneEntries(agentId, preparedAgentEntries)
-      deps.setAgentPanePreview(agentId, formatTranscriptPreview(preparedAgentEntries))
+    if (history.agentEntries && typeof history.agentEntries === "object") {
+      for (const [agentId, entries] of Object.entries(history.agentEntries)) {
+        if (!Array.isArray(entries)) {
+          continue
+        }
+        const preparedAgentEntries = cloneTranscriptEntries(entries)
+        deps.setAgentPaneEntries(agentId, preparedAgentEntries)
+        deps.setAgentPanePreview(agentId, formatTranscriptPreview(preparedAgentEntries))
+      }
     }
 
     const visibleAgentId = history.visibleAgentId
     deps.setDeferredRoomNotices?.(history.sessionId, visibleAgentId, history.deferredRoomNotices ?? [])
-    const preparedEntries = cloneTranscriptEntries(history.historyEntries)
+    const preparedEntries = Array.isArray(history.historyEntries)
+      ? cloneTranscriptEntries(history.historyEntries)
+      : []
     if (preparedEntries.length === 0) {
       deps.setNextHistoryCursor(history.nextHistoryCursor)
       return
@@ -86,6 +97,12 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
       deps.replaceTranscriptEntries(preparedEntries, visibleAgentId)
     } else {
       await deps.prependTranscriptEntries(reindexTranscriptEntries(preparedEntries, deps.entryCounter()))
+      if (
+        deps.currentAttachmentId() !== startupAttachmentId
+        || deps.currentAttachmentSessionId() !== history.sessionId
+      ) {
+        return
+      }
     }
     deps.setNextHistoryCursor(history.nextHistoryCursor)
   }
@@ -108,8 +125,8 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
       warn("failed to hydrate provider catalog after bootstrap", error)
     })
 
-    void deferred.waitingRoomDefaults?.then(defaults => deps.applyWaitingRoomDefaults?.(defaults)).catch(error => {
-      warn("failed to hydrate waiting-room defaults", error)
+    void deferred.roomListDefaults?.then(defaults => deps.applyRoomListDefaults?.(defaults)).catch(error => {
+      warn("failed to hydrate room-list defaults", error)
     })
 
     void deferred.providerCommandCatalogs?.then((catalogs) => {
@@ -149,7 +166,7 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
     }).catch(error => {
       warn("failed to hydrate prompt input history after bootstrap", error)
     })
-    void deferred.attachedHistory?.then(applyAttachedHistory).catch((error) => {
+    void deferred.attachedHistory?.then((history) => applyAttachedHistory(history, startupAttachmentId)).catch((error) => {
       warn("failed to hydrate attached history after bootstrap", error)
     }).finally(() => {
       if (deps.currentAttachmentId() === startupAttachmentId) {
@@ -160,7 +177,10 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
     const launch = deferred.providerLaunch
     if (launch && deps.currentAttachmentSessionId() === launch.sessionId) {
       void launch.start().then(({ providerRun, issue }) => {
-        if (deps.currentAttachmentSessionId() !== launch.sessionId) return
+        if (
+          deps.currentAttachmentId() !== startupAttachmentId
+          || deps.currentAttachmentSessionId() !== launch.sessionId
+        ) return
         if (providerRun && (!deps.focusedAgentId || !providerRun.agent_instance_id
           || providerRun.agent_instance_id === deps.focusedAgentId())) {
           deps.setProviderRun?.(providerRun)
@@ -169,23 +189,36 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
         deps.updateSessionChrome()
       }).catch(error => {
         warn("provider launch after terminal mount failed", error)
-        if (deps.currentAttachmentSessionId() === launch.sessionId) {
+        if (
+          deps.currentAttachmentId() === startupAttachmentId
+          && deps.currentAttachmentSessionId() === launch.sessionId
+        ) {
           deps.providerLaunchFailed?.(deps.formatError(error))
         }
       })
     }
   }
 
-  let promptFlight: Promise<void> | undefined, promptAttachment: string | null | undefined
+  let promptFlight: Promise<void> | undefined, promptAttachment: string | null | undefined, promptSessionId: string | null | undefined
   const hydratePromptInputHistory = () => {
     const attachment = deps.currentAttachmentId(), sessionId = deps.currentAttachmentSessionId()
-    if (promptAttachment !== attachment) { promptFlight = undefined; promptAttachment = attachment }
+    if (promptAttachment !== attachment || promptSessionId !== sessionId) {
+      promptFlight = undefined
+      promptAttachment = attachment
+      promptSessionId = sessionId
+    }
     if (!sessionId) return Promise.resolve()
-    return promptFlight ??= (async () => {
+    if (promptFlight) return promptFlight
+    const flight = (async () => {
       const history = await deps.getDeferred()?.loadPromptInputHistory?.(sessionId)
       if (!history || attachment !== deps.currentAttachmentId() || history.sessionId !== deps.currentAttachmentSessionId()) return
       if (deps.currentPromptHistoryIndex?.() == null) deps.setPromptHistoryEntries(history.entries)
-    })().catch(error => { promptFlight = undefined; warn("failed to load prompt navigation", error) })
+    })().catch(error => {
+      if (promptFlight === flight) promptFlight = undefined
+      warn("failed to load prompt navigation", error)
+    })
+    promptFlight = flight
+    return flight
   }
   let composerFlight: Promise<void> | undefined
   let composerEpoch = clientInventoryEpoch(), composerLoadedAt = 0
@@ -209,11 +242,15 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
       deps.setTerminalCommandCatalog(data.terminalCommandCatalog)
       deps.updateSessionChrome()
     }
-    composerFlight = load().then(data => {
+    const flight = load().then(data => {
       applyComposer(data)
       void data.reconciliation?.then(applyComposer).catch(error => warn("failed to reconcile composer inventory", error))
-    }).catch(error => { composerFlight = undefined; warn("failed to load composer inventory", error) })
-    return composerFlight
+    }).catch(error => {
+      if (composerFlight === flight) composerFlight = undefined
+      warn("failed to load composer inventory", error)
+    })
+    composerFlight = flight
+    return flight
   }
 
   return {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-11: same-machine carrier for the paired web terminal.
 //!
 //! A relay-authenticated browser mints a short single-use grant over its
@@ -20,11 +22,13 @@ use super::request_errors::relay_error;
 use super::*;
 
 mod admission;
+pub(super) mod direct_renew;
 mod leases;
 pub(crate) mod local_ui;
 pub(super) mod port_mapping;
 pub(super) mod rtc;
 mod session;
+pub(super) mod signal;
 #[cfg(test)]
 mod tests;
 
@@ -37,7 +41,6 @@ const GRANT_TTL_MS: u64 = 30_000;
 /// lease past the identity's expiry.
 const CLOCK_SKEW_ALLOWANCE_MS: u64 = 10_000;
 const MAX_OUTSTANDING_GRANTS: usize = 64;
-const AUTHORITY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// What a direct session was admitted under. Any change closes the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +89,7 @@ pub(crate) struct LocalBrowserDirect {
     grants: std::sync::Mutex<BTreeMap<String, LocalBrowserGrant>>,
     leases: std::sync::Mutex<BTreeMap<String, leases::LocalBrowserLease>>,
     authority: watch::Sender<Option<LocalBrowserAuthority>>,
-    authority_watch: std::sync::Once,
+    pub(super) presence: std::sync::OnceLock<super::cloud_presence::DirectPresence>,
     /// Start gates of the requests every session has running; revocation cancels the ones that have not begun.
     start_gates: std::sync::Mutex<StartGateRegistry>,
     next_gate_session: std::sync::atomic::AtomicU64,
@@ -173,7 +176,7 @@ impl LocalBrowserDirect {
             grants: std::sync::Mutex::new(BTreeMap::new()),
             leases: std::sync::Mutex::new(BTreeMap::new()),
             authority: watch::channel(authority.clone()).0,
-            authority_watch: std::sync::Once::new(),
+            presence: std::sync::OnceLock::new(),
             start_gates: std::sync::Mutex::new(StartGateRegistry {
                 authority,
                 gates: Vec::new(),
@@ -185,7 +188,7 @@ impl LocalBrowserDirect {
             ice_servers: std::sync::Mutex::new(Vec::new()),
             local_ui: std::sync::Mutex::new(None),
         });
-        // A logout, re-pairing or key change cuts the queue before its own call returns; the poll below only backstops.
+        // A logout, re-pairing or key change cuts the queue before its own call returns.
         let weak = Arc::downgrade(&direct);
         direct.router.observe_relay_config_updates(move |_| {
             if let Some(direct) = weak.upgrade() {
@@ -296,11 +299,15 @@ impl LocalBrowserDirect {
         identity: &RelayCallerIdentity,
         offer: &str,
     ) -> Result<serde_json::Value, RelayError> {
-        self.watch_authority_once();
         let (grant, authority) = self.mint_grant(identity, LocalDirectClient::Terminal)?;
         let (answer, epoch) = self
             .rtc
-            .accept(Arc::downgrade(self), offer, &grant.lease_id)
+            .accept(
+                Arc::downgrade(self),
+                offer,
+                &grant.lease_id,
+                rtc::IcePhase::Turn,
+            )
             .await
             .inspect_err(|_| self.forget_grant(&grant.lease_id))?;
         Ok(serde_json::json!({"LocalTerminalConnectIssued": {
@@ -319,7 +326,6 @@ impl LocalBrowserDirect {
         identity: &RelayCallerIdentity,
         client: LocalDirectClient,
     ) -> Result<serde_json::Value, RelayError> {
-        self.watch_authority_once();
         let (grant, authority) = self.mint_grant(identity, client)?;
         let endpoint = self
             .ensure_endpoint()
@@ -351,11 +357,20 @@ impl LocalBrowserDirect {
         identity: &RelayCallerIdentity,
         offer: &str,
     ) -> Result<serde_json::Value, RelayError> {
-        self.watch_authority_once();
+        self.issue_screen_grant(identity, offer, rtc::IcePhase::Turn)
+            .await
+    }
+
+    async fn issue_screen_grant(
+        self: &Arc<Self>,
+        identity: &RelayCallerIdentity,
+        offer: &str,
+        ice: rtc::IcePhase,
+    ) -> Result<serde_json::Value, RelayError> {
         let (grant, _) = self.mint_grant(identity, LocalDirectClient::Browser)?;
         let (answer, epoch) = self
             .rtc
-            .accept(Arc::downgrade(self), offer, &grant.lease_id)
+            .accept(Arc::downgrade(self), offer, &grant.lease_id, ice)
             .await
             .inspect_err(|_| self.forget_grant(&grant.lease_id))?;
         Ok(serde_json::json!({"LocalBrowserConnectIssued": {
@@ -491,36 +506,6 @@ impl LocalBrowserDirect {
         Ok(bound)
     }
 
-    /// Starts the revocation watch with the first grant of either carrier, so
-    /// a kernel that is only reached over the data channel retires its
-    /// sessions too, and a kernel nobody connects to polls nothing.
-    fn watch_authority_once(self: &Arc<Self>) {
-        self.authority_watch.call_once(|| {
-            tokio::spawn(Self::watch_authority(Arc::downgrade(self)));
-        });
-    }
-
-    /// Revocation: logout, re-pairing to another account or realm, Cloud
-    /// origin change, or kernel key rotation retires every direct session.
-    async fn watch_authority(direct: std::sync::Weak<Self>) {
-        let Some(mut shutdown) = direct.upgrade().map(|direct| direct.shutdown.clone()) else {
-            return;
-        };
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => return,
-                _ = sleep(AUTHORITY_POLL_INTERVAL) => {}
-            }
-            if *shutdown.borrow() {
-                return;
-            }
-            let Some(direct) = direct.upgrade() else {
-                return;
-            };
-            direct.refresh_authority();
-        }
-    }
-
     /// A session's request is waiting for its command lane; revocation can cancel it until the lane takes it.
     fn next_gate_session(&self) -> u64 {
         self.next_gate_session
@@ -616,6 +601,9 @@ struct StartGateRegistry {
 
 fn current_authority(config: &crate::config::DaemonConfig) -> Option<LocalBrowserAuthority> {
     let profile = config.cloud_relay.as_ref()?;
+    if profile.kernel_unlinked || profile.kernel_removal_pending {
+        return None;
+    }
     Some(LocalBrowserAuthority {
         realm_id: profile.realm_id.clone(),
         account_id: profile.account_id.clone(),

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 // MP-08 / MP-10: 910 adds the optional `images` data-URL list and the
@@ -7,7 +9,7 @@ fn mp10_provider_tool_images_910_snapshot_and_hash() {
     let bytes = include_bytes!("provider-tool-images-910.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "71537ac151773833996405cc0060cc28ee4d8cc5b8314c1ef482428fb6be69ab"
+        "233a19d7acc7a02b07f2f18f7e3075098a681b6bce9e109e3873927d44a4637a"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

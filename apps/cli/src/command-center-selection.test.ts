@@ -189,3 +189,9 @@ test("typed exact command wins over a stale highlighted suggestion", () => {
   assert.equal(nextCommandCenterIndex(0, items, "/machine list", "/account fleet-opencode"), 1)
   assert.equal(nextCommandCenterIndex(0, items, "/machine kernels worker", "/machine list"), 0)
 })
+
+test("nextCommandCenterIndex clamps non-finite currentIndex to zero instead of propagating NaN", () => {
+  const items: CommandCenterItem[] = [commandItem, { ...commandItem, id: "agent-two", value: "/agent two" }]
+  assert.equal(nextCommandCenterIndex(Number.NaN, items, "/agent", "/agent"), 0)
+  assert.equal(nextCommandCenterIndex(Number.POSITIVE_INFINITY, items, "/agent", "/agent"), 0)
+})

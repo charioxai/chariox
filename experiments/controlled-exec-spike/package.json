@@ -1,4 +1,5 @@
 {
+  "license": "AGPL-3.0-only",
   "name": "@chariox/controlled-exec-spike",
   "private": true,
   "type": "module",

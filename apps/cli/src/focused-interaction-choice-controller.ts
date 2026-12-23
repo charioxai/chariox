@@ -128,12 +128,13 @@ export function createFocusedInteractionChoiceController(
       deps.setCustomEditing(interaction.id, false)
       repaintInteractions()
     }
+    const sessionId = deps.getSessionId()
     const key = identity(interaction)
     pending.add(key)
     deps.flashFooter("Sending response…", "info")
     try {
       const session = await deps.respondToInteraction(
-        deps.getSessionId(),
+        sessionId,
         interaction.id,
         submitDecision.choiceId,
         submitDecision.customReply,
@@ -141,11 +142,16 @@ export function createFocusedInteractionChoiceController(
       // Provider sign-in keeps one interaction alive across code/retry phases.
       if (!providerLogin) answered.add(key)
       if (answered.size > 256) answered.delete(answered.values().next().value!)
-      const remaining = session.active_interactions?.filter(item =>
-        item.id !== interaction.id || item.requested_at_ms !== interaction.requested_at_ms) ?? []
+      if (!deps.isAttached() || deps.getSessionId() !== sessionId) {
+        return true
+      }
+      const sessionInteractions = Array.isArray(session?.active_interactions) ? session.active_interactions : []
+      const remaining = sessionInteractions.filter(item =>
+        item.id !== interaction.id || item.requested_at_ms !== interaction.requested_at_ms)
       // The answer can make the kernel ask the next question at once (the Vault unlock duration after the
       // passphrase). The response snapshot may predate it while the kernel event already placed it here.
-      const asked = deps.getActiveInteractions().filter(item =>
+      const liveInteractions = deps.getActiveInteractions()
+      const asked = (Array.isArray(liveInteractions) ? liveInteractions : []).filter(item =>
         item.requested_at_ms > interaction.requested_at_ms && !remaining.some(other => other.id === item.id))
       deps.applySessionState(providerLogin ? session : { ...session, active_interactions: [...remaining, ...asked] })
       if (!submittedSecret) {
@@ -160,7 +166,9 @@ export function createFocusedInteractionChoiceController(
       }
       return true
     } catch (error) {
-      deps.flashFooter(formatError(error), "error")
+      if (deps.isAttached() && deps.getSessionId() === sessionId) {
+        deps.flashFooter(formatError(error), "error")
+      }
       return true
     } finally {
       pending.delete(key)

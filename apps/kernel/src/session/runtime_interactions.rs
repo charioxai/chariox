@@ -1062,6 +1062,11 @@ impl RuntimeInteraction {
         self.title.as_deref()
     }
 
+    pub(crate) fn with_title(mut self, title: String) -> Self {
+        self.title = Some(title);
+        self
+    }
+
     pub(crate) fn with_message(mut self, message: String) -> Self {
         self.message = message;
         self
@@ -1073,6 +1078,13 @@ impl RuntimeInteraction {
 
     pub fn choices(&self) -> &[RuntimeInteractionChoice] {
         &self.choices
+    }
+
+    /// The card without the choice `id` and without the typed reply that goes with it.
+    pub(crate) fn without_choice(mut self, id: &str) -> Self {
+        self.choices.retain(|choice| choice.id() != id);
+        self.custom_choice = None;
+        self
     }
 
     pub(crate) fn retain_choices(&mut self, keep: impl FnMut(&RuntimeInteractionChoice) -> bool) {

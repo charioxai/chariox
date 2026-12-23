@@ -5,17 +5,17 @@ import {
   externalProviderSessionSelectionIndex,
 } from "@chariox/kernel-client/external-provider-sessions"
 import type { SessionListEntry } from "./sessions.js"
-import { waitingRoomRemoteKernels, waitingRoomRemoteMachines } from "./waiting-room-remote-rows.js"
-import { waitingRoomPreviewSessions, waitingRoomSessions } from "./waiting-room-session-rows.js"
+import { roomListRemoteKernels, roomListRemoteMachines } from "./room-list-remote-rows.js"
+import { roomListPreviewSessions, roomListSessions } from "./room-list-session-rows.js"
 import { waitingRoomAllSlices } from "./waiting-room-slice-rows.js"
-import { waitingRoomTerminals } from "./waiting-room-terminal-rows.js"
-import type { WaitingRoomFocus, WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
-import { waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
-import { waitingRoomConfiguresNewManagedMachine } from "./waiting-room-machine-allocation.js"
-import { waitingRoomProjectRepositoryOptions } from "./waiting-room-context-selection.js"
+import { roomListTerminals } from "./room-list-terminal-rows.js"
+import type { RoomListFocus, RoomListRemoteState, RoomListState } from "./room-list-types.js"
+import { roomListProjectsForNavigation } from "./room-list-project-rows.js"
+import { roomListConfiguresNewManagedMachine } from "./room-list-machine-allocation.js"
+import { roomListProjectRepositoryOptions } from "./room-list-context-selection.js"
 
 export type WaitingRoomFocusTarget = {
-  focus: WaitingRoomFocus
+  focus: RoomListFocus
   sessionIndex: number
   projectIndex: number
   machineIndex: number
@@ -27,10 +27,10 @@ export type WaitingRoomFocusTarget = {
 }
 
 export function moveWaitingRoomFocus(
-  state: WaitingRoomState,
+  state: RoomListState,
   sessions: SessionListEntry[],
   delta: number,
-  remote: WaitingRoomRemoteState = {},
+  remote: RoomListRemoteState = {},
 ) {
   const order = waitingRoomFocusTargets(sessions, remote, state)
   const externalSessions = externalProviderSessionPageSessions(remote)
@@ -57,7 +57,7 @@ export function moveWaitingRoomFocus(
     return state
   }
 
-  const nextState: WaitingRoomState = {
+  const nextState: RoomListState = {
     ...state,
     focus: next.focus,
     sessionIndex: next.focus === "session" ? next.sessionIndex : state.sessionIndex,
@@ -87,8 +87,8 @@ export function moveWaitingRoomFocus(
 
 export function waitingRoomFocusTargets(
   sessions: SessionListEntry[],
-  remote: WaitingRoomRemoteState = {},
-  state?: Pick<WaitingRoomState,
+  remote: RoomListRemoteState = {},
+  state?: Pick<RoomListState,
     | "showArchivedProjects"
     | "selectedMachineRef"
     | "managedDevelopmentMode"
@@ -96,20 +96,20 @@ export function waitingRoomFocusTargets(
     | "sliceSelectionId"
   >,
 ): WaitingRoomFocusTarget[] {
-  const visibleSessions = waitingRoomSessions(sessions)
-  const previewSessions = waitingRoomPreviewSessions(sessions)
-  const remoteMachines = waitingRoomRemoteMachines(remote)
-  const remoteKernels = waitingRoomRemoteKernels(remote)
+  const visibleSessions = roomListSessions(sessions)
+  const previewSessions = roomListPreviewSessions(sessions)
+  const remoteMachines = roomListRemoteMachines(remote)
+  const remoteKernels = roomListRemoteKernels(remote)
   const slices = waitingRoomAllSlices(remote)
-  const terminals = waitingRoomTerminals(remote)
+  const terminals = roomListTerminals(remote)
   const externalSessions = externalProviderSessionPageSessions(remote)
-  const projects = waitingRoomProjectsForNavigation(remote.projects, Boolean(state?.showArchivedProjects))
+  const projects = roomListProjectsForNavigation(remote.projects, Boolean(state?.showArchivedProjects))
   const archivedProjectCount = (remote.projects ?? []).filter((project) => project.status === "archived").length
-  const managedConfiguration = waitingRoomConfiguresNewManagedMachine(state?.selectedMachineRef)
+  const managedConfiguration = roomListConfiguresNewManagedMachine(state?.selectedMachineRef)
   const sliceDevelopmentConfiguration = !managedConfiguration
     && Boolean(state?.sliceSelectionId && state.sliceSelectionId !== "none")
   const managedRepositoryOptions = state?.managedDevelopmentMode === "current_project"
-    ? waitingRoomProjectRepositoryOptions(state, remote).slice(1)
+    ? roomListProjectRepositoryOptions(state, remote).slice(1)
     : []
   return [
     { focus: "new" as const, sessionIndex: 0 },

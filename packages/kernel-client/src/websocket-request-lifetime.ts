@@ -17,10 +17,15 @@ export class KernelRequestLifetime {
   }
 }
 
+const MAX_TIMEOUT_MS = 2_147_483_647
+
 export async function waitForKernelRequestReplay(milliseconds: number, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted()
+  const delayMs = typeof milliseconds === "number" && Number.isFinite(milliseconds) && milliseconds > 0
+    ? Math.min(Math.trunc(milliseconds), MAX_TIMEOUT_MS)
+    : 0
   try {
-    await sleep(milliseconds, undefined, { signal })
+    await sleep(delayMs, undefined, { signal })
   } catch (error) {
     signal.throwIfAborted()
     throw error

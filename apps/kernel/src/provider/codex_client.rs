@@ -853,10 +853,7 @@ mod tests {
             overrides.get("mcp_servers.chariox.url"),
             Some(&json!("http://127.0.0.1:43120/mcp"))
         );
-        assert_eq!(
-            overrides.get("mcp_servers.chariox.transport"),
-            Some(&json!("streamable_http"))
-        );
+        assert_eq!(overrides.get("mcp_servers.chariox.transport"), None);
         assert_eq!(
             overrides.get("mcp_servers.chariox.http_headers.Authorization"),
             Some(&json!("Bearer token-123"))
@@ -935,7 +932,7 @@ mod tests {
         );
         assert_eq!(
             overrides.get("mcp_servers.chariox_mcp_browser.transport"),
-            Some(&json!("streamable_http"))
+            None
         );
         assert_eq!(
             overrides.get("mcp_servers.chariox_mcp_browser.http_headers.Authorization"),

@@ -31,9 +31,16 @@ export const bootArtifacts = new Map([
   ['COPYING.LGPLv2.1', '/usr/local/lib/chariox/display-codecs/COPYING.LGPLv2.1'],
   ['COPYING.VAAPI-MIT', '/usr/local/lib/chariox/display-codecs/COPYING.VAAPI-MIT'],
   ['FFMPEG-NOTICE.txt', '/usr/local/lib/chariox/display-codecs/FFMPEG-NOTICE.txt'],
-  // Signed built-in Apps (e.g. com.chariox.mail) scanned by apps/kernel/src/runtime/builtin_apps.rs.
+  // The signed built-in Apps of a machine that Chariox starts for its owner, scanned by
+  // apps/kernel/src/runtime/builtin_apps.rs. The list is exact: the packager and the kernel refuse a missing and an
+  // extra App (such a machine has no camera).
+  ['com.chariox.calendar.chariox-app', '/usr/local/share/chariox/apps/com.chariox.calendar.chariox-app'],
+  ['com.chariox.calendar.publisher.json', '/usr/local/share/chariox/apps/com.chariox.calendar.publisher.json'],
   ['com.chariox.mail.chariox-app', '/usr/local/share/chariox/apps/com.chariox.mail.chariox-app'],
   ['com.chariox.mail.publisher.json', '/usr/local/share/chariox/apps/com.chariox.mail.publisher.json'],
+  // The licence texts of Chariox and of every crate and package compiled into the binaries above.
+  ['LICENSE', '/usr/local/share/doc/chariox/LICENSE'],
+  ['THIRD_PARTY_LICENSES.md', '/usr/local/share/doc/chariox/THIRD_PARTY_LICENSES.md'],
   ['chariox-build-attestation', '/usr/lib/chariox/build-attestation.json'],
   ['chariox-build-attestation-signature', '/usr/lib/chariox/build-attestation.sig'],
   ['chariox-builder-public-key', '/usr/lib/chariox/builder-public-key'],

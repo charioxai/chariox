@@ -1,0 +1,66 @@
+{
+  "items": [
+    "MP-08",
+    "MP-10"
+  ],
+  "local_protocol": 1051,
+  "peer_protocol": 469,
+  "allocation": "Local 1051 (relay peer 469, Landing 22): additive `continued` on the mirror v2 `children` op (a later part of the first build, whose records list every animation their elements still have); absent means the page changed",
+  "subscribe": {
+    "KernelBrowser": {
+      "command": {
+        "op": "mirror_subscribe",
+        "tab_id": "t",
+        "generation": 1,
+        "device_scale_factor": 1,
+        "wire": 2
+      }
+    }
+  },
+  "first_build_continues": {
+    "wire": 2,
+    "sequence": 2,
+    "ops": [
+      {
+        "op": "children",
+        "id": "n3",
+        "children": [
+          "n4",
+          "n9"
+        ],
+        "nodes": [
+          {
+            "id": "n9",
+            "parent": "n3",
+            "kind": "element",
+            "tag": "p"
+          }
+        ],
+        "continued": true
+      }
+    ]
+  },
+  "page_adds_a_node": {
+    "wire": 2,
+    "sequence": 3,
+    "ops": [
+      {
+        "op": "children",
+        "id": "n3",
+        "children": [
+          "n4",
+          "n9",
+          "n12"
+        ],
+        "nodes": [
+          {
+            "id": "n12",
+            "parent": "n3",
+            "kind": "element",
+            "tag": "p"
+          }
+        ]
+      }
+    ]
+  }
+}

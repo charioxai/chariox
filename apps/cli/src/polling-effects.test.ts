@@ -110,3 +110,58 @@ test("runPollingLoop routes session-unavailable errors separately", async () => 
 
   assert.deepEqual(events, ["session-unavailable", "recovered"])
 })
+
+test("runPollingLoop exits without sleeping after closing during task and clamps invalid retry delays", async () => {
+  const sleeps: number[] = []
+  let attempt = 0
+  let closing = false
+
+  await runPollingLoop({
+    operation: "shutdown test",
+    intervalMs: 5000,
+    isClosing: () => closing,
+    task: async () => {
+      attempt += 1
+      if (attempt === 1) {
+        throw new Error("transient")
+      }
+      closing = true
+    },
+    onSessionUnavailable: () => undefined,
+    onMarkRecovered: () => undefined,
+    onMarkDegraded: () => undefined,
+    onFatalError: () => undefined,
+    formatError: (error) => String(error),
+    isSessionUnavailableError: () => false,
+    getPollRecoveryDecision: () => ({
+      retry: true,
+      delayMs: Number.NaN,
+      message: "retry",
+    }),
+    sleep: async (ms) => {
+      sleeps.push(ms)
+    },
+    logger: null,
+  })
+
+  assert.deepEqual(sleeps, [0])
+})
+
+test("evaluateConnectionHealth clamps clock skew and guards non-positive silentThreshold", () => {
+  assert.deepEqual(
+    evaluateConnectionHealth({
+      attached: true,
+      working: true,
+      now: 1000,
+      lastDaemonActivityAt: 2000,
+      consecutiveSilentPolls: 3,
+      silentThreshold: 0,
+      silenceWindowMs: 2000,
+    }),
+    {
+      nextConsecutiveSilentPolls: 0,
+      shouldRecover: false,
+      timeSinceLastActivityMs: 0,
+    },
+  )
+})

@@ -53,6 +53,9 @@ export async function runPollingLoop(options: RunPollingLoopOptions): Promise<vo
       await options.task()
       options.onMarkRecovered(options.operation, consecutiveFailures)
       consecutiveFailures = 0
+      if (options.isClosing()) {
+        break
+      }
     } catch (error) {
       if (options.isClosing()) {
         break
@@ -79,7 +82,10 @@ export async function runPollingLoop(options: RunPollingLoopOptions): Promise<vo
       )
       if (decision.retry) {
         options.onMarkDegraded(options.operation, decision.message)
-        await sleep(decision.delayMs)
+        if (options.isClosing()) {
+          break
+        }
+        await sleep(normalizeDelayMs(decision.delayMs))
         continue
       }
       options.logger?.error?.("poll operation became fatal", {
@@ -89,7 +95,7 @@ export async function runPollingLoop(options: RunPollingLoopOptions): Promise<vo
       await options.onFatalError(error, options.operation)
       break
     }
-    await sleep(options.intervalMs)
+    await sleep(normalizeDelayMs(options.intervalMs))
   }
 }
 
@@ -104,15 +110,32 @@ export function evaluateConnectionHealth(
     }
   }
 
-  const timeSinceLastActivityMs = options.now - options.lastDaemonActivityAt
-  const isSilent = timeSinceLastActivityMs > options.silenceWindowMs
-  const nextConsecutiveSilentPolls = isSilent ? options.consecutiveSilentPolls + 1 : 0
+  const rawElapsed = options.now - options.lastDaemonActivityAt
+  const timeSinceLastActivityMs = Number.isFinite(rawElapsed) && rawElapsed > 0 ? rawElapsed : 0
+  const silenceWindowMs =
+    Number.isFinite(options.silenceWindowMs) && options.silenceWindowMs >= 0
+      ? options.silenceWindowMs
+      : 0
+  const silentThreshold =
+    Number.isFinite(options.silentThreshold) && options.silentThreshold > 0
+      ? options.silentThreshold
+      : 1
+  const previousSilent =
+    Number.isFinite(options.consecutiveSilentPolls) && options.consecutiveSilentPolls > 0
+      ? options.consecutiveSilentPolls
+      : 0
+  const isSilent = timeSinceLastActivityMs > silenceWindowMs
+  const nextConsecutiveSilentPolls = isSilent ? previousSilent + 1 : 0
 
   return {
     nextConsecutiveSilentPolls,
-    shouldRecover: nextConsecutiveSilentPolls >= options.silentThreshold,
+    shouldRecover: isSilent && nextConsecutiveSilentPolls >= silentThreshold,
     timeSinceLastActivityMs,
   }
+}
+
+function normalizeDelayMs(ms: number): number {
+  return Number.isFinite(ms) && ms > 0 ? ms : 0
 }
 
 async function defaultSleep(ms: number): Promise<void> {

@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
+import { createPrivateKey } from "node:crypto"
 import { drillEnvironment, drillOwner } from "../../../scripts/lib/drill-docker-owner.mjs"
 
 import assert from "node:assert/strict"
@@ -31,10 +34,10 @@ const coldSliceProvisionTimeoutMs = 20 * 60_000
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-export function mintDrillCKernelRelayToken({ issuer, secret, machineId, daemonId, nowMs = Date.now() }) {
+export function mintDrillCKernelRelayToken({ issuer, testIssuer, machineId, daemonId, nowMs = Date.now() }) {
   return roomDrillRelayToken({
     issuer,
-    secret,
+    testIssuer,
     machineId,
     subject: daemonId,
     subjectKind: "kernel",
@@ -71,7 +74,7 @@ export function parseArgs(argv, env = process.env) {
     relayUrlArgumentProvided: false,
     relayTokenArgumentProvided: false,
     scopedRelayIssuer: env.CHARIOX_RELAY_SCOPED_ISSUER?.trim() || null,
-    scopedRelaySecret: env.CHARIOX_RELAY_SCOPED_HMAC_SECRET?.trim() || null,
+    roomSigningKey: env.CHARIOX_ROOM_DRILL_SIGNING_KEY?.trim() || null,
     sliceImageBuildPolicy: "never",
     activeKernelRegistryDir: env.CHARIOX_ACTIVE_KERNEL_REGISTRY_DIR
       ?? (env.XDG_CONFIG_HOME?.trim()
@@ -124,8 +127,8 @@ export function parseArgs(argv, env = process.env) {
   options.relayBinary = path.resolve(options.relayBinary)
   options.mode = options.existingKernelUrl ? "existing_kernel" : "isolated_local"
   if (options.mode === "isolated_local") {
-    assert.equal(Boolean(options.scopedRelayIssuer), Boolean(options.scopedRelaySecret),
-      "isolated scoped relay requires both issuer and HMAC secret")
+    assert.equal(Boolean(options.scopedRelayIssuer), Boolean(options.roomSigningKey),
+      "isolated scoped relay requires both issuer and signing key")
     if (options.scopedRelayIssuer) {
       assert.equal(options.relayTokenArgumentProvided, false,
         "isolated scoped relay mints its own kernel token; do not pass --relay-token")
@@ -708,7 +711,7 @@ async function main() {
     if (options.scopedRelayIssuer) {
       options.relayToken = mintDrillCKernelRelayToken({
         issuer: options.scopedRelayIssuer,
-        secret: options.scopedRelaySecret,
+        testIssuer: roomTestIssuer(options, relayUrl),
         machineId,
         daemonId,
       })
@@ -1123,12 +1126,18 @@ async function assertDockerReady() {
   }
 }
 
+function roomTestIssuer(options, relayUrl) {
+  return relayTestIssuer({ privateKey: createPrivateKey(options.roomSigningKey), audience: relayUrl, realms: "local-dev" })
+}
+
 function relayProcessEnvironment(relayUrl, relayHost, relayPort, options) {
   const env = { ...process.env }
   for (const name of [
     "CHARIOX_RELAY_TOKEN",
     "CHARIOX_RELAY_SCOPED_ISSUER",
     "CHARIOX_RELAY_SCOPED_HMAC_SECRET",
+    "CHARIOX_ROOM_DRILL_SIGNING_KEY",
+    "CHARIOX_CLOUD_RELAY_SIGNING_KEY",
     "CHARIOX_RELAY_ALLOW_OPEN_ACCESS",
   ]) {
     delete env[name]
@@ -1141,7 +1150,7 @@ function relayProcessEnvironment(relayUrl, relayHost, relayPort, options) {
     ...(options.scopedRelayIssuer
       ? {
           CHARIOX_RELAY_SCOPED_ISSUER: options.scopedRelayIssuer,
-          CHARIOX_RELAY_SCOPED_HMAC_SECRET: options.scopedRelaySecret,
+          ...roomTestIssuer(options, relayUrl).env,
         }
       : { CHARIOX_RELAY_TOKEN: options.relayToken }),
   }
@@ -1152,6 +1161,8 @@ function kernelProcessEnvironment(input) {
   for (const name of [
     "CHARIOX_RELAY_SCOPED_ISSUER",
     "CHARIOX_RELAY_SCOPED_HMAC_SECRET",
+    "CHARIOX_ROOM_DRILL_SIGNING_KEY",
+    "CHARIOX_CLOUD_RELAY_SIGNING_KEY",
     "CHARIOX_RELAY_ALLOW_OPEN_ACCESS",
     "CHARIOX_PROVIDER_DEV_STUB",
     "CHARIOX_SLICE_DOCKER_BROKER_SOCKET",

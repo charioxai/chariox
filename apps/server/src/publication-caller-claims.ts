@@ -209,7 +209,11 @@ export function verifyPublicationCallerClaims(
 
   const issuedAtSeconds = requiredInteger(payload.iat, "iat")
   const expiresAtSeconds = requiredInteger(payload.exp, "exp")
-  const nowSeconds = Math.floor(config.now().getTime() / 1_000)
+  const nowMs = config.now().getTime()
+  if (!Number.isFinite(nowMs)) {
+    throw new PublicationCallerClaimsError("Publication caller claims clock is invalid")
+  }
+  const nowSeconds = Math.floor(nowMs / 1_000)
   if (
     expiresAtSeconds <= nowSeconds
     || expiresAtSeconds <= issuedAtSeconds
@@ -586,8 +590,9 @@ function requiredHeader(headers: RequestHeaders, name: string): string {
 }
 
 function headerValue(headers: RequestHeaders, name: string): string | null {
-  const entry = Object.entries(headers).find(([candidate]) => candidate.toLowerCase() === name)
-  const raw = entry?.[1]
+  const matches = Object.entries(headers).filter(([candidate]) => candidate.toLowerCase() === name)
+  if (matches.length !== 1) return null
+  const raw = matches[0]![1]
   if (Array.isArray(raw)) {
     if (raw.length !== 1) return null
     return raw[0]?.trim() || null

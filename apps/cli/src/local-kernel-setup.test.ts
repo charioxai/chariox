@@ -76,7 +76,7 @@ for (const installId of ["local", "second"]) {
       return true
     })
     assert.ok(notices.join("").replace(/\s+/g, " ").includes(explanation), "the TUI must receive Setup's recovery explanation")
-    assert.ok(notices.join("").split("\n").every(line => line.length <= 80), "waiting-room Cloud status must not clip the recovery steps")
+    assert.ok(notices.join("").split("\n").every(line => line.length <= 80), "room-list Cloud status must not clip the recovery steps")
     writeFileSync(join(bin, "chariox-setup"), '#!/usr/bin/env node\nprocess.stderr.write(Buffer.alloc(32769,120));setInterval(()=>{},1000)\n', { mode: 0o700 })
     const bounded: string[] = []
     await assert.rejects(startLocalKernelSetup(profile, message => bounded.push(message)), /Setup failed/)
@@ -89,5 +89,12 @@ for (const installId of ["local", "second"]) {
     await assert.rejects(startLocalKernelSetup(profile), /marker is missing/)
     symlinkSync(join(bin, "chariox"), join(root, "install.json"))
     await assert.rejects(startLocalKernelSetup(profile), /regular file/)
+    rmSync(join(root, "install.json"))
+    writeFileSync(join(root, "install.json"), "{not-json", { mode: 0o600 })
+    await assert.rejects(startLocalKernelSetup(profile), /invalid identity or port/)
+    writeFileSync(join(root, "install.json"), "null", { mode: 0o600 })
+    await assert.rejects(startLocalKernelSetup(profile), /invalid identity or port/)
+    await assert.rejects(startLocalKernelSetup({ apiUrl: "ftp://bad.test", userId: "owner" } as RelayCloudProfile), /valid http\(s\) Cloud API URL/)
+    await assert.rejects(startLocalKernelSetup({ apiUrl: "https://chariox.test", userId: "--evil" } as RelayCloudProfile), /valid user ID/)
   })
 }

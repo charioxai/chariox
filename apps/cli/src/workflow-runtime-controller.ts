@@ -33,26 +33,33 @@ type WorkflowRuntimeControllerDeps = {
 }
 
 export function createWorkflowRuntimeController(deps: WorkflowRuntimeControllerDeps) {
+  const refreshIfCurrentSession = (expectedSessionId: string, nextSession: RuntimeSession) => {
+    if (deps.sessionId() === expectedSessionId) {
+      deps.applyWorkflowSessionRefresh(nextSession)
+    }
+  }
+
   const invokeWorkflowEndpoint = async (
     workflowRef: string,
     endpointRef: string,
     prompt?: string | null,
     queueRef?: string | null,
   ) => {
+    const expectedSessionId = deps.sessionId()
     const response = await deps.sendRequest(
-      invokeWorkflowEndpointRequest(deps.sessionId(), workflowRef, endpointRef, prompt, queueRef),
+      invokeWorkflowEndpointRequest(expectedSessionId, workflowRef, endpointRef, prompt, queueRef),
     )
-    if ("WorkflowEntryAccepted" in response) {
+    if (hasOwnKey(response, "WorkflowEntryAccepted")) {
       return expectVariant<{ entry: WorkflowGateEntry }>(response, "WorkflowEntryAccepted")
     }
-    if ("WorkflowRunInvoked" in response) {
+    if (hasOwnKey(response, "WorkflowRunInvoked")) {
       const payload = expectVariant<{
         workflow_run: WorkflowRun
         workflow: WorkflowDefinition
         endpoint: WorkflowEndpointDefinition
         session: RuntimeSession
       }>(response, "WorkflowRunInvoked")
-      deps.applyWorkflowSessionRefresh(payload.session)
+      refreshIfCurrentSession(expectedSessionId, payload.session)
       return payload
     }
     const payload = expectVariant<{
@@ -61,7 +68,7 @@ export function createWorkflowRuntimeController(deps: WorkflowRuntimeControllerD
       endpoint: WorkflowEndpointDefinition
       session: RuntimeSession
     }>(response, "WorkflowPromptEnqueued")
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
@@ -74,8 +81,9 @@ export function createWorkflowRuntimeController(deps: WorkflowRuntimeControllerD
       agentRebindings?: Array<{ node: string; agent_ref: string }>
     } = {},
   ) => {
+    const expectedSessionId = deps.sessionId()
     const response = await deps.sendRequest(
-      runWorkflowRegistryEntryRequest(deps.sessionId(), name, prompt, {
+      runWorkflowRegistryEntryRequest(expectedSessionId, name, prompt, {
         endpoint: endpointRef,
         ...(queueRef ? { queueRef } : {}),
         ...(options.agentRebindings?.length ? { agentRebindings: options.agentRebindings } : {}),
@@ -86,28 +94,29 @@ export function createWorkflowRuntimeController(deps: WorkflowRuntimeControllerD
       result: { apply?: { apply?: { workflow_id?: string } }; invocation?: { kind?: string } }
       session: RuntimeSession
     }>(response, "WorkflowRegistryEntryRun")
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
   const listWorkflowPromptQueues = async (workflowRef?: string | null) => {
     const response = await deps.sendRequest(listWorkflowPromptQueuesRequest(deps.sessionId(), workflowRef))
-    const payload = expectVariant<{ queues: WorkflowPromptQueueDefinition[] }>(
+    const payload = expectVariant<{ queues?: WorkflowPromptQueueDefinition[] }>(
       response,
       "WorkflowPromptQueuesListed",
     )
-    return payload.queues
+    return Array.isArray(payload.queues) ? payload.queues : []
   }
 
   const createWorkflowPromptQueue = async (workflowRef: string | null, alias: string, priority: number) => {
+    const expectedSessionId = deps.sessionId()
     const response = await deps.sendRequest(
-      createWorkflowPromptQueueRequest(deps.sessionId(), workflowRef, alias, priority),
+      createWorkflowPromptQueueRequest(expectedSessionId, workflowRef, alias, priority),
     )
     const payload = expectVariant<{ queue: WorkflowPromptQueueDefinition; session: RuntimeSession }>(
       response,
       "WorkflowPromptQueueCreated",
     )
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
@@ -116,89 +125,104 @@ export function createWorkflowRuntimeController(deps: WorkflowRuntimeControllerD
     queueRef: string,
     patch: { alias?: string | null; priority?: number | null; enabled?: boolean | null },
   ) => {
+    const expectedSessionId = deps.sessionId()
     const response = await deps.sendRequest(
-      updateWorkflowPromptQueueRequest(deps.sessionId(), workflowRef, queueRef, patch),
+      updateWorkflowPromptQueueRequest(expectedSessionId, workflowRef, queueRef, patch),
     )
     const payload = expectVariant<{ queue: WorkflowPromptQueueDefinition; session: RuntimeSession }>(
       response,
       "WorkflowPromptQueueUpdated",
     )
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
   const removeWorkflowPromptQueue = async (workflowRef: string | null, queueRef: string) => {
-    const response = await deps.sendRequest(removeWorkflowPromptQueueRequest(deps.sessionId(), workflowRef, queueRef))
+    const expectedSessionId = deps.sessionId()
+    const response = await deps.sendRequest(removeWorkflowPromptQueueRequest(expectedSessionId, workflowRef, queueRef))
     const payload = expectVariant<{ queue: WorkflowPromptQueueDefinition; session: RuntimeSession }>(
       response,
       "WorkflowPromptQueueRemoved",
     )
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
   const listQueuedWorkflowPrompts = async () => {
     const response = await deps.sendRequest(listQueuedWorkflowPromptsRequest(deps.sessionId()))
-    const payload = expectVariant<{ queued_prompts: WorkflowQueuedPrompt[] }>(
+    const payload = expectVariant<{ queued_prompts?: WorkflowQueuedPrompt[] }>(
       response,
       "QueuedWorkflowPromptsListed",
     )
-    return payload.queued_prompts
+    return Array.isArray(payload.queued_prompts) ? payload.queued_prompts : []
   }
 
   const updateQueuedWorkflowPrompt = async (
     queueItemRef: string,
     patch: { prompt?: string | null; queueRef?: string | null },
   ) => {
+    const expectedSessionId = deps.sessionId()
     const response = await deps.sendRequest(
-      updateQueuedWorkflowPromptRequest(deps.sessionId(), queueItemRef, patch),
+      updateQueuedWorkflowPromptRequest(expectedSessionId, queueItemRef, patch),
     )
     const payload = expectVariant<{ queued_prompt: WorkflowQueuedPrompt; session: RuntimeSession }>(
       response,
       "QueuedWorkflowPromptUpdated",
     )
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
   const removeQueuedWorkflowPrompt = async (queueItemRef: string) => {
+    const expectedSessionId = deps.sessionId()
     const response = await deps.sendRequest(
-      removeQueuedWorkflowPromptRequest(deps.sessionId(), queueItemRef),
+      removeQueuedWorkflowPromptRequest(expectedSessionId, queueItemRef),
     )
     const payload = expectVariant<{ queued_prompt: WorkflowQueuedPrompt; session: RuntimeSession }>(
       response,
       "QueuedWorkflowPromptRemoved",
     )
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
   const clearWorkflowPromptQueue = async (workflowRef: string | null, queueRef: string) => {
-    const response = await deps.sendRequest(clearWorkflowPromptQueueRequest(deps.sessionId(), workflowRef, queueRef))
+    const expectedSessionId = deps.sessionId()
+    const response = await deps.sendRequest(clearWorkflowPromptQueueRequest(expectedSessionId, workflowRef, queueRef))
     const payload = expectVariant<{ queued_prompts: WorkflowQueuedPrompt[]; session: RuntimeSession }>(
       response,
       "WorkflowPromptQueueCleared",
     )
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
   const listWorkflowRuns = async (workflowRef?: string | null) => {
+    const sessionId = deps.sessionId()
     const workflowRuns: WorkflowRun[] = []
+    const seenCursors = new Set<string>()
     let cursor: string | null = null
     do {
       const response = await deps.sendRequest(
-        listWorkflowRunsRequest(deps.sessionId(), workflowRef, { cursor }),
+        listWorkflowRunsRequest(sessionId, workflowRef, { cursor }),
       )
-      const payload = expectVariant<{ workflow_runs: WorkflowRun[]; next_cursor?: string | null }>(
+      const payload = expectVariant<{ workflow_runs?: WorkflowRun[]; next_cursor?: string | null }>(
         response,
         "WorkflowRunsListed",
       )
-      workflowRuns.push(...payload.workflow_runs)
-      if (payload.next_cursor != null && payload.next_cursor === cursor) {
+      if (Array.isArray(payload.workflow_runs)) {
+        workflowRuns.push(...payload.workflow_runs)
+      }
+      const nextCursor = typeof payload.next_cursor === "string" && payload.next_cursor.length > 0
+        ? payload.next_cursor
+        : null
+      if (nextCursor !== null && (nextCursor === cursor || seenCursors.has(nextCursor))) {
         throw new Error("the kernel returned the same workflow run page cursor twice; update the kernel")
       }
-      cursor = payload.next_cursor ?? null
+      if (nextCursor !== null) {
+        seenCursors.add(nextCursor)
+      }
+      cursor = nextCursor
     } while (cursor)
     return workflowRuns
   }
@@ -209,32 +233,35 @@ export function createWorkflowRuntimeController(deps: WorkflowRuntimeControllerD
   }
 
   const cancelWorkflowRun = async (workflowRunRef: string) => {
-    const response = await deps.sendRequest(cancelWorkflowRunRequest(deps.sessionId(), workflowRunRef))
+    const expectedSessionId = deps.sessionId()
+    const response = await deps.sendRequest(cancelWorkflowRunRequest(expectedSessionId, workflowRunRef))
     const payload = expectVariant<{ workflow_run: WorkflowRun; session: RuntimeSession }>(
       response,
       "WorkflowRunCancelled",
     )
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
   const pauseWorkflowRun = async (workflowRunRef: string) => {
-    const response = await deps.sendRequest(pauseWorkflowRunRequest(deps.sessionId(), workflowRunRef))
+    const expectedSessionId = deps.sessionId()
+    const response = await deps.sendRequest(pauseWorkflowRunRequest(expectedSessionId, workflowRunRef))
     const payload = expectVariant<{ workflow_run: WorkflowRun; session: RuntimeSession }>(
       response,
       "WorkflowRunPaused",
     )
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
   const resumeWorkflowRun = async (workflowRunRef: string) => {
-    const response = await deps.sendRequest(resumeWorkflowRunRequest(deps.sessionId(), workflowRunRef))
+    const expectedSessionId = deps.sessionId()
+    const response = await deps.sendRequest(resumeWorkflowRunRequest(expectedSessionId, workflowRunRef))
     const payload = expectVariant<{ workflow_run: WorkflowRun; session: RuntimeSession }>(
       response,
       "WorkflowRunResumed",
     )
-    deps.applyWorkflowSessionRefresh(payload.session)
+    refreshIfCurrentSession(expectedSessionId, payload.session)
     return payload
   }
 
@@ -255,4 +282,8 @@ export function createWorkflowRuntimeController(deps: WorkflowRuntimeControllerD
     pauseWorkflowRun,
     resumeWorkflowRun,
   }
+}
+
+function hasOwnKey(value: unknown, key: string): boolean {
+  return Boolean(value) && typeof value === "object" && Object.prototype.hasOwnProperty.call(value, key)
 }

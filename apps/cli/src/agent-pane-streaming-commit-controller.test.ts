@@ -87,6 +87,29 @@ test("agent pane streaming commit reconciles evicted siblings of a retained stre
   }])
 })
 
+test("agent pane streaming commit reconciles auxiliary pane when a new streamed entry is appended", () => {
+  const harness = streamingCommitHarness({
+    split: true,
+    auxiliaryAgentIds: ["agent-2"],
+  })
+  const currentEntries = [entry(1, "assistant", "first")]
+
+  harness.controller.commitStreamingEntry("agent-2", currentEntries, [
+    currentEntries[0]!,
+    entry(2, "assistant", "brand new"),
+  ], 2)
+
+  assert.deepEqual(harness.updatedAuxiliary, [])
+  assert.deepEqual(harness.reconciledAuxiliary, [{
+    agentId: "agent-2",
+    currentEntries,
+    nextEntries: [
+      displayEntry(1, "assistant", "first"),
+      displayEntry(2, "assistant", "brand new"),
+    ],
+  }])
+})
+
 function streamingCommitHarness(options: {
   split?: boolean
   primaryAgentId?: string | null

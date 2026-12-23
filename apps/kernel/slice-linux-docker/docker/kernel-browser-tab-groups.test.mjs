@@ -793,3 +793,182 @@ test('Row 1347 offscreen encoder configures from AudioData rate/channels, reconf
   assert.deepEqual(ended.map(e => e.reason), ['opus_unsupported']);
   assert.equal(h.getClosedFrames(), 3, 'every AudioData frame must be closed even on unsupported channel count');
 });
+
+test('Row 1347 worker ensureAudioOffscreen deduplicates concurrent createDocument, recovers orphaned document, and cleans up postMessage errors', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-audio-sw-'));
+  try {
+    const source = await readFile(path.join(await writeTabGroupsExtension(root), 'sw.js'), 'utf8');
+    let onConnect = null;
+    let hasDoc = false;
+    let createCalls = 0;
+    let closeCalls = 0;
+    let failNextPost = false;
+    const posted = [];
+    const connectPort = () => {
+      const msgListeners = [];
+      const discListeners = [];
+      const port = {
+        name: 'chariox-audio',
+        onMessage: { addListener: fn => msgListeners.push(fn) },
+        onDisconnect: { addListener: fn => discListeners.push(fn) },
+        postMessage(msg) {
+          if (failNextPost) { failNextPost = false; throw new Error('port disconnected'); }
+          posted.push(msg);
+        },
+        disconnect() { for (const fn of [...discListeners]) fn(); },
+      };
+      onConnect?.(port);
+      return port;
+    };
+    const chrome = {
+      runtime: {
+        getPlatformInfo() {},
+        onConnect: { addListener: fn => { onConnect = fn; } },
+      },
+      debugger: { getTargets: async () => [{ id: 'target-a', tabId: 11 }, { id: 'target-b', tabId: 12 }] },
+      tabCapture: {
+        getMediaStreamId: ({ targetTabId }, cb) => queueMicrotask(() => cb(`stream-${targetTabId}`)),
+      },
+      offscreen: {
+        hasDocument: async () => hasDoc,
+        createDocument: async () => {
+          createCalls++;
+          if (hasDoc) throw new Error('Only a single offscreen document may be created.');
+          await new Promise(r => setTimeout(r, 15));
+          if (hasDoc) throw new Error('Only a single offscreen document may be created.');
+          hasDoc = true;
+          queueMicrotask(() => connectPort());
+        },
+        closeDocument: async () => {
+          closeCalls++;
+          hasDoc = false;
+        },
+      },
+      windows: { onBoundsChanged: { addListener() {} }, onRemoved: { addListener() {} } },
+      tabs: { onCreated: { addListener() {} }, onAttached: { addListener() {} }, onActivated: { addListener() {} }, onRemoved: { addListener() {} }, onUpdated: { addListener() {} }, onZoomChange: { addListener() {} } },
+    };
+    const worker = {};
+    new Function('chrome', 'setInterval', 'setTimeout', 'clearTimeout', 'globalThis', source)(chrome, () => {}, setTimeout, clearTimeout, worker);
+
+    // 1. Two concurrent startAudioCapture calls must coalesce into one createDocument().
+    await Promise.all([
+      worker.charioxTabs.startAudioCapture('target-a'),
+      worker.charioxTabs.startAudioCapture('target-b'),
+    ]);
+    assert.equal(createCalls, 1, 'concurrent startAudioCapture calls must create only one offscreen document');
+    assert.deepEqual(posted.map(m => m.target).sort(), ['target-a', 'target-b']);
+
+    await worker.charioxTabs.stopAllAudioCaptures();
+    assert.equal(hasDoc, false, 'idle offscreen document closes cleanly');
+
+    // 2. Orphaned offscreen document (hasDocument() === true with no live port) is replaced instead of timing out 5s.
+    hasDoc = true;
+    const prevCloses = closeCalls;
+    await worker.charioxTabs.startAudioCapture('target-a');
+    assert.equal(closeCalls, prevCloses + 1, 'orphaned offscreen document must be closed before recreating');
+    assert.equal(createCalls, 2, 'fresh offscreen document created after closing orphan');
+
+    await worker.charioxTabs.stopAudioCapture('target-a');
+    assert.equal(hasDoc, false);
+
+    // 3. Throwing port.postMessage cleans up audioCaptures and closes idle offscreen document.
+    failNextPost = true;
+    await assert.rejects(worker.charioxTabs.startAudioCapture('target-a'), /port disconnected/);
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(hasDoc, false, 'failed postMessage must remove target from audioCaptures and close idle offscreen doc');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Row 1449: ChromeTabGroups close() stops in-flight ensureSession/worker polling and clears session', async () => {
+  let targetCalls = 0;
+  let attachCalls = 0;
+  let releaseAttach;
+  const attachGate = new Promise(r => { releaseAttach = r; });
+  const connection = {
+    subscribe: () => () => {},
+    async send(method) {
+      if (method === 'Target.getTargets') {
+        targetCalls++;
+        return { targetInfos: [{ type: 'service_worker', targetId: 'sw-1', url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` }] };
+      }
+      if (method === 'Target.attachToTarget') {
+        attachCalls++;
+        await attachGate;
+        return { sessionId: 'sess-1' };
+      }
+      if (method === 'Runtime.evaluate') return { result: { value: true } };
+      return {};
+    },
+  };
+  const groups = new ChromeTabGroups(connection, () => {});
+  const pending = groups.ensureSession();
+  await new Promise(r => setImmediate(r));
+  assert.equal(attachCalls, 1);
+  // Close while Target.attachToTarget is in flight.
+  groups.close();
+  releaseAttach();
+  await assert.rejects(pending, /closed/);
+  assert.equal(groups.session, null, 'closed ChromeTabGroups must not retain session');
+
+  // Also verify evaluate() does not retry twice once closed.
+  let getTargetsBefore = targetCalls;
+  await assert.rejects(groups.active(), /closed/);
+  assert.equal(targetCalls, getTargetsBefore, 'closed evaluate() does not poll Target.getTargets');
+
+  // Also verify worker() polling exits immediately when close() runs during empty Target.getTargets loop.
+  let emptyPolls = 0;
+  const conn2 = {
+    subscribe: () => () => {},
+    async send(method) {
+      if (method === 'Target.getTargets') { emptyPolls++; return { targetInfos: [] }; }
+      return {};
+    },
+  };
+  const groups2 = new ChromeTabGroups(conn2, () => {});
+  const started = performance.now();
+  const pending2 = groups2.worker(40);
+  await new Promise(r => setTimeout(r, 20));
+  groups2.close();
+  const res = await pending2;
+  const elapsed = performance.now() - started;
+  assert.equal(res, null);
+  assert.ok(emptyPolls < 10, `worker polling stopped on close() (polls=${emptyPolls})`);
+  assert.ok(elapsed < 400, `worker polling exited promptly (${elapsed.toFixed(1)} ms)`);
+});
+
+test('Row 1449: overlapping ChromeTabGroups.sync() calls do not overwrite newer signature with stale completion', async () => {
+  let releaseFirst;
+  const firstGate = new Promise(r => { releaseFirst = r; });
+  let evals = 0;
+  const connection = {
+    subscribe: () => () => {},
+    async send(method, params) {
+      if (method === 'Target.getTargets') {
+        return { targetInfos: [{ type: 'service_worker', targetId: 'sw-1', url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` }] };
+      }
+      if (method === 'Target.attachToTarget') return { sessionId: 'sess-1' };
+      if (method === 'Runtime.evaluate') {
+        if (params?.expression?.includes('revision')) return { result: { value: true } };
+        evals++;
+        if (evals === 1) await firstGate;
+        return { result: { value: true } };
+      }
+      return {};
+    },
+  };
+  const groups = new ChromeTabGroups(connection, () => {});
+  const a = [{ target_ids: ['t1'], label: 'A' }];
+  const b = [{ target_ids: ['t1'], label: 'B' }];
+  const pA = groups.sync(a);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(await groups.sync(b), true);
+  releaseFirst();
+  await pA;
+  // Because B was the latest sync applied, syncing A again must NOT be skipped as a cached signature hit!
+  const before = evals;
+  assert.equal(await groups.sync(a), true, 're-syncing A after B must not be skipped by stale A signature');
+  assert.equal(evals, before + 1);
+  groups.close();
+});

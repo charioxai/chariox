@@ -194,8 +194,10 @@ impl DaemonConfig {
                 env_cloud_relay.or(persisted_cloud_relay)
             },
             cloud_store_url: None,
+            cloud_sign_in_origin: cloud_sign_in_origin(env::var("CHARIOX_CLOUD_API_URL").ok()),
             persisted_cloud_kernel_id: None,
             former_cloud_kernel_id: None,
+            signed_out_owner_user_id: None,
             relay_public_key: runtime_identity.relay_public_key,
             relay_private_key: runtime_identity.relay_private_key,
             relay_heartbeat_ms: env::var("CHARIOX_RELAY_HEARTBEAT_MS")
@@ -400,4 +402,29 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("unknown field `token`"), "{error}");
     }
+}
+
+fn cloud_sign_in_origin(configured: Option<String>) -> Option<String> {
+    let configured = configured.filter(|value| !value.trim().is_empty())?;
+    let origin = crate::transport::relay_client::paired_cloud_origin(configured.trim());
+    if origin.is_none() {
+        tracing::warn!(
+            "CHARIOX_CLOUD_API_URL is not an https address; the local page cannot sign in to Cloud"
+        );
+    }
+    origin
+}
+
+#[cfg(test)]
+#[test]
+fn the_local_page_signs_in_only_at_a_web_origin() {
+    let origin = |value: &str| cloud_sign_in_origin(Some(value.into()));
+    assert_eq!(
+        origin(" https://cloud.example.test/ ").as_deref(),
+        Some("https://cloud.example.test")
+    );
+    assert_eq!(origin("http://cloud.example.test"), None);
+    assert_eq!(origin("cloud.example.test"), None);
+    assert_eq!(origin(" "), None);
+    assert_eq!(cloud_sign_in_origin(None), None);
 }

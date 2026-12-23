@@ -29,7 +29,7 @@ export function parseTriggerAdd(command: string): AddTriggerAction {
     if (!allowed.has(flag)) throw new Error(`unknown option ${flag}; ${TRIGGER_ADD_USAGE}`)
     if (options.has(flag)) throw new Error(`${flag} is given twice`)
     const value = words[++index]
-    if (!value || value.startsWith("--")) throw new Error(`${flag} needs a value`)
+    if (!value || !value.trim() || value.startsWith("--")) throw new Error(`${flag} needs a value`)
     options.set(flag, value)
   }
   const prompt = options.get("--prompt")?.trim()
@@ -56,8 +56,12 @@ function httpSource(options: Map<string, string>): AddTriggerAction["source"] {
   const route = options.get("--route"), methods = options.get("--methods"), parser = options.get("--parser"), template = options.get("--template"), mode = options.get("--mode")
   if (route) source.route = route
   if (methods) {
+    const seenMethods = new Set<string>()
     source.methods = methods.split(",").map(method => {
-      if (method !== "GET" && method !== "POST") throw new Error("--methods must be GET, POST or GET,POST")
+      if ((method !== "GET" && method !== "POST") || seenMethods.has(method)) {
+        throw new Error("--methods must be GET, POST or GET,POST")
+      }
+      seenMethods.add(method)
       return method
     })
   }
@@ -76,13 +80,18 @@ function httpSource(options: Map<string, string>): AddTriggerAction["source"] {
   for (const [flag, field] of [["--sync-timeout-ms", "sync_timeout_ms"], ["--poll-ms", "poll_ms"]] as const) {
     const value = options.get(flag)
     if (!value) continue
-    const number = Number(value)
+    const number = /^\d+$/.test(value) ? Number(value) : Number.NaN
     if (!Number.isSafeInteger(number) || number <= 0) throw new Error(`${flag} must be a positive integer`)
     source[field] = number
   }
   const schema = options.get("--input-schema")
   if (schema) {
-    try { source.input_schema = JSON.parse(schema) } catch { throw new Error("--input-schema must be valid JSON") }
+    let parsedSchema: unknown
+    try { parsedSchema = JSON.parse(schema) } catch { throw new Error("--input-schema must be valid JSON") }
+    if (typeof parsedSchema !== "object" || parsedSchema === null || Array.isArray(parsedSchema)) {
+      throw new Error("--input-schema must be a JSON object")
+    }
+    source.input_schema = parsedSchema
   }
   return source
 }

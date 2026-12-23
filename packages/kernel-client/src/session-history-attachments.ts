@@ -28,15 +28,24 @@ export function mergeSessionHistoryPromptAttachments<T extends SessionHistoryPro
     )
   }
   const base = existing.length >= incomingAttachments.length ? existing : incomingAttachments
+  const baseByUrl = base === existing ? existingByUrl : incomingByUrl
   const alternateByUrl = base === existing ? incomingByUrl : existingByUrl
-  const merged = base.map((attachment) => {
+  const merged: T[] = []
+  const mergedUrls = new Set<string>()
+  for (const attachment of base) {
+    if (mergedUrls.has(attachment.url)) {
+      continue
+    }
+    mergedUrls.add(attachment.url)
+    const primary = baseByUrl.get(attachment.url) ?? attachment
     const alternate = alternateByUrl.get(attachment.url)
-    return { ...(alternate ? richerSessionHistoryPromptAttachment(attachment, alternate) : attachment) }
-  })
-  const mergedUrls = new Set(merged.map((attachment) => attachment.url))
+    merged.push({ ...(alternate ? richerSessionHistoryPromptAttachment(primary, alternate) : primary) })
+  }
   for (const attachment of base === existing ? incomingAttachments : existing) {
     if (!mergedUrls.has(attachment.url)) {
-      merged.push({ ...attachment })
+      mergedUrls.add(attachment.url)
+      const secondary = alternateByUrl.get(attachment.url) ?? attachment
+      merged.push({ ...secondary })
     }
   }
   return merged
@@ -45,7 +54,12 @@ export function mergeSessionHistoryPromptAttachments<T extends SessionHistoryPro
 function sessionHistoryPromptAttachmentsByUrl<T extends SessionHistoryPromptAttachment>(
   attachments: readonly T[],
 ): Map<string, T> {
-  return new Map(attachments.map((attachment) => [attachment.url, attachment]))
+  const byUrl = new Map<string, T>()
+  for (const attachment of attachments) {
+    const existing = byUrl.get(attachment.url)
+    byUrl.set(attachment.url, existing ? richerSessionHistoryPromptAttachment(existing, attachment) : attachment)
+  }
+  return byUrl
 }
 
 function richerSessionHistoryPromptAttachment<T extends SessionHistoryPromptAttachment>(

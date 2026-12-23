@@ -155,3 +155,86 @@ test('MP-11 native Chrome focus stays physical across typing and screenshots unt
  }finally{await release()}
  assert.equal(emulated,false);assert.equal(capture.visibilityBySession.size,0);
 });
+
+test('Row 1449: BrowserInputCapture preserves primary errors on restore failure, skips disable if enable failed, and forwards knownVisible across lease close', async () => {
+  // 1) If setFocusEmulationEnabled(true) fails, do not send enabled:false and preserve enable error.
+  {
+    const capture = new BrowserInputCapture();
+    const emulationCalls = [];
+    const connection = {
+      async send(method, params) {
+        if (method === 'Runtime.evaluate') return { result: { value: false } };
+        if (method === 'Emulation.setFocusEmulationEnabled') {
+          emulationCalls.push(params.enabled);
+          throw new Error(params.enabled ? 'enable boom' : 'disable boom');
+        }
+        return {};
+      },
+    };
+    await assert.rejects(capture.run(connection, 's1', async () => 1), /enable boom/);
+    assert.deepEqual(emulationCalls, [true], 'must not send enabled:false when enabled:true failed');
+    assert.equal(capture.visibilityBySession.size, 0);
+  }
+
+  // 2) If operation throws and restore(enabled:false) also throws, preserve operation error.
+  {
+    const capture = new BrowserInputCapture();
+    const connection = {
+      async send(method, params) {
+        if (method === 'Runtime.evaluate') return { result: { value: false } };
+        if (method === 'Emulation.setFocusEmulationEnabled' && !params.enabled) throw new Error('restore boom');
+        return {};
+      },
+    };
+    await assert.rejects(
+      capture.run(connection, 's2', async () => { throw new Error('operation boom'); }),
+      /operation boom/,
+    );
+    assert.equal(capture.visibilityBySession.size, 0);
+  }
+
+  // 3) physicalFocus preserves read() error if re-enabling focus emulation throws.
+  {
+    const capture = new BrowserInputCapture();
+    let failEnable = false;
+    const connection = {
+      async send(method, params) {
+        if (method === 'Runtime.evaluate') return { result: { value: true } };
+        if (method === 'Emulation.setFocusEmulationEnabled' && params.enabled && failEnable) {
+          throw new Error('reenable boom');
+        }
+        return {};
+      },
+    };
+    const release = await capture.hold(connection, 's3');
+    failEnable = true;
+    await assert.rejects(
+      capture.physicalFocus(connection, 's3', async () => { throw new Error('read boom'); }),
+      /read boom/,
+    );
+    failEnable = false;
+    await release();
+    assert.equal(capture.displayLeases.size, 0);
+  }
+
+  // 4) runHeld forwards knownVisible across lease.closing retry without redundant Runtime.evaluate.
+  {
+    const capture = new BrowserInputCapture();
+    let evals = 0;
+    const gate = Promise.withResolvers();
+    const connection = {
+      async send(method, params) {
+        if (method === 'Runtime.evaluate') { evals++; return { result: { value: true } }; }
+        if (method === 'Emulation.setFocusEmulationEnabled' && !params.enabled) await gate.promise;
+        return {};
+      },
+    };
+    const release = await capture.hold(connection, 's4', { knownVisible: true });
+    const closing = release();
+    const runPromise = capture.run(connection, 's4', async () => 'ok', { knownVisible: true });
+    gate.resolve();
+    assert.equal(await runPromise, 'ok');
+    await closing;
+    assert.equal(evals, 0, 'knownVisible must survive lease.closing retry without Runtime.evaluate');
+  }
+});

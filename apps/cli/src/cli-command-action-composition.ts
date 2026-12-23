@@ -373,10 +373,10 @@ export function createCliCommandActionComposition(deps: CliCommandActionComposit
     applyPermissionSelection,
     currentExecutionMode,
     currentPermissionLevel,
-    refreshWaitingRoomData,
+    refreshWaitingRoomData: refreshRoomListData,
     remoteMachinesState,
     setRemoteMachinesState,
-    reconcileWaitingRoom,
+    reconcileWaitingRoom: reconcileRoomList,
     setSlicesState,
     appLogger,
     setMultiAgentResponseLayout,
@@ -490,7 +490,7 @@ export function createCliCommandActionComposition(deps: CliCommandActionComposit
     currentModelId,
     currentVariantId,
     currentProviderId: () => focusedAgent()?.provider ?? options.provider ?? "",
-    // The account belongs to the same agent as the provider: the waiting-room
+    // The account belongs to the same agent as the provider: the room-list
     // selection may name another provider's account.
     currentAccountProfileId: () => focusedAgent()?.account_profile || currentAccountProfileId?.() || options.accountProfile || "default",
     currentExecutionMode,
@@ -627,7 +627,7 @@ export function createCliCommandActionComposition(deps: CliCommandActionComposit
       ...(isAttached() ? { sessionId: sessionState().id, agentId: focusedAgentId() } : {}),
     }),
     logoutProvider: (provider, accountProfile, endEverywhere) => logoutProvider(client, provider, accountProfile, endEverywhere),
-    refreshMachineInventory: async () => { await refreshWaitingRoomData() },
+    refreshMachineInventory: async () => { await refreshRoomListData() },
     listProviderAccountCopyOffers: () => listProviderAccountCopyOffers(client),
     accountCopyBinding: () => (client as typeof client & {currentClient?(): typeof client}).currentClient?.() ?? client,
     copyProviderAccountFromKernel: offer => {
@@ -688,7 +688,7 @@ export function createCliCommandActionComposition(deps: CliCommandActionComposit
       apiUrl: () => resolveConfiguredCloudRelayApiUrl(preferencesState()) ?? DEFAULT_CONTROL_PLANE_URL,
       notice: appendCloudNotice,
       saveProfile: async profile => { await saveRelayCloudProfile(profile); setPreferencesState((current: any) => mergeRelayCloudProfile(current, profile)) },
-      refresh: refreshWaitingRoomData,
+      refresh: refreshRoomListData,
       openUrl: openExternalUrl,
       // MP-08 / MP-11: loopback is owner-authenticated; over relay only the session owner's own terminal reads kernel status.
       ownsKernel: profile => !client.isRelayTransport() || Boolean(profile?.userId && isAttached() && sessionState().owner_user_id === profile.userId),
@@ -719,10 +719,10 @@ export function createCliCommandActionComposition(deps: CliCommandActionComposit
     setUserConfigValue: (path, value) => setUserConfigValue(client, path, value),
     setWorkspaceLiveSyncMode: (sessionId, mode) => setWorkspaceLiveSyncMode(client, sessionId, mode),
     unsetUserConfigValue: (path) => unsetUserConfigValue(client, path),
-    refreshWaitingRoomData,
+    refreshWaitingRoomData: refreshRoomListData,
     getRemoteMachines: remoteMachinesState,
     setRemoteMachines: setRemoteMachinesState,
-    reconcileWaitingRoom: () => reconcileWaitingRoom(),
+    reconcileWaitingRoom: () => reconcileRoomList(),
     issueOwnMachineEnrollment: () => issueOwnMachineEnrollment(client),
     listRemoteMachines: () => listRemoteMachines(client),
     listRemoteMachineKernels: (machineRef) => listRemoteMachineKernels(client, machineRef),

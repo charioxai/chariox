@@ -16,7 +16,7 @@ export function normalizeAgentPromptState(
 export function normalizeRuntimeSession(session: RuntimeSession): RuntimeSession {
   const { workflow_watchdogs: legacyWorkflowWatchdogs, ...sessionWithoutLegacyWorkflowWatchdogs } = session
   const agentIds = runtimeSessionAgentIds(session)
-  const promptStates = session.prompt_states
+  const promptStates = isPlainObject(session.prompt_states)
     ? Object.fromEntries(
       Object.entries(session.prompt_states)
         .filter(([agentId]) => agentIds.has(agentId))
@@ -55,9 +55,13 @@ export function normalizeRuntimeSession(session: RuntimeSession): RuntimeSession
   }
   if (promptStates) {
     normalized.prompt_states = promptStates
+  } else if (normalized.prompt_states !== undefined) {
+    delete normalized.prompt_states
   }
-  if (normalized.agent_activity) {
+  if (isPlainObject(normalized.agent_activity)) {
     normalized.agent_activity = filterRuntimeSessionAgentRecord(normalized.agent_activity, agentIds)
+  } else if (normalized.agent_activity !== undefined) {
+    delete normalized.agent_activity
   }
   return normalized
 }
@@ -79,19 +83,25 @@ export function normalizeRuntimeSessionWithAgentActivity(payload: {
   const agentIds = runtimeSessionAgentIds(normalized)
   return {
     ...withoutRevision,
-    agent_activity: filterRuntimeSessionAgentRecord(payload.agent_activity, agentIds),
-    ...(typeof payload.agent_activity_revision === "number"
+    ...(isPlainObject(payload.agent_activity)
+      ? { agent_activity: filterRuntimeSessionAgentRecord(payload.agent_activity, agentIds) }
+      : {}),
+    ...(typeof payload.agent_activity_revision === "number" && Number.isSafeInteger(payload.agent_activity_revision) && payload.agent_activity_revision >= 0
       ? { agent_activity_revision: payload.agent_activity_revision }
       : {}),
   }
 }
 
 export function normalizeRuntimeSessions(sessions: RuntimeSession[]): RuntimeSession[] {
-  return sessions.map((session) => normalizeRuntimeSession(session))
+  return Array.isArray(sessions) ? sessions.map((session) => normalizeRuntimeSession(session)) : []
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
 }
 
 function runtimeSessionAgentIds(session: RuntimeSession): ReadonlySet<string> {
-  return new Set(session.agents.map((agent) => agent.id))
+  return new Set((Array.isArray(session.agents) ? session.agents : []).map((agent) => agent.id))
 }
 
 function filterRuntimeSessionAgentRecord<T>(

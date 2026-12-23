@@ -46,6 +46,10 @@ export async function handleSliceSlashCommand(
 ): Promise<void> {
   const [subcommand, ...args] = command.args
   if (!subcommand || subcommand === "list" || subcommand === "ls") {
+    if (args.length > 0) {
+      deps.flashFooter("usage: /slice list", "error")
+      return
+    }
     await listSlices(deps)
     return
   }
@@ -54,10 +58,18 @@ export async function handleSliceSlashCommand(
     return
   }
   if (subcommand === "status" || subcommand === "show") {
+    if (args.length > 1 || (args[0] !== undefined && args[0].trim().length === 0)) {
+      deps.flashFooter("usage: /slice status [slice-ref]", "error")
+      return
+    }
     await showSlice(deps, args[0])
     return
   }
   if (subcommand === "doctor") {
+    if (args.length > 1 || (args[0] !== undefined && args[0].trim().length === 0)) {
+      deps.flashFooter("usage: /slice doctor [slice-ref]", "error")
+      return
+    }
     await doctorSlice(deps, args[0])
     return
   }
@@ -70,6 +82,10 @@ export async function handleSliceSlashCommand(
     return
   }
   if (subcommand === "state") {
+    if (args.length > 1 || (args[0] !== undefined && args[0].trim().length === 0)) {
+      deps.flashFooter("usage: /slice state [slice-ref]", "error")
+      return
+    }
     await showSliceState(deps, args)
     return
   }
@@ -78,6 +94,10 @@ export async function handleSliceSlashCommand(
     return
   }
   if (subcommand === "reset-state") {
+    if (args.length > 1 || (args[0] !== undefined && args[0].trim().length === 0)) {
+      deps.flashFooter("usage: /slice reset-state [slice-ref]", "error")
+      return
+    }
     await resetSliceState(deps, args[0])
     return
   }
@@ -90,14 +110,26 @@ export async function handleSliceSlashCommand(
     return
   }
   if (subcommand === "start" || subcommand === "stop") {
+    if (args.length > 1 || (args[0] !== undefined && args[0].trim().length === 0)) {
+      deps.flashFooter(`usage: /slice ${subcommand} [slice-ref]`, "error")
+      return
+    }
     await setSliceRunning(deps, subcommand, args[0])
     return
   }
   if (subcommand === "delete" || subcommand === "rm") {
+    if (args.length !== 1 || !args[0]?.trim()) {
+      deps.flashFooter("usage: /slice delete <slice-ref>", "error")
+      return
+    }
     await deleteSlice(deps, args[0])
     return
   }
   if (subcommand === "screen") {
+    if (args.length > 1 || (args[0] !== undefined && args[0].trim().length === 0)) {
+      deps.flashFooter("usage: /slice screen [slice-ref]", "error")
+      return
+    }
     await openSliceScreen(deps, args[0])
     return
   }
@@ -133,16 +165,24 @@ function formatSlice(slice: SliceRecord): string {
   return `${formatSliceLabel(slice)} id=${slice.id} status=${slice.status} display=${slice.display_mode ?? "headless"} backend=${slice.backend} os=${slice.os} worktree=${worktree} agents=${slice.agent_ids?.length ?? 0} sessions=${slice.session_ids?.length ?? 0} worker=${worker} relay=${relay} providers=${providers} auth_status=${authStatus} auth=${auth}${diagnostics}${next ? ` next=${next}` : ""}${display}`
 }
 
+function formatIsoTimestamp(ms: unknown): string | null {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || Math.abs(ms) > 8_640_000_000_000_000) {
+    return null
+  }
+  return new Date(ms).toISOString()
+}
+
 function formatSliceStateStatus(slice: SliceRecord, state: SliceSavedStateRecord | null): string {
   if (!state) {
     return `slice state ${formatSliceLabel(slice)} (${slice.id}): none`
   }
+  const updated = state.updated_at_ms ? formatIsoTimestamp(state.updated_at_ms) : null
   return [
     `slice state ${formatSliceLabel(slice)} (${slice.id}): ${slice.saved_state_status ?? "saved"}`,
     `state=${state.id}`,
     `image=${state.image_ref}`,
     `home_archive=${state.home_archive_path}`,
-    state.updated_at_ms ? `updated=${new Date(state.updated_at_ms).toISOString()}` : "",
+    updated ? `updated=${updated}` : "",
   ].filter(Boolean).join("\n")
 }
 
@@ -204,7 +244,7 @@ function formatSliceAuditEvents(events: readonly Record<string, unknown>[]): str
   }
   return events.map((event) => {
     const payload = typeof event.payload === "object" && event.payload ? event.payload as Record<string, unknown> : {}
-    const at = typeof event.timestamp_ms === "number" ? new Date(event.timestamp_ms).toISOString() : "unknown-time"
+    const at = formatIsoTimestamp(event.timestamp_ms) ?? "unknown-time"
     const action = typeof payload.action === "string" ? payload.action : String(event.kind ?? "slice.audit")
     const outcome = typeof payload.outcome === "string" ? payload.outcome : typeof payload.result === "string" ? payload.result : ""
     const label = typeof payload.slice_name === "string" && payload.slice_name ? payload.slice_name : payload.slice_id
@@ -265,8 +305,8 @@ function parseSliceLogsArgs(args: string[]): {
     const arg = args[index]
     const value = args[index + 1]
     if ((arg === "--tail" || arg === "-n") && value && !value.startsWith("--")) {
-      const parsed = Number.parseInt(value, 10)
-      if (!Number.isFinite(parsed) || parsed <= 0) {
+      const parsed = /^\d+$/.test(value) ? Number.parseInt(value, 10) : Number.NaN
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
         return { error: "usage: /slice logs [slice-ref] [--tail <lines>]" }
       }
       tailLines = parsed
@@ -293,8 +333,8 @@ function parseSliceAuditArgs(args: string[]): {
     const arg = args[index]
     const value = args[index + 1]
     if (arg === "--limit" && value && !value.startsWith("--")) {
-      const parsed = Number.parseInt(value, 10)
-      if (!Number.isFinite(parsed) || parsed <= 0) {
+      const parsed = /^\d+$/.test(value) ? Number.parseInt(value, 10) : Number.NaN
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
         return { error: "usage: /slice audit [slice-ref] [--limit <count>]" }
       }
       limit = parsed
@@ -1009,7 +1049,7 @@ async function openSliceScreen(
     const response = await deps.sendRoomEnvironmentRequest<RoomEnvironmentSliceResponse>(
       getRoomEnvironmentSliceRequest(sessionId),
     )
-    if (!response || typeof response !== "object" || !("RoomEnvironmentSlice" in response)) {
+    if (!response || typeof response !== "object" || !Object.prototype.hasOwnProperty.call(response, "RoomEnvironmentSlice")) {
       throw new Error("Room Environment slice response is malformed")
     }
     const scoped = scopedSliceViewerTarget({
@@ -1114,14 +1154,18 @@ async function importSliceAuth(
     deps.flashFooter("slice auth import is unavailable in this build", "error")
     return
   }
-  const hasExplicitSlice = args.length >= 4
-  const sliceRef = hasExplicitSlice ? args[1]! : await resolveFocusedSliceRef(deps)
-  const provider = hasExplicitSlice ? args[2] : args[1]
-  const accountProfile = hasExplicitSlice ? args[3] : args[2]
-  if (!provider || !accountProfile) {
+  if (args.length < 3 || args.length > 4) {
     deps.flashFooter("usage: /slice auth import [slice-ref] <provider> <account-profile>", "error")
     return
   }
+  const hasExplicitSlice = args.length === 4
+  const provider = hasExplicitSlice ? args[2] : args[1]
+  const accountProfile = hasExplicitSlice ? args[3] : args[2]
+  if (!provider?.trim() || !accountProfile?.trim() || (hasExplicitSlice && !args[1]?.trim())) {
+    deps.flashFooter("usage: /slice auth import [slice-ref] <provider> <account-profile>", "error")
+    return
+  }
+  const sliceRef = hasExplicitSlice ? args[1]! : await resolveFocusedSliceRef(deps)
   const result = await deps.importSliceProviderAuth(sliceRef, provider, accountProfile)
   deps.flashFooter(
     formatSliceProviderAuthActionResult("import", result.slice, result.provider, result.status),
@@ -1137,14 +1181,18 @@ async function removeSliceAuth(
     deps.flashFooter("slice auth remove is unavailable in this build", "error")
     return
   }
-  const hasExplicitSlice = args.length >= 4
-  const sliceRef = hasExplicitSlice ? args[1]! : await resolveFocusedSliceRef(deps)
-  const provider = hasExplicitSlice ? args[2] : args[1]
-  const accountProfile = hasExplicitSlice ? args[3] : args[2]
-  if (!provider || !accountProfile) {
+  if (args.length < 3 || args.length > 4) {
     deps.flashFooter("usage: /slice auth remove [slice-ref] <provider> <account-profile>", "error")
     return
   }
+  const hasExplicitSlice = args.length === 4
+  const provider = hasExplicitSlice ? args[2] : args[1]
+  const accountProfile = hasExplicitSlice ? args[3] : args[2]
+  if (!provider?.trim() || !accountProfile?.trim() || (hasExplicitSlice && !args[1]?.trim())) {
+    deps.flashFooter("usage: /slice auth remove [slice-ref] <provider> <account-profile>", "error")
+    return
+  }
+  const sliceRef = hasExplicitSlice ? args[1]! : await resolveFocusedSliceRef(deps)
   const result = await deps.removeSliceProviderAuth(sliceRef, provider, accountProfile)
   deps.flashFooter(
     formatSliceProviderAuthActionResult("remove", result.slice, result.provider, result.status),
@@ -1160,14 +1208,18 @@ async function startSliceAuthLogin(
     deps.flashFooter("slice auth login is unavailable in this build", "error")
     return
   }
-  const hasExplicitSlice = args.length >= 4
-  const sliceRef = hasExplicitSlice ? args[1]! : await resolveFocusedSliceRef(deps)
-  const provider = hasExplicitSlice ? args[2] : args[1]
-  const accountProfile = hasExplicitSlice ? args[3] : args[2]
-  if (!provider || !accountProfile) {
+  if (args.length < 3 || args.length > 4) {
     deps.flashFooter("usage: /slice auth login [slice-ref] <provider> <account-profile>", "error")
     return
   }
+  const hasExplicitSlice = args.length === 4
+  const provider = hasExplicitSlice ? args[2] : args[1]
+  const accountProfile = hasExplicitSlice ? args[3] : args[2]
+  if (!provider?.trim() || !accountProfile?.trim() || (hasExplicitSlice && !args[1]?.trim())) {
+    deps.flashFooter("usage: /slice auth login [slice-ref] <provider> <account-profile>", "error")
+    return
+  }
+  const sliceRef = hasExplicitSlice ? args[1]! : await resolveFocusedSliceRef(deps)
   const result = await deps.startSliceProviderLogin(sliceRef, provider, accountProfile)
   deps.appendNotice(formatSliceProviderLogin(result.login))
   deps.flashFooter(`slice auth login ${result.login.provider}: ${result.login.status}`, "info")

@@ -19,7 +19,8 @@ export function finalOutputText(value: unknown): string {
   if (typeof value === "string") return value
   if (value == null) return ""
   try {
-    return JSON.stringify(value)
+    const serialized = JSON.stringify(value)
+    return typeof serialized === "string" ? serialized : String(value)
   } catch {
     return String(value)
   }

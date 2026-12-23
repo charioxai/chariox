@@ -23,7 +23,15 @@ export type CommandNode = {
 export function findDeepestScope(input: string, nodes: readonly CommandNode[]): { node: CommandNode } | null {
   let match: CommandNode | null = null
   for (const node of nodes) {
-    if (node.children?.length && (input === node.value.trim() || input === node.value || input.startsWith(node.value))) {
+    const trimmedValue = node.value.trim()
+    const matchesScope = trimmedValue.length > 0 && (
+      input === trimmedValue
+      || input === node.value
+      || (node.value.endsWith(" ")
+        ? input.startsWith(node.value)
+        : input.startsWith(trimmedValue) && /\s/.test(input.charAt(trimmedValue.length)))
+    )
+    if (node.children?.length && matchesScope) {
       if (!match || node.value.length > match.value.length) {
         match = node
       }
@@ -66,8 +74,10 @@ export function mapRootGroup(node: CommandNode): CommandCenterItem {
 
 function commandNodeSearchAliases(node: CommandNode): { searchAliases: string[] } | Record<string, never> {
   const aliases = [
-    ...(node.searchAliases ?? []),
-    ...(node.children?.length ? collectDescendantSearchAliases(node) : []),
+    ...new Set([
+      ...(node.searchAliases ?? []),
+      ...(node.children?.length ? collectDescendantSearchAliases(node) : []),
+    ]),
   ]
   return aliases.length > 0 ? { searchAliases: aliases } : {}
 }

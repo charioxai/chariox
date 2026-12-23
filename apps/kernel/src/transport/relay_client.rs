@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -43,7 +45,8 @@ mod connector;
 pub(crate) use connector::relay_refusal;
 mod daemon_requests;
 #[cfg(test)]
-pub(crate) use daemon_requests::MAX_REPLY_BYTES;
+pub(crate) use daemon_requests::{forwarded_answer, MAX_REPLY_BYTES};
+mod direct_signal;
 mod display_admission;
 mod display_delivery;
 mod display_ingress;
@@ -80,8 +83,13 @@ pub(crate) use connected_relays::{
     ConnectedRelays, SlicePrivateRelayConnector, SlicePrivateRelayConnectors,
 };
 use connection_config::{relay_config_continuity, RelayConfigContinuity};
-use connection_state::{publish_offline_and_set_disconnected, set_connected};
+use connection_state::{
+    publish_offline_and_set_disconnected, publish_transient_offline_and_set_disconnected,
+    set_connected,
+};
 use daemon_requests::{handle_prepared_daemon_request, prepare_daemon_request};
+pub(crate) use direct_signal::discover_paired_worker;
+use direct_signal::paired_worker;
 use display_tunnel::handle_display_tunnel_open;
 use envelope_io::{
     encrypt_json_response, encrypt_peer_payload, send_outgoing_envelope,
@@ -193,7 +201,7 @@ const RELAY_BARE_HEARTBEAT_TICKS: u64 = 6;
 const RELAY_REMOTE_MACHINE_DISCOVERY_INTERVAL_TICKS: u64 = 150;
 const RELAY_ROOM_LIST_INTERVAL_TICKS: u64 = 100;
 const RELAY_OUTGOING_QUEUE_LIMIT: usize = 1024;
-const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CLOUD_RELAY_TOKEN_REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const CLOUD_RELAY_PRESENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const RELAY_HEARTBEAT_APP_WORK_SLOW_THRESHOLD: Duration = Duration::from_millis(500);

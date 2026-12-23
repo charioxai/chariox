@@ -237,3 +237,39 @@ for (const phase of ["DOM.resolveNode", "DOM.setFileInputFiles"]) {
     else assert.equal(await readFile(staged, "utf8"), "approved");
   });
 }
+
+test("upload staging rejects relative/root paths, missing/invalid ws ports, and aborts during getProcessInfo before reserving", async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "chariox-upload-guards-")));
+  t.after(async () => { await rm(root, { recursive: true, force: true }); });
+  const file = path.join(root, "report.txt");
+  await writeFile(file, "approved");
+  const meta = await approvedMetadata(file);
+  const stager = new BrowserUploadStaging({ root: path.join(root, "staging") });
+  let reserved = 0;
+  stager.transaction = async () => { reserved++; return path.join(root, "staging"); };
+
+  for (const badFile of ["relative.txt", "/", "", null]) {
+    await assert.rejects(
+      stager.prepare({ files: [badFile], metadata: [meta], browserIdentity: "pipe:11111111-1111-4111-8111-111111111111" }),
+      { code: "browser_upload_staging_unavailable" },
+    );
+  }
+  for (const badIdentity of ["ws://127.0.0.1/devtools/browser/abc", "ws://bad:host:port/devtools/browser/abc"]) {
+    await assert.rejects(
+      stager.prepare({ files: [file], metadata: [meta], browserIdentity: badIdentity }),
+      { code: "browser_upload_staging_unavailable" },
+    );
+  }
+  const abort = new AbortController();
+  const connection = {
+    async send() {
+      abort.abort();
+      return { processInfo: [{ type: "browser", id: process.pid }] };
+    },
+  };
+  await assert.rejects(
+    stager.prepare({ files: [file], metadata: [meta], browserIdentity: "pipe:11111111-1111-4111-8111-111111111111", connection, signal: abort.signal }),
+    { code: "browser_action_cancelled" },
+  );
+  assert.equal(reserved, 0, "rejected or cancelled prepares must not start a quota transaction");
+});

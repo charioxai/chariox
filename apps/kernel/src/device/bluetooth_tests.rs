@@ -2,10 +2,13 @@
 //! interfaces and property names, listed through an object manager at `/` like BlueZ's.
 use super::test_bus::PrivateBus;
 use super::*;
+use crate::device::{PairingAnswer, PairingAsk, PairingAsker, PairingQuestion};
 use crate::local::{
     BluetoothCommand, BluetoothDevice, BluetoothDeviceKind as Kind, BluetoothState,
 };
 use crate::test_support::TestTempDir;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use zbus::message::Header;
 use zbus::zvariant::OwnedObjectPath;
@@ -18,6 +21,8 @@ struct Calls {
     scanners: Vec<String>,
     /// StartDiscovery never answers.
     scans_hang: bool,
+    /// The agent each bus client registered.
+    agents: HashMap<String, OwnedObjectPath>,
 }
 
 #[derive(Clone, Default)]
@@ -48,6 +53,7 @@ enum BluezError {
     ConnectionAttemptFailed(String),
     Failed(String),
     Busy(String),
+    AuthenticationRejected(String),
 }
 
 /// How the devices answer a pairing or a connection.
@@ -60,6 +66,51 @@ enum Link {
     Unconfirmed,
     /// The device is off or out of range.
     Unreachable,
+    /// Both screens show a code the person compares (numeric comparison). BlueZ gives up on an
+    /// unanswered question and cancels it.
+    Compare,
+    /// The device shows a code the person types on the phone.
+    EnterCode,
+    /// The phone shows a code the person types on the device, which types it after a moment.
+    TypeOnDevice,
+    /// The same with a PIN code shown as text (DisplayPinCode).
+    TypePinOnDevice,
+}
+
+/// The code BlueZ hands the agent; shown with its leading zeros.
+const PASSKEY: u32 = 4321;
+const AGENT1: &str = "org.bluez.Agent1";
+
+/// BlueZ's agent manager at `/org/bluez`, keeping each client's agent as BlueZ does.
+struct AgentManager {
+    calls: Recorder,
+}
+
+#[zbus::interface(name = "org.bluez.AgentManager1")]
+impl AgentManager {
+    fn register_agent(
+        &self,
+        agent: OwnedObjectPath,
+        capability: String,
+        #[zbus(header)] header: Header<'_>,
+    ) {
+        self.calls
+            .log(format!("RegisterAgent {} {capability}", agent.as_str()));
+        let sender = header.sender().unwrap().to_string();
+        self.calls.0.lock().unwrap().agents.insert(sender, agent);
+    }
+
+    fn unregister_agent(&self, agent: OwnedObjectPath, #[zbus(header)] header: Header<'_>) {
+        self.calls
+            .log(format!("UnregisterAgent {}", agent.as_str()));
+        let sender = header.sender().unwrap().to_string();
+        self.calls.0.lock().unwrap().agents.remove(&sender);
+    }
+
+    fn request_default_agent(&self, agent: OwnedObjectPath) {
+        self.calls
+            .log(format!("RequestDefaultAgent {}", agent.as_str()));
+    }
 }
 
 struct Adapter {
@@ -199,22 +250,77 @@ struct Device {
     /// The name the device told, if it ever did.
     name: Option<&'static str>,
     icon: &'static str,
-    paired: bool,
+    paired: AtomicBool,
     connected: bool,
     trusted: bool,
     link: Link,
     calls: Recorder,
+    bus: zbus::Connection,
+    /// CancelPairing reached the device while it paired.
+    cancelled: AtomicBool,
+}
+
+impl Device {
+    /// Asks the agent of the client that asked for the pairing, as BlueZ does; `None` when that
+    /// client has none.
+    async fn ask_agent<B>(
+        &self,
+        sender: &str,
+        method: &str,
+        body: &B,
+    ) -> Option<zbus::Result<zbus::message::Message>>
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        let agent = self.calls.0.lock().unwrap().agents.get(sender).cloned()?;
+        self.calls.log(format!("{method} {}", agent.as_str()));
+        let asked = self
+            .bus
+            .call_method(Some(sender), agent.as_str(), Some(AGENT1), method, body);
+        Some(
+            match tokio::time::timeout(std::time::Duration::from_millis(500), asked).await {
+                Ok(answer) => answer,
+                Err(_) => {
+                    // BlueZ gives up and tells the agent.
+                    self.calls.log(format!("Cancel {}", agent.as_str()));
+                    let _ = self
+                        .bus
+                        .call_method(Some(sender), agent.as_str(), Some(AGENT1), "Cancel", &())
+                        .await;
+                    Err(zbus::Error::InputOutput(Arc::new(
+                        std::io::ErrorKind::TimedOut.into(),
+                    )))
+                }
+            },
+        )
+    }
+
+    fn bonded(&self) -> Result<(), BluezError> {
+        self.paired.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// How BlueZ ends a pairing whose agent said no or did not answer.
+fn agent_refused(answer: &zbus::Error) -> BluezError {
+    match answer {
+        zbus::Error::MethodError(name, _, _) if name.as_str() == "org.bluez.Error.Rejected" => {
+            BluezError::AuthenticationRejected("Authentication Rejected".into())
+        }
+        _ => BluezError::AuthenticationCanceled("Authentication Canceled".into()),
+    }
 }
 
 #[zbus::interface(name = "org.bluez.Device1")]
 impl Device {
-    fn pair(&mut self) -> Result<(), BluezError> {
+    async fn pair(&self, #[zbus(header)] header: Header<'_>) -> Result<(), BluezError> {
         self.calls.log(format!("Pair {}", self.path));
+        let sender = header.sender().unwrap().to_string();
+        let device = path(&self.path);
+        // Without an agent BlueZ cannot show or take a code: the pairing fails.
+        let no_agent = || BluezError::AuthenticationCanceled("Authentication Canceled".into());
         match self.link {
-            Link::Works => {
-                self.paired = true;
-                Ok(())
-            }
+            Link::Works => self.bonded(),
             Link::RefusesPairing => Err(BluezError::AuthenticationFailed(
                 "Authentication Failed".into(),
             )),
@@ -222,7 +328,56 @@ impl Device {
                 "Authentication Canceled".into(),
             )),
             Link::Unreachable => Err(BluezError::ConnectionAttemptFailed("Page Timeout".into())),
+            Link::Compare => {
+                match self
+                    .ask_agent(&sender, "RequestConfirmation", &(device, PASSKEY))
+                    .await
+                {
+                    None => Err(no_agent()),
+                    Some(Ok(_)) => self.bonded(),
+                    Some(Err(answer)) => Err(agent_refused(&answer)),
+                }
+            }
+            Link::EnterCode => match self.ask_agent(&sender, "RequestPasskey", &(device,)).await {
+                None => Err(no_agent()),
+                Some(Ok(reply)) if reply.body().deserialize::<u32>().ok() == Some(PASSKEY) => {
+                    self.bonded()
+                }
+                Some(Ok(_)) => Err(BluezError::AuthenticationFailed(
+                    "Authentication Failed".into(),
+                )),
+                Some(Err(answer)) => Err(agent_refused(&answer)),
+            },
+            Link::TypeOnDevice | Link::TypePinOnDevice => {
+                let shown = if self.link == Link::TypeOnDevice {
+                    self.ask_agent(&sender, "DisplayPasskey", &(device, PASSKEY, 0u16))
+                        .await
+                } else {
+                    self.ask_agent(&sender, "DisplayPinCode", &(device, "004321"))
+                        .await
+                };
+                match shown {
+                    None => return Err(no_agent()),
+                    Some(Err(answer)) => return Err(agent_refused(&answer)),
+                    Some(Ok(_)) => {}
+                }
+                // The person types on the device; CancelPairing stops it first.
+                for _ in 0..30 {
+                    if self.cancelled.load(Ordering::SeqCst) {
+                        return Err(BluezError::AuthenticationCanceled(
+                            "Authentication Canceled".into(),
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                self.bonded()
+            }
         }
+    }
+
+    fn cancel_pairing(&self) {
+        self.calls.log(format!("CancelPairing {}", self.path));
+        self.cancelled.store(true, Ordering::SeqCst);
     }
 
     fn connect(&mut self) -> Result<(), BluezError> {
@@ -267,7 +422,7 @@ impl Device {
     }
     #[zbus(property)]
     fn paired(&self) -> bool {
-        self.paired
+        self.paired.load(Ordering::SeqCst)
     }
     #[zbus(property)]
     fn connected(&self) -> bool {
@@ -339,11 +494,11 @@ impl Default for Setup {
 /// A phone whose adapter knows connected earbuds that report their battery, a paired speaker and
 /// laptop, nearby unpaired devices and a beacon that never told its name; a second adapter knows
 /// one more speaker.
-struct Phone {
+pub(crate) struct Phone {
     temp: TestTempDir,
     _bus: PrivateBus,
     service: zbus::Connection,
-    services: Arc<DeviceServices>,
+    pub(crate) services: Arc<DeviceServices>,
     calls: Recorder,
 }
 
@@ -424,11 +579,13 @@ async fn phone(setup: Setup) -> Phone {
                     address,
                     name,
                     icon,
-                    paired,
+                    paired: AtomicBool::new(paired),
                     connected,
                     trusted: paired,
                     link: setup.link,
                     calls: calls.clone(),
+                    bus: service.clone(),
+                    cancelled: AtomicBool::new(false),
                 },
             )
             .await
@@ -489,6 +646,15 @@ async fn phone(setup: Setup) -> Phone {
         };
         server.at(HCI0, properties).await.unwrap();
     }
+    server
+        .at(
+            "/org/bluez",
+            AgentManager {
+                calls: calls.clone(),
+            },
+        )
+        .await
+        .unwrap();
     // Last, so the manager announces the whole tree at once, as zbus recommends.
     server.at("/", zbus::fdo::ObjectManager).await.unwrap();
     let mut environment = bus.environment(temp.path());
@@ -504,7 +670,35 @@ async fn phone(setup: Setup) -> Phone {
     }
 }
 
+/// A phone whose keyboard pairs by comparing a code, for the runtime's pairing card.
+pub(crate) async fn comparing_phone() -> Phone {
+    phone(Setup {
+        link: Link::Compare,
+        ..Setup::default()
+    })
+    .await
+}
+
+/// A phone whose keyboard shows a code the person types into the card.
+pub(crate) async fn entering_phone() -> Phone {
+    phone(Setup {
+        link: Link::EnterCode,
+        ..Setup::default()
+    })
+    .await
+}
+
+/// A phone whose keyboard pairs without asking anything.
+pub(crate) async fn just_works_phone() -> Phone {
+    phone(Setup::default()).await
+}
+
 impl Phone {
+    /// What reached BlueZ, in order.
+    pub(crate) fn bluez_log(&self) -> Vec<String> {
+        self.log()
+    }
+
     async fn bluetooth(&self, command: BluetoothCommand) -> Result<BluetoothState, DaemonError> {
         bluetooth(&self.services, command).await
     }
@@ -908,7 +1102,7 @@ async fn a_hardware_radio_block_sends_the_person_to_that_switch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pairing_trusts_the_device_after_bluez_pairs_it() {
+async fn pairing_trusts_the_device_after_bluez_pairs_it_through_the_kernels_own_agent() {
     let phone = phone(Setup::default()).await;
     let keyboard = device_path(HCI0, KEYBOARD);
 
@@ -919,10 +1113,13 @@ async fn pairing_trusts_the_device_after_bluez_pairs_it() {
         .await
         .unwrap();
 
+    // Never the default agent: the phone shell's own agent keeps every other pairing.
     assert_eq!(
         phone.log(),
         vec![
+            registered(),
             format!("Pair {keyboard}"),
+            unregistered(),
             format!("Trusted true {keyboard}")
         ]
     );
@@ -1041,7 +1238,11 @@ async fn a_pairing_the_device_refuses_says_to_check_the_code_and_trusts_nothing(
     );
     assert_eq!(
         phone.log(),
-        vec![format!("Pair {}", device_path(HCI0, KEYBOARD))]
+        vec![
+            registered(),
+            format!("Pair {}", device_path(HCI0, KEYBOARD)),
+            unregistered()
+        ]
     );
 }
 
@@ -1104,4 +1305,351 @@ async fn a_device_that_is_off_or_far_says_to_turn_it_on_and_bring_it_closer() {
 
     assert_eq!(pairing, unreachable("Keyboard K380"));
     assert_eq!(connecting, unreachable("Kitchen Speaker"));
+}
+
+const KERNEL_AGENT: &str = "/ai/chariox/bluetooth/agent";
+
+fn registered() -> String {
+    format!("RegisterAgent {KERNEL_AGENT} KeyboardDisplay")
+}
+
+fn unregistered() -> String {
+    format!("UnregisterAgent {KERNEL_AGENT}")
+}
+
+/// The person's side of a pairing: what each question asked and whether it was withdrawn
+/// unanswered.
+#[derive(Clone, Default)]
+struct Person {
+    asked: Arc<Mutex<Vec<PairingQuestion>>>,
+    withdrawn: Arc<AtomicBool>,
+}
+
+/// Withdrawn when the question is dropped before it is answered.
+struct Open {
+    withdrawn: Arc<AtomicBool>,
+    answered: bool,
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.withdrawn.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Person {
+    /// Answers every question with `answer`; `None` never answers.
+    fn answering(&self, answer: Option<PairingAnswer>) -> PairingAsker {
+        let person = self.clone();
+        Arc::new(move |question| {
+            person.asked.lock().unwrap().push(question);
+            let answer = answer.clone();
+            let open = Open {
+                withdrawn: person.withdrawn.clone(),
+                answered: false,
+            };
+            Box::pin(async move {
+                // The whole guard lives as long as the question.
+                let mut open = open;
+                let Some(answer) = answer else {
+                    return std::future::pending().await;
+                };
+                open.answered = true;
+                answer
+            })
+        })
+    }
+
+    fn asked(&self) -> Vec<PairingQuestion> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    fn withdrawn(&self) -> bool {
+        self.withdrawn.load(Ordering::SeqCst)
+    }
+}
+
+impl Phone {
+    async fn pair_asking(
+        &self,
+        address: &str,
+        pairing: Option<PairingAsker>,
+    ) -> Result<BluetoothState, DaemonError> {
+        let command = DeviceCommand::Bluetooth(BluetoothCommand::Pair {
+            address: address.into(),
+        });
+        match self
+            .services
+            .handle_asking(command, |_, _| async { Ok(None) }, pairing)
+            .await?
+        {
+            DeviceResult::Bluetooth { bluetooth } => Ok(bluetooth),
+            other => panic!("expected the Bluetooth state, got {other:?}"),
+        }
+    }
+}
+
+fn paired(state: &BluetoothState, address: &str) -> bool {
+    state
+        .devices
+        .iter()
+        .find(|device| device.address == address)
+        .unwrap()
+        .paired
+}
+
+fn question(ask: PairingAsk) -> PairingQuestion {
+    PairingQuestion {
+        device: "Keyboard K380".into(),
+        ask,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_to_compare_is_asked_with_the_code_and_the_device_is_trusted_only_after_pair() {
+    let phone = phone(Setup {
+        link: Link::Compare,
+        ..Setup::default()
+    })
+    .await;
+    let person = Person::default();
+    let keyboard = device_path(HCI0, KEYBOARD);
+
+    let state = phone
+        .pair_asking(
+            KEYBOARD,
+            Some(person.answering(Some(PairingAnswer::Pair(None)))),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        person.asked(),
+        vec![question(PairingAsk::Compare("004321".into()))]
+    );
+    assert_eq!(
+        phone.log(),
+        vec![
+            registered(),
+            format!("Pair {keyboard}"),
+            format!("RequestConfirmation {KERNEL_AGENT}"),
+            unregistered(),
+            format!("Trusted true {keyboard}")
+        ]
+    );
+    assert!(paired(&state, KEYBOARD));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_the_person_declines_neither_pairs_nor_trusts_and_is_no_error() {
+    let phone = phone(Setup {
+        link: Link::Compare,
+        ..Setup::default()
+    })
+    .await;
+    let person = Person::default();
+    let keyboard = device_path(HCI0, KEYBOARD);
+
+    let state = phone
+        .pair_asking(
+            KEYBOARD,
+            Some(person.answering(Some(PairingAnswer::DoNotPair))),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        person.asked(),
+        vec![question(PairingAsk::Compare("004321".into()))]
+    );
+    assert_eq!(
+        phone.log(),
+        vec![
+            registered(),
+            format!("Pair {keyboard}"),
+            format!("RequestConfirmation {KERNEL_AGENT}"),
+            unregistered()
+        ]
+    );
+    assert!(!paired(&state, KEYBOARD));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_nobody_answers_in_time_says_to_confirm_it_and_trusts_nothing() {
+    let phone = phone(Setup {
+        link: Link::Compare,
+        ..Setup::default()
+    })
+    .await;
+    let person = Person::default();
+
+    let refusal = code(
+        phone
+            .pair_asking(
+                KEYBOARD,
+                Some(person.answering(Some(PairingAnswer::Unanswered))),
+            )
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(refusal.0, "bluetooth_pairing_timeout");
+    assert!(!phone.log().iter().any(|entry| entry.starts_with("Trusted")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_bluez_cancels_is_withdrawn_and_nothing_is_trusted() {
+    let phone = phone(Setup {
+        link: Link::Compare,
+        ..Setup::default()
+    })
+    .await;
+    let person = Person::default();
+
+    let refusal = code(
+        phone
+            .pair_asking(KEYBOARD, Some(person.answering(None)))
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(refusal.0, "bluetooth_pairing_timeout");
+    assert_eq!(
+        person.asked(),
+        vec![question(PairingAsk::Compare("004321".into()))]
+    );
+    assert!(
+        person.withdrawn(),
+        "the cancelled question leaves every client"
+    );
+    assert!(phone.log().contains(&format!("Cancel {KERNEL_AGENT}")));
+    assert!(!phone.log().iter().any(|entry| entry.starts_with("Trusted")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_the_device_shows_is_typed_on_the_card_and_reaches_bluez() {
+    let phone = phone(Setup {
+        link: Link::EnterCode,
+        ..Setup::default()
+    })
+    .await;
+    let person = Person::default();
+
+    let state = phone
+        .pair_asking(
+            KEYBOARD,
+            Some(person.answering(Some(PairingAnswer::Pair(Some(" 004321 ".into()))))),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(person.asked(), vec![question(PairingAsk::EnterCode)]);
+    assert!(paired(&state, KEYBOARD));
+    assert!(phone
+        .log()
+        .contains(&format!("Trusted true {}", device_path(HCI0, KEYBOARD))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_to_type_on_the_device_is_shown_until_the_pairing_ends() {
+    let phone = phone(Setup {
+        link: Link::TypeOnDevice,
+        ..Setup::default()
+    })
+    .await;
+    let person = Person::default();
+
+    let state = phone
+        .pair_asking(KEYBOARD, Some(person.answering(None)))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        person.asked(),
+        vec![question(PairingAsk::TypeOnDevice("004321".into()))]
+    );
+    assert!(
+        person.withdrawn(),
+        "the code leaves every client once the device paired"
+    );
+    assert!(paired(&state, KEYBOARD));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_code_typed_on_the_device_cancels_the_pairing_and_trusts_nothing() {
+    let phone = phone(Setup {
+        link: Link::TypeOnDevice,
+        ..Setup::default()
+    })
+    .await;
+    let person = Person::default();
+    let keyboard = device_path(HCI0, KEYBOARD);
+
+    let state = phone
+        .pair_asking(
+            KEYBOARD,
+            Some(person.answering(Some(PairingAnswer::DoNotPair))),
+        )
+        .await
+        .unwrap();
+
+    assert!(phone.log().contains(&format!("CancelPairing {keyboard}")));
+    assert!(!phone.log().iter().any(|entry| entry.starts_with("Trusted")));
+    assert!(!paired(&state, KEYBOARD));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_anyone_to_answer_a_pairing_that_asks_does_not_happen() {
+    let phone = phone(Setup {
+        link: Link::Compare,
+        ..Setup::default()
+    })
+    .await;
+
+    let refusal = code(phone.pair_asking(KEYBOARD, None).await.unwrap_err());
+
+    assert_eq!(refusal.0, "bluetooth_pairing_failed");
+    assert!(!phone.log().iter().any(|entry| entry.starts_with("Trusted")));
+}
+
+/// The card showing the code runs out of time while the device still waits for it: the
+/// pairing ends with the card, as "not confirmed in time", and nothing is trusted.
+async fn an_unanswered_code_to_type_on_the_device_ends_the_pairing(link: Link) {
+    let phone = phone(Setup {
+        link,
+        ..Setup::default()
+    })
+    .await;
+    let person = Person::default();
+    let keyboard = device_path(HCI0, KEYBOARD);
+
+    let refusal = code(
+        phone
+            .pair_asking(
+                KEYBOARD,
+                Some(person.answering(Some(PairingAnswer::Unanswered))),
+            )
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(
+        person.asked(),
+        vec![question(PairingAsk::TypeOnDevice("004321".into()))]
+    );
+    assert_eq!(refusal.0, "bluetooth_pairing_timeout");
+    assert!(phone.log().contains(&format!("CancelPairing {keyboard}")));
+    assert!(!phone.log().iter().any(|entry| entry.starts_with("Trusted")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_passkey_to_type_on_the_device_ends_the_pairing() {
+    an_unanswered_code_to_type_on_the_device_ends_the_pairing(Link::TypeOnDevice).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_pin_code_to_type_on_the_device_ends_the_pairing() {
+    an_unanswered_code_to_type_on_the_device_ends_the_pairing(Link::TypePinOnDevice).await;
 }

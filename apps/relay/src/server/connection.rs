@@ -36,14 +36,57 @@ static REFUSAL_LOG_LIMITER: OnceLock<std::sync::Mutex<token_refusal::RefusalLogL
     OnceLock::new();
 
 const DEFAULT_RELAY_OUTGOING_QUEUE_CAPACITY: usize = 1024;
-const RELAY_WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const RELAY_FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(20);
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const RELAY_CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(5);
-const RELAY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const RELAY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const REALM_CHANGED: &str = "this relay connection belongs to another realm";
-const RELAY_PONG_TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_PONG_TIMEOUT: Duration = Duration::from_secs(35);
 const RELAY_WEBSOCKET_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Tracks unanswered WebSocket pings so a single lost or delayed ping on a lossy
+/// mobile link is retried before the connection is closed.
+#[derive(Debug, Clone, Copy)]
+struct HeartbeatTracker {
+    last_ping_at: Instant,
+    unanswered_ping_since: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeartbeatTick {
+    Continue,
+    SendPing,
+    TimedOut(Duration),
+}
+
+impl HeartbeatTracker {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_ping_at: now - RELAY_HEARTBEAT_INTERVAL,
+            unanswered_ping_since: None,
+        }
+    }
+
+    fn record_peer_activity(&mut self) {
+        self.unanswered_ping_since = None;
+    }
+
+    fn on_tick(&mut self, now: Instant) -> HeartbeatTick {
+        if let Some(since) = self.unanswered_ping_since {
+            let elapsed = now.saturating_duration_since(since);
+            if elapsed >= RELAY_PONG_TIMEOUT {
+                return HeartbeatTick::TimedOut(elapsed);
+            }
+        }
+        if now.saturating_duration_since(self.last_ping_at) >= RELAY_HEARTBEAT_INTERVAL {
+            self.last_ping_at = now;
+            self.unanswered_ping_since.get_or_insert(now);
+            return HeartbeatTick::SendPing;
+        }
+        HeartbeatTick::Continue
+    }
+}
 
 async fn wait_for_revocation_update(updates: &mut Option<tokio::sync::watch::Receiver<u64>>) {
     match updates {
@@ -379,7 +422,7 @@ pub(crate) async fn handle_connection_with_turn(
     let mut peer_close_code: Option<u16> = None;
     let mut kernel_reload = false;
     let mut last_read_at = Instant::now();
-    let mut last_ping_at = Instant::now() - RELAY_HEARTBEAT_INTERVAL;
+    let mut heartbeat = HeartbeatTracker::new(last_read_at);
     let mut connection_check = tokio::time::interval(RELAY_CONNECTION_CHECK_INTERVAL);
     connection_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     connection_check.tick().await;
@@ -440,26 +483,28 @@ pub(crate) async fn handle_connection_with_turn(
                         end_reason = "idle_timeout";
                         break;
                     }
-                    if last_ping_at > last_read_at && last_ping_at.elapsed() >= RELAY_PONG_TIMEOUT {
-                        relay_log(
-                            "warn",
-                            "relay_connection_timeout",
-                            json!({
-                                "peer_addr": peer_addr.to_string(),
-                                "reason": "heartbeat",
-                                "elapsed_ms": last_ping_at.elapsed().as_millis(),
-                            }),
-                        );
-                        send_close(&outgoing_tx, "relay heartbeat timeout".to_string());
-                        end_reason = "heartbeat_timeout";
-                        break;
-                    }
-                    if last_ping_at.elapsed() >= RELAY_HEARTBEAT_INTERVAL {
-                        if control_tx.try_send(Message::Ping(Vec::new().into())).is_err() {
-                            end_reason = "control_queue_full";
+                    match heartbeat.on_tick(Instant::now()) {
+                        HeartbeatTick::TimedOut(elapsed) => {
+                            relay_log(
+                                "warn",
+                                "relay_connection_timeout",
+                                json!({
+                                    "peer_addr": peer_addr.to_string(),
+                                    "reason": "heartbeat",
+                                    "elapsed_ms": elapsed.as_millis(),
+                                }),
+                            );
+                            send_close(&outgoing_tx, "relay heartbeat timeout".to_string());
+                            end_reason = "heartbeat_timeout";
                             break;
                         }
-                        last_ping_at = Instant::now();
+                        HeartbeatTick::SendPing => {
+                            if control_tx.try_send(Message::Ping(Vec::new().into())).is_err() {
+                                end_reason = "control_queue_full";
+                                break;
+                            }
+                        }
+                        HeartbeatTick::Continue => {}
                     }
                     continue;
                 }
@@ -485,6 +530,7 @@ pub(crate) async fn handle_connection_with_turn(
             let message = message.map_err(|error| std::io::Error::other(error.to_string()))?;
             crate::transport_timing::record("relay_read", crate::transport_timing::message_signature(&message));
             last_read_at = Instant::now();
+            heartbeat.record_peer_activity();
             // MP-08 / MP-09 / MP-10 / MP-11: a kernel's large messages arrive in chunks; each
             // receipt goes out on the control lane, ahead of anything queued for the kernel.
             let message = if upload_chunks {

@@ -2004,7 +2004,13 @@ mod tests {
         let mut app =
             crate::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
         let (room, agent) = crate::app::KernelSessionService::new(&mut app)
-            .create_session(worktree.session_request())
+            // A delivered wake starts the agent's provider, and the test's runtime
+            // waits for that start when it ends: the stand-in starts at once.
+            .create_session(
+                worktree
+                    .session_request()
+                    .with_agent_defaults(crate::session::SessionAgentDefaults::new("dev-stub")),
+            )
             .unwrap();
         let now = crate::session::unix_epoch_ms();
         let store = app.durable_state_store();
@@ -2452,9 +2458,12 @@ mod security_tests {
                 last = error.to_string();
             }
         }
-        assert!(owned.child.id() > 1);
-        let _ = owned.child.kill();
-        let _ = owned.child.wait();
+        // Its whole run: with only the leader killed this early, the inner half
+        // of a sandbox that is still starting stays behind for good.
+        assert!(crate::runtime::process_health::terminate_process_tree(
+            owned.child.id()
+        ));
+        owned.child.wait().unwrap();
         assert!(
             last.contains("process_lost"),
             "supervision must leave endless retry after a bound: {last}"

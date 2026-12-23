@@ -92,7 +92,8 @@ export function renderFreeformMessage(
 
 /** What fired a prompt that no person typed; the kernel records it as the prompt's origin. */
 export function triggerPromptOriginLabel(origin: string | null | undefined): string | null {
-  switch (origin?.trim().toLowerCase()) {
+  if (typeof origin !== "string") return null
+  switch (origin.trim().toLowerCase()) {
     case "schedule": return "schedule trigger"
     case "http": return "HTTP trigger"
     case "notification": return "notification"
@@ -102,6 +103,7 @@ export function triggerPromptOriginLabel(origin: string | null | undefined): str
 }
 
 export function agentMessageDisplay(text: string): AgentMessageDisplay | null {
+  if (typeof text !== "string") return null
   const canonical = text.match(/^agent\s+([^\r\n:]+?)\s+message:\s*(?:\r?\n\r?\n)?([\s\S]*)$/i)
   if (canonical) {
     return {
@@ -146,13 +148,29 @@ function renderFreeformCompaction(text: string, renderKey: string, options: Free
   const statusClass = "freeform-message freeform-agent-output freeform-status-output"
   switch (compaction.state) {
     case "running": {
-      const elapsedSeconds = Math.max(0, Math.floor((Date.now() - compaction.started_at_ms) / 1000))
+      const elapsedSeconds = typeof compaction.started_at_ms === "number" && Number.isFinite(compaction.started_at_ms)
+        ? Math.max(0, Math.floor((Date.now() - compaction.started_at_ms) / 1000))
+        : 0
       return `<section class="${statusClass}" data-render-key="${key}">Compacting context… <time datetime="PT${elapsedSeconds}S">${elapsedSeconds}s</time></section>`
     }
     case "done":
-      return `<details class="${statusClass}" data-render-key="${key}"><summary>Context compacted</summary><p>${escapeHtml(compaction.summary.trim() || "Summary unavailable")}</p></details>`
+      return `<details class="${statusClass}" data-render-key="${key}"><summary>Context compacted</summary><p>${escapeHtml((typeof compaction.summary === "string" ? compaction.summary : "").trim() || "Summary unavailable")}</p></details>`
     case "failed":
-      return `<section class="freeform-message freeform-agent-output freeform-error-output" data-render-key="${key}"><strong>Context compaction failed</strong><p>${escapeHtml(compaction.reason || "Claude gave no reason.")}</p></section>`
+      return `<section class="freeform-message freeform-agent-output freeform-error-output" data-render-key="${key}"><strong>Context compaction failed</strong><p>${escapeHtml((typeof compaction.reason === "string" ? compaction.reason : "") || "Claude gave no reason.")}</p></section>`
+  }
+}
+
+function isSafeAttachmentPreviewUrl(url: unknown): url is string {
+  if (typeof url !== "string") return false
+  const trimmed = url.trim()
+  if (!trimmed) return false
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true
+  if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,/i.test(trimmed)) return true
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === "https:" || parsed.protocol === "http:" || parsed.protocol === "blob:"
+  } catch {
+    return false
   }
 }
 
@@ -161,9 +179,10 @@ export function renderPromptAttachmentStrip(
   context: "pending" | "sent",
   options: FreeformTranscriptRenderOptions = {},
 ): string {
+  const safeAttachments = Array.isArray(attachments) ? attachments : []
   return `
     <div class="freeform-attachment-strip" data-context="${context}">
-      ${attachments.map((attachment) => renderPromptAttachmentChip(attachment, context, options)).join("")}
+      ${safeAttachments.map((attachment) => renderPromptAttachmentChip(attachment, context, options)).join("")}
     </div>
   `
 }
@@ -177,8 +196,11 @@ export function renderPromptAttachmentChip(
   const pending = attachmentContext === "pending"
     ? context.pendingAttachments.find((candidate) => candidate.id === attachment.id)
     : null
+  const clampedProgress = typeof pending?.progress === "number" && Number.isFinite(pending.progress)
+    ? Math.min(1, Math.max(0, pending.progress))
+    : 0
   const progress = pending?.status === "loading"
-    ? `<span class="freeform-attachment-progress">${Math.max(1, Math.round(pending.progress * 100))}%</span>`
+    ? `<span class="freeform-attachment-progress">${Math.max(1, Math.round(clampedProgress * 100))}%</span>`
     : ""
   const error = pending?.status === "error" ? pending.error || "attachment failed" : null
   const title = error ? ` title="${context.escapeHtml(error)}"` : ""
@@ -186,8 +208,8 @@ export function renderPromptAttachmentChip(
   const remove = attachmentContext === "pending"
     ? `<button class="freeform-attachment-remove" type="button" data-terminal-attachment-remove="${context.escapeHtml(attachment.id)}" aria-label="Remove ${context.escapeHtml(attachment.filename)}">x</button>`
     : ""
-  const media = attachment.kind === "image" && attachment.previewUrl
-    ? `<img src="${context.escapeHtml(attachment.previewUrl)}" alt="">`
+  const media = attachment.kind === "image" && isSafeAttachmentPreviewUrl(attachment.previewUrl)
+    ? `<img src="${context.escapeHtml(attachment.previewUrl.trim())}" alt="">`
     : `<span class="freeform-attachment-file">${context.escapeHtml(attachmentFileLabel(attachment))}</span>`
   return `
     <span class="freeform-attachment-chip" data-kind="${context.escapeHtml(attachment.kind)}" data-status="${context.escapeHtml(pending?.status ?? "ready")}"${title}>
@@ -211,15 +233,19 @@ export function attachmentFileLabel(attachment: TerminalPromptAttachmentView): s
   if (attachment.kind === "note") {
     return "NOTE"
   }
-  const extension = attachment.filename.includes(".")
-    ? attachment.filename.split(".").pop()?.slice(0, 4).toUpperCase()
+  const filename = typeof attachment.filename === "string" ? attachment.filename : ""
+  const extension = filename.includes(".")
+    ? filename.split(".").pop()?.slice(0, 4).toUpperCase()
     : ""
   return extension || "FILE"
 }
 
 export function formatAttachmentSize(size: number): string {
+  if (typeof size !== "number" || !Number.isFinite(size) || size <= 0) {
+    return "0 B"
+  }
   if (size < 1024) {
-    return `${size} B`
+    return `${Math.round(size)} B`
   }
   if (size < 1024 * 1024) {
     return `${(size / 1024).toFixed(size < 10 * 1024 ? 1 : 0)} KB`
@@ -419,15 +445,24 @@ export function renderFreeformToolMessage(
 }
 
 export function parseToolDisplay(text: string): ToolDisplay | null {
+  if (typeof text !== "string") return null
   try {
     const parsed = JSON.parse(text) as Record<string, unknown>
     // Observed provider copies can carry `"id": null`; the tool name still titles them.
-    if (!parsed || (typeof parsed.id !== "string" && typeof parsed.tool !== "string")) {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || (typeof parsed.id !== "string" && typeof parsed.tool !== "string")) {
       return null
     }
     return formatToolDisplay({ ...parsed, id: String(parsed.id ?? "") } as Parameters<typeof formatToolDisplay>[0])
   } catch {
     return null
+  }
+}
+
+function safeJsonPretty(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2) ?? "null"
+  } catch {
+    return String(value)
   }
 }
 
@@ -443,7 +478,7 @@ export function renderToolDisplayBlock(
     return `<figure class="freeform-tool-code"><figcaption>${context.escapeHtml(block.language || "text")}</figcaption><pre><code>${context.escapeHtml(block.text)}</code></pre></figure>`
   }
   if (block.kind === "json") {
-    return `<figure class="freeform-tool-code"><figcaption>json</figcaption><pre><code>${context.escapeHtml(JSON.stringify(block.value, null, 2))}</code></pre></figure>`
+    return `<figure class="freeform-tool-code"><figcaption>json</figcaption><pre><code>${context.escapeHtml(safeJsonPretty(block.value))}</code></pre></figure>`
   }
   if (block.kind === "table") {
     const columns = block.columns as readonly string[]
@@ -506,6 +541,7 @@ function freeformTranscriptRenderContext(options: FreeformTranscriptRenderOption
 }
 
 function escapeHtmlDefault(value: string): string {
+  if (typeof value !== "string") return ""
   return value.replace(/[&<>"']/g, (match) => {
     const escapes: Record<string, string> = {
       "&": "&amp;",

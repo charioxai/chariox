@@ -1391,7 +1391,12 @@ fn row_1286_unlimited_apps_without_pressure_and_strict_order_under_memory_pressu
             &control, &store, "", "",
         ));
         assert!(evicted, "memory pressure must pause {expected}");
-        wait(|| control.is_app_dormant("alice", expected));
+        // An App counts as dormant from the moment its pause is reserved, while it is still listed
+        // as running: the next pause is asked for only once it has left that list.
+        wait(|| {
+            control.is_app_dormant("alice", expected)
+                && control.active_app_lease("alice", expected).is_none()
+        });
         assert!(
             control.active_app_lease("alice", "app-3").is_some(),
             "the App in front (app-3) must NEVER be paused while pausing {expected}"

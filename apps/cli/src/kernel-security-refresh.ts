@@ -18,8 +18,14 @@ export function createKernelSecurityRefresh(deps: {
       const [vault, access] = await Promise.all([deps.readVault(), deps.readGrants()])
       if (requestEpoch !== epoch) return
       checking = false
-      if (typeof vault.unlocked !== "boolean" || !Array.isArray(access.grants)) throw new Error("Invalid security status")
-      deps.notify(`Vault ${vault.unlocked ? "unlocked" : "locked"} · ${access.grants.length} active access grant${access.grants.length === 1 ? "" : "s"}`)
+      const unlocked = vault && typeof vault === "object" && Object.prototype.hasOwnProperty.call(vault, "unlocked")
+        ? vault.unlocked
+        : undefined
+      const grants = access && typeof access === "object" && Object.prototype.hasOwnProperty.call(access, "grants")
+        ? access.grants
+        : undefined
+      if (typeof unlocked !== "boolean" || !Array.isArray(grants)) throw new Error("Invalid security status")
+      deps.notify(`Vault ${unlocked ? "unlocked" : "locked"} · ${grants.length} active access grant${grants.length === 1 ? "" : "s"}`)
     } catch {
       if (requestEpoch !== epoch) return
       checking = false
@@ -27,7 +33,9 @@ export function createKernelSecurityRefresh(deps: {
     }
   }
   return {
-    invalidate() { epoch++ },
+    invalidate() {
+      epoch++
+    },
     /** Returns whether the connection really changed. */
     connectionChanged(next: boolean): boolean {
       if (connected === next) return false

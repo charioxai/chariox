@@ -138,7 +138,7 @@ export async function assembleLinuxSetup({ version, pin, output, signed, platfor
   execFileSync("tar", ["-czf", join(assets, name + ".tar.gz"), "-C", output, name], { timeout: 300_000 })
 }
 
-/** Completes a release directory: every platform its install.sh routes to must be there, signed; then SHA256SUMS. */
+/** Completes a release directory: every platform its install.sh routes to must be there, signed; then the licence texts and SHA256SUMS. */
 export async function finishLinuxSetup({ version, pin, assets }) {
   const routed = routedSetupPlatforms(await readFile(join(assets, "install.sh"), "utf8"))
   if (!routed.length) throw new Error("the release's install.sh routes no Setup platform")
@@ -158,6 +158,8 @@ export async function finishLinuxSetup({ version, pin, assets }) {
     await signed(setupDigestBytes(platform, await readFile(join(assets, setup))), setup + ".sig")
     await signed(await readFile(join(assets, name + ".manifest.json")), name + ".manifest.sig")
   }
+  // A Setup file downloaded on its own carries no licence texts, so the release has them beside it.
+  for (const name of ["LICENSE", "THIRD_PARTY_LICENSES.md"]) await copyFile(join(root, name), join(assets, name))
   const names = (await readdir(assets)).filter(file => file !== "SHA256SUMS").sort()
   const sums = []
   for (const file of names) sums.push(`${sha256(await readFile(join(assets, file)))}  ${file}`)

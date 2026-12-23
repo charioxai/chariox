@@ -283,20 +283,10 @@ pub(crate) async fn execute_provider_account_request(
 }
 
 fn invalidate_profile_endpoint(owner_user_id: &str, provider: &str, account_profile: &str) {
-    match crate::provider::canonical_provider_family(provider) {
-        Some("codex") => {
-            crate::provider::invalidate_codex_account_endpoint(owner_user_id, account_profile)
-        }
-        Some("opencode") => {
-            crate::provider::invalidate_opencode_account_endpoint(owner_user_id, account_profile)
-        }
-        Some("antigravity") => {
-            crate::provider::invalidate_antigravity_account_catalog(owner_user_id, account_profile)
-        }
-        Some("claude") => {
-            crate::provider::invalidate_claude_account_catalog(owner_user_id, account_profile)
-        }
-        _ => {}
+    if let Some(descriptor) = crate::provider::canonical_provider_family(provider)
+        .and_then(crate::provider::provider_descriptor)
+    {
+        (descriptor.invalidate_account_cache)(owner_user_id, account_profile);
     }
 }
 

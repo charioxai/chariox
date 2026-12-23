@@ -414,8 +414,8 @@ export async function executeDeployedWorkflowCommand(
       const identity = requiredArg(argv[3], credentialConnectUsage).toLowerCase()
       const label = requiredArg(argv[4], credentialConnectUsage)
       if (kind !== "provider" && kind !== "integration") throw new Error(credentialConnectUsage)
-      if (kind === "provider" && !["codex", "claude", "opencode", "dev-stub"].includes(identity)) {
-        throw new Error("deployment credential provider must be codex, claude, opencode, or dev-stub")
+      if (kind === "provider" && !/^[a-z][a-z0-9_-]{0,63}$/.test(identity)) {
+        throw new Error("deployment credential provider must be a lowercase provider identifier (letters, digits, hyphens, underscores)")
       }
       await requireCredentialManagementAvailable(profile)
       const result = await createDeploymentCredentialProfile(profile, {

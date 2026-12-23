@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[rustfmt::skip]
@@ -171,7 +173,7 @@ pub enum LocalDaemonResponse {
     AppFolderGrantRevoked { installation_id: String, grant_id: String, },
     AppHostActionAccepted { operation_id: String, action: AppHostAction, },
     AppInboxOccurrenceAccepted { installation_id: String, route_id: String, occurrence_id: String, duplicate: bool, },
-    SessionCreated { session: RuntimeSession, agent: AgentInstance, #[serde(default, skip_serializing_if = "Option::is_none")] event_subscription_error: Option<EventKernelIssue>, },
+    SessionCreated { session: RuntimeSession, #[serde(default, skip_serializing_if = "Option::is_none")] agent: Option<AgentInstance>, #[serde(default, skip_serializing_if = "Option::is_none")] event_subscription_error: Option<EventKernelIssue>, },
     SessionAttached { attachment: RuntimeAttachment, },
     SessionViewAttached {
         attachment: RuntimeAttachment,
@@ -224,6 +226,11 @@ pub enum LocalDaemonResponse {
     SessionState {
         room_workflows: crate::runtime::projection::RoomWorkflowInventory,
         session: RuntimeSession,
+        /// Whether the caller this reply is for owns the Room, set for each caller by
+        /// `redact_response_for_user`. Clients offer the owner's views (Browser, Terminal, Files,
+        /// Extensions) by this alone; they never compare user ids themselves.
+        #[serde(default)]
+        viewer_owns_room: bool,
         agent_activity: BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity>,
         #[serde(default)]
         agent_activity_revision: u64,
@@ -404,6 +411,15 @@ pub enum LocalDaemonResponse {
         #[serde(default)]
         app_rules: Vec<AppNotificationRuleEntry>,
     },
+    /// Local 1041 (row 1247): this kernel's answer to `ListInboxCards`. `machine` is what the
+    /// owner calls this kernel; the entries keep the Inbox order (high priority, then newest).
+    InboxCards {
+        kernel_id: String,
+        machine: String,
+        entries: Vec<InboxCardEntry>,
+        /// The agents whose notices arrive read on this kernel, so an agent can unmute them.
+        mutes: Vec<PersonInboxOrigin>,
+    },
     /// The kernel's person document entries after the request's `after`, less the ones it brought, and
     /// the kernel's newest sequence: the caller's next `after`. Local 1031: `missing` lists, sorted, the
     /// sha256 of each file the kernel's document refers to that it does not hold; a client uploads those
@@ -412,6 +428,15 @@ pub enum LocalDaemonResponse {
         entries: Vec<serde_json::Value>,
         sequence: u64,
         missing: Vec<String>,
+    },
+    /// Local 1042 (row 1439): machine-local owner UI continuity state snapshot.
+    LocalUiStateSnapshot {
+        revision: u64,
+        state: Option<LocalUiStatePayload>,
+    },
+    /// Local 1042 (row 1439): new revision stored by `SaveLocalUiState`.
+    LocalUiStateSaved {
+        revision: u64,
     },
     /// Local 1031: `ReadPersonAsset`'s chunk; `size` is the whole file's and `eof` is set on its last chunk.
     PersonAssetChunk {
@@ -652,6 +677,12 @@ pub enum LocalDaemonResponse {
     HomeExtensionAuditListed { events: Vec<crate::durable_state::DurableStateEvent>, },
     SliceAuditListed { events: Vec<crate::durable_state::DurableStateEvent>, },
     AgentHidden { session: RuntimeSession, agent: AgentInstance, },
+    SubAgentsHidden {
+        session_id: String,
+        agent_id: String,
+        hidden: bool,
+        affected_agent_ids: Vec<String>,
+    },
     AgentParentChanged { agent: AgentInstance },
     AgentDestroyed { agent: AgentInstance, },
     FinishedAgentsDeleted {

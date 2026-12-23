@@ -171,3 +171,53 @@ test('row 1218: unprotectedRaw CompositorSource streams JPEG screencast without 
   assert.equal(handlers.size,0);
  }
 });
+
+test('Row 1449: CompositorSource.start() exits immediately on navigation fence or policy revocation instead of waiting 2000ms',async()=>{
+ for(const mode of ['fenced','policy']){
+  const handlers=new Set();
+  const tab={target_id:'target',tab_id:'tab',document_id:'doc'},policy={values:[],targets:[],unknown:false};
+  let allowed=true;
+  const emit=(method,params={},sessionId='session')=>{for(const h of handlers)h({method,params,sessionId});};
+  const connection={
+   subscribe:h=>{handlers.add(h);return()=>handlers.delete(h);},
+   send:async method=>{
+    if(method==='Page.startScreencast'){
+     if(mode==='fenced')setTimeout(()=>emit('Page.frameNavigated',{frame:{id:'main',loaderId:'new'}}),15);
+     else setTimeout(()=>{allowed=false;},15);
+    }
+    if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'frame',loaderId:'doc'}}};
+    return {};
+   },
+  };
+  let screenshotCalls=0;
+  const source=new CompositorSource({
+   connection,sessionId:'session',tab,scale:1,policy,width:8,height:8,
+   hasher:{hash:async()=>({signature:'s',width:8,height:8}),close:async()=>{}},
+   screenshot:async()=>{screenshotCalls++;return {data_base64:encodePng(8,8,Buffer.alloc(8*8*4,255))};},
+   allowed:()=>allowed,
+  });
+  const startedAt=performance.now();
+  await assert.rejects(source.start(),/compositor source changed/);
+  assert.ok(performance.now()-startedAt<500,`${mode}: start() must abort well before 2000ms deadline`);
+  assert.equal(screenshotCalls,0,`${mode}: fenced/revoked start() must skip attestation screenshot`);
+ }
+});
+
+test('Row 1449: CompositorSource.processLatest() skips hasher.hash() when closed or fenced during protect()',async()=>{
+ const f=fixture();
+ await f.source.start();
+ let resolveProtect;
+ let hashCallsAfterStart=0;
+ const origHash=f.source.hasher.hash.bind(f.source.hasher);
+ f.source.hasher.hash=async data=>{hashCallsAfterStart++;return origHash(data);};
+ f.source.protect=()=>new Promise(resolve=>{resolveProtect=()=>resolve({data_base64:encodePng(8,8,Buffer.alloc(8*8*4,0)),[displayMaskRegions]:[]});});
+ f.emit('Page.screencastFrame',{data:encodePng(8,8,Buffer.alloc(8*8*4,64)),sessionId:2});
+ await new Promise(r=>setImmediate(r));
+ assert.ok(resolveProtect,'protect() must be in flight');
+ f.emit('Page.frameNavigated',{frame:{id:'main',loaderId:'new'}});
+ resolveProtect();
+ await new Promise(r=>setImmediate(r));
+ await new Promise(r=>setImmediate(r));
+ assert.equal(hashCallsAfterStart,0,'fenced source must skip hasher.hash() after protect()');
+ await f.source.close();
+});

@@ -74,6 +74,7 @@ pub(crate) fn redact_response_for_user(
         },
         LocalDaemonResponse::SessionState {
             room_workflows: _,
+            viewer_owns_room: _,
             session,
             agent_activity,
             agent_activity_revision,
@@ -97,9 +98,11 @@ pub(crate) fn redact_response_for_user(
                 .into_iter()
                 .filter(|job| session.can_view_agent_work(caller_user_id, &job.agent_id))
                 .collect();
+            let viewer_owns_room = session.owner_user_id() == caller_user_id;
             let session = redact_session(session)?;
             LocalDaemonResponse::SessionState {
                 room_workflows,
+                viewer_owns_room,
                 agent_activity: redact_agent_activity_for_session(
                     agent_activity,
                     &session,
@@ -906,6 +909,7 @@ mod tests {
                     &session, "member", None,
                 )
                 .expect("workflow inventory should project"),
+            viewer_owns_room: false,
             session,
             agent_activity: Default::default(),
             agent_activity_revision: 0,
@@ -1139,6 +1143,7 @@ mod tests {
                 &session,
                 crate::session::DEFAULT_LOCAL_USER_ID,
             ),
+            viewer_owns_room: false,
             session: session.clone(),
             agent_activity: Default::default(),
             agent_activity_revision: 1,

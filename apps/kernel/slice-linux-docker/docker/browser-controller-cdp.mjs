@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { paymentInputTarget } from "./kernel-browser-payment.mjs";
 import {pageObservationFence,nativeStatePage} from './browser-controller-frames.mjs';
 import {FOCUS_WORLD,ensureFocusWorld,recordFocusWorld} from './browser-focus-world.mjs';
@@ -23,6 +25,7 @@ import {
   BrowserActionError,
   assertNotCancelled,
   performBrowserAction,
+  raceNotCancelled,
 } from "./browser-controller-actions.mjs";
 import {
   BrowserFileTransferError,
@@ -42,6 +45,7 @@ import {
 } from "./browser-controller-events.mjs";
 import {
   BrowserCompatibilityError,
+  classifyNavigationLoadError,
   navigateBrowser,
   waitForBrowserState,
 } from "./browser-controller-compatibility.mjs";
@@ -50,6 +54,7 @@ import {
   navigateBrowserHistory,
 } from "./browser-controller-history.mjs";
 import { BLOCKED_BROWSER_PERMISSIONS, BrowserPagePermissions } from './browser-page-permissions.mjs';
+import { BrowserPasswordCapture } from './browser-password-capture.mjs';
 import { BrowserPageFonts } from './browser-page-fonts.mjs';
 import { BrowserDialogDefaults } from "./browser-controller-dialogs.mjs";
 import { applyBrowserBar } from "./browser-controller-bar.mjs";
@@ -116,9 +121,14 @@ export class BrowserCdpClient {
     focusWorldSource,
     memory = new BrowserMemory(),
     permissionRequests = false,
+    passwordCapture = false,
   } = {}) {
     this.memory = memory;
-    this.rendererRecovery = new BrowserRendererRecovery(this);
+    this.rendererRecovery = new BrowserRendererRecovery(this, {
+      onQuarantine: ({ rapidCrashes, reason }) => {
+        process.stderr.write(`CHARIOX-LOG browser_renderer_quarantined rapid_crashes=${rapidCrashes} reason=${reason}\n`);
+      },
+    });
     this.wedgedTargets = new Map();
     this.applyCanonicalDisplay = applyCanonicalDisplay;
     this.focusWorldSource = focusWorldSource;
@@ -165,6 +175,10 @@ export class BrowserCdpClient {
     this.pendingNavigationByTarget = new Map();
     // Unsent deferred Open session setup (retained across a failed initial attach until Page.navigate is dispatched).
     this.deferredOpenOptionsByTarget = new Map();
+    // Main-frame document HTTP response status observed via Network.responseReceived (keyed by targetId).
+    this.documentHttpStatusByTarget = new Map();
+    // Row 1462: awaited Page.navigate outcome for agent opens so failed loads are reported instead of fire-and-forget.
+    this.openNavigationOutcomesByTarget = new Map();
     this.focusWorldsByTarget = new Map();
     this.snapshotStateByTarget = new Map();
     this.protectedValues = new Set();
@@ -172,6 +186,7 @@ export class BrowserCdpClient {
     this.fillRevision = 0;
     this.dialogDefaults = new BrowserDialogDefaults();
     this.pagePermissions = permissionRequests ? new BrowserPagePermissions(this) : null;
+    this.passwordCapture = passwordCapture ? new BrowserPasswordCapture(this) : null;
     // F5: faces a page makes by script reach the mirror as @font-face rules (browser-page-fonts.mjs).
     this.pageFonts = new BrowserPageFonts(this);
     this.networkRequestsBySession = new Map();
@@ -447,6 +462,7 @@ export class BrowserCdpClient {
     this.fillTargets.clear();
     this.snapshotStateByTarget.clear();
     this.pagePermissions?.clear();
+    this.passwordCapture?.clear();
     this.pageFonts.clear();
     this.dialogDefaults.clear();
     this.networkRequestsBySession.clear();
@@ -558,7 +574,7 @@ export class BrowserCdpClient {
       && (connection === undefined || connection.isOpen());
   }
 
-  async configurePageTargetSession(connection, sessionId, targetId, seedFrame = false, initialLayout = null, runObserverImmediately = true, navigateUrl = null, preholdFocus = null) {
+  async configurePageTargetSession(connection, sessionId, targetId, seedFrame = false, initialLayout = null, runObserverImmediately = true, navigateUrl = null, preholdFocus = null, awaitNavigation = false) {
     let layoutOp = null;
     if (initialLayout && targetId && this.canonical && !this.applyCanonicalDisplay) {
       this.layoutByTarget.set(targetId, { width: initialLayout.width, height: initialLayout.height });
@@ -581,7 +597,7 @@ export class BrowserCdpClient {
       connection.send("Inspector.enable", {}, sessionId),
       ...(layoutOp ? [layoutOp] : []),
       ...(seedFrame && targetId && !this.currentPageFrame?.(targetId) && this.seedPageFrame
-        ? [connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) this.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame); }, () => {})]
+        ? [connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) this.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame, tree.frameTree); }, () => {})]
         : []),
       // A page takes no room for scrollbars, in headless and headed Chrome and whatever scrollbar style it asks for: the
       // viewer's mirror lays the page out without a gutter (browser-mirror2-scrollbar.ts in the web app), and a page sized
@@ -592,6 +608,7 @@ export class BrowserCdpClient {
       ...(this.applyCanonicalDisplay ? [] : [connection.send("Emulation.setScrollbarsHidden", { hidden: true }, sessionId)]),
       this.frameSessions.start(connection, sessionId),
       ...(this.pagePermissions ? [this.pagePermissions.install(connection, sessionId)] : []),
+      ...(this.passwordCapture ? [this.passwordCapture.install(connection, sessionId)] : []),
       this.pageFonts.install(connection, sessionId),
     ];
     // Queue focus-emulation hold synchronously before Page.navigate without awaiting it in setupCalls,
@@ -603,16 +620,64 @@ export class BrowserCdpClient {
     }
     // CDP commands on a single session execute in FIFO order: pipelining Page.navigate right after
     // viewport, scrollbar, observer, and focus-emulation setup starts the network fetch without waiting an extra RTT.
+    let navigatePromise = null;
     if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
       this.deferredOpenOptionsByTarget.delete(targetId);
-      connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
+      if (awaitNavigation) {
+        navigatePromise = connection.send("Page.navigate", { url: navigateUrl }, sessionId);
+      } else {
+        connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
+      }
     }
     const results = await Promise.allSettled(setupCalls);
     const failed = results.find((result) => result.status === "rejected");
     if (failed) {
+      if (navigatePromise) navigatePromise.catch(() => {});
       void preholdFocus?.promise?.then(release => release?.().catch(() => {}), () => {});
       throw failed.reason;
     }
+    if (navigatePromise) {
+      try {
+        const navResult = await navigatePromise;
+        const loadError = navResult?.isDownload === true
+          ? null
+          : this.inspectNavigationLoadError(targetId, navigateUrl, navResult);
+        this.openNavigationOutcomesByTarget.set(targetId, {
+          loader_id: typeof navResult?.loaderId === "string" && navResult.loaderId ? navResult.loaderId : null,
+          load_error: loadError,
+        });
+      } catch (error) {
+        this.openNavigationOutcomesByTarget.set(targetId, {
+          loader_id: null,
+          load_error: classifyNavigationLoadError({
+            errorText: error?.message || "navigation_failed",
+            url: navigateUrl,
+          }),
+        });
+      }
+    }
+  }
+
+  documentHttpStatusFor(targetId, loaderId) {
+    if (typeof targetId !== "string" || typeof loaderId !== "string" || !loaderId) return null;
+    const entry = this.documentHttpStatusByTarget.get(targetId);
+    return entry && entry.loader_id === loaderId ? entry : null;
+  }
+
+  inspectNavigationLoadError(targetId, url, navResult) {
+    const http = this.documentHttpStatusFor(targetId, navResult?.loaderId);
+    return classifyNavigationLoadError({
+      errorText: typeof navResult?.errorText === "string" ? navResult.errorText : "",
+      httpStatus: http?.status,
+      statusText: http?.status_text,
+      url,
+    });
+  }
+
+  consumeOpenNavigationOutcome(targetId) {
+    const outcome = this.openNavigationOutcomesByTarget.get(targetId) ?? null;
+    this.openNavigationOutcomesByTarget.delete(targetId);
+    return outcome;
   }
 
   async configureWriterTargetSession(connection, sessionId) {
@@ -738,11 +803,13 @@ export class BrowserCdpClient {
     this.sessionsByTarget.delete(targetId);
     this.viewportByTarget.delete(targetId); this.layoutByTarget.delete(targetId); this.layoutQueue.delete(targetId);
     this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
+    this.documentHttpStatusByTarget.delete(targetId); this.openNavigationOutcomesByTarget.delete(targetId);
     if (deleteDeferredOpen) this.deferredOpenOptionsByTarget.delete(targetId);
     this.historyEntryDocumentsByTarget?.delete(targetId);
     this.focusWorldsByTarget.delete(targetId);
     this.snapshotStateByTarget.delete(targetId);
     this.pagePermissions?.dropTarget(targetId);
+    this.passwordCapture?.dropTarget(targetId);
     this.pageFonts.dropTarget(targetId);
     this.dialogDefaults.delete(targetId);
     this.targetsByFrame.removeTarget(targetId);
@@ -1112,18 +1179,32 @@ export class BrowserCdpClient {
     }
   }
 
-  async snapshot(rawRequest) {
-    await this.memory.requireHeadroom();
+  crashedRendererError(targetId) {
+    if (this.rendererRecovery.isQuarantined(targetId)) {
+      return new BrowserControllerError('browser_renderer_crashed', 'Browser tab crashed repeatedly and automatic reload was paused. Navigate elsewhere, reload, or close the tab.');
+    }
+    return new BrowserControllerError('browser_renderer_crashed', 'Browser tab crashed; recovery waits for available memory. Close the tab to stop recovery.');
+  }
+
+  async snapshot(rawRequest, { signal } = {}) {
+    assertNotCancelled(signal);
+    await raceNotCancelled(this.memory.requireHeadroom(), signal);
+    assertNotCancelled(signal);
     const targetId = requiredIdentity(rawRequest?.target_id, "target_id");
     if (this.rendererRecovery.crashed.has(targetId)) {
-      throw new BrowserControllerError('browser_renderer_crashed', 'Browser tab crashed; recovery waits for available memory. Close the tab to stop recovery.');
+      throw this.crashedRendererError(targetId);
     }
     const documentId = requiredIdentity(
       rawRequest?.document_id,
       "document_id",
     );
-    const connection = await this.ensureConnection();
-    const { targetInfos = [] } = await connection.send("Target.getTargets");
+    const connection = await raceNotCancelled(this.ensureConnection(), signal);
+    assertNotCancelled(signal);
+    const { targetInfos = [] } = await raceNotCancelled(
+      signal ? connection.send("Target.getTargets", {}, undefined, { signal }) : connection.send("Target.getTargets"),
+      signal,
+    );
+    assertNotCancelled(signal);
     const target = targetInfos.find(
       (candidate) =>
         candidate?.type === "page" && candidate.targetId === targetId,
@@ -1134,7 +1215,8 @@ export class BrowserCdpClient {
         `browser target ${JSON.stringify(targetId)} is not available`,
       );
     }
-    const sessionId = await this.ensureTargetSession(connection, targetId);
+    const sessionId = await raceNotCancelled(this.ensureTargetSession(connection, targetId), signal);
+    assertNotCancelled(signal);
     const previous = this.snapshotStateByTarget.get(targetId);
     const snapshotRevision =
       previous?.documentId === documentId ? previous.revision + 1 : 1;
@@ -1151,6 +1233,7 @@ export class BrowserCdpClient {
         browserGeneration: this.browserGeneration,
         snapshotRevision,
         protectedValues: this.protectedValues,
+        signal,
       });
     } catch (error) {
       if (this.snapshotStateByTarget.get(targetId)?.revision === snapshotRevision) {
@@ -1219,15 +1302,22 @@ export class BrowserCdpClient {
             }
             // A submit may replace the document: report that as the success it is.
             const { submit_handled_by_page: pageHandled, ...rest } = result;
-            const submitted = await awaitSubmitOutcome({
-              pageHandled,
-              replaced: () => browserFillReplaced(connection, target),
-              page: async () => {
-                const { targetInfo } = await connection.send("Target.getTargetInfo", { targetId });
-                const { result: ready } = await connection.send("Runtime.evaluate", { expression: 'document.readyState !== "loading"', returnByValue: true }, sessionId);
-                return { url: targetInfo.url, title: targetInfo.title, ready: ready?.value === true };
-              },
-            });
+            let submitted;
+            try {
+              submitted = await awaitSubmitOutcome({
+                pageHandled,
+                signal: options.signal,
+                replaced: () => browserFillReplaced(connection, target),
+                page: async () => {
+                  const { targetInfo } = await connection.send("Target.getTargetInfo", { targetId });
+                  const { result: ready } = await connection.send("Runtime.evaluate", { expression: 'document.readyState !== "loading"', returnByValue: true }, sessionId);
+                  return { url: targetInfo.url, title: targetInfo.title, ready: ready?.value === true };
+                },
+              });
+            } catch (error) {
+              await finishBrowserFill(connection, target, { submitted: true }).catch(() => {});
+              throw error;
+            }
             await finishBrowserFill(connection, target, { submitted: true });
             return { ...rest, submitted };
           }
@@ -1274,7 +1364,14 @@ export class BrowserCdpClient {
     await this.memory.requireHeadroom();
     const targetId = requiredIdentity(rawRequest?.target_id, "target_id");
     const documentId = requiredIdentity(rawRequest?.document_id, "document_id");
-    const { connection, sessionId } = await this.resolvePageTarget(targetId);
+    const recoveringCrashed = this.rendererRecovery.crashed.has(targetId);
+    if (recoveringCrashed && this.documentIdsByTarget.get(targetId) !== documentId) {
+      throw new BrowserControllerError(
+        "stale_document_reference",
+        `browser target ${JSON.stringify(targetId)} moved away from the requested document`,
+      );
+    }
+    const { connection, sessionId } = await this.resolvePageTarget(targetId, { allowCrashed: recoveringCrashed });
     try {
       const result = await navigateBrowser({
         connection,
@@ -1283,7 +1380,11 @@ export class BrowserCdpClient {
         documentId,
         url: rawRequest?.url,
         signal,
+        skipDocumentCheck: recoveringCrashed || rawRequest?.anyDocument === true,
+        reportLoadError: rawRequest?.reportLoadError === true,
+        getDocumentHttpStatus: (loaderId) => this.documentHttpStatusFor(targetId, loaderId),
       });
+      if (recoveringCrashed) this.rendererRecovery.forget(targetId);
       this.documentIdsByTarget.set(targetId, result.document_id);
       if (result.document_id !== documentId && typeof result.url === "string" && result.url) {
         this.pendingNavigationByTarget.set(targetId, { document_id: result.document_id, url: result.url });
@@ -1304,7 +1405,17 @@ export class BrowserCdpClient {
     assertNotCancelled(signal);
     const targetId = requiredIdentity(rawRequest?.target_id, "target_id");
     const documentId = requiredIdentity(rawRequest?.document_id, "document_id");
-    const { connection, sessionId } = await this.resolvePageTarget(targetId);
+    const recoveringCrashed = rawRequest?.action === "reload" && this.rendererRecovery.crashed.has(targetId);
+    if (recoveringCrashed) {
+      await this.memory.requireHeadroom();
+      if (this.documentIdsByTarget.get(targetId) !== documentId) {
+        throw new BrowserControllerError(
+          "stale_document_reference",
+          `browser target ${JSON.stringify(targetId)} moved away from the requested document`,
+        );
+      }
+    }
+    const { connection, sessionId } = await this.resolvePageTarget(targetId, { allowCrashed: recoveringCrashed });
     try {
       const result = await navigateBrowserHistory({
         connection,
@@ -1313,7 +1424,9 @@ export class BrowserCdpClient {
         documentId,
         action: rawRequest?.action,
         signal,
+        skipDocumentCheck: recoveringCrashed,
       });
+      if (recoveringCrashed) this.rendererRecovery.forget(targetId);
       this.documentIdsByTarget.set(targetId, result.document_id);
       if (result.document_id !== documentId && typeof result.url === "string" && result.url) {
         this.pendingNavigationByTarget.set(targetId, { document_id: result.document_id, url: result.url });
@@ -1330,10 +1443,12 @@ export class BrowserCdpClient {
     }
   }
 
-  async wait(rawRequest) {
+  async wait(rawRequest, { signal } = {}) {
+    assertNotCancelled(signal);
     const targetId = requiredIdentity(rawRequest?.target_id, "target_id");
     const documentId = requiredIdentity(rawRequest?.document_id, "document_id");
     const { connection, sessionId } = await this.resolvePageTarget(targetId);
+    assertNotCancelled(signal);
     try {
       return {
         browser_generation: this.browserGeneration,
@@ -1345,6 +1460,7 @@ export class BrowserCdpClient {
           kind: rawRequest?.kind,
           selector: rawRequest?.selector,
           timeoutMs: rawRequest?.timeout_ms,
+          signal,
         })),
       };
     } catch (error) {
@@ -1390,6 +1506,9 @@ export class BrowserCdpClient {
         "stale_document_reference",
         `browser target ${JSON.stringify(targetId)} moved away from the requested document`,
       );
+    }
+    if (this.dialogDefaults.passwordSaves.has(rawRequest.dialog_id)) {
+      throw new BrowserControllerError("browser_dialog_invalid", "Save to Vault dialogs can only be answered by the owner");
     }
     const permissionDialog = this.dialogDefaults.permissions.get(rawRequest.dialog_id);
     if (permissionDialog) {
@@ -1606,10 +1725,15 @@ export class BrowserCdpClient {
       && entry.sessionId === this.sessionsByTarget.get(targetId)
       && entry.frame.loaderId === this.documentIdsByTarget.get(targetId) ? entry : null;
   }
-  seedPageFrame(targetId, connection, sessionId, frame) {
-    if (this.connection !== connection || this.sessionsByTarget.get(targetId) !== sessionId || this.pageFramesByTarget.has(targetId) || !frame?.loaderId) return;
-    this.documentIdsByTarget.set(targetId, frame.loaderId);
-    this.pageFramesByTarget.set(targetId, { connection, sessionId, frame });
+  seedPageFrame(targetId, connection, sessionId, frame, frameTree = null) {
+    if (this.connection !== connection || this.sessionsByTarget.get(targetId) !== sessionId || !frame?.loaderId) return;
+    const liveDoc = this.documentIdsByTarget.get(targetId);
+    if (liveDoc && liveDoc !== frame.loaderId) return;
+    if (!this.pageFramesByTarget.has(targetId)) {
+      this.documentIdsByTarget.set(targetId, frame.loaderId);
+      this.pageFramesByTarget.set(targetId, { connection, sessionId, frame });
+    }
+    this.responseBodies.seedFrameTree(sessionId, frameTree ?? { frame, childFrames: [] });
   }
   // MP-08/MP-10/MP-11 (P1): the committed document of this target on the live connection/session. Unlike
   // currentPageFrame it stays while a navigation is under way: the page shows that document until the next commit.
@@ -1619,9 +1743,9 @@ export class BrowserCdpClient {
   }
   async paymentInputTarget(tab, input) { return paymentInputTarget(this, tab, input); }
 
-  async resolvePageTarget(targetId) {
-    if (this.rendererRecovery.crashed.has(targetId)) {
-      throw new BrowserControllerError('browser_renderer_crashed', 'Browser tab crashed; recovery waits for available memory. Close the tab to stop recovery.');
+  async resolvePageTarget(targetId, { allowCrashed = false } = {}) {
+    if (!allowCrashed && this.rendererRecovery.crashed.has(targetId)) {
+      throw this.crashedRendererError(targetId);
     }
     const connection = await this.ensureConnection();
     const { targetInfos = [] } = await connection.send("Target.getTargets");
@@ -1641,7 +1765,7 @@ export class BrowserCdpClient {
     };
   }
 
-  async ensureTargetSession(connection, targetId, { seedFrame = false, initialLayout = null, runObserverImmediately = true, navigateUrl = null, preholdFocus = null } = {}) {
+  async ensureTargetSession(connection, targetId, { seedFrame = false, initialLayout = null, runObserverImmediately = true, navigateUrl = null, preholdFocus = null, awaitNavigation = false } = {}) {
     if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
       this.deferredOpenOptionsByTarget.set(targetId, { seedFrame, initialLayout, runObserverImmediately, navigateUrl });
     }
@@ -1653,7 +1777,7 @@ export class BrowserCdpClient {
     return this.ensureTargetSessionFor(
       connection,
       targetId,
-      (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, effectiveSeedFrame, effectiveInitialLayout, effectiveRunObserver, effectiveNavigateUrl, preholdFocus),
+      (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, effectiveSeedFrame, effectiveInitialLayout, effectiveRunObserver, effectiveNavigateUrl, preholdFocus, awaitNavigation),
     );
   }
 
@@ -1694,6 +1818,8 @@ export class BrowserCdpClient {
   }
 
   recordConnectionEvent(message) {
+    // Row 1414: consume password-capture binding calls before passive capture or event journaling.
+    if (this.passwordCapture?.observe(message) === true) return;
     this.webBotAuth.observe(message);
     this.pagePermissions?.observe(message);
     this.pageFonts.observe(message);
@@ -1704,6 +1830,20 @@ export class BrowserCdpClient {
       const requests = this.networkRequestsBySession.get(message.sessionId) ?? new Set();
       requests.add(message.params.requestId);
       this.networkRequestsBySession.set(message.sessionId, requests);
+    }
+    if (message?.method === "Network.responseReceived" && typeof message.sessionId === "string"
+        && message.params?.type === "Document"
+        && typeof message.params?.loaderId === "string"
+        && typeof message.params?.response?.status === "number") {
+      const targetId = this.targetsBySession.get(message.sessionId);
+      if (targetId) {
+        this.documentHttpStatusByTarget.set(targetId, {
+          loader_id: message.params.loaderId,
+          status: message.params.response.status,
+          status_text: typeof message.params.response.statusText === "string" ? message.params.response.statusText : "",
+          url: typeof message.params.response.url === "string" ? message.params.response.url : "",
+        });
+      }
     }
     if (["Network.loadingFinished", "Network.loadingFailed"].includes(message?.method)
         && typeof message.sessionId === "string" && typeof message.params?.requestId === "string") {
@@ -1740,8 +1880,12 @@ export class BrowserCdpClient {
         this.navigationHistoryByTarget?.delete(targetId);
         this.historyRevisionByTarget?.delete(targetId);
         this.pagePermissions?.dropTarget(targetId);
+        this.passwordCapture?.dropTarget(targetId);
         this.pageFonts.dropTarget(targetId);
+        this.visitedLinks?.dropTarget(targetId);
         this.dialogDefaults.delete(targetId);
+        this.documentHttpStatusByTarget.delete(targetId);
+        this.openNavigationOutcomesByTarget.delete(targetId);
         this.targetsByFrame.removeTarget(targetId);
         void this.frameSessions.removeTarget(targetId);
       }
@@ -1912,7 +2056,12 @@ export class CdpConnection {
     return !this.closed && this.socket.readyState === 1;
   }
 
-  send(method, params = {}, sessionId, { timeoutMs = this.requestTimeoutMs } = {}) {
+  send(method, params = {}, sessionId, { timeoutMs = this.requestTimeoutMs, signal } = {}) {
+    try {
+      assertNotCancelled(signal);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     if (!this.isOpen()) {
       return Promise.reject(
         new BrowserControllerError("browser_cdp_disconnected", "browser CDP connection is closed"),
@@ -1927,9 +2076,20 @@ export class CdpConnection {
     const caller = {};
     Error.captureStackTrace(caller);
     return new Promise((resolve, reject) => {
+      let timeout = null;
+      const onAbort = () => {
+        if (!this.pending.delete(id)) return;
+        clearTimeout(timeout);
+        reject(new BrowserActionError("browser_action_cancelled", "browser action was cancelled"));
+      };
+      const cleanup = () => {
+        clearTimeout(timeout);
+        signal?.removeEventListener("abort", onAbort);
+      };
       // App handlers remain owned until CDP answers or the connection retires.
-      const timeout = timeoutMs === null ? null : setTimeout(() => {
-        this.pending.delete(id);
+      timeout = timeoutMs === null ? null : setTimeout(() => {
+        if (!this.pending.delete(id)) return;
+        cleanup();
         const error = new BrowserControllerError(
           "browser_cdp_timeout",
           `browser CDP method ${method} timed out after ${timeoutMs}ms`,
@@ -1937,12 +2097,13 @@ export class CdpConnection {
         error.stack += caller.stack.replace(/^[^\n]*/, "");
         reject(error);
       }, timeoutMs);
-      this.pending.set(id, { method, sessionId, resolve, reject, timeout });
+      this.pending.set(id, { method, sessionId, resolve, reject, timeout, cleanup });
+      signal?.addEventListener("abort", onAbort, { once: true });
       try {
         this.socket.send(JSON.stringify(payload));
       } catch (error) {
-        clearTimeout(timeout);
         this.pending.delete(id);
+        cleanup();
         reject(normalizeControllerError(error));
       }
     });
@@ -2014,7 +2175,7 @@ export class CdpConnection {
       return;
     }
     this.pending.delete(message.id);
-    clearTimeout(pending.timeout);
+    pending.cleanup ? pending.cleanup() : clearTimeout(pending.timeout);
     if (message.error) {
       pending.reject(
         new BrowserControllerError(
@@ -2034,7 +2195,7 @@ export class CdpConnection {
     for (const [id, pending] of this.pending) {
       if (pending.sessionId !== sessionId) continue;
       this.pending.delete(id);
-      clearTimeout(pending.timeout);
+      pending.cleanup ? pending.cleanup() : clearTimeout(pending.timeout);
       pending.reject(new BrowserControllerError("browser_cdp_command_failed", `${pending.method}: Target closed`));
     }
   }
@@ -2047,7 +2208,7 @@ export class CdpConnection {
     for (const [id, pending] of this.pending) {
       if (pending.sessionId !== sessionId || pending.method !== method) continue;
       this.pending.delete(id);
-      clearTimeout(pending.timeout);
+      pending.cleanup ? pending.cleanup() : clearTimeout(pending.timeout);
       pending.reject(new BrowserControllerError("browser_cdp_command_failed", `${pending.method}: ${reason}`));
     }
   }
@@ -2065,7 +2226,7 @@ export class CdpConnection {
       });
     }
     for (const pending of this.pending.values()) {
-      clearTimeout(pending.timeout);
+      pending.cleanup ? pending.cleanup() : clearTimeout(pending.timeout);
       pending.reject(new BrowserControllerError(code, "browser CDP connection closed"));
     }
     this.pending.clear();

@@ -10,7 +10,7 @@ import {
   type SessionHistoryCursorState,
   type TranscriptEntry,
 } from "./cli-types.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 
 export const NO_SESSION_ID = "no-session"
 
@@ -30,7 +30,7 @@ export type DetachedCliTransitionState = {
   daemonDisconnected: false
   nextHistoryCursor: SessionHistoryCursorState
   statusLine: string
-  startState: WaitingRoomState
+  startState: RoomListState
 }
 
 export type AttachedCliTransitionState = {
@@ -47,9 +47,13 @@ export type AttachedCliTransitionState = {
   statusLine: string
 }
 
+function nonBlankOrFallback(value: string | undefined, fallback: string): string {
+  return typeof value === "string" && value.trim().length > 0 ? value : fallback
+}
+
 export function buildDetachedSessionState(options: CliOptions): RuntimeSession {
-  const workspace = options.workspace ?? process.cwd()
-  const worktree = options.worktree ?? workspace
+  const workspace = nonBlankOrFallback(options.workspace, process.cwd())
+  const worktree = nonBlankOrFallback(options.worktree, workspace)
   return {
     id: NO_SESSION_ID,
     project_id: "",
@@ -86,7 +90,7 @@ export function buildDetachedSessionState(options: CliOptions): RuntimeSession {
 
 export function deriveDetachedCliTransitionState(options: {
   cliOptions: CliOptions
-  startState: WaitingRoomState
+  startState: RoomListState
   message: string
 }): DetachedCliTransitionState {
   return {
@@ -105,7 +109,7 @@ export function deriveDetachedCliTransitionState(options: {
     daemonDisconnected: false,
     nextHistoryCursor: null,
     statusLine: options.message,
-    startState: resetWaitingRoomState(options.startState),
+    startState: resetRoomListState(options.startState),
   }
 }
 
@@ -129,7 +133,7 @@ export function deriveAttachedCliTransitionState(options: {
   }
 }
 
-function resetWaitingRoomState(state: WaitingRoomState): WaitingRoomState {
+function resetRoomListState(state: RoomListState): RoomListState {
   return {
     ...state,
     focus: "new",

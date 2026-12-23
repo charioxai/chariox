@@ -290,6 +290,28 @@ impl KernelGateway {
         self.links.lock().await.remove(kernel_id);
     }
 
+    /// Reads the receipt of a command `reader` sent under `sent_under`, whose own end does not
+    /// matter: `reader`'s access is checked instead.
+    pub(crate) async fn forward_receipt_read(
+        &self,
+        target: &str,
+        reader: &Origin,
+        sent_under: &Origin,
+        command_id: &str,
+        request: &LocalDaemonRequest,
+    ) -> Result<Value, GatewayError> {
+        self.ensure_access_live(reader, target)?;
+        self.send(
+            target,
+            sent_under,
+            command_id,
+            request,
+            REQUEST_DEADLINE,
+            ForwardAccess::Ended,
+        )
+        .await
+    }
+
     /// Tells `target` that the grant `origin` acted under has ended. The one request
     /// that is sent after its grant is gone, so it checks nothing about the grant.
     pub(crate) async fn forward_grant_ended(
@@ -511,7 +533,7 @@ impl KernelGateway {
         origin: &Origin,
     ) -> GatewayError {
         let notify = self.runtime_state.kernel_access_ended_notify();
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let notified = notify.notified();

@@ -287,3 +287,105 @@ fn a_shift_past_the_largest_time_is_refused_and_changes_nothing() {
         .is_err());
     assert_eq!(deadline_of(&fixture.store, "parent"), i64::MAX as u64 - 10);
 }
+
+#[test]
+fn live_leased_agent_wakes_returns_only_active_bound_wakes_and_ignores_history() {
+    let dir = crate::test_support::TestTempDir::new("live-leased-wakes");
+    let path = dir.path().join("state.db");
+    let store = DurableKernelStateStore::open(path.clone()).unwrap();
+
+    let sample_wake = |id: &str, state: &str| AgentWake {
+        id: id.into(),
+        task_id: format!("task-{id}"),
+        room_id: "room-1".into(),
+        agent_id: "agent-1".into(),
+        registration_id: format!("reg-{id}"),
+        kind: "process".into(),
+        label: id.into(),
+        state: state.into(),
+        created_at_ms: 1_000,
+        verified_at_ms: None,
+        next_due_ms: None,
+        interval_ms: None,
+        command: Vec::new(),
+        match_text: None,
+        matched_at_ms: None,
+        pid: None,
+        exit_code: None,
+        summary: String::new(),
+        detail: serde_json::Value::Null,
+        fire_count: 0,
+        missed_fires: 0,
+        last_fired_at_ms: None,
+        last_sequence: None,
+        last_delivery: None,
+        last_delivered_at_ms: None,
+        last_acknowledged_at_ms: None,
+        alerted_sequence: None,
+    };
+
+    {
+        let db = Connection::open(&path).unwrap();
+        for i in 0..50 {
+            let wake = sample_wake(&format!("hist-{i}"), "fired");
+            db.execute(
+                "INSERT INTO agent_wakes(id,task_id,room_id,agent_id,payload) VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    wake.id,
+                    wake.task_id,
+                    wake.room_id,
+                    wake.agent_id,
+                    serde_json::to_string(&wake).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        for (id, state, bound) in [
+            ("local-running", "running", false),
+            ("leased-fired", "fired", true),
+            ("leased-running", "running", true),
+            ("leased-cancelling", "cancelling", true),
+        ] {
+            let wake = sample_wake(id, state);
+            db.execute(
+                "INSERT INTO agent_wakes(id,task_id,room_id,agent_id,payload) VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    wake.id,
+                    wake.task_id,
+                    wake.room_id,
+                    wake.agent_id,
+                    serde_json::to_string(&wake).unwrap()
+                ],
+            )
+            .unwrap();
+            if bound {
+                db.execute(
+                    "INSERT INTO agent_leased_wake_bindings(id,payload) VALUES(?1,?2)",
+                    params![id, "{}"],
+                )
+                .unwrap();
+            }
+        }
+        let plan: Vec<String> = db
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT w.payload FROM agent_leased_wake_bindings b \
+                 INNER JOIN agent_wakes w ON w.id = b.id \
+                 WHERE json_extract(w.payload,'$.state') IN ('starting','running','cancelling') \
+                 ORDER BY w.rowid",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let joined = plan.join(" | ");
+        assert!(
+            !joined.contains("SCAN w") && joined.contains("SEARCH w USING"),
+            "expected query plan to use an index seek on agent_wakes instead of scanning historical wakes, got: {joined}"
+        );
+    }
+
+    let live = store.live_leased_agent_wakes().unwrap();
+    let ids: Vec<&str> = live.iter().map(|w| w.id.as_str()).collect();
+    assert_eq!(ids, vec!["leased-running", "leased-cancelling"]);
+}

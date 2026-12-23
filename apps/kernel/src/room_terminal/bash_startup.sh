@@ -65,5 +65,9 @@ else
 fi
 # Nested shells must install their own integration.
 export -n PROMPT_COMMAND PS0
+if [[ -n "${CHARIOX_MACOS_CLIPBOARD_NOTICE-}" ]]; then
+  printf '%s\n' "$CHARIOX_MACOS_CLIPBOARD_NOTICE"
+  unset CHARIOX_MACOS_CLIPBOARD_NOTICE
+fi
 # Bash already expanded the original one-shot hook: run this first prompt too.
 __chariox_prompt

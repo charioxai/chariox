@@ -526,8 +526,24 @@ fn routed_family_policy(first: &str, tokens: &[String]) -> Option<MetaCommandExe
                 | "answer" | "pass" | "withdraw" | "usage" | "profiles" | "settings" | "resume"
                 | "parent",
             ) => Some(MetaCommandExecutionPolicy::Routed),
+            Some("sub-agents")
+                if matches!(
+                    tokens.get(2).map(String::as_str),
+                    Some("hide" | "show" | "unhide")
+                ) =>
+            {
+                Some(MetaCommandExecutionPolicy::Routed)
+            }
+            Some("wait")
+                if matches!(
+                    tokens.get(2).map(String::as_str),
+                    Some("cancel" | "cancel-all")
+                ) =>
+            {
+                Some(MetaCommandExecutionPolicy::Routed)
+            }
             _ => Some(MetaCommandExecutionPolicy::NotRouted {
-                message: "only `agent list|status|spawn|move|focus|alias|delete|hide|show|cancel|steer|message|promote|withdraw-reply|deadline|children|revoke|answer|pass|withdraw|usage|profiles|settings|resume|parent` are routed for metaagent command execution yet".to_string(),
+                message: "only `agent list|status|spawn|move|focus|alias|delete|hide|show|sub-agents|wait|cancel|steer|message|promote|withdraw-reply|deadline|children|revoke|answer|pass|withdraw|usage|profiles|settings|resume|parent` are routed for metaagent command execution yet".to_string(),
             }),
         },
         "workflow" => match tokens.get(1).map(String::as_str) {
@@ -642,7 +658,7 @@ fn routed_family_policy(first: &str, tokens: &[String]) -> Option<MetaCommandExe
             Some(MetaCommandExecutionPolicy::Routed)
         }
         // Camera actions validate their action and JSON options in `camera::command_request` (Row 1157).
-        "camera" => Some(MetaCommandExecutionPolicy::Routed),
+        "camera" | "location" => Some(MetaCommandExecutionPolicy::Routed),
         "vault" => match tokens.get(1).map(String::as_str) {
             Some("uses") => Some(MetaCommandExecutionPolicy::Routed),
             _ => Some(MetaCommandExecutionPolicy::NotRouted {
@@ -653,6 +669,13 @@ fn routed_family_policy(first: &str, tokens: &[String]) -> Option<MetaCommandExe
         "calls" | "recents" | "contacts" | "notifications" | "inbox" | "settings" | "device" => {
             Some(MetaCommandExecutionPolicy::Routed)
         }
+        // Rows 883/908: `ui changes` and `ui batch` stay off the tool catalog.
+        "ui" => match tokens.get(1).map(String::as_str) {
+            Some("changes" | "batch") => Some(MetaCommandExecutionPolicy::Routed),
+            _ => Some(MetaCommandExecutionPolicy::NotRouted {
+                message: "routed UI commands: `ui changes '<json>'` and `ui batch '<json>'`".to_string(),
+            }),
+        },
         "credential" | "credentials" => match tokens.get(1).map(String::as_str) {
             Some("list" | "ls" | "get" | "show" | "upsert-json" | "remove") => {
                 Some(MetaCommandExecutionPolicy::Routed)

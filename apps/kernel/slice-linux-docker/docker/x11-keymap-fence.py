@@ -50,6 +50,10 @@ def recorded_messages(value, order):
 
 def keymap_contains(data, order, request, code, keysym):
     """Check the recycled row, not an unrelated occurrence in a whole map."""
+    if (not isinstance(data, (bytes, bytearray)) or order not in ('<', '>')
+            or type(code) is not int or not 8 <= code <= 255
+            or type(keysym) is not int or keysym <= 0):
+        return False
     try:
         if len(data) < 32 or len(data) != 32 + struct.unpack_from(order + 'I', data, 4)[0] * 4:
             return False
@@ -69,8 +73,12 @@ def keymap_contains(data, order, request, code, keysym):
             offset = 40
             if present & 1:
                 for _ in range(data[15]):
+                    if offset + 7 > len(data):
+                        return False
                     entries, preserve = data[offset + 5:offset + 7]
                     offset += 8 + entries * (12 if preserve else 8)
+                    if offset > len(data):
+                        return False
             first, count = data[17], data[20]
             if not first <= code < first + count:
                 return False
@@ -80,7 +88,7 @@ def keymap_contains(data, order, request, code, keysym):
                 symbols = struct.unpack_from(order + 'I' * size, data, offset)
                 offset += size * 4
         return keysym in symbols and all(symbol in (0, keysym) for symbol in symbols)
-    except (IndexError, struct.error):
+    except (IndexError, ValueError, struct.error):
         return False
 
 
@@ -93,6 +101,7 @@ class KeymapFence:
         self.received = threading.Event()
         self.ping_received = threading.Event()
         self.ping_nonce = None
+        self.code = None
         self.wanted = None
         self.failed = False
         self.requests = {}
@@ -155,7 +164,7 @@ class KeymapFence:
                 key = (value.id_base, sequence)
                 if value.category == record.FromClient:
                     if data[0] == 25:
-                        if (len(data) == 44 and value.id_base == self.focus_client
+                        if (self.ping_nonce is not None and len(data) == 44 and value.id_base == self.focus_client
                                 and data[12] & 0x7f == X.ClientMessage and data[13] == 32
                                 and struct.unpack_from(order + 'I', data, 20)[0] == self.protocol_atom
                                 and struct.unpack_from(order + 'III', data, 24) ==
@@ -171,7 +180,7 @@ class KeymapFence:
                         return
                 else:
                     request = self.requests.pop(key, None)
-                    if self.wanted is not None and request is not None and keymap_contains(data, order, request, self.code, self.wanted):
+                    if self.wanted is not None and self.code is not None and request is not None and keymap_contains(data, order, request, self.code, self.wanted):
                         self.received.set()
 
     def run(self):

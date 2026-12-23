@@ -1,11 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-09 / MP-10 / MP-11 orchestrate-one-room: a real cheap orchestrator agent in Room R on kernel A runs a
 // team inside R with only its own tools (room commands, agent messages, events, chariox-reach): it spawns two workers,
 // one asked onto kernel B, gives them tasks and deadlines, follows them, answers a decision, steers one and collects
 // their files. The driver never helps unless a step stalls; it records what the orchestrator did, the wall time and
 // the model turns and tokens each wake cost. Findings drill: every step is reported, none is asserted to pass.
+import { relayTestIssuer } from "../lib/relay-test-issuer.mjs"
 import { spawn, execFileSync } from "node:child_process"
 import http from "node:http"
-import { createHmac, createHash, randomBytes, randomUUID } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, statSync, writeFileSync, rmSync } from "node:fs"
 import { createServer } from "node:net"
 import { resolve, join, dirname } from "node:path"
@@ -41,12 +43,10 @@ const note = (name, data = {}) => {
 }
 const redact = text => String(text).replace(/sk-ant-[A-Za-z0-9_-]+/g, "<redacted>")
 const env = { PATH: process.env.PATH, NODE_OPTIONS: "--max-old-space-size=3072", IS_SANDBOX: "1", SHELL: "/bin/bash" }
-const secret = randomBytes(32).toString("base64url"), issuer = `orch-${randomUUID()}`
+const testIssuer = relayTestIssuer(), issuer = `orch-${randomUUID()}`
 function token(subject, kind, actions, thumbprint, targets) {
-  const head = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")
-  const body = Buffer.from(JSON.stringify({ iss: issuer, sub: subject, subject_kind: kind, realm_id: issuer, allowed_actions: actions,
-    allowed_targets: targets ?? null, ...(thumbprint ? { public_key_thumbprint: thumbprint } : {}), iat: Math.floor(Date.now() / 1000) - 1, exp: Math.floor(Date.now() / 1000) + 7200, jti: randomUUID(), user_id: "local" })).toString("base64url")
-  return `${head}.${body}.${createHmac("sha256", secret).update(`${head}.${body}`).digest("base64url")}`
+  return testIssuer.sign({ iss: issuer, sub: subject, subject_kind: kind, realm_id: issuer, allowed_actions: actions,
+    allowed_targets: targets ?? null, ...(thumbprint ? { public_key_thumbprint: thumbprint } : {}), iat: Math.floor(Date.now() / 1000) - 1, exp: Math.floor(Date.now() / 1000) + 7200, jti: randomUUID(), user_id: "local" })
 }
 async function freePort() {
   const server = createServer()
@@ -185,7 +185,7 @@ async function main() {
   note("binaries", { kernel: createHash("sha256").update(readFileSync(binary)).digest("hex"), relay: existsSync(relayBinary) ? createHash("sha256").update(readFileSync(relayBinary)).digest("hex") : null })
   const relayPort = await freePort()
   mkdirSync(join(root, "relay"), { mode: 0o700 })
-  if (flags.get("--single") !== "yes") start(relayBinary, { HOME: root, CHARIOX_HOME: join(root, "relay"), CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: issuer, CHARIOX_RELAY_SCOPED_HMAC_SECRET: secret }, "relay")
+  if (flags.get("--single") !== "yes") start(relayBinary, { HOME: root, CHARIOX_HOME: join(root, "relay"), CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: issuer, ...testIssuer.env }, "relay")
   const single = flags.get("--single") === "yes"
   // --owner-profile: the kernels start the way a managed kernel does, with their owner's profile in the environment and a loopback stand-in for the few Cloud endpoints
   // they use (local-owner-cloud.test-support.mjs), so peer agents of other kernels act for the one owner of the local relay's realm.

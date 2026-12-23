@@ -1,3 +1,4 @@
+use crate::app::PromptProviderRun;
 use crate::error::DaemonError;
 use crate::provider::ProviderRunState;
 use crate::session::PromptQueueItem;
@@ -24,12 +25,34 @@ impl<'a> KernelAgentService<'a> {
 
     // Activation may synchronously finish a provider launch. A runtime queue
     // promoter owns dispatch separately, so this step never consumes the head.
-    pub(crate) fn prepare_queued_prompt_provider_run(
+    fn prepare_queued_prompt_provider_run(
         &mut self,
         session_id: &str,
         agent_id: &str,
         prompt: &PromptQueueItem,
     ) -> Result<String, DaemonError> {
+        let (run, fresh_context) =
+            self.start_queued_prompt_provider_run(session_id, agent_id, prompt)?;
+        let provider_run_id = self.app.initialize_prompt_provider_run(run)?;
+        crate::app::workflow_runtime::bind_workflow_prompt_provider_run(
+            self.app,
+            session_id,
+            agent_id,
+            prompt,
+            fresh_context,
+            provider_run_id,
+        )
+    }
+
+    /// The run a queued prompt goes to, without its provider handshake, and whether it is a
+    /// workflow turn with fresh context, which
+    /// [`crate::app::workflow_runtime::bind_workflow_prompt_provider_run`] then binds.
+    pub(crate) fn start_queued_prompt_provider_run(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &PromptQueueItem,
+    ) -> Result<(PromptProviderRun, bool), DaemonError> {
         // A substitute admitted for this turn already serves it: that run is the
         // turn's run, never admitted again on the agent's configured account.
         if let Some(run) = self
@@ -43,10 +66,10 @@ impl<'a> KernelAgentService<'a> {
                         .is_some_and(|turn| turn.serves(prompt))
             })
         {
-            return Ok(run.id().to_string());
+            return Ok((PromptProviderRun::Ready(run.id().to_string()), false));
         }
         if crate::app::workflow_runtime::is_workflow_prompt_source(prompt.source_attachment_id()) {
-            crate::app::workflow_runtime::ensure_workflow_provider_run_for_prompt_from_runtime(
+            crate::app::workflow_runtime::start_workflow_provider_run_for_prompt_from_runtime(
                 self.app, session_id, agent_id, prompt,
             )
         } else if crate::app::RemoteLeaseRuntime::new(self.app).is_leased_workflow_backing_prompt(
@@ -54,12 +77,14 @@ impl<'a> KernelAgentService<'a> {
             agent_id,
             prompt.id(),
         ) {
-            crate::scheduler::runtime::ensure_workflow_provider_run_for_agent(
+            crate::scheduler::runtime::start_workflow_provider_run_for_agent(
                 self.app, session_id, agent_id,
             )
+            .map(|run| (run, false))
         } else {
             self.app
-                .ensure_prompt_provider_run_for_turn(session_id, agent_id, prompt.id())
+                .start_prompt_provider_run_for_turn(session_id, agent_id, prompt.id())
+                .map(|run| (run, false))
         }
     }
 
@@ -263,6 +288,32 @@ impl<'a> KernelAgentService<'a> {
                     active.id()
                 ),
             });
+        }
+        // A queued `/goal` starts its goal with its own turn (Row 1465). The runtime dispatcher
+        // starts it when it binds the run; a queued turn this path sends (after a completed,
+        // cancelled or failed turn) starts it here.
+        if let Some(goal) = active.pending_goal().cloned() {
+            let owner = self
+                .app
+                .sessions
+                .get_session(session_id)?
+                .owner_user_id()
+                .to_string();
+            if let Err(error) = self.app.durable_state_store().agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::StartGoal {
+                    task: active.id().into(),
+                    owner,
+                    objective: goal.objective,
+                    minutes: goal.minutes,
+                    now: crate::session::unix_epoch_ms(),
+                },
+            ) {
+                crate::logging::warn_with_fields(
+                    "runtime.agent_goal",
+                    "a queued goal did not start with its turn",
+                    serde_json::json!({"room_id": session_id, "agent_id": agent_id, "prompt_id": active.id(), "error": error.to_string()}),
+                );
+            }
         }
         let source_attachment_id = self
             .app

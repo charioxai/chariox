@@ -96,3 +96,31 @@ test('MP-08/MP-10: the real controller returns a definitive memory error before 
     assert.equal(result.error.message, new BrowserMemoryPressureError().message);
   } finally { await browser.close(); }
 });
+
+test('Row 1449: failed pressure notification does not throttle immediate retry and healthy requireHeadroom reads memory once', async () => {
+  let reads = 0;
+  let free = 2048 * MiB;
+  let failSend = true;
+  const sent = [];
+  const connection = {
+    isOpen: () => true,
+    async send(method, params) {
+      sent.push([method, params.level]);
+      if (failSend) throw new Error('transient CDP error');
+    },
+  };
+  const memory = new BrowserMemory({ availableMemory: () => { reads++; return free; } });
+  memory.watch(connection);
+  try {
+    await memory.requireHeadroom();
+    assert.equal(reads, 1, 'healthy requireHeadroom must not poll availableMemory twice');
+
+    free = 700 * MiB;
+    await assert.rejects(memory.reclaim(), /transient CDP error/);
+    assert.equal(sent.length, 1);
+
+    failSend = false;
+    await memory.reclaim();
+    assert.equal(sent.length, 2, 'failed pressure notification must not suppress immediate retry');
+  } finally { memory.close(); }
+});

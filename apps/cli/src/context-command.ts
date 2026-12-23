@@ -18,7 +18,7 @@ export async function runContextCommand(argv: string[]): Promise<boolean> {
     const arg = argv[i]!
     if (arg === "--kernel-url" || arg === "--socket") {
       const value = argv[++i]
-      if (!value || connection.length) throw new Error(usage)
+      if (!value || !value.trim() || connection.length) throw new Error(usage)
       connection.push(arg, value)
     } else args.push(arg)
   }
@@ -28,7 +28,7 @@ export async function runContextCommand(argv: string[]): Promise<boolean> {
   }
   const options = parseArgs(connection)
   let request: unknown
-  if (args[0] === "copy" && args.length === 2) {
+  if (args[0] === "copy" && args.length === 2 && args[1]!.trim()) {
     const file = await open(args[1]!, constants.O_RDONLY | constants.O_NONBLOCK)
     let selection: OwnerManagedContextTransfer
     try {
@@ -36,22 +36,31 @@ export async function runContextCommand(argv: string[]): Promise<boolean> {
       const bytes = Buffer.alloc(128 * 1024 + 1)
       const { bytesRead } = await file.read(bytes, 0, bytes.length, 0)
       if (bytesRead === bytes.length) throw new Error("Context selection exceeds its size limit")
-      try { selection = JSON.parse(bytes.subarray(0, bytesRead).toString("utf8")) as OwnerManagedContextTransfer }
+      let parsed: unknown
+      try { parsed = JSON.parse(bytes.subarray(0, bytesRead).toString("utf8")) }
       catch { throw new Error("Invalid context selection JSON") }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        throw new Error("Invalid context selection JSON")
+      }
+      selection = parsed as OwnerManagedContextTransfer
     } finally { await file.close() }
     // The kernel validates selection shape, ownership and inventory; clients
     // cannot supply a ticket, source identity, credentials or plan digest.
     request = startOwnerManagedContextTransferRequest(selection)
-  } else if (args[0] === "status" && args.length === 2) {
+  } else if (args[0] === "status" && args.length === 2 && args[1]!.trim()) {
     request = getManagedContextTransferStatusRequest(args[1]!)
-  } else if (args[0] === "launch-target" && args.length === 3) {
+  } else if (args[0] === "launch-target" && args.length === 3 && args[1]!.trim() && args[2]!.trim()) {
     request = getManagedContextLaunchTargetRequest(args[1]!, args[2]!)
   } else throw new Error(usage)
   const client = new LocalIpcClient(options.kernelUrl ?? options.socketPath ?? defaultKernelEndpoint())
   try {
-    const response = await client.send<Record<string, unknown>>(request)
-    if ("Error" in response) throw new Error(JSON.stringify(response.Error))
-    process.stdout.write(`${JSON.stringify(response)}\n`)
+    const response = await client.send<unknown>(request)
+    if (typeof response !== "object" || response === null || Array.isArray(response)) {
+      throw new Error("Unexpected kernel response")
+    }
+    const record = response as Record<string, unknown>
+    if (Object.hasOwn(record, "Error")) throw new Error(JSON.stringify(record.Error))
+    process.stdout.write(`${JSON.stringify(record)}\n`)
   } finally { await client.close() }
   return true
 }

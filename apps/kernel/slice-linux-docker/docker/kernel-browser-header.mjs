@@ -67,56 +67,73 @@ export class BrowserHeaderState {
     for (const tab of tabs) {
       const key = JSON.stringify([tab.target_id, tab.document_id, tab.url]);
       let entry = this.tabs.get(tab.tab_id);
-      if (entry?.key !== key) { entry = { key, checked: -Infinity, pending: false, value: empty() }; this.tabs.set(tab.tab_id, entry); }
-      if (entry.pending || performance.now() - entry.checked < (tab.tab_id === active ? 250 : 5000)) continue;
-      entry.pending = true; entry.checked = performance.now();
+      if (entry?.key !== key) { entry = { key, checked: -Infinity, iconChecked: -Infinity, historyPending: false, iconPending: false, value: empty() }; this.tabs.set(tab.tab_id, entry); }
+      const interval = tab.tab_id === active ? 250 : 5000;
+      const now = performance.now();
       // History is independent of a slow icon. Retired documents discard late
       // metadata; the page and its input never wait for an icon download.
-      const revision = browser.historyRevisionByTarget?.get(tab.target_id) ?? 0;
-      const liveBefore = liveCommittedDocumentId(browser, tab.target_id);
-      if (liveBefore && liveBefore !== tab.document_id) {
-        entry.pending = false;
-        entry.checked = -Infinity;
-        continue;
-      }
-      entry.history = Promise.resolve().then(() => browser.resolvePageTarget(tab.target_id)).then(async ({ connection, sessionId }) => {
-        const h = await connection.send('Page.getNavigationHistory', {}, sessionId);
-        if (this.tabs.get(tab.tab_id) !== entry) return;
-        // Discard results from retired revisions or when CDP has committed a newer document than tab metadata.
-        const liveAfter = liveCommittedDocumentId(browser, tab.target_id);
-        if ((browser.historyRevisionByTarget?.get(tab.target_id) ?? 0) !== revision
-          || (liveAfter && liveAfter !== tab.document_id)) {
+      if (!entry.historyPending && now - entry.checked >= interval) {
+        const revision = browser.historyRevisionByTarget?.get(tab.target_id) ?? 0;
+        const liveBefore = liveCommittedDocumentId(browser, tab.target_id);
+        if (liveBefore && liveBefore !== tab.document_id) {
           entry.checked = -Infinity;
-          return;
+        } else {
+          entry.historyPending = true;
+          entry.checked = now;
+          entry.history = Promise.resolve().then(() => browser.resolvePageTarget(tab.target_id)).then(async ({ connection, sessionId }) => {
+            const h = await connection.send('Page.getNavigationHistory', {}, sessionId);
+            if (this.tabs.get(tab.tab_id) !== entry) return;
+            // Discard results from retired revisions or when CDP has committed a newer document than tab metadata.
+            const liveAfter = liveCommittedDocumentId(browser, tab.target_id);
+            if ((browser.historyRevisionByTarget?.get(tab.target_id) ?? 0) !== revision
+              || (liveAfter && liveAfter !== tab.document_id)) {
+              entry.checked = -Infinity;
+              return;
+            }
+            const known = Array.isArray(h?.entries) && Number.isInteger(h.currentIndex) && h.currentIndex >= 0 && h.currentIndex < h.entries.length;
+            if (known) {
+              (browser.navigationHistoryByTarget ??= new Map()).set(tab.target_id, { documentId: tab.document_id, revision, currentIndex: h.currentIndex, entries: h.entries.map(e => ({ id: e.id, url: e.url })) });
+              recordHistoryEntryDocument(browser, tab.target_id, h.entries[h.currentIndex]?.id, tab.document_id);
+            }
+            const curUrl = known ? h.entries[h.currentIndex]?.url ?? tab.url : null;
+            if (this.tabHistory) {
+              const observed = this.tabHistory.observe(tab.tab_id, h, {
+                connection, sessionId, deferred: this.isDeferred?.(tab.tab_id) === true,
+              });
+              this.commit(tab.tab_id, entry, {
+                can_go_back: observed.can_go_back,
+                can_go_forward: observed.can_go_forward,
+                back_url: observed.live_back_entry ? knownCrossDocumentHistoryUrl(browser, tab.target_id, observed.live_back_entry, curUrl, tab.document_id) : null,
+                forward_url: observed.live_forward_entry ? knownCrossDocumentHistoryUrl(browser, tab.target_id, observed.live_forward_entry, curUrl, tab.document_id) : null,
+              });
+              if (observed.changed) this.onHistoryChanged?.();
+              return;
+            }
+            this.commit(tab.tab_id, entry, {
+              can_go_back: known ? h.currentIndex > 0 : null,
+              can_go_forward: known ? h.currentIndex + 1 < h.entries.length : null,
+              back_url: known && h.currentIndex > 0 ? knownCrossDocumentHistoryUrl(browser, tab.target_id, h.entries[h.currentIndex - 1], curUrl, tab.document_id) : null,
+              forward_url: known && h.currentIndex + 1 < h.entries.length ? knownCrossDocumentHistoryUrl(browser, tab.target_id, h.entries[h.currentIndex + 1], curUrl, tab.document_id) : null,
+            });
+          }).catch(() => {
+            if (this.tabs.get(tab.tab_id) !== entry) return;
+            const liveAfter = liveCommittedDocumentId(browser, tab.target_id);
+            if ((browser.historyRevisionByTarget?.get(tab.target_id) ?? 0) !== revision
+              || (liveAfter && liveAfter !== tab.document_id)) {
+              entry.checked = -Infinity;
+              return;
+            }
+            this.commit(tab.tab_id, entry, { can_go_back: null, can_go_forward: null, back_url: null, forward_url: null });
+          }).finally(() => { entry.historyPending = false; });
         }
-        const known = Array.isArray(h?.entries) && Number.isInteger(h.currentIndex) && h.currentIndex >= 0 && h.currentIndex < h.entries.length;
-        if (known) {
-          (browser.navigationHistoryByTarget ??= new Map()).set(tab.target_id, { documentId: tab.document_id, revision, currentIndex: h.currentIndex, entries: h.entries.map(e => ({ id: e.id, url: e.url })) });
-          recordHistoryEntryDocument(browser, tab.target_id, h.entries[h.currentIndex]?.id, tab.document_id);
-        }
-        const curUrl = known ? h.entries[h.currentIndex]?.url ?? tab.url : null;
-        if (this.tabHistory) {
-          const observed = this.tabHistory.observe(tab.tab_id, h, {
-            connection, sessionId, deferred: this.isDeferred?.(tab.tab_id) === true,
-          });
-          this.commit(tab.tab_id, entry, {
-            can_go_back: observed.can_go_back,
-            can_go_forward: observed.can_go_forward,
-            back_url: observed.live_back_entry ? knownCrossDocumentHistoryUrl(browser, tab.target_id, observed.live_back_entry, curUrl, tab.document_id) : null,
-            forward_url: observed.live_forward_entry ? knownCrossDocumentHistoryUrl(browser, tab.target_id, observed.live_forward_entry, curUrl, tab.document_id) : null,
-          });
-          if (observed.changed) this.onHistoryChanged?.();
-          return;
-        }
-        this.commit(tab.tab_id, entry, {
-          can_go_back: known ? h.currentIndex > 0 : null,
-          can_go_forward: known ? h.currentIndex + 1 < h.entries.length : null,
-          back_url: known && h.currentIndex > 0 ? knownCrossDocumentHistoryUrl(browser, tab.target_id, h.entries[h.currentIndex - 1], curUrl, tab.document_id) : null,
-          forward_url: known && h.currentIndex + 1 < h.entries.length ? knownCrossDocumentHistoryUrl(browser, tab.target_id, h.entries[h.currentIndex + 1], curUrl, tab.document_id) : null,
-        });
-      }).catch(() => this.commit(tab.tab_id, entry, { can_go_back: null, can_go_forward: null, back_url: null, forward_url: null }));
-      const icon = Promise.resolve().then(() => groups?.favicon?.(tab.target_id) ?? null).then(value => this.commit(tab.tab_id, entry, { favicon_png_base64: value }), () => {});
-      void Promise.allSettled([entry.history, icon]).finally(() => { entry.pending = false; });
+      }
+      if (!entry.iconPending && now - entry.iconChecked >= interval) {
+        entry.iconPending = true;
+        entry.iconChecked = now;
+        void Promise.resolve().then(() => groups?.favicon?.(tab.target_id) ?? null)
+          .then(value => this.commit(tab.tab_id, entry, { favicon_png_base64: value }), () => {})
+          .finally(() => { entry.iconPending = false; });
+      }
     }
   }
 }

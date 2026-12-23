@@ -65,7 +65,8 @@ function installNoteObserver() {
     }
     return result;
   };
-  let protectedVariants = [];
+  let protectedVariants = [], dirty = true;
+  const markDirty = () => { dirty = true; };
   const contextBoundary = (text, at, direction) => {
     for (let i=0;i<64 && (direction<0?at>0:at<text.length);i++) {
       if (direction>0) at+=text.codePointAt(at)>0xffff?2:1;
@@ -84,6 +85,7 @@ function installNoteObserver() {
     return at>=0 && at<end;
   });
   const capture = (variants=protectedVariants) => {
+    dirty=false;
     protectedVariants=variants;
     const selection = document.getSelection();
     if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
@@ -105,8 +107,8 @@ function installNoteObserver() {
     const rect = box(range); if (!rect) return null;
     return { quote: { exact, prefix:indexed.text.slice(before,start).toWellFormed(), suffix:indexed.text.slice(end,after).toWellFormed() }, box_css:rect, hint:JSON.stringify({start,end}) };
   };
-  document.addEventListener('selectionchange',()=>capture());
-  new MutationObserver(()=>{ capture(); }).observe(document.documentElement,{subtree:true,childList:true,characterData:true});
+  document.addEventListener('selectionchange',markDirty);
+  new MutationObserver(markDirty).observe(document.documentElement,{subtree:true,childList:true,characterData:true});
   globalThis.__charioxNotes=Object.freeze({capture});
   return true;
 }
@@ -160,6 +162,7 @@ export async function observeBrowserNote(browser, request) {
         const owner=await connection.send('DOM.getFrameOwner',{frameId:item.frame.id},sessionId);
         const {executionContextId}=await connection.send('Page.createIsolatedWorld',{frameId:item.parent.frame.id,worldName:'chariox-controller-focus',grantUniveralAccess:false},sessionId);
         const {object}=await connection.send('DOM.resolveNode',{backendNodeId:owner.backendNodeId,executionContextId},sessionId);
+        if (!object?.objectId) return false;
         try {
           const result=await connection.send('Runtime.callFunctionOn',{objectId:object.objectId,functionDeclaration:OWNER_PROTECTED_FUNCTION,returnByValue:true},sessionId);
           return !result.exceptionDetails && result.result?.value===false;

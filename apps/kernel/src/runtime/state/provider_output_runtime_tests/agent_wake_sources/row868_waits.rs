@@ -309,6 +309,124 @@ async fn path_3_a_declared_wait_ends_when_the_next_turn_starts_and_holds_no_mess
     );
 }
 
+#[tokio::test]
+async fn row868_stated_wait_backstop_ends_when_next_turn_starts_and_preserves_ordinary_timers() {
+    let team = team_with("row868-backstop-clear", None, false).await;
+    let now = crate::session::unix_epoch_ms();
+    let store = &team.runtime.owned.durable_state_store;
+
+    let mut backstop = crate::runtime::state::tool_dispatch::agent_wakes::new_wake(
+        &team.task,
+        "timer",
+        format!(
+            "{}: Awaiting the process exit code",
+            crate::runtime::state::stranded_agent::BACKSTOP_LABEL
+        ),
+        now,
+    );
+    backstop.state = "scheduled".into();
+    backstop.next_due_ms = Some(now + 120_000);
+    backstop.detail = serde_json::json!({"kernel_origin": "stated_wait_backstop"});
+    team.runtime
+        .owned
+        .arm_wake_source(&team.task, &backstop)
+        .unwrap();
+
+    // An ordinary caller timer whose label happens to start with BACKSTOP_LABEL must survive.
+    let mut ordinary = crate::runtime::state::tool_dispatch::agent_wakes::new_wake(
+        &team.task,
+        "timer",
+        format!(
+            "{}: caller timer",
+            crate::runtime::state::stranded_agent::BACKSTOP_LABEL
+        ),
+        now,
+    );
+    ordinary.state = "scheduled".into();
+    ordinary.next_due_ms = Some(now + 120_000);
+    team.runtime
+        .owned
+        .arm_wake_source(&team.task, &ordinary)
+        .unwrap();
+
+    // The turn that armed the backstop does not clear it.
+    team.runtime
+        .end_waits_at_turn_start(&team.room, &team.child, Some(&team.task.prompt_id));
+    assert_eq!(
+        store.agent_wake(&backstop.id).unwrap().unwrap().state,
+        "scheduled"
+    );
+    assert_eq!(
+        store.agent_wake(&ordinary.id).unwrap().unwrap().state,
+        "scheduled"
+    );
+
+    // Any later kernel-started turn clears the earlier stated-wait backstop without waking,
+    // while keeping ordinary caller timers scheduled.
+    team.runtime.start_active_turn_with_trace_id(
+        &team.room,
+        &team.child,
+        "a-later-prompt",
+        &team.child_run,
+        "trace-row868-later-turn",
+    );
+    assert_eq!(
+        store.agent_wake(&backstop.id).unwrap().unwrap().state,
+        "cancelled",
+        "later kernel turn must clear earlier stated_wait_backstop timer"
+    );
+    assert_eq!(
+        store.agent_wake(&ordinary.id).unwrap().unwrap().state,
+        "scheduled",
+        "ordinary caller timer must remain scheduled when a later turn starts"
+    );
+    assert!(
+        store
+            .agent_inbox(&team.room, &team.child, 0)
+            .unwrap()
+            .iter()
+            .filter(|event| event.source_id == backstop.id)
+            .all(|event| event.state == "handled"),
+        "clearing stated_wait_backstop starts no turn"
+    );
+
+    // A provider-started turn (prompt: None) also clears a stated-wait backstop while
+    // preserving ordinary caller timers.
+    let mut provider_turn_backstop = crate::runtime::state::tool_dispatch::agent_wakes::new_wake(
+        &team.task,
+        "timer",
+        format!(
+            "{}: Waiting for provider callback",
+            crate::runtime::state::stranded_agent::BACKSTOP_LABEL
+        ),
+        now,
+    );
+    provider_turn_backstop.state = "scheduled".into();
+    provider_turn_backstop.next_due_ms = Some(now + 120_000);
+    provider_turn_backstop.detail = serde_json::json!({"kernel_origin": "stated_wait_backstop"});
+    team.runtime
+        .owned
+        .arm_wake_source(&team.task, &provider_turn_backstop)
+        .unwrap();
+
+    team.runtime
+        .end_waits_at_turn_start(&team.room, &team.child, None);
+    assert_eq!(
+        store
+            .agent_wake(&provider_turn_backstop.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        "cancelled",
+        "provider-started turn must clear earlier stated_wait_backstop timer"
+    );
+    assert_eq!(
+        store.agent_wake(&ordinary.id).unwrap().unwrap().state,
+        "scheduled",
+        "ordinary caller timer must remain scheduled on provider-started turn"
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn path_4_a_command_below_the_providers_shell_is_adopted_and_its_servers_are_not() {

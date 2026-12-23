@@ -1,0 +1,7 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+export { dictationCalls } from "./dictation-requests.js"
+export { dictationMinimumProtocolVersion, dictationProviders, DictationServiceError, type DictationCalls } from "./kernel-dictation.js"
+export { copyDictation, type DictationCopyResult } from "./transfer.js"
+export { createKernelDictationPort } from "./kernel-dictation-port.js"
+export { followDictationModel, viewOfStatus, type DictationModelView } from "./model-download.js"

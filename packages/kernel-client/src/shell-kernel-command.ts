@@ -62,13 +62,14 @@ export async function executeKernelCommand(
     return { ok: false, message: "usage: kernel health|status|remote-runtime|runtime|debug-bundle [label]|delete" }
   }
   const response = await deps.client.send(deleteKernelRequest())
-  const payload = expectVariant<{ kernel_id: string; deleted_sessions: RuntimeSession[] }>(response, "KernelDeleted")
+  const payload = expectVariant<{ kernel_id: string; deleted_sessions?: RuntimeSession[] }>(response, "KernelDeleted")
+  const deletedSessions = Array.isArray(payload?.deleted_sessions) ? payload.deleted_sessions : []
   const deletedCurrentSession = context.sessionId
-    ? payload.deleted_sessions.some((session) => session.id === context.sessionId)
+    ? deletedSessions.some((session) => session?.id === context.sessionId)
     : false
   return {
     ok: true,
-    message: `deleted kernel ${payload.kernel_id} (${payload.deleted_sessions.length} session${payload.deleted_sessions.length === 1 ? "" : "s"})`,
+    message: `deleted kernel ${payload.kernel_id} (${deletedSessions.length} session${deletedSessions.length === 1 ? "" : "s"})`,
     contextUpdates: deletedCurrentSession
       ? { sessionId: undefined, attachmentId: undefined, agentId: undefined }
       : undefined,
@@ -107,7 +108,7 @@ async function kernelHealthRuntimeContext(
 }
 
 function expectVariant<T>(response: Record<string, unknown>, variant: string): T {
-  if (!(variant in response)) {
+  if (!response || typeof response !== "object" || Array.isArray(response) || !Object.hasOwn(response, variant)) {
     throw new Error(`unexpected response variant: expected ${variant}`)
   }
   return response[variant] as T

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-09 / MP-10 / MP-11: real Codex, kernel, scoped relay and TUI.
 // Hold the next official catalog helper before exec, then exercise independent
 // requests while its supervisor waits. No provider responses are fabricated.
@@ -5,9 +6,10 @@
 // node scripts/drills/kernel-catalog-stall.mjs --kernel-binary /abs/kernel \
 //   --relay-binary /abs/relay --codex-scope /product/linked/codex \
 //   --state-root /root/.chariox/dev/kernelhang/drill --evidence-dir /abs/evidence
+import { relayTestIssuer } from "../lib/relay-test-issuer.mjs"
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
-import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync, existsSync, rmSync, readdirSync } from 'node:fs'
 import { createServer, createConnection } from 'node:net'
 import { resolve, join } from 'node:path'
@@ -73,14 +75,11 @@ async function stop(child) {
   }
   record('process-exit', { pid: child.pid, code: child.exitCode, signal: child.signalCode })
 }
-const secret = randomBytes(32).toString('base64url'), issuer = `catalog-stall-${randomUUID()}`
+const testIssuer = relayTestIssuer(), issuer = `catalog-stall-${randomUUID()}`
 function token(subject, subject_kind, allowed_actions, thumbprint) {
-  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
-  const payload = Buffer.from(JSON.stringify({ iss: issuer, sub: subject, subject_kind, realm_id: issuer, allowed_actions,
+  return testIssuer.sign({ iss: issuer, sub: subject, subject_kind, realm_id: issuer, allowed_actions,
     allowed_targets: null, iat: Math.floor(Date.now() / 1000) - 1, exp: Math.floor(Date.now() / 1000) + 1800,
-    jti: randomUUID(), user_id: 'local', ...(thumbprint ? { public_key_thumbprint: thumbprint } : {}) })).toString('base64url')
-  const input = `${header}.${payload}`
-  return `${input}.${createHmac('sha256', secret).update(input).digest('base64url')}`
+    jti: randomUUID(), user_id: 'local', ...(thumbprint ? { public_key_thumbprint: thumbprint } : {}) })
 }
 const baseEnv = { PATH: process.env.PATH, NODE_OPTIONS: '--max-old-space-size=3072', IS_SANDBOX: '1', SHELL: '/bin/bash', TERM: 'xterm-256color', LANG: 'C.UTF-8' }
 const rpc = async (client, request) => {
@@ -195,7 +194,7 @@ async function main() {
   writeFileSync(wrapper, `#!/usr/bin/python3\nimport os,sys,time,signal,pathlib,subprocess\nr=pathlib.Path(${JSON.stringify(root)})\nif 'app-server' in sys.argv and not any('mcp_servers.' in a for a in sys.argv):\n signal.signal(signal.SIGTERM,signal.SIG_IGN)\n (r/'catalog.pid').write_text(str(os.getpid()))\n if (r/'stall-next').exists():\n  (r/'stall-next').unlink()\n  (r/'stalled').write_text(str(os.getpid()))\n  end=time.monotonic()+25\n  while not (r/'release').exists() and time.monotonic()<end: time.sleep(.02)\n child=subprocess.Popen([${JSON.stringify(realCodex)}]+sys.argv[1:])\n while child.poll() is None: time.sleep(.02)\n sys.exit(child.returncode)\nos.execv(${JSON.stringify(realCodex)},[${JSON.stringify(realCodex)}]+sys.argv[1:])\n`, { mode: 0o700 })
   const relayPort = await port(), kernelPort = await port(), mcpPort = await port(), codexPort = await port(), opencodePort = await port()
   const relayUrl = `ws://127.0.0.1:${relayPort}`, endpoint = `ws://127.0.0.1:${kernelPort}/kernel`
-  start(relayBinary, [], { ...baseEnv, HOME: root, CHARIOX_HOME: join(root, 'relay'), CHARIOX_RELAY_HOST: '127.0.0.1', CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: issuer, CHARIOX_RELAY_SCOPED_HMAC_SECRET: secret, CHARIOX_RELAY_STUN_ADDRESS: 'off' }, 'relay')
+  start(relayBinary, [], { ...baseEnv, HOME: root, CHARIOX_HOME: join(root, 'relay'), CHARIOX_RELAY_HOST: '127.0.0.1', CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: issuer, ...testIssuer.env, CHARIOX_RELAY_STUN_ADDRESS: 'off' }, 'relay')
   const env = { ...baseEnv, HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), CHARIOX_HOME: join(root, 'chariox'),
     XDG_CONFIG_HOME: join(root, 'config'), XDG_CACHE_HOME: join(root, 'cache'), XDG_STATE_HOME: join(root, 'state'),
     CHARIOX_LOG_DIR: join(root, 'logs'), CHARIOX_SESSION_HISTORY_DIR: join(root, 'history'),

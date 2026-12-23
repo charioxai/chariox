@@ -233,8 +233,14 @@ export function terminalTurnMatchesHistory(
 }
 
 function terminalProviderRunIdsMatch(left: string, right: string | null): boolean {
+  if (typeof left !== "string") {
+    return false
+  }
   if (!right) {
     return true
+  }
+  if (typeof right !== "string") {
+    return false
   }
   if (left === right) {
     return true
@@ -319,5 +325,5 @@ function hasOwn<T extends object, K extends PropertyKey>(
   value: T,
   key: K,
 ): value is T & Record<K, unknown> {
-  return Object.prototype.hasOwnProperty.call(value, key)
+  return value !== null && typeof value === "object" && Object.prototype.hasOwnProperty.call(value, key)
 }

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1015: the pane feed (docs/PROTOCOL.md section 3.3.2.1): what one agent pane shows,
 //! read by the web pane and the provider terminals alike, and the settings a provider
 //! terminal reports back.
@@ -10,7 +12,7 @@ fn pane_feed_1015_snapshot_and_hash() {
     let bytes = include_bytes!("pane-feed-1015.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "f27bd5f6c3150731c566f797a279eaffb224a954eba176382df9a23c303bf3b9"
+        "856f62bb91dc24cb645f3056a7eba487225bb3a540a08358cc134953dbd1048c"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

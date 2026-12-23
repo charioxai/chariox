@@ -33,33 +33,39 @@ export type HistoryScrollRestoreController = {
 export function createHistoryScrollRestoreController(
   options: HistoryScrollRestoreControllerOptions,
 ): HistoryScrollRestoreController {
-  const maxAttempts = options.maxAttempts ?? 10
-  const frameDelayMs = options.frameDelayMs ?? 16
-  let restoreGeneration = 0
+  const maxAttempts = typeof options.maxAttempts === "number" && Number.isFinite(options.maxAttempts)
+    ? Math.max(1, Math.trunc(options.maxAttempts))
+    : 10
+  const frameDelayMs = typeof options.frameDelayMs === "number" && Number.isFinite(options.frameDelayMs)
+    ? Math.max(0, Math.trunc(options.frameDelayMs))
+    : 16
+  let nextGeneration = 0
+  let activeGeneration: number | null = null
 
   const finishGeneration = (generation: number, resolve: () => void) => {
-    if (restoreGeneration === generation) {
-      restoreGeneration = 0
+    if (activeGeneration === generation) {
+      activeGeneration = null
     }
     resolve()
   }
 
   return {
     cancel() {
-      restoreGeneration = 0
+      activeGeneration = null
     },
     isRestoring() {
-      return restoreGeneration > 0
+      return activeGeneration !== null
     },
     restorePrependedHistory(restoreOptions) {
-      const generation = ++restoreGeneration
+      const generation = ++nextGeneration
+      activeGeneration = generation
       return new Promise<void>((resolve) => {
         const restoreScroll = (remainingAttempts: number, lastHeight = -1, stableFrames = 0) => {
           const currentScrollbox = options.getScrollbox()
           if (
             !currentScrollbox
             || currentScrollbox !== restoreOptions.scrollbox
-            || generation !== restoreGeneration
+            || generation !== activeGeneration
           ) {
             finishGeneration(generation, resolve)
             return

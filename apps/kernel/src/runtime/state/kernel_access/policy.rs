@@ -52,7 +52,7 @@ impl KernelRuntimeState {
             return Err(Refusal::HumanOnly.error());
         }
         let owner = self.grant_owner(grant_id)?;
-        if restricted_request(request) || is_agent_messages_write(request) {
+        if restricted_request(request) || is_messages_rule_write(request) {
             self.audit_human_only_denial(grant_id, &owner);
             return Err(Refusal::HumanOnly.error());
         }
@@ -84,7 +84,9 @@ impl KernelRuntimeState {
                 ))
             };
         }
-        if is_agent_messages_write(request) {
+        if let Some(refusal) =
+            messages_write_refusal(&self.forwarding_grant_id(grant_id, request), request)
+        {
             let owner = if grant_id.starts_with(super::reach::REACH_PREFIX) {
                 self.reach_for_id(grant_id)
                     .ok_or_else(|| error("reach ended: the agent's run is no longer live"))?
@@ -95,7 +97,7 @@ impl KernelRuntimeState {
                 self.grant_owner(grant_id)?
             };
             self.audit_human_only_denial(grant_id, &owner);
-            return Err(Refusal::HumanOnly.error());
+            return Err(refusal.error());
         }
         if grant_id.starts_with(super::reach::REACH_PREFIX) {
             return self.authorize_reach_request(grant_id, request);
@@ -208,6 +210,40 @@ impl KernelRuntimeState {
             .is_kernel_owner(&daemon_id, user_id)
     }
 
+    /// The identity a request leaves this kernel under. A text from an owner's agent inside a live
+    /// /sudo window carries that window, so the other kernel knows the person approved it
+    /// (row 1336). Everything else keeps the caller's own.
+    pub(crate) fn forwarding_grant_id(&self, id: &str, request: &LocalDaemonRequest) -> String {
+        id.strip_prefix(super::reach::REACH_PREFIX)
+            .filter(|_| is_sms_send(request))
+            .and_then(|run| self.sudo_for_run(run).ok())
+            .map_or_else(|| id.to_owned(), |window| window.entry_id)
+    }
+
+    /// `forwarding_grant_id` of a command about to leave for `kernel`. The receipt of a text is kept
+    /// there under the window it was sent under, so a status read of that command, by the same
+    /// caller, asks under that window too, also after the window ended. Reading sends nothing.
+    pub(crate) fn forwarding_identity(
+        &self,
+        id: &str,
+        kernel: &str,
+        command_id: &str,
+        request: &LocalDaemonRequest,
+    ) -> String {
+        let messages = self.messages_service();
+        if let LocalDaemonRequest::GetGatewayCommandStatus(status) = request {
+            return messages
+                .forwarded_window(&format!("{id}\n{kernel}\n{}", status.command_id))
+                .unwrap_or_else(|| id.to_owned());
+        }
+        let identity = self.forwarding_grant_id(id, request);
+        if identity != id {
+            messages
+                .note_forwarded_window(format!("{id}\n{kernel}\n{command_id}"), identity.clone());
+        }
+        identity
+    }
+
     /// Both owner-authorized entry points keep their existing lifetime. A Room
     /// bearer alone has neither, and revocation ends access on the next use.
     pub(crate) fn gateway_origin(
@@ -251,18 +287,14 @@ impl KernelRuntimeState {
                 super::reach::reach_need(request),
                 super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded
             );
-        let agent_messages_write = !on_behalf_of
-            .grant_id
-            .starts_with(super::reach::OWNER_GRANT_PREFIX)
-            && is_agent_messages_write(request);
         let subject = format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id);
-        if carries_passkey(request)
-            || restricted_request(request)
-            || kept_from_agents
-            || agent_messages_write
-        {
+        if carries_passkey(request) || restricted_request(request) || kept_from_agents {
             self.audit_human_only_denial(&subject, &on_behalf_of.harness);
             return Err(Refusal::HumanOnly.error());
+        }
+        if let Some(refusal) = messages_write_refusal(&on_behalf_of.grant_id, request) {
+            self.audit_human_only_denial(&subject, &on_behalf_of.harness);
+            return Err(refusal.error());
         }
         if self.answers_a_person_only_card(request) {
             self.audit_human_only_denial(&subject, &on_behalf_of.harness);
@@ -441,9 +473,38 @@ fn carries_passkey(request: &LocalDaemonRequest) -> bool {
     }
 }
 
-/// Outbound SMS writes an agent cannot execute through a gateway or external-agent grant:
-/// only a human terminal (or a local Room agent through its own send-preview gate) may send
-/// or alter standing-send rules (row 1336).
+/// Whether `request` sends a text.
+pub(crate) fn is_sms_send(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::Messages(crate::local::MessagesRequest {
+            command: crate::local::MessagesCommand::Send { .. }
+        })
+    )
+}
+
+/// Standing-send rules outlive the grant that would set them, and a proposal is a local Room
+/// agent's own card: no grant covers either (row 1336).
+fn is_messages_rule_write(request: &LocalDaemonRequest) -> bool {
+    is_agent_messages_write(request) && !is_sms_send(request)
+}
+
+/// Why a Messages write forwarded under `grant_id` is refused, if it is. An approved grant or a
+/// live /sudo window is the person's OK to text. An owner's agent without one still needs their
+/// Send card, which only its own Room on the sending kernel can show.
+fn messages_write_refusal(grant_id: &str, request: &LocalDaemonRequest) -> Option<Refusal> {
+    if grant_id.starts_with(super::reach::OWNER_GRANT_PREFIX) {
+        return None;
+    }
+    if is_messages_rule_write(request) {
+        return Some(Refusal::HumanOnly);
+    }
+    (is_sms_send(request) && grant_id.starts_with(super::reach::REACH_PREFIX))
+        .then_some(Refusal::TextNeedsApproval)
+}
+
+/// Messages requests that act rather than read: sending a text, proposing one, and changing the
+/// standing-send rules. From an agent they never run as the person's own (row 1336).
 pub(crate) fn is_agent_messages_write(request: &LocalDaemonRequest) -> bool {
     matches!(
         request,
@@ -478,6 +539,10 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                             | crate::local::LockCommand::SetPin { .. }
                             | crate::local::LockCommand::ClearPin { .. }
                     )
+                        | crate::local::DeviceCommand::Location(
+                            crate::local::LocationCommand::SetEnabled { .. }
+                            | crate::local::LocationCommand::SetAgents { .. }
+                        )
                         | crate::local::DeviceCommand::Camera(
                             crate::local::CameraCommand::SetPolicy { .. }
                         )
@@ -507,10 +572,6 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::ConnectCloudRelay(_)
                 | LocalDaemonRequest::IssueCloudRelayClientToken(_)
                 | LocalDaemonRequest::ResolveKernelClientConnection(_)
-                // Row 989: which provider CLI the machine runs is the owner's to decide.
-                | LocalDaemonRequest::ListComponentUpdates(_)
-                | LocalDaemonRequest::SkipComponentUpdate(_)
-                | LocalDaemonRequest::ApplyComponentUpdate(_)
         )
         || matches!(request, LocalDaemonRequest::SetUserConfigValue(config)
             if protected_config(&config.path))
@@ -528,7 +589,7 @@ fn owner_vault_is_not_a_kernel_access_operation() {
 
 #[cfg(test)]
 #[test]
-fn provider_updates_are_the_owners_alone() {
+fn provider_updates_need_only_the_owners_authority() {
     let requests: [LocalDaemonRequest; 3] = [
         serde_json::from_value(serde_json::json!({ "ListComponentUpdates": { "check_now": true } }))
             .unwrap(),
@@ -542,10 +603,18 @@ fn provider_updates_are_the_owners_alone() {
         .unwrap(),
     ];
     for request in requests {
-        assert!(restricted_request(&request), "a grant sends {request:?}");
         assert!(
-            crate::runtime::state::sudo_request_forbidden(&request),
-            "an agent sends {request:?} through chariox_kernel_request"
+            !restricted_request(&request),
+            "an approved external agent is refused {request:?}"
+        );
+        assert!(
+            !crate::runtime::state::sudo_request_forbidden(&request),
+            "an agent is refused {request:?} through chariox_kernel_request"
+        );
+        assert_eq!(
+            super::reach::reach_need(&request),
+            super::reach::ReachNeed::Owner,
+            "the owner's agent is refused {request:?}"
         );
     }
 }

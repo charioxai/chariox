@@ -18,6 +18,7 @@ const DISPLAY_INGRESS_PENDING_MESSAGES = DISPLAY_RECEIVE_QUEUE_MESSAGES
 const DISPLAY_INGRESS_PENDING_BYTES = DISPLAY_INGRESS_PACKET_BYTES * DISPLAY_INGRESS_PENDING_MESSAGES
 const DISPLAY_CONNECT_TIMEOUT_MS = 10_000
 const DISPLAY_CLOSE_TIMEOUT_MS = 1_000
+const MAX_TIMER_DELAY_MS = 2_147_483_647
 
 export type DisplayMessage = {
   readonly kind: "text" | "binary"
@@ -80,6 +81,9 @@ export type OpenSelkiesDisplayStreamOptions = {
 export async function openSelkiesDisplayStream(
   options: OpenSelkiesDisplayStreamOptions,
 ): Promise<SelkiesDisplayStream> {
+  if (!isRecord(options)) {
+    throw displayError("requires display options")
+  }
   requireText(options.sliceId, "sliceId")
   requireText(options.sessionId, "sessionId")
   requireText(options.attachmentId, "attachmentId")
@@ -218,7 +222,7 @@ class EncryptedSelkiesDisplayStream implements SelkiesDisplayStream {
     }
     if (this.failure) return Promise.reject(this.failure)
     if (this.closed) return Promise.reject(displayError("is closed"))
-    throwIfAborted(options.signal, "before receiving display data")
+    if (options.signal?.aborted) return Promise.reject(abortError("before receiving display data"))
     return new Promise<DisplayMessage>((resolve, reject) => {
       const waiter = { resolve, reject } as {
         resolve: (message: DisplayMessage) => void
@@ -234,7 +238,7 @@ class EncryptedSelkiesDisplayStream implements SelkiesDisplayStream {
         waiter.removeAbort = () => options.signal?.removeEventListener("abort", abort)
       }
       if (options.timeoutMs !== undefined) {
-        if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
+        if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0 || options.timeoutMs > MAX_TIMER_DELAY_MS) {
           this.removeWaiter(waiter)
           reject(displayError("receive timeout must be positive"))
           return
@@ -253,12 +257,18 @@ class EncryptedSelkiesDisplayStream implements SelkiesDisplayStream {
     this.removeSocketListeners()
     this.clearReceiveBuffer()
     const waitForClose = waitForSocketClose(this.socket)
+    let closeThrew = false
     try {
       if (this.socket.readyState !== 3) this.socket.close()
     } catch {
       // The caller is already closing a display stream; a failed close is terminal.
+      closeThrew = true
     }
-    await waitForClose
+    if (closeThrew) {
+      waitForClose.cancel()
+    } else {
+      await waitForClose.promise
+    }
     this.rejectWaiters(displayError("was closed"))
   }
 
@@ -427,7 +437,9 @@ async function connectDisplaySocket(
   signal: AbortSignal | undefined,
   timeoutMs: number,
 ): Promise<DisplayWebSocket> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw displayError("WebSocket deadline must be positive")
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMER_DELAY_MS) {
+    throw displayError("WebSocket deadline must be positive")
+  }
   throwIfAborted(signal, "before opening display WebSocket")
   let socket: DisplayWebSocket
   try {
@@ -466,20 +478,24 @@ async function connectDisplaySocket(
   })
 }
 
-function waitForSocketClose(socket: DisplayWebSocket): Promise<void> {
-  if (socket.readyState === 3) return Promise.resolve()
-  return new Promise((resolve) => {
+function waitForSocketClose(socket: DisplayWebSocket): { promise: Promise<void>; cancel: () => void } {
+  if (socket.readyState === 3) return { promise: Promise.resolve(), cancel: () => {} }
+  let cancel = () => {}
+  const promise = new Promise<void>((resolve) => {
+    let settled = false
     let timer: ReturnType<typeof setTimeout> | undefined
-    const remove = addSocketListener(socket, "close", () => {
+    const finish = () => {
+      if (settled) return
+      settled = true
       if (timer) clearTimeout(timer)
       remove()
       resolve()
-    })
-    timer = setTimeout(() => {
-      remove()
-      resolve()
-    }, DISPLAY_CLOSE_TIMEOUT_MS)
+    }
+    const remove = addSocketListener(socket, "close", finish)
+    timer = setTimeout(finish, DISPLAY_CLOSE_TIMEOUT_MS)
+    cancel = finish
   })
+  return { promise, cancel }
 }
 
 function addSocketListener(socket: DisplayWebSocket, event: string, handler: (...args: unknown[]) => void): () => void {
@@ -601,7 +617,8 @@ function parseDisplayFragment(plaintext: string): {
   }
 }
 
-function isSafeViewerControl(value: string): value is SelkiesViewerControl {
+function isSafeViewerControl(value: unknown): value is SelkiesViewerControl {
+  if (typeof value !== "string") return false
   if (value === "START_VIDEO" || value === "STOP_VIDEO" || value === "REQUEST_KEYFRAME") return true
   const match = /^CLIENT_FRAME_ACK ([0-9]{1,5})$/.exec(value)
   return match !== null && Number(match[1]) <= 65_535

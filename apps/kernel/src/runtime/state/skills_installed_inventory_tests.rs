@@ -590,7 +590,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
-http.server.HTTPServer((host, port), Handler).serve_forever()
+server = http.server.HTTPServer((host, port), Handler)
+print(f"opencode server listening on http://{{host}}:{{server.server_port}}", flush=True)
+server.serve_forever()
 "#,
         spawn_log = spawn_log.display().to_string(),
         skill_path = skill_file.display().to_string(),

@@ -192,3 +192,32 @@ test('MP-08/MP-11: thumbnail damage at the right/bottom edge of an odd resized v
   assert.deepEqual(patch.pixels.pixels,pixels,`${label} merged raster`);
  }
 });
+
+test('Row 1449: DisplayCapture invalidates verified source and crop merge after sub-thumbnail live resize',async()=>{
+ let clock=0,width=1280,height=800;
+ const tab={tab_id:'t',document_id:'d',input_epoch:1},policy={values:[]};
+ let fillByte=255;
+ const capture=new DisplayCapture(async clip=>{
+  const w=clip?Math.round(clip.width*clip.scale):width,h=clip?Math.round(clip.height*clip.scale):height;
+  const buf=Buffer.alloc(w*h*4,fillByte);
+  if(clip&&clip.scale<1&&fillByte===127)buf[0]=0;
+  return {...tab,generation:1,data_base64:encodePng(w,h,buf)};
+ },1,()=>({width,height}),()=>{},()=>clock);
+
+ const initial=await capture.next(tab,policy,false,true);
+ assert.deepEqual([initial.pixels.width,initial.pixels.height],[1280,800]);
+ assert(capture.verified(tab,policy,1));
+
+ // Sub-8px resize keeps the 1/8 thumbnail at 160x100, yet the full raster size changed.
+ width=1282;height=802;clock=50;
+ assert.equal(capture.verified(tab,policy,1),null,'verified() must reject stale dimensions after resize');
+
+ const resizedIdle=await capture.next(tab,policy,true);
+ assert.deepEqual([resizedIdle.pixels.width,resizedIdle.pixels.height],[1282,802],'unchanged thumbnail must not reuse stale-dimension source');
+
+ // Resize again by 2px and paint a small thumbnail change: must capture full at new size, not merge into old buffer.
+ width=1284;height=804;clock=100;fillByte=127;
+ const resizedDirty=await capture.next(tab,policy,true);
+ assert.equal(resizedDirty.dirty_clip,undefined,'resize must force full capture instead of merging into old raster');
+ assert.deepEqual([resizedDirty.pixels.width,resizedDirty.pixels.height],[1284,804]);
+});

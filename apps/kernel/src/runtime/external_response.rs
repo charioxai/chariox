@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11: one response boundary for local grants and sudo MCP.
 //! Secret-bearing replies are classified by response type, never request name.
 //! The exhaustive match forces review when a response variant is added.
@@ -455,7 +457,10 @@ response_policies! {
         RoomListSnapshot,
         PaneFeed,
         PersonInbox,
+        InboxCards,
         PersonDocSynced,
+        LocalUiStateSnapshot,
+        LocalUiStateSaved,
         PersonAssetChunk,
         PersonAssetWritten,
         NotificationSubscriptions,
@@ -578,6 +583,7 @@ response_policies! {
         HomeExtensionAuditListed,
         SliceAuditListed,
         AgentHidden,
+        SubAgentsHidden,
         AgentParentChanged,
         AgentDestroyed,
         FinishedAgentsDeleted,

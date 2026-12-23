@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-10/MP-11 credfix: sign-out of a login that other machines hold removes only the local copy.
 use super::*;
 
@@ -37,7 +39,7 @@ fn credfix_logout_shapes_are_versioned_hashed_and_backward_compatible() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "a29a7e1069341be6975c474708ff756f4f5f2373dbdf8c5dfca56175375e9acd"
+        "ffc60f5ce2fd49782aaffcfb88f8ae25a177ef9c1ad111e58a098963ea8c5468"
     );
 }
 

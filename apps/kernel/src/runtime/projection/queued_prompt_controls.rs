@@ -7,6 +7,9 @@ use crate::session::{AgentPromptState, PromptOrigin, PromptStatus};
 pub(crate) const QUEUED_PROMPT_STEER_EXTERNAL_REASON: &str =
     "Steering is unavailable while the active provider turn was started outside Chariox.";
 const QUEUED_PROMPT_STALE_REASON: &str = "This prompt is no longer waiting in the queue.";
+/// Row 1465: a queued `/goal` starts its goal with its own turn, so it is never steered in.
+pub(crate) const QUEUED_GOAL_STEER_REASON: &str =
+    "A queued /goal starts with its own turn; it cannot be steered into the current turn.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentQueuedPromptControlProjection {
@@ -37,12 +40,15 @@ pub(crate) fn queued_prompt_controls_projection(
         .iter()
         .map(|prompt| {
             let queued = prompt.status() == PromptStatus::Queued;
-            let can_steer = queued && !active_prompt_is_external;
+            let queued_goal = prompt.pending_goal().is_some();
+            let can_steer = queued && !active_prompt_is_external && !queued_goal;
             let can_cancel = queued;
             let steer_disabled_reason = if !queued {
                 Some(QUEUED_PROMPT_STALE_REASON.to_string())
             } else if active_prompt_is_external {
                 Some(QUEUED_PROMPT_STEER_EXTERNAL_REASON.to_string())
+            } else if queued_goal {
+                Some(QUEUED_GOAL_STEER_REASON.to_string())
             } else {
                 None
             };

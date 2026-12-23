@@ -10,23 +10,70 @@ from pathlib import Path
 import platform
 import stat
 import tempfile
+import urllib.parse
 import urllib.request
 
 MAX_COMPRESSED = 4 * 1024 * 1024
 MAX_LIBRARY = 16 * 1024 * 1024
+CISCO_HOST = "ciscobinary.openh264.org"
+
+
+def _valid_sha256(value):
+    return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def _validated_cisco_url(url, require_library_path=True):
+    if not isinstance(url, str) or not url or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in url):
+        raise ValueError("MP-11: Cisco HTTPS display codec URL required")
+    parsed = urllib.parse.urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != CISCO_HOST
+        or parsed.port is not None
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or ".." in parsed.path
+    ):
+        raise ValueError("MP-11: Cisco HTTPS display codec URL required")
+    if require_library_path and (
+        not parsed.path.startswith("/libopenh264-") or not parsed.path.endswith(".so.bz2")
+    ):
+        raise ValueError("MP-11: Cisco HTTPS display codec URL required")
+    return url
+
+
+class _CiscoOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validated_cisco_url(resolved, require_library_path=False)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
 
 def checked_library(data, pin):
-    if len(data) > MAX_COMPRESSED or hashlib.sha256(data).hexdigest() != pin["compressed_sha256"]:
+    if not isinstance(data, (bytes, bytearray)) or not isinstance(pin, dict):
+        raise ValueError("MP-11: display codec input invalid")
+    compressed_sha256 = pin.get("compressed_sha256")
+    library_sha256 = pin.get("library_sha256")
+    if not _valid_sha256(compressed_sha256) or not _valid_sha256(library_sha256):
+        raise ValueError("MP-11: display codec pin hashes invalid")
+    if len(data) > MAX_COMPRESSED or hashlib.sha256(data).hexdigest() != compressed_sha256:
         raise ValueError("MP-11: compressed display codec hash mismatch")
     decoder = bz2.BZ2Decompressor()
-    library = decoder.decompress(data, max_length=MAX_LIBRARY + 1)
+    try:
+        library = decoder.decompress(data, max_length=MAX_LIBRARY + 1)
+    except (OSError, EOFError):
+        raise ValueError("MP-11: display codec decompression failed") from None
     if len(library) > MAX_LIBRARY or not decoder.eof or decoder.unused_data:
         raise ValueError("MP-11: display codec decompression bound")
-    if hashlib.sha256(library).hexdigest() != pin["library_sha256"]:
+    if hashlib.sha256(library).hexdigest() != library_sha256:
         raise ValueError("MP-11: display codec library hash mismatch")
     return library
 
 def install(root, pin):
+    if not isinstance(pin, dict) or not _valid_sha256(pin.get("library_sha256")):
+        raise ValueError("MP-11: display codec pin invalid")
     if not root.is_absolute():
         raise ValueError("MP-11: absolute display codec cache required")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -53,12 +100,10 @@ def install(root, pin):
                     return destination
             # This exact public cache file may be repaired only by a fresh,
             # doubly verified Cisco download. It is never loaded while invalid.
-        url = pin["url"]
-        if not url.startswith("https://ciscobinary.openh264.org/libopenh264-") or not url.endswith(".so.bz2"):
-            raise ValueError("MP-11: Cisco HTTPS display codec URL required")
-        with urllib.request.urlopen(url, timeout=30) as response:
-            if not response.geturl().startswith("https://ciscobinary.openh264.org/"):
-                raise ValueError("MP-11: display codec download origin changed")
+        url = _validated_cisco_url(pin.get("url"), require_library_path=True)
+        opener = urllib.request.build_opener(_CiscoOriginRedirectHandler())
+        with opener.open(url, timeout=30) as response:
+            _validated_cisco_url(response.geturl(), require_library_path=False)
             data = response.read(MAX_COMPRESSED + 1)
         library = checked_library(data, pin)
         temporary = None

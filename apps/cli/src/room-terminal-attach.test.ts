@@ -279,3 +279,29 @@ test("a terminal on a worker is addressed through its host agent", async () => {
   await done
   assert.ok(seen.every(request => (request as { RoomTerminal: { host_agent?: string } }).RoomTerminal.host_agent === "worker-agent"))
 })
+
+test("mixed raw Ctrl-] and kitty detach in one chunk stops at the earliest detach sequence", async () => {
+  const kernel = new FakeTerminalKernel()
+  const io = new FakeTerminalIo()
+  const done = attach(kernel, io)
+  await until(() => io.text.includes("PROMPT$ "), "the redrawn screen")
+  io.type(Buffer.from([...Buffer.from("ab"), TERMINAL_DETACH_BYTE, ...Buffer.from("cd\x1b[93;5u")]))
+  assert.deepEqual(await done, { reason: "detached" })
+  assert.equal(kernel.typed.map(bytes => bytes.toString()).join("|"), "ab")
+})
+
+test("Ctrl-] wakes both read and resize retry sleepers immediately when reconnecting", async () => {
+  const kernel = new FakeTerminalKernel()
+  const io = new FakeTerminalIo()
+  const done = attach(kernel, io)
+  await until(() => io.text.includes("PROMPT$ "), "the redrawn screen")
+  kernel.failNext = 1_000_000
+  kernel.emit("trigger-read-retry")
+  io.resizeTo(120, 35)
+  await until(() => io.written.some(chunk => chunk.includes("reconnecting")), "retry sleep started")
+  const startedAt = Date.now()
+  io.type(Buffer.from([TERMINAL_DETACH_BYTE]))
+  const end = await Promise.race([done, new Promise<string>(resolve => setTimeout(() => resolve("stuck"), 150))])
+  assert.deepEqual(end, { reason: "detached" })
+  assert.ok(Date.now() - startedAt < 150)
+})

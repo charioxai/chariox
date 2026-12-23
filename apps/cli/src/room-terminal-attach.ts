@@ -84,6 +84,31 @@ class HostedScreenFilter {
   }
 }
 
+function sanitizeTerminalTitle(text: string): string {
+  let out = ""
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f)) {
+      out += text[i]
+    }
+  }
+  return out
+}
+
+export function normalizeTerminalDimension(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback
+  const whole = Math.floor(value)
+  return whole >= 1 ? whole : fallback
+}
+
+function earliestDetachOffset(chunk: Buffer): number {
+  const byteAt = chunk.indexOf(TERMINAL_DETACH_BYTE)
+  const kittyAt = chunk.toString("latin1").indexOf(TERMINAL_DETACH_KITTY)
+  if (byteAt < 0) return kittyAt
+  if (kittyAt < 0) return byteAt
+  return Math.min(byteAt, kittyAt)
+}
+
 /**
  * Hand the outer terminal to a Room terminal until Ctrl-] or until the terminal ends.
  * The terminal keeps running either way. A lost connection keeps the last screen and
@@ -104,16 +129,22 @@ export async function attachRoomTerminal(options: {
     : target
   const hosted = new HostedScreenFilter()
   let redrawNeeded = false
-  const size = () => ({ cols: output.columns || 80, rows: output.rows || 24 })
+  const size = () => ({
+    cols: normalizeTerminalDimension(output.columns, 80),
+    rows: normalizeTerminalDimension(output.rows, 24),
+  })
   const state: { end: TerminalAttachEnd | null } = { end: null }
   let resolveEnd: () => void = () => {}
   const ended = new Promise<void>(resolve => { resolveEnd = resolve })
   let ready = false
-  let wake: () => void = () => {}
+  const retryWakers = new Set<() => void>()
   const finish = (result: TerminalAttachEnd) => {
     state.end ??= result
     resolveEnd()
-    wake()
+    for (const wake of [...retryWakers]) {
+      wake()
+    }
+    retryWakers.clear()
   }
   const draw = (bytes: Uint8Array) => {
     const { out, left } = hosted.push(bytes)
@@ -123,7 +154,7 @@ export async function attachRoomTerminal(options: {
   let titled = false
   const title = (text: string) => {
     titled = true
-    output.write(`\x1b]2;${text}\x07`)
+    output.write(`\x1b]2;${sanitizeTerminalTitle(text)}\x07`)
   }
 
   async function resync(): Promise<number> {
@@ -150,8 +181,13 @@ export async function attachRoomTerminal(options: {
         }
         title("chariox terminal — reconnecting…")
         await new Promise<void>(resolve => {
-          wake = resolve
-          setTimeout(resolve, RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)])
+          const done = () => {
+            clearTimeout(timer)
+            retryWakers.delete(done)
+            resolve()
+          }
+          const timer = setTimeout(done, RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)])
+          retryWakers.add(done)
         })
       }
     }
@@ -161,9 +197,13 @@ export async function attachRoomTerminal(options: {
   // Input keeps its order; a chunk lost with the connection is dropped, never replayed
   // into a program that may already have received it.
   let sending: Promise<unknown> = Promise.resolve()
-  const sendKeys = (bytes: Buffer) => {
+  let inFlightInputs = 0
+  const sendKeys = (bytes: Buffer, flushOnDetach = false) => {
+    const canRunAfterDetach = flushOnDetach && inFlightInputs === 0
+    inFlightInputs += 1
     sending = sending.then(async () => {
       try {
+        if (state.end && !canRunAfterDetach) return
         const reply = expectRoomTerminalResult(await send(roomTerminalInputRequest(hostedTarget, terminalId, bytes)), "input")
         if (state.end) return
         if (!reply.input.accepted) title(`chariox terminal — ${reply.input.refusal ?? "input refused"}`)
@@ -171,16 +211,17 @@ export async function attachRoomTerminal(options: {
         if (state.end) return
         if (error instanceof RoomTerminalRefusedError || !(error instanceof LocalIpcError && error.retryable)) finish({ reason: "ended", description: error instanceof Error ? error.message : String(error) })
         else title("chariox terminal — input lost while reconnecting")
+      } finally {
+        inFlightInputs -= 1
       }
     })
   }
 
   const onData = (chunk: Buffer) => {
     if (state.end) return
-    const text = chunk.toString("latin1")
-    const detachAt = Math.max(chunk.indexOf(TERMINAL_DETACH_BYTE), text.indexOf(TERMINAL_DETACH_KITTY))
+    const detachAt = earliestDetachOffset(chunk)
     if (detachAt < 0) { if (ready) sendKeys(chunk); return }
-    if (detachAt > 0 && ready) sendKeys(chunk.subarray(0, detachAt))
+    if (detachAt > 0 && ready) sendKeys(chunk.subarray(0, detachAt), true)
     finish({ reason: "detached" })
   }
   const onResize = () => {
@@ -195,7 +236,10 @@ export async function attachRoomTerminal(options: {
     input.resume()
     options.signal?.addEventListener("abort", onAbort)
     output.write("\x1b[?1049h")
-    if (options.signal?.aborted) return { reason: "detached" }
+    if (options.signal?.aborted) {
+      finish({ reason: "detached" })
+      return { reason: "detached" }
+    }
     await untilDelivered(() => send(resizeRoomTerminalRequest(hostedTarget, terminalId, size())))
     let offset = await untilDelivered(resync)
     if (offset === undefined) return state.end ?? { reason: "detached" }

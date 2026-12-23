@@ -159,6 +159,11 @@ test("a release's installer routes only the Linux platforms it provides, and fin
       assert.match(sums, new RegExp(`^[0-9a-f]{64}  ${file.replaceAll(".", "\\.")}$`, "m"), file)
     }
   }
+  // A Setup file downloaded on its own has no licence texts inside: the release has them beside it.
+  for (const file of ["LICENSE", "THIRD_PARTY_LICENSES.md"]) {
+    assert.deepEqual(await readFile(join(assets, file)), await readFile(join(root, file)), file)
+    assert.ok(sums.includes(`${sha256(await readFile(join(root, file)))}  ${file}\n`), file)
+  }
   // An installer that is not the release's own is refused when it is assembled in.
   await assert.rejects(async () => run("scripts/prepare-linux-setup.mjs", "assemble", ...x64Only.common, "--signed", x64Only.signed, "--assets", assets), /install\.sh differs/)
 })

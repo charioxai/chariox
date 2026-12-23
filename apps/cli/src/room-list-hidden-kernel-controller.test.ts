@@ -1,0 +1,22 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+
+import { createRoomListHiddenKernelController } from "./room-list-hidden-kernel-controller.js"
+
+test("room list hidden kernel controller tracks and persists hidden kernels", () => {
+  const persisted: string[][] = []
+  const controller = createRoomListHiddenKernelController({
+    initialHiddenKernelIds: ["kernel-b"],
+    persistHiddenKernelIds: (kernelIds) => {
+      persisted.push(kernelIds)
+    },
+  })
+
+  assert.equal(controller.isKernelHidden("kernel-b"), true)
+  assert.equal(controller.isKernelHidden("kernel-a"), false)
+
+  controller.hideKernel("kernel-a")
+
+  assert.equal(controller.isKernelHidden("kernel-a"), true)
+  assert.deepEqual(persisted, [["kernel-a", "kernel-b"]])
+})

@@ -79,7 +79,7 @@ test("MP-08 / MP-10 F6 is distinct from Ctrl+C with the legacy keyboard protocol
 })
 
 // MP-08 / MP-10: real input must release retained selection so the root's
-// clearTextSelection callback can flush waiting-room rebuilds.
+// clearTextSelection callback can flush room-list rebuilds.
 test("MP-08 / MP-10 bracketed paste clears retained selection before returning", () => {
   for (const chunk of ["\x1b[200~pasted text\x1b[201~", Buffer.from("\x1b[200~pasted text\x1b[201~")]) {
     const { controller, counts } = selectionController()
@@ -208,7 +208,7 @@ for (const rawFirst of [false, true]) for (const buffer of [false, true]) for (c
       if (!sameChunkEdit) assert.equal(prompt.getSelectedText(), selected, "keyboard selection remains highlighted")
       assert.deepEqual(copies, [selected], "F6 copies the textarea's selected range")
       if (!sameChunkEdit) {
-        assert.equal(rebuilds, 0, "selection keeps the waiting-room rebuild deferred")
+        assert.equal(rebuilds, 0, "selection keeps the room-list rebuild deferred")
         await send(edit)
       }
       assert.equal(prompt.plainText, kind === "Shift+Home" ? "Z" : "draZ", "typing replaces the selected range")

@@ -58,11 +58,16 @@ export function createRoomEnvironmentActivityController(
     synchronization = null
   }
 
+  const safeNowMs = () => {
+    const raw = deps.nowMs()
+    return typeof raw === "number" && Number.isFinite(raw) ? raw : Date.now()
+  }
+
   const synchronize = (): Promise<boolean> => {
     selectCurrentSession()
     const sessionId = selectedSessionId
     if (!sessionId) return Promise.resolve(false)
-    if (!environment && deps.nowMs() < nextMissingEnvironmentProbeAtMs) {
+    if (!environment && safeNowMs() < nextMissingEnvironmentProbeAtMs) {
       return Promise.resolve(false)
     }
     if (synchronization) return synchronization
@@ -74,7 +79,7 @@ export function createRoomEnvironmentActivityController(
         if (!isMissingEnvironmentError(error)) throw error
         environment = null
         replayCursor = 0
-        nextMissingEnvironmentProbeAtMs = deps.nowMs() + missingEnvironmentProbeIntervalMs
+        nextMissingEnvironmentProbeAtMs = safeNowMs() + missingEnvironmentProbeIntervalMs
         return false
       })
       .finally(() => {
@@ -160,20 +165,24 @@ function environmentFromStateResponse(
   response: RoomEnvironmentStateResponse,
   expectedSessionId: string,
 ): RoomEnvironmentSnapshot {
-  if (!response || typeof response !== "object" || !("RoomEnvironmentState" in response)) {
+  if (!response || typeof response !== "object" || !Object.prototype.hasOwnProperty.call(response, "RoomEnvironmentState")) {
+    throw new Error("kernel did not return Room Environment state")
+  }
+  const state = response.RoomEnvironmentState
+  if (!state || typeof state !== "object") {
     throw new Error("kernel did not return Room Environment state")
   }
   return requireEnvironmentSnapshot(
-    response.RoomEnvironmentState.environment,
+    state.environment,
     expectedSessionId,
   )
 }
 
 function replayFromEventsResponse(response: RoomEnvironmentEventsResponse) {
-  if (!response || typeof response !== "object" || !("RoomEnvironmentEvents" in response)) {
+  if (!response || typeof response !== "object" || !Object.prototype.hasOwnProperty.call(response, "RoomEnvironmentEvents")) {
     throw new Error("kernel did not return Room Environment events")
   }
-  const replay = response.RoomEnvironmentEvents.replay
+  const replay = response.RoomEnvironmentEvents?.replay
   if (!replay || typeof replay !== "object") {
     throw new Error("Room Environment replay is malformed")
   }
@@ -193,7 +202,13 @@ function requireEnvironmentSnapshot(
     )
   }
   requireReplayCursor(snapshot.event_cursor)
-  if (!Array.isArray(snapshot.actors) || !Array.isArray(snapshot.tabs) || !Array.isArray(snapshot.actions)) {
+  if (
+    !Array.isArray(snapshot.actors)
+    || !Array.isArray(snapshot.tabs)
+    || !Array.isArray(snapshot.actions)
+    || !Array.isArray(snapshot.input_ownership)
+    || !Array.isArray(snapshot.health)
+  ) {
     throw new Error("Room Environment snapshot collections are malformed")
   }
   return snapshot
@@ -244,8 +259,8 @@ function roomEnvironmentEventNotices(
   const emittedActions = new Set<string>()
   for (const event of events) {
     const kind = event.kind
-    if (kind === "PointersChanged") continue
-    if (typeof kind === "object" && "ActionChanged" in kind) {
+    if (!kind || kind === "PointersChanged") continue
+    if (typeof kind === "object" && "ActionChanged" in kind && Object.prototype.hasOwnProperty.call(kind, "ActionChanged") && kind.ActionChanged && typeof kind.ActionChanged === "object") {
       const actionId = kind.ActionChanged.action_id
       if (emittedActions.has(actionId)) continue
       emittedActions.add(actionId)
@@ -272,9 +287,9 @@ function roomEnvironmentEventNotices(
       notices.push(`Room health: ${formatHealth(environment)}`)
     } else if (kind === "RuntimeInvalidated") {
       notices.push(`Room runtime restarted: generation ${environment.runtime_generation}`)
-    } else if (typeof kind === "object" && "LifecycleChanged" in kind) {
+    } else if (typeof kind === "object" && "LifecycleChanged" in kind && Object.prototype.hasOwnProperty.call(kind, "LifecycleChanged") && kind.LifecycleChanged && typeof kind.LifecycleChanged === "object") {
       notices.push(`Room environment: ${kind.LifecycleChanged.lifecycle}`)
-    } else if (typeof kind === "object" && "ViewportChanged" in kind) {
+    } else if (typeof kind === "object" && Object.prototype.hasOwnProperty.call(kind, "ViewportChanged") && environment.viewport) {
       notices.push(
         `Room viewport: ${environment.viewport.desktop_pixel_width}×${environment.viewport.desktop_pixel_height}`,
       )

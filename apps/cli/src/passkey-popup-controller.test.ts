@@ -570,3 +570,25 @@ test("an App install decision is declined with Ctrl+R and a malformed review is 
     assert.deepEqual(h.requests, [["app_install_op-1", "decline"]])
   } finally {h.popup.dispose()}
 })
+
+test("passkey popup rejects non-finite timestamps, guards empty sudo lifetime options, and handles non-string paste", () => {
+  assert.equal(passkeyPromptsFromEvent([{ ...installPrompt, expires_at_ms: Number.NaN }]).length, 0)
+  assert.equal(passkeyPromptsFromEvent([{ ...installPrompt, requested_at_ms: Number.POSITIVE_INFINITY }]).length, 0)
+
+  const h = harness()
+  try {
+    const narrowSudo = {
+      ...prompt("sudo-1"),
+      kind: "sudo" as const,
+      lifetime_minutes: 30,
+      max_lifetime_minutes: 30,
+    }
+    h.popup.apply([narrowSudo])
+    h.popup.show()
+    h.popup.cycleRemember()
+    assert.equal(h.popup.view().passkey.lifetime, 30)
+    assert.equal(h.popup.handlePaste({ text: undefined as unknown as string, preventDefault() {}, stopPropagation() {} }), true)
+  } finally {
+    h.popup.dispose()
+  }
+})

@@ -75,12 +75,18 @@ impl RestoredExternalProviderAttachmentState {
                 ) {
                     self.live_session_ids.insert(session.id().to_string());
                 }
-                if let Ok(agent) = decode_durable_payload_field::<AgentInstance>(
-                    event,
-                    "default_agent",
-                    "durable_state.scan_external_provider_attachment_default_agent",
-                ) {
-                    self.restore_agent_if_session_live(agent);
+                if event
+                    .payload
+                    .get("default_agent")
+                    .is_some_and(|value| !value.is_null())
+                {
+                    if let Ok(agent) = decode_durable_payload_field::<AgentInstance>(
+                        event,
+                        "default_agent",
+                        "durable_state.scan_external_provider_attachment_default_agent",
+                    ) {
+                        self.restore_agent_if_session_live(agent);
+                    }
                 }
             }
             "session.updated" | "workflow.runtime.updated" => {

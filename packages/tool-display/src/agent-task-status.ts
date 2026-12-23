@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // MP-08 / MP-09 / MP-10 / MP-11: display the kernel's durable task state.
 // Native provider inactivity never settles an unfinished task.
 export type AgentTaskStatus = {
@@ -21,6 +23,14 @@ export function agentObligationRequiresResolution(item: { status?: unknown; disp
 function date(value: unknown): string | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0 && value < 8.64e15
     ? new Date(value).toISOString() : null
+}
+/** What unblocks a task a command settles, and the commands, as the kernel projects them (`unblock`). */
+function unblockWords(value: unknown): string {
+  const unblock = records([value])[0]
+  const text = (field: string) => typeof unblock?.[field] === "string" ? unblock[field].trim() : ""
+  const [steps, resume, cancel] = [text("steps"), text("resume_command"), text("cancel_command")]
+  if (!resume) return ""
+  return ` · ${steps ? `${steps} ` : ""}Resume: \`${resume}\`${cancel ? `, cancel: \`${cancel}\`` : ""}`
 }
 export function agentTaskStatus(session: AgentTaskStatusSession | null | undefined, agentId: string): AgentTaskStatus | null {
   const tasks = records(session?.agent_work).filter((task) => task.agent_id === agentId && STATES.has(String(task.state)))
@@ -46,7 +56,7 @@ export function agentTaskStatus(session: AgentTaskStatusSession | null | undefin
     const until = deadline ? ` UNTIL ${deadline}` : ""
     return { state, ...(deadline ? { deadline_ms: Number(waitDeadline) } : {}), label: `WAITING ON ${reason}${until}${next}${suffix}`, tone: "idle" }
   }
-  if (state === "blocked") return { state, label: `BLOCKED: ${reason}${suffix}`, tone: "error" }
+  if (state === "blocked") return { state, label: `BLOCKED: ${reason}${unblockWords(task.unblock)}${suffix}`, tone: "error" }
   if (state === "working" && waitsForOwner(task)) return { state, label: `WORKING: ${reason}${suffix}`, tone: "working" }
   // The kernel says completed; the person's pane keeps its word for finished work.
   return { state, label: `${state === "completed" ? "DONE" : state.toUpperCase()}${suffix}`, tone: state === "working" ? "working" : "idle" }

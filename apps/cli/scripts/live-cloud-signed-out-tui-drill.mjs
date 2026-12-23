@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // MP-08 / MP-11 BY-03: when Cloud ends this terminal's login, the real TUI shows ONE definitive
-// state ("Signed out. Sign in again: run /cloud login.") and never a stale waiting room or a raw
+// state ("Signed out. Sign in again: run /cloud login.") and never a stale room list or a raw
 // "directory unavailable" error. Real TUI (bun dist) in a PTY against a real hosted Cloud (HTTPS)
 // through the shaped host network, driven by the product's own commands:
 //   /cloud login (dev device approval) -> My kernels ready -> the same profile signs out from

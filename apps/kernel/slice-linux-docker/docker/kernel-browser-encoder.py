@@ -1,6 +1,7 @@
 """MD-DISPLAY-04: bounded persistent VP9 stream of protected PNG frames only."""
 import base64
 import io
+import math
 import re
 import hashlib
 import json
@@ -39,7 +40,7 @@ class VaapiEncoder:
     @staticmethod
     def stop_child(child):
         if child is not None:
-            if not isinstance(child.pid,int) or child.pid <= 1:
+            if type(child.pid) is not int or child.pid <= 1:
                 raise ValueError('MD-DISPLAY: unsafe encoder child PID')
             if child.poll() is None:child.kill()
 
@@ -117,16 +118,24 @@ def main():
         mapping = None
         try:
             request = json.loads(line)
+            if not isinstance(request, dict):
+                raise ValueError('request bound')
             if request.get('operation')=='warm':
                 warm_up()
                 print(json.dumps({'warm':True}),flush=True);continue
             regions=request.get('protected_regions',[])
+            if not isinstance(regions, list):
+                raise ValueError('regions bound')
             if 'raw' in request:
-                raw=request['raw'];w=raw['width'];h=raw['height'];size=w*h*4
-                if not (1<=w<=2560 and 1<=h<=2560 and w*h<=2560*1600) or raw['format']!='bgr0' or raw['length']!=size:raise ValueError('raw bound')
+                raw=request['raw']
+                if not isinstance(raw, dict):raise ValueError('raw bound')
+                w,h=raw.get('width'),raw.get('height')
+                if type(w) is not int or type(h) is not int or type(raw.get('length')) is not int:raise ValueError('raw bound')
+                size=w*h*4
+                if not (1<=w<=2560 and 1<=h<=2560 and w*h<=2560*1600) or raw.get('format')!='bgr0' or raw['length']!=size:raise ValueError('raw bound')
                 if raw.get('shared'):
                     shared=raw['shared']
-                    if shared.get('length')!=size:raise ValueError('shared size')
+                    if not isinstance(shared, dict) or not isinstance(shared.get('path'), str) or type(shared.get('length')) is not int or shared['length']!=size:raise ValueError('shared size')
                     file=os.open(shared['path'],os.O_RDONLY|os.O_NOFOLLOW)
                     try:
                         info=os.fstat(file)
@@ -147,7 +156,9 @@ def main():
                     frame.planes[0].update(pixels)
 
             else:
-                png = base64.b64decode(request['png'], validate=True)
+                encoded_png=request.get('png')
+                if not isinstance(encoded_png, str):raise ValueError('frame bound')
+                png = base64.b64decode(encoded_png, validate=True)
                 if len(png) > 4 * 1024 * 1024:raise ValueError('frame bound')
                 with av.open(io.BytesIO(png)) as source:frame = next(source.decode(video=0))
                 # R1: a region of a display-less browser sends its Tab's screencast image with the region's crop (device pixels);
@@ -215,7 +226,9 @@ def main():
                 source=b''.join(source[y*plane.line_size:y*plane.line_size+frame.width*4] for y in range(frame.height))
                 protection.black_input(source,frame.width,frame.height,regions)
             selected=request.get('codec','vp09.00.10.08')
-            if selected not in ('vp8','vp09.00.10.08','vp09.00.40.08','vp09.00.50.08','avc1.420033'):raise ValueError('codec admission')
+            if not isinstance(selected, str) or selected not in ('vp8','vp09.00.10.08','vp09.00.40.08','vp09.00.50.08','avc1.420033'):raise ValueError('codec admission')
+            bitrate=request.get('bitrate')
+            if type(bitrate) not in (int,float) or not math.isfinite(bitrate) or bitrate<=0:raise ValueError('bitrate bound')
             if selected.startswith('avc1') and not regions and not hardware_disabled and shutil.which('ffmpeg') and any(Path('/dev/dri').glob('renderD*')):
                 try:
                     if hardware is None:hardware = VaapiEncoder()

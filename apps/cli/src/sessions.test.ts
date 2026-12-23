@@ -122,7 +122,7 @@ test("formatSessionList routes aggregate stale home-proxy blockers through remot
   )
 })
 
-test("sessionBrowserTimestamp uses shared waiting-room timestamp labels", () => {
+test("sessionBrowserTimestamp uses shared room-list timestamp labels", () => {
   assert.equal(
     sessionBrowserTimestamp(Date.UTC(2026, 0, 2, 10, 30)),
     roomListTimestampLabel(Date.UTC(2026, 0, 2, 10, 30)),
@@ -130,7 +130,7 @@ test("sessionBrowserTimestamp uses shared waiting-room timestamp labels", () => 
   assert.equal(sessionBrowserTimestamp(null), "-")
 })
 
-test("sessionBrowserStatus uses shared waiting-room activity status labels", () => {
+test("sessionBrowserStatus uses shared room-list activity status labels", () => {
   assert.equal(sessionBrowserStatus({ status: "remote_active" }), "Remote Active")
   assert.equal(sessionBrowserStatus({
     status: "Active",
@@ -192,7 +192,7 @@ test("selectAttachableSession ignores ended sessions and prefers the newest work
   assert.equal(selected?.id, "deadbeef00000003")
 })
 
-test("decideBootstrapAction respects explicit session refs before the waiting room", () => {
+test("decideBootstrapAction respects explicit session refs before the Room list", () => {
   assert.deepEqual(
     decideBootstrapAction(
       { sessionId: "mai" },
@@ -212,7 +212,7 @@ test("decideBootstrapAction respects explicit session refs before the waiting ro
   )
 })
 
-test("decideBootstrapAction lands in the waiting room by default", () => {
+test("decideBootstrapAction lands in the Room list by default", () => {
   assert.deepEqual(
     decideBootstrapAction(
       {},

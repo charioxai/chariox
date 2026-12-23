@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   buildStoreCatalog,
   STORE_CATALOG_SCHEMA,
+  summarizeManifestAccess,
   validateSvgIcon,
   verifyStoreCatalog,
 } from "./catalog.js";
@@ -197,4 +198,85 @@ test("supports unsigned mac-sign staging and rejects active SVG icons", () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("summarizeManifestAccess names capabilities.tcp and capabilities.deviceCamera accurately", () => {
+  assert.deepEqual(
+    summarizeManifestAccess({
+      appId: "com.chariox.mail",
+      version: "0.1.4",
+      capabilities: {
+        tcp: {
+          allowedPorts: [143, 443, 465, 587, 993, 2525],
+          allowDynamicHosts: true,
+          requireTls: true,
+          allowStartTls: true,
+        },
+      },
+    }),
+    [
+      "Isolated App data stored on the chosen machine",
+      "Connects to any server (ports 143, 443, 465, 587, 993, 2525)",
+    ],
+  );
+  assert.deepEqual(
+    summarizeManifestAccess({
+      appId: "com.chariox.calendar",
+      version: "0.1.0",
+      capabilities: {
+        tcp: {
+          allowedPorts: [443],
+          allowDynamicHosts: true,
+          requireTls: true,
+        },
+      },
+    }),
+    [
+      "Isolated App data stored on the chosen machine",
+      "Connects to any server (port 443)",
+    ],
+  );
+  assert.deepEqual(
+    summarizeManifestAccess({
+      appId: "com.example.tcp-disabled",
+      version: "1.0.0",
+      capabilities: {
+        tcp: {
+          allowedPorts: [8443, 443],
+          allowDynamicHosts: false,
+        },
+      },
+    }),
+    ["Isolated App data stored on the chosen machine"],
+  );
+  assert.deepEqual(
+    summarizeManifestAccess({
+      appId: "com.example.tcp-srv",
+      version: "1.0.0",
+      capabilities: {
+        tcp: {
+          allowedPorts: [443],
+          allowDynamicHosts: false,
+          dnsSrvPrefixes: ["_imaps._tcp"],
+        },
+      },
+    }),
+    [
+      "Isolated App data stored on the chosen machine",
+      "Looks up DNS SRV records (_imaps._tcp)",
+    ],
+  );
+  assert.deepEqual(
+    summarizeManifestAccess({
+      appId: "com.chariox.camera",
+      version: "0.1.1",
+      capabilities: {
+        deviceCamera: true,
+      },
+    }),
+    [
+      "Isolated App data stored on the chosen machine",
+      "Use this machine's camera",
+    ],
+  );
 });

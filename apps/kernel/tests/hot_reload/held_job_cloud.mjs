@@ -1,8 +1,11 @@
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { startOwnerCloud } from '../../../../scripts/drills/local-owner-cloud.test-support.mjs';
 
-const { HELD_JOB_RELAY_PORT, HELD_JOB_TEST_RELAY_SECRET } = process.env;
+const { HELD_JOB_RELAY_PORT } = process.env;
 const realm = 'held-job-reload';
+const pair = generateKeyPairSync('ed25519');
+const publicKey = pair.publicKey.export({ format: 'jwk' }).x;
+const kid = createHash('sha256').update(Buffer.from(publicKey, 'base64url')).digest('hex').slice(0, 16);
 const machine = 'held-job-worker';
 const allocation = 'held-job-machine';
 const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -11,13 +14,13 @@ const token = (subject, kind, actions, thumbprint, targets) => {
   const scopes = kind === 'client' && actions.includes('daemon.register')
     ? ['client.connect', 'client.metadata.read', 'packet.route'] : actions;
   const claims = {
-    iss: realm, sub: subject, subject_kind: kind, realm_id: realm,
+    iss: realm, aud: `ws://127.0.0.1:${HELD_JOB_RELAY_PORT}/`, sub: subject, subject_kind: kind, realm_id: realm,
     allowed_actions: scopes, allowed_targets: targets ?? null,
     iat: now - 1, exp: now + 600, jti: randomUUID(), user_id: 'local',
   };
   if (thumbprint) claims.public_key_thumbprint = thumbprint;
-  const body = encode({ alg: 'HS256', typ: 'JWT' }) + '.' + encode(claims);
-  return body + '.' + createHmac('sha256', HELD_JOB_TEST_RELAY_SECRET).update(body).digest('base64url');
+  const body = encode({ alg: 'EdDSA', typ: 'JWT', kid }) + '.' + encode(claims);
+  return body + '.' + sign(null, Buffer.from(body), pair.privateKey).toString('base64url');
 };
 
 let server;
@@ -59,6 +62,6 @@ server.on('request', async (req, res) => {
 });
 server.ref();
 const profile = JSON.parse(cloud.CHARIOX_CLOUD_RELAY_CONFIG_JSON);
-process.stdout.write(JSON.stringify({ home: profile, worker: { ...profile, machine_id: machine } }) + '\n');
+process.stdout.write(JSON.stringify({ publicKey, home: profile, worker: { ...profile, machine_id: machine } }) + '\n');
 process.stdin.resume();
 process.stdin.on('end', () => { server.closeAllConnections(); server.close(); });

@@ -19,6 +19,35 @@ pub(crate) const VAULT_WRITE_FILE: &str = "chariox.vault.write_file";
 const FILE_LIMIT: u64 = 1 << 20;
 const MAX_PLACEHOLDERS: usize = 32;
 
+#[derive(serde::Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum FileExtract {
+    #[default]
+    Whole,
+    Json {
+        pointer: String,
+    },
+    Regex {
+        pattern: String,
+        #[serde(default = "default_regex_group")]
+        group: usize,
+    },
+}
+
+fn default_regex_group() -> usize {
+    1
+}
+
+impl From<FileExtract> for Extract {
+    fn from(extract: FileExtract) -> Self {
+        match extract {
+            FileExtract::Whole => Self::Stdout,
+            FileExtract::Json { pointer } => Self::Json { pointer },
+            FileExtract::Regex { pattern, group } => Self::Regex { pattern, group },
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CaptureFileArgs {
@@ -31,7 +60,7 @@ struct CaptureFileArgs {
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
-    extract: Extract,
+    extract: FileExtract,
     #[serde(default)]
     replace_with_handle: bool,
 }
@@ -94,7 +123,8 @@ impl KernelRuntimeState {
         check_capture_request(&args.request_id, args.label.as_deref())?;
         args.use_binding.validate()?;
         let host = service_host(&args.host)?;
-        let pattern = extract_pattern(&args.extract)?;
+        let how = Extract::from(args.extract);
+        let pattern = extract_pattern(&how)?;
         let actor = context.actor();
         let handle = capture_handle(&actor, &args.request_id, args.name.as_deref())?;
         if args.name.is_some() && context.home.is_some() {
@@ -130,7 +160,7 @@ impl KernelRuntimeState {
         let content = Zeroizing::new(
             std::fs::read(&path).map_err(|e| error(format!("cannot read {}: {e}", args.path)))?,
         );
-        let secret = extract(&content, &args.extract, pattern.as_ref())?;
+        let secret = extract(&content, &how, pattern.as_ref())?;
         let _unlock = match &context.home {
             Some(_) => None,
             None => Some(self.capture_unlock(&actor).await?),
@@ -163,7 +193,7 @@ impl KernelRuntimeState {
                 ))
             })?);
             let replacement = format!("${{chariox:{handle}}}");
-            let replaced = match &args.extract {
+            let replaced = match &how {
                 Extract::Json { pointer } => {
                     let mut json: serde_json::Value = serde_json::from_str(&current).map_err(|_| {
                         error(format!("stored as {handle}, but the file is no longer JSON; capture the current file with a new request_id"))
@@ -395,5 +425,15 @@ mod unit_tests {
         for refused in ["", "A-B", "{{X}}", "a b"] {
             assert!(!placeholder_name(refused), "{refused}");
         }
+    }
+
+    #[test]
+    fn capture_file_extract_accepts_whole_and_rejects_stdout() {
+        assert!(
+            serde_json::from_value::<FileExtract>(serde_json::json!({"kind": "whole"})).is_ok()
+        );
+        assert!(
+            serde_json::from_value::<FileExtract>(serde_json::json!({"kind": "stdout"})).is_err()
+        );
     }
 }

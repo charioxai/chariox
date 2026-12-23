@@ -50,11 +50,12 @@ pub(crate) fn updating() -> (String, String) {
 }
 
 /// An agent called, as a plain tool, an action the person must approve. The App never ran.
-pub(crate) fn needs_approval_path(tool: &str, installation: &str) -> (String, String) {
+/// `action` is the App's local declared action name that `chariox.app_view_invoke` expects.
+pub(crate) fn needs_approval_path(action: &str, installation: &str) -> (String, String) {
     (
         "USE_APP_VIEW_INVOKE".into(),
         format!(
-            "{tool} needs the person's approval, which only the App's view can ask for: call chariox.app_view_invoke with view \"{installation}\" and action \"{tool}\" instead of this tool"
+            "{action} needs the person's approval, which only the App's view can ask for: call chariox.app_view_invoke with view \"{installation}\" and action \"{action}\" instead of this tool"
         ),
     )
 }

@@ -32,7 +32,8 @@ export class BrowserEventJournal {
   recordCdp(message, context) {
     const browserGeneration = context?.browserGeneration;
     if (!Number.isSafeInteger(browserGeneration) || browserGeneration <= 0) return null;
-    if (this.browserGeneration !== browserGeneration) {
+    if (browserGeneration < this.browserGeneration) return null;
+    if (browserGeneration > this.browserGeneration) {
       this.browserGeneration = browserGeneration;
       this.events = [];
       this.nextEventId = 1;

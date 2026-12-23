@@ -1,10 +1,11 @@
-import { readFileSync, readdirSync } from "node:fs"
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, readdirSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
 const presenceSchemaVersion = 1
 export const localKernelPresenceFreshnessMs = 30_000
 const maximumLocalKernelPresences = 128
+const maxPresenceFileBytes = 64 * 1024
 
 export type LocalKernelPresence = {
   readonly kernelId: string
@@ -41,48 +42,81 @@ export function isKernelOnThisMachine(
   return loadLocalKernelPresences(directory, nowMs).some((presence) => presence.kernelId === kernelId)
 }
 
+function formatHostForUrl(rawHost: string): string {
+  const bare = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost
+  return bare.includes(":") ? `[${bare}]` : bare
+}
+
+function isValidPresenceHost(rawHost: string): boolean {
+  if (!rawHost || rawHost.length > 255 || /[\s/\\?#@\u0000-\u001f\u007f]/.test(rawHost)) return false
+  try {
+    const parsed = new URL(`ws://${formatHostForUrl(rawHost)}:1/kernel`)
+    return parsed.pathname === "/kernel" && !parsed.username && !parsed.password
+  } catch {
+    return false
+  }
+}
+
 export function localKernelEndpoint(presence: LocalKernelPresence): string {
-  const host = presence.host.includes(":") ? `[${presence.host}]` : presence.host
+  const host = formatHostForUrl(presence.host.trim())
   return `ws://${host}:${presence.port}/kernel`
 }
 
 function readPresence(path: string, nowMs: number): LocalKernelPresence[] {
+  if (!Number.isFinite(nowMs)) return []
+  let fd: number | null = null
   try {
-    const record = JSON.parse(readFileSync(path, "utf8")) as {
-      readonly schema_version?: number
-      readonly kernel_id?: string
-      readonly machine_id?: string
-      readonly machine_alias?: string | null
-      readonly host?: string
-      readonly port?: number
-      readonly heartbeat_at_ms?: number
-      readonly local_daemon_protocol_version?: number
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.size <= 0 || stat.size > maxPresenceFileBytes) {
+      return []
     }
+    const record = JSON.parse(readFileSync(fd, "utf8")) as unknown
+    if (!record || typeof record !== "object" || Array.isArray(record)) {
+      return []
+    }
+    const own = (key: string): unknown => Object.hasOwn(record, key) ? (record as Record<string, unknown>)[key] : undefined
+    const text = (key: string): string => {
+      const value = own(key)
+      return typeof value === "string" ? value.trim() : ""
+    }
+    const number = (key: string): number => {
+      const value = own(key)
+      return typeof value === "number" ? value : Number.NaN
+    }
+    const kernelId = text("kernel_id")
+    const machineId = text("machine_id")
+    const host = text("host")
+    const port = number("port")
+    const heartbeatAtMs = number("heartbeat_at_ms")
+    const protocolVersion = number("local_daemon_protocol_version")
     if (
-      record.schema_version !== presenceSchemaVersion
-      || !record.kernel_id?.trim()
-      || !record.machine_id?.trim()
-      || !record.host?.trim()
-      || !Number.isInteger(record.port)
-      || (record.port ?? 0) < 1
-      || (record.port ?? 0) > 65_535
-      || !record.heartbeat_at_ms
-      || Math.abs(nowMs - record.heartbeat_at_ms) > localKernelPresenceFreshnessMs
+      own("schema_version") !== presenceSchemaVersion
+      || !kernelId
+      || !machineId
+      || !isValidPresenceHost(host)
+      || !Number.isInteger(port)
+      || port < 1
+      || port > 65_535
+      || !Number.isFinite(heartbeatAtMs)
+      || heartbeatAtMs <= 0
+      || Math.abs(nowMs - heartbeatAtMs) > localKernelPresenceFreshnessMs
     ) {
       return []
     }
     return [{
-      kernelId: record.kernel_id.trim(),
-      machineId: record.machine_id.trim(),
-      machineAlias: record.machine_alias?.trim() || null,
-      host: record.host.trim(),
-      port: record.port as number,
-      heartbeatAtMs: record.heartbeat_at_ms,
-      ...(Number.isInteger(record.local_daemon_protocol_version) && (record.local_daemon_protocol_version ?? 0) > 0
-        ? { protocolVersion: record.local_daemon_protocol_version } : {}),
+      kernelId,
+      machineId,
+      machineAlias: text("machine_alias") || null,
+      host,
+      port,
+      heartbeatAtMs,
+      ...(Number.isSafeInteger(protocolVersion) && protocolVersion > 0 ? { protocolVersion } : {}),
     }]
   } catch {
     return []
+  } finally {
+    if (fd !== null) closeSync(fd)
   }
 }
 

@@ -105,7 +105,6 @@ fn workspace_live_sync_fanout_uses_the_renewed_relay_token_after_the_first_expir
                         kernel_claim(&worker_config, "worker", now + 120_000),
                     ),
                 ]),
-                BTreeMap::new(),
                 None,
             )),
         );

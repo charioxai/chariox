@@ -72,7 +72,7 @@ export function parsePlacementOptions(
     }
     if (arg === "--dir" || arg === "--directory") {
       const value = args[index + 1]
-      if (!value || value.startsWith("--")) {
+      if (!value || !value.trim() || value.startsWith("--")) {
         error = `usage: ${commandName} --dir <directory>`
         break
       }
@@ -82,7 +82,7 @@ export function parsePlacementOptions(
     }
     if (arg === "--worktree") {
       const value = args[index + 1]
-      if (!value || value.startsWith("--")) {
+      if (!value || !value.trim() || value.startsWith("--")) {
         error = `usage: ${commandName} --worktree <directory> [--branch <branch>] [--base <ref>]`
         break
       }
@@ -92,7 +92,7 @@ export function parsePlacementOptions(
     }
     if (arg === "--branch") {
       const value = args[index + 1]
-      if (!value || value.startsWith("--")) {
+      if (!value || !value.trim() || value.startsWith("-")) {
         error = `usage: ${commandName} [--worktree <directory>] --branch <branch> [--base <ref>]`
         break
       }
@@ -106,7 +106,7 @@ export function parsePlacementOptions(
         break
       }
       const value = args[index + 1]
-      if (!value || value.startsWith("--")) {
+      if (!value || !value.trim() || value.startsWith("-")) {
         error = `usage: ${commandName} [--worktree <directory>] [--branch <branch>] ${arg} <ref>`
         break
       }
@@ -303,7 +303,19 @@ export function suggestNamedWorktreePath(baseDirectory: string, branch: string, 
   return resolvePath(dirname(baseDirectory), defaultWorktreeDirectoryBase(basename(baseDirectory), branch))
 }
 
+function assertSafeGitName(value: string, kind: "branch name" | "ref"): void {
+  if (!value || value.startsWith("-") || /[\s\x00-\x1f\x7f]/.test(value)) {
+    throw new Error(`invalid git ${kind}: ${value}`)
+  }
+}
+
 async function defaultPrepareLocalGitWorktree(options: LocalGitWorktreeOptions): Promise<string> {
+  if (options.branch !== undefined) {
+    assertSafeGitName(options.branch, "branch name")
+  }
+  if (options.fromRef !== undefined) {
+    assertSafeGitName(options.fromRef, "ref")
+  }
   const baseDirectory = resolvePath(options.baseDirectory)
   const repoRoot = (await runGit(baseDirectory, ["rev-parse", "--show-toplevel"])).trim()
   if (!repoRoot) {
@@ -311,18 +323,25 @@ async function defaultPrepareLocalGitWorktree(options: LocalGitWorktreeOptions):
   }
 
   const fromRef = options.fromRef ?? (await defaultWorktreeBaseRef(repoRoot))
+  assertSafeGitName(fromRef, "ref")
   const targetDirectory = options.targetDirectory
     ? resolvePath(baseDirectory, options.targetDirectory)
     : resolvePath(dirname(repoRoot), defaultWorktreeDirectoryBase(basename(repoRoot), options.branch ?? fromRef))
 
+  if (options.branch && options.branch.startsWith("-")) {
+    throw new Error(`invalid git branch name: ${options.branch}`)
+  }
+  if (fromRef.startsWith("-")) {
+    throw new Error(`invalid git base ref: ${fromRef}`)
+  }
   let args: string[]
   if (options.branch) {
     const branchExists = await gitBranchExists(repoRoot, options.branch)
     args = branchExists
-      ? ["worktree", "add", targetDirectory, options.branch]
-      : ["worktree", "add", "-b", options.branch, targetDirectory, fromRef]
+      ? ["worktree", "add", "--", targetDirectory, options.branch]
+      : ["worktree", "add", "-b", options.branch, "--", targetDirectory, fromRef]
   } else {
-    args = ["worktree", "add", "--detach", targetDirectory, fromRef]
+    args = ["worktree", "add", "--detach", "--", targetDirectory, fromRef]
   }
 
   await runGit(repoRoot, args)
@@ -399,9 +418,12 @@ export function defaultWorktreeDirectoryBase(repoName: string, branchOrRef: stri
 }
 
 function slugifyGitBranch(value: string): string {
-  return value
+  const slug = value
     .trim()
     .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    || "worktree"
+    .replace(/^[.-]+|[.-]+$/g, "")
+  if (!slug || slug === "." || slug === ".." || /^\.+$/.test(slug)) {
+    return "worktree"
+  }
+  return slug
 }

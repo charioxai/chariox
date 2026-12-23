@@ -68,7 +68,7 @@ impl KernelRuntimeState {
             scopes.push(own);
         }
         for scope in scopes {
-            let _barrier = protection.barrier(&scope)?.write_owned().await;
+            let _barrier = self.kernel_browser_exclusive(&scope).await?;
             protection.drop_value(&scope, key, value, retained)?;
         }
         for session in self.owned.session_store.list_all_sessions() {

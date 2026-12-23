@@ -16,15 +16,13 @@ struct Relay {
 
 impl Relay {
     async fn start() -> Self {
-        let mut issuers = BTreeMap::new();
-        issuers.insert("hosted-cloud".to_string(), ISSUER_SECRET.to_string());
         let server = RelayServer::with_auth_verifier(
             RelayConfig {
                 host: "127.0.0.1".to_string(),
                 port: 0,
                 shared_token: None,
             },
-            RelayAuthVerifier::scoped_hmac(issuers, Some(10_000)),
+            RelayAuthVerifier::test_issuer("hosted-cloud", ISSUER_SECRET, Some(10_000)),
         );
         let registry = server.registry();
         let listener = server.bind_listener().await.expect("relay listener binds");

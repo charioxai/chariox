@@ -8,9 +8,12 @@ export function sessionResponseLayout(
   session: Pick<RuntimeSession, "config_state"> | null | undefined,
   fallback?: SessionResponseLayout | string | null,
 ): SessionResponseLayout {
-  return normalizeSessionResponseLayout(
-    session?.config_state?.values?.[SESSION_CONFIG_RESPONSE_LAYOUT_KEY],
-  )
+  const values = session?.config_state?.values
+  const configured = values && typeof values === "object"
+    && Object.prototype.hasOwnProperty.call(values, SESSION_CONFIG_RESPONSE_LAYOUT_KEY)
+    ? values[SESSION_CONFIG_RESPONSE_LAYOUT_KEY]
+    : undefined
+  return normalizeSessionResponseLayout(configured)
     ?? normalizeSessionResponseLayout(fallback)
     ?? "individual"
 }
@@ -18,5 +21,6 @@ export function sessionResponseLayout(
 export function normalizeSessionResponseLayout(
   value?: string | null,
 ): SessionResponseLayout | null {
+  if (typeof value !== "string") return null
   return value === "split" || value === "individual" ? value : null
 }

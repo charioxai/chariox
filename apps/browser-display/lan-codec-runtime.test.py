@@ -7,7 +7,7 @@ from lan_codec_runtime import codec_notices,codec_roots
 
 class CodecRoots(unittest.TestCase):
  def test_bundled_ffmpeg_and_openh264_from_probe_without_ldconfig(self):
-  report='MP-08/MP-10: native codec decoder=/public/codecs/libavcodec.so.61 (61.19.101) util=/public/codecs/libavutil.so.59 (59.39.100) va=/public/codecs/libva.so.2 va_drm=/public/codecs/libva-drm.so.2 drm=/public/codecs/libdrm.so.2 hw=h264_vaapi encoder=/public/cisco.so (2.6.0)\n'
+  report='MP-08/MP-10: native codec decoder=/public/codecs/libavcodec.so.61 (61.19.101) util=/public/codecs/libavutil.so.59 (59.39.100) va=/public/codecs/libva.so.2 va_drm=/public/codecs/libva-drm.so.2 drm=/public/codecs/libdrm.so.2 hw=h264_vaapi,h264_v4l2m2m encoder=/public/cisco.so (2.6.0)\n'
   with patch('subprocess.run',return_value=CompletedProcess([],0,report,'')),patch('subprocess.check_output',side_effect=AssertionError('ldconfig must not be called')),patch.object(Path,'is_file',return_value=True):
    self.assertEqual(
     codec_roots('/public/worker',{'CHARIOX_BROWSER_DISPLAY_OPENH264':'/public/cisco.so'}),

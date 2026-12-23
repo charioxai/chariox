@@ -321,6 +321,73 @@ test("MP-08/MP-10: a crashed renderer is reloaded once without replaying input o
   } finally { await browser.close(); }
 });
 
+test("Row 1322: quarantined crashed-renderer tab pauses auto-reload with clear error and allows explicit navigate or reload", async () => {
+  const connection = new FakeConnection();
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  try {
+    await browser.reconcile(viewport);
+    const crash = () => connection.emit({ method: 'Inspector.targetCrashed', sessionId: 'session-a', params: {} });
+    const commit = id => connection.emit({ method: 'Page.frameNavigated', sessionId: 'session-a', params: { frame: { loaderId: id } } });
+    // Trigger 3 rapid crashes to enter renderer quarantine.
+    crash(); commit('loader-a-1');
+    crash(); commit('loader-a-2');
+    crash();
+    assert.equal(browser.rendererRecovery.isQuarantined('target-a'), true);
+    await assert.rejects(
+      browser.snapshot({ target_id: 'target-a', document_id: 'loader-a-2' }),
+      error => error.code === 'browser_renderer_crashed' && /automatic reload was paused/i.test(error.message),
+    );
+    // Stale document_id is still refused on explicit navigate.
+    await assert.rejects(
+      browser.navigate({ target_id: 'target-a', document_id: 'wrong-loader', url: 'https://example.com/' }),
+      error => error.code === 'stale_document_reference',
+    );
+    // Invalid URL fails without clearing quarantine.
+    await assert.rejects(
+      browser.navigate({ target_id: 'target-a', document_id: 'loader-a-2', url: 'javascript:alert(1)' }),
+    );
+    assert.equal(browser.rendererRecovery.isQuarantined('target-a'), true);
+    // Explicit navigate with the bound document_id clears quarantine and navigates without failing on dead Page.getFrameTree.
+    const origSend = connection.send.bind(connection);
+    let navigatedUrl = null;
+    let reloadFrameTreeChecks = 0;
+    connection.send = async (method, params, sessionId) => {
+      if (method === 'Page.getFrameTree' && sessionId === 'session-a') {
+        if (navigatedUrl === null) throw new Error('Target crashed');
+        if (reloadFrameTreeChecks > 0) {
+          reloadFrameTreeChecks--;
+          if (reloadFrameTreeChecks === 1) throw new Error('Target crashed');
+          return { frameTree: { frame: { id: 'frame-a', loaderId: 'loader-a-reloaded', url: navigatedUrl } } };
+        }
+      }
+      if (method === 'Page.navigate' && sessionId === 'session-a') {
+        navigatedUrl = params.url;
+        return { loaderId: 'loader-a-recovered' };
+      }
+      if (method === 'Page.reload' && sessionId === 'session-a') {
+        reloadFrameTreeChecks = 2;
+        return {};
+      }
+      return origSend(method, params, sessionId);
+    };
+    const nav = await browser.navigate({ target_id: 'target-a', document_id: 'loader-a-2', url: 'https://example.com/' });
+    assert.equal(navigatedUrl, 'https://example.com/');
+    assert.equal(nav.document_id, 'loader-a-recovered');
+    assert.equal(browser.rendererRecovery.isQuarantined('target-a'), false);
+    assert.equal(browser.rendererRecovery.crashed.has('target-a'), false);
+
+    // Re-quarantine and verify explicit reload recovers even when initial Page.getFrameTree throws Target crashed.
+    crash(); commit('loader-a-3');
+    crash(); commit('loader-a-4');
+    crash();
+    assert.equal(browser.rendererRecovery.isQuarantined('target-a'), true);
+    const reloaded = await browser.manageHistory({ target_id: 'target-a', document_id: 'loader-a-4', action: 'reload' });
+    assert.equal(reloaded.document_id, 'loader-a-reloaded');
+    assert.equal(browser.rendererRecovery.isQuarantined('target-a'), false);
+    assert.equal(browser.rendererRecovery.crashed.has('target-a'), false);
+  } finally { await browser.close(); }
+});
+
 test("focus is read in a controller-owned isolated world a page cannot redefine", async () => {
   const connection = new FakeConnection();
   const browser = new BrowserCdpClient({ connectionFactory: async () => connection });

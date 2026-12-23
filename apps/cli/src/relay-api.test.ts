@@ -47,7 +47,7 @@ function connectionResponse(token: string, expiresAt: string | null | undefined)
 
 const connectionInput = { kernelRef: "kernel-2", machineRef: "machine-2", clientId: "cli-1", publicKeyThumbprint: "bootstrap-thumbprint" }
 
-test("MP-08/MP-11 waiting-room resolution preserves explicit self-hosted shared tokens", async () => {
+test("MP-08/MP-11 room-list resolution preserves explicit self-hosted shared tokens", async () => {
   for (const expiresAt of [undefined, null]) {
     const requests: unknown[] = []
     const connection = await resolveKernelClientConnection(fakeClient(async request => {
@@ -63,7 +63,7 @@ test("MP-08/MP-11 waiting-room resolution preserves explicit self-hosted shared 
   }
 })
 
-test("MP-08/MP-11 waiting-room resolution rejects unbound hosted and ambiguous tokens", async () => {
+test("MP-08/MP-11 room-list resolution rejects unbound hosted and ambiguous tokens", async () => {
   for (const expiresAt of ["2099-01-01T00:00:00Z", undefined, null]) {
     for (const profile of [{}, undefined]) {
       await assert.rejects(resolveKernelClientConnection(fakeClient(async request => "CloudRelayStatus" in (request as object)
@@ -75,7 +75,7 @@ test("MP-08/MP-11 waiting-room resolution rejects unbound hosted and ambiguous t
   }
 })
 
-test("MP-08/MP-11 waiting-room resolution accepts the bound Cloud token", async () => {
+test("MP-08/MP-11 room-list resolution accepts the bound Cloud token", async () => {
   const connection = await resolveKernelClientConnection(fakeClient(async () => connectionResponse(relayToken("bootstrap-thumbprint"), "2099-01-01T00:00:00Z")), connectionInput)
   assert.equal(connection.relayToken, relayToken("bootstrap-thumbprint"))
   assert.equal(connection.tokenExpiresAtMs, Date.parse("2099-01-01T00:00:00Z"))

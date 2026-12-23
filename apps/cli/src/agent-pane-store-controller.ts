@@ -74,8 +74,10 @@ export function createAgentPaneStoreController(deps: AgentPaneStoreControllerDep
       nextEntries: TranscriptEntry[],
       turnIds = deps.collapsedTurnIdsForAgent(agentId),
     ) {
-      const previousPaneEntries = deps.getPaneEntriesByAgent()[agentId] ?? []
-      const sanitizedEntries = projectCompactTranscriptDisplayState(nextEntries, turnIds).entries
+      const paneMap = deps.getPaneEntriesByAgent()
+      const previousPaneEntries = Object.prototype.hasOwnProperty.call(paneMap, agentId) ? paneMap[agentId] ?? [] : []
+      const safeEntries = Array.isArray(nextEntries) ? nextEntries : []
+      const sanitizedEntries = projectCompactTranscriptDisplayState(safeEntries, turnIds).entries
       commitAgentPaneEntries(agentId, sanitizedEntries)
       if (deps.splitAgentResponseMode() && agentId === deps.getPrimaryAgentId()) {
         deps.replaceTranscriptEntries(cloneEntries(sanitizedEntries), agentId)

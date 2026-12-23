@@ -24,7 +24,9 @@ export type SplitPaneGeometry = {
 }
 
 export function responsePaneRowSlots(maxAgentsPerScreen: number) {
-  const slotCount = Math.max(1, Math.floor(maxAgentsPerScreen))
+  const slotCount = Number.isFinite(maxAgentsPerScreen)
+    ? Math.max(1, Math.floor(maxAgentsPerScreen))
+    : 1
   const rows: number[][] = []
   for (let index = 0; index < slotCount; index += 2) {
     const row = [index]
@@ -43,13 +45,24 @@ export function workflowCanvasPaneIndices(options: {
   screenCount: number
   maxAgentsPerScreen: number
 }) {
-  if (!options.split || options.screenCount < 1 || options.screenIndex !== options.screenCount - 1) {
+  if (
+    !options.split
+    || !Number.isFinite(options.screenCount)
+    || !Number.isFinite(options.screenIndex)
+    || options.screenCount < 1
+    || options.screenIndex !== options.screenCount - 1
+  ) {
     return []
   }
 
-  const slotCount = Math.max(1, Math.floor(options.maxAgentsPerScreen))
-  const workflowSlotCount = Math.max(0, slotCount - options.visibleAgentCount)
-  return Array.from({ length: workflowSlotCount }, (_, index) => options.visibleAgentCount + index)
+  const slotCount = Number.isFinite(options.maxAgentsPerScreen)
+    ? Math.max(1, Math.floor(options.maxAgentsPerScreen))
+    : 1
+  const visibleAgentCount = Number.isFinite(options.visibleAgentCount)
+    ? Math.max(0, Math.floor(options.visibleAgentCount))
+    : 0
+  const workflowSlotCount = Math.max(0, slotCount - visibleAgentCount)
+  return Array.from({ length: workflowSlotCount }, (_, index) => visibleAgentCount + index)
 }
 
 export function computeSplitPaneGeometry(
@@ -60,7 +73,8 @@ export function computeSplitPaneGeometry(
 ): SplitPaneGeometry {
   const showSecondaryPane = split && secondaryAgentPresent
   const showTertiaryPane = split && tertiaryAgentPresent
-  const fullPaneWidth = Math.max(40, width)
+  const safeWidth = Number.isFinite(width) ? width : 0
+  const fullPaneWidth = Math.max(40, safeWidth)
   const splitPaneWidth = Math.max(24, Math.floor(fullPaneWidth / 2))
 
   return {

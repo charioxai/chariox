@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Target side of at-most-once: a state-changing request forwarded by a gateway
 //! is reserved durably BEFORE it runs and settled after. A retry of an
 //! interrupted reservation is answered "outcome unknown" and never run again.
@@ -144,7 +146,14 @@ impl GatewayLedger {
                 if let Ok(response) = &mut result {
                     super::write_receipt::compact(response);
                 }
-                let mut stored = stored_of(&result);
+                // Coordinates stay in memory only: answer the live caller in full, but never
+                // write coordinate-bearing Location replies into the durable gateway ledger.
+                let mut stored = match &result {
+                    Ok(response) if has_location_points(response) => {
+                        stored_of(&Ok(completed_without_details(response)))
+                    }
+                    _ => stored_of(&result),
+                };
                 // The result data may exceed the journal's bound even after removing Room
                 // state. Keep the outcome in the receipt, so losing details never turns a
                 // successful write into an apparent failure.
@@ -190,6 +199,17 @@ fn stored_of(result: &Result<Value, Failure>) -> Value {
             "code": failure.code, "message": failure.message, "retryable": failure.retryable,
         }}),
     }
+}
+
+fn has_location_points(response: &Value) -> bool {
+    response
+        .pointer("/Device/result/op")
+        .and_then(Value::as_str)
+        == Some("location")
+        && response
+            .pointer("/Device/result/location/points")
+            .and_then(Value::as_array)
+            .is_some_and(|points| !points.is_empty())
 }
 
 fn completed_without_details(response: &Value) -> Value {
@@ -350,6 +370,7 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
         // A chunk the kernel already holds changes nothing, so a retried upload chunk is harmless.
         "ReadPersonAsset",
         "WritePersonAsset",
+        "ReadLocalUiState",
     ]
     .iter()
     .any(|prefix| variant.starts_with(prefix))
@@ -368,7 +389,10 @@ pub(crate) fn is_audited(request: &crate::local::LocalDaemonRequest) -> bool {
             | SkillsV2Request::NativeDetails { .. }
             | SkillsV2Request::NativeDetailsBatch { .. },
         ) => true,
-        LocalDaemonRequest::RelayStatus(_) | LocalDaemonRequest::CloudRelayStatus(_) => false,
+        LocalDaemonRequest::RelayStatus(_)
+        | LocalDaemonRequest::CloudRelayStatus(_)
+        | LocalDaemonRequest::ReadLocalUiState(_)
+        | LocalDaemonRequest::SaveLocalUiState(_) => false,
         request => !is_repeatable(request),
     }
 }
@@ -770,6 +794,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn location_current_gateway_receipt_never_persists_coordinates() {
+        let path = journal();
+        let current: LocalDaemonRequest = serde_json::from_value(json!({
+            "Device": {"command": {"op": "location", "action": "current"}}
+        }))
+        .unwrap();
+        let reply = json!({
+            "Device": {"result": {"op": "location", "location": {
+                "allow_agents": true,
+                "enabled": true,
+                "in_use": false,
+                "tracking": false,
+                "actor": null,
+                "interval_s": null,
+                "issue": null,
+                "points": [{
+                    "latitude_e7": 10000000,
+                    "longitude_e7": -20000000,
+                    "accuracy_m": 4,
+                    "accuracy_estimated": true,
+                    "time_ms": 1700000000000u64,
+                    "source": "gps"
+                }],
+                "track": null
+            }}}
+        });
+        let ledger = GatewayLedger::open(path.clone());
+        let live = ledger
+            .run("loc-gw-1", fingerprint(&current), async {
+                Ok(reply.clone())
+            })
+            .await;
+        assert!(matches!(live, Settled::Done(Ok(value)) if value == reply));
+        let persisted = std::fs::read_to_string(&path).unwrap_or_default();
+        for needle in ["10000000", "-20000000", "latitude_e7", "longitude_e7"] {
+            assert!(
+                !persisted.contains(needle),
+                "gateway ledger leaked {needle} in {persisted}"
+            );
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_large_error_keeps_its_failure_code_on_replay() {
         let path = journal();
         let ledger = GatewayLedger::open(path.clone());
@@ -1155,6 +1223,9 @@ mod tests {
         let pair = device(
             serde_json::json!({"op": "bluetooth", "action": "pair", "address": "AA:00:00:00:00:03"}),
         );
+        let connect = device(
+            serde_json::json!({"op": "bluetooth", "action": "connect", "address": "AA:00:00:00:00:03"}),
+        );
         let switch =
             device(serde_json::json!({"op": "wifi", "action": "set_enabled", "enabled": true}));
         assert_eq!(
@@ -1163,8 +1234,15 @@ mod tests {
                 + crate::local::WIFI_JOIN_WAIT
                 + crate::local::WIFI_PASSWORD_WAIT
         );
+        // A pairing may also wait for the owner's answer on its card (row 1079).
         assert_eq!(
             deadline_for(&pair),
+            super::super::REQUEST_DEADLINE
+                + crate::local::BLUETOOTH_LINK_WAIT
+                + crate::local::BLUETOOTH_PAIR_ANSWER_WAIT
+        );
+        assert_eq!(
+            deadline_for(&connect),
             super::super::REQUEST_DEADLINE + crate::local::BLUETOOTH_LINK_WAIT
         );
         assert_eq!(deadline_for(&switch), super::super::REQUEST_DEADLINE);

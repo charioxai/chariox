@@ -178,11 +178,7 @@ impl KernelRuntimeState {
         }
         // Internal skill tools and feeds supply an owner from kernel-owned agent
         // or attachment state. Client requests must retain their transport identity.
-        user == crate::session::DEFAULT_LOCAL_USER_ID
-            || config
-                .cloud_relay
-                .as_ref()
-                .is_some_and(|profile| profile.user_id == user)
+        user == crate::session::DEFAULT_LOCAL_USER_ID || config.owner_user_id() == Some(user)
     }
     pub(super) fn ensure_skill_project_visible(
         &self,

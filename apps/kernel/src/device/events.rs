@@ -245,10 +245,12 @@ impl DeviceServices {
     /// on one whose bus has none of the services it waits for one to start and reads nothing.
     pub(crate) async fn watch_events(&self, signals: mpsc::Sender<DeviceSignal>) {
         let waits = self.environment.waits;
-        // Readings have a connection of their own: a service that takes long to answer one
-        // must not stop the signals from being taken off the other.
+        // Readings share the RPC connection while signals share the watch connection,
+        // so a slow read never blocks signal reception and no extra sockets are opened.
         let (Ok(listening), Ok(reading)) = (
-            self.connect(Bus::System, waits.call).await,
+            self.buses
+                .connect_watch(&self.environment, Bus::System)
+                .await,
             self.connect(Bus::System, waits.call).await,
         ) else {
             log_debug(

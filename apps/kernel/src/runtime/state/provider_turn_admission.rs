@@ -1,5 +1,6 @@
 //! Hold accepted turns in their normal durable prompt queues while memory is short.
 use super::*;
+use crate::runtime::cpu_attribution::{CpuScope, CpuSubsystem};
 use crate::runtime::process_resources::LaunchAdmission;
 use crate::session::{PromptQueueItem, RuntimeSession};
 
@@ -48,6 +49,7 @@ impl KernelRuntimeOwnedState {
 
 impl KernelRuntimeState {
     pub(crate) fn sample_provider_turn_pressure(&self, admission: &LaunchAdmission) -> bool {
+        let _cpu = CpuScope::enter(CpuSubsystem::Pollers);
         let short = admission.provider_memory_is_short();
         let owner = &self.owned.prompt_state_owner;
         match (short, owner.provider_launch_wait().is_some()) {
@@ -188,7 +190,11 @@ mod tests {
     #[test]
     fn existing_provider_backlog_puts_people_first_when_memory_becomes_short() {
         let harness = LocalRouterTestHarness::new();
-        let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+        let LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } = harness
             .dispatch(LocalDaemonRequest::CreateSession(
                 harness.fixture_session_request("provider-existing-backlog"),
             ))
@@ -309,7 +315,11 @@ mod tests {
     #[test]
     fn provider_turn_admission_holds_cold_local_turns_and_preserves_person_priority() {
         let harness = LocalRouterTestHarness::new();
-        let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+        let LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } = harness
             .dispatch(LocalDaemonRequest::CreateSession(
                 harness
                     .fixture_session_request("provider-turn-admission")

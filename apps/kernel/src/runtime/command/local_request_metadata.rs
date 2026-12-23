@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::local::LocalDaemonRequest;
 
 use super::KernelCommandPriority;
@@ -573,6 +575,11 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
                 .session(&request.session_id)
                 .agent(&request.agent_id)
         }
+        LocalDaemonRequest::HideSubAgents(request) => {
+            LocalRequestMetadata::new("agent.sub_agents.hide", Interactive)
+                .session(&request.session_id)
+                .agent(&request.agent_id)
+        }
         LocalDaemonRequest::SetAgentParent(request) => {
             LocalRequestMetadata::new("agent.parent.set", Normal)
                 .session(&request.session_id)
@@ -785,6 +792,11 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::Device(crate::local::DeviceRequest {
             command: crate::local::DeviceCommand::Contacts(_),
         }) => "device.contacts",
+        // Location replies can hold coordinates, which stay in memory only and never enter
+        // durable command results on disk.
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Location(_),
+        }) => "device.location",
         LocalDaemonRequest::Device(_) => "device",
         LocalDaemonRequest::Call(_) => "call",
         LocalDaemonRequest::Voice(_) => "voice",
@@ -1078,12 +1090,15 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GetPaneFeed(_) => "pane_feed.get",
         LocalDaemonRequest::ReportPaneSettings(_) => "pane_feed.report_settings",
         LocalDaemonRequest::GetPersonInbox(_) => "person_inbox.get",
+        LocalDaemonRequest::ListInboxCards(_) => "person_inbox.list_cards",
         LocalDaemonRequest::SetInboxCardState(_) => "person_inbox.set_card_state",
         LocalDaemonRequest::SetInboxMute(_) => "person_inbox.set_mute",
         LocalDaemonRequest::SetAppNotificationRule(_) => "person_inbox.set_app_rule",
         LocalDaemonRequest::SyncPersonDoc(_) => "person_doc.sync",
         LocalDaemonRequest::ReadPersonAsset(_) => "person_doc.asset_read",
         LocalDaemonRequest::WritePersonAsset(_) => "person_doc.asset_write",
+        LocalDaemonRequest::ReadLocalUiState(_) => "local_ui_state.read",
+        LocalDaemonRequest::SaveLocalUiState(_) => "local_ui_state.save",
         LocalDaemonRequest::ListNotificationSubscriptions(_) => "notification_subscriptions.list",
         LocalDaemonRequest::UpdateNotificationSubscription(_) => {
             "notification_subscriptions.update"
@@ -1200,6 +1215,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::MoveAgentToRemote(_) => "agent.move_remote",
         LocalDaemonRequest::MoveAgentToLocal(_) => "agent.move_local",
         LocalDaemonRequest::HideAgent(_) => "agent.hide",
+        LocalDaemonRequest::HideSubAgents(_) => "agent.sub_agents.hide",
         LocalDaemonRequest::SetAgentParent(_) => "agent.parent.set",
         LocalDaemonRequest::DestroyAgent(_) => "agent.destroy",
         LocalDaemonRequest::DeleteFinishedAgents(_) => "agent.delete_finished",

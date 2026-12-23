@@ -138,6 +138,7 @@ test("MP-07/MP-08 macOS uses a distinct per-user launchd unit through the same c
   const h = await harness(t, { platform: "darwin-arm64" }); await installLocal(h.options)
   const plist = await readFile(join(h.home, "Library/LaunchAgents/com.chariox.kernel.local.plist"), "utf8")
   assert.ok(plist.includes("CHARIOX_KERNEL_PORT</key><string>55139")); assert.ok(plist.includes("-u</string><string>CHARIOX_LOG_DIR"))
+  assert.ok(plist.includes("<key>LimitLoadToSessionType</key><string>Aqua</string>"))
   assert.ok(!plist.includes("md-staging"))
   await installLocal({ ...h.options, action: "remove" })
 })

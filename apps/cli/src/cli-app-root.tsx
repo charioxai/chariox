@@ -15,7 +15,7 @@ import { clipboardCopyMessage, copyTextToClipboard } from "./clipboard.js"
 import { openExternalUrl } from "./external-url.js"
 import { installTerminalNativeSelection } from "./terminal-native-selection.js"
 import { enableTerminalHyperlinks } from "./terminal-hyperlinks.js"
-import { selectedProviderAccount } from "./waiting-room-provider-accounts.js"
+import { selectedProviderAccount } from "./room-list-provider-accounts.js"
 import { createCliRoomWorkflowsComposition } from "./cli-room-workflows-composition.js"
 import { createCliSubAgentsComposition } from "./cli-sub-agents-composition.js"
 import { SubAgentsPane } from "./sub-agents-pane.js"
@@ -64,7 +64,7 @@ import { createCliRuntimeProjectionComposition } from "./cli-runtime-projection-
 import { createCliSessionLifecycleComposition } from "./cli-session-lifecycle-composition.js"
 import { createCliTranscriptRuntimeComposition } from "./cli-transcript-runtime-composition.js"
 import { createCliWaitingRoomComposition } from "./cli-waiting-room-composition.js"
-import { waitingRoomAllocationRemoteState } from "./waiting-room-machine-allocation.js"
+import { roomListAllocationRemoteState } from "./room-list-machine-allocation.js"
 import { createCliClosingStateController } from "./cli-closing-state-controller.js"
 import {
   COMMAND_CENTER_OVERLAY_FOOTPRINT,
@@ -85,7 +85,7 @@ import { createAgentPaneRuntimeResetController } from "./agent-pane-runtime-rese
 import { createAgentPaneRuntimeStoreController } from "./agent-pane-runtime-store-controller.js"
 import { createFooterFlashController } from "./footer-flash-controller.js"
 import { createProviderAccountRecoveryController } from "./provider-account-recovery-controller.js"
-import { providerAccountAdmissionBlocked, providerAccountsForProvider } from "./waiting-room-provider-accounts.js"
+import { providerAccountAdmissionBlocked, providerAccountsForProvider } from "./room-list-provider-accounts.js"
 import { createHistoryLoadingRenderController } from "./history-loading-render-controller.js"
 import { createHistoryScrollRestoreController } from "./history-scroll-restore-controller.js"
 import { renderHistoryLoadingIndicator as renderHistoryLoadingIndicatorView } from "./history-loading-renderer.js"
@@ -212,7 +212,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     setRemoteKernelsState, providerAccountCopyOffersState, setProviderAccountCopyOffersState, providerAccountsState, setProviderAccountsState, slicesState, setSlicesState, terminalsState,
     setTerminalsState, externalProviderSessionsState, setExternalProviderSessionsState, externalProviderSessionsPageState,
     setExternalProviderSessionsPageState, waitingRoomInventoryStatus, setWaitingRoomInventoryStatus, waitingRoomHiddenKernelController,
-    waitingRoomCloudNotice, setWaitingRoomCloudNotice, terminalPairingOpen, setTerminalPairingOpen,
+    waitingRoomCloudNotice, setRoomListCloudNotice, terminalPairingOpen, setTerminalPairingOpen,
     terminalPairingState, setTerminalPairingState, terminalPairingQrLines, setTerminalPairingQrLines,
     sessionBrowserOpen, setSessionBrowserOpen, managedMachineDialogOpen, setManagedMachineDialogOpen,
     agentLocationLabel, sessionBrowserIndex,
@@ -463,7 +463,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     restoreWaitingRoomProject, renameWaitingRoomProject,
     currentProviderSelection, currentVariantId, promptMetaParts, promptUsageMeta,
     reconcileWaitingRoom, reconcileWaitingRoomProjection: reconcileLaunchState, refreshWaitingRoomData,
-    loadWaitingRoomSessionHistory, refreshWaitingRoomDataNow, startSessionFromWaitingRoomDefaults,
+    loadWaitingRoomSessionHistory, refreshWaitingRoomDataNow, startSessionFromRoomListDefaults,
     waitingRoomTargets, editWaitingRoomWorkspace,
   } = createCliWaitingRoomComposition({
     onLaunchRefused: (message, retry) => providerAccountRecovery.showLaunchRefusal(message, retry),
@@ -621,7 +621,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
       const targets = waitingRoomTargets()
       return {
         ...targets,
-        ...waitingRoomAllocationRemoteState(targets.machineAllocationCapability),
+        ...roomListAllocationRemoteState(targets.machineAllocationCapability),
         relay: relayStatusState(),
         machines: remoteMachinesState(),
         kernels: remoteKernelsState(),
@@ -681,7 +681,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
       reconcileMountedTranscript(currentEntries, nextEntries)
     },
     retainPromptFocus, transcriptScrollboxRefController, historyScrollRestoreController, primaryTranscriptRuntimeStore,
-    clearAgentBusy, markAgentBusy, setWaitingRoomCloudNotice,
+    clearAgentBusy, markAgentBusy, setRoomListCloudNotice,
     renderSessionChromeBoundary: () => renderSessionChromeBoundary(),
     syncVisibleTranscriptPreview: () => syncVisibleTranscriptPreview(),
     updateSessionChrome: () => updateSessionChrome(),
@@ -746,7 +746,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
         } },
         { label: "Retry", run: () => {
           setFatalError(null)
-          if (!isAttached() && !promptTextController.currentText().trim()) void startSessionFromWaitingRoomDefaults().catch(() => {})
+          if (!isAttached() && !promptTextController.currentText().trim()) void startSessionFromRoomListDefaults().catch(() => {})
           else void submitPrompt()
         } },
       ]
@@ -1171,7 +1171,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     setRemoteMachinesState, remoteKernelsState, providerAccountsState, terminalsState, slicesState,
     themeRegistryState, reconcileWaitingRoom, setWaitingRoomState, applyWaitingRoomSessionLifecycleAction,
     restoreWaitingRoomProject, renameWaitingRoomProject,
-    activateWaitingRoom, startSessionFromWaitingRoomDefaults, handleSessionBrowserKey,
+    activateWaitingRoom, startSessionFromRoomListDefaults, handleSessionBrowserKey,
     openProjectEnvironment, handleProjectEnvironmentKey, openSessionProcesses, handleSessionProcessesKey, confirmProcessStop,
     handleManagedMachineDialogKey, openManagedMachineDialog,
     toggleWorkspaceScreen: workflowActions.toggleWorkspaceScreen,

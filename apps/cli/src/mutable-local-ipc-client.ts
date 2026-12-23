@@ -47,8 +47,8 @@ export function beginMutableLocalIpcClientPivot(
 export function createMutableLocalIpcClient(initialClient: LocalIpcClient): MutableLocalIpcClient {
   let currentClient = initialClient
   const clientChangedHandlers = new Set<() => void>()
-  const handlers = new Map<KernelEventHandler, () => void>()
-  const diagnostics = new Map<(value: RelaySubscriptionDiagnostic) => void, () => void>()
+  const handlers = new Set<{ handler: KernelEventHandler; dispose: () => void }>()
+  const diagnostics = new Set<{ handler: (value: RelaySubscriptionDiagnostic) => void; dispose: () => void }>()
 
   const bindHandler = (handler: KernelEventHandler) => currentClient.onKernelEvent(handler)
 
@@ -73,16 +73,16 @@ export function createMutableLocalIpcClient(initialClient: LocalIpcClient): Muta
         return currentClient
       }
       const previousClient = currentClient
-      for (const dispose of handlers.values()) {
-        dispose()
+      for (const entry of handlers) {
+        entry.dispose()
       }
-      for (const dispose of diagnostics.values()) dispose()
+      for (const entry of diagnostics) entry.dispose()
       currentClient = nextClient
-      for (const handler of diagnostics.keys()) diagnostics.set(handler, currentClient.onRelaySubscriptionDiagnostic(handler))
-      for (const handler of handlers.keys()) {
-        handlers.set(handler, bindHandler(handler))
+      for (const entry of diagnostics) entry.dispose = currentClient.onRelaySubscriptionDiagnostic(entry.handler)
+      for (const entry of handlers) {
+        entry.dispose = bindHandler(entry.handler)
       }
-      for (const handler of clientChangedHandlers) handler()
+      for (const handler of [...clientChangedHandlers]) handler()
       return previousClient
     },
     retainForRelayRenewal() { return currentClient.retainForRelayRenewal() },
@@ -124,16 +124,19 @@ export function createMutableLocalIpcClient(initialClient: LocalIpcClient): Muta
       return currentClient.restartKernelEventStream()
     },
     onRelaySubscriptionDiagnostic(handler: (value: RelaySubscriptionDiagnostic) => void) {
-      diagnostics.set(handler, currentClient.onRelaySubscriptionDiagnostic(handler))
-      return () => { diagnostics.get(handler)?.(); diagnostics.delete(handler) }
+      const entry = { handler, dispose: currentClient.onRelaySubscriptionDiagnostic(handler) }
+      diagnostics.add(entry)
+      return () => {
+        if (!diagnostics.delete(entry)) return
+        entry.dispose()
+      }
     },
     onKernelEvent(handler: KernelEventHandler) {
-      const dispose = bindHandler(handler)
-      handlers.set(handler, dispose)
+      const entry = { handler, dispose: bindHandler(handler) }
+      handlers.add(entry)
       return () => {
-        const currentDispose = handlers.get(handler)
-        handlers.delete(handler)
-        currentDispose?.()
+        if (!handlers.delete(entry)) return
+        entry.dispose()
       }
     },
     close(): Promise<void> {

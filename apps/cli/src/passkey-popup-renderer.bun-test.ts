@@ -22,8 +22,8 @@ const noActions = { show() {}, approve() {}, refuse() {}, cycleRemember() {} }
 test("the passkey popup is shaped like the hot-keys popup and shows only the kernel's facts", async () => {
   const harness = await createTestRenderer({ width: 90, height: 30, useThread: false })
   const box = new BoxRenderable(harness.renderer, { position: "absolute", left: 0, top: 0 })
-  // A terminal in the waiting room: no session is attached.
-  harness.renderer.root.add(new TextRenderable(harness.renderer, { content: "Waiting room · Projects", top: 0 }))
+  // A terminal in the Room list: no session is attached.
+  harness.renderer.root.add(new TextRenderable(harness.renderer, { content: "Room list · Projects", top: 0 }))
   harness.renderer.root.add(box)
   const surface = createPasskeyPopupRenderer(harness.renderer, noActions)
   surface.assign(box)
@@ -55,7 +55,7 @@ test("the passkey popup is shaped like the hot-keys popup and shows only the ker
     frame = harness.captureCharFrame()
     assert.match(frame, /Chariox · Approve App action · F8/)
     assert.doesNotMatch(frame, /Action: pay|Passkey:|Enter approves/)
-    assert.match(frame, /Waiting room · Projects/)
+    assert.match(frame, /Room list · Projects/)
   } finally { harness.renderer.destroy() }
 })
 

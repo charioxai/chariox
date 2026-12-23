@@ -126,6 +126,7 @@ impl CommandRouter {
 }
 
 pub(super) struct RouterProjectionStores {
+    pub(super) kernel_started_at_ms: u64,
     pub(super) history_store: SessionHistoryStore,
     pub(super) operational_history_store: OperationalHistoryStore,
     pub(super) session_projection: SessionStateProjectionStore,
@@ -174,6 +175,7 @@ pub(super) struct RouterProjectionStores {
 pub(super) fn router_projection_stores(app: &Arc<Mutex<DaemonApp>>) -> RouterProjectionStores {
     let app = wait_for_daemon_app_lock(app, "projection store bootstrap");
     RouterProjectionStores {
+        kernel_started_at_ms: app.started_at_ms(),
         history_store: app.history_store(),
         operational_history_store: app.operational_history_store(),
         session_projection: app.session_state_projection_store(),
@@ -245,6 +247,7 @@ pub(super) fn compose_command_router(
 ) -> CommandRouter {
     let focus_projection = FocusedAgentProjection::default();
     let RouterProjectionStores {
+        kernel_started_at_ms,
         history_store,
         operational_history_store,
         session_projection,
@@ -382,6 +385,7 @@ pub(super) fn compose_command_router(
         _routing_host: routing_host,
         _native_interaction_bridge: native_interaction_bridge,
         app,
+        kernel_started_at_ms,
         runtime_state,
         lean_loads: Default::default(),
         agent_runtime,

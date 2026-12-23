@@ -55,7 +55,7 @@ export type CliStdinKeyControllerDeps = {
   pendingAttachmentCount: () => number
   removeLastPendingPromptAttachment: () => void
   handlePromptTurnNavigationKey: (event: CliStdinKeyEvent) => boolean
-  handleWaitingRoomKey: (event: CliStdinKeyEvent) => boolean
+  handleRoomListKey: (event: CliStdinKeyEvent) => boolean
 }
 
 export type CliStdinKeyController = {
@@ -145,6 +145,9 @@ export function createCliStdinKeyController(
       return true
     }
     if (event.ctrl && event.name === "c") {
+      if (event.eventType === "release") {
+        return true
+      }
       if (deps.hasActiveTurnWork()) {
         deps.requestPromptStop()
       } else {
@@ -207,7 +210,7 @@ export function createCliStdinKeyController(
     if (deps.handlePromptTurnNavigationKey(event)) {
       return true
     }
-    if (deps.handleWaitingRoomKey(event)) {
+    if (deps.handleRoomListKey(event)) {
       return true
     }
     return false

@@ -212,7 +212,7 @@ export function remoteKernelReadiness(kernel: RelayKernelPresence): RemoteKernel
   }
   if (kernel.accepting_remote_leases === undefined) return "unknown"
   if (
-    "provider_accounts" in kernel
+    Object.hasOwn(kernel, "provider_accounts")
     && providerAccountsNeedRecovery(kernel.available_providers ?? [], kernel.provider_accounts ?? [])
   ) {
     return "needs-account"
@@ -228,7 +228,7 @@ export function remoteKernelReadinessForProvider(
   if (kernel.accepting_remote_leases === undefined) return "unknown"
   if (!(kernel.available_providers ?? []).includes(provider)) return "needs-provider"
   if (
-    "provider_accounts" in kernel
+    Object.hasOwn(kernel, "provider_accounts")
     && providerAccountNeedsRecovery(provider, kernel.provider_accounts ?? [])
   ) {
     return "needs-account"
@@ -250,14 +250,20 @@ function remoteKernelLabel(kernel: RelayKernelPresence): string {
   return kernel.relay_alias ?? kernel.kernel_alias ?? kernel.kernel_id
 }
 
+const MAX_DATE_TIMESTAMP_MS = 8_640_000_000_000_000
+
 export function formatRelayStatus(status: RelayStatus): string {
   const state = !status.configured ? "not configured" : status.connected ? "connected" : "configured, disconnected"
   const refusal = status.registration_refused
+  const nextRetryAtMs = refusal?.next_retry_at_ms
+  const validNextRetry = typeof nextRetryAtMs === "number"
+    && Number.isFinite(nextRetryAtMs)
+    && Math.abs(nextRetryAtMs) <= MAX_DATE_TIMESTAMP_MS
   return [
     refusal ? `Relay not registered: ${refusal.reason}. Next step: ${refusal.next_step}.` : `relay ${state}`,
-    ...(refusal?.next_retry_at_ms == null
-      ? []
-      : [`Next retry at ${new Date(refusal.next_retry_at_ms).toISOString()}`]),
+    ...(validNextRetry
+      ? [`Next retry at ${new Date(nextRetryAtMs).toISOString()}`]
+      : []),
     `url=${status.relay_url ?? "-"}`,
     `token_configured=${String(status.relay_token_configured)}`,
     `daemon=${status.daemon_id}`,

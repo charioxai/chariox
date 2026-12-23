@@ -153,7 +153,11 @@ impl KernelRuntimeOwnedState {
         let Some(run) = run else {
             return false;
         };
-        matches!(run.adapter_key(), "claude" | "codex") && run.client_interface().is_chariox()
+        crate::provider::provider_descriptor(run.adapter_key()).is_some_and(|descriptor| {
+            descriptor
+                .capabilities
+                .hands_over_waiting_tool_call_on_hot_reload
+        }) && run.client_interface().is_chariox()
     }
 
     /// Caller holds `pending_interactions.mutation`. Hands the waiting blocking card and its open

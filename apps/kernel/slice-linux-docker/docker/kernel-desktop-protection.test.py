@@ -76,5 +76,13 @@ class OracleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 module.scope(bad)
 
+    def test_malformed_request_types_and_snapshot_shapes_fail_closed(self):
+        for bad in (None, [], 'bad', 123, {**REQUEST, 'processes': [None]}, {**REQUEST, 'browser_processes': ['bad']}):
+            with self.assertRaises(ValueError):
+                module.scope(bad)
+        for bad_tree in (None, 'bad', {'available': True, 'complete': True, 'masks': 'not-a-list'}, {'available': 1, 'complete': True, 'masks': []}):
+            ans = module.answer(REQUEST, lambda *args: bad_tree)
+            self.assertIsNone(ans['masks'])
+
 if __name__ == '__main__':
     unittest.main()

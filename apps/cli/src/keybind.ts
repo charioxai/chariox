@@ -40,7 +40,7 @@ export function parseKeybinds(value: string) {
   if (!value.trim()) {
     return []
   }
-  return value.split(",").map((combo) => {
+  return value.split(",").filter((combo) => combo.trim().length > 0).map((combo) => {
     const normalized = combo.replace(/<leader>/gi, "leader+")
     const parts = normalized.toLowerCase().split("+")
     const info: KeybindInfo = {
@@ -89,11 +89,19 @@ export function parseKeybinds(value: string) {
 }
 
 function normalizeKeybindName(event: ParsedShortcut) {
-  if (typeof event.baseCode === "number" && event.baseCode >= 0) {
+  if (
+    typeof event.baseCode === "number"
+    && Number.isInteger(event.baseCode)
+    && event.baseCode >= 0
+    && event.baseCode <= 0x10ffff
+  ) {
     const base = String.fromCodePoint(event.baseCode)
     if (base.length === 1) {
       return base === " " ? "space" : base.toLowerCase()
     }
+  }
+  if (typeof event.name !== "string") {
+    return ""
   }
   if (event.name === " ") {
     return "space"

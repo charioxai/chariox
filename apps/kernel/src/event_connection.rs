@@ -48,6 +48,7 @@ pub(crate) struct EventConnectionRegistry {
     state: Arc<Mutex<RegistryState>>,
     restore_error: Arc<Mutex<Option<String>>>,
     import_ledger: Arc<Mutex<ImportLedger>>,
+    authorization_notify: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
@@ -92,13 +93,18 @@ impl EventConnectionRegistry {
             state: Arc::new(Mutex::new(RegistryState::default())),
             restore_error: Arc::new(Mutex::new(None)),
             import_ledger: Arc::default(),
+            authorization_notify: Arc::new(tokio::sync::Notify::new()),
         };
         match registry.restore() {
             Ok(restored) => {
+                let has_auths = !restored.authorizations.is_empty();
                 *registry
                     .state
                     .lock()
                     .expect("event connection registry lock") = restored;
+                if has_auths {
+                    registry.authorization_notify.notify_one();
+                }
             }
             Err(error) => {
                 *registry
@@ -108,6 +114,17 @@ impl EventConnectionRegistry {
             }
         }
         registry
+    }
+
+    pub(crate) fn has_pending_authorizations(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| !state.authorizations.is_empty())
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn authorization_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.authorization_notify.notified()
     }
 
     pub(crate) fn list(
@@ -545,6 +562,7 @@ impl EventConnectionRegistry {
             ),
             record,
         );
+        self.authorization_notify.notify_one();
         Ok(authorization)
     }
 
@@ -722,6 +740,7 @@ impl EventConnectionRegistry {
         )?;
         let authorization = record.authorization.clone();
         state.authorizations.insert(key, record);
+        self.authorization_notify.notify_one();
         Ok(authorization)
     }
 

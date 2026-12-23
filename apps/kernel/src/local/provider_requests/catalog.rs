@@ -100,7 +100,12 @@ pub(crate) fn load_provider_catalog_for(
             &environment,
         )
     } else {
-        crate::provider::claude_provider_catalog()
+        // Signed-out or unselected Claude keeps its offline provider entries in
+        // `all`/`default` for disconnected/slice fallback, but must not claim
+        // to be connected just because the `claude` binary is installed on PATH.
+        let mut catalog = crate::provider::claude_provider_catalog();
+        catalog.connected.clear();
+        catalog
     };
     check_catalog_load_cancelled()?;
     let mut catalogs = vec![claude_catalog];
@@ -374,8 +379,11 @@ fn resolve_catalog_profiles_for(
         // Offering them takes its server, so only a client read does that; the
         // startup warm-up leaves it out and its copy is revalidated by the
         // first client read (see `ProviderCatalogProjectionStore`).
-        if profile.origin == crate::account_profile::ProviderAccountProfileOrigin::Default
-            && profile.auth_state != crate::account_profile::ProviderAccountAuthState::Authenticated
+        if ((profile.origin == crate::account_profile::ProviderAccountProfileOrigin::Default
+            && profile.auth_state
+                != crate::account_profile::ProviderAccountAuthState::Authenticated)
+            || profile.auth_state
+                == crate::account_profile::ProviderAccountAuthState::NotConfigured)
             && focus_provider != Some(provider)
             && !overrides.contains_key(provider)
             && !(provider == "opencode"
@@ -3803,6 +3811,217 @@ mod bounded_output_tests {
             hit_count(),
             2,
             "upgraded binary must re-probe once and cache the new version"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broad_catalog_does_not_mark_signed_out_claude_connected_when_cli_installed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        crate::test_support::isolated_env_test!();
+        let _guard = crate::env_lock::lock();
+        let temp = crate::test_support::TestTempDir::new("claude-signed-out-catalog");
+        let fake_claude = temp.path().join("claude");
+        std::fs::write(&fake_claude, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("CHARIOX_CLAUDE_BIN", &fake_claude);
+        std::env::set_var("CHARIOX_OPENCODE_BIN", temp.path().join("missing-opencode"));
+        std::env::set_var("CHARIOX_CODEX_BIN", temp.path().join("missing-codex"));
+        std::env::set_var(
+            "CHARIOX_ANTIGRAVITY_BIN",
+            temp.path().join("missing-antigravity"),
+        );
+
+        let config = DaemonConfig::for_tests().with_session_history_root(temp.path().join("state"));
+        let registry = crate::account_profile::ProviderAccountProfileRegistry::open(
+            temp.path().join("profiles.json"),
+        )
+        .unwrap();
+        registry
+            .migrate_effective_defaults("local", &temp.path().join("home"))
+            .unwrap();
+
+        for load in [CatalogLoad::Requested, CatalogLoad::Warmup] {
+            let catalog = load_provider_catalog_for(
+                config.clone(),
+                registry.clone(),
+                "local".to_string(),
+                GetProviderCatalogRequest::default(),
+                load,
+            )
+            .unwrap();
+            assert!(
+                catalog.connected.is_empty(),
+                "signed-out Claude must not be marked connected on {load:?}: {:?}",
+                catalog.connected
+            );
+            assert!(
+                catalog.all.iter().any(|provider| provider.id == "claude-p"),
+                "offline Claude catalog entry stays in `all`"
+            );
+        }
+
+        // Signing in to the default Claude account makes Claude connected.
+        let default_claude = registry
+            .list("local", Some("claude"))
+            .unwrap()
+            .into_iter()
+            .find(|profile| profile.is_default)
+            .unwrap();
+        registry
+            .update_observation(
+                "local",
+                "claude",
+                &default_claude.profile_id,
+                crate::account_profile::ProviderAccountAuthState::Authenticated,
+                Some("alice@example.com".to_string()),
+                Some("max".to_string()),
+                None,
+                None,
+            )
+            .unwrap();
+        let authenticated_catalog = load_provider_catalog_for(
+            config.clone(),
+            registry.clone(),
+            "local".to_string(),
+            GetProviderCatalogRequest::default(),
+            CatalogLoad::Requested,
+        )
+        .unwrap();
+        assert_eq!(
+            authenticated_catalog.connected,
+            vec!["claude-headless".to_string(), "claude-p".to_string()]
+        );
+
+        // Logging out of the default Claude account disconnects Claude again.
+        registry
+            .mark_logged_out("local", "claude", &default_claude.profile_id)
+            .unwrap();
+        let logged_out_default = load_provider_catalog_for(
+            config.clone(),
+            registry.clone(),
+            "local".to_string(),
+            GetProviderCatalogRequest::default(),
+            CatalogLoad::Requested,
+        )
+        .unwrap();
+        assert!(
+            logged_out_default.connected.is_empty(),
+            "logged-out default Claude must not stay connected: {:?}",
+            logged_out_default.connected
+        );
+
+        // A managed Claude account that was logged out also stays disconnected.
+        let managed = registry.create_managed("local", "claude", "Work").unwrap();
+        registry
+            .set_default("local", "claude", &managed.profile_id)
+            .unwrap();
+        registry
+            .update_observation(
+                "local",
+                "claude",
+                &managed.profile_id,
+                crate::account_profile::ProviderAccountAuthState::Authenticated,
+                Some("work@example.com".to_string()),
+                Some("pro".to_string()),
+                None,
+                None,
+            )
+            .unwrap();
+        let managed_authenticated = load_provider_catalog_for(
+            config.clone(),
+            registry.clone(),
+            "local".to_string(),
+            GetProviderCatalogRequest::default(),
+            CatalogLoad::Requested,
+        )
+        .unwrap();
+        assert_eq!(
+            managed_authenticated.connected,
+            vec!["claude-headless".to_string(), "claude-p".to_string()]
+        );
+
+        registry
+            .mark_logged_out("local", "claude", &managed.profile_id)
+            .unwrap();
+        let managed_logged_out = load_provider_catalog_for(
+            config,
+            registry,
+            "local".to_string(),
+            GetProviderCatalogRequest::default(),
+            CatalogLoad::Requested,
+        )
+        .unwrap();
+        assert!(
+            managed_logged_out.connected.is_empty(),
+            "logged-out managed Claude must not stay connected: {:?}",
+            managed_logged_out.connected
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn focused_other_provider_catalog_does_not_mark_claude_connected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        crate::test_support::isolated_env_test!();
+        let _guard = crate::env_lock::lock();
+        let temp = crate::test_support::TestTempDir::new("claude-focused-other-catalog");
+        let fake_claude = temp.path().join("claude");
+        std::fs::write(&fake_claude, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("CHARIOX_CLAUDE_BIN", &fake_claude);
+        std::env::set_var(
+            "CHARIOX_ANTIGRAVITY_BIN",
+            temp.path().join("missing-antigravity"),
+        );
+
+        let config = DaemonConfig::for_tests().with_session_history_root(temp.path().join("state"));
+        let registry = crate::account_profile::ProviderAccountProfileRegistry::open(
+            temp.path().join("profiles.json"),
+        )
+        .unwrap();
+        registry
+            .migrate_effective_defaults("local", &temp.path().join("home"))
+            .unwrap();
+        let default_claude = registry
+            .list("local", Some("claude"))
+            .unwrap()
+            .into_iter()
+            .find(|profile| profile.is_default)
+            .unwrap();
+        registry
+            .update_observation(
+                "local",
+                "claude",
+                &default_claude.profile_id,
+                crate::account_profile::ProviderAccountAuthState::Authenticated,
+                Some("alice@example.com".to_string()),
+                Some("max".to_string()),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let catalog = load_provider_catalog_for(
+            config,
+            registry,
+            "local".to_string(),
+            GetProviderCatalogRequest {
+                provider: Some("antigravity".to_string()),
+                ..Default::default()
+            },
+            CatalogLoad::Requested,
+        )
+        .unwrap();
+        assert!(
+            !catalog
+                .connected
+                .iter()
+                .any(|id| id == "claude-p" || id == "claude-headless"),
+            "a request focused on another provider must not mark Claude connected: {:?}",
+            catalog.connected
         );
     }
 }

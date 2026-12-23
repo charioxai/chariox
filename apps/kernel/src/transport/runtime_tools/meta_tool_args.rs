@@ -116,8 +116,15 @@ pub struct MetaTurnOverviewArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetaTurnBlobArgs {
-    #[serde(alias = "event_ref")]
     pub blob_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomHistoryReadArgs {
+    pub event_ref: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
 }
@@ -387,4 +394,29 @@ pub struct HistorySearchArgs {
     pub limit: Option<usize>,
     #[serde(default)]
     pub cursor: Option<String>,
+}
+
+#[cfg(test)]
+mod meta_tool_args_wave3_tests {
+    use super::*;
+
+    #[test]
+    fn meta_turn_blob_args_rejects_removed_event_ref_alias() {
+        let canonical: MetaTurnBlobArgs =
+            serde_json::from_value(serde_json::json!({"blob_id": "blob-1"})).unwrap();
+        assert_eq!(canonical.blob_id, "blob-1");
+        assert!(
+            serde_json::from_value::<MetaTurnBlobArgs>(serde_json::json!({"event_ref": "evt-1"}))
+                .is_err(),
+            "MetaTurnBlobArgs must reject removed event_ref alias"
+        );
+        let room_read: RoomHistoryReadArgs =
+            serde_json::from_value(serde_json::json!({"event_ref": "evt-1"})).unwrap();
+        assert_eq!(room_read.event_ref, "evt-1");
+        assert!(
+            serde_json::from_value::<RoomHistoryReadArgs>(serde_json::json!({"blob_id": "blob-1"}))
+                .is_err(),
+            "RoomHistoryReadArgs must reject blob_id"
+        );
+    }
 }

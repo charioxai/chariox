@@ -267,9 +267,10 @@ export function reindexTranscriptEntries<TEntry extends { readonly id: number }>
   entries: readonly TEntry[],
   startingId: number,
 ): TEntry[] {
+  const baseId = Number.isFinite(startingId) ? Math.trunc(startingId) : 0
   return entries.map((entry, index) => ({
     ...entry,
-    id: startingId + index + 1,
+    id: baseId + index + 1,
   }))
 }
 
@@ -277,7 +278,7 @@ export function computeCurrentTranscriptTurnId<TEntry extends Pick<TranscriptEnt
   entries: readonly TEntry[],
 ): number | null {
   return entries.reduce<number | null>((latest, entry) => {
-    if (!entry || entry.role !== "user" || entry.turnId === undefined || entry.turnId === null) {
+    if (!entry || entry.role !== "user" || !isValidTranscriptTurnId(entry.turnId)) {
       return latest
     }
     return entry.turnId
@@ -287,7 +288,9 @@ export function computeCurrentTranscriptTurnId<TEntry extends Pick<TranscriptEnt
 export function computeNextTranscriptTurnId<TEntry extends Pick<TranscriptEntryStateEntry, "turnId">>(
   entries: readonly TEntry[],
 ): number {
-  return entries.reduce((max, entry) => Math.max(max, entry?.turnId ?? 0), 0) + 1
+  return entries.reduce((max, entry) => (
+    isValidTranscriptTurnId(entry?.turnId) ? Math.max(max, entry.turnId) : max
+  ), 0) + 1
 }
 
 export function computeNextTranscriptEntryId<TEntry extends Pick<TranscriptEntryStateEntry, "id">>(
@@ -299,7 +302,13 @@ export function computeNextTranscriptEntryId<TEntry extends Pick<TranscriptEntry
 export function computeMaxTranscriptEntryId<TEntry extends Pick<TranscriptEntryStateEntry, "id">>(
   entries: readonly TEntry[],
 ): number {
-  return entries.reduce((max, entry) => Math.max(max, entry.id), 0)
+  return entries.reduce((max, entry) => (
+    typeof entry?.id === "number" && Number.isFinite(entry.id) ? Math.max(max, entry.id) : max
+  ), 0)
+}
+
+function isValidTranscriptTurnId(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
 }
 
 export function transcriptRetentionSlice<TEntry extends Pick<TranscriptEntryStateEntry, "text">>(

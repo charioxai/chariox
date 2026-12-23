@@ -14,7 +14,7 @@ import {
   providerAccountDisplayLabel,
   providerAccountsForProvider,
   selectedProviderAccount,
-} from "./waiting-room-provider-accounts.js"
+} from "./room-list-provider-accounts.js"
 
 const SESSION_AGENT_MODE_CONFIG_KEY = "agents.mode"
 const SESSION_AGENT_PERMISSION_CONFIG_KEY = "agents.permissions"
@@ -108,9 +108,15 @@ export async function handleAgentModeCommand(
     deps.flashFooter("agent config updates are unavailable in this build", "error")
     return
   }
-  const reference = args[1]
-  const rawValue = args[2] ?? (reference && (parseExecutionMode(reference) || reference === "inherit") ? reference : undefined)
-  const resolved = deps.resolveSessionAgent(rawValue ? reference : deps.focusedAgentId() ?? undefined)
+  if (args.length > 3) {
+    deps.flashFooter("usage: /agent mode [agent-ref] <build|plan|inherit>", "error")
+    return
+  }
+  const firstArg = args[1]?.trim() || undefined
+  const firstIsValue = Boolean(firstArg && (parseExecutionMode(firstArg) || firstArg.toLowerCase() === "inherit"))
+  const hasExplicitAgent = args.length > 2 || (Boolean(firstArg) && !firstIsValue)
+  const rawValue = args.length > 2 ? args[2]?.trim() : (firstIsValue ? firstArg : undefined)
+  const resolved = deps.resolveSessionAgent(hasExplicitAgent ? firstArg : deps.focusedAgentId() ?? undefined)
   if (!resolved.agent) {
     deps.flashFooter(resolved.error ?? "usage: /agent mode [agent-ref] <build|plan|inherit>", "error")
     return
@@ -121,19 +127,20 @@ export async function handleAgentModeCommand(
     deps.flashFooter(`${deps.formatAgentLabel(resolved.agent)} mode: ${effective} (${source})`, "info")
     return
   }
-  if (rawValue !== "inherit" && !parseExecutionMode(rawValue)) {
+  const normalizedValue = rawValue.toLowerCase()
+  if (normalizedValue !== "inherit" && !parseExecutionMode(normalizedValue)) {
     deps.flashFooter("usage: /agent mode [agent-ref] <build|plan|inherit>", "error")
     return
   }
   const payload = await deps.updateAgentConfig(deps.sessionState().id, resolved.agent.id, {
-    executionMode: rawValue === "inherit" ? null : parseExecutionMode(rawValue),
-    clearExecutionMode: rawValue === "inherit",
+    executionMode: normalizedValue === "inherit" ? null : parseExecutionMode(normalizedValue),
+    clearExecutionMode: normalizedValue === "inherit",
   })
   deps.applySessionState(payload.session)
   await deps.refreshAgentPanes(payload.session)
   const effective = effectiveAgentExecutionMode(payload.session, payload.agent)
   deps.flashFooter(
-    `${deps.formatAgentLabel(payload.agent)} mode: ${effective}${rawValue === "inherit" ? " (session)" : " (agent)"}`,
+    `${deps.formatAgentLabel(payload.agent)} mode: ${effective}${normalizedValue === "inherit" ? " (session)" : " (agent)"}`,
     "info",
   )
 }
@@ -206,8 +213,10 @@ async function updateAgentAccountProfile(
     deps.flashFooter("agent account updates are unavailable in this build", "error")
     return
   }
+  const roomId = deps.sessionState().id
   try {
     const profiles = await deps.listProviderAccountProfiles(agent.provider)
+    if (deps.sessionState().id !== roomId) return
     const accounts = providerAccountsForProvider(profiles, agent.provider)
     const profile = accountAlias === "default"
       ? selectedProviderAccount(accounts, agent.provider, "default")
@@ -223,6 +232,7 @@ async function updateAgentAccountProfile(
       return
     }
     const catalog = await deps.getProviderCatalogForAgent(agent, agent.provider, profile.profile_id)
+    if (deps.sessionState().id !== roomId) return
     // Catalog discovery can finish after a later profile command. Preserve its
     // model/effort; a newer provider or account selection supersedes this one.
     const current = deps.resolveSessionAgent(agent.id).agent
@@ -234,7 +244,7 @@ async function updateAgentAccountProfile(
       return
     }
     const effort = selectConfiguredVariant(model, current.effort)
-    const payload = await deps.updateAgentProfile!(deps.sessionState().id, agent.id, {
+    const payload = await deps.updateAgentProfile!(roomId, agent.id, {
       provider: current.provider,
       accountProfile: profile.profile_id,
       // A later explicit selection already passed kernel validation. Let the
@@ -245,6 +255,7 @@ async function updateAgentAccountProfile(
         ...(effort ? { effort } : { clearEffort: true }),
       }),
     })
+    if (deps.sessionState().id !== roomId) return
     deps.applySessionState(payload.session)
     await deps.refreshAgentPanes(payload.session)
     deps.flashFooter(`${deps.formatAgentLabel(payload.agent)} account: ${providerAccountDisplayLabel(profile, payload.agent.model)}`, "info")
@@ -261,9 +272,15 @@ export async function handleAgentPermissionsCommand(
     deps.flashFooter("agent config updates are unavailable in this build", "error")
     return
   }
-  const reference = args[1]
-  const rawValue = args[2] ?? (reference && (parsePermissionLevel(reference) || reference === "inherit") ? reference : undefined)
-  const resolved = deps.resolveSessionAgent(rawValue ? reference : deps.focusedAgentId() ?? undefined)
+  if (args.length > 3) {
+    deps.flashFooter("usage: /agent permissions [agent-ref] <required|yolo|inherit>", "error")
+    return
+  }
+  const firstArg = args[1]?.trim() || undefined
+  const firstIsValue = Boolean(firstArg && (parsePermissionLevel(firstArg) || firstArg.toLowerCase() === "inherit"))
+  const hasExplicitAgent = args.length > 2 || (Boolean(firstArg) && !firstIsValue)
+  const rawValue = args.length > 2 ? args[2]?.trim() : (firstIsValue ? firstArg : undefined)
+  const resolved = deps.resolveSessionAgent(hasExplicitAgent ? firstArg : deps.focusedAgentId() ?? undefined)
   if (!resolved.agent) {
     deps.flashFooter(resolved.error ?? "usage: /agent permissions [agent-ref] <required|yolo|inherit>", "error")
     return
@@ -274,19 +291,20 @@ export async function handleAgentPermissionsCommand(
     deps.flashFooter(`${deps.formatAgentLabel(resolved.agent)} permissions: ${effective} (${source})`, "info")
     return
   }
-  if (rawValue !== "inherit" && !parsePermissionLevel(rawValue)) {
+  const normalizedValue = rawValue.toLowerCase()
+  if (normalizedValue !== "inherit" && !parsePermissionLevel(normalizedValue)) {
     deps.flashFooter("usage: /agent permissions [agent-ref] <required|yolo|inherit>", "error")
     return
   }
   const payload = await deps.updateAgentConfig(deps.sessionState().id, resolved.agent.id, {
-    permissionLevel: rawValue === "inherit" ? null : parsePermissionLevel(rawValue),
-    clearPermissionLevel: rawValue === "inherit",
+    permissionLevel: normalizedValue === "inherit" ? null : parsePermissionLevel(normalizedValue),
+    clearPermissionLevel: normalizedValue === "inherit",
   })
   deps.applySessionState(payload.session)
   await deps.refreshAgentPanes(payload.session)
   const effective = effectiveAgentPermissionLevel(payload.session, payload.agent)
   deps.flashFooter(
-    `${deps.formatAgentLabel(payload.agent)} permissions: ${effective}${rawValue === "inherit" ? " (session)" : " (agent)"}`,
+    `${deps.formatAgentLabel(payload.agent)} permissions: ${effective}${normalizedValue === "inherit" ? " (session)" : " (agent)"}`,
     "info",
   )
 }

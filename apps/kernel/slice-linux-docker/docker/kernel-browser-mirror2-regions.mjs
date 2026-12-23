@@ -22,10 +22,28 @@ const subpixelSame = (a, b, scale) => {
 };
 function regionInSubtree(stream, scrollerId, regionId) {
   if (!scrollerId) return true;
-  const target = stream.regionRecords?.get(scrollerId);
+  const records = stream.regionRecords;
+  const target = records?.get(scrollerId);
   if (!target || target.kind === 'document' && target.parent === null) return true;
-  for (let at = regionId, depth = 0; at && depth < 4096; depth++, at = stream.regionRecords?.get(at)?.parent) {
+  // A scroller inside a ShadowRoot can scroll light-DOM regions (and their nested shadow regions)
+  // projected from any enclosing Shadow host, without affecting sibling regions in the same ShadowRoot.
+  let shadowOfHost = null;
+  for (let at = scrollerId, depth = 0; at && depth < 4096; depth++) {
+    const rec = records.get(at);
+    if (!rec) break;
+    if (rec.kind === 'shadow' && rec.parent) {
+      shadowOfHost ??= new Map();
+      if (!shadowOfHost.has(rec.parent)) shadowOfHost.set(rec.parent, at);
+    }
+    at = rec.parent;
+  }
+  for (let at = regionId, prev = null, depth = 0; at && depth < 4096; depth++) {
     if (at === scrollerId) return true;
+    if (shadowOfHost && shadowOfHost.has(at) && shadowOfHost.get(at) !== prev) return true;
+    const rec = records.get(at);
+    if (!rec) break;
+    prev = at;
+    at = rec.parent;
   }
   return false;
 }
@@ -40,6 +58,18 @@ function clipped(box, {width,height}) {
   const [x,y,w,h] = box, left = Math.max(0,x), top = Math.max(0,y), right = Math.min(width,x+w), bottom = Math.min(height,y+h);
   if (w <= 0 || h <= 0 || right <= left || bottom <= top) refuse('region_geometry');
   return {x:left,y:top,width:right-left,height:bottom-top};
+}
+function nodeAffectsAncestors(stream, nodeId, ancestorIds) {
+  if (ancestorIds.has(nodeId)) return true;
+  const records = stream.regionRecords;
+  if (!records) return false;
+  for (let at = nodeId, depth = 0; at && depth < 1024; depth++) {
+    const record = records.get(at);
+    if (!record) return false;
+    if (record.kind === 'shadow' && record.parent && ancestorIds.has(record.parent) && !ancestorIds.has(at)) return true;
+    at = record.parent;
+  }
+  return false;
 }
 export class Mirror2Regions {
   constructor(mirror) { this.mirror = mirror; this.host = mirror.host; this.leases = new Map(); }
@@ -80,6 +110,23 @@ export class Mirror2Regions {
       if (lease.mirror_subscription_id !== stream.id || !lease.hasDisplay?.()) continue;
       if (!regionInSubtree(stream, scrollerId, lease.region_id)) continue;
       lease.reconcileScrollBox?.(byId.get(lease.region_id), movedAt);
+    }
+  }
+  noteAttrNodes(stream, nodeIds, sequence) {
+    const records = stream.regionRecords;
+    if (!records?.size) return;
+    for (const nodeId of nodeIds ?? []) {
+      for (let at = nodeId, depth = 0; at && depth < 1024; depth++) {
+        const record = records.get(at);
+        if (!record) break;
+        if (record.kind === 'shadow' && record.parent) {
+          const byHost = stream.shadowHostAttrSequence ??= new Map();
+          let byShadow = byHost.get(record.parent);
+          if (!byShadow) { byShadow = new Map(); byHost.set(record.parent, byShadow); }
+          if ((byShadow.get(at) ?? 0) < sequence) byShadow.set(at, sequence);
+        }
+        at = record.parent;
+      }
     }
   }
   endDirectLeasesForNodes(stream, nodeIds) {
@@ -153,9 +200,9 @@ export class Mirror2Regions {
   }
   // Only unencoded records actually issued to this viewer can become leases.
   record(stream, packet) {
-    if (packet.reset || !stream.regionRecords) stream.regionRecords = new Map();
+    if (packet.reset || !stream.regionRecords) { stream.regionRecords = new Map(); stream.shadowHostAttrSequence?.clear(); }
     const records = stream.regionRecords;
-    const drop = key => { const r=records.get(key); if(!r)return; records.delete(key); for(const child of r.children) drop(child); };
+    const drop = key => { const r=records.get(key); if(!r)return; records.delete(key); stream.shadowHostAttrSequence?.delete(key); for(const child of r.children) drop(child); };
     const add = list => {
       for (const r of list ?? []) records.set(r.id, {parent:r.parent,kind:r.kind,foreign:r.foreign === true,children:new Set()});
       for (const r of list ?? []) records.get(r.parent)?.children.add(r.id);
@@ -261,6 +308,12 @@ export class Mirror2Regions {
         for (const nid of ancestorIds) {
           const seq = stream.attrSequence?.get(nid) ?? 0;
           if (seq > max) max = seq;
+          const shadowSeqs = stream.shadowHostAttrSequence?.get(nid);
+          if (shadowSeqs) {
+            for (const [shadowId, sseq] of shadowSeqs) {
+              if (!ancestorIds.has(shadowId) && sseq > max) max = sseq;
+            }
+          }
         }
         return max;
       };
@@ -389,7 +442,7 @@ export class Mirror2Regions {
             return await Promise.race([flushes,timeout]);
           }finally{clearTimeout(timer);}
         },
-        publishCurrent,isSteady:()=>attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved,matchesAnyNode:ids=>{for(const nid of ancestorIds)if(ids.has(nid))return true;return false;},reconcileBoxes,isScrollPinned:()=>scrollPinned,reconcileScrollBox,markMoved:()=>{leaseMoved++;},hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{leaseMoved++;scrollPinned=false;display?.endLease?.();},close:retire,
+        publishCurrent,isSteady:()=>attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved,matchesAnyNode:ids=>{for(const nid of ids)if(nodeAffectsAncestors(stream,nid,ancestorIds))return true;return false;},reconcileBoxes,isScrollPinned:()=>scrollPinned,reconcileScrollBox,markMoved:()=>{leaseMoved++;},hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{leaseMoved++;scrollPinned=false;display?.endLease?.();},close:retire,
         // Row 1218 / 1127: private isolated-world handle for direct VideoFrame capture of untransformed
         // top-level <video> regions, including viewport/ancestor-clipped intersections >= 16px on each axis.
         // Returns null when composited, cross-frame, or clipped to an unusable sliver (< 16px).

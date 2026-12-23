@@ -152,7 +152,7 @@ test("active disk pressure settles producer, discards only partial, and retains 
   const pid = join(root, "producer-pid")
   await writeFile(prior, "retained-generation", { mode: 0o600 })
   let checks = 0
-  await assert.rejects(run(`require('node:fs').writeFileSync(${JSON.stringify(pid)},String(process.pid));process.stdout.write('first');setTimeout(()=>process.stdout.write('last'),40);setInterval(()=>{},1000)`, {
+  await assert.rejects(run(`require('node:fs').writeFileSync(${JSON.stringify(pid)},String(process.pid));process.stdout.write('first');setInterval(()=>process.stdout.write('more'),40)`, {
     maxBytes: undefined, timeoutMs: undefined, minimumFreeBytes: 32,
     availableBytes: () => BigInt(++checks < 3 ? 4096 : 0),
   }), /insufficient space/)

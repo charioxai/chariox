@@ -3,7 +3,7 @@ import { basename, resolve as resolvePath } from "node:path"
 const CREATE_WORKTREE_OPTION_ID = "create-worktree"
 const DEFAULT_CREATE_WORKTREE_LABEL = "Create worktree"
 
-type WaitingRoomExistingWorktreeOption = {
+type RoomListExistingWorktreeOption = {
   id: string
   kind: "existing"
   label: string
@@ -12,29 +12,29 @@ type WaitingRoomExistingWorktreeOption = {
   isCurrent: boolean
 }
 
-type WaitingRoomCreateWorktreeOption = {
+type RoomListCreateWorktreeOption = {
   id: typeof CREATE_WORKTREE_OPTION_ID
   kind: "create"
   label: string
 }
 
 export type WaitingRoomWorktreeOption =
-  | WaitingRoomExistingWorktreeOption
-  | WaitingRoomCreateWorktreeOption
+  | RoomListExistingWorktreeOption
+  | RoomListCreateWorktreeOption
 
-type WaitingRoomWorktreeInventory = {
+type RoomListWorktreeInventory = {
   workspacePath: string
   currentWorktreePath: string
   options: WaitingRoomWorktreeOption[]
   disabledHint?: string | null
 }
 
-type PendingWaitingRoomWorktreeSelection =
+type PendingRoomListWorktreeSelection =
   | { kind: "existing"; path: string }
   | { kind: "create" }
 
-let activeInventory: WaitingRoomWorktreeInventory | null = null
-let pendingSelection: PendingWaitingRoomWorktreeSelection | null = null
+let activeInventory: RoomListWorktreeInventory | null = null
+let pendingSelection: PendingRoomListWorktreeSelection | null = null
 
 export function clearWaitingRoomWorktreeInventory() {
   activeInventory = null
@@ -77,7 +77,7 @@ export function describeWaitingRoomWorktreeSelection(
 ) {
   const disabledHint = waitingRoomWorktreeDisabledHint()
   if (disabledHint) return disabledHint
-  const option = resolveWaitingRoomWorktreeOption(selectionId)
+  const option = resolveRoomListWorktreeOption(selectionId)
   if (option?.kind === "create") {
     return option.label
   }
@@ -94,7 +94,7 @@ export function selectedWaitingRoomWorktreePath(
   selectionId: string | null | undefined,
   fallbackPath?: string | null,
 ) {
-  const option = resolveWaitingRoomWorktreeOption(selectionId)
+  const option = resolveRoomListWorktreeOption(selectionId)
   if (option?.kind === "existing") {
     return option.path
   }
@@ -109,7 +109,7 @@ export function stageWaitingRoomWorktreeSelection(
     pendingSelection = null
     return { ok: true as const }
   }
-  const option = resolveWaitingRoomWorktreeOption(selectionId)
+  const option = resolveRoomListWorktreeOption(selectionId)
   if (option?.kind === "create") {
     pendingSelection = { kind: "create" }
     return { ok: true as const }
@@ -169,7 +169,7 @@ function formatWorktreeLabel(entry: GitWorktreeEntry, workspacePath: string) {
   return basename(entry.path) || entry.path
 }
 
-function resolveWaitingRoomWorktreeOption(selectionId: string | null | undefined) {
+function resolveRoomListWorktreeOption(selectionId: string | null | undefined) {
   const normalizedSelectionId = normalizeWaitingRoomWorktreeSelectionId(selectionId)
   return waitingRoomWorktreeOptions().find((option) => option.id === normalizedSelectionId) ?? null
 }

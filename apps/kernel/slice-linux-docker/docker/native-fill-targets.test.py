@@ -43,6 +43,36 @@ class FillTests(unittest.TestCase):
                 with patch.dict(os.environ, {'CHARIOX_SLICE_ID': 'slice-1', 'CHARIOX_SLICE_ROOT': directory}, clear=True):
                     with self.assertRaises(ValueError): fill.update(lambda current: [{'registration': 1}])
 
+    def test_mp11_root_kernel_accepts_the_folder_of_its_own_desktop_user_only(self):
+        # A root kernel hands the desktop's folder to the browser user; Computer screenshots read the store there.
+        def accepted(kernel, desktop, owner, mode=0o700):
+            env = {'XDG_RUNTIME_DIR': '/desktop', 'DISPLAY': ':7', **({'CHARIOX_OWNED_DESKTOP_UID': desktop} if desktop else {})}
+            folder = SimpleNamespace(st_mode=0o040000 | mode, st_uid=owner)
+            with patch.dict(os.environ, env, clear=True), patch.object(fill.os, 'getuid', return_value=kernel), patch.object(fill.Path, 'lstat', return_value=folder):
+                try: return fill.store_path().parent == Path('/desktop')
+                except ValueError: return False
+        self.assertTrue(accepted(0, '997', 997), 'the desktop user of this root kernel')
+        self.assertTrue(accepted(0, '997', 0))
+        self.assertTrue(accepted(1000, None, 1000))
+        for case in [(0, '997', 998), (0, None, 997), (0, '', 997), (0, '-997', 997), (1000, '997', 997), (0, '997', 997, 0o750)]:
+            with self.subTest(case=case): self.assertFalse(accepted(*case))
+
+    def test_mp11_store_never_writes_into_a_file_left_in_the_folder(self):
+        # A program of the desktop user can put the next store file there first and keep it open.
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'XDG_RUNTIME_DIR': directory, 'DISPLAY': ':7'}, clear=True):
+            planted = fill.store_path().with_suffix('.new')
+            planted.touch(mode=0o666)
+            with planted.open() as reader:
+                fill.write([{'value_hash': 'fingerprint', 'length': 24}])
+                self.assertEqual(reader.read(), '')
+            self.assertEqual(fill.read(), [{'value_hash': 'fingerprint', 'length': 24}])
+            self.assertEqual(fill.store_path().stat().st_mode & 0o777, 0o600)
+            # Put back between removal and creation: refused, nothing written.
+            planted.touch()
+            with patch.object(fill.Path, 'unlink'), self.assertRaises(FileExistsError):
+                fill.write([{'value_hash': 'second'}])
+            self.assertEqual(planted.read_text(), '')
+
     def test_mp11_plain_replacement_clear_and_password_toggle(self):
         value = 'public-test-canary'
         target = {'pid': 200, 'started': 'one', 'path': '/entry', 'value_hash': hashlib.sha256(value.encode()).hexdigest(), 'length': len(value)}
@@ -151,5 +181,28 @@ class FillProofTests(unittest.TestCase):
         with patch.dict(sys.modules,pyatspi=None):
             with self.assertRaisesRegex(ValueError,'Vault fill field unavailable'):
                 fill.begin(10,'public-disposable-canary')
+
+    def test_mp11_symlink_or_malformed_store_and_truncated_stat_fail_closed(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'XDG_RUNTIME_DIR': root, 'DISPLAY': ':test'}, clear=True):
+            store = fill.store_path()
+            decoy = Path(root) / 'decoy.json'
+            decoy.write_text('[]'); decoy.chmod(0o600)
+            store.symlink_to(decoy)
+            with self.assertRaises(OSError):
+                fill.read()
+            store.unlink()
+            for payload in ('{}', '["not-a-dict"]', 'null'):
+                store.write_text(payload); store.chmod(0o600)
+                with self.assertRaisesRegex(ValueError, 'private native fill registration required'):
+                    fill.read()
+            store.write_text('[]'); store.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, 'private native fill registration required'):
+                fill.read()
+        for bad_stat in ('', '42 (truncated', '42 (app) S ' + '0 ' * 18, '42 (app) S ' + '0 ' * 18 + 'nan'):
+            with self.assertRaisesRegex(ValueError, 'Vault fill field unavailable'):
+                fill.parse_proc_started(bad_stat)
+        for bad_pid in (0, 1, -1, True, '42'):
+            with self.assertRaisesRegex(ValueError, 'Vault fill field unavailable'):
+                fill.identity(SimpleNamespace(get_process_id=lambda p=bad_pid: p, path='/entry'))
 
 if __name__=='__main__':unittest.main()

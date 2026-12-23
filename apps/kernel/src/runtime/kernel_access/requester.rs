@@ -282,14 +282,16 @@ mod tests {
         assert_eq!(projected.provider_harness, None);
         let durable_unknown = access_popup_copy(None, 42, None, None, true, true, 0).1;
         assert!(
-            durable_unknown.contains("durable access")
-                && durable_unknown.contains("re-attach after restarts and reboots"),
+            durable_unknown.contains("durable access to this machine and your other machines")
+                && durable_unknown.contains("re-attach after restarts and reboots")
+                && !durable_unknown.to_ascii_lowercase().contains("kernel"),
             "{durable_unknown}"
         );
         let durable_claude = access_popup_copy(Some("claude"), 42, None, None, true, true, 0).1;
         assert!(
-            durable_claude.starts_with("Claude Code (PID 42) wants durable access")
-                && durable_claude.contains("re-attach after restarts and reboots"),
+            durable_claude.starts_with("Claude Code (PID 42) wants durable access to this machine")
+                && durable_claude.contains("re-attach after restarts and reboots")
+                && !durable_claude.to_ascii_lowercase().contains("kernel"),
             "{durable_claude}"
         );
         // Machine- and origin-qualified copy still never admits executable text or bidi/control chars.

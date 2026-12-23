@@ -32,7 +32,11 @@ export function createAgentPaneTranscriptStreamController(
     sourceText?: string,
     metadata: TranscriptStreamMetadata = {},
   ) => {
-    const currentEntries = deps.currentAgentPaneEntries(agentId).map((entry) => ({ ...entry }))
+    if (typeof chunk !== "string") {
+      return
+    }
+    const rawEntries = deps.currentAgentPaneEntries(agentId)
+    const currentEntries = Array.isArray(rawEntries) ? rawEntries.map((entry) => ({ ...entry })) : []
     const result = applyTranscriptProviderChunk(currentEntries, {
       role,
       chunk,
@@ -58,14 +62,18 @@ export function createAgentPaneTranscriptStreamController(
   }
 
   const appendToolUpdate = (agentId: string, chunk: string, metadata: TranscriptStreamMetadata = {}) => {
-    const currentEntries = deps.currentAgentPaneEntries(agentId).map((entry) => ({ ...entry }))
+    if (typeof chunk !== "string") {
+      return
+    }
+    const rawEntries = deps.currentAgentPaneEntries(agentId)
+    const currentEntries = Array.isArray(rawEntries) ? rawEntries.map((entry) => ({ ...entry })) : []
     const result = applyTranscriptToolUpdate(currentEntries, chunk, deps.toolStateForAgent(agentId), metadata)
     if (result.kind === "noop") {
       return
     }
 
     const nextEntries = result.entries as TranscriptEntry[]
-    if (result.kind === "merged" && result.updatedEntryId !== undefined) {
+    if (result.kind === "merged" && result.updatedEntryId !== undefined && nextEntries.length === currentEntries.length) {
       deps.commitStreamingAgentPaneEntry(agentId, currentEntries, nextEntries, result.updatedEntryId)
       return
     }

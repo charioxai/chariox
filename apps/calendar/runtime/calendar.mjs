@@ -1,0 +1,299 @@
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { occurrences } from './series.mjs';
+import { Store } from './store.mjs';
+import { writeRemote } from './write.mjs';
+
+const { uiActions } = JSON.parse(readFileSync(new URL('../schemas/ui-actions.json', import.meta.url)));
+
+function range({ startMs, endMs }) {
+  if (
+    ![startMs, endMs].every((ms) => Number.isSafeInteger(ms) && ms >= 0 && ms < 8640000000000000) ||
+    endMs <= startMs
+  ) {
+    throw Error('End must be after start.');
+  }
+}
+function visible({ remoteId, source, operationId, ...event }) {
+  return event;
+}
+
+// Confirmation cards allow twelve rows of 400 characters. Keep addresses whole.
+function addRecipients(rows, label, addresses) {
+  for (const address of addresses) {
+    const current = rows.at(-1);
+    if (current?.label === label && current.value.length + address.length + 2 <= 400) {
+      current.value += ', ' + address;
+    } else {
+      if (rows.length >= 12 || address.length > 400)
+        throw Error(
+          'Too many recipients for this confirmation. Use a smaller guest list or review and send with your calendar provider.',
+        );
+      rows.push({ label, value: address });
+    }
+  }
+}
+
+export function createCalendar({ file, schedule, notifications, remote, now = Date.now, warn = () => {} }) {
+  const store = new Store(file);
+  let tail = Promise.resolve();
+  function serial(fn) {
+    const task = tail.then(fn);
+    tail = task.catch(() => {});
+    return task;
+  }
+  const remind = () => store.remind(now(), notifications, schedule);
+  function undoSummary() {
+    const change = store.undo;
+    if (!change) return null;
+    const { changeId, title, action, id, revision } = change;
+    if ((store.event(id)?.revision ?? null) !== revision) return null;
+    return { changeId, title, action };
+  }
+  const pendingInbox = () =>
+    store
+      .range({ startMs: now(), endMs: 8640000000000000 })
+      .filter((e) => e.invited && !['accepted', 'tentative', 'declined'].includes(e.response));
+  const list = () => ({
+    undo: undoSummary(),
+    uncertain: store.uncertain,
+    pendingInvitations: pendingInbox().length,
+    calendars: store
+      .calendars()
+      .map(({ id, name, account, readOnly, hidden }) => ({ id, name, account, readOnly, hidden })),
+  });
+  function readWithRange(input, read) {
+    range(input);
+    if (!remote?.loadRange || !store.needsRange(input)) return read();
+    return serial(async () => {
+      if (store.needsRange(input)) {
+        await remote.loadRange(store, input);
+        await remind();
+      }
+      return read();
+    });
+  }
+  const tools = {
+    view_actions: () => uiActions,
+    view_state: () => ({ ...list(), revision: store.revision }),
+    view_changes: ({ since = 0 } = {}) => ({
+      latest: store.revision,
+      dropped: since !== store.revision,
+      changes: [],
+    }),
+    calendar_list: list,
+    calendar_set_visibility: ({ calendarIds, visible }) =>
+      serial(() => {
+        store.setVisibility(calendarIds, visible);
+        return list();
+      }),
+    calendar_inbox: () => ({
+      events: pendingInbox().map(visible),
+    }),
+    calendar_events: (input) => readWithRange(input, () => ({ events: store.range(input).map(visible) })),
+    calendar_search: (input = {}) => {
+      const query = typeof input.query === 'string' ? input.query.trim() : '';
+      if (!query || query.length > 160) throw Error('Enter a search term.');
+      const limit = input.limit == null ? 50 : input.limit;
+      if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw Error('Check the search limit.');
+      const { startMs = null, endMs = null, calendarId = null, includeHidden = true } = input;
+      const run = () => ({
+        events: store.search({ query, startMs, endMs, calendarId, limit, includeHidden }).map(visible),
+      });
+      if (startMs != null && endMs != null) {
+        return readWithRange({ startMs, endMs, calendarId }, run);
+      }
+      for (const bound of [startMs, endMs]) {
+        if (bound != null && (!Number.isInteger(bound) || bound < 0 || bound > 8640000000000000)) {
+          throw Error('Check the start and end time.');
+        }
+      }
+      return run();
+    },
+    calendar_availability: (input) =>
+      readWithRange(input, () => ({
+        busy: store
+          .range(input, true)
+          .filter((e) => !e.free && e.response !== 'declined')
+          .map(({ startMs, endMs, travelMinutes = 0 }) => ({
+            startMs: Math.max(input.startMs, startMs - travelMinutes * 60000),
+            endMs: Math.min(input.endMs, endMs),
+          })),
+      })),
+    calendar_sync: () =>
+      serial(async () => {
+        try {
+          await remote.sync(store);
+        } finally {
+          await remind();
+        }
+        return list();
+      }),
+  };
+
+  function prepare(action, input, confirmed) {
+    const old = action === 'create' ? null : store.event(input.id);
+    if (old?.readOnly) throw Error('Change this recurring event in its source calendar.');
+    if (old?.seriesId && old.seriesId !== old.id) throw Error('Edit the first event to change the series.');
+    if (action !== 'create' && (!old || input.revision !== old.revision))
+      throw Error('Event changed. Refresh and try again.');
+    const event = { location: '', notes: '', guests: [], reminderMinutes: -1, ...old, ...input };
+    const calendar = store.calendars().find((c) => c.id === event.calendarId);
+    if (!calendar || calendar.readOnly || (old && old.calendarId !== event.calendarId))
+      throw Error('Choose a writable calendar.');
+    if (action === 'respond' && !old.invited) throw Error('This event has no invitation.');
+    if (old?.invited && action !== 'respond') throw Error('Reply to this invitation instead.');
+    if (
+      calendar.account &&
+      (event.repeat || event.travelMinutes || event.url || event.secondReminderMinutes >= 0)
+    )
+      throw Error('Choose Personal for these event options.');
+    range(event);
+    if (event.allDay && (event.startMs % 86400000 || event.endMs % 86400000))
+      throw Error('All-day events require whole dates.');
+    event.title = event.title.trim();
+    if (!event.title || /[\r\n]/.test(event.title)) throw Error('Enter an event title.');
+    if (!calendar.account && event.guests.length)
+      throw Error('To invite guests, choose a connected calendar.');
+    if (event.guests.some((g) => !/^[^\s@,]+@[^\s@,]+$/.test(g))) throw Error('Check guest email addresses.');
+    const notify = Boolean(event.guests.length || old?.guests.length || old?.invited);
+    if (notify !== confirmed)
+      throw Error(
+        notify ? 'Use the confirmed meeting action for events with guests.' : 'Use the private event action.',
+      );
+    return { calendar, event, old };
+  }
+
+  const meetings = { invite: 'create', update_meeting: 'edit', cancel_meeting: 'delete', respond: 'respond' };
+  for (const [suffix, action] of Object.entries(meetings)) {
+    const name = 'calendar_' + suffix;
+    tools[name + '_preview'] = (input) => {
+      const { calendar, event: e, old } = prepare(action, input, true);
+      const actions = {
+        invite: 'Invite guests',
+        update_meeting: 'Update meeting',
+        cancel_meeting: 'Cancel meeting',
+        respond: 'Reply to invitation',
+      };
+      const fields = {
+        Action: actions[suffix],
+        Calendar: [calendar.account, calendar.name].filter(Boolean).join(' · '),
+        Event: e.title,
+        When: new Date(e.startMs).toISOString() + ' – ' + new Date(e.endMs).toISOString(),
+        Response: action === 'respond' && e.response,
+      };
+      const rows = [];
+      function addFields(values) {
+        for (const [label, raw] of Object.entries(values)) {
+          if (!raw || rows.length === 12) continue;
+          const value = String(raw)
+            .replace(/\p{Cc}/gu, ' ')
+            .trim();
+          if (value) rows.push({ label, value: value.length > 400 ? value.slice(0, 399) + '…' : value });
+        }
+      }
+      addFields(fields);
+      if (action === 'respond' && e.organizer) addRecipients(rows, 'Organizer', [e.organizer]);
+      if (action === 'edit') {
+        addRecipients(
+          rows,
+          'Added',
+          e.guests.filter((g) => !old.guests.includes(g)),
+        );
+        addRecipients(
+          rows,
+          'Removed',
+          old.guests.filter((g) => !e.guests.includes(g)),
+        );
+        addRecipients(
+          rows,
+          'Guests',
+          e.guests.filter((g) => old.guests.includes(g)),
+        );
+      } else {
+        addRecipients(rows, 'Guests', e.guests);
+      }
+      addFields({
+        Organizer: action !== 'respond' && e.organizer,
+        Location: e.location,
+        Notes: e.notes,
+        Availability: e.free ? 'Free' : 'Busy',
+        Alerts: e.reminderMinutes >= 0 ? e.reminderMinutes + ' min before' : 'None',
+      });
+      return { rows };
+    };
+    tools[name] = (input) => serial(() => apply(action, input, true));
+  }
+  for (const action of ['create', 'edit', 'delete']) {
+    tools['calendar_' + action] = (input) => serial(() => apply(action, input, false));
+  }
+  async function apply(action, input, confirmed, undoing = false) {
+    const { calendar, event, old } = prepare(action, input, confirmed);
+    const { updated, signature, recovered } = calendar.account
+      ? await writeRemote(store, remote, calendar, action, event, undoing)
+      : { updated: { ...event, id: event.id ?? randomUUID(), revision: randomUUID() } };
+    if (recovered) {
+      store.commit(() => {
+        store.finishWrite(signature);
+        store.undo = null;
+      });
+      await remind().catch(warn);
+      return visible(updated);
+    }
+    const series = action === 'delete' ? [] : occurrences(updated);
+    store.commit(() => {
+      if (signature) store.finishWrite(signature);
+      if (action !== 'create') store.removeSeries(event.id);
+      for (const entry of series) store.put(entry);
+      store.undo =
+        confirmed || undoing
+          ? null
+          : {
+              changeId: randomUUID(),
+              action,
+              title: event.title,
+              calendarId: calendar.id,
+              id: updated?.id ?? event.id,
+              revision: action === 'delete' ? null : updated.revision,
+              old,
+            };
+    });
+    if (action !== 'create') await Promise.resolve(notifications.clear([event.id])).catch(warn);
+    await remind().catch(warn);
+    return action === 'delete' ? { deleted: true } : visible(updated);
+  }
+  tools.calendar_undo = ({ changeId }) =>
+    serial(async () => {
+      if (!changeId || undoSummary()?.changeId !== changeId)
+        throw Error('Event changed. Refresh and try again.');
+      const { action, id, revision, old } = store.undo;
+      if (action === 'create') return apply('delete', { id, revision }, false, true);
+      if (action === 'edit') return apply('edit', { ...old, revision }, false, true);
+      return apply('create', visible(old), false, true);
+    });
+
+  async function poll() {
+    try {
+      await tools.calendar_sync();
+    } finally {
+      await schedule.set({ id: 'sync', revision: randomUUID(), dueAtMs: now() + 300000 });
+    }
+  }
+  return {
+    tools,
+    wake: ({ id }) => (id === 'sync' ? poll() : serial(remind)),
+    lifecycle: {
+      async startup() {
+        await remind();
+        await schedule.set({ id: 'sync', revision: randomUUID(), dueAtMs: now() + 5000 });
+        return { started: true };
+      },
+      health_check: () => ({ status: 'ok' }),
+      async shutdown() {
+        await tail;
+        store.db.close();
+        return { stopped: true };
+      },
+    },
+  };
+}

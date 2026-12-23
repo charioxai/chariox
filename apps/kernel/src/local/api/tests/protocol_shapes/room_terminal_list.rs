@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A Room-wide terminal list names the machines it could not ask; a list every machine answered has no such field.
 use super::*;
 use crate::local::RoomTerminalResult;
@@ -8,7 +10,7 @@ fn room_terminal_list_unavailable_snapshot_and_hash() {
     let bytes = include_bytes!("room-terminal-list-unavailable-1016.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "bb87762f969a1635af636c3c5c056b542690901375f7beed460ec89e49406cdc"
+        "d710964997479aca5078479e12bcf3d22d31b2763f091f5b99d311d4bf2406a3"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

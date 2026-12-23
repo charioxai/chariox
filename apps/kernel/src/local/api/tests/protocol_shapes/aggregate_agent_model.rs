@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-10/MP-11: main 520/128 and agent-model 513/121 share one wire contract.
 use super::*;
 use sha2::{Digest, Sha256};
@@ -23,7 +25,7 @@ fn mp08_mp10_mp11_aggregate_agent_model_protocol_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "70bbda51dedd778a2d3d5edb9c91e73a96f975002aa09ae029c8005c25d756a3"
+        "051462a1f047626bf3a6cff30884637ca08894b33880863d189a692c6ff348ec"
     );
     for wire in snapshot["requests"].as_array().unwrap() {
         let typed: LocalDaemonRequest = serde_json::from_value(wire.clone()).unwrap();

@@ -85,6 +85,7 @@ async fn approve_machine(app: &Arc<Mutex<DaemonApp>>, machine_ref: &str) -> Remo
     let router = CommandRouter::with_interactive_capacity_from_app(Arc::clone(app), 1);
     let request = LocalDaemonRequest::ApproveRemoteMachine(ApproveRemoteMachineRequest {
         machine_ref: machine_ref.to_string(),
+        forgotten_only: false,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request_with_caller(
         "approve-machine",

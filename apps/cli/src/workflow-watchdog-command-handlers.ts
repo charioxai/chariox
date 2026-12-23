@@ -297,11 +297,19 @@ function formatWorkflowWatchdog(watchdog: WorkflowWatchdogDefinition): string {
   const policy = watchdog.policy ?? watchdog.overlap_policy
   const wakeupsExecuted = watchdog.wakeups_executed ?? watchdog.runs_started
   const maxWakeups = watchdog.max_wakeups ?? watchdog.max_runs
-  return `${watchdog.id} workflow=${watchdog.workflow_id} endpoint=${watchdog.endpoint_id} every=${intervalSeconds}s policy=${policy} enabled=${String(watchdog.enabled)} wakeups=${wakeupsExecuted}/${maxWakeups ?? "unbounded"} next=${new Date(watchdog.next_run_at_ms).toISOString()}${watchdog.pending_run ? " pending=true" : ""}`
+  return `${watchdog.id} workflow=${watchdog.workflow_id} endpoint=${watchdog.endpoint_id} every=${intervalSeconds}s policy=${policy} enabled=${String(watchdog.enabled)} wakeups=${wakeupsExecuted}/${maxWakeups ?? "unbounded"} next=${formatIsoTimestamp(watchdog.next_run_at_ms)}${watchdog.pending_run ? " pending=true" : ""}`
 }
 
 function formatWorkflowSchedule(schedule: WorkflowScheduleDefinition): string {
-  return `${schedule.id} workflow=${schedule.workflow_id} endpoint=${schedule.endpoint_id} trigger=${formatWorkflowScheduleTrigger(schedule.trigger)} overlap=${schedule.overlap_policy} enabled=${String(schedule.enabled)} runs=${schedule.runs_started}/${schedule.max_runs ?? "unbounded"} next=${new Date(schedule.next_run_at_ms).toISOString()}${schedule.pending_run ? " pending=true" : ""}`
+  return `${schedule.id} workflow=${schedule.workflow_id} endpoint=${schedule.endpoint_id} trigger=${formatWorkflowScheduleTrigger(schedule.trigger)} overlap=${schedule.overlap_policy} enabled=${String(schedule.enabled)} runs=${schedule.runs_started}/${schedule.max_runs ?? "unbounded"} next=${formatIsoTimestamp(schedule.next_run_at_ms)}${schedule.pending_run ? " pending=true" : ""}`
+}
+
+function formatIsoTimestamp(ms: number): string {
+  if (!Number.isFinite(ms)) {
+    return "invalid"
+  }
+  const date = new Date(ms)
+  return Number.isNaN(date.getTime()) ? "invalid" : date.toISOString()
 }
 
 function formatWorkflowScheduleTrigger(trigger: WorkflowScheduleTrigger): string {
@@ -333,6 +341,7 @@ function parseWorkflowScheduleOptions(args: readonly string[]): {
     const arg = args[index]
     const next = args[index + 1]
     if (arg === "--every") {
+      if (trigger) return { error: "specify either --every or --cron, not both" }
       const seconds = parseWatchdogIntervalSeconds(next)
       if (!seconds) return { error: "schedule interval must be like 30s, 5m, 1h, or 1d" }
       trigger = { kind: "interval", every_seconds: seconds }
@@ -340,20 +349,21 @@ function parseWorkflowScheduleOptions(args: readonly string[]): {
       continue
     }
     if (arg === "--cron") {
-      if (!next) return { error: "schedule cron expression is required" }
+      if (trigger) return { error: "specify either --every or --cron, not both" }
+      if (!next || next.startsWith("--")) return { error: "schedule cron expression is required" }
       trigger = { kind: "cron", expression: next, timezone }
       index += 1
       continue
     }
     if (arg === "--tz") {
-      if (!next) return { error: "schedule timezone is required" }
+      if (!next || next.startsWith("--")) return { error: "schedule timezone is required" }
       timezone = next
       if (trigger?.kind === "cron") trigger = { ...trigger, timezone }
       index += 1
       continue
     }
     if (arg === "--queue") {
-      if (!next) return { error: "schedule queue is required" }
+      if (!next || next.startsWith("--")) return { error: "schedule queue is required" }
       queueRef = next
       index += 1
       continue
@@ -398,9 +408,10 @@ function parseWatchdogIntervalSeconds(value: string | undefined): number | null 
   if (!match) return null
   const amount = Number(match[1])
   const unit = match[2]
-  if (!Number.isFinite(amount) || amount <= 0) return null
+  if (!Number.isSafeInteger(amount) || amount <= 0) return null
   const multiplier = unit === "s" ? 1 : unit === "m" ? 60 : unit === "h" ? 3600 : 86400
-  return amount * multiplier
+  const total = amount * multiplier
+  return Number.isSafeInteger(total) && total > 0 ? total : null
 }
 
 function parseWatchdogMaxWakeups(value: string | undefined): number | null | undefined {
@@ -408,8 +419,9 @@ function parseWatchdogMaxWakeups(value: string | undefined): number | null | und
   const normalized = value.trim().toLowerCase()
   if (!normalized) return undefined
   if (normalized === "null" || normalized === "unbounded") return null
+  if (!/^\d+$/.test(normalized)) return undefined
   const numeric = Number(normalized)
-  if (!Number.isFinite(numeric) || numeric <= 0 || !Number.isInteger(numeric)) {
+  if (!Number.isSafeInteger(numeric) || numeric <= 0) {
     return undefined
   }
   return numeric

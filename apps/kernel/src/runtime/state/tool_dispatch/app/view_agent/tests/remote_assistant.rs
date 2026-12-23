@@ -388,3 +388,98 @@ async fn a_view_stays_open_while_the_person_decides() {
     outcome.unwrap();
     assert!(views.get(&owner, &view.view_id).is_some());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row1384_remote_assistant_mail_send_uses_plain_send_cancel_card_without_raw_json() {
+    let rig = rig();
+    let owner = owner(&rig);
+    let input = json!({
+        "accountId": "acc-1",
+        "identityId": "ident-1",
+        "from": "alice@example.com",
+        "to": ["bob@example.com"],
+        "cc": [],
+        "bcc": [],
+        "subject": "Lunch tomorrow",
+        "hideUserAgent": true,
+        "hideTimezone": false,
+        "textBody": "Want to grab lunch at 1pm?",
+        "parts": [],
+        "messageDigest": "sha256-deadbeef"
+    });
+    let mut frame = frame(false);
+    frame.action_name = "mail_send".into();
+    frame.preview = Some(vec![
+        crate::local::AppConfirmationPreviewRow {
+            label: "To".into(),
+            value: "bob@example.com".into(),
+        },
+        crate::local::AppConfirmationPreviewRow {
+            label: "Subject".into(),
+            value: "Lunch tomorrow".into(),
+        },
+        crate::local::AppConfirmationPreviewRow {
+            label: "Text".into(),
+            value: "Want to grab lunch at 1pm?".into(),
+        },
+    ]);
+    let asked = person_card(
+        PersonStep::Confirmation,
+        &action("mail_send", UiActionEffect::PersonConfirmed),
+        &input,
+        frame,
+        "laptop",
+    )
+    .unwrap();
+    assert_eq!(asked.title(), Some("Send email to bob@example.com?"));
+    assert!(
+        !asked.message().contains("identityId")
+            && !asked.message().contains("messageDigest")
+            && !asked.message().contains("hideUserAgent")
+            && !asked.message().contains("Confirm mail_send"),
+        "remote assistant mail_send card must show plain email summary without raw JSON: {}",
+        asked.message()
+    );
+    assert!(asked.message().contains("To: bob@example.com"));
+    assert!(asked.message().contains("Subject: Lunch tomorrow"));
+    assert!(asked.message().contains("Text: Want to grab lunch at 1pm?"));
+    let labels = asked
+        .choices()
+        .iter()
+        .map(|choice| (choice.id(), choice.label(), choice.style()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        vec![
+            (
+                "confirm",
+                "Send",
+                Some(crate::session::RuntimeInteractionChoiceStyle::Primary)
+            ),
+            (
+                "cancel",
+                "Cancel",
+                Some(crate::session::RuntimeInteractionChoiceStyle::Secondary)
+            ),
+        ]
+    );
+    assert!(asked
+        .app_confirmation()
+        .and_then(|c| c.preview.as_ref())
+        .is_some_and(|rows| rows.len() == 3));
+
+    let ask = rig.runtime.wait_for_the_person(
+        &owner,
+        NO_VIEW,
+        PersonStep::Confirmation,
+        "mail_send",
+        asked,
+        &input,
+    );
+    let (outcome, ()) = tokio::join!(ask, async {
+        let card = in_the_inbox(&rig, &owner).await;
+        no_agent_answers(&rig, &owner, &card, "confirm");
+        person_answers(&rig, &owner, card.id(), "confirm").await;
+    });
+    outcome.expect("owner clicking Send on remote assistant mail_send card approves it");
+}

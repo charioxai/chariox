@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-09 / MP-10 / MP-11: disposable kernels and scoped encrypted relay.
+import { relayTestIssuer } from "../../lib/relay-test-issuer.mjs"
 import { spawn } from 'node:child_process'
-import { createHmac, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { mkdir, open, writeFile, rm, readdir, copyFile } from 'node:fs/promises'
 import net from 'node:net'
 import path from 'node:path'
@@ -33,7 +35,7 @@ export class Fixture {
   ports = {}
   ids = {}
   passphrase = randomBytes(24).toString('hex')
-  secret = randomBytes(32).toString('base64url')
+  testIssuer = relayTestIssuer()
   issuer = `room-exec-${Date.now()}`
   constructor(options) { Object.assign(this, options) }
 
@@ -48,8 +50,7 @@ export class Fixture {
       client_id: kind === 'client' ? subject : null, session_id: null,
       public_key_thumbprint: null, entitlements_version: 'room-exec-drill',
     }
-    const payload = Buffer.from(JSON.stringify(claims)).toString('base64url')
-    return `chariox-scoped-v1.${payload}.${createHmac('sha256', this.secret).update(payload).digest('base64url')}`
+    return this.testIssuer.issue(claims)
   }
 
   async launch(name, executable, env, args = []) {
@@ -75,7 +76,7 @@ export class Fixture {
     await this.launch('relay', this.relayBinary, {
       PATH: process.env.PATH, HOME: this.home, CHARIOX_HOME: path.join(this.home, 'relay'),
       CHARIOX_RELAY_HOST: '127.0.0.1', CHARIOX_RELAY_PORT: String(this.ports.relay),
-      CHARIOX_RELAY_SCOPED_ISSUER: this.issuer, CHARIOX_RELAY_SCOPED_HMAC_SECRET: this.secret,
+      CHARIOX_RELAY_SCOPED_ISSUER: this.issuer, ...this.testIssuer.env,
     })
     for (const name of ['A', 'B']) {
       const root = path.join(this.home, name)

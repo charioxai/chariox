@@ -22,26 +22,37 @@ export function markdownMath(md: MarkdownIt): void {
 
 // After sanitizing, swap slot placeholders for KaTeX HTML (trust: false, its
 // own escaping), which the generic allowlist would otherwise flatten.
-export function fillMathSlots(html: string, env: MathEnv): string {
-  const slots = env.mathSlots ?? []
-  return slots.length === 0 ? html : html.replace(/<span data-math-slot="(\d+)"><\/span>/g, (match, index: string) => slots[Number(index)] ?? match)
+export function fillMathSlots(html: string, env?: MathEnv | null): string {
+  if (typeof html !== "string") return ""
+  const slots = Array.isArray(env?.mathSlots) ? env.mathSlots : []
+  if (slots.length === 0) return html
+  return html.replace(/<span data-math-slot="(\d+)"><\/span>/g, (match, index: string) => {
+    const slotIndex = Number(index)
+    return Number.isSafeInteger(slotIndex)
+      && slotIndex >= 0
+      && slotIndex < slots.length
+      && typeof slots[slotIndex] === "string"
+      ? slots[slotIndex]!
+      : match
+  })
 }
 
-function renderMathToken(token: Token, env: MathEnv, block: boolean): string {
+function renderMathToken(token: Token, env: MathEnv | undefined, block: boolean): string {
   const display = token.meta?.display === true
   const tex = token.content
   const key = mathKey(tex, display)
+  const escapedKey = escapeHtml(key)
   const cached = cachedMath(key)
   const tag = block ? "div" : "span"
   const classes = display ? "freeform-md-math freeform-md-math-display" : "freeform-md-math"
-  if (typeof cached === "string") {
-    env.mathSlots ??= []
+  if (typeof cached === "string" && env && typeof env === "object") {
+    if (!Array.isArray(env.mathSlots)) env.mathSlots = []
     env.mathSlots.push(cached)
-    return `<${tag} class="${classes}" data-math-key="${key}" data-math-state="done"><span data-math-slot="${env.mathSlots.length - 1}"></span></${tag}>`
+    return `<${tag} class="${classes}" data-math-key="${escapedKey}" data-math-state="done"><span data-math-slot="${env.mathSlots.length - 1}"></span></${tag}>`
   }
   if (cached === undefined) requestMath(key, tex, display)
   const state = cached === null || cachedMath(key) === null ? "error" : "pending"
-  return `<${tag} class="${classes}" data-math-key="${key}" data-math-state="${state}">${escapeHtml(token.markup)}${escapeHtml(tex)}${escapeHtml(closingMarkup(token.markup))}</${tag}>`
+  return `<${tag} class="${classes}" data-math-key="${escapedKey}" data-math-state="${state}">${escapeHtml(token.markup)}${escapeHtml(tex)}${escapeHtml(closingMarkup(token.markup))}</${tag}>`
 }
 
 function mathInlineRule(state: StateInline, silent: boolean): boolean {

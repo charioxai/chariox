@@ -27,3 +27,30 @@ test("a long protected value in a URL still turns its link into a tile", () => {
   assert.equal(sanitizeMirrorTree(source, ["vaudit-long-secret-value-12345"]), false);
   assert.equal(source.nodes[2].kind, "tile");
 });
+
+test("parent cycles, cyclic attribute objects, and missing/malformed fonts fail safely without hanging or throwing", () => {
+  // Non-element parent cycle must fail closed (full compositor fallback) rather than looping forever.
+  const cyclicTree = {
+    fonts: [],
+    nodes: [
+      { id: "a", kind: "text", parent: "b", box, text: "Your token is ready" },
+      { id: "b", kind: "text", parent: "a", box, text: "other" },
+    ],
+  };
+  assert.equal(sanitizeMirrorTree(cyclicTree, ["token"]), true);
+
+  // Cyclic object inside attributes must not stack-overflow and must still detect protected strings on sibling keys.
+  const cyclicAttrs = { href: "https://x.test/ok" };
+  cyclicAttrs.self = cyclicAttrs;
+  cyclicAttrs.title = "Your token is ready";
+  const withCyclicAttrs = {
+    fonts: undefined,
+    nodes: [{ id: "el", kind: "element", parent: null, box, attributes: cyclicAttrs }],
+  };
+  assert.equal(sanitizeMirrorTree(withCyclicAttrs, ["token"]), false);
+  assert.equal(withCyclicAttrs.nodes[0].kind, "tile");
+
+  // Malformed nodes/fonts fail closed to full compositor fallback instead of throwing TypeError.
+  assert.equal(sanitizeMirrorTree({ fonts: "not-an-array", nodes: [] }, ["token"]), true);
+  assert.equal(sanitizeMirrorTree({ fonts: [], nodes: null }, ["token"]), true);
+});

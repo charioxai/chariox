@@ -76,7 +76,7 @@ async fn renewal_drill(reduce_permissions: bool) {
             port: 0,
             shared_token: None,
         },
-        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, BTreeMap::new(), None)),
+        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, None)),
     );
     let listener = server.bind_listener().await.unwrap();
     let address = listener.local_addr().unwrap();

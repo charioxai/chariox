@@ -61,9 +61,8 @@ pub(super) fn runtime_mcp_config(
         append_codex_mcp_config(&mut args, server);
     }
     if let Some(binding) = request.runtime_mcp_binding.as_ref() {
+        // Codex infers Streamable HTTP transport from `url` and rejects `mcp_servers.*.transport`.
         args.extend([
-            "-c".to_string(),
-            "mcp_servers.chariox.transport=\"streamable_http\"".to_string(),
             "-c".to_string(),
             format!("mcp_servers.chariox.url={:?}", binding.server_url),
             "-c".to_string(),
@@ -168,10 +167,8 @@ fn append_codex_mcp_config(args: &mut Vec<String>, server: &CharioxMcpServerConf
             credential_http_headers: _,
             env_http_headers,
         } => {
-            let mut fields = vec![
-                "transport=\"streamable_http\"".to_string(),
-                format!("url={url:?}"),
-            ];
+            // Codex infers Streamable HTTP transport from `url` and rejects `mcp_servers.*.transport`.
+            let mut fields = vec![format!("url={url:?}")];
             if let Some(env_var) = bearer_token_env_var {
                 fields.push(format!("bearer_token_env_var={env_var:?}"));
             }
@@ -284,6 +281,7 @@ fn write_workspace_live_sync_model_catalog(model: &str) -> Result<PathBuf, Daemo
 
 #[cfg(test)]
 mod tests {
+    use crate::mcp::CharioxMcpServerConfig;
     use crate::provider::{LaunchProviderRequest, RuntimeMcpBinding};
 
     // The reach passthrough is retired (docs/design/sub-agents.md 7.2): a Room agent
@@ -302,5 +300,53 @@ mod tests {
             .filter_map(|arg| arg.split('.').next())
             .collect();
         assert_eq!(servers.into_iter().collect::<Vec<_>>(), ["chariox"]);
+    }
+
+    #[test]
+    fn runtime_and_proxied_streamable_http_configs_omit_unsupported_transport_field() {
+        let request = LaunchProviderRequest::new("session-1", "codex", "codex", "default", "gpt")
+            .with_runtime_mcp_binding(RuntimeMcpBinding::new(
+                "http://127.0.0.1:43120/mcp",
+                "private-token",
+            ))
+            .with_mcp_servers(vec![
+                CharioxMcpServerConfig::streamable_http("docs", "http://127.0.0.1/mcp"),
+                CharioxMcpServerConfig::stdio("browser", "npx", vec!["@playwright/mcp".into()]),
+            ]);
+        let (args, _) = super::runtime_mcp_config(Some(&request)).expect("config");
+        assert!(args
+            .iter()
+            .any(|arg| arg == "mcp_servers.chariox.url=\"http://127.0.0.1:43120/mcp\""));
+        assert!(args.iter().any(|arg| arg.starts_with(
+            "mcp_servers.chariox_mcp_docs={url=\"http://127.0.0.1:43120/mcp/proxy/docs\""
+        )));
+        assert!(args.iter().any(|arg| arg.starts_with(
+            "mcp_servers.chariox_mcp_browser={url=\"http://127.0.0.1:43120/mcp/proxy/browser\""
+        )));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains(".transport") || arg.contains("transport=")),
+            "Codex rejects mcp_servers.*.transport: {args:?}"
+        );
+    }
+
+    #[test]
+    fn direct_streamable_http_mcp_config_omits_unsupported_transport_field() {
+        let request = LaunchProviderRequest::new("session-1", "codex", "codex", "default", "gpt")
+            .with_mcp_servers(vec![CharioxMcpServerConfig::streamable_http(
+                "docs",
+                "https://mcp.example.invalid/mcp",
+            )]);
+        let (args, _) = super::runtime_mcp_config(Some(&request)).expect("config");
+        assert!(args.iter().any(
+            |arg| arg.starts_with("mcp_servers.docs={url=\"https://mcp.example.invalid/mcp\"")
+        ));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains(".transport") || arg.contains("transport=")),
+            "Codex rejects mcp_servers.*.transport: {args:?}"
+        );
     }
 }

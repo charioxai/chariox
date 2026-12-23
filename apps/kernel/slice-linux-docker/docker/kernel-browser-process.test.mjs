@@ -591,3 +591,19 @@ test('Row 846: pruneOrphanedCodeSignClones bounds total foreground time across d
   await rm(root,{recursive:true,force:true});
  }
 });
+
+test('Row 448: headless Linux HostChromium creates no LinuxOwnedDesktop and keeps native DPR 2 scale while headed Linux keeps its 1x owned desktop', { skip: process.platform !== 'linux' }, async () => {
+ const { KernelBrowserHost } = await import('./kernel-browser-host.mjs');
+ const { displayGeometry } = await import('./kernel-browser-geometry.mjs');
+ const headless = new HostChromium('/nonexistent', { environment: { CHARIOX_KERNEL_BROWSER_HEADLESS: '1' } });
+ assert.equal(headless.desktop, null, 'headless Linux must not instantiate an unused LinuxOwnedDesktop');
+ assert.equal(headless.scale, displayGeometry.dpr, 'headless Linux must keep native displayGeometry.dpr (2x)');
+ const headlessHost = new KernelBrowserHost('/nonexistent', { chromium: headless, browserFactory: () => null });
+ assert.equal(headlessHost.viewport().device_scale_factor, displayGeometry.dpr, 'headless Linux host viewport must advertise native DPR 2');
+
+ const headed = new HostChromium('/nonexistent', { environment: { CHARIOX_KERNEL_BROWSER_HEADLESS: '0' } });
+ assert.ok(headed.desktop, 'headed Linux must keep its LinuxOwnedDesktop');
+ assert.equal(headed.scale, 1, 'headed Linux owned desktop must stay at 1x');
+ const headedHost = new KernelBrowserHost('/nonexistent', { chromium: headed, browserFactory: () => null });
+ assert.equal(headedHost.viewport().device_scale_factor, 1, 'headed Linux owned desktop viewport must stay at 1x');
+});

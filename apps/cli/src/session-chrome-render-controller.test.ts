@@ -44,7 +44,7 @@ test("session chrome render controller clears prompt meta while detached", () =>
 
   assert.deepEqual(calls, [
     "placeholder",
-    "summary:none:none:ready:muted:Waiting room • arrows • Enter • E rename • A archive • D delete • Ctrl+T keys:none",
+    "summary:none:none:ready:muted:Room list • arrows • Enter • E rename • A archive • D delete • Ctrl+T keys:none",
     "meta:0",
     "status",
     "footers",
@@ -161,5 +161,16 @@ test("MP-08 / MP-10 OWNER-24 pending chrome identifies the selected session with
   const controller = createSessionChromeRenderController({ ...createDeps({ calls, attached: false }), ...{ getSessionHydrating: () => true } })
   controller.apply()
   assert(calls.some(line => line.includes("Loading session session-1")))
-  assert(calls.every(line => !line.includes("Waiting room")))
+  assert(calls.every(line => !line.includes("Room list")))
+})
+
+test("session chrome render controller handles non-finite terminal width or summary column without blanking footer", () => {
+  const calls: string[] = []
+  const controller = createSessionChromeRenderController({
+    ...createDeps({ calls, attached: true, terminalWidth: Number.NaN }),
+    getFooterSummaryColumn: () => Number.NaN,
+  })
+  controller.apply()
+  const summary = calls.find((call) => call.startsWith("summary:"))!.split(":")[5]!
+  assert.match(summary, /Session session-1/)
 })

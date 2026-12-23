@@ -16,8 +16,20 @@ import time
 import uuid
 
 
+def parse_proc_stat_fields(path):
+    text = Path(path).read_text()
+    end = text.rfind(") ")
+    if end < 0:
+        return None
+    return text[end + 2:].split()
+
+
 def identity(pid):
-    fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+    if type(pid) is not int or pid <= 0:
+        raise ValueError("invalid process pid")
+    fields = parse_proc_stat_fields(f"/proc/{pid}/stat")
+    if not fields or len(fields) <= 19:
+        raise ProcessLookupError("process stat truncated")
     return {"pid": pid, "start": fields[19], "group": int(fields[2]), "session": int(fields[3]),
             "uid": Path(f"/proc/{pid}").stat().st_uid,
             "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
@@ -25,9 +37,13 @@ def identity(pid):
 
 
 def same_process(record):
+    if not isinstance(record, dict) or type(record.get("pid")) is not int or record["pid"] <= 0:
+        return False
     try:
-        state = Path(f"/proc/{record['pid']}/stat").read_text().rpartition(")")[2].split()[0]
-        return identity(record["pid"]) == record and state != "Z"
+        fields = parse_proc_stat_fields(f"/proc/{record['pid']}/stat")
+        if not fields:
+            return False
+        return identity(record["pid"]) == record and fields[0] != "Z"
     except (FileNotFoundError, ProcessLookupError):
         return False
 
@@ -64,7 +80,10 @@ def read_json(path, maximum_bytes=4096):
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o777 != 0o600 or info.st_size > maximum_bytes:
             raise RuntimeError("invalid browser lifecycle record")
-        return json.load(stream)
+        raw = stream.read(maximum_bytes + 1)
+        if len(raw) > maximum_bytes:
+            raise RuntimeError("invalid browser lifecycle record")
+        return json.loads(raw)
 
 
 def current_path(root, profile):
@@ -87,8 +106,8 @@ def profile_processes(profile, retired_supervisor=None):
                 # ECHILD precedes retirement. This owner's later cleanup fork
                 # inherits its browser argv until exec, but is not a browser.
                 if retired_supervisor:
-                    fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
-                    if int(fields[1]) == retired_supervisor["pid"] and same_process(retired_supervisor):
+                    fields = parse_proc_stat_fields(f"/proc/{pid}/stat")
+                    if fields and len(fields) > 1 and fields[1].isascii() and fields[1].isdigit() and int(fields[1]) == retired_supervisor["pid"] and same_process(retired_supervisor):
                         continue
                 result.append(pid)
         except (FileNotFoundError, ProcessLookupError):
@@ -112,8 +131,9 @@ def descendants():
         if not entry.name.isdecimal():
             continue
         try:
-            fields = (entry / "stat").read_text().rpartition(")")[2].split()
-            parents[int(entry.name)] = int(fields[1])
+            fields = parse_proc_stat_fields(entry / "stat")
+            if fields and len(fields) > 1 and fields[1].isascii() and fields[1].isdigit():
+                parents[int(entry.name)] = int(fields[1])
         except (FileNotFoundError, ProcessLookupError):
             continue
     owned = {os.getpid()}

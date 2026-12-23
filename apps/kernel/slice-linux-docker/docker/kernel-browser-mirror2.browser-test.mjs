@@ -9,6 +9,7 @@ import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { KernelBrowserHost } from "./kernel-browser-host.mjs";
+import { hostViewport } from "./kernel-browser-geometry.mjs";
 import { HostChromium } from "./kernel-browser-process.mjs";
 import { hostFailureMessage } from "./kernel-browser-error-label.mjs";
 import { encodePng } from "./kernel-browser-pixels.mjs";
@@ -29,17 +30,20 @@ async function mirrored(html, run, routes = {}, initialOptions = {}, environment
   const root = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "mirror2-")), requested = [];
   const server = createServer((request, response) => {
     requested.push(request.url);
-    const port = String(server.address().port), own = routes[request.url];
+    const port = String(server.address().port), spec = routes[request.url];
+    const own = typeof spec === "function" ? spec(request) : spec;
     // A route with `cookie` answers `denied` to a request without that cookie (an image behind the page's sign-in);
     // one with `referer` answers `denied` to a request whose Referer is not that path (an image only its own page may load).
     const refused = own?.cookie && !(request.headers.cookie ?? "").split(/;\s*/).includes(own.cookie) || own?.referer && new URL(request.headers.referer ?? "http://none/").pathname !== own.referer;
     const route = refused ? own.denied : own;
-    if (route) { response.setHeader("Content-Type", route.type); for (const [name, value] of Object.entries(route.headers ?? {})) response.setHeader(name, value); const send = () => response.end(route.binary ?? route.body.replaceAll("PORT", port)); if (route.delay_ms) setTimeout(send, route.delay_ms); else send(); return; }
+    if (route) { if (route.status) response.statusCode = route.status; response.setHeader("Content-Type", route.type); for (const [name, value] of Object.entries(route.headers ?? {})) response.setHeader(name, value); const send = () => response.end(route.binary ?? route.body.replaceAll("PORT", port)); if (route.delay_ms) setTimeout(send, route.delay_ms); else send(); return; }
     response.setHeader("Content-Type", "text/html"); response.end(`<!doctype html>${html.replaceAll("PORT", port)}`);
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "apps-")); // a managed-policy browser requires a WASM App storage root outside its temporary directory
   const host = new KernelBrowserHost(root, { appStorageRoot: apps, chromium: new HostChromium(root, { appStorageRoot: apps, environment }) });
+  // People see a Linux page on the owned desktop, at 1x. Headless has no desktop and would open it at 2x.
+  if (process.platform === "linux") { host.chromium.scale = 1; host.viewport = () => hostViewport(false); }
   try {
     const opened = await host.request({ op: "open", url: `http://127.0.0.1:${server.address().port}/` });
     const evaluate = async expression => {
@@ -194,6 +198,30 @@ test("MP-08/MP-10: the cursor inside a CSS-scaled frame (same-origin and cross-o
     assert.deepEqual([await at(100, 320), await at(300, 320), await at(100, 540), await at(300, 540)], ["zoom-in", "help", "zoom-in", "help"]);
   }, {
     "/halves": { type: "text/html", body: '<!doctype html><body style="margin:0;display:flex"><div style="width:100px;height:40px;cursor:zoom-in"></div><div style="width:100px;height:40px;cursor:help"></div>' },
+  }));
+test("MP-08/MP-10 Row 1449: pointer_cursor resolves slotted shadow text cursors, user-select:none, and vertical writing-mode text", () => mirrored(
+  `<body style="margin:0;font:16px/20px sans-serif">
+    <my-link id="ml" style="position:absolute;left:20px;top:20px;display:inline-block;cursor:move">Open Article</my-link>
+    <my-nested id="mn" style="position:absolute;left:20px;top:70px;display:inline-block">Nested Grab</my-nested>
+    <my-noselect id="mns" style="position:absolute;left:20px;top:120px;display:inline-block">No Select</my-noselect>
+    <div id="vtext" style="position:absolute;left:20px;top:170px;writing-mode:vertical-rl;height:120px">Vertical</div>
+    <script>
+      const ml = document.getElementById('ml');
+      ml.attachShadow({ mode: 'open' }).innerHTML = '<a href="/x" style="display:inline-block;padding:8px"><slot></slot></a>';
+      const mn = document.getElementById('mn');
+      const sr1 = mn.attachShadow({ mode: 'open' });
+      sr1.innerHTML = '<my-inner><slot></slot></my-inner>';
+      sr1.querySelector('my-inner').attachShadow({ mode: 'open' }).innerHTML = '<div style="cursor:grab;padding:8px"><slot></slot></div>';
+      const mns = document.getElementById('mns');
+      mns.attachShadow({ mode: 'open' }).innerHTML = '<div style="user-select:none;padding:8px"><slot></slot></div>';
+    </script>
+  </body>`,
+  async ({ host, tab_id, generation }) => {
+    const at = async (x, y) => (await host.request({ op: "pointer_cursor", tab_id, generation, x, y })).cursor;
+    assert.deepEqual(
+      [await at(40, 36), await at(40, 86), await at(40, 136), await at(30, 195)],
+      ["pointer", "grab", "default", "vertical-text"],
+    );
   }));
 test("MP-10: a node added and removed before the drain sends no children op", () => mirrored("<p>page</p>", async ({ next, evaluate }) => {
   assert.equal((await next()).reset, true);
@@ -766,6 +794,83 @@ for (const device_scale_factor of [1, 2]) test(`MP-10: the still of a closed roo
   assert.equal(await evaluate("window.clicked === 1"), true, "a click on the still reaches the closed content");
 }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
 
+// Row 1449 (datadoghq.com): cropped Page.captureScreenshot stills must offset viewport boxes by scrollX/scrollY so
+// both fixed closed-shadow overlays and scrolled-into-view opaque tiles capture their real pixels instead of blank/wrong areas.
+const scrolledClosedFixture = '<style>html,body{margin:0;width:2400px;height:3600px;background:rgb(16,32,48)}</style><div style="height:2400px"></div><div id="flow" style="position:absolute;left:280px;top:1380px;width:200px;height:100px"></div><div id="h" style="position:fixed;z-index:9"></div><script>document.querySelector("#h").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:fixed;left:100px;top:400px;width:300px;height:120px;background:rgb(255,0,0)"><b style="display:block;width:40px;height:20px;background:rgb(0,0,255)"></b></div>\';document.querySelector("#flow").attachShadow({mode:"closed"}).innerHTML=\'<div style="width:200px;height:100px;background:rgb(17,170,68)"></div>\';</script>';
+test("Row 1449: scrolled fixed and below-the-fold closed-shadow stills capture real viewport pixels at DPR2", () => mirrored(scrolledClosedFixture, async ({ subscribe, evaluate }) => {
+  await evaluate("window.scrollTo(220.5, 1200.5); true");
+  await settle(150);
+  const { next } = await subscribe({ device_scale_factor: 2 });
+  const ids = new Map();
+  const stills = new Map();
+  const collectIds = rows => {
+    let cid = 0;
+    for (const row of rows ?? []) {
+      cid += row[0];
+      if (row[4]?.reason === "closed_shadow" && (row[3]?.id === "h" || row[3]?.id === "flow")) ids.set(row[3].id, `n${cid}`);
+    }
+  };
+  for (let i = 0; i < 8 && stills.size < 2; i++) {
+    const packet = await next(1100);
+    collectIds(packet.nodes);
+    for (const op of packet.ops ?? []) if (op.op === "children") collectIds(op.nodes);
+    for (const t of packet.tiles ?? []) stills.set(t.node_id, t);
+  }
+  const fixedStill = stills.get(ids.get("h"));
+  const flowStill = stills.get(ids.get("flow"));
+  assert(fixedStill, "fixed closed-shadow still reaches the viewer while scrolled");
+  assert(flowStill, "below-the-fold closed-shadow still reaches the viewer after scrolling into view");
+  const sample = (still, fx, fy) => {
+    const p = decodePng(still.data_base64, 2);
+    const x = Math.min(p.width - 1, Math.max(0, Math.round(fx * (p.width - 1))));
+    const y = Math.min(p.height - 1, Math.max(0, Math.round(fy * (p.height - 1))));
+    return [...p.pixels.subarray((y * p.width + x) * 4, (y * p.width + x) * 4 + 3)];
+  };
+  assert.deepEqual(sample(fixedStill, 0.5, 0.5), [255, 0, 0], "scrolled fixed closed-shadow still has red pixels, not document y=400 background");
+  assert.deepEqual(sample(fixedStill, 0.05, 0.05), [0, 0, 255], "scrolled fixed closed-shadow inner badge has blue pixels");
+  assert.deepEqual(sample(flowStill, 0.5, 0.5), [17, 170, 68], "scrolled below-the-fold closed-shadow still has green pixels");
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+// Row 1449 (figma.com): visible cross-origin child frames must deliver their images ahead of off-screen main-doc
+// NEAR_PX images and off-screen carousel child frames.
+test("Row 1449: in-viewport cross-origin child iframe images materialize ahead of off-screen images and off-screen iframes", () => {
+  const bigSvg = (fill, pad) => `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect width="200" height="200" fill="${fill}"/><!--${pad.repeat(110000)}--></svg>`;
+  const smallSvg = fill => `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><rect width="120" height="120" fill="${fill}"/></svg>`;
+  const docHtml = `<style>body{margin:0;width:3000px;height:2000px}</style>
+    <img src="/off1.svg" style="position:absolute;left:0;top:1050px;width:200px;height:200px">
+    <img src="/off2.svg" style="position:absolute;left:220px;top:1050px;width:200px;height:200px">
+    <iframe src="http://localhost:PORT/off-frame" style="position:absolute;left:2200px;top:10px;width:300px;height:300px;border:0"></iframe>
+    <iframe src="http://localhost:PORT/vis-frame" style="position:absolute;left:20px;top:20px;width:300px;height:300px;border:0"></iframe>`;
+  return mirrored(docHtml, async ({ next, host, subscription_id }) => {
+    await settle(600);
+    const stream = host.mirror.streams.get(subscription_id);
+    let visSlot = null, visResKey = null, firstImgPkt = null;
+    for (let i = 0; i < 6 && !firstImgPkt; i++) {
+      const p = await next(1000);
+      if (!visSlot) {
+        for (const [slot, entry] of stream.frameSlots) {
+          if (entry.child?.frame?.url?.includes('/vis-frame')) visSlot = slot;
+        }
+      }
+      for (const [k, e] of stream.resources) {
+        if (e.slot === visSlot && e.kind === 'image') visResKey = k;
+      }
+      if ((p.resources ?? []).some(r => r.mime_type?.startsWith('image/'))) firstImgPkt = p;
+    }
+    assert(visSlot && visResKey, "visible cross-origin iframe image resource registered");
+    assert(firstImgPkt, "received first image packet");
+    const delivered = (firstImgPkt.resources ?? []).find(r => r.key === visResKey);
+    assert(delivered, `visible child iframe image (${visResKey}) must arrive in the very first image packet, got ${JSON.stringify((firstImgPkt.resources ?? []).map(r => r.key))}`);
+  }, {
+    "/off1.svg": { type: "image/svg+xml", body: bigSvg("#111111", "a") },
+    "/off2.svg": { type: "image/svg+xml", body: bigSvg("#222222", "b") },
+    "/off-frame": { type: "text/html", body: '<!doctype html><body style="margin:0"><img src="/off-frame.svg" width="200" height="200"></body>' },
+    "/off-frame.svg": { type: "image/svg+xml", body: bigSvg("#333333", "c") },
+    "/vis-frame": { type: "text/html", body: '<!doctype html><body style="margin:0"><img src="/vis-frame.svg" width="120" height="120"></body>' },
+    "/vis-frame.svg": { type: "image/svg+xml", body: smallSvg("#11aa44") },
+  }, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" });
+});
+
 test("MP-08/MP-10/MP-11: user keys follow a page-created editor before its mirror packet arrives", () => mirrored(
   '<input id="a"><p id="x">page</p>', async ({ next, evaluate, input }) => {
     const snapshot = await next();
@@ -1210,6 +1315,22 @@ test("F5-R1b: a script-made face whose descriptors change later reaches the view
     assert.deepEqual(setter, ["function set family() { [native code] }", "set family", 1, false, "function set family() { [native code] }", true, true, "get family"], "F5-R1b: the descriptor setters look native");
   }, { "/f/m.woff2": { type: "font/woff2", body: "wOF2" + "\u0001".repeat(60) } }));
 
+test("Row 1449: script-made FontFace preserves variationSettings, variant, and live width/variationSettings setter updates", () => mirrored(
+  `<p style="font-family:VarFace">v</p><script>
+    window.vf = new FontFace("VarFace", "url(/f/v.woff2) format('woff2')", { variationSettings: '"wght" 600', variant: "small-caps" });
+    document.fonts.add(window.vf);
+  </script>`, async ({ next, evaluate }) => {
+    await new Promise(resolve => setTimeout(resolve, 800));
+    const initial = scriptFontsCss(await next());
+    assert.match(initial, /@font-face ?\{[^}]*VarFace[^}]*font-variation-settings: ?\\?"wght\\?" 600/, `initial variationSettings (${initial.slice(0, 800)})`);
+    assert.match(initial, /@font-face ?\{[^}]*VarFace[^}]*font-variant: ?small-caps/, `initial variant (${initial.slice(0, 800)})`);
+    await evaluate(`setTimeout(() => { window.vf.variationSettings = '"wght" 800'; window.vf.width = '75%'; }, 0)`);
+    let later = "";
+    for (let i = 0; i < 10 && !/800/.test(later); i++) later = scriptFontsCss(await next(1000).catch(() => ({})));
+    assert.match(later, /@font-face ?\{[^}]*VarFace[^}]*font-variation-settings: ?\\?"wght\\?" 800/, `updated variationSettings (${later.slice(0, 800)})`);
+    assert.match(later, /@font-face ?\{[^}]*VarFace[^}]*font-stretch: ?75%/, `updated width->stretch (${later.slice(0, 800)})`);
+  }, { "/f/v.woff2": { type: "font/woff2", body: "wOF2" + "\u0001".repeat(60) } }));
+
 test("MP-10: review #941-4 a CDP-read cross-origin sheet keeps its already-loaded imports (own base, media condition, images and fonts)", () => mirrored(
   '<link rel="stylesheet" href="http://localhost:PORT/cdn/main.css"><div class="x" style="width:20px;height:20px">a</div>', async ({ next }) => {
     await new Promise(resolve => setTimeout(resolve, 800));
@@ -1226,6 +1347,18 @@ test("MP-10: review #941-4 a CDP-read cross-origin sheet keeps its already-loade
     "/themes/theme.css": { type: "text/css", body: '@font-face{font-family:T;src:url(t.woff2) format("woff2")}.x{background-image:url(icon.svg);font-family:T;color:rgb(3,1,4)}' },
     "/themes/t.woff2": { type: "font/woff2", headers: { "Access-Control-Allow-Origin": "*" }, body: "wOF2" + "\u0001".repeat(60) },
     "/themes/icon.svg": { type: "image/svg+xml", body: svg("#030104") },
+  }));
+
+test("Row 1449: CDP-read cross-origin sheet inlines minified @charset/@import strings and packed layer/supports/media conditions", () => mirrored(
+  '<link rel="stylesheet" href="http://localhost:PORT/cdn/min.css"><div class="m">ok</div>', async ({ next }) => {
+    await new Promise(resolve => setTimeout(resolve, 600));
+    const snapshot = await next();
+    const css = JSON.stringify([...snapshot.ops, ...snapshot.nodes]);
+    assert.match(css, /rgb\(7, 8, 9\)/, `importing minified sheet own rules (${css.slice(0, 1200)})`);
+    assert.match(css, /rgb\(11, 22, 33\)/, `minified @import"..." under packed layer/supports/media must be inlined (${css.slice(0, 1200)})`);
+  }, {
+    "/cdn/min.css": { type: "text/css", body: '@charset"utf-8";@layer base;@import"../themes/packed.css"layer(base)supports(display:grid)(min-width:1px);.y{color:rgb(7,8,9)}' },
+    "/themes/packed.css": { type: "text/css", body: '.m{color:rgb(11,22,33)}' },
   }));
 
 test("MP-10: review #941-5 property-only changes of controls beyond the first reconciliation batch reach the viewer; unchanged ones stay silent", () => mirrored(
@@ -1987,6 +2120,32 @@ test("MP-10: a click that focuses a button and renders its overlay a frame later
     assert(first.ops.some(op => op.op === "children") && JSON.stringify(first.ops).includes("Switch branches/tags"), `MP-10: with the overlay in the same packet: ${JSON.stringify(first.ops).slice(0, 300)}`);
   }));
 
+test("Row 1319: Decision G holds a focus-only click through an already-armed long poll and ships plain or synchronous clicks promptly", () => mirrored(
+  '<button id="b">main</button><button id="sync">sync</button><button id="plain">plain</button><div id="host"></div><script>b.addEventListener("click",()=>setTimeout(()=>{b.setAttribute("aria-expanded","true");host.innerHTML="<div class=overlay><h2>Armed ref picker</h2></div>"},17));sync.addEventListener("click",()=>{host.textContent="sync-done"})</script>', async ({ next, input }) => {
+    const snapshot = await next();
+    const byId = id => elements(snapshot).find(([, tag, attrs]) => tag === "button" && attrs.id === id)[0];
+    const button = byId("b"), syncBtn = byId("sync"), plainBtn = byId("plain");
+    // 1. Pre-armed long poll before the click still receives focus + 1-frame overlay in one packet.
+    const pending = next(1500);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await input(snapshot.sequence, { kind: "click", node_id: button, x: 5, y: 5 });
+    const first = await pending;
+    assert.equal(first.focused, button, "Row 1319: focus travels with pre-armed long poll");
+    assert(first.ops.some(op => op.op === "children") && JSON.stringify(first.ops).includes("Armed ref picker"), `Row 1319: overlay stays in same packet as focus: ${JSON.stringify(first.ops).slice(0, 300)}`);
+    // 2. Synchronous DOM-mutating click ships immediately without stalling.
+    const syncStart = Date.now();
+    await input(first.sequence, { kind: "click", node_id: syncBtn, x: 5, y: 5 });
+    const second = await next(1500);
+    assert(JSON.stringify(second.ops).includes("sync-done"), "Row 1319: synchronous click mutation arrives");
+    assert(Date.now() - syncStart < 500, "Row 1319: synchronous click does not stall");
+    // 3. Plain focus-only click (no DOM mutation) still delivers focus promptly after the bounded hold.
+    const plainStart = Date.now();
+    await input(second.sequence, { kind: "click", node_id: plainBtn, x: 5, y: 5 });
+    const third = await next(1500);
+    assert.equal(third.focused, plainBtn, "Row 1319: focus-only click still delivers focus");
+    assert(Date.now() - plainStart < 500, "Row 1319: focus-only click hold is bounded");
+  }));
+
 // MP-08/MP-10: focus emulation ahead of an input restores focus to the element the viewer already has. That focusin
 // must not end the armed long poll (the re-armed poll would wait behind the input's own page task); a move does.
 test("MP-08/MP-10: a focus event that leaves the reported focus unchanged keeps the long poll armed; a focus move ends it", () => mirrored(
@@ -2015,6 +2174,16 @@ test("MP-08/MP-10: a focus event that leaves the reported focus unchanged keeps 
       assert(Date.now() - started < 1000, "MP-10: at once, not at the poll bound");
     } finally { connection.send = send; }
   }));
+
+test("Row 1320: deferred font stacks scan still wakes an armed long poll when a page actually has an absent font", () => mirrored(
+  '<p style="font-family: \'Row1320MissingFont\', sans-serif">hello</p>', async ({ next }) => {
+    const snap = await next();
+    assert.equal(snap.reset, true);
+    const packet = await next(1500);
+    const fontOp = packet.ops.find(op => op.op === "fonts" && Array.isArray(op.absent) && op.absent.length > 0);
+    assert.ok(fontOp, `Row 1320: expected deferred absent font op, got ${JSON.stringify(packet.ops).slice(0, 300)}`);
+    assert.ok(fontOp.absent.some(f => /Row1320MissingFont/i.test(JSON.stringify(f))), `Row 1320: missing font named in absent list: ${JSON.stringify(fontOp.absent)}`);
+  }, {}, { font_requirements: true, font_absent: true }));
 
 // Round 10 drop drill (DPR1, 3.3 s after reconnect): the web transport replays the credit that was in flight when the
 // socket dropped; the kernel answers the replay with the original run, which was still long-polling.
@@ -3030,6 +3199,69 @@ test("GATE-bytes: a first paint keeps a large cross-origin sheet's rules on href
     assert(first.includes("rgb(23, 24, 25)"), "the :target rule stays");
   }, { "/h.css": { type: "text/css", body: 'a[href$=".pdf"]{color:rgb(20, 21, 22)}p:target{color:rgb(23, 24, 25)}' + bulkCss("h") } }));
 
+// Row 1449: Tailwind v3/v4 and utility sheets escape brackets, parens, `#`, `:hover`/`:before` variants,
+// and leading-digit hex escapes (`\32 ` for `2xl:*`). First-paint pruning must keep every matching rule.
+test("Row 1449: first-paint CSS pruning keeps escaped Tailwind brackets, parens, hex colors, dynamic-named variants, 2xl hex escapes, and non-ASCII classes", () => mirrored(
+  '<link rel="stylesheet" href="/tw.css"><p class="used">text</p><div class="grid-cols-[24px_1fr_24px] -left-(--gutter-width) bg-[#1a73e8] hover:bg-sky-500 before:absolute 2xl:flex café">tw</div>', async ({ next }) => {
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const first = JSON.stringify(await next(0, true));
+    assert(first.includes("rgb(1, 2, 3)") && !first.includes("tw-unused-1999"), "the sheet is pruned for the first paint");
+    assert(first.includes("rgb(31, 32, 33)"), "escaped [...] class rule must stay on first paint");
+    assert(first.includes("rgb(34, 35, 36)"), "escaped (...) variable class rule must stay on first paint");
+    assert(first.includes("rgb(37, 38, 39)"), "escaped # hex color class rule must stay on first paint");
+    assert(first.includes("rgb(40, 41, 42)"), "escaped :hover variant class rule must stay on first paint");
+    assert(first.includes("rgb(43, 44, 45)"), "escaped :before variant class rule must stay on first paint");
+    assert(first.includes("rgb(46, 47, 48)"), "CSS hex-escaped leading-digit class rule (2xl:flex) must stay on first paint");
+    assert(first.includes("rgb(49, 50, 51)"), "non-ASCII class rule must stay on first paint");
+    assert(!first.includes("rgb(52, 53, 54)"), "unused escaped arbitrary class must still be pruned on first paint");
+  }, {
+    "/tw.css": {
+      type: "text/css",
+      body: [
+        '.grid-cols-\\[24px_1fr_24px\\]{color:rgb(31, 32, 33)}',
+        '.-left-\\(--gutter-width\\){color:rgb(34, 35, 36)}',
+        '.bg-\\[\\#1a73e8\\]{color:rgb(37, 38, 39)}',
+        '.hover\\:bg-sky-500:hover{color:rgb(40, 41, 42)}',
+        '.before\\:absolute::before{color:rgb(43, 44, 45)}',
+        '.\\32 xl\\:flex{color:rgb(46, 47, 48)}',
+        '.café{color:rgb(49, 50, 51)}',
+        '.w-\\[999px\\]{color:rgb(52, 53, 54)}',
+        bulkCss("tw"),
+      ].join(""),
+    },
+  }));
+
+// Row 1449: the viewer rebuilds the page, which starts every CSS animation over. The snapshot says how far each has run, so a
+// finished entrance is not hidden and played again.
+test("Row 1449: a snapshot carries how far each CSS animation has run, also in shadow roots and on pseudo-elements", () => mirrored(
+  `<style>@keyframes rise{from{opacity:0}to{opacity:1}}#hero{animation:rise .1s .1s both}#hero::before{content:"x";animation:rise .1s both}#plain{animation:rise .1s}</style><p id="hero">hero</p><p id="plain">plain</p><div id="host"></div><script>host.attachShadow({mode:"open"}).innerHTML="<style>@keyframes rise{from{opacity:0}to{opacity:1}}p{animation:rise .1s both}</style><p id=inner>inner</p>"</script>`, async ({ next, evaluate }) => {
+    await next(0, true); // captured when the viewer subscribed, before the animations ran
+    await evaluate("Promise.all([...document.getAnimations(), ...host.shadowRoot.getAnimations()].map(animation => animation.finished)).then(() => true)");
+    const rows = (await next(0, true)).nodes, clock = match => { const value = rows.find(match)?.[3]?.["chariox-animations"]; return value === undefined ? null : JSON.parse(value); };
+    assert.deepEqual(clock(row => row[3]?.id === "hero").sort((a, b) => a.length - b.length), [["rise", 200], ["rise", 100, "::before"]]);
+    assert.deepEqual(clock(row => row[3]?.id === "inner"), [["rise", 100]]);
+    assert.equal(clock(row => row[3]?.id === "plain"), null, "an animation that ended without a fill is listed nowhere");
+    assert.deepEqual(clock(row => row[2] === "html"), [], "the root says the list is whole");
+  }));
+
+test("Row 1449: later parts of a large page's first build say so and carry clocks read when they are sent", () => mirrored(
+  `<style>@keyframes rise{from{opacity:0}to{opacity:1}}#late.go{animation:rise 60s}</style>${"<p>text</p>".repeat(10600)}<p id="late">late</p>`, async ({ next, evaluate }) => {
+    const first = await next(0, true);
+    assert(!JSON.stringify(first).includes('"id":"late"'), "the element is not in the first part");
+    await evaluate("document.getElementById('late').classList.add('go')");
+    let late; // the part that carries the element
+    for (let i = 0; i < 80 && !late; i++) for (const op of (await next()).ops ?? []) {
+      if (op.op !== "children") continue;
+      assert.equal(op.continued, true, "nothing was added to the page: every part belongs to the first build");
+      late ??= op.nodes.find(row => row[3]?.id === "late");
+    }
+    assert.equal(JSON.parse(late[3]["chariox-animations"])[0][0], "rise", "an animation that began after the first part is listed");
+    await evaluate("document.body.append(document.createElement('hr'))");
+    let added;
+    for (let i = 0; i < 20 && !added; i++) added = (await next()).ops?.find(op => op.op === "children" && !op.continued);
+    assert(added, "what the page adds later is not part of the first build");
+  }));
+
 // browserperf r6 (CPU): pruning a large sheet checks a selector against the few elements its rightmost compound names,
 // not with a whole-document query per selector (most of the in-page sheet cost of every navigation's first paint).
 const narrowCss = "p.used{color:rgb(1, 2, 3)}" + Array.from({ length: 1500 }, (_, i) => `.absent-${i % 7} .c${i % 300}{padding:${i}px}`).join("");
@@ -3397,6 +3629,43 @@ test("MP-08/MP-10 protocol 629: a kept box the viewer cannot place is caught bef
   });
 });
 
+test("MP-08/MP-10 Row 1449 protocol 629: flex-direction column feeds defer off-screen items on packet 1 while keeping non-column/non-stretch flex safe", async () => {
+  const colFeed = `<ul style="display:flex;flex-direction:column;row-gap:12px;margin:0;padding:0;list-style:none">${Array.from({ length: 80 }, (_, i) => `<li style="display:flex;box-sizing:border-box;padding:12px;border:1px solid #ddd"><div style="flex:1"><h3 style="margin:24px 0 8px">Item ${i}</h3><p style="margin:0 0 16px">Detail line ${i}</p></div></li>`).join("")}</ul>`;
+  await mirrored(keyed({ n: 0 }, colFeed), async ({ subscribe, evaluate }) => {
+    const viewer = await subscribe({ viewport_first: true });
+    const first = await viewer.next();
+    assert.equal(first.snapshot_viewport_complete, true, "flex-column feed must complete viewport on packet 1");
+    assert.equal(first.snapshot_complete, false, "off-screen flex-column items must be deferred to continuation");
+    const deferred = viewportRows(first.nodes).filter(row => row.extra.deferred).map(row => [row.attrs["data-k"], row.extra.deferred]);
+    assert.ok(deferred.length >= 40, `expected >= 40 deferred flex-column items, got ${deferred.length}`);
+    let pkt = first, guard = 0, elements = viewportRows(first.nodes).filter(row => row.element).length;
+    while (!pkt.snapshot_complete && guard++ < 100) {
+      pkt = await viewer.next(300);
+      for (const op of pkt.ops) if (op.op === "children") elements += viewportRows(op.nodes).filter(row => row.element).length;
+    }
+    assert.equal(pkt.snapshot_complete, true);
+    assert.equal(elements, await evaluate("document.getElementsByTagName('*').length"));
+    const { placed, same } = await evaluate(placeholderExpression(deferred));
+    assert.deepEqual({ placed, same }, { placed: true, same: true }, "deferred flex-column boxes must lay out identically without shifting the viewport");
+  });
+  // Non-deferrable flex layouts (row, column-reverse, wrap, align-items:flex-start, flex-basis!=auto, order!=0) must stay safe.
+  const unsafeCases = {
+    flexRow: `<div style="display:flex;flex-direction:row;flex-wrap:wrap">${Array.from({ length: 60 }, (_, i) => `<div style="width:200px"><p>row ${i}</p></div>`).join("")}</div>`,
+    flexStart: `<div style="display:flex;flex-direction:column;align-items:flex-start">${Array.from({ length: 60 }, (_, i) => `<div><p>start ${i} ${i === 59 ? "very wide line" : ""}</p></div>`).join("")}</div>`,
+    flexBasis: `<div style="display:flex;flex-direction:column">${Array.from({ length: 60 }, (_, i) => `<div class="fb-item" style="flex:0 0 80px"><p>basis ${i}</p></div>`).join("")}</div>`,
+    flexReverse: `<div style="display:flex;flex-direction:column-reverse">${Array.from({ length: 60 }, (_, i) => `<div><p>rev ${i}</p></div>`).join("")}</div>`,
+  };
+  for (const [name, body] of Object.entries(unsafeCases)) await mirrored(keyed({ n: 0 }, body), async ({ subscribe, evaluate }) => {
+    const viewer = await subscribe({ viewport_first: true }), first = await viewer.next();
+    const deferredRows = viewportRows(first.nodes).filter(row => row.extra.deferred);
+    const deferred = deferredRows.map(row => [row.attrs["data-k"], row.extra.deferred]);
+    if (name === "flexBasis") assert.equal(deferredRows.filter(row => row.attrs.class === "fb-item").length, 0, "flex-basis!=auto item itself must not be deferred");
+    else assert.equal(deferred.length, 0, `${name}: unsafe flex container must not defer items`);
+    const { placed, same } = await evaluate(placeholderExpression(deferred));
+    assert(!placed || same, `${name}: unsafe flex case must never pass placement with shifted layout`);
+  });
+});
+
 test("MP-08/MP-10 protocol 629: an on-screen image travels while the off-screen rest still streams", () => mirrored(`<img src="/top.svg" width="40" height="40">${Array.from({ length: 3000 }, (_, i) => `<p>Paragraph ${i} <b>bold</b></p>`).join("")}`, async ({ subscribe }) => {
   const viewer = await subscribe({ viewport_first: true }), wanted = r => Buffer.from(r.data_base64, "base64").toString().includes("#0a0b0c");
   let packet = await viewer.next(), early = false, guard = 0;
@@ -3475,6 +3744,24 @@ test("MP-08/MP-10 protocol 629: a link visited after the snapshot re-marks witho
   }
   assert.deepEqual(marked, { op: "attr", id: part[0], name: "href", value: "" });
 }, visitedRoutes));
+
+test("MP-08/MP-10 Row 1449: a 204 link click does not poison visited attribution for a subsequent typed navigation", () => mirrored(
+  `<p><a id="no-content" href="/204">204</a></p>`,
+  async ({ host, tab_id, generation, evaluate }) => {
+    const port = new URL(await evaluate("location.href")).port;
+    const originA = `http://127.0.0.1:${port}`, originB = `http://localhost:${port}`;
+    await evaluate("document.getElementById('no-content').click(), true");
+    await settle(300);
+    await host.request({ op: "navigate", tab_id, generation, url: `${originB}/typed` });
+    for (let i = 0; i < 40 && !host.visitedLinks.from(originB).length && host.visitedLinks.from(originA).length <= 1; i++) await settle(50);
+    assert.deepEqual(host.visitedLinks.from(originA), [`${originA}/`], "204 link must not be marked visited and must not hijack originB");
+    assert.deepEqual(host.visitedLinks.from(originB), [`${originB}/typed`], "typed navigation to localhost must count on localhost");
+  },
+  {
+    "/204": { status: 204, type: "text/plain", body: "" },
+    "/typed": { type: "text/html", body: "<!doctype html><p>Typed</p>" },
+  },
+));
 
 
 // Row 1310: the same on a page scrolled before the resize: the frame a headed resize waits for is the one at the real scroll offset.
@@ -4359,3 +4646,2903 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10/MP-11: DOM hydration delta carries pending pruned stylesheets in the same packet instead of leaving new classes unstyled behind large deferred sheets', () => {
+  const pad = (prefix, count) => Array.from({ length: count }, (_, i) => `.${prefix}-${i}{margin:${i % 7}px;padding:1px;border-color:#123456}`).join('\n');
+  const bigCss1 = `/* big1 */\n${pad('b1', 4200)}\n`;
+  const bigCss2 = `/* big2 */\n${pad('b2', 4200)}\n`;
+  const tableCss = `/* table */\n${pad('tb', 800)}\n.commit-msg{display:block;height:20px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}\n`;
+  return mirrored(
+    `<link rel="stylesheet" href="http://localhost:PORT/big1.css">
+    <link rel="stylesheet" href="http://localhost:PORT/big2.css">
+    <link rel="stylesheet" href="http://localhost:PORT/table.css">
+    <table><tbody><tr id="row-1"><td>adapters/rust</td><td id="cell-1"></td></tr></tbody></table>`,
+    async ({ next, evaluate }) => {
+      const snap = await next();
+      assert.equal(snap.reset, true);
+      // Confirm table.css was pruned on first paint (the .commit-msg rule had no matching element yet).
+      const snapCssText = [...(snap.nodes ?? []), ...(snap.ops ?? [])].map(x => x.css || '').join('\n')
+        + Object.values(snap.sheets ?? {}).join('\n');
+      assert.equal(snapCssText.includes('.commit-msg'), false, 'pruned first-paint snapshot omits unused .commit-msg rule');
+
+      // Hydrate the commit message cell (exact GitHub TR#folder-row-1 hydration pattern).
+      await evaluate(`(() => {
+        const span = document.createElement('span');
+        span.className = 'commit-msg';
+        span.textContent = 'Landing: UI feedback, Browser, accounts, security and layout fidelity fixes across views';
+        document.getElementById('cell-1').appendChild(span);
+        return true;
+      })()`);
+
+      // Wait for the packet carrying the hydrated .commit-msg node.
+      let hydratedPkt = null;
+      const seenCss = new Set();
+      const collectCss = pkt => {
+        for (const op of pkt.ops ?? []) if (op.op === 'css') seenCss.add(op.css ?? pkt.sheets?.[op.css_ref] ?? '');
+        for (const v of Object.values(pkt.sheets ?? {})) seenCss.add(v);
+      };
+      collectCss(snap);
+      for (let i = 0; i < 6 && !hydratedPkt; i++) {
+        const pkt = await next(400);
+        collectCss(pkt);
+        const hasCommitMsg = (pkt.ops ?? []).some(op => op.op === 'children' && JSON.stringify(op.nodes).includes('commit-msg'));
+        if (hasCommitMsg) hydratedPkt = pkt;
+      }
+      assert.ok(hydratedPkt, 'hydration delta must arrive');
+      const allDeliveredCss = [...seenCss].join('\n');
+      assert.equal(allDeliveredCss.includes('.commit-msg'), true, 'hydrated .commit-msg node must not arrive ahead of its pruned stylesheet');
+    },
+    {
+      '/big1.css': { type: 'text/css', body: bigCss1 },
+      '/big2.css': { type: 'text/css', body: bigCss2 },
+      '/table.css': { type: 'text/css', body: tableCss },
+    },
+  );
+});
+
+test('MP-08/MP-10 protocol 629: scrolling ahead during viewport-first continuation prioritizes visible deferred sections and on-screen nearImages', () => mirrored(
+  `<style>*{margin:0;box-sizing:border-box}section{height:500px;overflow:hidden}.grid{height:480px}.card{height:460px}</style>${Array.from({ length: 40 }, (_, i) => `<section id="s${i}"><div class="grid"><article class="card"><h3>Section ${i} Heading</h3>${'<p>Filler paragraph text for deferred chunking.</p>'.repeat(16)}</article></div></section>`).join('')}`,
+  async ({ subscribe, evaluate }) => {
+    const viewer = await subscribe({ viewport_first: true });
+    const first = await viewer.next();
+    assert.equal(first.reset, true);
+    assert.equal(first.snapshot_viewport_complete, true);
+    assert.equal(first.snapshot_complete, false);
+    const hasText = (pkt, needle) => (pkt.ops ?? []).some(op => op.op === 'children' && (op.nodes ?? []).some(row => typeof row[3] === 'string' && row[3].includes(needle)));
+
+    // Scroll straight to Section 35 (y = 17500) while continuation is still in flight.
+    await evaluate('window.scrollTo(0, 17500); true');
+    // Skip any pre-scroll continuation packet or scroll-only echo packet (scroll echoes go alone for one credit before continuation resumes);
+    // the very first continuation packet with `children` ops at/after scroll y >= 17000 must deliver Section 35 immediately.
+    const hasChildren = pkt => (pkt.ops ?? []).some(op => op.op === 'children');
+    let pkt1 = await viewer.next(1000), sawScroll = (pkt1.scroll?.[1] ?? 0) >= 17000, guard0 = 0;
+    while ((!sawScroll || !hasChildren(pkt1)) && !pkt1.snapshot_complete && guard0++ < 10) {
+      pkt1 = await viewer.next(1000);
+      if ((pkt1.scroll?.[1] ?? 0) >= 17000) sawScroll = true;
+    }
+    assert.equal(sawScroll, true, 'scroll packet must arrive before snapshot completes');
+    assert.equal(hasText(pkt1, 'Section 35 Heading'), true, 'scrolled-to nested Section 35 content must arrive in the very first post-scroll continuation packet instead of waiting on off-screen sections or breadth-first re-deferral');
+
+    let p = pkt1, guard = 0;
+    while (!p.snapshot_complete && guard++ < 50) p = await viewer.next(500);
+    assert.equal(p.snapshot_complete, true, 'all remaining deferred sections still complete cleanly');
+  },
+  {},
+));
+
+test('MP-08/MP-10/MP-11: decoded same-origin Shadow DOM <img> falls back to element pixel readback when response body is evicted and uncacheable, without leaking tainted cross-origin pixels', async () => {
+  const rgba = (w, h, r, g, b) => {
+    const buf = Buffer.alloc(w * h * 4);
+    for (let i = 0; i < buf.length; i += 4) { buf[i] = r; buf[i + 1] = g; buf[i + 2] = b; buf[i + 3] = 255; }
+    return Buffer.from(encodePng(w, h, buf), 'base64');
+  };
+  const adPng = rgba(32, 32, 0x22, 0x88, 0xee);
+  const crossPng = rgba(32, 32, 0xee, 0x22, 0x44);
+  const retinaPng = rgba(200, 100, 0x33, 0xaa, 0x55);
+  let adHits = 0, crossHits = 0, retinaHits = 0;
+  const routes = {
+    '/pimg/ad.png': {
+      type: 'image/png',
+      headers: { 'Cache-Control': 'no-store' },
+      referer: '/',
+      denied: { type: 'text/html', body: '<p>forbidden</p>' },
+      get binary() { adHits++; return adHits === 1 ? adPng : Buffer.from('gone'); },
+    },
+    '/cross-ad.png': {
+      type: 'image/png',
+      headers: { 'Cache-Control': 'no-store' },
+      referer: '/',
+      denied: { type: 'text/html', body: '<p>forbidden</p>' },
+      get binary() { crossHits++; return crossHits === 1 ? crossPng : Buffer.from('gone'); },
+    },
+    '/pimg/retina.png': {
+      type: 'image/png',
+      headers: { 'Cache-Control': 'no-store' },
+      referer: '/',
+      denied: { type: 'text/html', body: '<p>forbidden</p>' },
+      get binary() { retinaHits++; return retinaHits === 1 ? retinaPng : Buffer.from('gone'); },
+    },
+  };
+  await mirrored(
+    `<div id="host"></div>
+    <img id="retina-2x" srcset="/pimg/retina.png 2x">
+    <script>
+      const root = document.getElementById('host').attachShadow({ mode: 'open' });
+      const ad = document.createElement('img');
+      ad.id = 'shadow-ad'; ad.width = 176; ad.height = 176; ad.src = '/pimg/ad.png';
+      const cross = document.createElement('img');
+      cross.id = 'cross-tainted'; cross.width = 64; cross.height = 64; cross.src = 'http://localhost:PORT/cross-ad.png';
+      root.append(ad, cross);
+    </script>`,
+    async ({ evaluate, host, subscribe }) => {
+      let bothLoaded = false;
+      for (let i = 0; i < 80; i++) {
+        bothLoaded = await evaluate(`(() => {
+          const r = document.getElementById('host').shadowRoot;
+          const imgs = [...r.querySelectorAll('img')];
+          const ret = document.getElementById('retina-2x');
+          return imgs.length === 2 && imgs.every(im => im.complete && im.naturalWidth === 32)
+            && ret && ret.complete && ret.naturalWidth === 100 && ret.naturalHeight === 50;
+        })()`);
+        if (bothLoaded) break;
+        await settle(25);
+      }
+      assert.equal(bothLoaded, true, 'fixture Shadow DOM images and 2x srcset image must decode in Chrome');
+      // Simulate 8 MB BrowserResponseBodies eviction AND Page.getResourceContent miss on a fresh viewer subscription.
+      host.browser.responseBodies.clear();
+      const origSend = host.browser.connection.send.bind(host.browser.connection);
+      host.browser.connection.send = async (method, params, sessionId, opts) => {
+        if (method === 'Page.getResourceContent') throw Object.assign(new Error('No resource with given URL found'), { code: -32000 });
+        return origSend(method, params, sessionId, opts);
+      };
+      const viewer = await subscribe();
+      const snap = await viewer.next();
+      const decodedNodes = rows(snap.nodes);
+      const shadowAdNode = decodedNodes.find(n => n.attrs?.id === 'shadow-ad');
+      const crossNode = decodedNodes.find(n => n.attrs?.id === 'cross-tainted');
+      const retinaNode = decodedNodes.find(n => n.attrs?.id === 'retina-2x');
+      assert.ok(shadowAdNode?.res, 'shadow DOM same-origin <img> must carry resource key');
+      assert.ok(crossNode?.res, 'shadow DOM cross-origin <img> must carry resource key');
+      assert.ok(retinaNode?.res, '2x srcset <img> must carry resource key');
+      assert.equal(retinaNode.attrs?.['chariox-density'], '2', '2x srcset <img> must preserve chariox-density=2');
+      const received = new Map();
+      for (const r of snap.resources ?? []) received.set(r.key, r);
+      for (let i = 0; i < 10 && (!received.has(shadowAdNode.res) || !received.has(retinaNode.res)); i++) {
+        const pkt = await viewer.next(300);
+        for (const r of pkt.resources ?? []) received.set(r.key, r);
+      }
+      const adRes = received.get(shadowAdNode.res);
+      assert.ok(adRes, 'evicted same-origin Shadow DOM <img> must materialize via decoded pixel readback');
+      assert.equal(adRes.mime_type, 'image/webp', 'pixel readback must travel as wire-safe image/webp');
+      assert.ok(Buffer.from(adRes.data_base64, 'base64').length > 32, 'materialized webp bytes must be non-empty');
+      assert.equal(received.has(crossNode.res), false, 'tainted cross-origin <img> must never leak pixels via canvas readback');
+      const retinaRes = received.get(retinaNode.res);
+      assert.ok(retinaRes, 'evicted 2x srcset <img> must materialize via decoded pixel readback');
+      assert.equal(retinaRes.mime_type, 'image/webp');
+      const dims = await evaluate(`(async b64 => {
+        const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+        const bm = await createImageBitmap(new Blob([bytes], { type: 'image/webp' }));
+        const out = [bm.width, bm.height]; bm.close(); return out;
+      })(${JSON.stringify(retinaRes.data_base64)})`);
+      assert.deepEqual(dims, [200, 100], 'evicted 2x srcset <img> must encode raw 200x100 bitmap pixels, not density-halved 100x50');
+    },
+    routes,
+  );
+});
+
+test('MP-08/MP-10 Row 1449: clamped root scroll_to preserves viewer target instead of snapping back on later packets, while real page scrolls still apply', () => mirrored(
+  `<style>html,body{margin:0;padding:0}#tall{height:1213px;background:linear-gradient(#eee,#ccc)}</style><div id="tall"></div>`,
+  async ({ next, input, evaluate }) => {
+    const first = await next();
+    assert.deepEqual(first.scroll, [0, 0]);
+    let lastScroll = first.scroll;
+    const take = async () => {
+      const p = await next(2000);
+      if (p.scroll) lastScroll = p.scroll;
+      return p;
+    };
+    const dims = await evaluate(`({ maxY: Math.max(0, document.documentElement.scrollHeight - window.innerHeight) })`);
+    assert.ok(dims.maxY > 100, `expected scrollable document, got maxY=${dims.maxY}`);
+
+    // Viewer at DPR2 or different OS font metrics has a slightly taller bottom (maxY + 34.5px) than the DPR1 kernel.
+    const viewerBottom = dims.maxY + 34.5;
+    await input(first.sequence, { kind: 'scroll_to', node_id: null, x: 0, y: viewerBottom });
+    const kernelAfterClamp = await evaluate(`window.scrollY`);
+    assert.ok(Math.abs(kernelAfterClamp - dims.maxY) <= 1.5, `kernel clamped to maxY=${dims.maxY}, got ${kernelAfterClamp}`);
+
+    // A later unrelated DOM delta must NOT echo the kernel's lower clamped scrollY and snap the viewer backwards.
+    await evaluate(`document.getElementById('tall').setAttribute('data-tick', '1'); true`);
+    const afterDelta = await take();
+    assert.equal(lastScroll[1], viewerBottom, `expected packet scroll[1] to preserve viewer bottom ${viewerBottom}, got ${lastScroll[1]}`);
+
+    // Subsequent unrelated deltas stay at viewerBottom without snapping back.
+    await evaluate(`document.getElementById('tall').setAttribute('data-tick', '2'); true`);
+    const afterSecond = await take();
+    assert.equal(lastScroll[1], viewerBottom, `second delta must keep viewer bottom ${viewerBottom}, got ${lastScroll[1]}`);
+
+    // A genuine page-initiated scroll (e.g. Back to top) still propagates immediately.
+    await evaluate(`window.scrollTo(0, 0); true`);
+    const afterPageScroll = await take();
+    assert.equal(lastScroll[1], 0, `page-initiated scroll back to 0 must propagate, got ${lastScroll[1]}`);
+
+    // Non-clamped scroll_to at a DPR2 half-pixel (e.g. 120.5) also preserves the viewer's half-pixel position.
+    await input(afterPageScroll.sequence, { kind: 'scroll_to', node_id: null, x: 0, y: 120.5 });
+    await evaluate(`document.getElementById('tall').setAttribute('data-tick', '3'); true`);
+    await take();
+    assert.equal(lastScroll[1], 120.5, `expected half-pixel scroll_to 120.5 to be preserved, got ${lastScroll[1]}`);
+  },
+  {},
+));
+
+test("Row 1449: opaque video Mirror2 still encodes as WebP at full DPR 2 resolution while transparent video stays lossless PNG", () => mirrored(
+  `<style>body{margin:0;background:#111}#v{display:block;width:640px;height:360px;object-fit:fill}#a{display:block;width:160px;height:90px;object-fit:fill}</style>` +
+  `<video id="v" autoplay muted playsinline></video>` +
+  `<video id="a" src="/alpha.webm" autoplay muted loop playsinline></video>` +
+  `<script>` +
+  `const c=document.createElement('canvas');c.width=1280;c.height=720;const g=c.getContext('2d');` +
+  `const d=g.createImageData(c.width,c.height);` +
+  `for(let y=0;y<c.height;y++)for(let x=0;x<c.width;x++){const i=(y*c.width+x)*4;d.data[i]=(x*13+y*7+(x^y)*3)&255;d.data[i+1]=(y*11+x*5)&255;d.data[i+2]=((x*3)^(y*17))&255;d.data[i+3]=255;}` +
+  `g.putImageData(d,0,0);` +
+  `const v=document.getElementById('v');v.srcObject=c.captureStream(10);v.play().catch(()=>{});` +
+  `</script>`,
+  async ({ host, next, evaluate, subscription_id }) => {
+    for (let i = 0; i < 20; i++) {
+      const ready = await evaluate(`document.getElementById('v').readyState >= 2 && document.getElementById('v').videoWidth === 1280 && document.getElementById('a').readyState >= 2`);
+      if (ready) break;
+      await settle(100);
+    }
+    const stills = new Map();
+    const first = await next(1200);
+    for (const tile of first.tiles ?? []) stills.set(tile.node_id, tile);
+    const stream = host.mirror.streams.get(subscription_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => ({ v: ${stream.world.ref}.idOfNode.call(document.getElementById('v')), a: ${stream.world.ref}.idOfNode.call(document.getElementById('a')) }))()`);
+    assert.ok(ids.v && ids.a, "both videos must be observed");
+    for (let i = 0; i < 8 && (!stills.has(ids.v) || !stills.has(ids.a)); i++) {
+      for (const tile of (await next(1200)).tiles) stills.set(tile.node_id, tile);
+    }
+    const opaqueTile = stills.get(ids.v);
+    const alphaTile = stills.get(ids.a);
+    assert.ok(opaqueTile, "opaque video must produce a Mirror2 still");
+    assert.ok(alphaTile, "transparent video must produce a Mirror2 still");
+    const opaqueBytes = Buffer.from(opaqueTile.data_base64, "base64");
+    assert.equal(opaqueBytes.subarray(0, 4).toString("ascii"), "RIFF", "opaque video still must encode as RIFF/WEBP");
+    assert.equal(opaqueBytes.subarray(8, 12).toString("ascii"), "WEBP", "opaque video still must encode as RIFF/WEBP");
+    assert.ok(opaqueTile.data_base64.length < 300_000, `opaque video WebP must stay well below 512 KB PNG budget (got ${opaqueTile.data_base64.length})`);
+    const alphaBytes = Buffer.from(alphaTile.data_base64, "base64");
+    assert.deepEqual([...alphaBytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10], "transparent video still must stay lossless PNG");
+    const decodedAlpha = decodePng(alphaTile.data_base64, 1);
+    assert(decodedAlpha.pixels.every((v, i) => i % 4 !== 3 || v === 0), "transparent video PNG keeps alpha=0");
+  },
+  { "/alpha.webm": alphaWebm },
+  { device_scale_factor: 2 },
+  { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" },
+));
+
+test('Row 1449: unknown HTML input type omits attrs.type instead of fabricating type=text while password keeps type=text', () => mirrored(
+  `<style>
+    input[type="text"] { border: 2px solid rgb(200, 0, 0); height: 60px; }
+    .search { border: 0; height: 70px; }
+  </style>
+  <input id="q" type="query" class="search" value="mit">
+  <input id="pw" type="password" value="secret">
+  <input id="t" type="text" value="plain">
+  <input id="bare" value="bare">`,
+  async ({ next, evaluate }) => {
+    const first = await next();
+    const byId = new Map(rows(first.nodes).filter(r => r.tag === 'input').map(r => [r.attrs?.id, r]));
+    assert.equal(byId.get('q')?.attrs?.type, undefined, 'unknown input type must omit attrs.type so input[type=text] does not falsely match');
+    assert.equal(byId.get('q')?.form?.value, 'mit');
+    assert.equal(byId.get('pw')?.attrs?.type, 'text', 'password input stays type=text so login form input[type=text] styling keeps working');
+    assert.equal(byId.get('pw')?.form?.value, '••••••');
+    assert.equal(byId.get('t')?.attrs?.type, 'text');
+    assert.equal(byId.get('bare')?.attrs?.type, undefined);
+
+    // Dynamic attribute mutation: text -> unknown type must clear type attribute rather than leaving type="text".
+    await evaluate(`document.getElementById('t').setAttribute('type', 'query'); document.getElementById('q').setAttribute('type', 'text'); true`);
+    const delta = await next();
+    const attrOps = (delta.ops ?? []).filter(op => op.op === 'attr' && op.name === 'type');
+    const tOp = attrOps.find(op => op.id === byId.get('t').id);
+    const qOp = attrOps.find(op => op.id === byId.get('q').id);
+    assert.equal(tOp?.value, null, 'mutating type="text" to unknown type="query" must emit null to remove type attribute');
+    assert.equal(qOp?.value, 'text', 'mutating unknown type="query" to type="text" must emit "text"');
+  },
+  {},
+));
+
+test('Row 1449: <link rel="preload" as="style"> and alternate stylesheet links mirror when rel mutates to stylesheet (same-origin, cross-origin, shadow DOM, and deactivation)', () => mirrored(
+  '<link id="pre" rel="preload" as="style" href="/async.css">' +
+  '<link id="xpre" rel="preload" as="style" href="http://localhost:PORT/xasync.css">' +
+  '<link id="alt" rel="alternate stylesheet" href="/theme.css">' +
+  '<style>#later { z-index: 2; }</style>' +
+  '<p id="target">hello</p><div id="host"></div>' +
+  '<script>const r = document.getElementById("host").attachShadow({ mode: "open" }); r.innerHTML = \'<link id="spre" rel="preload" as="style" href="/shadow.css"><span class="sh">in-shadow</span>\';</script>',
+  async ({ next, evaluate }) => {
+    const first = await next();
+    assert.equal(first.reset, true);
+    const initialWire = JSON.stringify([first.nodes, first.ops]);
+    assert.doesNotMatch(initialWire, /rgb\(11, 22, 33\)/, 'preloaded sheet must not apply before rel becomes stylesheet');
+    assert.doesNotMatch(initialWire, /rgb\(44, 55, 66\)/, 'cross-origin preloaded sheet must not apply before rel becomes stylesheet');
+    assert.doesNotMatch(initialWire, /rgb\(77, 88, 99\)/, 'alternate sheet must not apply before rel becomes stylesheet');
+    assert.doesNotMatch(initialWire, /rgb\(12, 34, 56\)/, 'shadow preloaded sheet must not apply before rel becomes stylesheet');
+
+    // Flip all four links to rel="stylesheet" (the standard Lighthouse preload onload pattern).
+    await evaluate(`(() => {
+      document.getElementById('pre').rel = 'stylesheet';
+      document.getElementById('xpre').rel = 'stylesheet';
+      document.getElementById('alt').rel = 'stylesheet';
+      document.getElementById('host').shadowRoot.getElementById('spre').rel = 'stylesheet';
+      return true;
+    })()`);
+
+    let seen = '';
+    for (let i = 0; i < 16; i++) {
+      const p = await next(400);
+      seen += JSON.stringify([p.ops, p.sheets]);
+      if (
+        seen.includes('rgb(11, 22, 33)') &&
+        seen.includes('rgb(44, 55, 66)') &&
+        seen.includes('rgb(77, 88, 99)') &&
+        seen.includes('rgb(12, 34, 56)')
+      ) break;
+    }
+    assert.match(seen, /rgb\(11, 22, 33\)/, 'same-origin preload link must mirror CSS when rel flips to stylesheet');
+    assert.match(seen, /rgb\(44, 55, 66\)/, 'cross-origin preload link must mirror CSS when rel flips to stylesheet');
+    assert.match(seen, /rgb\(77, 88, 99\)/, 'alternate stylesheet link must mirror CSS when rel flips to stylesheet');
+    assert.match(seen, /rgb\(12, 34, 56\)/, 'shadow DOM preload link must mirror CSS when rel flips to stylesheet');
+
+    // Removing `stylesheet` from `rel` (e.g. back to `preload`) detaches `link.sheet` in Chrome and clears its mirrored CSS.
+    await evaluate(`document.getElementById('alt').rel = 'preload'; true`);
+    let cleared = false;
+    for (let i = 0; i < 8 && !cleared; i++) {
+      const p = await next(400);
+      for (const op of p.ops) if (op.op === 'css' && op.css === '') cleared = true;
+    }
+    assert.equal(cleared, true, 'deactivating a stylesheet link back to preload must clear its mirrored CSS');
+  },
+  {
+    '/async.css': { type: 'text/css', body: '#target { color: rgb(11, 22, 33); }' },
+    '/xasync.css': { type: 'text/css', body: '#target { background-color: rgb(44, 55, 66); }' },
+    '/theme.css': { type: 'text/css', body: '#target { border-color: rgb(77, 88, 99); }' },
+    '/shadow.css': { type: 'text/css', body: '.sh { color: rgb(12, 34, 56); }' },
+  },
+));
+
+test('Row 1449: sizes="auto" resolves DPR 2 candidates and chariox-density per HTML spec (eager fallback, case-insensitive AUTO, media-conditioned auto, border-box & transformed content-box)', () => mirrored(
+  '<img id="eAuto" width="100" height="50" style="width:100px" sizes="auto, (max-width: 800px) 100vw, 400px" srcset="/e-100.svg 100w, /e-1280.svg 1280w, /e-2560.svg 2560w">' +
+  '<img id="eBefore" width="100" height="50" style="width:100px" sizes="(min-width: 1px) 300px, auto" srcset="/p-100.svg 100w, /p-300.svg 300w, /p-600.svg 600w">' +
+  '<img id="lUpper" loading="lazy" style="width:200px" sizes="AUTO, 600px" srcset="/u-200.svg 200w, /u-400.svg 400w, /u-1200.svg 1200w">' +
+  '<img id="lSecond" loading="lazy" style="width:200px" sizes="(max-width: 1px) 100px, auto" srcset="/s-200.svg 200w, /s-400.svg 400w, /s-2560.svg 2560w">' +
+  '<img id="lMedia" loading="lazy" style="width:200px" sizes="(min-width: 1px) auto, 500px" srcset="/m-200.svg 200w, /m-400.svg 400w, /m-500.svg 500w, /m-1000.svg 1000w">' +
+  '<img id="lBbox" loading="lazy" style="width:200px;padding:40px;border:20px solid black;box-sizing:border-box" sizes="auto" srcset="/b-80.svg 80w, /b-160.svg 160w, /b-400.svg 400w">' +
+  '<img id="lScale" loading="lazy" style="width:200px;transform:scale(0.5);padding:20px;border:10px solid black;box-sizing:content-box" sizes="auto" srcset="/t-200.svg 200w, /t-260.svg 260w, /t-400.svg 400w">',
+  async ({ next, evaluate }) => {
+    const innerWidth = await evaluate('window.innerWidth');
+    const ids = ['eAuto', 'eBefore', 'lUpper', 'lSecond', 'lMedia', 'lBbox', 'lScale'];
+    const expected = ids.map(id => [id, '0000ff', id === 'eAuto' ? String(2560 / innerWidth) : '2']);
+    assert.deepEqual(await settleImages(next, imageViews(await next(), ids), expected), expected);
+  },
+  {
+    '/e-100.svg': SVG('111111'), '/e-1280.svg': SVG('ff0000'), '/e-2560.svg': SVG('0000ff'),
+    '/p-100.svg': SVG('111111'), '/p-300.svg': SVG('ff0000'), '/p-600.svg': SVG('0000ff'),
+    '/u-200.svg': SVG('ff0000'), '/u-400.svg': SVG('0000ff'), '/u-1200.svg': SVG('222222'),
+    '/s-200.svg': SVG('ff0000'), '/s-400.svg': SVG('0000ff'), '/s-2560.svg': SVG('222222'),
+    '/m-200.svg': SVG('111111'), '/m-400.svg': SVG('222222'), '/m-500.svg': SVG('ff0000'), '/m-1000.svg': SVG('0000ff'),
+    '/b-80.svg': SVG('ff0000'), '/b-160.svg': SVG('0000ff'), '/b-400.svg': SVG('222222'),
+    '/t-200.svg': SVG('ff0000'), '/t-260.svg': SVG('222222'), '/t-400.svg': SVG('0000ff'),
+  },
+  { device_scale_factor: 2 },
+));
+
+test('Row 1449: SVG <image> inside <defs>/<pattern>/<symbol>/<mask> streams bytes when its <svg> is near or a 0x0 shared def bank (and defers when its <svg> is far off-screen)', () => mirrored(
+  '<svg width="0" height="0" style="position:absolute"><defs><symbol id="sharedSym" viewBox="0 0 40 40"><image id="symImg" href="/sym.svg" width="40" height="40"/></symbol></defs></svg>' +
+  '<svg id="visSvg" width="80" height="80"><defs><pattern id="pat" width="1" height="1" patternContentUnits="objectBoundingBox"><image id="patImg" href="/pat.svg" width="1" height="1"/></pattern></defs><circle cx="40" cy="40" r="35" fill="url(#pat)"/></svg>' +
+  '<svg width="40" height="40"><use href="#sharedSym" width="40" height="40"/></svg>' +
+  '<div style="height:5000px"></div>' +
+  '<img src="/sym.svg" width="40" height="40">' +
+  '<svg id="farSvg" width="80" height="80"><defs><mask id="farMask"><image id="farImg" href="/far.svg" width="80" height="80"/></mask></defs><rect width="80" height="80" fill="red" mask="url(#farMask)"/></svg>',
+  async ({ next, evaluate }) => {
+    const delivered = new Set();
+    const collect = pkt => {
+      for (const r of pkt.resources ?? []) {
+        const fill = /fill="#(\w+)"/.exec(Buffer.from(r.data_base64 ?? '', 'base64').toString())?.[1];
+        if (fill) delivered.add(fill);
+      }
+    };
+    collect(await next());
+    for (let i = 0; i < 8 && !(delivered.has('00aa00') && delivered.has('0000ff')); i++) collect(await next(300));
+    assert.ok(delivered.has('00aa00'), `visible <svg><defs><pattern><image> must stream bytes (got ${[...delivered]})`);
+    assert.ok(delivered.has('0000ff'), `0x0 shared <svg><defs><symbol><image> must stream bytes (got ${[...delivered]})`);
+    assert.ok(!delivered.has('ff0000'), `far off-screen <svg><defs><mask><image> must stay deferred before scrolling (got ${[...delivered]})`);
+
+    await evaluate('window.scrollTo(0, 5000); true');
+    for (let i = 0; i < 8 && !delivered.has('ff0000'); i++) collect(await next(300));
+    assert.ok(delivered.has('ff0000'), `scrolling to off-screen <svg><defs><mask><image> must stream its bytes (got ${[...delivered]})`);
+  },
+  {
+    '/pat.svg': SVG('00aa00'),
+    '/sym.svg': SVG('0000ff'),
+    '/far.svg': SVG('ff0000'),
+  },
+));
+
+test('Row 1449: <input type="image" src="..."> streams its image resource on snapshot, src mutation, removal, empty src, and type switch', () => mirrored(
+  '<input id="btn" type="image" src="/go.svg" width="40" height="20" alt="Go">' +
+  '<input id="empty" type="image" src="" alt="Empty">' +
+  '<input id="flip" type="text" src="/go2.svg">',
+  async ({ next, evaluate }) => {
+    const first = await next();
+    const byId = new Map(rows(first.nodes).filter(r => r.tag === 'input' && r.attrs?.id).map(r => [r.attrs.id, r]));
+    const delivered = new Map();
+    const recordRes = pkt => {
+      for (const r of pkt.resources ?? []) {
+        const fill = /fill="#(\w+)"/.exec(Buffer.from(r.data_base64 ?? '', 'base64').toString())?.[1];
+        if (fill) delivered.set(r.key, fill);
+      }
+      for (const op of pkt.ops ?? []) {
+        if (op.op === 'children') {
+          for (const row of rows(op.nodes ?? [])) if (row.tag === 'input' && row.attrs?.id) byId.set(row.attrs.id, row);
+        }
+        if (op.op === 'res') {
+          for (const row of byId.values()) if (row.id === op.id) row.res = op.res;
+        }
+      }
+    };
+    recordRes(first);
+    for (let i = 0; i < 8 && delivered.get(byId.get('btn')?.res) !== '00aa00'; i++) recordRes(await next(300));
+    assert.equal(delivered.get(byId.get('btn')?.res), '00aa00', '<input type="image" src="/go.svg"> must stream /go.svg bytes');
+    assert.equal(byId.get('empty')?.res ?? null, null, '<input type="image" src=""> must not set res');
+    assert.equal(byId.get('flip')?.res ?? null, null, '<input type="text" src="..."> must not set res');
+
+    await evaluate("document.getElementById('btn').setAttribute('src', '/go2.svg'); true");
+    for (let i = 0; i < 8 && delivered.get(byId.get('btn')?.res) !== '0000ff'; i++) recordRes(await next(300));
+    assert.equal(delivered.get(byId.get('btn')?.res), '0000ff', 'mutating src on <input type="image"> must stream new bytes');
+
+    await evaluate("document.getElementById('btn').removeAttribute('src'); document.getElementById('flip').setAttribute('type', 'image'); true");
+    for (let i = 0; i < 8 && (byId.get('btn')?.res !== null || delivered.get(byId.get('flip')?.res) !== '0000ff'); i++) recordRes(await next(300));
+    assert.equal(byId.get('btn')?.res ?? null, null, 'removing src from <input type="image"> must clear res');
+    assert.equal(delivered.get(byId.get('flip')?.res), '0000ff', 'switching <input type="text"> to type="image" must emit res and stream bytes');
+  },
+  {
+    '/go.svg': SVG('00aa00'),
+    '/go2.svg': SVG('0000ff'),
+  },
+));
+
+test('Row 1449: ICO, BMP, and data:image/avif|x-icon|bmp images transcode/sniff and stream cleanly instead of dropping', () => {
+  // Build a real 4x4 ICO containing an embedded PNG payload and a real 4x4 24-bit BMP.
+  const pngBytes = Buffer.from(encodePng(4, 4, Buffer.alloc(4 * 4 * 4, 200)), 'base64');
+  const icoHeader = Buffer.alloc(22);
+  icoHeader.writeUInt16LE(0, 0); icoHeader.writeUInt16LE(1, 2); icoHeader.writeUInt16LE(1, 4);
+  icoHeader[6] = 4; icoHeader[7] = 4; icoHeader.writeUInt16LE(1, 10); icoHeader.writeUInt16LE(32, 12);
+  icoHeader.writeUInt32LE(pngBytes.length, 14); icoHeader.writeUInt32LE(22, 18);
+  const icoBytes = Buffer.concat([icoHeader, pngBytes]);
+
+  const bmpHeader = Buffer.alloc(54);
+  bmpHeader.write('BM', 0, 'ascii');
+  bmpHeader.writeUInt32LE(54 + 4 * 12, 2);
+  bmpHeader.writeUInt32LE(54, 10);
+  bmpHeader.writeUInt32LE(40, 14);
+  bmpHeader.writeInt32LE(4, 18); bmpHeader.writeInt32LE(4, 22);
+  bmpHeader.writeUInt16LE(1, 26); bmpHeader.writeUInt16LE(24, 28);
+  bmpHeader.writeUInt32LE(4 * 12, 34);
+  const bmpBytes = Buffer.concat([bmpHeader, Buffer.alloc(4 * 12, 0x77)]);
+
+  // Valid ISOBMFF ftyp box with major brand 'mif1' and compatible brand 'avif'.
+  const avifStub = Buffer.alloc(24);
+  avifStub.writeUInt32BE(24, 0);
+  avifStub.write('ftypmif1', 4, 'ascii');
+  avifStub.write('mif1avif', 16, 'ascii');
+
+  return mirrored(
+    `<img id="httpIco" src="/fav.ico" width="16" height="16">` +
+    `<img id="httpBmp" src="/tile.bmp" width="16" height="16">` +
+    `<img id="dataIco" src="data:image/x-icon;base64,${icoBytes.toString('base64')}" width="16" height="16">` +
+    `<img id="dataAvif" src="data:image/avif;base64,${avifStub.toString('base64')}" width="16" height="16">`,
+    async ({ next }) => {
+      const first = await next();
+      const byId = new Map(rows(first.nodes).filter(r => r.tag === 'img' && r.attrs?.id).map(r => [r.attrs.id, r]));
+      const delivered = new Map();
+      const collect = pkt => {
+        for (const r of pkt.resources ?? []) delivered.set(r.key, r.mime_type);
+      };
+      collect(first);
+      const ready = () => ['httpIco', 'httpBmp', 'dataIco', 'dataAvif'].every(id => delivered.has(byId.get(id)?.res));
+      for (let i = 0; i < 10 && !ready(); i++) collect(await next(300));
+      assert.equal(delivered.get(byId.get('httpIco')?.res), 'image/webp', 'HTTP .ico must transcode to wire-safe image/webp');
+      assert.equal(delivered.get(byId.get('httpBmp')?.res), 'image/webp', 'HTTP .bmp must transcode to wire-safe image/webp');
+      assert.equal(delivered.get(byId.get('dataIco')?.res), 'image/webp', 'data:image/x-icon must transcode to wire-safe image/webp');
+      assert.equal(delivered.get(byId.get('dataAvif')?.res), 'image/avif', 'data:image/avif (ftypmif1+avif) must sniff and stream as image/avif');
+    },
+    {
+      '/fav.ico': { type: 'image/x-icon', binary: icoBytes },
+      '/tile.bmp': { type: 'image/bmp', binary: bmpBytes },
+    },
+  );
+});
+
+test('Row 1449: morph() rebinds imageNodes for loaded()/loadedCount() and resets stale scroll offsets to [0, 0]', () => mirrored(
+  `<div id="host"><img id="pic" src="/a.svg" width="20" height="20"><div id="scroller" style="overflow:auto;height:60px;width:120px"><div style="height:400px">item</div></div></div>`,
+  async ({ next, evaluate, host, subscription_id }) => {
+    const first = await next();
+    const idOf = attrId => elements(first).find(([, , attrs]) => attrs.id === attrId)?.[0];
+    const picId = idOf('pic'), scrollerId = idOf('scroller');
+    assert(picId && scrollerId, 'initial img and scroller mirrored');
+
+    // Scroll #scroller down so both Chrome and viewer hold a non-zero scrollTop.
+    await evaluate(`document.getElementById('scroller').scrollTop = 180; true`);
+    let sawScroll = false;
+    for (let i = 0; i < 15 && !sawScroll; i++) {
+      const p = await next(300).catch(() => null);
+      if (p?.ops?.some(op => op.op === 'scroll' && op.id === scrollerId && op.scroll[1] === 180)) sawScroll = true;
+    }
+    assert(sawScroll, 'initial non-zero scroll op arrived');
+
+    // Rebuild #host via innerHTML so morph() reuses both picId and scrollerId.
+    // A data: image produces no Resource Timing entry, so loaded() only sees it via imageNodes.
+    const dataSvg = 'data:image/svg+xml;base64,' + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="blue"/></svg>').toString('base64');
+    await evaluate(`(() => {
+      document.getElementById('host').innerHTML =
+        '<img id="pic" src=${JSON.stringify(dataSvg)} width="20" height="20">' +
+        '<div id="scroller" style="overflow:auto;height:60px;width:120px"><div style="height:400px">fresh</div></div>';
+      return true;
+    })()`);
+
+    let resKey = null, resetScroll = null;
+    for (let i = 0; i < 12 && (!resKey || !resetScroll); i++) {
+      const p = await next(300).catch(() => null);
+      if (!p) continue;
+      for (const op of p.ops ?? []) {
+        if (op.op === 'res' && op.id === picId && op.res) resKey = op.res;
+        if (op.op === 'scroll' && op.id === scrollerId) resetScroll = op.scroll;
+      }
+    }
+    assert(resKey, 'morphed <img> emitted a new resource key');
+    assert.deepEqual(resetScroll, [0, 0], 'morphed scroller must reset viewer scroll offset back to [0, 0]');
+
+    // Wait for morphed <img> to be complete in Chrome, then verify observer.loaded() recognizes the morphed <img>.
+    for (let i = 0; i < 30; i++) {
+      if (await evaluate(`(() => { const i = document.getElementById('pic'); return i?.complete && i.naturalWidth > 0; })()`)) break;
+      await settle(25);
+    }
+    const stream = host.mirror.streams.get(subscription_id);
+    const loadedKeys = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.loaded()`);
+    assert(loadedKeys.includes(resKey), `observer.loaded() must include morphed <img> key ${resKey} (got ${JSON.stringify(loadedKeys)})`);
+  },
+  {
+    '/a.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="red"/></svg>' },
+  },
+));
+
+test('Row 1449: viewport-first snapshot walks off-screen/hidden SVG paint servers and clips/masks/filters without <defs>', () => mirrored(
+  `<style>body{margin:0}.spacer{height:2400px}</style>
+   <svg width="100" height="100"><rect width="100" height="100" fill="url(#g1)" clip-path="url(#c1)" mask="url(#m1)" filter="url(#f1)"/></svg>
+   <div class="spacer"></div>
+   <div id="hidden-defs" style="display:none">
+     <svg>
+       <linearGradient id="g1"><stop offset="0%" stop-color="red"/></linearGradient>
+       <radialGradient id="g2"><stop offset="0%" stop-color="blue"/></radialGradient>
+       <clipPath id="c1"><rect width="50" height="50"/></clipPath>
+       <mask id="m1"><rect width="100" height="100" fill="white"/></mask>
+       <filter id="f1"><feGaussianBlur stdDeviation="2"/></filter>
+       <pattern id="p1" width="10" height="10"><rect width="5" height="5"/></pattern>
+       <marker id="k1" markerWidth="4" markerHeight="4"><path d="M0,0 L4,2 L0,4 Z"/></marker>
+     </svg>
+     <div id="still-deferred" style="display:none"><p>offscreen sibling</p></div>
+   </div>`,
+  async ({ subscribe }) => {
+    const viewer = await subscribe({ viewport_first: true });
+    const first = await viewer.next();
+    assert.equal(first.reset, true);
+    assert.equal(first.snapshot_viewport_complete, true);
+    const rows = viewportRows(first.nodes);
+    for (const defId of ['g1', 'g2', 'c1', 'm1', 'f1', 'p1', 'k1']) {
+      assert(rows.some(r => r.attrs.id === defId), `first-paint viewport snapshot must include SVG definition #${defId}`);
+    }
+    const sibling = rows.find(r => r.attrs.id === 'still-deferred');
+    assert(sibling?.extra.deferred, 'unrelated hidden sibling must remain deferred');
+  },
+  {},
+));
+
+test('Row 1449: nativeAbsentFonts discovers absent font families declared inside open and nested Shadow DOM trees', () => mirrored(
+  `<div id="host"></div>
+   <script>
+     const outer = document.getElementById('host').attachShadow({ mode: 'open' });
+     outer.innerHTML = '<style>.s1{font-family:"CharioxMissingOuterFont",sans-serif}</style><p class="s1">outer</p><div id="inner-host"></div>';
+     const inner = outer.getElementById('inner-host').attachShadow({ mode: 'open' });
+     inner.innerHTML = '<style>.s2{font-family:"CharioxMissingInnerFont",serif}</style><span class="s2">inner</span>';
+   </script>`,
+  async ({ subscribe }) => {
+    const viewer = await subscribe({ font_requirements: true, font_absent: true });
+    let absent = [];
+    for (let i = 0; i < 20; i++) {
+      const p = await viewer.next(300).catch(() => null);
+      if (!p) continue;
+      for (const op of p.ops ?? []) {
+        if (op.op === 'fonts' && Array.isArray(op.absent)) absent = op.absent;
+      }
+      if (absent.includes('charioxmissingouterfont') && absent.includes('charioxmissinginnerfont')) break;
+    }
+    assert(absent.includes('charioxmissingouterfont'), `absent fonts must include open-shadow family (got ${JSON.stringify(absent)})`);
+    assert(absent.includes('charioxmissinginnerfont'), `absent fonts must include nested-shadow family (got ${JSON.stringify(absent)})`);
+  },
+  {},
+));
+
+test('Row 1449: drain() immediately syncs programmatic value writes on focused inputs inside same-origin iframes', () => mirrored(
+  `<iframe id="f" src="/child"></iframe><span id="tick">0</span>`,
+  async ({ next, evaluate }) => {
+    const snap = await next();
+    const inputId = elements(snap).find(([, tag, attrs]) => tag === 'input' && attrs.id === 'fi')?.[0];
+    assert(inputId, 'child iframe input mirrored');
+    await evaluate(`(() => {
+      const f = document.getElementById('f');
+      const inp = f.contentDocument.getElementById('fi');
+      inp.focus();
+      return true;
+    })()`);
+    // Wait for focus packet to settle (well under the 2000 ms rotating form scan).
+    let focused = false;
+    for (let i = 0; i < 10 && !focused; i++) {
+      const p = await next(300).catch(() => null);
+      if (p?.focused === inputId) focused = true;
+    }
+    assert(focused, 'iframe input reported as focused');
+
+    // Programmatically update value without an input event, alongside a DOM tick so drain() runs immediately.
+    await evaluate(`(() => {
+      document.getElementById('f').contentDocument.getElementById('fi').value = 'programmatic-45';
+      document.getElementById('tick').textContent = '1';
+      return true;
+    })()`);
+    const delta = await next(500);
+    const formOp = (delta.ops ?? []).find(op => op.op === 'form' && op.id === inputId);
+    assert.equal(formOp?.form?.value, 'programmatic-45', `same-drain form op must sync programmatic value inside same-origin iframe (ops: ${JSON.stringify(delta.ops)})`);
+  },
+  {
+    '/child': { type: 'text/html', body: '<!doctype html><input id="fi" value="init">' },
+  },
+));
+
+test('Row 1449: a later 503 response for an image URL never overwrites the valid 200 body in BrowserResponseBodies', () => mirrored(
+  `<div id="slot"></div>`,
+  async ({ next, evaluate }) => {
+    await next();
+    // Load the image off-DOM (200 no-store), then hit the same URL with a 503 no-store error,
+    // and only then append the decoded <img> so materializeWorld reads from BrowserResponseBodies.
+    const status = await evaluate(`(async () => {
+      const img = new Image();
+      img.width = 24; img.height = 24;
+      await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; img.src = '/hero.svg'; });
+      const res = await fetch('/hero.svg', { cache: 'no-store' });
+      await res.text();
+      const errStatus = res.status;
+      document.getElementById('slot').appendChild(img);
+      return errStatus;
+    })()`);
+    assert.equal(status, 503);
+    const delivered = [];
+    for (let i = 0; i < 12; i++) {
+      const p = await next(400).catch(() => null);
+      if (!p) continue;
+      delivered.push(...(p.resources ?? []));
+      if (delivered.some(r => Buffer.from(r.data_base64, 'base64').toString('utf8').includes('#112233'))) break;
+    }
+    assert(
+      delivered.some(r => Buffer.from(r.data_base64, 'base64').toString('utf8').includes('#112233')),
+      `valid 200 SVG body must still be delivered after later 503 response (got ${delivered.length} resources)`,
+    );
+  },
+  (() => {
+    let hits = 0;
+    return {
+      '/hero.svg': () => (++hits === 1
+        ? { status: 200, type: 'image/svg+xml', headers: { 'Cache-Control': 'no-store' }, body: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#112233"/></svg>' }
+        : { status: 503, type: 'text/html', headers: { 'Cache-Control': 'no-store' }, body: '<html>503 rate limited</html>' }),
+    };
+  })(),
+));
+
+test('Row 1449: regionShape clips position:fixed tiles inside fixed-containing-block overflow ancestors', () => mirrored(
+  `<style>*{margin:0;box-sizing:border-box}
+    .card{position:absolute;width:120px;height:60px;overflow:hidden}
+    #wc{left:20px;top:20px;will-change:transform}
+    #tr{left:20px;top:120px;translate:0px 0px}
+    #plain{left:20px;top:220px;position:relative}
+    #popWrap{left:20px;top:380px;width:60px;height:40px;transform:translate(0)}
+    #pop{inset:auto;left:20px;top:380px;width:140px;height:80px;padding:0;border:0;overflow:hidden}
+    canvas{position:fixed;width:240px;height:140px}
+    #cWc{left:0;top:0}
+    #cTr{left:0;top:0}
+    #cPlain{left:20px;top:220px}
+    #cPopFix{left:300px;top:380px;width:200px;height:90px}
+    #cPopIn{position:static;display:block;width:200px;height:120px}
+  </style>
+  <div id="wc" class="card"><canvas id="cWc" width="240" height="140"></canvas></div>
+  <div id="tr" class="card"><canvas id="cTr" width="240" height="140"></canvas></div>
+  <div id="plain" class="card"><canvas id="cPlain" width="240" height="140"></canvas></div>
+  <div id="popWrap" class="card">
+    <div id="pop" popover="manual">
+      <canvas id="cPopFix" width="200" height="90"></canvas>
+      <canvas id="cPopIn" width="200" height="120"></canvas>
+    </div>
+  </div>
+  <script>
+    document.getElementById('pop').showPopover();
+    for (const c of document.querySelectorAll('canvas')) { const x = c.getContext('2d'); x.fillStyle = '#336699'; x.fillRect(0, 0, c.width, c.height); }
+  </script>`,
+  async ({ next, host, subscription_id }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const shapes = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        wc: [...obs.regionShape(obs.idOfNode.call(document.getElementById('cWc'))).clip],
+        tr: [...obs.regionShape(obs.idOfNode.call(document.getElementById('cTr'))).clip],
+        plain: [...obs.regionShape(obs.idOfNode.call(document.getElementById('cPlain'))).clip],
+        popFix: [...obs.regionShape(obs.idOfNode.call(document.getElementById('cPopFix'))).clip],
+        popIn: [...obs.regionShape(obs.idOfNode.call(document.getElementById('cPopIn'))).clip],
+      };
+    })()`);
+    assert.deepEqual(shapes.wc, [20, 20, 120, 60], 'will-change:transform overflow:hidden must clip position:fixed canvas');
+    assert.deepEqual(shapes.tr, [20, 120, 120, 60], 'translate overflow:hidden must clip position:fixed canvas');
+    assert.deepEqual(shapes.plain, [20, 220, 240, 140], 'plain position:relative overflow:hidden must NOT clip position:fixed canvas');
+    assert.deepEqual(shapes.popFix, [300, 380, 200, 90], 'position:fixed canvas inside open popover must escape outer transformed overflow:hidden wrapper');
+    assert.deepEqual(shapes.popIn, [20, 380, 140, 80], 'in-flow canvas inside open popover must clip to popover box, not smaller outer wrapper');
+  },
+  {},
+));
+
+test('Row 1449: opaqueBoxes includes iframe padding in topBox and keeps cross-realm shadow fullscreen tiles visible', () => mirrored(
+  `<style>*{margin:0;box-sizing:content-box}iframe{position:absolute;left:20px;top:30px;width:240px;height:160px;border:4px solid #333;padding:24px 0 0 32px}</style>
+   <iframe id="child" src="/child.html"></iframe>`,
+  async ({ next, host, subscription_id }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const out = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const frame = document.getElementById('child');
+      const childDoc = frame.contentDocument;
+      const hostEl = childDoc.getElementById('host');
+      const srCanvas = hostEl.shadowRoot.getElementById('cShadow');
+      const boxesBefore = obs.opaqueBoxes();
+      const shadowId = obs.idOfNode.call(srCanvas);
+      const beforeEntry = boxesBefore.find(b => b.id === shadowId);
+      // Simulate childDoc.fullscreenElement === hostEl (same-origin iframe fullscreen host whose
+      // canvas lives inside childDoc's ShadowRoot — a different realm's ShadowRoot!).
+      Object.defineProperty(childDoc, 'fullscreenElement', { configurable: true, get: () => hostEl });
+      const boxesDuringFs = obs.opaqueBoxes();
+      const keptDuringFs = boxesDuringFs.some(b => b.id === shadowId);
+      return { beforeBox: beforeEntry?.box ?? null, keptDuringFs };
+    })()`);
+    // iframe left(20) + border(4) + paddingLeft(32) + canvas left(10) = 66
+    // iframe top(30) + border(4) + paddingTop(24) + canvas top(12) = 70
+    assert.deepEqual(out.beforeBox, [66, 70, 80, 50], 'topBox must include iframe paddingLeft and paddingTop');
+    assert.equal(out.keptDuringFs, true, 'canvas inside same-origin iframe ShadowRoot must not be fullscreen-occluded when its shadow host is fullscreenElement');
+  },
+  {
+    '/child.html': {
+      type: 'text/html',
+      body: `<!doctype html><style>*{margin:0}</style><div id="host"></div><script>
+        const host = document.getElementById('host');
+        const sr = host.attachShadow({ mode: 'open' });
+        sr.innerHTML = '<canvas id="cShadow" width="80" height="50" style="position:absolute;left:10px;top:12px;width:80px;height:50px"></canvas>';
+        const c = sr.getElementById('cShadow');
+        const ctx = c.getContext('2d'); ctx.fillStyle = '#228855'; ctx.fillRect(0, 0, 80, 50);
+      </script>`,
+    },
+  },
+));
+
+test('Row 1449: distorted() flags CSS mask-image on video or ancestor to match viewer compositing()', () => mirrored(
+  `<style>*{margin:0}
+    video{display:block;width:160px;height:90px}
+    #masked{mask-image:linear-gradient(black,transparent);-webkit-mask-image:linear-gradient(black,transparent)}
+    #wrap{mask-image:linear-gradient(90deg,black,transparent);-webkit-mask-image:linear-gradient(90deg,black,transparent)}
+  </style>
+  <video id="masked" controls width="160" height="90"></video>
+  <div id="wrap"><video id="child" controls width="160" height="90"></video></div>
+  <video id="plain" controls width="160" height="90"></video>`,
+  async ({ next, host, subscription_id }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const out = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        masked: obs.regionShape(obs.idOfNode.call(document.getElementById('masked'))).distorted,
+        child: obs.regionShape(obs.idOfNode.call(document.getElementById('child'))).distorted,
+        plain: obs.regionShape(obs.idOfNode.call(document.getElementById('plain'))).distorted,
+      };
+    })()`);
+    assert.equal(out.masked, 'mask', 'masked <video> must report distorted=mask');
+    assert.equal(out.child, 'mask_ancestor', '<video> inside masked ancestor must report distorted=mask_ancestor');
+    assert.equal(out.plain, false, 'unmasked <video> must stay distorted=false');
+  },
+  {},
+));
+
+test('Row 1449: right-click context menu resolves slotted Shadow DOM links/editables and SVG <a href>', () => mirrored(
+  `<style>*{margin:0}span{display:inline-block;width:120px;height:28px}</style>
+  <div id="linkHost"><span id="slottedLink">Article title</span></div>
+  <div id="editHost"><span id="slottedEdit">Editable text</span></div>
+  <svg width="120" height="30" style="display:block"><a href="/svg-article"><rect id="svgBox" width="120" height="30" fill="#224466"/></a></svg>
+  <script>
+    const lh = document.getElementById('linkHost').attachShadow({ mode: 'open' });
+    lh.innerHTML = '<a href="/slotted-article" style="display:block"><slot></slot></a>';
+    const eh = document.getElementById('editHost').attachShadow({ mode: 'open' });
+    eh.innerHTML = '<div contenteditable="true" style="display:block"><slot></slot></div>';
+  </script>`,
+  async ({ next, evaluate, input }) => {
+    const snapshot = await next(600);
+    const all = elements(snapshot);
+    const byId = id => all.find(([, , attrs]) => attrs.id === id)?.[0];
+    const linkId = byId('slottedLink'), editId = byId('slottedEdit'), svgId = byId('svgBox');
+    assert(linkId && editId && svgId, `expected targets mirrored: ${JSON.stringify({ linkId, editId, svgId })}`);
+    const origin = await evaluate('location.origin');
+
+    const onSlottedLink = await input(snapshot.sequence, { kind: 'click', node_id: linkId, x: 10, y: 10, button: 'right' });
+    assert.equal(onSlottedLink.context_menu?.link_url, `${origin}/slotted-article`, 'slotted link inside Shadow DOM must resolve link_url');
+
+    const onSvgLink = await input(snapshot.sequence, { kind: 'click', node_id: svgId, x: 10, y: 10, button: 'right' });
+    assert.equal(onSvgLink.context_menu?.link_url, `${origin}/svg-article`, 'SVG <a href> must resolve link_url');
+
+    const onSlottedEdit = await input(snapshot.sequence, { kind: 'click', node_id: editId, x: 10, y: 10, button: 'right' });
+    assert.equal(onSlottedEdit.context_menu?.editable, true, 'slotted element inside Shadow DOM contenteditable must report editable=true');
+  },
+  {},
+));
+
+test('Row 1449: elementPixels respects object-fit none/scale-down, object-position, and letterbox opacity', () => mirrored(
+  `<style>*{margin:0;box-sizing:border-box}
+    canvas{display:block;width:120px;height:60px}
+    #cPos{object-fit:cover;object-position:0% 0%}
+    #cScaleDown{object-fit:scale-down;object-position:0% 0%}
+    #cNone{object-fit:none;object-position:10px 5px}
+  </style>
+  <canvas id="cPos" width="120" height="120"></canvas>
+  <canvas id="cScaleDown" width="20" height="20"></canvas>
+  <canvas id="cNone" width="20" height="20"></canvas>
+  <script>
+    // #cPos (120x120 in 120x60 cover): top half red (#ff0000), bottom half blue (#0000ff).
+    // With object-position: 0% 0%, the 120x60 still must be ALL RED (centered would mix red+blue!).
+    const p = document.getElementById('cPos').getContext('2d');
+    p.fillStyle = '#ff0000'; p.fillRect(0, 0, 120, 60);
+    p.fillStyle = '#0000ff'; p.fillRect(0, 60, 120, 60);
+    for (const id of ['cScaleDown', 'cNone']) {
+      const ctx = document.getElementById(id).getContext('2d');
+      ctx.fillStyle = '#00ff00'; ctx.fillRect(0, 0, 20, 20);
+    }
+  </script>`,
+  async ({ next, host, subscription_id }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const out = await host.mirror.v2.evaluate(stream.world, `(async () => {
+      const obs = ${stream.world.ref};
+      const sample = async (id, sx, sy) => {
+        const still = await obs.elementPixels(obs.idOfNode.call(document.getElementById(id)), 1, 200000);
+        const img = new Image();
+        await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = 'data:image/png;base64,' + still.data_base64; });
+        const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+        const g = c.getContext('2d'); g.drawImage(img, 0, 0);
+        return { opaque: still.opaque, px: [...g.getImageData(sx, sy, 1, 1).data] };
+      };
+      return {
+        // Bottom row of #cPos (y=55): red [255,0,0,255] if object-position:0% 0%, blue [0,0,255,255] if centered!
+        posBottom: await sample('cPos', 60, 55),
+        // #cScaleDown (20x20 intrinsic in 120x60 at 0% 0%): (10,10) green, (30,30) transparent (scale-down must NOT upscale to 60x60!).
+        sdInside: await sample('cScaleDown', 10, 10),
+        sdOutside: await sample('cScaleDown', 30, 30),
+        // #cNone (20x20 intrinsic at 10px 5px): (5,5) transparent, (15,15) green, (35,15) transparent.
+        noneLeft: await sample('cNone', 5, 5),
+        noneInside: await sample('cNone', 15, 15),
+        noneRight: await sample('cNone', 35, 15),
+      };
+    })()`, true);
+    assert.deepEqual(out.posBottom.px, [255, 0, 0, 255], 'object-position: 0% 0% must show top red half');
+    assert.equal(out.posBottom.opaque, true, 'covering opaque source must stay opaque=true');
+    assert.deepEqual(out.sdInside.px, [0, 255, 0, 255], 'object-fit: scale-down must draw 20x20 at (0,0)');
+    assert.equal(out.sdOutside.px[3], 0, 'object-fit: scale-down must NOT upscale 20x20 source past intrinsic size');
+    assert.equal(out.sdInside.opaque, false, 'letterboxed scale-down still must report opaque=false');
+    assert.equal(out.noneLeft.px[3], 0, 'object-fit: none at 10px 5px must stay transparent left of 10px');
+    assert.deepEqual(out.noneInside.px, [0, 255, 0, 255], 'object-fit: none at 10px 5px must draw green inside [10..30, 5..25]');
+    assert.equal(out.noneRight.px[3], 0, 'object-fit: none must stay transparent right of 30px');
+    assert.equal(out.noneInside.opaque, false, 'non-covering object-fit: none still must report opaque=false');
+  },
+  {},
+));
+
+test('Row 1449: coveredBy rejects rotated, ancestor-rotated, and offset object-position covers', () => mirrored(
+  `<style>*{margin:0;box-sizing:border-box}
+    canvas{position:absolute;width:120px;height:120px}
+    #b1,#c1{left:20px;top:20px}
+    #c1{object-fit:cover;object-position:40px 0px}
+    #b2,#c2{left:180px;top:20px}
+    #c2{width:180px;height:180px;left:150px;top:-10px;rotate:45deg}
+    #b3{left:360px;top:20px}
+    #rotWrap{position:absolute;left:330px;top:-10px;width:180px;height:180px;rotate:45deg}
+    #c3{position:static;display:block;width:180px;height:180px}
+    #b4,#c4{left:540px;top:20px}
+    #c4{object-fit:cover;object-position:0% 0%}
+  </style>
+  <canvas id="b1" width="120" height="120"></canvas><canvas id="c1" width="120" height="120"></canvas>
+  <canvas id="b2" width="120" height="120"></canvas><canvas id="c2" width="180" height="180"></canvas>
+  <canvas id="b3" width="120" height="120"></canvas><div id="rotWrap"><canvas id="c3" width="180" height="180"></canvas></div>
+  <canvas id="b4" width="120" height="120"></canvas><canvas id="c4" width="120" height="120"></canvas>
+  <script>for (const c of document.querySelectorAll('canvas')) { const x = c.getContext('2d'); x.fillStyle = '#336699'; x.fillRect(0, 0, c.width, c.height); }</script>`,
+  async ({ next, host, subscription_id }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const out = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const ids = Object.fromEntries(['b1','c1','b2','c2','b3','c3','b4','c4'].map(k => [k, obs.idOfNode.call(document.getElementById(k))]));
+      const covers = obs.coveredBy(Object.values(ids));
+      return {
+        offsetCovered: Boolean(covers[ids.b1]),
+        rotateCovered: Boolean(covers[ids.b2]),
+        ancestorRotateCovered: Boolean(covers[ids.b3]),
+        solidCovered: covers[ids.b4] === ids.c4,
+      };
+    })()`);
+    assert.deepEqual(out, {
+      offsetCovered: false,
+      rotateCovered: false,
+      ancestorRotateCovered: false,
+      solidCovered: true,
+    });
+  },
+  {},
+));
+
+test('row 1449: paintsBehind and occludedByOpaqueElement honor Shadow DOM slots, individual transforms, and cross-realm iframe ShadowRoot', () => mirrored(
+  `<html><body style="margin:0;background:#fff">
+      <!-- 1) Canvas slotted into z-index:10 shadow wrapper above z-index:5 opaque cover -->
+      <div id="coverA" style="position:fixed;left:10px;top:10px;width:120px;height:80px;z-index:5;background:#000"></div>
+      <div id="slotHost"><canvas id="slottedFront" slot="front" width="120" height="80" style="position:fixed;left:10px;top:10px;width:120px;height:80px;pointer-events:none;display:block"></canvas></div>
+
+      <!-- 2) Canvas behind opaque cover slotted into opacity:0.5 shadow wrapper (not opaque!) -->
+      <canvas id="underFade" width="120" height="80" style="position:fixed;left:150px;top:10px;width:120px;height:80px;pointer-events:none;display:block"></canvas>
+      <div id="fadeHost"><div id="slottedCover" slot="cover" style="position:fixed;left:150px;top:10px;width:120px;height:80px;background:#000"></div></div>
+
+      <!-- 3) Canvas with individual translate stacking context (tier 1) earlier in DOM than static opaque cover (tier 0) -->
+      <canvas id="txFront" width="120" height="80" style="display:block;width:120px;height:80px;margin-left:290px;margin-top:10px;pointer-events:none;translate:0px 0px"></canvas>
+      <div id="txBack" style="width:120px;height:80px;margin-left:290px;margin-top:-80px;background:#000"></div>
+
+      <!-- 4) Same-origin iframe with ShadowRoot canvas inside z-index:10 host above z-index:5 sibling cover -->
+      <iframe id="child" src="/child" style="position:fixed;left:10px;top:120px;width:120px;height:80px;border:0"></iframe>
+
+      <!-- 5) Flat-tree slot reordering: canvas earlier in light DOM but slotted AFTER opaque cover -->
+      <div id="orderHost">
+        <canvas id="slotSecond" slot="second" width="120" height="80" style="position:fixed;left:290px;top:120px;width:120px;height:80px;pointer-events:none;display:block"></canvas>
+        <div id="slotFirst" slot="first" style="position:fixed;left:290px;top:120px;width:120px;height:80px;background:#000"></div>
+      </div>
+
+      <!-- 6) Control: genuinely occluded canvas behind z-index:5 opaque cover -->
+      <canvas id="trulyHidden" width="120" height="80" style="position:fixed;left:150px;top:120px;width:120px;height:80px;pointer-events:none;display:block"></canvas>
+      <div id="solidCover" style="position:fixed;left:150px;top:120px;width:120px;height:80px;z-index:5;background:#000"></div>
+
+      <script>
+        const s1 = document.getElementById('slotHost').attachShadow({ mode: 'open' });
+        s1.innerHTML = '<div style="position:relative;z-index:10"><slot name="front"></slot></div>';
+        const s2 = document.getElementById('fadeHost').attachShadow({ mode: 'open' });
+        s2.innerHTML = '<div style="opacity:0.5"><slot name="cover"></slot></div>';
+        const s3 = document.getElementById('orderHost').attachShadow({ mode: 'open' });
+        s3.innerHTML = '<slot name="first"></slot><slot name="second"></slot>';
+        for (const id of ['slottedFront', 'underFade', 'txFront', 'slotSecond', 'trulyHidden']) {
+          const ctx = document.getElementById(id).getContext('2d');
+          ctx.fillStyle = '#09f'; ctx.fillRect(0, 0, 120, 80);
+        }
+      </script>
+    </body></html>`,
+  async ({ host, next, subscription_id }) => {
+    await settle(250);
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = [...host.tabs.values()][0];
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const frameDoc = document.getElementById('child').contentDocument;
+      const frameCanvas = frameDoc.getElementById('frameHost').shadowRoot.getElementById('frameCanvas');
+      return {
+        slottedFront: obs.idOfNode.call(document.getElementById('slottedFront')),
+        underFade: obs.idOfNode.call(document.getElementById('underFade')),
+        txFront: obs.idOfNode.call(document.getElementById('txFront')),
+        frameCanvas: obs.idOfNode.call(frameCanvas),
+        slotSecond: obs.idOfNode.call(document.getElementById('slotSecond')),
+        trulyHidden: obs.idOfNode.call(document.getElementById('trulyHidden')),
+      };
+    })()`);
+    for (const [k, v] of Object.entries(ids)) assert.ok(v, `missing mirrored id for ${k}`);
+
+    const boxes = (await host.mirror.v2.regionBoxes(stream, tab)).map(b => b.id);
+    assert.equal(boxes.includes(ids.slottedFront), true, 'canvas slotted into z-index:10 shadow wrapper must NOT be excluded by z-index:5 cover');
+    assert.equal(boxes.includes(ids.underFade), true, 'canvas behind cover slotted into opacity:0.5 shadow wrapper must NOT be excluded');
+    assert.equal(boxes.includes(ids.txFront), true, 'canvas with translate stacking context must NOT be excluded by static cover');
+    assert.equal(boxes.includes(ids.frameCanvas), true, 'canvas inside same-origin iframe ShadowRoot must NOT be excluded by host or lower-z sibling cover');
+    assert.equal(boxes.includes(ids.slotSecond), true, 'canvas slotted after opaque cover in flat tree must NOT be excluded');
+    assert.equal(boxes.includes(ids.trulyHidden), false, 'control: genuinely occluded canvas behind opaque z-index:5 cover must stay excluded');
+  },
+  {
+    '/child': {
+      type: 'text/html',
+      body: `<!doctype html><html><body style="margin:0;background:#fff">
+        <div id="frameCover" style="position:fixed;left:0;top:0;width:120px;height:80px;z-index:5;background:#000"></div>
+        <div id="frameHost" style="position:fixed;left:0;top:0;width:120px;height:80px;z-index:10;background:#000"></div>
+        <script>
+          const h = document.getElementById('frameHost');
+          const sr = h.attachShadow({ mode: 'open' });
+          const c = document.createElement('canvas');
+          c.id = 'frameCanvas'; c.width = 120; c.height = 80;
+          c.style.cssText = 'position:fixed;left:0;top:0;width:120px;height:80px;pointer-events:none;display:block';
+          const ctx = c.getContext('2d'); ctx.fillStyle = '#0f0'; ctx.fillRect(0, 0, 120, 80);
+          sr.appendChild(c);
+        </script>
+      </body></html>`,
+    },
+  },
+));
+
+test('row 1449: same-origin iframe <style> with @layer before delayed @import re-serializes when imported sheet loads', () => mirrored(
+  '<iframe id="f" src="/frame" style="width:200px;height:100px;border:0"></iframe>',
+  async ({ next, evaluate }) => {
+    await next();
+    await evaluate(`(() => {
+      const doc = document.getElementById('f').contentDocument;
+      const st = doc.createElement('style');
+      st.textContent = '@layer base, theme;\\n@import url("/slow.css") layer(theme);\\n@layer base { #t { color: rgb(255, 0, 0); } }';
+      doc.head.appendChild(st);
+      return true;
+    })()`);
+    const packets = [];
+    const hasBlue = () => packets.some(p =>
+      (p.nodes ?? []).some(row => typeof row[4]?.css === 'string' && row[4].css.includes('rgb(0, 0, 255)')) ||
+      (p.ops ?? []).some(op =>
+        (op.op === 'css' && typeof op.css === 'string' && op.css.includes('rgb(0, 0, 255)')) ||
+        (op.op === 'children' && (op.nodes ?? []).some(row => typeof row[4]?.css === 'string' && row[4].css.includes('rgb(0, 0, 255)')))
+      )
+    );
+    const deadline = Date.now() + 2500;
+    while (!hasBlue() && Date.now() < deadline) {
+      const p = await next(400).catch(() => null);
+      if (p) packets.push(p);
+    }
+    const sourceColor = await evaluate('getComputedStyle(document.getElementById("f").contentDocument.getElementById("t")).color');
+    assert.equal(sourceColor, 'rgb(0, 0, 255)', 'source iframe element must receive the delayed @import color');
+    assert.equal(hasBlue(), true, 'mirrored iframe <style> must re-serialize delayed @import after leading @layer statement');
+  },
+  {
+    '/frame': {
+      type: 'text/html',
+      body: '<!doctype html><html><head></head><body><p id="t">hello</p></body></html>',
+    },
+    '/slow.css': {
+      type: 'text/css',
+      delay_ms: 400,
+      body: '#t { color: rgb(0, 0, 255); }',
+    },
+  },
+));
+
+test('row 1449: frameStep refuses CSS rotate, flipped scale, 3D rotate, and rotated-ancestor iframes while allowing positive scale and translate3d', () => mirrored(
+  `<html><body style="margin:0">
+    <iframe id="rot" src="/btn" style="position:fixed;left:10px;top:10px;width:120px;height:60px;border:0;rotate:30deg"></iframe>
+    <iframe id="flip" src="/btn" style="position:fixed;left:160px;top:10px;width:120px;height:60px;border:0;transform:scaleX(-1)"></iframe>
+    <iframe id="flipProp" src="/btn" style="position:fixed;left:310px;top:10px;width:120px;height:60px;border:0;scale:-1 1"></iframe>
+    <div style="position:fixed;left:10px;top:110px;rotate:25deg"><iframe id="rotAnc" src="/btn" style="width:120px;height:60px;border:0"></iframe></div>
+    <iframe id="rot3d" src="/btn" style="position:fixed;left:310px;top:110px;width:120px;height:60px;border:0;transform:rotateY(45deg)"></iframe>
+    <iframe id="scaled" src="/btn" style="position:fixed;left:160px;top:110px;width:120px;height:60px;border:0;transform:scale(0.5);transform-origin:0 0"></iframe>
+    <div style="position:fixed;left:10px;top:210px;transform:translate3d(0,0,1px)"><iframe id="gpuFlat" src="/btn" style="width:120px;height:60px;border:0"></iframe></div>
+    <div style="display:contents;rotate:30deg"><iframe id="contentsAnc" src="/btn" style="position:fixed;left:160px;top:210px;width:120px;height:60px;border:0"></iframe></div>
+  </body></html>`,
+  async ({ host, next, subscription_id }) => {
+    await settle(250);
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const btn = fid => obs.idOfNode.call(document.getElementById(fid).contentDocument.getElementById('b'));
+      return { rot: btn('rot'), flip: btn('flip'), flipProp: btn('flipProp'), rotAnc: btn('rotAnc'), rot3d: btn('rot3d'), scaled: btn('scaled'), gpuFlat: btn('gpuFlat'), contentsAnc: btn('contentsAnc') };
+    })()`);
+    for (const [k, v] of Object.entries(ids)) assert.ok(v, `missing mirrored button id for ${k}`);
+
+    const tryPoint = id => host.mirror.v2.evaluate(stream.world, `(() => {
+      try { return { ok: true, pt: ${stream.world.ref}.point({ node_id: ${JSON.stringify(id)}, x: 10, y: 10 }) }; }
+      catch (e) { return { ok: false, error: String(e?.message ?? e) }; }
+    })()`);
+
+    for (const name of ['rot', 'flip', 'flipProp', 'rotAnc', 'rot3d']) {
+      const res = await tryPoint(ids[name]);
+      assert.equal(res.ok, false, `${name} iframe must refuse point mapping, got ${JSON.stringify(res)}`);
+      assert.match(res.error, /transformed frame/, `${name} iframe must report transformed frame`);
+    }
+    const okRes = await tryPoint(ids.scaled);
+    assert.equal(okRes.ok, true, `positive-scaled iframe must still map points, got ${JSON.stringify(okRes)}`);
+    assert.ok(okRes.pt.x >= 160 && okRes.pt.x <= 220 && okRes.pt.y >= 110 && okRes.pt.y <= 140, `scaled point out of bounds: ${JSON.stringify(okRes.pt)}`);
+    const flatRes = await tryPoint(ids.gpuFlat);
+    assert.equal(flatRes.ok, true, `translate3d(0,0,1px) ancestor iframe must still map points, got ${JSON.stringify(flatRes)}`);
+    const contentsRes = await tryPoint(ids.contentsAnc);
+    assert.equal(contentsRes.ok, true, `display:contents rotated ancestor must NOT block frame point mapping, got ${JSON.stringify(contentsRes)}`);
+    assert.ok(contentsRes.pt.x >= 160 && contentsRes.pt.x <= 280 && contentsRes.pt.y >= 210 && contentsRes.pt.y <= 270, `contentsAnc point out of bounds: ${JSON.stringify(contentsRes.pt)}`);
+  },
+  {
+    '/btn': {
+      type: 'text/html',
+      body: '<!doctype html><html><body style="margin:0"><button id="b" style="position:fixed;left:10px;top:10px;width:80px;height:30px">ok</button></body></html>',
+    },
+  },
+));
+
+test('row 1449: coveredBy rootPainter walks Shadow DOM slots and hosts for negative z-index tiles', () => mirrored(
+  `<html><body style="margin:0;background:#fff">
+    <!-- 1) z-index:-1 canvas slotted into z-index:10 shadow wrapper paints IN FRONT of z-index:1 opaque canvas -->
+    <canvas id="bgCover" width="120" height="80" style="position:fixed;left:10px;top:10px;width:120px;height:80px;z-index:1;display:block"></canvas>
+    <div id="fgHost"><canvas id="fgTile" slot="fg" width="120" height="80" style="position:fixed;left:10px;top:10px;width:120px;height:80px;z-index:-1;pointer-events:none;display:block"></canvas></div>
+
+    <!-- 2) opaque canvas slotted into z-index:-2 shadow wrapper paints BEHIND root z-index:-1 canvas -->
+    <canvas id="midTile" width="120" height="80" style="position:fixed;left:150px;top:10px;width:120px;height:80px;z-index:-1;pointer-events:none;display:block"></canvas>
+    <div id="deepHost"><canvas id="deepCover" slot="deep" width="120" height="80" style="position:fixed;left:150px;top:10px;width:120px;height:80px;display:block"></canvas></div>
+
+    <!-- 3) Control: root z-index:-1 canvas genuinely covered by z-index:4 opaque canvas -->
+    <canvas id="realBg" width="120" height="80" style="position:fixed;left:290px;top:10px;width:120px;height:80px;z-index:-1;pointer-events:none;display:block"></canvas>
+    <canvas id="realCover" width="120" height="80" style="position:fixed;left:290px;top:10px;width:120px;height:80px;z-index:4;display:block"></canvas>
+
+    <script>
+      const s1 = document.getElementById('fgHost').attachShadow({ mode: 'open' });
+      s1.innerHTML = '<div style="position:relative;z-index:10"><slot name="fg"></slot></div>';
+      const s2 = document.getElementById('deepHost').attachShadow({ mode: 'open' });
+      s2.innerHTML = '<div style="position:relative;z-index:-2"><slot name="deep"></slot></div>';
+      for (const [id, color] of [['bgCover', '#224466'], ['fgTile', '#00cc66'], ['midTile', '#cc6600'], ['deepCover', '#333399'], ['realBg', '#993333'], ['realCover', '#226622']]) {
+        const ctx = document.getElementById(id).getContext('2d');
+        ctx.fillStyle = color; ctx.fillRect(0, 0, 120, 80);
+      }
+    </script>
+  </body></html>`,
+  async ({ host, next, subscription_id }) => {
+    await settle(250);
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const get = id => obs.idOfNode.call(document.getElementById(id));
+      return { bgCover: get('bgCover'), fgTile: get('fgTile'), midTile: get('midTile'), deepCover: get('deepCover'), realBg: get('realBg'), realCover: get('realCover') };
+    })()`);
+    for (const [k, v] of Object.entries(ids)) assert.ok(v, `missing mirrored id for ${k}`);
+
+    const covers = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.coveredBy(${JSON.stringify(Object.values(ids))})`);
+    assert.equal(covers[ids.fgTile], undefined, `fgTile in z-index:10 shadow wrapper must NOT be covered by z-index:1 bgCover, got ${JSON.stringify(covers)}`);
+    assert.equal(covers[ids.midTile], undefined, `midTile (z-index:-1) must NOT be covered by deepCover inside z-index:-2 shadow wrapper, got ${JSON.stringify(covers)}`);
+    assert.equal(covers[ids.realBg], ids.realCover, `control: root z-index:-1 realBg must still be covered by z-index:4 realCover, got ${JSON.stringify(covers)}`);
+  },
+  {},
+));
+
+test('row 1449: point() zero-box fallback walks ShadowRoot.host and assignedSlot via flatAncestor', () => mirrored(
+  `<html><body style="margin:0;width:800px;height:600px">
+    <!-- 1) Top-level display:contents child of a ShadowRoot inside a boxed host button -->
+    <div id="hostBtn" style="position:fixed;left:20px;top:30px;width:120px;height:40px"></div>
+
+    <!-- 2) Slotted display:contents element inside a display:contents host whose ShadowRoot wraps <slot> in a boxed button -->
+    <div id="slotHost" style="display:contents"><span id="slottedZero" style="display:contents"></span></div>
+
+    <script>
+      const s1 = document.getElementById('hostBtn').attachShadow({ mode: 'open' });
+      s1.innerHTML = '<span id="shadowZero" style="display:contents"></span>';
+      const s2 = document.getElementById('slotHost').attachShadow({ mode: 'open' });
+      s2.innerHTML = '<button id="shadowBtn" style="position:fixed;left:200px;top:40px;width:120px;height:40px"><slot></slot></button>';
+    </script>
+  </body></html>`,
+  async ({ host, next, subscription_id }) => {
+    await settle(250);
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const shadowZero = document.getElementById('hostBtn').shadowRoot.getElementById('shadowZero');
+      return {
+        shadowZero: obs.idOfNode.call(shadowZero),
+        slottedZero: obs.idOfNode.call(document.getElementById('slottedZero')),
+      };
+    })()`);
+    assert.ok(ids.shadowZero && ids.slottedZero, `missing mirrored ids: ${JSON.stringify(ids)}`);
+
+    const pt1 = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.point({ node_id: ${JSON.stringify(ids.shadowZero)}, x: 1, y: 1 })`);
+    assert.ok(pt1.x >= 20 && pt1.x <= 140 && pt1.y >= 30 && pt1.y <= 70, `shadowZero must resolve to #hostBtn center (80,50), got ${JSON.stringify(pt1)}`);
+
+    const pt2 = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.point({ node_id: ${JSON.stringify(ids.slottedZero)}, x: 1, y: 1 })`);
+    assert.ok(pt2.x >= 200 && pt2.x <= 320 && pt2.y >= 40 && pt2.y <= 80, `slottedZero must resolve to #shadowBtn center (260,60), got ${JSON.stringify(pt2)}`);
+  },
+  {},
+));
+
+test('row 1449: density-2 viewer evaluates <picture> source media, MIME parameters, and sizes media queries at viewer density', () => mirrored(
+  `<picture><source media="(min-resolution: 2dppx)" srcset="/two.svg"><img id="pm" src="/one.svg" width="30" height="40"></picture>` +
+  `<picture><source media="(max-resolution: 1dppx)" srcset="/one.svg"><img id="pmf" src="/two.svg" width="30" height="40"></picture>` +
+  `<picture><source type="image/svg+xml; charset=utf-8" srcset="/one.svg 1x, /two.svg 2x"><img id="pt" src="/fallback.svg" width="30" height="40"></picture>` +
+  `<img id="sz" srcset="/one.svg 30w, /two.svg 60w" sizes="(min-resolution: 2dppx) 30px, 15px" width="30" height="40">`,
+  async ({ next }) => {
+    const expected = [['pm', '0000ff', null], ['pmf', '0000ff', null], ['pt', '0000ff', '2'], ['sz', '0000ff', '2']];
+    assert.deepEqual(await settleImages(next, imageViews(await next(), ['pm', 'pmf', 'pt', 'sz']), expected), expected);
+  },
+  DENSITY_ROUTES,
+  { device_scale_factor: 2 },
+));
+
+test('row 1449: density-2 viewer preloads @media (min-resolution: 2dppx) and image-set MIME-param backgrounds inside Shadow DOM styles', () => mirrored(
+  `<html><body>
+    <div id="h1" style="width:40px;height:40px"></div>
+    <div id="h2" style="width:40px;height:40px"></div>
+    <script>
+      const s1 = document.getElementById('h1').attachShadow({ mode: 'open' });
+      s1.innerHTML = '<style>@media (min-resolution: 2dppx) { .hero { background-image: url("/shadow-hero-2x.svg"); } :host { background-image: url("/shadow-host-2x.svg"); } } .set { background-image: image-set(url("/set-1x.svg") 1x, url("/set-2x.svg") 2x type("image/svg+xml; charset=utf-8")); }</style><div class="hero" style="width:40px;height:40px"></div><div class="set" style="width:40px;height:40px"></div>';
+      const s2 = document.getElementById('h2').attachShadow({ mode: 'open' });
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync('@media (min-resolution: 2dppx) { .adopted { background-image: url("/adopted-2x.svg"); } }');
+      s2.adoptedStyleSheets = [sheet];
+      s2.innerHTML = '<div class="adopted" style="width:40px;height:40px"></div>';
+    </script>
+  </body></html>`,
+  async ({ next, requested }) => {
+    const packets = [await next()];
+    const deadline = Date.now() + 2500;
+    const expected = ['/shadow-hero-2x.svg', '/shadow-host-2x.svg', '/adopted-2x.svg', '/set-2x.svg'];
+    while (!expected.every(u => requested.includes(u)) && Date.now() < deadline) {
+      const p = await next(300).catch(() => null);
+      if (p) packets.push(p);
+    }
+    for (const u of expected) {
+      assert.equal(requested.includes(u), true, `DPR 2 viewer must preload ${u}, requested=${JSON.stringify(requested)}`);
+    }
+  },
+  {
+    '/shadow-hero-2x.svg': SVG('0000ff'),
+    '/shadow-host-2x.svg': SVG('00ff00'),
+    '/adopted-2x.svg': SVG('ff00ff'),
+    '/set-1x.svg': SVG('ff0000'),
+    '/set-2x.svg': SVG('00ffff'),
+  },
+  { device_scale_factor: 2 },
+));
+
+test('row 1449: select() refuses same-root selections spanning a protected mask inside a ShadowRoot or slotted into <slot>', () => mirrored(
+  `<html><body>
+    <!-- 1) Light-DOM selection spanning across a Shadow host whose ShadowRoot holds a Vault-protected mask -->
+    <p id="lBefore">Alpha</p><div id="vaultHost"></div><p id="lAfter">Omega</p>
+
+    <!-- 2) Shadow-DOM selection spanning across <slot> where a Vault-protected mask is slotted from light DOM -->
+    <div id="slotHost"><input id="slottedSecret" type="text" value="topsecret"></div>
+
+    <!-- 3) Form host with header slot + shadow Vault mask + footer slot -->
+    <div id="formHost"><p slot="top" id="fTop">Header</p><p slot="bot" id="fBot">Footer</p></div>
+
+    <script>
+      const s1 = document.getElementById('vaultHost').attachShadow({ mode: 'open' });
+      s1.innerHTML = '<input id="shadowSecret" type="text" value="hidden">';
+      const s2 = document.getElementById('slotHost').attachShadow({ mode: 'open' });
+      s2.innerHTML = '<span id="sBefore">Start</span><slot></slot><span id="sAfter">End</span>';
+      const s3 = document.getElementById('formHost').attachShadow({ mode: 'open' });
+      s3.innerHTML = '<slot name="top"></slot><input id="formSecret" type="text" value="pw"><slot name="bot"></slot>';
+    </script>
+  </body></html>`,
+  async ({ host, next, subscription_id }) => {
+    await settle(200);
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      obs.protect.call(document.getElementById('vaultHost').shadowRoot.getElementById('shadowSecret'));
+      obs.protect.call(document.getElementById('slottedSecret'));
+      obs.protect.call(document.getElementById('formHost').shadowRoot.getElementById('formSecret'));
+      return true;
+    })()`);
+    await next();
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const s2 = document.getElementById('slotHost').shadowRoot;
+      return {
+        lBefore: obs.idOfNode.call(document.getElementById('lBefore').firstChild),
+        lAfter: obs.idOfNode.call(document.getElementById('lAfter').firstChild),
+        sBefore: obs.idOfNode.call(s2.getElementById('sBefore').firstChild),
+        sAfter: obs.idOfNode.call(s2.getElementById('sAfter').firstChild),
+        fTop: obs.idOfNode.call(document.getElementById('fTop').firstChild),
+        fBot: obs.idOfNode.call(document.getElementById('fBot').firstChild),
+      };
+    })()`);
+    for (const [k, v] of Object.entries(ids)) assert.ok(v, `missing mirrored text id for ${k}`);
+
+    const trySelect = (a, ao, b, bo) => host.mirror.v2.evaluate(stream.world, `(() => {
+      try { return { ok: ${stream.world.ref}.select({ anchor_id: ${JSON.stringify(a)}, anchor_offset: ${ao}, focus_id: ${JSON.stringify(b)}, focus_offset: ${bo} }) }; }
+      catch (e) { return { ok: false, error: String(e?.message ?? e) }; }
+    })()`);
+
+    // Protected-crossing selections must all be refused.
+    const lightSpan = await trySelect(ids.lBefore, 0, ids.lAfter, 5);
+    assert.equal(lightSpan.ok, false, `light selection spanning ShadowRoot mask must be refused, got ${JSON.stringify(lightSpan)}`);
+    assert.match(lightSpan.error, /intersects protected content/);
+
+    const shadowSpan = await trySelect(ids.sBefore, 0, ids.sAfter, 3);
+    assert.equal(shadowSpan.ok, false, `shadow selection spanning slotted mask must be refused, got ${JSON.stringify(shadowSpan)}`);
+    assert.match(shadowSpan.error, /intersects protected content/);
+
+    const slotSpan = await trySelect(ids.fTop, 0, ids.fBot, 6);
+    assert.equal(slotSpan.ok, false, `light selection spanning top->bot slots across shadow password must be refused, got ${JSON.stringify(slotSpan)}`);
+    assert.match(slotSpan.error, /intersects protected content/);
+
+    // Controls: selections not crossing any mask (including inside a sibling slot of #formHost) must succeed.
+    const safeLight = await trySelect(ids.lBefore, 0, ids.lBefore, 5);
+    assert.equal(safeLight.ok, true, `safe light selection must succeed, got ${JSON.stringify(safeLight)}`);
+    const safeShadow = await trySelect(ids.sBefore, 0, ids.sBefore, 5);
+    assert.equal(safeShadow.ok, true, `safe shadow selection must succeed, got ${JSON.stringify(safeShadow)}`);
+    const safeSlotHeader = await trySelect(ids.fTop, 0, ids.fTop, 6);
+    assert.equal(safeSlotHeader.ok, true, `safe selection inside header slot of host with sibling shadow password must succeed, got ${JSON.stringify(safeSlotHeader)}`);
+  },
+  {},
+));
+
+test('MP-08/MP-10 Row 1449: BrowserResponseBodies reads same-origin iframe and srcdoc no-store stylesheets and images with intact UTF-8', () => mirrored(
+  `<iframe id="f1" src="/child.html" style="width:200px;height:80px;border:0"></iframe>
+   <iframe id="f2" srcdoc="<link rel=stylesheet href=http://localhost:PORT/sd.css><p id=sd>S</p>" style="width:200px;height:80px;border:0"></iframe>`,
+  async ({ host, subscription_id, next, evaluate }) => {
+    const packet = await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const port = await evaluate('location.port');
+    const childCssUrl = `http://localhost:${port}/child.css`;
+    const sdCssUrl = `http://localhost:${port}/sd.css`;
+    const childImgUrl = `http://127.0.0.1:${port}/child.png`;
+    const sheets = host.browser.responseBodies.stylesheets(stream.world);
+    assert.ok(sheets.includes(childCssUrl), `stylesheets(world) must include same-origin iframe CDN stylesheet; got ${JSON.stringify(sheets)}`);
+    assert.ok(sheets.includes(sdCssUrl), `stylesheets(world) must include same-origin srcdoc CDN stylesheet; got ${JSON.stringify(sheets)}`);
+    const source1 = stream.world.sheetSources?.get(childCssUrl);
+    const source2 = stream.world.sheetSources?.get(sdCssUrl);
+    assert.ok(source1?.includes('→'), `child.css source must be populated via BrowserResponseBodies prefetch with UTF-8 arrow; got ${JSON.stringify(source1)}`);
+    assert.ok(source2?.includes('★'), `sd.css source must be populated via BrowserResponseBodies prefetch with UTF-8 star; got ${JSON.stringify(source2)}`);
+    // Load a fresh no-store image inside the same-origin iframe and verify BrowserResponseBodies reads it directly.
+    await evaluate(`new Promise((resolve, reject) => {
+      const doc = document.getElementById('f1').contentDocument;
+      const img = doc.createElement('img');
+      img.onload = () => resolve(true);
+      img.onerror = () => reject(new Error('img load failed'));
+      img.src = '/child.png';
+      doc.body.appendChild(img);
+    })`);
+    const img1 = await host.browser.responseBodies.read(stream.world, childImgUrl);
+    assert.ok(img1 && img1.length > 20, 'same-origin iframe no-store PNG must read from BrowserResponseBodies');
+    const allCss = JSON.stringify([...(packet.nodes ?? []), ...(packet.ops ?? [])]);
+    assert.ok(allCss.includes('→'), `mirrored iframe CSS must preserve UTF-8 arrow`);
+    assert.ok(allCss.includes('★'), `mirrored srcdoc CSS must preserve UTF-8 star`);
+
+    // Simulate attaching to an already-loaded tab (no Page.frameNavigated replay for top):
+    // clear tracked frames, re-run real configurePageTargetSession(..., seedFrame=true),
+    // then dynamically append a new same-origin iframe loading a no-store stylesheet.
+    const tabId = host.tabs.keys().next().value;
+    const targetId = host.tabs.get(tabId).target_id;
+    host.browser.responseBodies.drop(stream.world.sessionId);
+    host.browser.pageFramesByTarget.delete(targetId);
+    host.browser.documentIdsByTarget.delete(targetId);
+    await host.browser.configurePageTargetSession(stream.world.connection, stream.world.sessionId, targetId, true);
+    await evaluate(`new Promise((resolve, reject) => {
+      const f = document.createElement('iframe');
+      f.onload = () => resolve(true);
+      f.onerror = () => reject(new Error('late iframe load failed'));
+      f.src = '/late.html';
+      document.body.appendChild(f);
+    })`);
+    const lateCssUrl = `http://localhost:${port}/late.css`;
+    const lateSheets = host.browser.responseBodies.stylesheets(stream.world);
+    assert.ok(lateSheets.includes(lateCssUrl), `after cold attach seeding, stylesheets(world) must include dynamically appended iframe stylesheet; got ${JSON.stringify(lateSheets)}`);
+    const lateCss = (await host.browser.responseBodies.read(stream.world, lateCssUrl))?.toString('utf8');
+    assert.ok(lateCss?.includes('✓'), `after cold attach seeding, read(world, late.css) must return UTF-8 body; got ${JSON.stringify(lateCss)}`);
+  },
+  {
+    '/child.html': {
+      type: 'text/html',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `<!doctype html><link rel="stylesheet" href="http://localhost:PORT/child.css"><p class="b">Hi</p>`,
+    },
+    '/child.css': {
+      type: 'text/css; charset=utf-8',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `.b{color:rgb(12,34,56)}.b::after{content:"→"}`,
+    },
+    '/sd.css': {
+      type: 'text/css; charset=utf-8',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `#sd::after{content:"★"}`,
+    },
+    '/late.html': {
+      type: 'text/html',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `<!doctype html><link rel="stylesheet" href="http://localhost:PORT/late.css"><p class="l">Late</p>`,
+    },
+    '/late.css': {
+      type: 'text/css; charset=utf-8',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `.l::after{content:"✓"}`,
+    },
+    '/child.png': {
+      type: 'image/png',
+      headers: { 'Cache-Control': 'no-store' },
+      binary: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAFklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC', 'base64'),
+    },
+  },
+));
+
+
+test('MP-08/MP-10 Row 1449: fullscreenOccluded handles Shadow DOM fullscreenElement, slotted canvases, and cross-realm iframes', () => mirrored(
+  `<style>body{margin:0}canvas{display:block;width:120px;height:80px}</style>
+   <div id="host"><canvas id="slottedPlayer" width="120" height="80"></canvas></div>
+   <canvas id="outsideCanvas" width="120" height="80"></canvas>
+   <iframe id="fr" allowfullscreen style="width:200px;height:140px;border:0" srcdoc="<!doctype html><style>body{margin:0}canvas{display:block;width:120px;height:80px}</style><div id=ifHost></div>"></iframe>
+   <script>
+     const draw = c => { const g = c.getContext('2d'); g.fillStyle = '#08c'; g.fillRect(0, 0, c.width, c.height); };
+     draw(document.getElementById('slottedPlayer'));
+     draw(document.getElementById('outsideCanvas'));
+     const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+     sr.innerHTML = '<div id="fsBox"><slot></slot></div><canvas id="ambient" style="position:fixed;left:0;top:0;width:120px;height:80px" width="120" height="80"></canvas>';
+     draw(sr.getElementById('ambient'));
+     window.addEventListener('load', () => {
+       const fdoc = document.getElementById('fr').contentDocument;
+       const fsr = fdoc.getElementById('ifHost').attachShadow({ mode: 'open' });
+       fsr.innerHTML = '<canvas id="ifShadowCanvas" width="120" height="80"></canvas>';
+       draw(fsr.getElementById('ifShadowCanvas'));
+     });
+   </script>`,
+  async ({ host, subscription_id, tab_id, next }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(tab_id).target_id);
+    const userEval = async expression => {
+      const reply = await connection.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, userGesture: true }, sessionId);
+      assert(!reply.exceptionDetails, `userEval failed: ${reply.exceptionDetails?.exception?.description}`);
+      return reply.result.value;
+    };
+
+    // 1) Enter real fullscreen on #fsBox INSIDE #host.shadowRoot:
+    //    - #slottedPlayer (slotted into #fsBox) must stay visible (NOT occluded)
+    //    - #ambient (sibling inside SAME #host.shadowRoot outside #fsBox) MUST be occluded
+    //    - #outsideCanvas (outside #host) MUST be occluded
+    const fs1 = await userEval(`(async () => {
+      const sr = document.getElementById('host').shadowRoot;
+      await sr.getElementById('fsBox').requestFullscreen();
+      return { docFs: document.fullscreenElement?.id ?? null, srFs: sr.fullscreenElement?.id ?? null };
+    })()`);
+    assert.equal(fs1.docFs, 'host');
+    assert.equal(fs1.srFs, 'fsBox');
+    const boxes1 = await host.mirror.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const ids = new Set(obs.regionBoxes().map(b => b.id));
+      const sr = document.getElementById('host').shadowRoot;
+      return {
+        slottedIn: ids.has(obs.idOfNode.call(document.getElementById('slottedPlayer'))),
+        ambientIn: ids.has(obs.idOfNode.call(sr.getElementById('ambient'))),
+        outsideIn: ids.has(obs.idOfNode.call(document.getElementById('outsideCanvas'))),
+      };
+    })()`);
+    assert.equal(boxes1.slottedIn, true, 'slotted canvas inside Shadow DOM fullscreenElement must NOT be occluded');
+    assert.equal(boxes1.ambientIn, false, 'sibling canvas inside same ShadowRoot outside fullscreenElement MUST be occluded');
+    assert.equal(boxes1.outsideIn, false, 'outside canvas MUST be occluded');
+    await userEval(`document.exitFullscreen()`);
+
+    // 2) Enter real fullscreen on #ifHost inside same-origin <iframe>:
+    //    - #ifShadowCanvas inside #ifHost.shadowRoot (cross-realm ShadowRoot!) must NOT be occluded
+    const fs2 = await userEval(`(async () => {
+      const fdoc = document.getElementById('fr').contentDocument;
+      await fdoc.getElementById('ifHost').requestFullscreen();
+      return { fFs: fdoc.fullscreenElement?.id ?? null };
+    })()`);
+    assert.equal(fs2.fFs, 'ifHost');
+    const boxes2 = await host.mirror.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const ids = new Set(obs.regionBoxes().map(b => b.id));
+      const fdoc = document.getElementById('fr').contentDocument;
+      const c = fdoc.getElementById('ifHost').shadowRoot.getElementById('ifShadowCanvas');
+      return { ifShadowIn: ids.has(obs.idOfNode.call(c)) };
+    })()`);
+    assert.equal(boxes2.ifShadowIn, true, 'canvas inside cross-realm iframe ShadowRoot under iframe fullscreenElement must NOT be occluded');
+    await userEval(`document.getElementById('fr').contentDocument.exitFullscreen()`);
+  },
+  {},
+));
+
+
+test('MP-08/MP-10 Row 1449: observer focus() and blur() support delegatesFocus Shadow hosts while still refusing real redirects', () => mirrored(
+  `<div id="dfHost" tabindex="0"></div>
+   <div id="nestedOuter" tabindex="0"></div>
+   <div id="noDfHost" tabindex="0"></div>
+   <div id="mixedOuter" tabindex="0"></div>
+   <button id="redirBtn">Redir</button>
+   <button id="otherBtn">Other</button>
+   <script>
+     const sr1 = document.getElementById('dfHost').attachShadow({ mode: 'open', delegatesFocus: true });
+     sr1.innerHTML = '<input id="dfInput" type="text">';
+
+     const outerSr = document.getElementById('nestedOuter').attachShadow({ mode: 'open', delegatesFocus: true });
+     outerSr.innerHTML = '<div id="nestedInner" tabindex="0"></div>';
+     const innerSr = outerSr.getElementById('nestedInner').attachShadow({ mode: 'open', delegatesFocus: true });
+     innerSr.innerHTML = '<input id="nestedInput" type="text">';
+
+     const noDfHost = document.getElementById('noDfHost');
+     const noDfSr = noDfHost.attachShadow({ mode: 'open', delegatesFocus: false });
+     noDfSr.innerHTML = '<input id="noDfInput" type="text">';
+     noDfHost.addEventListener('focus', () => noDfSr.getElementById('noDfInput').focus());
+
+     const mixedSr = document.getElementById('mixedOuter').attachShadow({ mode: 'open', delegatesFocus: true });
+     mixedSr.innerHTML = '<div id="mixedInner" tabindex="0"></div>';
+     const mixedInner = mixedSr.getElementById('mixedInner');
+     const mixedInnerSr = mixedInner.attachShadow({ mode: 'open', delegatesFocus: false });
+     mixedInnerSr.innerHTML = '<input id="mixedInput" type="text">';
+     mixedInner.addEventListener('focus', () => mixedInnerSr.getElementById('mixedInput').focus());
+
+     document.getElementById('redirBtn').addEventListener('focus', () => document.getElementById('otherBtn').focus());
+   </script>`,
+  async ({ host, subscription_id, next }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const out = await host.mirror.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const idOf = el => obs.idOfNode.call(el);
+      const tryFocus = el => { try { return { ok: obs.focus({ node_id: idOf(el) }), active: document.activeElement?.id ?? null }; } catch (e) { return { ok: false, err: e.message }; } };
+      const dfHost = document.getElementById('dfHost');
+      const r1 = tryFocus(dfHost);
+      const b1 = obs.blur({ node_id: idOf(dfHost) });
+      const afterB1 = document.activeElement?.id ?? null;
+
+      const nestedOuter = document.getElementById('nestedOuter');
+      const r2 = tryFocus(nestedOuter);
+      const b2 = obs.blur({ node_id: idOf(nestedOuter) });
+      const afterB2 = document.activeElement?.id ?? null;
+
+      const r3 = tryFocus(document.getElementById('redirBtn'));
+      const r4 = tryFocus(document.getElementById('noDfHost'));
+      const r5 = tryFocus(document.getElementById('mixedOuter'));
+      return { r1, b1, afterB1, r2, b2, afterB2, r3, r4, r5 };
+    })()`);
+
+    assert.equal(out.r1.ok, true, `delegatesFocus host focus() must succeed; got ${JSON.stringify(out.r1)}`);
+    assert.equal(out.b1, true, 'delegatesFocus host blur() must return true');
+    assert.equal(out.afterB1, '', 'delegatesFocus host blur() must clear activeElement');
+    assert.equal(out.r2.ok, true, `nested delegatesFocus host focus() must succeed; got ${JSON.stringify(out.r2)}`);
+    assert.equal(out.b2, true, 'nested delegatesFocus host blur() must return true');
+    assert.equal(out.afterB2, '', 'nested delegatesFocus host blur() must clear activeElement');
+    assert.equal(out.r3.ok, false, 'real focus redirect to sibling button must still refuse');
+    assert.match(out.r3.err ?? '', /mirror2 focus redirected/);
+    assert.equal(out.r4.ok, false, 'non-delegatesFocus host redirecting into shadow must still refuse');
+    assert.match(out.r4.err ?? '', /mirror2 focus redirected/);
+    assert.equal(out.r5.ok, false, 'delegatesFocus host over non-delegatesFocus redirecting inner host must still refuse');
+    assert.match(out.r5.err ?? '', /mirror2 focus redirected/);
+  },
+  {},
+));
+
+
+test('Row 1449: observer point/clip distinguishes will-change token boundaries, will-change:contain, and :fullscreen top-layer escape', () => mirrored(
+  `<style>
+    body { margin: 0; }
+    .wrap { margin: 20px; width: 200px; height: 60px; overflow: hidden; }
+    .fixedBtn { position: fixed; left: 320px; top: 40px; width: 100px; height: 30px; }
+    .absBtn { position: absolute; left: 320px; top: 120px; width: 100px; height: 30px; }
+  </style>
+  <div class="wrap" style="will-change: transform-origin"><button id="bOrigin" class="fixedBtn">Origin</button></div>
+  <div class="wrap" style="will-change: perspective-origin"><button id="bPersp" class="absBtn">Persp</button></div>
+  <div class="wrap" style="will-change: contain-intrinsic-size"><button id="bCis" class="fixedBtn" style="top: 80px">Cis</button></div>
+  <div class="wrap" style="will-change: opacity, contain"><button id="bContain" class="fixedBtn">Contain</button></div>
+  <div id="fsWrap" style="position: relative; overflow: hidden; transform: translateZ(0); width: 100px; height: 50px; margin-left: 20px">
+    <div id="fsBox" style="width: 100px; height: 50px; background: #222">
+      <button id="fsBtn" style="position: absolute; left: 500px; top: 300px; width: 100px; height: 40px">FS</button>
+    </div>
+  </div>`,
+  async ({ next, host, subscription_id, tab_id }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = host.tabs.get(tab_id);
+    const probePoint = (id, x, y) => host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const el = document.getElementById(${JSON.stringify(id)});
+      const nodeId = obs.idOfNode.call(el);
+      try {
+        return { ok: true, pt: obs.point({ node_id: nodeId, x: ${x}, y: ${y} }) };
+      } catch (error) {
+        return { ok: false, message: String(error?.message || error) };
+      }
+    })()`);
+
+    // 1) Hyphenated will-change tokens must NOT trap fixed/absolute children.
+    const rOrigin = await probePoint('bOrigin', 50, 15);
+    assert.equal(rOrigin.ok, true, `will-change:transform-origin must not clip fixed child: ${rOrigin.message}`);
+    assert.deepEqual([rOrigin.pt.x, rOrigin.pt.y], [370, 55]);
+
+    const rPersp = await probePoint('bPersp', 50, 15);
+    assert.equal(rPersp.ok, true, `will-change:perspective-origin must not clip absolute child: ${rPersp.message}`);
+    assert.deepEqual([rPersp.pt.x, rPersp.pt.y], [370, 135]);
+
+    const rCis = await probePoint('bCis', 50, 15);
+    assert.equal(rCis.ok, true, `will-change:contain-intrinsic-size must not clip fixed child: ${rCis.message}`);
+    assert.deepEqual([rCis.pt.x, rCis.pt.y], [370, 95]);
+
+    // 2) will-change:contain DOES establish a fixed containing block and clips outside overflow:hidden.
+    const rContain = await probePoint('bContain', 50, 15);
+    assert.equal(rContain.ok, false, 'will-change:contain must clip fixed child outside overflow:hidden');
+    assert.match(rContain.message, /mirror2 offscreen node/);
+
+    // 3) Before fullscreen, #fsBtn is clipped by #fsWrap (100x50 overflow:hidden).
+    const rFsBefore = await probePoint('fsBtn', 50, 20);
+    assert.equal(rFsBefore.ok, false, 'before fullscreen, #fsBtn must stay clipped by #fsWrap');
+    assert.match(rFsBefore.message, /mirror2 offscreen node/);
+
+    // 4) Enter real fullscreen via CDP userGesture -> #fsBtn escapes #fsWrap clip.
+    const { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
+    const fsEnter = await connection.send('Runtime.evaluate', {
+      expression: `(async () => { const b = document.getElementById('fsBox'); await b.requestFullscreen(); return document.fullscreenElement?.id || null; })()`,
+      awaitPromise: true,
+      returnByValue: true,
+      userGesture: true,
+    }, sessionId);
+    assert.equal(fsEnter.exceptionDetails, undefined);
+    assert.equal(fsEnter.result.value, 'fsBox', 'real Fullscreen API entered #fsBox');
+
+    const rFsAfter = await probePoint('fsBtn', 50, 20);
+    assert.equal(rFsAfter.ok, true, `fullscreen descendant must escape ancestor overflow:hidden: ${rFsAfter.message}`);
+    assert.deepEqual([rFsAfter.pt.x, rFsAfter.pt.y], [550, 320]);
+  },
+  {},
+));
+
+test('Row 1449: Shadow DOM scroller prepareScroll fences slotted canvas lease in real Chrome while sparing same-shadow and external canvases', () => mirrored(
+  `<style>body { margin: 0; display: flex; gap: 16px; }</style>
+  <div id="scrollHost"><canvas id="slottedCanvas" width="120" height="80" style="display:block;width:120px;height:80px"></canvas></div>
+  <canvas id="extCanvas" width="120" height="80" style="display:block;width:120px;height:80px"></canvas>
+  <script>
+    const draw = (c, color) => { const g = c.getContext('2d'); g.fillStyle = color; g.fillRect(0, 0, c.width, c.height); };
+    draw(document.getElementById('slottedCanvas'), '#2563eb');
+    draw(document.getElementById('extCanvas'), '#16a34a');
+    const sr = document.getElementById('scrollHost').attachShadow({ mode: 'open' });
+    sr.innerHTML = '<div style="display:flex;gap:12px"><div id="scroller" style="width:160px;height:100px;overflow:auto"><div style="height:400px"><slot></slot></div></div><canvas id="sibShadowCanvas" width="120" height="80" style="display:block;width:120px;height:80px"></canvas></div>';
+    draw(sr.getElementById('sibShadowCanvas'), '#d97706');
+  </script>`,
+  async ({ next, host, subscription_id, generation, tab_id }) => {
+    const first = await next();
+    await settle(150);
+    const ready = await next().catch(() => first);
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = host.tabs.get(tab_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const sr = document.getElementById('scrollHost').shadowRoot;
+      return {
+        scroller: obs.idOfNode.call(sr.getElementById('scroller')),
+        slotted: obs.idOfNode.call(document.getElementById('slottedCanvas')),
+        sibShadow: obs.idOfNode.call(sr.getElementById('sibShadowCanvas')),
+        ext: obs.idOfNode.call(document.getElementById('extCanvas')),
+      };
+    })()`);
+    assert(ids.scroller && ids.slotted && ids.sibShadow && ids.ext, `all ids mirrored: ${JSON.stringify(ids)}`);
+    const seq = ready.sequence || first.sequence;
+    const mkTarget = region_id => ({ mirror_subscription_id: subscription_id, document_id: tab.document_id, generation, sequence: seq, region_id });
+    const leases = {};
+    const ended = { slotted: 0, sibShadow: 0, ext: 0 };
+    try {
+      for (const key of ['slotted', 'sibShadow', 'ext']) {
+        const lease = await host.mirror.v2.regions.resolve(mkTarget(ids[key]), stream.scope);
+        lease.attachDisplay({ subscription_id: `disp-${key}`, observed_by: stream.scope, tab_id, endLease() { ended[key]++; }, close() {} });
+        leases[key] = lease;
+      }
+      const watched = host.mirror.v2.regions.prepareScroll(stream, ids.scroller);
+      assert.deepEqual(watched, [ids.slotted], 'Shadow DOM scroller must watch slotted light-DOM canvas only');
+      assert.equal(ended.slotted, 1, 'slotted canvas direct lease must end on Shadow DOM container scroll');
+      assert.equal(ended.sibShadow, 0, 'same-shadow sibling canvas outside scroller must stay untouched');
+      assert.equal(ended.ext, 0, 'external sibling canvas must stay untouched');
+    } finally {
+      for (const lease of Object.values(leases)) await lease.close();
+    }
+  },
+  {},
+));
+
+test('Row 1449: external SVG sprite preserves root <svg> attributes and CDATA <style>/<text> while stripping embedded javascript:', () => mirrored(
+  '<svg width="40" height="40"><use id="u" href="/sprite-cdata.svg#icon" width="40" height="40"/></svg>',
+  async ({ next, evaluate }) => {
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const packets = [await next()];
+    const use = rows(packets[0].nodes).find(r => r.tag === 'use');
+    assert.equal(use?.attrs?.href, '#icon');
+    assert.match(use?.res ?? '', /^r[0-9]+$/);
+    for (let i = 0; i < 6 && !packets.some(p => p.resources.some(r => r.key === use.res)); i++) packets.push(await next(1000));
+    const res = packets.flatMap(p => p.resources).find(r => r.key === use.res);
+    assert.ok(res?.data_base64, 'sanitized SVG sprite resource must arrive');
+    const text = Buffer.from(res.data_base64, 'base64').toString('utf8');
+
+    // Parse in real Chrome DOMParser to verify valid XML, root attributes, CDATA text/style, and viewer-validator compatibility.
+    const parsed = await evaluate(`(() => {
+      const xml = ${JSON.stringify(text)};
+      const doc = new DOMParser().parseFromString(xml, 'image/svg+xml');
+      const root = doc.documentElement;
+      const nodes = [root, ...root.querySelectorAll('*')];
+      const badNodeTypes = [];
+      const badAttrs = [];
+      for (const el of nodes) {
+        for (const ch of el.childNodes) if (ch.nodeType !== 1 && ch.nodeType !== 3) badNodeTypes.push(ch.nodeType);
+        for (const { name, value } of el.attributes) {
+          const lower = name.toLowerCase();
+          if (lower.startsWith('on') || /javascript:/i.test(value) || /evil\\.test/i.test(value)) badAttrs.push([name, value]);
+        }
+      }
+      return {
+        tag: root?.localName,
+        ns: root?.namespaceURI,
+        parserError: !!doc.querySelector('parsererror'),
+        rootId: root?.getAttribute('id'),
+        rootViewBox: root?.getAttribute('viewBox'),
+        rootFill: root?.getAttribute('fill'),
+        rootStroke: root?.getAttribute('stroke'),
+        rootStrokeWidth: root?.getAttribute('stroke-width'),
+        rootClass: root?.getAttribute('class'),
+        rootStyle: root?.getAttribute('style') ?? '',
+        styleText: doc.querySelector('style')?.textContent ?? '',
+        labelText: doc.querySelector('text')?.textContent ?? '',
+        badNodeTypes,
+        badAttrs,
+      };
+    })()`);
+
+    assert.equal(parsed.parserError, false, `sprite XML must parse cleanly: ${text}`);
+    assert.equal(parsed.tag, 'svg');
+    assert.equal(parsed.ns, 'http://www.w3.org/2000/svg');
+    assert.equal(parsed.rootId, 'root-badge', `root <svg id> must be preserved (${text})`);
+    assert.equal(parsed.rootViewBox, '0 0 24 24', 'root <svg viewBox> must be preserved');
+    assert.equal(parsed.rootFill, 'none', 'root <svg fill> must be preserved');
+    assert.equal(parsed.rootStroke, 'currentColor', 'root <svg stroke> must be preserved');
+    assert.equal(parsed.rootStrokeWidth, '2', 'root <svg stroke-width> must be preserved');
+    assert.equal(parsed.rootClass, 'icon-set', 'root <svg class> must be preserved');
+    assert.match(parsed.rootStyle, /color:\s*rgb\(12,\s*34,\s*56\)/, `root <svg style> must preserve safe rules (${parsed.rootStyle})`);
+    assert.match(parsed.styleText, /\.st0\s*\{\s*fill:\s*rgb\(10,\s*120,\s*200\)/, `CDATA <style> rule must survive (${parsed.styleText})`);
+    assert.equal(parsed.labelText, 'OK', `CDATA <text> content must survive (${parsed.labelText})`);
+    assert.deepEqual(parsed.badNodeTypes, [], 'emitted sprite must contain only element/text nodes');
+    assert.deepEqual(parsed.badAttrs, [], `emitted sprite must strip on*, embedded javascript:, and evil.test (${JSON.stringify(parsed.badAttrs)})`);
+    assert.ok(!text.includes('evil.test'), 'external URLs in root style and CDATA style must be stripped');
+    assert.ok(!/javascript:/i.test(text), 'embedded javascript: substrings must be stripped so viewer validator accepts sprite');
+  },
+  {
+    '/sprite-cdata.svg': {
+      type: 'image/svg+xml',
+      body: '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" id="root-badge" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="icon-set" style="color: rgb(12, 34, 56); background: url(http://evil.test/root.png)" onclick="alert(1)" data-note="see javascript:alert(1)"><style><![CDATA[.st0{fill:rgb(10,120,200)} .bad{background:url(http://evil.test/cdata.png)}]]></style><symbol id="icon" viewBox="0 0 24 24"><path class="st0" d="M2 2 L22 22" data-desc="prefix javascript:bad"/><text><![CDATA[OK]]></text></symbol></svg>',
+    },
+  },
+));
+
+test('Row 1449: Shadow DOM wrapper attr mutations end direct leases and break steadiness for slotted canvas in real Chrome', () => mirrored(
+  `<style>body{margin:0;position:relative}</style>
+   <div id="host" style="position:absolute;left:10px;top:10px">
+     <canvas id="slotted" width="80" height="60" style="display:block;width:80px;height:60px"></canvas>
+   </div>
+   <canvas id="external" width="80" height="60" style="position:absolute;left:240px;top:10px;display:block;width:80px;height:60px"></canvas>
+   <script>
+     const host = document.getElementById('host');
+     const sr = host.attachShadow({ mode: 'open' });
+     sr.innerHTML = '<div id="wrap" style="padding:4px"><slot></slot></div><canvas id="shadowSib" width="80" height="60" style="display:block;margin-top:12px;width:80px;height:60px"></canvas>';
+     for (const c of [document.getElementById('slotted'), document.getElementById('external'), sr.getElementById('shadowSib')]) {
+       const g = c.getContext('2d'); g.fillStyle = '#08a'; g.fillRect(0, 0, 80, 60);
+     }
+     window.__sr = sr;
+   </script>`,
+  async ({ host, subscription_id, generation, next, evaluate }) => {
+    await next();
+    await evaluate(`document.body.setAttribute('data-ready', '1'); true`);
+    const warm = await next(1000);
+    const stream = host.mirror.streams.get(subscription_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        slotted: obs.idOfNode.call(document.getElementById('slotted')),
+        shadowSib: obs.idOfNode.call(document.getElementById('host').shadowRoot.getElementById('shadowSib')),
+        external: obs.idOfNode.call(document.getElementById('external')),
+      };
+    })()`);
+    assert.ok(ids.slotted && ids.shadowSib && ids.external);
+
+    const open = async (region_id, subId) => {
+      const lease = await host.mirror.v2.regions.resolve({
+        mirror_subscription_id: subscription_id, generation, document_id: stream.document_id, sequence: warm.sequence, region_id,
+      }, stream.scope);
+      let ended = 0;
+      const disp = { subscription_id: subId, observed_by: stream.scope, tab_id: stream.tab_id, endLease: () => { ended++; }, close() {} };
+      host.displays.set(subId, disp);
+      lease.attachDisplay(disp);
+      return { lease, disp, ended: () => ended };
+    };
+    const slotted = await open(ids.slotted, 'disp-slotted');
+    const shadowSib = await open(ids.shadowSib, 'disp-shadow');
+    const external = await open(ids.external, 'disp-external');
+    try {
+      // 1. Non-layout attribute mutation on Shadow DOM wrapper around <slot> breaks steadiness for slotted canvas only.
+      await evaluate(`window.__sr.getElementById('wrap').setAttribute('data-state', 'active'); true`);
+      await next(1000);
+      assert.equal(slotted.lease.isSteady(), false, 'slotted canvas must break steadiness on shadow wrapper data-state attr');
+      assert.equal(shadowSib.lease.isSteady(), true, 'same-shadow sibling canvas must stay steady');
+      assert.equal(external.lease.isSteady(), true, 'external sibling canvas must stay steady');
+      assert.equal(await slotted.lease.publishCurrent(), true);
+      assert.equal(slotted.lease.isSteady(), true);
+
+      // 2. Layout-affecting style mutation on Shadow DOM wrapper ends slotted direct lease and retires moved crop, sparing siblings.
+      await evaluate(`window.__sr.getElementById('wrap').style.transform = 'translateX(40px)'; true`);
+      await next(1000);
+      await stream.chain;
+      assert.ok(slotted.ended() >= 1, 'slotted canvas direct lease must end on shadow wrapper transform style mutation');
+      assert.equal(slotted.lease.isAlive(), false, 'slotted canvas lease must retire after shadow wrapper moves it');
+      assert.equal(shadowSib.ended(), 0, 'same-shadow sibling direct lease must stay active');
+      assert.equal(shadowSib.lease.isAlive(), true, 'same-shadow sibling lease must stay alive');
+      assert.equal(external.ended(), 0, 'external sibling direct lease must stay active');
+      assert.equal(external.lease.isAlive(), true, 'external sibling lease must stay alive');
+    } finally {
+      for (const item of [slotted, shadowSib, external]) {
+        await item.lease.close().catch(() => {});
+        host.displays.delete(item.disp.subscription_id);
+      }
+    }
+  },
+  {},
+));
+
+test('Row 1449: first non-scroll delta after snapshot and navigation keeps direct region leases alive while real scrolls end them', () => mirrored(
+  `<style>body{margin:0;height:2000px}</style>
+   <div id="hud">0:00</div>
+   <canvas id="c" width="120" height="80" style="display:block;width:120px;height:80px"></canvas>
+   <script>const g=document.getElementById('c').getContext('2d');g.fillStyle='#0a8';g.fillRect(0,0,120,80);</script>`,
+  async ({ host, subscription_id, generation, next, evaluate }) => {
+    const openCanvas = async (seq, subId) => {
+      const stream = host.mirror.streams.get(subscription_id);
+      const cid = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.idOfNode.call(document.getElementById('c'))`);
+      assert.ok(cid, 'canvas mirror id must exist');
+      const lease = await host.mirror.v2.regions.resolve({
+        mirror_subscription_id: subscription_id, generation, document_id: stream.document_id, sequence: seq, region_id: cid,
+      }, stream.scope);
+      let ended = 0;
+      const disp = { subscription_id: subId, observed_by: stream.scope, tab_id: stream.tab_id, endLease: () => { ended++; }, close() {} };
+      host.displays.set(subId, disp);
+      lease.attachDisplay(disp);
+      return { lease, disp, ended: () => ended };
+    };
+
+    // 1. Fresh snapshot at [0,0]: first non-scroll HUD delta must NOT tear down the direct lease.
+    const snap1 = await next();
+    const r1 = await openCanvas(snap1.sequence, 'disp-p1');
+    let r2 = null;
+    try {
+      await evaluate(`document.getElementById('hud').textContent = '0:01'; true`);
+      await next(1000);
+      assert.equal(r1.ended(), 0, 'first non-scroll delta after snapshot must not end direct region lease');
+      assert.equal(r1.lease.isSteady(), true, 'first non-scroll delta after snapshot must keep lease steady');
+
+      // 2. Real page scroll to [0, 120] MUST end direct region lease.
+      await evaluate(`window.scrollTo(0, 120); true`);
+      await next(1000);
+      assert.ok(r1.ended() >= 1, 'real page scroll must end direct region lease');
+      await r1.lease.close();
+      host.displays.delete(r1.disp.subscription_id);
+
+      // 3. Navigate to /page2 (reset at [0,0]): stale page1 pageScroll [0,120] must NOT leak and kill page2 lease on first HUD delta.
+      await evaluate(`location.href = '/page2'; true`).catch(() => {});
+      for (let i = 0; i < 400 && await evaluate(`location.pathname === '/page2' && document.readyState === 'complete'`).catch(() => false) !== true; i++) await settle(25);
+      await host.request({ op: 'state' });
+      let snap2 = await next(4000);
+      for (let i = 0; i < 8 && !(snap2.reset && !snap2.fallback); i++) snap2 = await next(4000);
+      assert.equal(snap2.reset, true, 'navigation must emit reset snapshot');
+      assert.ok(!snap2.fallback, 'page2 snapshot must not be fallback');
+      r2 = await openCanvas(snap2.sequence, 'disp-p2');
+
+      await evaluate(`document.getElementById('hud').textContent = 'ready'; true`);
+      await next(1000);
+      assert.equal(r2.ended(), 0, 'first non-scroll delta after navigation must not inherit prior page scroll and end direct lease');
+      assert.equal(r2.lease.isSteady(), true, 'first non-scroll delta after navigation must keep lease steady');
+
+      // 4. Scrolling page2 to the exact prior page1 scroll offset [0, 120] MUST still be detected and end the lease.
+      await evaluate(`window.scrollTo(0, 120); true`);
+      await next(1000);
+      assert.ok(r2.ended() >= 1, 'real scroll on page2 to prior page1 scroll offset must end direct lease');
+    } finally {
+      for (const item of [r1, r2]) {
+        if (!item) continue;
+        await item.lease.close().catch(() => {});
+        host.displays.delete(item.disp.subscription_id);
+      }
+    }
+  },
+  {
+    '/page2': {
+      type: 'text/html',
+      body: `<!doctype html><style>body{margin:0;height:2000px}</style><div id="hud">p2</div><canvas id="c" width="120" height="80" style="display:block;width:120px;height:80px"></canvas><script>const g=document.getElementById('c').getContext('2d');g.fillStyle='#c40';g.fillRect(0,0,120,80);</script>`,
+    },
+  },
+));
+
+test('Row 1449: opaque CSS Color 4 overlays (oklch, display-p3) exclude covered canvases while translucent and /none overlays do not', () => mirrored(
+  `<style>
+     body { margin: 0; position: relative; }
+     canvas, .cover { position: absolute; width: 100px; height: 80px; display: block; }
+     #cOklch, #ovOklch { left: 10px; top: 10px; }
+     #cP3, #ovP3 { left: 130px; top: 10px; }
+     #cSemi, #ovSemi { left: 250px; top: 10px; }
+     #cNone, #ovNone { left: 370px; top: 10px; }
+     #ovOklch { background: oklch(0.25 0.05 260); }
+     #ovP3 { background: color(display-p3 0.1 0.2 0.3); }
+     #ovSemi { background: oklch(0.25 0.05 260 / 0.5); }
+     #ovNone { background: oklch(0.25 0.05 260 / none); }
+   </style>
+   <canvas id="cOklch" width="100" height="80"></canvas><div id="ovOklch" class="cover"></div>
+   <canvas id="cP3" width="100" height="80"></canvas><div id="ovP3" class="cover"></div>
+   <canvas id="cSemi" width="100" height="80"></canvas><div id="ovSemi" class="cover"></div>
+   <canvas id="cNone" width="100" height="80"></canvas><div id="ovNone" class="cover"></div>
+   <script>
+     for (const id of ['cOklch', 'cP3', 'cSemi', 'cNone']) {
+       const g = document.getElementById(id).getContext('2d');
+       g.fillStyle = '#08a'; g.fillRect(0, 0, 100, 80);
+     }
+   </script>`,
+  async ({ host, subscription_id, tab_id, next }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = host.tabs.get(tab_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        oklch: obs.idOfNode.call(document.getElementById('cOklch')),
+        p3: obs.idOfNode.call(document.getElementById('cP3')),
+        semi: obs.idOfNode.call(document.getElementById('cSemi')),
+        noneAlpha: obs.idOfNode.call(document.getElementById('cNone')),
+      };
+    })()`);
+    assert.ok(ids.oklch && ids.p3 && ids.semi && ids.noneAlpha);
+
+    const rOklch = await host.mirror.v2.regionBox(stream, tab, ids.oklch);
+    const rP3 = await host.mirror.v2.regionBox(stream, tab, ids.p3);
+    const rSemi = await host.mirror.v2.regionBox(stream, tab, ids.semi);
+    const rNone = await host.mirror.v2.regionBox(stream, tab, ids.noneAlpha);
+
+    assert.equal(rOklch?.missing, 'excluded', 'opaque oklch() overlay must exclude covered canvas');
+    assert.equal(rP3?.missing, 'excluded', 'opaque color(display-p3 ...) overlay must exclude covered canvas');
+    assert.equal(rSemi?.box?.id, ids.semi, 'translucent oklch(... / 0.5) overlay must keep canvas visible');
+    assert.equal(rNone?.box?.id, ids.noneAlpha, 'transparent oklch(... / none) overlay must keep canvas visible');
+  },
+  {},
+));
+
+test('MP-08/MP-10 Row 1449: programmatic blur in light DOM, Shadow DOM, and same-origin iframe wakes observer and clears focused', () => mirrored(
+  `<button id="lightBtn" type="button">Light</button>
+   <div id="host"></div>
+   <iframe id="sub" src="/sub" style="width:240px;height:80px;border:0"></iframe>
+   <script>
+     const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+     sr.innerHTML = '<button id="shadowBtn" type="button">Shadow</button>';
+   </script>`,
+  async ({ next, evaluate }) => {
+    await new Promise(resolve => setTimeout(resolve, 400));
+    const snap = await next(3000);
+    assert.equal(snap.reset, true);
+    // Wait for any initial post-snapshot settle packet so waitDrain(500) is genuinely idle.
+    await new Promise(resolve => setTimeout(resolve, 600));
+    const waitFocused = async (wantNonNull, label, trigger) => {
+      const pending = next(1500);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      const t0 = performance.now();
+      await trigger();
+      const pkt = await pending;
+      const elapsedMs = Math.round(performance.now() - t0);
+      assert.equal(wantNonNull ? pkt.focused !== null : pkt.focused === null, true, `${label}: expected focused ${wantNonNull ? '!== null' : '=== null'}, got ${pkt.focused} (${elapsedMs} ms)`);
+      assert.ok(elapsedMs < 300, `${label}: must wake immediately via focusin/focusout instead of waiting out 500 ms poll (took ${elapsedMs} ms)`);
+      return pkt.focused;
+    };
+
+    // 1. Light DOM button focus -> programmatic blur (must wake immediately via focusout, not wait for 500ms poll).
+    const lightId = await waitFocused(true, 'light focus', () => evaluate(`document.getElementById('lightBtn').focus(); true`));
+    assert.ok(lightId);
+    assert.equal(await waitFocused(false, 'light blur', () => evaluate(`document.getElementById('lightBtn').blur(); true`)), null);
+
+    // 2. Shadow DOM button focus -> programmatic blur.
+    const shadowId = await waitFocused(true, 'shadow focus', () => evaluate(`document.getElementById('host').shadowRoot.getElementById('shadowBtn').focus(); true`));
+    assert.ok(shadowId && shadowId !== lightId);
+    assert.equal(await waitFocused(false, 'shadow blur', () => evaluate(`document.getElementById('host').shadowRoot.getElementById('shadowBtn').blur(); true`)), null);
+
+    // 3. Same-origin iframe button focus -> programmatic blur.
+    const frameBtnId = await waitFocused(true, 'iframe focus', () => evaluate(`document.getElementById('sub').contentDocument.getElementById('frameBtn').focus(); true`));
+    assert.ok(frameBtnId && frameBtnId !== lightId && frameBtnId !== shadowId);
+    assert.equal(await waitFocused(false, 'iframe blur', () => evaluate(`document.getElementById('sub').contentDocument.getElementById('frameBtn').blur(); true`)), null);
+  },
+  { '/sub': { type: 'text/html', body: '<!doctype html><button id="frameBtn" type="button">Frame</button>' } },
+));
+
+test('MP-08/MP-10 Row 1449: first-paint cross-origin sheet shared with same-origin child iframe prunes against each document root', () => {
+  const pad = Array.from({ length: 1200 }, (_, i) => `.unused-pad-${i}{margin:${i % 10}px;padding:1px}`).join('\n');
+  const sharedCss = `.top-only{color:rgb(10,20,30)}\n.frame-only{background:rgb(40,50,60)}\n${pad}`;
+  return mirrored(
+    `<link rel="stylesheet" href="http://localhost:PORT/shared.css">
+     <div class="top-only">top</div>
+     <iframe id="sub" src="/child" style="width:240px;height:120px;border:0"></iframe>`,
+    async ({ next }) => {
+      await new Promise(resolve => setTimeout(resolve, 400));
+      const snap = await next(3000);
+      assert.equal(snap.reset, true);
+      const nodes = new Map();
+      let id = 0;
+      for (const row of snap.nodes) { id += row[0]; nodes.set(`n${id}`, { kind: row[1], tag: row[2], attrs: row[3] ?? {}, parent: row[4] ? `n${row[4]}` : null, css: row[5] }); }
+      const cssById = new Map();
+      for (const [nid, rec] of nodes) if (rec.tag === 'style' && rec.css) cssById.set(nid, rec.css);
+      for (const op of snap.ops ?? []) if (op.op === 'css' && typeof op.css === 'string') cssById.set(op.id, op.css);
+      // Collect additional css ops if deferred to next immediate packet, stopping once both style nodes are populated.
+      const styleIds = [...nodes.entries()].filter(([, rec]) => rec.tag === 'style').map(([nid]) => nid);
+      for (let i = 0; i < 4 && styleIds.some(sid => !cssById.has(sid)); i++) {
+        const pkt = await next(800);
+        for (const op of pkt.ops ?? []) if (op.op === 'css' && typeof op.css === 'string') cssById.set(op.id, op.css);
+      }
+      const allCss = [...cssById.values()];
+      assert.ok(allCss.length >= 2, `expected both top and child iframe stylesheets (got ${allCss.length})`);
+      assert.ok(allCss.some(text => text.includes('.top-only')), 'top document sheet must keep .top-only');
+      assert.ok(allCss.some(text => text.includes('.frame-only')), `same-origin child iframe sheet must keep .frame-only instead of reusing top-document prune (${allCss.map(s => s.slice(0, 80)).join(' | ')})`);
+    },
+    {
+      '/shared.css': { type: 'text/css', body: sharedCss },
+      '/child': { type: 'text/html', body: '<!doctype html><link rel="stylesheet" href="http://localhost:PORT/shared.css"><div class="frame-only">child</div>' },
+    },
+  );
+});
+
+test('MP-08/MP-10 Row 1449: initial snapshot collects ShadowRoot WAAPI fill:forwards styles and arms timer for running ShadowRoot WAAPI', () => mirrored(
+  `<div id="host"></div>
+   <script>
+     const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+     sr.innerHTML = '<div id="done" style="width:80px;height:40px;opacity:0">Done</div><div id="run" style="width:80px;height:40px;opacity:0">Run</div>';
+     sr.getElementById('done').animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1, fill: 'forwards' });
+     sr.getElementById('run').animate([{ opacity: 0.1 }, { opacity: 0.9 }], { duration: 2000, fill: 'forwards' });
+   </script>`,
+  async ({ next }) => {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const snap = await next(3000);
+    assert.equal(snap.reset, true);
+    const parsed = rows(snap.nodes);
+    const doneRec = parsed.find(r => r.attrs?.id === 'done');
+    const runRec = parsed.find(r => r.attrs?.id === 'run');
+    assert.ok(doneRec && runRec, 'both Shadow DOM animated elements must be in snapshot');
+    assert.match(doneRec.attrs?.style ?? '', /opacity\s*:\s*1\b/, `ShadowRoot fill:forwards WAAPI style must be present on initial snapshot (got ${JSON.stringify(doneRec.attrs?.style)})`);
+    assert.match(runRec.attrs?.style ?? '', /opacity\s*:\s*0\.[1-9]/, `ShadowRoot running WAAPI style must be present on initial snapshot (got ${JSON.stringify(runRec.attrs?.style)})`);
+
+    // Running ShadowRoot WAAPI animation must wake via armed waapiTimer (~100ms) without waiting out 500ms poll.
+    const t0 = performance.now();
+    const tick = await next(1500);
+    const dt = Math.round(performance.now() - t0);
+    const runOp = (tick.ops ?? []).find(op => op.op === 'attr' && op.id === runRec.id && op.name === 'style');
+    assert.ok(runOp, `running ShadowRoot WAAPI must emit style update op (dt=${dt} ms)`);
+    assert.ok(dt < 350, `running ShadowRoot WAAPI must tick promptly via waapiTimer instead of 500 ms poll (took ${dt} ms)`);
+  },
+  {},
+));
+
+test('MP-10: density-2 viewer preloads @media (min-resolution: 2dppx) nested inside CSS Nesting and @scope rules', () => mirrored(
+  `<style>
+    .hero {
+      width: 30px; height: 40px;
+      background-image: url("/one.svg");
+      @media (min-resolution: 2dppx) {
+        background-image: url("/nested-2x.svg");
+        &.featured { background-image: url("/feat-2x.svg"); }
+        &.absent { background-image: url("/absent-2x.svg"); }
+      }
+    }
+    @scope (.card) {
+      @media (min-resolution: 2dppx) {
+        :scope { background-image: url("/scope-2x.svg"); }
+        > .icon { background-image: url("/icon-2x.svg"); }
+      }
+    }
+    @scope (.missing) {
+      @media (min-resolution: 2dppx) {
+        :scope { background-image: url("/missing-scope-2x.svg"); }
+        .icon { background-image: url("/outside-scope-2x.svg"); }
+      }
+    }
+  </style>
+  <link rel="stylesheet" href="http://localhost:PORT/cross-nested.css">
+  <div class="hero featured"></div>
+  <div class="card"><span class="icon"></span></div>
+  <div class="cross-box"></div>`,
+  async ({ next, requested }) => {
+    const delivered = [];
+    const fills = () => new Set(delivered.map(r => /fill="#(\w+)"/.exec(Buffer.from(r.data_base64, 'base64').toString())?.[1]).filter(Boolean));
+    const expected = ['112233', '223344', '334455', '445566', '556677'];
+    for (let i = 0; i < 24 && !expected.every(c => fills().has(c)); i++) {
+      delivered.push(...(await next(400)).resources);
+    }
+    const got = fills();
+    for (const color of expected) {
+      assert.equal(got.has(color), true, `expected 2x CSS resource #${color} to arrive (got: ${[...got].join(',')})`);
+    }
+    assert.equal(requested.includes('/absent-2x.svg'), false, 'unmatched nested selector &.absent must not preload');
+    assert.equal(requested.includes('/missing-scope-2x.svg'), false, 'unmatched @scope (.missing) :scope must not preload');
+    assert.equal(requested.includes('/outside-scope-2x.svg'), false, 'ordinary .icon inside absent @scope (.missing) must not match .icon outside scope');
+  },
+  {
+    ...DENSITY_ROUTES,
+    '/nested-2x.svg': SVG('112233'),
+    '/feat-2x.svg': SVG('223344'),
+    '/scope-2x.svg': SVG('334455'),
+    '/icon-2x.svg': SVG('445566'),
+    '/x-nested-2x.svg': SVG('556677'),
+    '/absent-2x.svg': SVG('aa0000'),
+    '/missing-scope-2x.svg': SVG('bb0000'),
+    '/outside-scope-2x.svg': SVG('cc0000'),
+    '/cross-nested.css': {
+      type: 'text/css',
+      body: '.cross-box { background-image: url("/one.svg"); @media (min-resolution: 2dppx) { background-image: url("/x-nested-2x.svg"); } }',
+    },
+  },
+  { device_scale_factor: 2 },
+));
+
+test('MP-10: first-paint CSS pruning preserves CSSStyleRule blocks with matching nested rules (:is, :not, @media, @scope) while pruning unused nested blocks', () => {
+  const mkSheet = (prefix, r1, r2, r3, r4) => [
+    Array.from({ length: 1200 }, (_, i) => `.${prefix}-pad-unused-${i} { color: rgb(10, 20, 30); }`).join('\n'),
+    `.${prefix}-present-base { display: block; }`,
+    `.${prefix}-absent-is { color: red; :is(.present, &) { background-color: rgb(${r1}, 2, 3); } }`,
+    `.${prefix}-absent-not { color: red; .other:not(&) { border-top-width: ${r2}px; } }`,
+    `.${prefix}-absent-media { color: red; @media (min-width: 1px) { :is(.present, &) { padding-left: ${r3}px; } } }`,
+    `.${prefix}-absent-scope { color: red; @scope (.present) { :scope { margin-top: ${r4}px; } } }`,
+    `.${prefix}-absent-unused { color: red; &.child { opacity: 0.5; } @media (min-width: 1px) { color: blue; } }`,
+  ].join('\n');
+  const sameCss = mkSheet('same', 11, 17, 21, 29);
+  const crossCss = mkSheet('cross', 31, 37, 41, 49);
+  assert(sameCss.length > 36 * 1024 && crossCss.length > 36 * 1024, 'fixture sheets must exceed 32 KB FIRST_PAINT_SHEET threshold');
+  return mirrored(
+    `<link rel="stylesheet" href="/nested-same.css"><link rel="stylesheet" href="http://localhost:PORT/nested-cross.css"><div class="present same-present-base cross-present-base">p</div><div class="other">o</div>`,
+    async ({ next }) => {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const first = JSON.stringify(await next(0, true));
+      // Same-origin sheet (observer pruned())
+      assert.equal(first.includes('same-pad-unused-0'), false, 'same-origin sheet must be first-paint pruned');
+      assert.match(first, /rgb\(11,\s*2,\s*3\)/, 'same-origin must preserve nested :is(.present, &)');
+      assert.match(first, /17px/, 'same-origin must preserve nested .other:not(&)');
+      assert.match(first, /21px/, 'same-origin must preserve nested @media :is(.present, &)');
+      assert.match(first, /29px/, 'same-origin must preserve nested @scope (.present)');
+      assert.equal(first.includes('same-absent-unused'), false, 'same-origin must still prune unused nested rule');
+      // Cross-origin sheet (kernel cssRules() / prunedCss() / ruleSelectors())
+      assert.equal(first.includes('cross-pad-unused-0'), false, 'cross-origin sheet must be first-paint pruned');
+      assert.match(first, /rgb\(31,\s*2,\s*3\)/, 'cross-origin must preserve nested :is(.present, &)');
+      assert.match(first, /37px/, 'cross-origin must preserve nested .other:not(&)');
+      assert.match(first, /41px/, 'cross-origin must preserve nested @media :is(.present, &)');
+      assert.match(first, /49px/, 'cross-origin must preserve nested @scope (.present)');
+      assert.equal(first.includes('cross-absent-unused'), false, 'cross-origin must still prune unused nested rule');
+    },
+    {
+      '/nested-same.css': { type: 'text/css', body: sameCss },
+      '/nested-cross.css': { type: 'text/css', body: crossCss },
+    },
+  );
+});
+
+test('MP-10/MP-11: mirrorResourceType delivers SVGs with >512-byte license comments, post-DOCTYPE comments, and Illustrator DTD subsets', () => mirrored(
+  `<img id="lic" src="/license.svg" width="30" height="40">
+   <img id="post" src="/post-doctype.svg" width="30" height="40">
+   <img id="dtd" src="/illustrator-dtd.svg" width="30" height="40">`,
+  async ({ next }) => {
+    const view = imageViews(await next(), ['lic', 'post', 'dtd']);
+    const expected = [['lic', '114477', null], ['post', '225588', null], ['dtd', '336699', null]];
+    assert.deepEqual(await settleImages(next, view, expected), expected);
+  },
+  {
+    '/license.svg': {
+      type: 'image/svg+xml',
+      body: `<?xml version="1.0" encoding="UTF-8"?>\n<!-- ${'Apache License 2.0 header padding '.repeat(30)}-->\n<svg xmlns="http://www.w3.org/2000/svg" width="30" height="40"><path fill="#114477" d="M0 0h30v40H0z"/></svg>`,
+    },
+    '/post-doctype.svg': {
+      type: 'image/svg+xml',
+      body: `<?xml version="1.0"?>\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">\n<!-- Generator: Inkscape -->\n<?xml-stylesheet type="text/css" href="x.css"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="30" height="40"><path fill="#225588" d="M0 0h30v40H0z"/></svg>`,
+    },
+    '/illustrator-dtd.svg': {
+      type: 'image/svg+xml',
+      body: `<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [\n  <!ENTITY ns_svg "http://www.w3.org/2000/svg">\n]>\n<svg xmlns="http://www.w3.org/2000/svg" width="30" height="40"><path fill="#336699" d="M0 0h30v40H0z"/></svg>`,
+    },
+  },
+));
+
+test('Row 1449: SVG stack :target pinning handles dotted/colon fragment IDs and preserves ::target-text, :target-within, url(), strings, and comments', () => {
+  const stack = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><style>/* :target comment */
+svg > [id] { display: none; }
+svg > [id]:target { display: inline; }
+.icon\\: { display: none; }
+.icon\\::target { display: inline; }
+::target-text { fill: red; }
+g:target-within { opacity: 0.5; }
+.lbl::after { content: ":target"; }
+#dot { fill: url(#paint:target); }</style><defs><linearGradient id="paint:target"><stop offset="0" stop-color="#00aa00"/></linearGradient></defs><rect id="icon.home" width="24" height="24" fill="url(#paint:target)"/><circle id="ui:dot" cx="12" cy="12" r="10" fill="url(#paint:target)"/></svg>`;
+  return mirrored(
+    `<img id="a" src="/stack.svg#icon.home" width="24" height="24"><img id="b" src="/stack.svg#ui:dot" width="24" height="24">`,
+    async ({ next }) => {
+      const resources = new Map();
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && resources.size < 2) {
+        const packet = await next(500);
+        for (const r of packet.resources ?? []) {
+          if (r.mime_type === 'image/svg+xml' && r.data_base64) {
+            const text = Buffer.from(r.data_base64, 'base64').toString('utf8');
+            if (text.includes('icon.home') && text.includes('ui:dot')) resources.set(r.key, text);
+          }
+        }
+      }
+      assert.equal(resources.size, 2, 'both fragmented SVG stack variants must materialize');
+      const bodies = [...resources.values()];
+      const home = bodies.find(s => s.includes('svg > [id][id="icon.home"]'));
+      const dot = bodies.find(s => s.includes('svg > [id][id="ui:dot"]'));
+      assert.ok(home, 'dotted fragment #icon.home must pin :target to [id="icon.home"]');
+      assert.ok(dot, 'colon fragment #ui:dot must pin :target to [id="ui:dot"]');
+      assert.ok(home.includes('.icon\\:[id="icon.home"] { display: inline; }'), ':target after escaped colon must pin for #icon.home');
+      assert.ok(dot.includes('.icon\\:[id="ui:dot"] { display: inline; }'), ':target after escaped colon must pin for #ui:dot');
+      for (const svg of [home, dot]) {
+        assert.ok(svg.includes('/* :target comment */'), 'CSS comment must stay untouched');
+        assert.ok(svg.includes('::target-text { fill: red; }'), '::target-text pseudo-element must stay untouched');
+        assert.ok(svg.includes('g:target-within { opacity: 0.5; }'), ':target-within must stay untouched');
+        assert.ok(svg.includes('content: ":target";'), 'quoted string must stay untouched');
+        assert.ok(svg.includes('fill: url(#paint:target);'), 'url(#paint:target) must stay untouched');
+      }
+    },
+    { '/stack.svg': { type: 'image/svg+xml', body: stack } },
+  );
+});
+
+test('MP-08/MP-10 Row 1449: navigation committing mid-Mirror2.world() retries on the destination document instead of failing with uniqueContextId not found', () => mirrored(
+  '<title>Start</title><p>start</p>',
+  async ({ host, next, evaluate, tab_id, generation }) => {
+    const first = await next();
+    assert.equal(first.reset, true);
+    const origin = await evaluate('location.origin');
+    await host.request({ op: 'navigate', tab_id, generation, url: `${origin}/bounce` });
+    const bounceDoc = host.tabs.get(tab_id).document_id;
+    const origEnsure = host.browser.ensureFocusWorld.bind(host.browser);
+    let hookFired = false;
+    host.browser.ensureFocusWorld = async (connection, sessionId, targetId, frame, opts) => {
+      const world = await origEnsure(connection, sessionId, targetId, frame, opts);
+      if (!hookFired && frame?.loaderId === bounceDoc) {
+        hookFired = true;
+        delete world.mirror2Installed;
+        const moved = host.browser.whenDocumentMoves(targetId, bounceDoc);
+        await connection.send('Page.navigate', { url: `${origin}/final` }, sessionId);
+        await moved.promise;
+      }
+      return world;
+    };
+    try {
+      const pkt = await next(1000);
+      assert.equal(hookFired, true, 'fixture must trigger real Chrome navigation mid-world()');
+      assert.equal(pkt.reset, true);
+      assert.equal(pkt.fallback ?? null, null);
+      assert.ok(JSON.stringify(pkt.nodes).includes('arrived-final'), 'same mirror_next credit must deliver destination document');
+    } finally {
+      host.browser.ensureFocusWorld = origEnsure;
+    }
+  },
+  {
+    '/bounce': { type: 'text/html', body: '<!doctype html><title>Bounce</title><p>bounce</p>' },
+    '/final': { type: 'text/html', body: '<!doctype html><title>Final</title><main id="dest">arrived-final</main>' },
+  },
+));
+
+test('MP-08/MP-10 Row 1449: detaching a sibling cross-origin iframe does not break Mirror2.regionBoxes for a live cross-origin iframe', () => mirrored(
+  `<style>body{margin:0}iframe{border:0;display:block}</style>
+   <iframe id="ad" src="http://localhost:PORT/ad" width="200" height="120"></iframe>
+   <iframe id="player" src="http://localhost:PORT/player" width="320" height="180"></iframe>`,
+  async ({ host, next, evaluate, subscription_id, tab_id }) => {
+    for (let i = 0; i < 40 && host.mirror.streams.get(subscription_id)?.frames?.size < 2; i++) {
+      await next(150);
+    }
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = host.tabs.get(tab_id);
+    assert.equal(stream.frames.size, 2, 'fixture: both cross-origin iframes must be attached');
+    const before = await host.mirror.v2.regionBoxes(stream, tab);
+    assert.equal(before.length, 2, 'both cross-origin iframes initially report their canvas regions');
+
+    // Remove the first cross-origin iframe so Chrome detaches its OOPIF session BEFORE the next mirror drain forgets it.
+    await evaluate('document.getElementById("ad").remove(); true');
+    await settle(150);
+    const after = await host.mirror.v2.regionBoxes(stream, tab);
+    assert.equal(after.length, 1, 'remaining live cross-origin iframe region must still be returned after sibling OOPIF detaches');
+    assert.equal(Math.round(after[0].box[2]), 240);
+    assert.equal(Math.round(after[0].box[3]), 120);
+  },
+  {
+    '/ad': { type: 'text/html', body: '<!doctype html><body style="margin:0"><canvas id="c1" width="160" height="90"></canvas><script>const g=c1.getContext("2d");g.fillStyle="#c33";g.fillRect(0,0,160,90);</script></body>' },
+    '/player': { type: 'text/html', body: '<!doctype html><body style="margin:0"><canvas id="c2" width="240" height="120"></canvas><script>const g=c2.getContext("2d");g.fillStyle="#28a";g.fillRect(0,0,240,120);</script></body>' },
+  },
+));
+
+test('MP-08/MP-10 Row 1449: mirrored cross-origin CSS preserves rules after @import comments/strings/semicolon-URLs and rewrites escaped-colon :target', () => mirrored(
+  `<link rel="stylesheet" href="http://localhost:PORT/sheet.css">
+   <div id="hero" class="hero">Hero</div>
+   <div id="badge" class="badge">Badge</div>
+   <div id="icon" class="icon:">Icon</div>`,
+  async ({ next }) => {
+    let css = '';
+    for (let i = 0; i < 12; i++) {
+      const pkt = await next(250);
+      for (const op of pkt.ops) if (op.op === 'css' && typeof op.css === 'string') css += op.css;
+      for (const val of Object.values(pkt.sheets ?? {})) if (typeof val === 'string') css += val;
+      if (css.includes('rgb(1, 2, 3)') && css.includes('chariox-target')) break;
+    }
+    assert.ok(!/@import/i.test(css), 'sanitized CSS must not retain raw @import');
+    assert.match(css, /\.hero\s*\{\s*color:\s*rgb\(1,\s*2,\s*3\);/, 'rule after @import comment must survive');
+    assert.match(css, /\.next\s*\{\s*display:\s*grid;/, 'rule after @import string must survive');
+    assert.match(css, /\.icon\\:\[chariox-target\]\s*\{\s*color:\s*rgb\(4,\s*5,\s*6\);/, 'escaped colon + :target must rewrite');
+  },
+  {
+    '/sheet.css': {
+      type: 'text/css',
+      body: [
+        '@import "http://localhost:PORT/a;b.css";',
+        '/* note: avoid @import in production */',
+        '.hero { color: rgb(1, 2, 3); }',
+        '.badge::after { content: "use @import safely"; color: green; }',
+        '.next { display: grid; }',
+        '.icon\\::target { color: rgb(4, 5, 6); }',
+      ].join('\n'),
+    },
+    '/a;b.css': { type: 'text/css', body: '.imported { opacity: 1; }' },
+  },
+));
+
+test('MP-08/MP-10/MP-11: decoded images emit chariox-intrinsic, pending/broken omit it, and replacement/error/srcset stay consistent', () => {
+  const rectSvg = (w, h, fill) => ({ type: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><rect width="${w}" height="${h}" fill="#${fill}"/></svg>` });
+  return mirrored(
+    `<img id="loaded" src="/a.svg"><img id="broken" src="/missing.svg" chariox-intrinsic="888x888"><img id="retina" srcset="/one.svg 1x, /two.svg 2x" src="/one.svg"><div style="height:6000px"></div><img id="pending" loading="lazy" src="/slow.svg" chariox-intrinsic="999x999">`,
+    async ({ next, evaluate }) => {
+      const snap = await next();
+      const byId = new Map(rows(snap.nodes).filter(r => r.tag === 'img' && r.attrs?.id).map(r => [r.attrs.id, r]));
+      const state = new Map([...byId.entries()].map(([domId, rec]) => [domId, { id: rec.id, res: rec.res ?? null, intrinsic: rec.attrs['chariox-intrinsic'] ?? null, density: rec.attrs['chariox-density'] ?? null }]));
+      const byNode = new Map([...state.values()].map(s => [s.id, s]));
+      const apply = packet => {
+        for (const op of packet.ops ?? []) {
+          const entry = byNode.get(op.id);
+          if (!entry) continue;
+          if (op.op === 'res') entry.res = op.res;
+          if (op.op === 'attr' && op.name === 'chariox-intrinsic') entry.intrinsic = op.value;
+          if (op.op === 'attr' && op.name === 'chariox-density') entry.density = op.value;
+        }
+      };
+      const waitFor = async pred => {
+        for (let i = 0; i < 20 && !pred(); i++) apply(await next(300));
+        assert.ok(pred(), 'expected image state transition');
+      };
+
+      assert.equal(state.get('loaded').intrinsic, '240x160', 'decoded image carries intrinsic size');
+      assert.equal(state.get('pending').intrinsic, null, 'source-pending lazy image omits intrinsic size and strips spoofed value');
+      assert.equal(state.get('broken').intrinsic, null, 'broken 404 image omits intrinsic size and strips spoofed value');
+
+      // DPR 2 viewer swaps to 2x candidate (400x240 -> 200x120 CSS px); scrolling lazy image into view decodes it.
+      await waitFor(() => state.get('retina').density === '2');
+      assert.equal(state.get('retina').intrinsic, '200x120', '2x srcset candidate divides physical size by density');
+      await evaluate("document.getElementById('pending').scrollIntoView(); true");
+      await waitFor(() => state.get('pending').intrinsic === '300x180');
+
+      // Replace loaded image with another decoded image, then with a 404 broken image, then removeAttribute('src').
+      await evaluate("document.getElementById('loaded').src = '/b.svg'; true");
+      await waitFor(() => state.get('loaded').intrinsic === '400x200');
+      const resB = state.get('loaded').res;
+      await evaluate("document.getElementById('loaded').src = '/missing2.svg'; true");
+      await waitFor(() => state.get('loaded').intrinsic === null && state.get('loaded').res !== resB);
+      await evaluate("document.getElementById('loaded').src = '/a.svg'; true");
+      await waitFor(() => state.get('loaded').intrinsic === '240x160');
+      await evaluate("document.getElementById('loaded').removeAttribute('src'); true");
+      await waitFor(() => state.get('loaded').intrinsic === null && state.get('loaded').res === null);
+    },
+    {
+      '/a.svg': rectSvg(240, 160, '179378'),
+      '/b.svg': rectSvg(400, 200, 'c86420'),
+      '/slow.svg': rectSvg(300, 180, '2060a8'),
+      '/one.svg': rectSvg(200, 100, '2255aa'),
+      '/two.svg': rectSvg(400, 240, 'aa2255'),
+    },
+    { device_scale_factor: 2 },
+  );
+});
+
+test('MP-08/MP-10/MP-11: above-the-fold layout mutation while scrolled reconciles Blink anchored scroll promptly without forcing sync layout on the urgent echo', () => mirrored(
+  `<style>*{margin:0}#ad{height:0;overflow:hidden}.p{height:100px}</style><div class="p">Top</div><div id="ad"></div>${Array.from({ length: 30 }, (_, i) => `<div id="p${i}" class="p">P${i}</div>`).join('')}`,
+  async ({ next, evaluate }) => {
+    await next();
+    await evaluate('window.scrollTo(0, 1200); true');
+    for (let i = 0; i < 6; i++) {
+      const p = await next(250);
+      if (p.scroll?.[1] === 1200) break;
+    }
+    // Park a credit before the in-page timer mutates #ad so drain() runs immediately on the mutation.
+    const parked = next(1500);
+    await evaluate("setTimeout(() => { document.getElementById('ad').style.height = '250px'; }, 40); true");
+    let adPacket = await parked;
+    for (let i = 0; i < 5 && !(adPacket.ops ?? []).some(op => op.op === 'attr' && op.name === 'style'); i++) {
+      adPacket = await next(500);
+    }
+    assert.ok((adPacket.ops ?? []).some(op => op.op === 'attr' && op.name === 'style'), 'ad expansion style op received');
+    let scrollY = adPacket.scroll?.[1];
+    for (let i = 0; i < 4 && scrollY !== 1450; i++) {
+      const p = await next(500);
+      if (p.scroll) scrollY = p.scroll[1];
+    }
+    assert.equal(scrollY, 1450, 'Blink anchored scrollY must reconcile promptly after above-the-fold DOM expansion');
+  },
+  {},
+));
+
+test("Row 1449: repeated shadow-root adoptedStyleSheets over 16 MB raw stay under CDP reply limit without observer_unavailable fallback", () => mirrored(
+  `<div id="hosts"></div><script>` +
+  `const css = '.ibm-marker{color:rgb(225,29,72)}' + Array.from({length: 2500}, (_, i) => \`.c4d-rule-\${i}{padding:\${i%16}px;margin:\${i%8}px;border-width:1px;background-color:#fafafa}\`).join('');` +
+  `const shared = new CSSStyleSheet(); shared.replaceSync(css);` +
+  `const hosts = document.getElementById('hosts');` +
+  `for (let i = 0; i < 120; i++) { const el = document.createElement('div'); const sr = el.attachShadow({ mode: 'open' }); sr.adoptedStyleSheets = [shared]; sr.innerHTML = '<span class="ibm-marker">ok</span>'; hosts.appendChild(el); }` +
+  `window.__updateSheet = () => shared.replaceSync('.ibm-marker{color:rgb(16,185,129)}' + css.slice(32));` +
+  `</script>`,
+  async ({ next, evaluate }) => {
+    const first = await next(5000);
+    assert.equal(first.fallback, undefined, `must not fall back to video (${first.fallback})`);
+    assert.equal(first.reset, true);
+    const shadows = (first.nodes ?? []).filter(row => row[2] === 2);
+    assert.equal(shadows.length, 120, 'all 120 shadow roots must mirror');
+    const refs = new Set(shadows.map(row => row[4]?.adopted?.[0]?.ref).filter(Boolean));
+    assert.equal(refs.size, 1, 'all 120 shadow roots must share one deduplicated sheet ref');
+    const [digest] = [...refs];
+    assert.ok(first.sheets?.[digest]?.includes('rgb(225, 29, 72)'), 'deduplicated sheet text must carry the rule');
+
+    // Mutate the shared adopted sheet via replaceSync -> drain() must pick up the updated CSS without stale cache or CDP overflow.
+    await evaluate('window.__updateSheet(); true');
+    let updated = null;
+    for (let i = 0; i < 6 && !updated; i++) {
+      const p = await next(1000);
+      assert.equal(p.fallback, undefined, `drain must not fall back (${p.fallback})`);
+      const op = (p.ops ?? []).find(o => o.op === 'adopted' && o.sheets?.[0]?.ref && p.sheets?.[o.sheets[0].ref]?.includes('rgb(16, 185, 129)'));
+      if (op) updated = p;
+    }
+    assert.ok(updated, 'updated adoptedStyleSheet via replaceSync must arrive on drain without stale cache');
+  },
+  {},
+  {},
+  { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" },
+));
+
+test('Row 1449: in-viewport images stream ahead of off-screen horizontal carousel images under tight packet budget', () => {
+  const paddedSvg = (label, color, padBytes) => {
+    const head = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect width="400" height="300" fill="${color}"/><text x="20" y="60" fill="#fff">${label}</text><!--`;
+    const tail = '--></svg>';
+    return head + 'x'.repeat(Math.max(0, padBytes - head.length - tail.length)) + tail;
+  };
+  // Each off-screen carousel image is ~100 KiB (~133 KiB base64), so 4 of them exceed the 256 KiB packet budget.
+  // Without viewport-area priority, the off-screen Row 1 carousel cards starve the visible Row 2 hero & card.
+  const files = {
+    '/img/off1.svg': { type: 'image/svg+xml', body: paddedSvg('OFF1', '#111', 100_000) },
+    '/img/off2.svg': { type: 'image/svg+xml', body: paddedSvg('OFF2', '#222', 100_000) },
+    '/img/off3.svg': { type: 'image/svg+xml', body: paddedSvg('OFF3', '#333', 100_000) },
+    '/img/off4.svg': { type: 'image/svg+xml', body: paddedSvg('OFF4', '#444', 100_000) },
+    '/img/vis-card.svg': { type: 'image/svg+xml', body: paddedSvg('VIS_CARD', '#08c', 40_000) },
+    '/img/vis-hero.svg': { type: 'image/svg+xml', body: paddedSvg('VIS_HERO', '#c40', 40_000) },
+  };
+  return mirrored(
+    `<style>
+      body { margin: 0; overflow-x: hidden; }
+      .off { position: absolute; top: 40px; width: 160px; height: 160px; }
+      #vis-card { position: absolute; left: 40px; top: 480px; width: 180px; height: 120px; }
+      #vis-hero { position: absolute; left: 40px; top: 80px; width: 640px; height: 320px; }
+    </style>
+    <img class="off" style="left:1350px" src="/img/off1.svg">
+    <img class="off" style="left:1520px" src="/img/off2.svg">
+    <img class="off" style="left:1690px" src="/img/off3.svg">
+    <img class="off" style="left:1860px" src="/img/off4.svg">
+    <img id="vis-card" src="/img/vis-card.svg">
+    <img id="vis-hero" src="/img/vis-hero.svg">`,
+    async ({ next }) => {
+      await settle(400);
+      const firstImageKeys = [];
+      for (let i = 0; i < 8 && firstImageKeys.length === 0; i++) {
+        const packet = await next(1000);
+        for (const r of packet.resources ?? []) {
+          if (r.mime_type === 'image/svg+xml' && r.data_base64) {
+            const text = Buffer.from(r.data_base64, 'base64').toString('utf8');
+            const m = text.match(/fill="#fff">([^<]+)</);
+            if (m) firstImageKeys.push(m[1]);
+          }
+        }
+      }
+      assert.equal(firstImageKeys[0], 'VIS_HERO', `largest visible hero must arrive first (got ${JSON.stringify(firstImageKeys)})`);
+      assert.equal(firstImageKeys[1], 'VIS_CARD', `second visible card must arrive before off-screen carousel images (got ${JSON.stringify(firstImageKeys)})`);
+    },
+    files,
+  );
+});
+
+test('Row 1449: observer nearImages separates visibility:hidden and opacity:0 images so visible hero photos stream first', () => mirrored(
+  `<style>
+    body { margin: 0; }
+    .hidden-menu { visibility: hidden; position: fixed; top: 10px; left: 10px; }
+    .zero-opacity { opacity: 0; }
+    img { display: block; width: 300px; height: 200px; }
+  </style>
+  <div class="hidden-menu"><img id="rollover" src="/rollover.svg"></div>
+  <div class="zero-opacity"><img id="fade" src="/fade.svg"></div>
+  <main><img id="hero" src="/hero.svg"></main>
+  <iframe style="position:absolute;top:3000px;left:0;width:320px;height:220px;border:0" srcdoc="<body style='margin:0'><img id='framed' src='/framed.svg' style='display:block;width:300px;height:200px'></body>"></iframe>`,
+  async ({ next, host, subscription_id }) => {
+    const first = await next();
+    const images = rows(first.nodes).filter(r => r.tag === 'img');
+    for (let i = 0; i < 10 && !images.some(r => r.attrs?.id === 'framed'); i++) images.push(...((await next(200)).ops ?? []).filter(op => op.op === 'children').flatMap(op => rows(op.nodes)).filter(r => r.tag === 'img'));
+    const byId = new Map(images.map(r => [r.attrs?.id, r]));
+    const stream = host.mirror.streams.get(subscription_id);
+    const view = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.nearImages(800)`);
+    const nearKeys = new Set(view.near.map(([k]) => k));
+    const hiddenKeys = new Set((view.hidden ?? []).map(([k]) => k));
+    assert.equal(nearKeys.has(byId.get('hero').res), true, 'visible hero image must be in view.near');
+    assert.equal(nearKeys.has(byId.get('rollover').res), false, 'visibility:hidden image must not be in visible view.near');
+    assert.equal(nearKeys.has(byId.get('fade').res), false, 'opacity:0 ancestor image must not be in visible view.near');
+    assert.equal(hiddenKeys.has(byId.get('rollover').res), true, 'visibility:hidden image must be tracked in view.hidden');
+    assert.equal(hiddenKeys.has(byId.get('fade').res), true, 'opacity:0 image must be tracked in view.hidden');
+    const areaOf = id => view.near.find(([key]) => key === byId.get(id).res)?.[3];
+    assert.ok(areaOf('hero') > 0, 'an image on screen reports the area it shows');
+    assert.equal(areaOf('framed'), 0, 'an image at the top of a frame that is itself off screen shows nothing');
+    assert.equal(view.near[0][0], byId.get('hero').res, 'what the screen shows comes first');
+  },
+  {
+    '/rollover.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="#111"/></svg>' },
+    '/fade.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="#222"/></svg>' },
+    '/hero.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="#09f"/></svg>' },
+    '/framed.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="#f90"/></svg>' },
+  },
+));
+
+test('Row 1449: first-paint CSS pruning keeps Tailwind escaped brackets/parens/hashes/variants, quoted attrs, non-ASCII, and newline combinators', () => mirrored(
+  `<meta charset="utf-8"><link rel="stylesheet" href="/tw.css">
+   <div class="w-[120px] bg-[#123456] bg-(--brand) [&_svg]:size-4 dark:hover:text-white md:before:block sm:focus:ring café" id="résumé">
+     <svg></svg>
+     <a class="attr-hit" data-x="a) b:hover" href="/x">link</a>
+   </div>
+   <section><span class="ml-hit">a</span><span class="ml-hit">b</span><span class="ml-hit">c</span></section>`,
+  async ({ next, host, subscription_id }) => {
+    const first = await next();
+    const style = first.nodes.find(row => row[2] === 'style');
+    const css = style?.[4]?.css ?? first.sheets?.[style?.[4]?.css_ref] ?? '';
+    assert(css.length > 0, 'first-paint stylesheet present');
+    for (const [label, needle] of [
+      ['arbitrary width [120px]', 'rgb(11, 12, 13)'],
+      ['arbitrary hex color [#123456]', 'rgb(14, 15, 16)'],
+      ['Tailwind v4 (--brand)', 'rgb(17, 18, 19)'],
+      ['arbitrary variant [&_svg]:size-4', 'rgb(20, 21, 22)'],
+      ['escaped dark:hover variant', 'rgb(23, 24, 25)'],
+      ['escaped md:before variant', 'rgb(26, 27, 28)'],
+      ['escaped sm:focus variant', 'rgb(29, 30, 31)'],
+      ['quoted paren/colon attr selector', 'rgb(32, 33, 34)'],
+      ['non-ASCII class .café', 'rgb(35, 36, 37)'],
+      ['non-ASCII id #résumé', 'rgb(38, 39, 40)'],
+      ['newline descendant combinator', 'rgb(41, 42, 43)'],
+    ]) {
+      assert(css.includes(needle), `first-paint pruned CSS must keep ${label} (${needle})`);
+    }
+    assert(!css.includes('rgb(99, 98, 97)'), 'unused Tailwind/filler rules must still be pruned on first paint');
+
+    // Cross-origin raw selector pruning (usedSelectors) preserves raw whitespace combinators & escapes too.
+    const stream = host.mirror.streams.get(subscription_id);
+    const bits = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.usedSelectors(${JSON.stringify(style[4] ? `n${first.nodes.reduce((n, row) => (row === style ? -n - row[0] : n < 0 ? n : n + row[0]), 0) * -1}` : 'n1')}, ${JSON.stringify([
+      '.w-\\[120px\\]',
+      '.bg-\\[\\#123456\\]',
+      '.bg-\\(--brand\\)',
+      '.\\[\\&_svg\\]\\:size-4',
+      '.dark\\:hover\\:text-white:hover',
+      '.md\\:before\\:block::before',
+      '.sm\\:focus\\:ring:focus',
+      'a[data-x="a) b:hover"].attr-hit',
+      '.café',
+      '#résumé',
+      'section\n.ml-hit',
+      'section\t.ml-hit',
+      '.w-\\[999px\\]',
+      '.dark\\:hover\\:text-black:hover',
+    ])})`);
+    assert.equal(bits, '11111111111100', `usedSelectors bitmask should keep all 12 matched raw selectors and prune both unused ones (got ${bits})`);
+  },
+  {
+    '/tw.css': {
+      type: 'text/css; charset=utf-8',
+      body: [
+        '.w-\\[120px\\]{color:rgb(11, 12, 13)}',
+        '.bg-\\[\\#123456\\]{color:rgb(14, 15, 16)}',
+        '.bg-\\(--brand\\){color:rgb(17, 18, 19)}',
+        '.\\[\\&_svg\\]\\:size-4{color:rgb(20, 21, 22)}',
+        '.dark\\:hover\\:text-white:hover{color:rgb(23, 24, 25)}',
+        '.md\\:before\\:block::before{color:rgb(26, 27, 28)}',
+        '.sm\\:focus\\:ring:focus{color:rgb(29, 30, 31)}',
+        'a[data-x="a) b:hover"].attr-hit{color:rgb(32, 33, 34)}',
+        '.café{color:rgb(35, 36, 37)}',
+        '#résumé{color:rgb(38, 39, 40)}',
+        'section\n.ml-hit{color:rgb(41, 42, 43)}',
+        '.w-\\[999px\\]{color:rgb(99, 98, 97)}',
+        '.dark\\:hover\\:text-black:hover{color:rgb(99, 98, 97)}',
+        ...Array.from({ length: 2000 }, (_, i) => `.unused-${i}{color:rgb(99, 98, 97)}`),
+      ].join('\n'),
+    },
+  },
+));
+
+test('MP-08/MP-10 Row 1449: observer regionShape clips fixed regions under modern CSS containing blocks and escapes top-layer dialogs', () => mirrored(
+  `<style>
+    body{margin:0}
+    .c{margin:16px;width:120px;height:60px;overflow:hidden}
+    .f{position:fixed;left:0;top:0;width:200px;height:100px;display:block}
+  </style>
+  <div class="c" id="cTrans" style="translate:0 0"><canvas class="f" id="fTrans" width="200" height="100"></canvas></div>
+  <div class="c" id="cWc" style="will-change:transform"><canvas class="f" id="fWc" width="200" height="100"></canvas></div>
+  <div class="c" id="cPlain"><canvas class="f" id="fPlain" width="200" height="100"></canvas></div>
+  <div class="c" id="cWcOrigin" style="will-change:transform-origin"><canvas class="f" id="fWcOrigin" width="200" height="100"></canvas></div>
+  <div class="c" id="cDlg" style="width:60px;height:40px"><dialog id="dlg" style="padding:0;border:0;margin:0;width:180px;height:90px"><canvas id="cModal" width="180" height="90" style="display:block;width:180px;height:90px"></canvas></dialog></div>
+  <div id="cContents" style="display:contents;rotate:30deg"><div style="margin:16px;width:110px;height:50px;overflow:hidden"><canvas id="fContents" width="200" height="100" style="display:block;width:200px;height:100px"></canvas></div></div>
+  <script>
+    for (const c of document.querySelectorAll('canvas')) { const g = c.getContext('2d'); g.fillStyle = '#08c'; g.fillRect(0, 0, c.width, c.height); }
+    document.getElementById('dlg').showModal();
+  </script>`,
+  async ({ host, subscription_id, next }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const shapes = await host.mirror.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const shape = id => obs.regionShape(obs.idOfNode.call(document.getElementById(id)));
+      return {
+        trans: shape('fTrans').clip,
+        wc: shape('fWc').clip,
+        plain: shape('fPlain').clip,
+        wcOrigin: shape('fWcOrigin').clip,
+        modal: shape('cModal').clip,
+        contents: shape('fContents').clip,
+      };
+    })()`);
+    assert.equal(Math.round(shapes.trans[2]), 120, `translate:0 0 + overflow:hidden must clip fixed canvas to 120px, got ${JSON.stringify(shapes.trans)}`);
+    assert.equal(Math.round(shapes.wc[2]), 120, `will-change:transform + overflow:hidden must clip fixed canvas to 120px, got ${JSON.stringify(shapes.wc)}`);
+    assert.equal(Math.round(shapes.plain[2]), 200, `plain overflow:hidden must NOT clip position:fixed canvas, got ${JSON.stringify(shapes.plain)}`);
+    assert.equal(Math.round(shapes.wcOrigin[2]), 200, `will-change:transform-origin must NOT clip position:fixed canvas, got ${JSON.stringify(shapes.wcOrigin)}`);
+    assert.equal(Math.round(shapes.modal[2]), 180, `canvas inside top-layer showModal() dialog must escape ancestor overflow:hidden (60px), got ${JSON.stringify(shapes.modal)}`);
+    assert.equal(Math.round(shapes.contents[2]), 110, `display:contents;rotate:30deg ancestor must not disable inner overflow:hidden clip, got ${JSON.stringify(shapes.contents)}`);
+  },
+  {},
+));
+
+
+test('Row 1449: mirror right-click resolves slotted Shadow DOM links and redacts slotted Shadow DOM secrets', () => mirrored(
+  `<body style="margin:0;font:16px sans-serif">
+    <div id="card"><span id="slotLabel" style="display:inline-block;padding:8px">Slotted link</span></div>
+    <div id="outerCard"><span id="nestedLabel" style="display:inline-block;padding:8px">Nested slot link</span></div>
+    <a href="/outer-link" style="display:inline-block"><div id="overrideCard"><span id="innerWins" style="display:inline-block;padding:8px">Inner wins</span></div></a>
+    <a href="/light-outer" style="display:inline-block"><div id="plainCard"><span id="lightCtrl" style="display:inline-block;padding:8px">Light outer</span></div></a>
+    <div id="jsCard"><span id="jsLabel" style="display:inline-block;padding:8px">JS link</span></div>
+    <div id="secHost"><span id="slottedSecret" style="display:inline-block;padding:8px">sk_test_SlottedShadowMask</span></div>
+    <script>
+      const attach = (el, html) => { const sr = el.attachShadow({ mode: 'open' }); sr.innerHTML = html; return sr; };
+      attach(document.getElementById('card'), '<a href="/slotted" style="display:inline-block;padding:4px"><slot></slot></a>');
+      const outerSr = attach(document.getElementById('outerCard'), '<div id="innerHost"><slot></slot></div>');
+      attach(outerSr.getElementById('innerHost'), '<a href="/nested-slot" style="display:inline-block;padding:4px"><slot></slot></a>');
+      attach(document.getElementById('overrideCard'), '<a href="/inner-wins" style="display:inline-block;padding:4px"><slot></slot></a>');
+      attach(document.getElementById('plainCard'), '<span style="display:inline-block;padding:4px"><slot></slot></span>');
+      attach(document.getElementById('jsCard'), '<a href="javascript:void(0)" style="display:inline-block;padding:4px"><slot></slot></a>');
+      attach(document.getElementById('secHost'), '<code id="secWrap" style="display:inline-block;padding:4px"><slot></slot></code>');
+    </script>
+  </body>`,
+  async ({ next, evaluate, input, host }) => {
+    const tab = [...host.tabs.values()][0];
+    const { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
+    // Register Shadow DOM <code id="secWrap"> as a Vault-protected secret container (VAUDIT S3).
+    const secObj = await connection.send('Runtime.evaluate', {
+      expression: 'document.getElementById("secHost").shadowRoot.getElementById("secWrap")',
+      returnByValue: false,
+    }, sessionId);
+    const { node: secDesc } = await connection.send('DOM.describeNode', { objectId: secObj.result.objectId }, sessionId);
+    const secretVal = 'sk_test_SlottedShadowMask';
+    const value_hash = createHash('sha256').update(secretVal).digest('hex');
+    await host.protect({
+      values: [secretVal],
+      targets: [{ kind: 'browser', target_id: tab.target_id, document_id: tab.document_id, node_ref: `backend:${secDesc.backendNodeId}`, value_hash, fill_revision: 1 }],
+    });
+
+    await settle(200);
+    const snapshot = await next(0, true);
+    const all = elements(snapshot);
+    const byId = id => all.find(([, , attrs]) => attrs.id === id)?.[0];
+    const ids = {
+      slotLabel: byId('slotLabel'),
+      nestedLabel: byId('nestedLabel'),
+      innerWins: byId('innerWins'),
+      lightCtrl: byId('lightCtrl'),
+      jsLabel: byId('jsLabel'),
+      slottedSecret: byId('slottedSecret'),
+    };
+    assert(Object.values(ids).every(Boolean), `all targets mirrored: ${JSON.stringify(ids)}`);
+    const origin = await evaluate('location.origin');
+
+    // 1. Slotted light-DOM child inside Shadow DOM <a href="/slotted"> resolves link_url.
+    const onSlotted = await input(snapshot.sequence, { kind: 'click', node_id: ids.slotLabel, x: 10, y: 10, button: 'right' });
+    assert.deepEqual(onSlotted.context_menu, { handled: false, link_url: `${origin}/slotted`, editable: false });
+
+    // 2. Double-nested Shadow DOM slot resolves inner shadow <a href="/nested-slot">.
+    const onNested = await input(snapshot.sequence, { kind: 'click', node_id: ids.nestedLabel, x: 10, y: 10, button: 'right' });
+    assert.deepEqual(onNested.context_menu, { handled: false, link_url: `${origin}/nested-slot`, editable: false });
+
+    // 3. Innermost composed Shadow DOM <a href="/inner-wins"> wins over enclosing light <a href="/outer-link">.
+    const onInner = await input(snapshot.sequence, { kind: 'click', node_id: ids.innerWins, x: 10, y: 10, button: 'right' });
+    assert.deepEqual(onInner.context_menu, { handled: false, link_url: `${origin}/inner-wins`, editable: false });
+
+    // 4. Control: light DOM <a href="/light-outer"> wrapping non-link Shadow host still resolves.
+    const onLight = await input(snapshot.sequence, { kind: 'click', node_id: ids.lightCtrl, x: 10, y: 10, button: 'right' });
+    assert.deepEqual(onLight.context_menu, { handled: false, link_url: `${origin}/light-outer`, editable: false });
+
+    // 5. Control: non-HTTP javascript: link inside Shadow DOM stays omitted.
+    const onJs = await input(snapshot.sequence, { kind: 'click', node_id: ids.jsLabel, x: 10, y: 10, button: 'right' });
+    assert.deepEqual(onJs.context_menu, { handled: false, editable: false });
+
+    // 6. Security: selecting light-DOM text slotted into a Shadow DOM Vault-masked container MUST NOT leak selection_text.
+    await evaluate(`(() => {
+      const t = document.getElementById('slottedSecret').firstChild;
+      const sel = window.getSelection();
+      sel.setBaseAndExtent(t, 0, t, t.length);
+    })()`);
+    const onSecret = await input(snapshot.sequence, { kind: 'click', node_id: ids.slottedSecret, x: 10, y: 10, button: 'right' });
+    assert.deepEqual(onSecret.context_menu, { handled: false, editable: false }, 'slotted text inside Shadow DOM mask must never echo selection_text');
+  },
+  {},
+));
+
+test('Row 1449: observer textCodePoints and nativeAbsentFonts pierce open Shadow DOM and same-origin iframes without reading password values', () => mirrored(
+  `<meta charset="utf-8"><style>body { margin: 0; font-family: sans-serif; }</style>
+  <div id="iconHost"></div>
+  <input id="pw" type="password" value="&#xe955;" placeholder="Pass">
+  <iframe id="sameFrame" srcdoc="<!doctype html><meta charset=utf-8><style>i::before{content:'\\e902'}</style><p>&#xe903;<i></i></p>"></iframe>
+  <script>
+    const sr = document.getElementById('iconHost').attachShadow({ mode: 'open' });
+    sr.innerHTML = '<style>.ico{font-family:"CharioxAbsentShadowFace1449",sans-serif}.ico::before{content:"\\\\e901"}</style><span class="ico">Hi</span>';
+  </script>`,
+  async ({ next, host, subscription_id }) => {
+    await settle(150);
+    const snap = await next(500);
+    const stream = host.mirror.streams.get(subscription_id);
+    const cps = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.textCodePoints()`);
+    const cpSet = new Set(cps);
+    assert.equal(cpSet.has(0xe901), true, 'Shadow DOM ::before icon glyph U+E901 must be collected by textCodePoints');
+    assert.equal(cpSet.has(0xe902), true, 'same-origin iframe ::before icon glyph U+E902 must be collected by textCodePoints');
+    assert.equal(cpSet.has(0xe903), true, 'same-origin iframe text glyph U+E903 must be collected by textCodePoints');
+    assert.equal(cpSet.has(0xe955), false, 'password input value must not leak codepoints into textCodePoints');
+
+    // Verify nativeAbsentFonts reports the absent family declared only inside open Shadow DOM (arrives after the 400 ms stacks settle).
+    const absent = new Set((snap.ops ?? []).filter(op => op.op === 'fonts').flatMap(op => op.absent ?? []));
+    for (let i = 0; i < 4 && !absent.has('charioxabsentshadowface1449'); i++) {
+      const p = await next(1000).catch(() => null);
+      if (!p) break;
+      for (const op of p.ops ?? []) if (op.op === 'fonts') for (const f of op.absent ?? []) absent.add(f);
+    }
+    assert.equal(absent.has('charioxabsentshadowface1449'), true, `Shadow DOM absent font family must be reported, got ${JSON.stringify([...absent])}`);
+  },
+  {},
+  { font_requirements: true, font_absent: true },
+));
+
+test('MP-08/MP-10 Row 1449: <picture><source> without sizes inherits <img sizes> and accepts MIME type parameters at DPR 2', () => mirrored(
+  `<picture>
+     <source type="image/svg+xml; charset=utf-8" srcset="/hero-400.svg 400w, /hero-800.svg 800w">
+     <img id="hero" src="/fallback.svg" sizes="400px">
+   </picture>
+   <picture>
+     <source type="image/svg+xml" srcset="/plain-400.svg 400w, /plain-800.svg 800w">
+     <img id="plain" src="/fallback.svg" sizes="400px">
+   </picture>
+   <picture>
+     <source type="image/svg+xml" sizes="300px" srcset="/card-300.svg 300w, /card-600.svg 600w">
+     <img id="card" src="/fallback.svg" sizes="100px">
+   </picture>`,
+  async ({ next }) => {
+    const view = imageViews(await next(), ['hero', 'plain', 'card']);
+    const expected = [['hero', '800800', '2'], ['plain', '900900', '2'], ['card', '600600', '2']];
+    assert.deepEqual(await settleImages(next, view, expected), expected);
+  },
+  {
+    '/fallback.svg': SVG('111111'),
+    '/hero-400.svg': SVG('400400'),
+    '/hero-800.svg': SVG('800800'),
+    '/plain-400.svg': SVG('500500'),
+    '/plain-800.svg': SVG('900900'),
+    '/card-300.svg': SVG('300300'),
+    '/card-600.svg': SVG('600600'),
+  },
+  { device_scale_factor: 2 },
+));
+
+test('MP-10/MP-11: image-set() with parenthesized URLs, bare strings, parameterized type(), and quoted content strings sanitizes and preloads 2x at DPR 2', () => mirrored(
+  `<link rel="stylesheet" href="http://localhost:PORT/imgset.css">
+   <div class="wiki"></div>
+   <div class="paren"></div>
+   <div class="typed"></div>
+   <div class="quoted"></div>`,
+  async ({ next }) => {
+    const delivered = [];
+    const sheets = [];
+    const fills = () => new Set(delivered.map(r => /fill="#(\w+)"/.exec(Buffer.from(r.data_base64, 'base64').toString())?.[1]).filter(Boolean));
+    const expected = ['11aa22', '33bb44', '55cc66'];
+    for (let i = 0; i < 24 && !expected.every(c => fills().has(c)); i++) {
+      const p = await next(400);
+      delivered.push(...p.resources);
+      for (const s of Object.values(p.sheets ?? {})) sheets.push(s);
+      for (const op of p.ops ?? []) if (op.op === 'css') sheets.push(op.css);
+    }
+    const got = fills();
+    for (const color of expected) {
+      assert.equal(got.has(color), true, `expected 2x image-set resource #${color} to arrive (got: ${[...got].join(',')})`);
+    }
+    const allCss = sheets.join('\n');
+    assert.equal(allCss.includes('Icon_(2x).svg'), false, 'raw image-set 2x URL must be sanitized to mr:rN');
+    assert.equal(allCss.includes('b_(2x).svg'), false, 'raw image-set URL after ) in quoted string must be sanitized to mr:rN');
+    assert.equal(allCss.includes("image-set('literal' 1x)"), true, 'image-set() inside quoted content string must not be rewritten');
+  },
+  {
+    '/Icon_(1x).svg': SVG('aa1111'),
+    '/Icon_(2x).svg': SVG('11aa22'),
+    '/a).svg': SVG('aa2222'),
+    '/b_(2x).svg': SVG('33bb44'),
+    '/t1.svg': SVG('aa3333'),
+    '/t2.svg': SVG('55cc66'),
+    '/imgset.css': {
+      type: 'text/css',
+      body: [
+        '.wiki { --bg-wiki: image-set(url("/Icon_(1x).svg") 1x, "/Icon_(2x).svg" 2x); width: 30px; height: 40px; background-image: var(--bg-wiki); }',
+        '.paren { --bg-paren: image-set("/a).svg" 1x, "/b_(2x).svg" 2x); width: 30px; height: 40px; background-image: var(--bg-paren); }',
+        '.typed { width: 30px; height: 40px; background-image: image-set(linear-gradient(rgb(1, 2, 3), rgb(4, 5, 6)) 1x, url("/t2.svg") 2x type("image/svg+xml; charset=utf-8")); }',
+        `.quoted::before { content: "image-set('literal' 1x)"; }`,
+      ].join('\n'),
+    },
+  },
+  { device_scale_factor: 2 },
+));
+
+test('Row 1449: in-viewport hero image arrives before pruned first-paint full CSS backfill while off-screen near image follows', () => {
+  // Build a >40 KiB stylesheet (above FIRST_PAINT_SHEET = 32 KiB) with unused rules so reset prunes it and defers fullPending=1.
+  const unusedRules = Array.from({ length: 1200 }, (_, i) => `.unused-rule-${i} { padding: ${i % 16}px; color: #123456; }`).join('\n');
+  const css = `body { margin: 0; } #hero { position: absolute; left: 20px; top: 20px; width: 320px; height: 180px; } #below { position: absolute; left: 20px; top: 1100px; width: 320px; height: 180px; }\n${unusedRules}`;
+  const svg = (label, color) => `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="${color}"/><text x="20" y="60" fill="#fff">${label}</text></svg>`;
+  return mirrored(
+    `<link rel="stylesheet" href="/app.css"><img id="hero" src="/hero.svg"><img id="below" src="/below.svg">`,
+    async ({ next }) => {
+      await settle(400);
+      const p1 = await next();
+      assert.equal(p1.reset, true, 'first packet is reset');
+      const p2 = await next(1000);
+      const p2Imgs = (p2.resources ?? []).filter(r => r.mime_type === 'image/svg+xml' && r.data_base64).map(r => Buffer.from(r.data_base64, 'base64').toString('utf8'));
+      assert.equal(p2Imgs.some(t => t.includes('>HERO<')), true, `pkt 2 must deliver in-viewport HERO image ahead of unused full CSS (ops=${JSON.stringify((p2.ops ?? []).map(o => o.op))})`);
+      assert.equal(p2Imgs.some(t => t.includes('>BELOW<')), false, 'off-screen near image must not preempt full CSS backfill');
+      assert.equal((p2.ops ?? []).some(o => o.op === 'css'), false, 'pkt 2 must not bundle unused full CSS backfill with viewport image');
+
+      const p3 = await next(1000);
+      assert.equal((p3.ops ?? []).some(o => o.op === 'css'), true, 'pkt 3 delivers pruned full CSS backfill right after viewport image');
+
+      const p4 = await next(1000);
+      const p4Imgs = (p4.resources ?? []).filter(r => r.mime_type === 'image/svg+xml' && r.data_base64).map(r => Buffer.from(r.data_base64, 'base64').toString('utf8'));
+      assert.equal(p4Imgs.some(t => t.includes('>BELOW<')), true, 'pkt 4 delivers off-screen near image after full CSS');
+    },
+    {
+      '/app.css': { type: 'text/css', body: css },
+      '/hero.svg': { type: 'image/svg+xml', body: svg('HERO', '#c40') },
+      '/below.svg': { type: 'image/svg+xml', body: svg('BELOW', '#08c') },
+    },
+  );
+});
+
+test('Row 1449: author attribute mutation activating an initially pruned selector (a[href^="https:"]) flushes full CSS immediately', () => {
+  const unusedRules = Array.from({ length: 1200 }, (_, i) => `.unused-attr-rule-${i} { padding: ${i % 16}px; color: #123456; }`).join('\n');
+  const css = `body { margin: 0; } #hero { width: 320px; height: 180px; } a[href^="https:"] { display: none; }\n${unusedRules}`;
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#c40"/></svg>';
+  return mirrored(
+    `<link rel="stylesheet" href="/app.css"><a id="ext" href="/rel">link</a><img id="hero" src="/hero.svg">`,
+    async ({ next, evaluate }) => {
+      await settle(400);
+      const p1 = await next();
+      assert.equal(p1.reset, true);
+      // Mutate href to activate the initially pruned a[href^="https:"] rule while #hero image is still pending.
+      await evaluate(`document.getElementById('ext').setAttribute('href', 'https://example.test/ext'); true`);
+      const p2 = await next(1000);
+      const cssOps = (p2.ops ?? []).filter(o => o.op === 'css');
+      assert.equal(cssOps.length > 0, true, 'pkt 2 must flush pruned full CSS immediately with the href mutation');
+      const fullCss = cssOps.map(o => o.css ?? p2.sheets?.[o.css_ref] ?? '').join('\n');
+      assert.match(fullCss, /chariox-href\^=\\?"https:/, 'flushed full CSS contains the newly matching a[href^="https:"] rule');
+    },
+    {
+      '/app.css': { type: 'text/css', body: css },
+      '/hero.svg': { type: 'image/svg+xml', body: svg },
+    },
+  );
+});

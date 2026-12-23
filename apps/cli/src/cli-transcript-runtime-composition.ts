@@ -92,7 +92,7 @@ export type CliTranscriptRuntimeCompositionDeps = {
   }
   clearAgentBusy: AnyFn
   markAgentBusy: AnyFn
-  setWaitingRoomCloudNotice: AnyFn
+  setRoomListCloudNotice: AnyFn
   renderSessionChromeBoundary: AnyFn
   syncVisibleTranscriptPreview: AnyFn
   updateSessionChrome: AnyFn
@@ -202,6 +202,8 @@ export function createCliTranscriptRuntimeComposition(deps: CliTranscriptRuntime
       setExpandedTurnState(agentId, turnId, expanded)
     },
     persistVisibleTranscriptEntries: deps.persistVisibleTranscriptEntries,
+    currentAgentPaneEntries: deps.currentAgentPaneEntries,
+    setAgentTranscriptEntries: deps.setAgentTranscriptEntries,
     reconcileMountedTranscript: deps.reconcileMountedTranscript,
     retainPromptFocus: deps.retainPromptFocus,
     enforceTranscriptRetention,
@@ -256,7 +258,7 @@ export function createCliTranscriptRuntimeComposition(deps: CliTranscriptRuntime
     syncVisibleTranscriptPreview: deps.syncVisibleTranscriptPreview,
     scrollTranscriptToBottom: transcriptViewportController.scrollToBottom,
     updateSessionChrome: deps.updateSessionChrome,
-    setWaitingRoomCloudNotice: deps.setWaitingRoomCloudNotice,
+    setRoomListCloudNotice: deps.setRoomListCloudNotice,
     rebuildTranscript: deps.rebuildTranscript,
   })
   const appendUserPrompt = transcriptEventController.appendUserPrompt

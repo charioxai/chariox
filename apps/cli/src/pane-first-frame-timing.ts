@@ -8,8 +8,16 @@ export function recordPaneKernelEvent(event: { event?: string; session?: Record<
   const destination = process.env.CHARIOX_PANE_TIMING_FILE
   const prefix = process.env.CHARIOX_PANE_TIMING_PREFIX
   if (!destination || !prefix || event.event !== "session_snapshot" || !event.session) return
-  const states = event.session.prompt_states as Record<string, { active_prompt?: unknown }> | undefined
-  const prompts = [event.session.active_prompt, ...Object.values(states ?? {}).map(state => state.active_prompt)]
+  const rawStates = event.session.prompt_states
+  const stateValues = rawStates && typeof rawStates === "object"
+    ? Object.values(rawStates as Record<string, unknown>)
+    : []
+  const prompts = [
+    event.session.active_prompt,
+    ...stateValues.map((state) => (
+      state && typeof state === "object" ? (state as { active_prompt?: unknown }).active_prompt : undefined
+    )),
+  ]
   const seen = new Set<string>()
   for (const value of prompts) {
     if (!value || typeof value !== "object") continue
@@ -40,11 +48,14 @@ export function recordPaneFirstFrame(
   const seenUsers = new Set<string>()
   let recorded = false
   let handedOff = false
+  let disposed = false
+  let openRequestsTimer: ReturnType<typeof setTimeout> | null = null
   const write = (value: Record<string, unknown>) => {
     if (destination) appendFileSync(destination,
       JSON.stringify({ ...value, epochMs: Date.now(), elapsedMs: process.uptime() * 1000, pid: process.pid }) + "\n", { mode: 0o600 })
   }
   const sample = () => {
+    if (disposed) return
     if (!handedOff && hasMountedSurface()) {
       handedOff = true
       onFirstFrame?.()
@@ -54,7 +65,15 @@ export function recordPaneFirstFrame(
       recorded = true
       write({ event: "pane_first_frame", ...(cached === "preview" ? { preview: true } : cached ? { cached: true } : {}), ...(requestStats ? { kernelRequests: requestStats() } : {}) })
       // Requests the open still issues after the first frame (provider launch, subscriptions).
-      if (requestStats) setTimeout(() => write({ event: "pane_open_requests", kernelRequests: requestStats() }), 3000).unref()
+      if (requestStats) {
+        openRequestsTimer = setTimeout(() => {
+          openRequestsTimer = null
+          if (!disposed) {
+            write({ event: "pane_open_requests", kernelRequests: requestStats() })
+          }
+        }, 3000)
+        openRequestsTimer.unref()
+      }
       if (destination && !prefix) renderer.removePostProcessFn(sample)
     }
     if (!tagPattern) return
@@ -83,5 +102,12 @@ export function recordPaneFirstFrame(
     }
   }
   renderer.addPostProcessFn(sample)
-  return () => renderer.removePostProcessFn(sample)
+  return () => {
+    disposed = true
+    if (openRequestsTimer !== null) {
+      clearTimeout(openRequestsTimer)
+      openRequestsTimer = null
+    }
+    renderer.removePostProcessFn(sample)
+  }
 }

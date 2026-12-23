@@ -528,6 +528,13 @@ impl KernelRuntimeState {
             &dispatch.provider_run_id,
             tool_ids,
         );
+        let settlement_guard = self
+            .owned
+            .durable_state_store
+            .agent_turn_task(&dispatch.session_id, &agent_id, prompt.id())
+            .ok()
+            .flatten()
+            .and_then(|task| self.hold_task_settlement(&task.task_id));
         let settlement = self.owned.settle_agent_task(
             &dispatch.session_id,
             &agent_id,
@@ -547,8 +554,12 @@ impl KernelRuntimeState {
             Ok(cancellation) => cancellation,
             Err(DaemonError::NoActivePrompt { .. }) => {
                 // A concurrent completion already released this exact cancelled turn.
-                Box::pin(self.finish_agent_task_settlement_outside_lanes(settlement, &prompt))
-                    .await?;
+                Box::pin(self.finish_agent_task_settlement_outside_lanes_with_guard(
+                    settlement,
+                    &prompt,
+                    settlement_guard,
+                ))
+                .await?;
                 return Ok(WorkflowPromptDispatches::default());
             }
             Err(error) => return Err(error),
@@ -556,9 +567,12 @@ impl KernelRuntimeState {
         if let Some((task, _)) = &settlement {
             self.owned.agent_wakes.task_settled(&task.task_id);
         }
-        self.owned.durable_state_store.reread_finished_tasks();
-        if let Err(error) =
-            Box::pin(self.finish_agent_task_settlement_outside_lanes(settlement, &prompt)).await
+        if let Err(error) = Box::pin(self.finish_agent_task_settlement_outside_lanes_with_guard(
+            settlement,
+            &prompt,
+            settlement_guard,
+        ))
+        .await
         {
             self.record_prompt_abort_failure(dispatch, &error);
         }
@@ -609,6 +623,13 @@ impl KernelRuntimeState {
                 serde_json::json!({ "provider_run_id": dispatch.provider_run_id, "error": error.to_string() }),
             );
         }
+        let settlement_guard = self
+            .owned
+            .durable_state_store
+            .agent_turn_task(&dispatch.session_id, &agent_id, prompt.id())
+            .ok()
+            .flatten()
+            .and_then(|task| self.hold_task_settlement(&task.task_id));
         let settlement = self.owned.settle_stopped_agent_task(
             &dispatch.session_id,
             &agent_id,
@@ -627,12 +648,8 @@ impl KernelRuntimeState {
         // every run lane in the Room: finish it outside the lane, as a structured Stop does.
         if let Some(settlement) = settlement {
             self.owned.agent_wakes.task_settled(&settlement.0.task_id);
-            self.spawn_workflow_prompt_dispatches(WorkflowPromptDispatches {
-                stopped_task_settlements: vec![(settlement, prompt)],
-                ..Default::default()
-            });
+            self.spawn_stopped_task_settlement(settlement, prompt, settlement_guard);
         }
-        self.owned.durable_state_store.reread_finished_tasks();
         // A prompt the person sent while the Stop settled is promoted here; without its dispatch
         // it would stay active and never reach the provider.
         if let Ok(cancellation) = cancellation {

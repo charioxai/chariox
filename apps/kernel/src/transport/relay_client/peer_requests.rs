@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Inbound relay peer request dispatch for leased runtimes and forwarded tools.
 
 use std::sync::Arc;
@@ -195,7 +197,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                 Arc::clone(state),
                 stable_sender,
                 &requester_public_key,
-                caller_identity,
+                super::peer_direct::Admission::Relay(caller_identity),
                 &offer,
             )
             .await
@@ -362,7 +364,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     RelayPeerResponse::VaultEntryCopyFailed {
                         code: "vault_entry_copy_unauthorized".to_string(),
                         message:
-                            "Sender is not authorized to install a Vault entry copy on this kernel."
+                            "Sender is not authorized to install a Vault entry copy on this machine."
                                 .to_string(),
                     },
                 );
@@ -3819,13 +3821,13 @@ mod tests {
             &serde_json::to_vec(&request).expect("serialize lease request"),
         )
         .expect("encrypt lease request");
-        handle_daemon_peer_request(
+        Box::pin(handle_daemon_peer_request(
             router,
             state,
             from_daemon_id,
             Some(identity),
             encrypted_request,
-        )
+        ))
         .await
     }
 
@@ -7315,6 +7317,7 @@ mod tests {
             kernel_unlinked: false,
             kernel_removal_pending: false,
             token_expires_at_ms: None,
+            direct_lease_public_key: None,
         }
     }
 

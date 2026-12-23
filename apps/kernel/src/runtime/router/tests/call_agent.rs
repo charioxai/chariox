@@ -28,6 +28,7 @@ fn stub_choice() -> crate::calls::CallAgentChoice {
         provider: "dev-stub".into(),
         model: "workflow-test-idle".into(),
         account_id: None,
+        system_prompt_additions: None,
     }
 }
 
@@ -548,6 +549,35 @@ fn allow_automatic_answer(rig: &Rig, configured: bool) -> String {
 }
 
 #[test]
+fn row_1568_a_call_the_policy_gives_the_agent_rings_for_the_person_when_it_cuts_mobile_data() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("policy-agent-no-data");
+    let caller = allow_automatic_answer(&rig, true);
+    rig.harness
+        .runtime_state()
+        .device_services()
+        .test_data_cut
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ringing = rig.ring(&caller);
+    assert_eq!(ringing.state, CallState::RingingIn);
+    assert!(ringing.agent_unavailable.is_some());
+    rig.until("the person's card", || rig.card("incoming_call").is_some());
+    let (_, card) = rig.card("incoming_call").unwrap();
+    assert!(
+        card.message().contains("no internet during this call"),
+        "{}",
+        card.message()
+    );
+    assert!(card.choice("agent_answers").is_none());
+    rig.answer_card("incoming_call", "answer");
+    rig.until("the answered call", || {
+        rig.open_calls().first().is_some_and(|call| {
+            call.state == CallState::Active && call.handler == CallHandler::Person
+        })
+    });
+}
+
+#[test]
 fn policy_answer_starts_the_assigned_agent_and_the_owner_can_take_over() {
     crate::test_support::isolated_env_test!();
     let rig = Rig::new("policy-agent");
@@ -589,6 +619,11 @@ fn policy_answer_starts_the_assigned_agent_and_the_owner_can_take_over() {
         bridge.audio_use(&modem_call_id),
         Some(crate::calls::CallAudioUse::KernelVoice)
     );
+    let unmuted_route = rig
+        .harness
+        .block_on_test_task(calls.set_audio_route(&answered.call_id, false, true))
+        .expect("row 1406: unmute restores agent speech before reply check");
+    assert!(!unmuted_route.audio.muted && unmuted_route.audio.speaker);
     let conversation = calls.conversation(&answered.call_id).unwrap();
     rig.signal(ModemSignal::Calls);
     rig.until("the default screening question", || {
@@ -920,6 +955,7 @@ fn call_agent_is_ready_again_after_account_switch_or_expired_reset() {
         .unwrap();
 
     let claude_choice = |account_id: Option<String>| crate::calls::CallAgentChoice {
+        system_prompt_additions: None,
         provider: "claude-p".into(),
         model: "claude-haiku-5-5".into(),
         account_id,
@@ -1103,6 +1139,7 @@ fn call_agent_recovers_after_take_over_and_handles_subsequent_calls_cleanly() {
         .create_managed(&account_owner, "claude", "Spare")
         .unwrap();
     let claude_spare = crate::calls::CallAgentChoice {
+        system_prompt_additions: None,
         provider: "claude-p".into(),
         model: "claude-haiku-5-5".into(),
         account_id: Some(spare.profile_id),
@@ -2777,6 +2814,7 @@ fn call_agent_cell_14_a_choice_this_phone_cannot_run_is_refused_in_plain_words_a
                 provider: "claude".into(),
                 model: "claude-fable-5".into(),
                 account_id: Some("work".into()),
+                system_prompt_additions: None,
             },
             "This phone has no claude account work. Choose one of its accounts in Phone settings.",
         ),
@@ -2891,7 +2929,14 @@ fn call_agent_cell_3_and_7_another_agent_asks_for_a_call_and_gets_the_outcome() 
         .unwrap();
     assert!(
         matches!(call.handler, CallHandler::Agent { ref agent_id, ref instruction, .. }
-        if *agent_id == rig.agent_id && instruction.contains("Ask for the opening hours."))
+        if *agent_id == rig.agent_id && instruction == "Ask for the opening hours."),
+        "stored CallHandler instruction must be the plain human goal without internal routing boilerplate: {:?}",
+        call.handler
+    );
+    assert_eq!(
+        call.audit.instruction.as_deref(),
+        Some("Ask for the opening hours."),
+        "stored CallSnapshot.audit.instruction must keep only the plain human goal"
     );
     assert_eq!(
         call.audit.handler_chosen_by,
@@ -3231,6 +3276,7 @@ fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
                 provider: "claude".into(),
                 model: "claude-fable-5".into(),
                 account_id: Some(profile.profile_id),
+                system_prompt_additions: None,
             }),
         }))
         .unwrap();
@@ -3401,7 +3447,11 @@ fn row_1371_known_contact_appointment_request_delivers_named_notice_and_keeps_gu
         .set_test_contacts(row_1371_sample_contacts());
 
     let ringing = rig.ring("+49305550199");
-    assert_eq!(ringing.contact_name.as_deref(), Some("Dr. Weber"));
+    rig.until("the caller's name beside the ringing call", || {
+        rig.open_calls()
+            .iter()
+            .any(|call| call.contact_name.as_deref() == Some("Dr. Weber"))
+    });
     let CallResult::Call { call: answered, .. } = rig.call(CallCommand::Answer {
         call_id: ringing.call_id.clone(),
         handler: CallHandlerChoice::Agent {
@@ -3895,4 +3945,582 @@ fn call_agent_transient_failure_retries_turn_with_call_context_before_handing_ov
     );
     assert_no_internal_call_jargon("exhausted retry hand_over card", card.message());
     assert_plain(card.message());
+}
+
+#[test]
+fn row_1281_call_status_exposes_default_prompt_and_active_call_composes_additions_with_audit_version(
+) {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1281-call-agent-prompt");
+
+    // 1. Status exposes the read-only versioned Chariox default call-agent prompt.
+    let status_json = serde_json::to_value(rig.status()).unwrap();
+    let default_prompt = &status_json["default_system_prompt"];
+    assert_eq!(
+        default_prompt["version"],
+        serde_json::json!("call-agent-default-v1"),
+        "status must expose versioned read-only Chariox default prompt: {status_json}"
+    );
+    let default_text = default_prompt["prompt"]
+        .as_str()
+        .expect("default prompt text");
+    assert!(
+        default_text.contains("assistant") && default_text.contains("likely scam"),
+        "default prompt must carry Chariox call safety rules: {default_text}"
+    );
+
+    // 2. Person saves editable additions via SetPolicy (per-agent on CallAgentChoice).
+    let set_policy_req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+        "Call": {
+            "command": {
+                "op": "set_policy",
+                "policy": {
+                    "inbound_mode": "ask_owner",
+                    "allowed_numbers": [],
+                    "blocked_numbers": [],
+                    "outbound_requires_confirmation": true,
+                    "outbound_allowed_numbers": [],
+                    "max_call_duration_secs": 600,
+                    "call_agent": {
+                        "provider": "dev-stub",
+                        "model": "workflow-test-idle",
+                        "account_id": null,
+                        "system_prompt_additions": "Always offer a callback after 14:00 Helsinki time."
+                    }
+                }
+            }
+        }
+    }))
+    .expect("set_policy accepts call_agent.system_prompt_additions");
+    let resp = rig
+        .harness
+        .dispatch(set_policy_req)
+        .expect("set_policy saves");
+    let resp_json = serde_json::to_value(&resp).unwrap();
+    assert_eq!(
+        resp_json["Call"]["result"]["status"]["policy"]["call_agent"]["system_prompt_additions"],
+        serde_json::json!("Always offer a callback after 14:00 Helsinki time.")
+    );
+
+    // 3. Answering an incoming call composes read-only Chariox defaults BEFORE person additions
+    //    and records the prompt version in call.audit.
+    let ringing = rig.ring("+358405551281");
+    let CallResult::Call { call: answered, .. } = rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    }) else {
+        panic!("expected answered call");
+    };
+    let answered_json = serde_json::to_value(&answered).unwrap();
+    assert_eq!(
+        answered_json["audit"]["system_prompt_version"],
+        serde_json::json!("call-agent-default-v1"),
+        "agent call audit must record prompt version: {answered_json}"
+    );
+
+    let prompt = rig.harness.with_app(|app| {
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        session
+            .active_prompt_for_agent(&rig.agent_id)
+            .map(|item| item.prompt().to_owned())
+            .expect("call agent has active prompt")
+    });
+    let default_pos = prompt
+        .find(default_text)
+        .expect("composed prompt must include read-only Chariox default prompt");
+    let additions_pos = prompt
+        .find("Always offer a callback after 14:00 Helsinki time.")
+        .expect("composed prompt must include person-editable additions");
+    assert!(
+        default_pos < additions_pos,
+        "read-only Chariox default prompt must come before person additions: {prompt}"
+    );
+
+    // 4. Ending the call preserves system_prompt_version in persisted call history.
+    let hang = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({
+            "farewell": "Goodbye.",
+            "summary": "Caller left a callback request."
+        }),
+    );
+    rig.finish(hang).unwrap();
+    let CallResult::History { calls } = rig.call(CallCommand::History {
+        before_ms: None,
+        limit: 5,
+    }) else {
+        panic!("expected history");
+    };
+    let ended = calls
+        .into_iter()
+        .find(|call| call.call_id == ringing.call_id)
+        .expect("ended call in history");
+    let ended_json = serde_json::to_value(&ended).unwrap();
+    assert_eq!(
+        ended_json["audit"]["system_prompt_version"],
+        serde_json::json!("call-agent-default-v1"),
+        "persisted history audit must retain prompt version: {ended_json}"
+    );
+}
+
+#[test]
+fn row_1281_per_agent_additions_override_default_choice_and_person_call_omits_prompt_version() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1281-per-agent-override");
+
+    // 1. Configure both call_agent.system_prompt_additions and an explicit per-agent override for rig.agent_id.
+    let mut per_agent = std::collections::BTreeMap::new();
+    per_agent.insert(
+        rig.agent_id.clone(),
+        "Mention that replies happen on weekdays only.".to_owned(),
+    );
+    let mut choice = stub_choice();
+    choice.system_prompt_additions = Some("Fallback addition that should be overridden.".into());
+    rig.call(CallCommand::SetPolicy {
+        policy: crate::calls::CallPolicy {
+            call_agent: Some(choice),
+            agent_prompt_additions: per_agent,
+            ..crate::calls::CallPolicy::default()
+        },
+    });
+
+    let ringing = rig.ring("+358405551282");
+    let CallResult::Call { call: answered, .. } = rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Screen the call.".into(),
+        },
+    }) else {
+        panic!("expected agent-answered call");
+    };
+    assert_eq!(
+        answered.audit.system_prompt_version.as_deref(),
+        Some(crate::calls::CALL_AGENT_DEFAULT_PROMPT_VERSION)
+    );
+    let prompt = rig.harness.with_app(|app| {
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        session
+            .active_prompt_for_agent(&rig.agent_id)
+            .map(|item| item.prompt().to_owned())
+            .expect("call agent has active prompt")
+    });
+    assert!(
+        prompt.contains("Mention that replies happen on weekdays only."),
+        "per-agent additions must be composed for that agent: {prompt}"
+    );
+    assert!(
+        !prompt.contains("Fallback addition that should be overridden."),
+        "per-agent additions must take precedence over call_agent fallback: {prompt}"
+    );
+    let hang = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({ "farewell": "Goodbye.", "summary": "Screened." }),
+    );
+    rig.finish(hang).unwrap();
+
+    // 2. A person-handled call never records a call-agent system_prompt_version.
+    let person_ringing = rig.ring("+358405551283");
+    let CallResult::Call {
+        call: person_answered,
+        ..
+    } = rig.call(CallCommand::Answer {
+        call_id: person_ringing.call_id,
+        handler: CallHandlerChoice::Person,
+    })
+    else {
+        panic!("expected person-answered call");
+    };
+    assert_eq!(person_answered.audit.system_prompt_version, None);
+}
+
+#[test]
+fn row_1425_hand_to_agent_transitions_person_call_to_call_agent_and_take_over_returns_it() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1425-hand-to-agent");
+    let ringing = rig.ring("+12025550146");
+
+    // Person answers first.
+    let CallResult::Call { call: answered, .. } = rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Person,
+    }) else {
+        panic!("expected Call reply");
+    };
+    assert_eq!(answered.state, CallState::Active);
+    assert_eq!(answered.handler, CallHandler::Person);
+
+    // Person hands the active call to the configured call agent mid-call.
+    let CallResult::Call { call: handed, .. } = rig.call(CallCommand::HandToAgent {
+        call_id: ringing.call_id.clone(),
+        instruction: "Ask for a callback number and take a message.".into(),
+    }) else {
+        panic!("expected Call reply");
+    };
+    assert!(
+        matches!(handed.handler, CallHandler::Agent { ref agent_id, .. } if agent_id == &rig.agent_id),
+        "expected CallHandler::Agent for configured call agent, got {handed:?}"
+    );
+    assert_eq!(
+        handed.audio_owner,
+        Some(crate::local::CallAudioOwner::Agent)
+    );
+    rig.until("agent handoff disclosure spoken", || {
+        !rig.spoken().is_empty()
+    });
+    if let Some(conv) = rig
+        .harness
+        .runtime_state()
+        .calls()
+        .conversation(&ringing.call_id)
+    {
+        conv.note("Segment one note before person takeover.");
+    }
+
+    // Person takes the call back cleanly.
+    let CallResult::Call { call: taken, .. } = rig.call(CallCommand::TakeOver {
+        call_id: ringing.call_id.clone(),
+    }) else {
+        panic!("expected Call reply");
+    };
+    assert_eq!(taken.handler, CallHandler::Person);
+    assert_eq!(taken.audio_owner, Some(crate::local::CallAudioOwner::Phone));
+    // Complete the stub call agent's first-segment turn after TakeOver so it is idle again.
+    rig.harness.with_app_mut(|app| {
+        app.prompt_owner_complete_active_prompt_only(&rig.session_id, &rig.agent_id)
+            .expect("complete first-segment call prompt");
+    });
+
+    let CallResult::Call {
+        lines: after_take_over,
+        ..
+    } = rig.call(CallCommand::Read {
+        call_id: ringing.call_id.clone(),
+        after_seq: 0,
+    })
+    else {
+        panic!("expected Read reply");
+    };
+    let cursor = after_take_over
+        .last()
+        .expect("segment 1 transcript must be non-empty")
+        .seq;
+    let spoken_before_second = rig.spoken().len();
+
+    // Person hands the call back to the assistant a second time: earlier transcript must survive
+    // live reads (including incremental after_seq) and persisted history after hangup.
+    let CallResult::Call {
+        call: handed_again, ..
+    } = rig.call(CallCommand::HandToAgent {
+        call_id: ringing.call_id.clone(),
+        instruction: "Wrap up and note the preferred callback time.".into(),
+    })
+    else {
+        panic!("expected Call reply");
+    };
+    assert!(matches!(handed_again.handler, CallHandler::Agent { .. }));
+    rig.until("second agent handoff disclosure spoken", || {
+        rig.spoken().len() > spoken_before_second
+    });
+    if let Some(conv) = rig
+        .harness
+        .runtime_state()
+        .calls()
+        .conversation(&ringing.call_id)
+    {
+        conv.note("Segment two note after second handoff.");
+    }
+
+    let CallResult::Call {
+        lines: delta_lines, ..
+    } = rig.call(CallCommand::Read {
+        call_id: ringing.call_id.clone(),
+        after_seq: cursor,
+    })
+    else {
+        panic!("expected Read reply");
+    };
+    assert!(
+        delta_lines
+            .iter()
+            .any(|line| line.text == "Segment two note after second handoff."),
+        "incremental Read(after_seq={cursor}) must deliver segment 2 lines: {delta_lines:?}"
+    );
+    assert!(
+        delta_lines.iter().all(|line| line.seq > cursor),
+        "segment 2 lines must stay strictly above pre-handoff cursor {cursor}: {delta_lines:?}"
+    );
+
+    let CallResult::Call { call: hung_up, .. } = rig.call(CallCommand::Hangup {
+        call_id: ringing.call_id.clone(),
+    }) else {
+        panic!("expected Hangup reply");
+    };
+    assert!(matches!(hung_up.state, CallState::Ended { .. }));
+
+    let CallResult::History { calls } = rig.call(CallCommand::History {
+        before_ms: None,
+        limit: 5,
+    }) else {
+        panic!("expected History reply");
+    };
+    assert!(
+        calls.iter().any(|row| row.call_id == ringing.call_id),
+        "ended call must appear in persisted history: {calls:?}"
+    );
+
+    let CallResult::Call {
+        lines: persisted_lines,
+        ..
+    } = rig.call(CallCommand::Read {
+        call_id: ringing.call_id.clone(),
+        after_seq: 0,
+    })
+    else {
+        panic!("expected persisted Read reply");
+    };
+    assert!(
+        persisted_lines
+            .windows(2)
+            .all(|pair| pair[0].seq < pair[1].seq),
+        "persisted transcript sequences must be strictly monotonic: {persisted_lines:?}"
+    );
+    for expected in [
+        "Segment one note before person takeover.",
+        "The person took over the call.",
+        "The person handed the call to the assistant.",
+        "Segment two note after second handoff.",
+    ] {
+        assert!(
+            persisted_lines.iter().any(|line| line.text == expected),
+            "persisted transcript must keep {expected:?}: {persisted_lines:?}"
+        );
+    }
+}
+
+/// Answers `number` with the call agent and waits until the disclosure has played.
+fn agent_on_a_call(rig: &Rig, number: &str) -> CallSnapshot {
+    let ringing = rig.ring(number);
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = rig
+        .harness
+        .runtime_state()
+        .calls()
+        .conversation(&ringing.call_id)
+        .unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    ringing
+}
+
+fn call_agent_run_id(rig: &Rig) -> String {
+    rig.harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string()
+    })
+}
+
+/// The caller hears that someone is coming, the person gets the hand-over card and the notice saying the call agent
+/// lost its connection, and the caller hears the hold line while the person decides.
+fn assert_lost_connection_hand_over(rig: &Rig, call_id: &str) {
+    rig.until("call_hand_over", || rig.card("call_hand_over").is_some());
+    let (_, card) = rig.card("call_hand_over").unwrap();
+    assert_eq!(
+        card.message(),
+        "Take over the call? The call agent lost its connection."
+    );
+    assert!(
+        rig.notices().iter().any(|(title, body)| title
+            == "Your call assistant stopped during a call"
+            && body.as_deref()
+                == Some("The call agent lost its connection, so the call is being handed to you.")),
+        "{:?}",
+        rig.notices()
+    );
+    let lines = rig.harness.runtime_state().calls().lines(call_id, 0);
+    assert!(lines.iter().any(
+        |line| line.speaker == crate::local::CallTranscriptSpeaker::Note
+            && line.text == "The call agent lost its connection."
+    ));
+    rig.until("the caller hears the hold line", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said == "Please hold, I'm getting the person for you.")
+    });
+    rig.answer_card("call_hand_over", "take_over");
+    rig.until("the person has the call", || {
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == call_id && call.handler == CallHandler::Person)
+    });
+}
+
+/// Row 1273: the call agent's provider stalls mid-call without failing (on the OnePlus, Claude retried a blocked API
+/// for 140 s and wrote nothing, so the call never reached the person). A call tool that waits longer than the stall
+/// bound is not a stall. Once it returns and the provider stays quiet, the call goes to the person within the bound,
+/// and the stopped provider can no longer talk on the call.
+#[test]
+fn call_agent_provider_stall_mid_call_hands_the_call_to_the_person() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-stall");
+    let ringing = agent_on_a_call(&rig, "+12025550193");
+    let one_moment_said = || {
+        rig.spoken()
+            .iter()
+            .any(|said| said == "One moment, please.")
+    };
+
+    // The agent listens for 12 s, longer than the stall bound: it waits on the caller, not on its provider.
+    let listen = rig.tool("chariox.call.speak", serde_json::json!({"text":"Hello?"}));
+    rig.harness
+        .block_on_test_task(async { tokio::time::sleep(Duration::from_secs(12)).await });
+    assert!(!one_moment_said(), "a waiting call tool is not a stall");
+    assert!(rig.card("call_hand_over").is_none());
+    rig.harness
+        .runtime_state()
+        .calls()
+        .test_voice()
+        .caller_says("Please tell him to call me back.");
+    assert_eq!(
+        rig.finish(listen).unwrap()["heard"],
+        "Please tell him to call me back."
+    );
+
+    // The caller's words went to the provider, and the provider says nothing.
+    let returned_at = Instant::now();
+    while !one_moment_said() {
+        assert!(
+            returned_at.elapsed() < Duration::from_secs(14),
+            "the stalled call agent hands over within the stall bound"
+        );
+        rig.harness
+            .block_on_test_task(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    }
+    assert!(
+        returned_at.elapsed() >= Duration::from_secs(9),
+        "a provider is given the stall bound to answer: {:?}",
+        returned_at.elapsed()
+    );
+    assert_lost_connection_hand_over(&rig, &ringing.call_id);
+
+    // A late reply of the stopped provider never reaches the caller.
+    let late = rig.finish(rig.tool(
+        "chariox.call.speak",
+        serde_json::json!({"text":"Sorry for the wait!", "wait":false}),
+    ));
+    assert!(
+        !matches!(&late, Ok(result) if result["event"] == "queued"),
+        "{late:?}"
+    );
+    assert!(!rig
+        .spoken()
+        .iter()
+        .any(|said| said == "Sorry for the wait!"));
+}
+
+/// Row 1273: a call the agent places with its own tool is watched like an answered one. The person asks, the agent
+/// dials, the other side answers, and then its provider goes silent: the call goes to the person within the bound.
+#[test]
+fn call_agent_provider_stall_after_the_agent_places_a_call_hands_it_to_the_person() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-stall-placed");
+    rig.person_prompt("Call the clinic and ask for the opening hours.");
+    let dialing = rig
+        .finish(rig.tool(
+            "chariox.call.place",
+            serde_json::json!({"number": "+49 30 1234567", "goal": "Ask for the opening hours."}),
+        ))
+        .unwrap();
+    let placed_at = Instant::now();
+    assert_eq!(dialing["event"], "dialing");
+    let call_id = dialing["call"]["call_id"].as_str().unwrap().to_string();
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    let dialled = harness_calls(&rig, &modem);
+    modem.remote_answer("0", &dialled).unwrap();
+    rig.signal(ModemSignal::Calls);
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_OUTGOING)
+    });
+
+    while !rig
+        .spoken()
+        .iter()
+        .any(|said| said == "One moment, please.")
+    {
+        assert!(
+            placed_at.elapsed() < Duration::from_secs(14),
+            "the stalled call agent hands its own call over within the stall bound"
+        );
+        rig.harness
+            .block_on_test_task(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    }
+    assert_lost_connection_hand_over(&rig, &call_id);
+}
+
+/// Row 1273: a provider that reports an API retry (Claude `system/api_retry`) while its agent is on a call hands the
+/// call to the person at once instead of waiting for the retries to end. Off a call it changes nothing.
+#[test]
+fn call_agent_provider_api_retry_mid_call_hands_the_call_to_the_person_at_once() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-api-retry");
+    let state = rig.harness.runtime_state();
+    let run_id = call_agent_run_id(&rig);
+    let retrying = || crate::provider::ProviderPromptSignalBatch {
+        provider_api_retry: Some("Connection error (HTTP 503)".into()),
+        ..Default::default()
+    };
+
+    rig.harness
+        .block_on_test_task(state.apply_owned_structured_output_batch(
+            &rig.session_id,
+            &run_id,
+            Vec::new(),
+            retrying(),
+        ))
+        .expect("the batch applies");
+    rig.harness
+        .block_on_test_task(async { tokio::time::sleep(Duration::from_millis(500)).await });
+    assert!(
+        !rig.notices()
+            .iter()
+            .any(|(title, _)| title == "Your call assistant stopped during a call"),
+        "{:?}",
+        rig.notices()
+    );
+    assert_eq!(
+        call_agent_run_id(&rig),
+        run_id,
+        "off a call the run goes on"
+    );
+
+    let ringing = agent_on_a_call(&rig, "+12025550194");
+    let retried_at = Instant::now();
+    rig.harness
+        .block_on_test_task(state.apply_owned_structured_output_batch(
+            &rig.session_id,
+            &run_id,
+            Vec::new(),
+            retrying(),
+        ))
+        .expect("the batch applies");
+    rig.until("the caller hears someone is coming", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said == "One moment, please.")
+    });
+    assert!(
+        retried_at.elapsed() < Duration::from_secs(2),
+        "handed over at once"
+    );
+    assert_lost_connection_hand_over(&rig, &ringing.call_id);
 }

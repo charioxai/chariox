@@ -36,7 +36,6 @@ async fn client_connect_renewal_preserves_routes_and_refuses_permission_or_ident
             ("foreign".into(), foreign),
             ("daemon".into(), daemon_claim),
         ]),
-        BTreeMap::new(),
         Some(50),
     ));
     let server = RelayServer::with_auth_verifier(

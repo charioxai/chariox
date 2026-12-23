@@ -16,6 +16,7 @@ use crate::transport::relay_client::RelayClientState;
 pub(crate) struct OutboundRequester<'a> {
     pub user_id: &'a str,
     pub session_id: Option<&'a str>,
+    pub defer_transient_stopped_report: bool,
 }
 
 /// A copy to a new machine that never shows on the source cannot be told from one that never arrived: the source says when
@@ -154,6 +155,7 @@ fn run_managed_context_outbound_request(
                     user_id: caller_user_id.to_string(),
                     session_id: requester.session_id.map(str::to_owned),
                     launch_id: request.launch_id,
+                    defer_transient_stopped_report: requester.defer_transient_stopped_report,
                 }),
                 request.interactive,
             )?;
@@ -303,6 +305,7 @@ mod tests {
                 OutboundRequester {
                     user_id: "owner",
                     session_id: None,
+                    defer_transient_stopped_report: false,
                 },
                 LocalDaemonRequest::StartManagedContextTransfer(Box::new(
                     crate::local::StartManagedContextTransferRequest {

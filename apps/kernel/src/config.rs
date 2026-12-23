@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -16,6 +18,7 @@ pub(crate) mod vault_kind;
 pub(crate) mod vault_use;
 pub use vault_use::{VaultUseBinding, VaultUseTarget, VaultValueKind};
 mod daemon_config_lock;
+mod direct_pairing;
 mod env_loader;
 pub(crate) use env_loader::kernel_listen_address;
 mod identity;
@@ -183,9 +186,14 @@ pub struct DaemonConfig {
     /// Optional Store URL advertised by the linked Cloud (used only when `[store] url` and
     /// `CHARIOX_STORE_URL` are unset and the linked Cloud transport is active).
     pub cloud_store_url: Option<String>,
+    /// The Cloud this kernel's own local page may sign in to (`CHARIOX_CLOUD_API_URL`), as a web
+    /// origin. The page never chooses the address; without it the page cannot sign in.
+    pub cloud_sign_in_origin: Option<String>,
     // Enrollment identity remains visible when a private relay suppresses the Cloud profile.
     persisted_cloud_kernel_id: Option<String>,
     pub(crate) former_cloud_kernel_id: Option<String>,
+    /// The account that signed out of this kernel last. It stays the local owner until another account links.
+    pub(crate) signed_out_owner_user_id: Option<String>,
     pub relay_public_key: String,
     pub relay_private_key: String,
     pub relay_heartbeat_ms: u64,
@@ -330,8 +338,10 @@ impl DaemonConfig {
             managed_slice_relay_owner_public_key: None,
             cloud_relay: None,
             cloud_store_url: None,
+            cloud_sign_in_origin: None,
             persisted_cloud_kernel_id: None,
             former_cloud_kernel_id: None,
+            signed_out_owner_user_id: None,
             relay_public_key,
             relay_private_key,
             relay_heartbeat_ms: DEFAULT_RELAY_HEARTBEAT_MS,
@@ -644,6 +654,8 @@ pub struct CharioxUserConfig {
     #[serde(default)]
     pub web_bot_auth: UserWebBotAuthConfig,
     #[serde(default)]
+    pub browser: UserBrowserConfig,
+    #[serde(default)]
     pub agents: UserAgentsConfig,
     #[serde(default)]
     pub store: UserStoreConfig,
@@ -667,6 +679,7 @@ impl Default for CharioxUserConfig {
             workflow: UserWorkflowConfig::default(),
             credential_vault: UserCredentialVaultConfig::default(),
             web_bot_auth: UserWebBotAuthConfig::default(),
+            browser: UserBrowserConfig::default(),
             agents: UserAgentsConfig::default(),
             store: UserStoreConfig::default(),
         }
@@ -699,6 +712,25 @@ impl UserWebBotAuthConfig {
             crate::web_bot_auth::validate_origin(origin)?;
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserBrowserConfig {
+    /// Off: Browser and screen video use VP8, and this kernel neither downloads nor uses Cisco's OpenH264.
+    #[serde(default = "h264_by_default")]
+    pub h264: bool,
+}
+
+fn h264_by_default() -> bool {
+    true
+}
+
+impl Default for UserBrowserConfig {
+    fn default() -> Self {
+        Self {
+            h264: h264_by_default(),
+        }
     }
 }
 
@@ -736,8 +768,35 @@ impl UsageLimitResume {
     }
 }
 
+/// How the kernel exposes Chariox runtime tools to a provider run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolLoadingMode {
+    /// Load tools upfront so the model can call them directly without a discovery round.
+    Upfront,
+    /// Keep tools deferred and load them on demand through tool search or `chariox.tools.find`.
+    OnDemand,
+}
+
+impl ToolLoadingMode {
+    pub(crate) fn parse(field: &'static str, value: &str) -> Result<Self, DaemonError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "upfront" => Ok(Self::Upfront),
+            "on_demand" => Ok(Self::OnDemand),
+            _ => Err(DaemonError::InvalidConfig {
+                field,
+                message: "value must be `upfront` or `on_demand`",
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserAgentsConfig {
+    /// Off by default: the Settings-level default remote-job policy inherited by projects, Rooms,
+    /// and agents without an explicit override (`off`, `when_busy`, or `always_heavy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offload_default_policy: Option<crate::local::OffloadPolicy>,
     /// Off by default: the owner may allow agents to offload jobs and acquire machines without a decision each time,
     /// within the daily budget below; a request outside it still asks the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -750,6 +809,26 @@ pub struct UserAgentsConfig {
     /// Asks by default: the owner may let the kernel resume agents stopped by a usage limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_limit_resume: Option<UsageLimitResume>,
+    /// Upfront by default: controls whether Assistant runs load everyday tools upfront
+    /// (`upfront`) or defer them for on-demand discovery (`on_demand`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_tool_loading: Option<ToolLoadingMode>,
+    /// On demand by default: controls whether Room agent runs load tools on demand
+    /// (`on_demand`) or load their full authorized catalog upfront (`upfront`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_agent_tool_loading: Option<ToolLoadingMode>,
+}
+
+impl UserAgentsConfig {
+    pub(crate) fn assistant_tool_loading_mode(&self) -> ToolLoadingMode {
+        self.assistant_tool_loading
+            .unwrap_or(ToolLoadingMode::Upfront)
+    }
+
+    pub(crate) fn room_agent_tool_loading_mode(&self) -> ToolLoadingMode {
+        self.room_agent_tool_loading
+            .unwrap_or(ToolLoadingMode::OnDemand)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

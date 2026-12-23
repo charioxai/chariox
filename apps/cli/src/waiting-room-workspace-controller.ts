@@ -1,5 +1,5 @@
 import { NEW_MACHINE_ALLOCATION_REF } from "@chariox/kernel-client/room-list-runtime-placement"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 import { getWorkspaceGitOverviewRequest, listWorkspaceWorktreesRequest } from "./ipc-requests.js"
 import { expectVariant } from "./ipc-response.js"
 import type { KernelInventory } from "./kernel-inventory-api.js"
@@ -21,7 +21,7 @@ export type WaitingRoomWorkspaceReadToken = {
 type WorkspaceReadClient = { send<T>(request: unknown): Promise<T> }
 
 export function waitingRoomWorkspaceSelection(
-  state: Pick<WaitingRoomState, "selectedMachineRef" | "selectedKernelRef">,
+  state: Pick<RoomListState, "selectedMachineRef" | "selectedKernelRef">,
   home: { machineId: string | null; kernelId: string | null },
 ) {
   const sourceSelection = state.selectedMachineRef === NEW_MACHINE_ALLOCATION_REF
@@ -210,7 +210,7 @@ export async function loadWaitingRoomKernelWorktrees(
 }
 
 export function createWaitingRoomWorkspacePlacementController(deps: {
-  getState(): WaitingRoomState
+  getState(): RoomListState
   homeMachineId(): string | null
   beginMachineSelection(machineId: string, kernelId?: string): void
   connect(kernelRef: string, machineRef: string | undefined, isActive: () => boolean): Promise<boolean>
@@ -227,7 +227,7 @@ export function createWaitingRoomWorkspacePlacementController(deps: {
       return (!selected.machineId || selected.machineId === machineId)
         && (!kernelId || !selected.kernelId || selected.kernelId === kernelId)
     },
-    select(state: WaitingRoomState) {
+    select(state: RoomListState) {
       const creatingMachine = state.selectedMachineRef === NEW_MACHINE_ALLOCATION_REF
       if (!state.selectedKernelRef && !creatingMachine) return
       const kernelRef = state.selectedKernelRef ?? ""

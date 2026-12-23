@@ -139,7 +139,10 @@ export function parsePromptAttachmentPaths(value: string, cwd: string) {
     return []
   }
   const files = words
-    .map((word) => classifyPromptAttachment(resolvePromptAttachmentPath(word, cwd)))
+    .map((word) => {
+      const resolved = resolvePromptAttachmentPath(word, cwd)
+      return resolved ? classifyPromptAttachment(resolved) : null
+    })
     .filter((file): file is ParsedPromptAttachment => file !== null)
   return files.length === words.length ? dedupePromptAttachments(files) : []
 }
@@ -256,6 +259,9 @@ export function resolvePromptAttachmentEdit(
 }
 
 export function classifyPromptAttachment(filePath: string) {
+  if (!filePath || filePath.includes("\0")) {
+    return null
+  }
   let stat: fs.Stats
   try {
     stat = fs.statSync(filePath)
@@ -315,9 +321,17 @@ function collectPromptAttachmentTokenSpans(text: string, tokens: string[]) {
     .filter((span): span is PromptAttachmentTokenSpan => span !== null)
 }
 
-function resolvePromptAttachmentPath(value: string, cwd: string) {
+function resolvePromptAttachmentPath(value: string, cwd: string): string | null {
+  if (!value || value.includes("\0")) {
+    return null
+  }
   if (value.startsWith("file://")) {
-    return fileURLToPath(value)
+    try {
+      const resolved = fileURLToPath(value)
+      return resolved.includes("\0") ? null : resolved
+    } catch {
+      return null
+    }
   }
   if (value.startsWith("~/")) {
     return path.join(homedir(), value.slice(2))

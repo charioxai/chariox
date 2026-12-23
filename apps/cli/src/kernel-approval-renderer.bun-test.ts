@@ -341,7 +341,7 @@ test("OpenTUI Ctrl+G terminal bytes open approvals and preserve focused draft", 
   }
 })
 
-test("shared approval command opener handles waiting room, empty session and pending approvals", async () => {
+test("shared approval command opener handles Room list, empty session and pending approvals", async () => {
   const h = await createTestRenderer({ width: 80, height: 24, useThread: false })
   const prompt = new TextareaRenderable(h.renderer, { initialValue: "draft kept" })
   h.renderer.root.add(prompt)

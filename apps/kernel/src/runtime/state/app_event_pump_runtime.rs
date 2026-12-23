@@ -110,10 +110,11 @@ impl KernelRuntimeOwnedState {
         // Housekeeping remains available after publisher revoke/uninstall. It
         // cannot accept new events or grant an automation; only actual already
         // queued workflow records can produce recovery dispatch candidates.
-        if let Ok(page) = self
-            .durable_state_store
-            .app_event_installations_page(pass.maintenance_after(), PAGE)
-        {
+        if let Ok(page) = self.durable_state_store.app_event_installations_page(
+            pass.maintenance_after(),
+            PAGE,
+            crate::session::unix_epoch_ms(),
+        ) {
             let full = page.len() == PAGE;
             let mut completed = 0;
             for (owner, installation) in &page {

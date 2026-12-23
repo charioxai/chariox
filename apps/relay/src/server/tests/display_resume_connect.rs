@@ -93,7 +93,7 @@ async fn fixture() -> Fixture {
             port: 0,
             shared_token: None,
         },
-        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(tokens, BTreeMap::new(), Some(50))),
+        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(tokens, Some(50))),
     );
     let listener = server.bind_listener().await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());

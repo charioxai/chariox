@@ -74,7 +74,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build shared TypeScript packages
-        run: pnpm build:kernel-client
+        run: pnpm build:shared
 
       - name: Card type admission ratchet fixtures
         run: node --test scripts/checks/runtime-card-registry.test.mjs
@@ -88,6 +88,9 @@ jobs:
       - name: Test
         run: pnpm test
 
+      - name: Test the boot release packager and installer as root
+        # The installer accepts only root-owned files, so these tests are skipped for another user.
+        run: sudo "$(command -v node)" --test deploy/runtime-release/*.test.mjs packages/app-wasm-worker/tests/boot/install.test.mjs
 
   python:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
@@ -347,8 +350,9 @@ jobs:
           - label: native display worker
             suite: display
             shard: 0
-    # MP-08/MP-10: CI does not consume DWARF; retain normal test assertions.
+    # MP-08/MP-10: CI does not consume DWARF or incremental query caches; retain normal test assertions.
     env:
+      CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
 

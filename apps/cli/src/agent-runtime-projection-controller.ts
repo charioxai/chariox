@@ -61,11 +61,19 @@ export type AgentRuntimeProjectionControllerDeps = {
 export function createAgentRuntimeProjectionController(
   deps: AgentRuntimeProjectionControllerDeps,
 ) {
-  const agentPanePreview = (agentId: string) => deps.getAgentPanePreviews()[agentId] ?? ""
-  const agentActivityLabel = (agentId: string | null | undefined) =>
-    agentId ? deps.getAgentActivityLabels()[agentId] ?? null : null
-  const focusedAgent = (): AgentInstance | null =>
-    deps.getSession().agents.find((agent) => agent.id === deps.getFocusedAgentId()) ?? null
+  const agentPanePreview = (agentId: string) => {
+    const previews = deps.getAgentPanePreviews()
+    return Object.prototype.hasOwnProperty.call(previews, agentId) ? previews[agentId] ?? "" : ""
+  }
+  const agentActivityLabel = (agentId: string | null | undefined) => {
+    if (!agentId) return null
+    const labels = deps.getAgentActivityLabels()
+    return Object.prototype.hasOwnProperty.call(labels, agentId) ? labels[agentId] ?? null : null
+  }
+  const focusedAgent = (): AgentInstance | null => {
+    const agents = deps.getSession().agents
+    return Array.isArray(agents) ? agents.find((agent) => agent.id === deps.getFocusedAgentId()) ?? null : null
+  }
   const focusedBackendProvider = (): BackendProviderId | null => {
     const provider = focusedAgent()?.provider
     return provider && (isBackendProviderId(provider) || provider === "claude")

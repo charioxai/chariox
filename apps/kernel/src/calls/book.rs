@@ -3,6 +3,8 @@
 //! phone shell shows here too. The person's actions (answer, decline, hang up, place, audio route) act on the modem
 //! and return the changed call.
 
+use std::collections::BTreeSet;
+
 use crate::error::DaemonError;
 use crate::local::{
     CallActor, CallAudioOwner, CallAudioRoute, CallAudit, CallDirection, CallEndReason,
@@ -12,7 +14,7 @@ use crate::local::{
 use super::bridge::CallAudioUse;
 use super::emergency::normalize_dial_number;
 use super::modem::{ModemCall, ModemCallDirection, ModemCallState};
-use super::{refuse, CallService, InboundDecision};
+use super::{is_call_already_gone_error, refuse, CallService, InboundDecision};
 
 /// One open call: its modem identity and what clients see.
 #[derive(Debug, Clone)]
@@ -25,9 +27,11 @@ pub(super) struct TrackedCall {
     /// The action under way is a microphone or speaker change. A hang-up still goes through:
     /// the modem ends the call while the voice path settles.
     pub(super) routing: bool,
-    /// True once Contacts lookup was attempted for this call so unknown callers are not
-    /// re-queried on every mute/speaker/state update.
+    /// True while a Contacts lookup runs for this call and once one was answered, so unknown callers
+    /// are not re-queried on every mute/speaker/state update.
     pub(super) contact_lookup_attempted: bool,
+    /// The phone's own page has said that it drew the ringing screen; later reports of this call are repeats.
+    pub(super) screen_drawn: bool,
 }
 
 /// What a `Place` request led to.
@@ -75,6 +79,7 @@ fn new_snapshot(call: &ModemCall, direction: CallDirection, now_ms: u64) -> Call
             guidance: Vec::new(),
             voice_fallback: None,
             voice_timing: None,
+            system_prompt_version: None,
         },
         agent_unavailable: None,
     }
@@ -132,7 +137,11 @@ impl CallService {
             },
             None => CallModemState::NoModem,
         };
-        self.lock().modem = modem;
+        let mut service = self.lock();
+        service.modem = modem;
+        // ModemManager numbers its calls from 0 again when it restarts: a remembered id may be a new call now.
+        service.modem_ended.clear();
+        service.kernel_ended.clear();
         state
     }
 
@@ -157,11 +166,34 @@ impl CallService {
         calls
     }
 
+    /// Whether a call rings or is on. A modem that went away has none: its calls are ended only when it is back.
+    /// Only the device-event task asks, which runs off Linux only in tests.
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+    pub(crate) fn call_open(&self) -> bool {
+        let state = self.lock();
+        state.modem.is_some()
+            && state
+                .calls
+                .values()
+                .any(|tracked| !matches!(tracked.snapshot.state, CallState::Ended { .. }))
+    }
+
     pub fn open_call(&self, call_id: &str) -> Option<CallSnapshot> {
         self.lock()
             .calls
             .get(call_id)
             .map(|tracked| tracked.snapshot.clone())
+    }
+
+    /// Takes the first report that the ringing screen of this call is drawn: the call and its modem call id. None once
+    /// it was told, and for a call that does not ring here.
+    pub(crate) fn take_screen_drawn(&self, call_id: &str) -> Option<(CallSnapshot, String)> {
+        let mut state = self.lock();
+        let tracked = state.calls.get_mut(call_id).filter(|tracked| {
+            tracked.snapshot.state == CallState::RingingIn && !tracked.screen_drawn
+        })?;
+        tracked.screen_drawn = true;
+        Some((tracked.snapshot.clone(), tracked.modem_call_id.clone()))
     }
 
     /// The person's "Agent answers" could not be done: the call keeps ringing and shows why.
@@ -200,7 +232,7 @@ impl CallService {
         let Some(modem_id) = self.lock().modem.as_ref().map(|modem| modem.id.clone()) else {
             return Ok((Vec::new(), Vec::new()));
         };
-        let modem_calls = self.backend.list_calls(&modem_id).await?;
+        let modem_calls = self.read_modem_calls(&modem_id).await?;
         let now_ms = crate::session::unix_epoch_ms();
         let mut changed = Vec::new();
         let mut new_incoming = Vec::new();
@@ -287,6 +319,7 @@ impl CallService {
                                 acting: false,
                                 routing: false,
                                 contact_lookup_attempted: false,
+                                screen_drawn: false,
                             },
                         );
                     }
@@ -310,6 +343,7 @@ impl CallService {
                                 acting: false,
                                 routing: false,
                                 contact_lookup_attempted: false,
+                                screen_drawn: false,
                             },
                         );
                     }
@@ -326,6 +360,11 @@ impl CallService {
                 }
                 open
             });
+            for (_, modem_id, modem_call_id) in &ended {
+                state
+                    .kernel_ended
+                    .insert((modem_id.clone(), modem_call_id.clone()));
+            }
         }
         for (call_id, modem_id, modem_call_id) in ended {
             self.stop_remote_audio(&call_id, "call_ended");
@@ -351,6 +390,88 @@ impl CallService {
             }
         }
         Ok((changed, approved))
+    }
+
+    /// The modem's calls, each read on its own, except those ModemManager already reported ended. ModemManager keeps
+    /// every ended call until it is deleted: reading them all again made each incoming call ring later than the last.
+    async fn read_modem_calls(&self, modem_id: &str) -> Result<Vec<ModemCall>, DaemonError> {
+        let listed = self.backend.list_call_ids(modem_id).await?;
+        let skip: BTreeSet<String> = {
+            let mut state = self.lock();
+            let state = &mut *state;
+            let still_listed =
+                |(modem, id): &(String, String)| modem != modem_id || listed.contains(id);
+            state.modem_ended.retain(still_listed);
+            state.kernel_ended.retain(still_listed);
+            let calls = &state.calls;
+            // An open call is always read, even under a remembered id.
+            state
+                .modem_ended
+                .iter()
+                .filter(|(modem, id)| {
+                    modem == modem_id
+                        && !calls.values().any(|tracked| {
+                            tracked.modem_id == *modem && tracked.modem_call_id == *id
+                        })
+                })
+                .map(|(_, id)| id.clone())
+                .collect()
+        };
+        let mut calls = Vec::with_capacity(listed.len());
+        for call_id in listed.iter().filter(|id| !skip.contains(*id)) {
+            match self.backend.read_call(modem_id, call_id).await {
+                Ok(call) => calls.push(call),
+                // A call deleted between the list and its read is gone: the others are still read.
+                Err(error) if is_call_already_gone_error(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let mut state = self.lock();
+        for call in &calls {
+            if call.state == ModemCallState::Terminated {
+                state
+                    .modem_ended
+                    .insert((call.modem_id.clone(), call.id.clone()));
+            }
+        }
+        Ok(calls)
+    }
+
+    /// Deletes from ModemManager the calls this kernel tracked and recorded as ended, once ModemManager reports them
+    /// ended too, so its call list stays short (GNOME Calls does the same). Run after the ended calls were stored.
+    /// A call still open on the modem, or one the kernel never tracked, is never deleted.
+    pub(crate) async fn delete_ended_modem_calls(&self) {
+        let due: Vec<(String, String)> = {
+            let mut state = self.lock();
+            let state = &mut *state;
+            let calls = &state.calls;
+            let due: Vec<(String, String)> = state
+                .kernel_ended
+                .intersection(&state.modem_ended)
+                .filter(|(modem, id)| {
+                    !calls
+                        .values()
+                        .any(|tracked| tracked.modem_id == *modem && tracked.modem_call_id == *id)
+                })
+                .cloned()
+                .collect();
+            for key in &due {
+                state.kernel_ended.remove(key);
+            }
+            due
+        };
+        for (modem_id, modem_call_id) in due {
+            match self.backend.delete_call(&modem_id, &modem_call_id).await {
+                Ok(()) => {}
+                Err(error) if is_call_already_gone_error(&error) => {}
+                // Still ended and remembered as such: it is not read again, and not deleted again.
+                Err(error) => crate::logging::warn_with_fields(
+                    "calls.modem",
+                    "ModemManager did not delete an ended call",
+                    serde_json::json!({ "modem_call_id": modem_call_id, "error": error.to_string() }),
+                ),
+            }
+        }
     }
 
     fn track_incoming(
@@ -383,6 +504,7 @@ impl CallService {
                 acting: false,
                 routing: false,
                 contact_lookup_attempted: false,
+                screen_drawn: false,
             },
         );
         snapshot
@@ -462,7 +584,11 @@ impl CallService {
         }
         let snapshot = tracked.snapshot.clone();
         if matches!(snapshot.state, CallState::Ended { .. }) {
-            state.calls.remove(call_id);
+            if let Some(ended) = state.calls.remove(call_id) {
+                state
+                    .kernel_ended
+                    .insert((ended.modem_id, ended.modem_call_id));
+            }
         }
         Some(snapshot)
     }
@@ -544,6 +670,208 @@ impl CallService {
             .await
     }
 
+    /// Rejects a single incoming call on the cellular network and confirms it actually left
+    /// ringing state before reporting `Declined`, strictly bounded by `self.decline_timeout`.
+    /// Never acts on any other call on the modem.
+    pub(super) async fn decline_on_modem(
+        &self,
+        modem_id: &str,
+        modem_call_id: &str,
+        call_id: &str,
+        number: Option<&str>,
+    ) -> Result<(), DaemonError> {
+        let deadline = std::time::Instant::now() + self.decline_timeout;
+        let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+
+        // On Qualcomm QMI/QRTR modems, send direct QMI VOICE_MANAGE_CALLS (UDUB / Cause 17 or
+        // RELEASE_SPECIFIED_CALL when a held call exists) and verify baseband release first,
+        // because ModemManager's Call.Hangup sends bare QMI_VOICE_END_CALL without UDUB and
+        // marks the D-Bus call terminated unconditionally.
+        if let Some(native_result) = self
+            .backend
+            .try_network_reject_incoming(
+                modem_id,
+                modem_call_id,
+                number,
+                deadline,
+                self.decline_retry_delays,
+            )
+            .await?
+        {
+            return native_result;
+        }
+
+        // Fast bounded pre-check so an already-expired call stays Missed (never mislabeled Declined),
+        // capped at 350 ms so a slow ModemManager never postpones the first hangup.
+        let precheck_timeout = remaining().min(std::time::Duration::from_millis(350));
+        if !precheck_timeout.is_zero() {
+            match self
+                .backend
+                .get_call_detail_with_timeout(modem_id, modem_call_id, precheck_timeout)
+                .await
+            {
+                Ok(None) => {
+                    return Err(refuse("call_not_found", "The call already ended.", false));
+                }
+                Ok(Some(call)) if call.state == ModemCallState::Terminated => {
+                    return Err(refuse("call_not_found", "The call already ended.", false));
+                }
+                Ok(Some(call)) if !call.is_declinable_incoming() => {
+                    return Err(refuse(
+                        "call_not_ringing",
+                        "This call is no longer ringing; hang it up instead.",
+                        false,
+                    ));
+                }
+                Err(error) if super::is_call_already_gone_error(&error) => {
+                    return Err(refuse("call_not_found", "The call already ended.", false));
+                }
+                Ok(Some(_)) | Err(_) => {}
+            }
+        }
+
+        let max_attempts = self.decline_retry_delays.len() + 1;
+        let mut last_state: Option<ModemCallState> = None;
+        let mut last_error: Option<DaemonError> = None;
+        let mut attempts_run: usize = 0;
+
+        for attempt in 0..max_attempts {
+            let rem = remaining();
+            if rem.is_zero() {
+                break;
+            }
+            attempts_run += 1;
+            match self
+                .backend
+                .hangup_call_with_timeout(modem_id, modem_call_id, rem)
+                .await
+            {
+                Ok(()) => {
+                    let rem = remaining();
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match self
+                        .backend
+                        .get_call_detail_with_timeout(modem_id, modem_call_id, rem)
+                        .await
+                    {
+                        Ok(None) => return Ok(()),
+                        Ok(Some(call)) if call.state == ModemCallState::Terminated => {
+                            return Ok(());
+                        }
+                        Ok(Some(call)) if !call.is_declinable_incoming() => {
+                            return Err(refuse(
+                                "call_not_ringing",
+                                "This call is no longer ringing; hang it up instead.",
+                                false,
+                            ));
+                        }
+                        Ok(Some(call)) => {
+                            last_state = Some(call.state);
+                        }
+                        Err(error) if super::is_call_already_gone_error(&error) => return Ok(()),
+                        Err(error) => {
+                            last_error = Some(error);
+                        }
+                    }
+                }
+                Err(error) if super::is_call_already_gone_error(&error) => {
+                    if attempt == 0 {
+                        return Err(refuse("call_not_found", "The call already ended.", false));
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    let rem = remaining();
+                    if rem.is_zero() {
+                        break;
+                    }
+                    if let Ok(Some(call)) = self
+                        .backend
+                        .get_call_detail_with_timeout(modem_id, modem_call_id, rem)
+                        .await
+                    {
+                        if call.state != ModemCallState::Terminated {
+                            if !call.is_declinable_incoming() {
+                                return Err(refuse(
+                                    "call_not_ringing",
+                                    "This call is no longer ringing; hang it up instead.",
+                                    false,
+                                ));
+                            }
+                            last_state = Some(call.state);
+                        }
+                    }
+                }
+            }
+
+            let delay = self
+                .decline_retry_delays
+                .get(attempt)
+                .or_else(|| self.decline_retry_delays.last())
+                .copied()
+                .unwrap_or(std::time::Duration::ZERO)
+                .min(remaining());
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let rem = remaining();
+            if rem.is_zero() {
+                break;
+            }
+            match self
+                .backend
+                .get_call_detail_with_timeout(modem_id, modem_call_id, rem)
+                .await
+            {
+                Ok(None) => return Ok(()),
+                Ok(Some(call)) if call.state == ModemCallState::Terminated => return Ok(()),
+                Ok(Some(call)) if !call.is_declinable_incoming() => {
+                    return Err(refuse(
+                        "call_not_ringing",
+                        "This call is no longer ringing; hang it up instead.",
+                        false,
+                    ));
+                }
+                Ok(Some(call)) => {
+                    last_state = Some(call.state);
+                }
+                Err(error) if super::is_call_already_gone_error(&error) => return Ok(()),
+                Err(error) => {
+                    last_error = Some(error);
+                }
+            }
+        }
+
+        crate::logging::warn_with_fields(
+            "calls.decline",
+            "incoming call did not terminate on the modem after decline attempts",
+            serde_json::json!({
+                "call_id": call_id,
+                "modem_id": modem_id,
+                "modem_call_id": modem_call_id,
+                "attempts": attempts_run,
+                "modem_state": last_state.map(|state| format!("{state:?}")),
+                "error": last_error.as_ref().map(|error| error.to_string()),
+            }),
+        );
+        if last_state.is_some() {
+            Err(refuse(
+                "call_decline_not_confirmed",
+                "The phone could not end the incoming call on the network. Try declining again.",
+                true,
+            ))
+        } else {
+            Err(refuse(
+                "call_decline_failed",
+                "The phone could not decline the incoming call on the network. Try declining again.",
+                true,
+            ))
+        }
+    }
+
     pub(super) async fn end_tracked(
         &self,
         call_id: &str,
@@ -554,9 +882,18 @@ impl CallService {
         // An agent's voice or remote audio stream stops before the call's audio path goes away.
         self.stop_remote_audio(call_id, "call_ended");
         self.stop_agent_voice(call_id);
-        let result = self
-            .hangup_call(&tracked.modem_id, &tracked.modem_call_id)
-            .await;
+        let result = if reason == CallEndReason::Declined {
+            self.decline_on_modem(
+                &tracked.modem_id,
+                &tracked.modem_call_id,
+                call_id,
+                tracked.snapshot.number.as_deref(),
+            )
+            .await
+        } else {
+            self.hangup_call(&tracked.modem_id, &tracked.modem_call_id)
+                .await
+        };
         let mut snapshot = tracked.snapshot;
         match result {
             Ok(()) => {
@@ -668,7 +1005,9 @@ impl CallService {
         // Keep the phone bridge's recorded route in sync even on remote-audio mute-only changes so
         // handing back to the phone never uses a stale mute flag (and speaker toggles always switch
         // the phone's physical loudspeaker/earpiece).
+        let previous_muted = tracked.snapshot.audio.muted;
         let remote_audio = self.set_remote_audio_muted(call_id, muted);
+        self.set_agent_audio_muted(call_id, muted);
         let bridge = std::sync::Arc::clone(&self.bridge);
         let modem_call_id = tracked.modem_call_id.clone();
         let routed = tokio::task::spawn_blocking(move || {
@@ -707,6 +1046,8 @@ impl CallService {
                         snapshot.audio = audio;
                         snapshot
                     });
+                let rollback_muted = actual.as_ref().map_or(previous_muted, |s| s.audio.muted);
+                self.set_agent_audio_muted(call_id, rollback_muted);
                 self.finish_action(call_id, actual);
                 refused(&error);
                 match error {
@@ -776,6 +1117,7 @@ impl CallService {
                 acting: true,
                 routing: false,
                 contact_lookup_attempted,
+                screen_drawn: false,
             },
         );
         (snapshot, false)
@@ -807,6 +1149,9 @@ impl CallService {
         let removed = self.lock().calls.remove(call_id);
         if adopted_existing {
             if let Some(mut tracked) = removed {
+                self.lock()
+                    .kernel_ended
+                    .insert((tracked.modem_id.clone(), tracked.modem_call_id.clone()));
                 let now_ms = crate::session::unix_epoch_ms();
                 end(&mut tracked.snapshot, CallEndReason::Dropped, None, now_ms);
                 self.unpublished

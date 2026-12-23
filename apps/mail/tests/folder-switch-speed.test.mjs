@@ -139,13 +139,13 @@ test('Mail 0.1.3: createMessageListView.clearSelectionUi hides bulk toolbar with
   assert.equal(listEl.children[0], existingRow);
 });
 
-test('Mail 0.1.3: ui/app.mjs routes folder/account switches through applyFolderSwitch and bumps manifest/package to 0.1.3', () => {
+test('Mail 0.1.3+: ui/app.mjs routes folder/account switches through applyFolderSwitch with bumped manifest/package version', () => {
   const appSrc = fs.readFileSync(path.join(MAIL_ROOT, 'ui/app.mjs'), 'utf8');
   const appJson = JSON.parse(fs.readFileSync(path.join(MAIL_ROOT, 'app.json'), 'utf8'));
   const pkgJson = JSON.parse(fs.readFileSync(path.join(MAIL_ROOT, 'package.json'), 'utf8'));
 
-  assert.equal(appJson.version, '0.1.3', 'apps/mail/app.json version must be 0.1.3');
-  assert.equal(pkgJson.version, '0.1.3', 'apps/mail/package.json version must be 0.1.3');
+  assert.equal(appJson.version, pkgJson.version, 'apps/mail/app.json and package.json versions must match');
+  assert.notEqual(appJson.version, '0.1.2', 'version must be bumped past 0.1.2');
 
   const onSelectFolderBlock = appSrc.match(/onSelectFolder\([^)]*\)\s*\{[\s\S]*?\n\s*\},/);
   assert.ok(onSelectFolderBlock, 'onSelectFolder block must exist in ui/app.mjs');

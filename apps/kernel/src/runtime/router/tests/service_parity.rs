@@ -139,6 +139,19 @@ impl ParityFixture {
             .with_connection_class(KernelConnectionClass::Terminal);
         self.router.dispatch(command, request).await
     }
+
+    async fn external_request(
+        &self,
+        grant: &str,
+        request: LocalDaemonRequest,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let mut command =
+            KernelCommand::from_local_request("external-parity", None, None, &request);
+        command.caller.caller_id = grant.into();
+        command.caller.connection_class = Some(KernelConnectionClass::ExternalAgent);
+        command.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+        self.router.dispatch(command, request).await
+    }
 }
 
 /// An agent finds each command by what it wants to do, and reads its actions in the docs.
@@ -373,7 +386,7 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
         .await
         .unwrap();
     assert!(listed.ok);
-    let cards = listed.payload["PersonInbox"]["cards"].as_array().unwrap();
+    let cards = listed.payload["cards"].as_array().unwrap();
     assert!(cards.iter().any(|c| c["card_id"] == card_id));
 
     let read = f
@@ -469,6 +482,456 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
         .await
         .unwrap();
     assert_eq!(subs.payload, serde_json::to_value(person_subs).unwrap());
+}
+
+fn notice_is_read(cards: &[crate::local::PersonInboxCard], card_id: &str) -> Option<bool> {
+    cards
+        .iter()
+        .find(|card| card.card_id == card_id)
+        .map(|card| match &card.body {
+            PersonInboxCardBody::Notice(notice) => notice.read,
+            other => panic!("expected a notice, got {other:?}"),
+        })
+}
+
+impl ParityFixture {
+    async fn person_inbox(&self) -> Vec<crate::local::PersonInboxCard> {
+        match self
+            .person_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+            .await
+            .unwrap()
+        {
+            LocalDaemonResponse::PersonInbox { cards, .. } => cards,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    async fn notify(&self, title: &str, body: &str) -> String {
+        // Each notice a distinct millisecond, so newest first is one order.
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        let notified = self
+            .call_tool(
+                "chariox.notify_person",
+                serde_json::json!({ "title": title, "body": body }),
+            )
+            .await
+            .unwrap();
+        notified.payload["card_id"].as_str().unwrap().to_string()
+    }
+
+    /// The `notifications` room command, as an agent runs it.
+    async fn inbox_tool(&self, arguments: serde_json::Value) -> Result<serde_json::Value, String> {
+        self.run("notifications", arguments)
+            .await
+            .map(|result| result.payload)
+    }
+}
+
+/// Row 1247: an agent acting for the person lists the Notification Center as the person sees it,
+/// opens a card, answers a decision, marks a notice read, dismisses one and clears a group.
+#[tokio::test]
+async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
+    let f = fixture("inbox-1247");
+    let long = "x".repeat(300);
+    let build = f.notify("Build finished", &long).await;
+    let deploy = f.notify("Deploy done", "Production is on 1.2").await;
+    let mut passkey_rx = f
+        .router
+        .runtime_state
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &f.session_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            crate::session::RuntimeInteraction::for_kernel_operation(
+                "passkey-1247",
+                "operation-passkey-1247",
+                "Approve transfer?",
+                "Requires the passkey",
+                vec![
+                    crate::session::RuntimeInteractionChoice::new("deny", "Cancel", "deny", None),
+                    crate::session::RuntimeInteractionChoice::new(
+                        "allow", "Approve", "allow", None,
+                    )
+                    .requiring_passkey(),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    f.router
+        .runtime_state
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &f.session_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            crate::session::RuntimeInteraction::for_kernel_operation(
+                "ask-1247",
+                "operation-ask-1247",
+                "Run the tests?",
+                "The suite takes ten minutes",
+                vec![
+                    crate::session::RuntimeInteractionChoice::new("deny", "Cancel", "deny", None),
+                    crate::session::RuntimeInteractionChoice::new(
+                        "allow", "Approve", "allow", None,
+                    ),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+
+    // The list puts what needs the person first, every card naming its machine, group and actions.
+    let listed = f
+        .inbox_tool(serde_json::json!({ "action": "list_inbox" }))
+        .await
+        .unwrap();
+    let cards = listed["cards"].as_array().unwrap();
+    let ids = cards
+        .iter()
+        .map(|card| card["card_id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        ["ask-1247", "passkey-1247", deploy.as_str(), build.as_str()],
+        "{listed}"
+    );
+    assert_eq!(cards[0]["section"], "needs_you");
+    assert_eq!(listed["mutes"], serde_json::json!([]), "{listed}");
+    assert_eq!(
+        cards[0]["actions"],
+        serde_json::json!(["Cancel (id deny)", "Approve (id allow)"])
+    );
+    assert_eq!(cards[1]["section"], "needs_you");
+    assert_eq!(
+        cards[1]["actions"],
+        serde_json::json!([
+            "Cancel (the person only: it needs the passkey)",
+            "Approve (the person only: it needs the passkey)"
+        ]),
+        "the listing marks every choice of a person-only decision with its reason"
+    );
+    assert_eq!(cards[3]["section"], "information");
+    assert_eq!(
+        cards[3]["actions"],
+        serde_json::json!(["Mark read (id read)", "Dismiss (id dismiss)"])
+    );
+    assert_eq!(
+        cards[3]["preview"].as_str().unwrap().len(),
+        200,
+        "a list row previews the text"
+    );
+    let machine = cards[3]["machine"].as_str().unwrap().to_owned();
+    assert!(
+        cards[3]["group"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{machine} › ")),
+        "{listed}"
+    );
+
+    // This machine named as listed is asked here.
+    let mine = f
+        .inbox_tool(serde_json::json!({ "action": "list_inbox", "machine": machine }))
+        .await
+        .unwrap();
+    assert_eq!(mine["cards"].as_array().unwrap().len(), 4, "{mine}");
+
+    // Acting on a person-only decision is refused with the listing's reason, leaving it open.
+    let refused = f
+        .inbox_tool(
+            serde_json::json!({ "action": "act", "card_ids": ["passkey-1247"], "choice": "allow" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("Only the person can answer this card (it needs the passkey)"),
+        "{refused}"
+    );
+    assert!(passkey_rx.try_recv().is_err());
+
+    let unread_notices = f
+        .inbox_tool(
+            serde_json::json!({ "action": "list_inbox", "section": "information", "unread": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unread_notices["cards"].as_array().unwrap().len(), 2);
+
+    // Show gives the full text and the actions act takes.
+    let shown = f
+        .inbox_tool(serde_json::json!({ "action": "show", "card_ids": [build] }))
+        .await
+        .unwrap();
+    assert_eq!(shown["card"]["body"]["notice"]["body"], long.as_str());
+    assert_eq!(shown["actions"][0], "Mark read (id read)");
+    let two = f
+        .inbox_tool(serde_json::json!({ "action": "show", "card_ids": [build, deploy] }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(two.contains("names one card"), "{two}");
+
+    // Read it: the person's Inbox shows it read.
+    f.inbox_tool(serde_json::json!({ "action": "act", "card_ids": [build], "choice": "read" }))
+        .await
+        .unwrap();
+    assert_eq!(notice_is_read(&f.person_inbox().await, &build), Some(true));
+
+    // A reply on a choice that takes none is refused, not dropped.
+    let dropped = f
+        .inbox_tool(serde_json::json!({ "action": "act", "card_ids": ["ask-1247"], "choice": "approve", "reply": "only staging" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(dropped.contains("takes no typed answer"), "{dropped}");
+
+    // Approve by its label: the decision is answered and leaves the Inbox.
+    f.inbox_tool(
+        serde_json::json!({ "action": "act", "card_ids": ["ask-1247"], "choice": "approve" }),
+    )
+    .await
+    .unwrap();
+    assert!(f
+        .person_inbox()
+        .await
+        .iter()
+        .all(|card| card.card_id != "ask-1247"));
+
+    // An action the card does not take is refused with the ones it does.
+    let wrong = f
+        .inbox_tool(
+            serde_json::json!({ "action": "act", "card_ids": [deploy], "choice": "approve" }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        wrong.contains("Mark read (id read), Dismiss (id dismiss)"),
+        "{wrong}"
+    );
+
+    // A batch finds every card's machine in one listing and names the ids it did not find.
+    let marked = f
+        .inbox_tool(serde_json::json!({ "action": "mark_read", "card_ids": [deploy, " gone "] }))
+        .await
+        .unwrap();
+    assert_eq!(
+        marked["changed"][0]["card_ids"],
+        serde_json::json!([deploy])
+    );
+    assert_eq!(marked["not_found"], serde_json::json!(["gone"]));
+    let stale = f
+        .inbox_tool(serde_json::json!({ "action": "mark_read", "card_ids": ["gone"] }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(stale.contains("No card gone"), "{stale}");
+    assert_eq!(notice_is_read(&f.person_inbox().await, &deploy), Some(true));
+
+    // Dismiss one, then Clear the rest of its group: notices clear, needs-you stays open.
+    f.inbox_tool(serde_json::json!({ "action": "act", "card_ids": [deploy], "choice": "dismiss" }))
+        .await
+        .unwrap();
+    assert_eq!(notice_is_read(&f.person_inbox().await, &deploy), None);
+    let group = cards[3]["group"].as_str().unwrap();
+    let unknown = f
+        .inbox_tool(serde_json::json!({ "action": "clear_group", "group": "nowhere" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(unknown.contains(group), "{unknown}");
+    let cleared = f
+        .inbox_tool(serde_json::json!({ "action": "clear_group", "group": group }))
+        .await
+        .unwrap();
+    assert_eq!(
+        cleared["cleared"][0]["card_ids"],
+        serde_json::json!([build])
+    );
+    assert_eq!(cleared["failed"], serde_json::json!([]));
+    let remaining = f.person_inbox().await;
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|card| card.card_id.as_str())
+            .collect::<Vec<_>>(),
+        ["passkey-1247"],
+        "clear_group never dismisses a needs-you card"
+    );
+    let only_needs_you = f
+        .inbox_tool(serde_json::json!({ "action": "clear_group", "group": group }))
+        .await
+        .unwrap_err();
+    assert!(
+        only_needs_you.contains("holds only cards that wait for an answer"),
+        "{only_needs_you}"
+    );
+    assert!(passkey_rx.try_recv().is_err());
+}
+
+/// Row 1247: an App's `person_confirmed` card is the person's alone — both `notifications act`
+/// (Room agent) and the outside-agent `chariox inbox act` path (`ListInboxCards` +
+/// `RespondToInteraction`) list it person-only and refuse every choice, leaving only the person
+/// able to confirm it.
+#[tokio::test]
+async fn row_1247_app_confirmation_is_person_only_for_notifications_and_inbox_cli() {
+    use crate::local::{
+        AppConfirmationFrame, InboxCardActionRun, InboxCardFilter, ListInboxCardsRequest,
+        RespondToInteractionRequest,
+    };
+
+    let f = fixture("inbox-1247-app-confirm");
+    let interaction = crate::session::RuntimeInteraction::new(
+        "app-confirm-1247",
+        f.agent_id.clone(),
+        crate::session::RuntimeInteractionKind::Choice,
+        crate::session::RuntimeInteractionLevel::Warning,
+        Some("Confirm send_wire".to_string()),
+        "Billing by Chariox asks you to confirm send_wire.".to_string(),
+        vec![
+            crate::session::RuntimeInteractionChoice::new("confirm", "Confirm", "confirm", None),
+            crate::session::RuntimeInteractionChoice::new("cancel", "Cancel", "cancel", None),
+        ],
+        None,
+        Some(300),
+        Some("cancel".into()),
+    )
+    .with_app_confirmation(AppConfirmationFrame {
+        installation_id: "inst-billing".into(),
+        app_id: "com.chariox.billing".into(),
+        app_name: "Billing".into(),
+        publisher_id: "com.chariox".into(),
+        publisher_name: "Chariox".into(),
+        action_name: "send_wire".into(),
+        input: "{\n  \"amount\": 1200\n}".into(),
+        preview: None,
+    });
+    let mut receiver = f
+        .router
+        .runtime_state
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("app_view_confirmation"),
+            &f.session_id,
+            interaction,
+        )
+        .await
+        .unwrap();
+
+    // 1. Room agent (`notifications list_inbox` and `notifications act`): listed person-only and
+    // refused with the reason for every choice.
+    let listed = f
+        .inbox_tool(serde_json::json!({ "action": "list_inbox" }))
+        .await
+        .unwrap();
+    let card = listed["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|card| card["card_id"] == "app-confirm-1247")
+        .unwrap_or_else(|| panic!("app confirmation not listed: {listed}"));
+    assert_eq!(card["section"], "needs_you");
+    assert_eq!(
+        card["actions"],
+        serde_json::json!([
+            "Confirm (the person only: it confirms an App action)",
+            "Cancel (the person only: it confirms an App action)",
+        ]),
+        "{listed}"
+    );
+    for choice in ["confirm", "cancel"] {
+        let refused = f
+            .inbox_tool(serde_json::json!({
+                "action": "act",
+                "card_ids": ["app-confirm-1247"],
+                "choice": choice,
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("Only the person can answer this card (it confirms an App action)"),
+            "{choice}: {refused}"
+        );
+    }
+
+    // 2. Outside agent (`chariox inbox act` path): `ListInboxCards` marks every action person-only
+    // so `chariox inbox act` refuses without sending, and a direct `RespondToInteraction` over the
+    // grant is also refused as `kernel_access_human_only`.
+    let grant = f
+        .router
+        .runtime_state
+        .insert_access_grant_for_test(&f.session_id);
+    let listed = f
+        .external_request(
+            &grant,
+            LocalDaemonRequest::ListInboxCards(ListInboxCardsRequest {
+                filter: InboxCardFilter {
+                    card_ids: vec!["app-confirm-1247".into()],
+                    ..InboxCardFilter::default()
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    let entries = match listed {
+        LocalDaemonResponse::InboxCards { entries, .. } => entries,
+        other => panic!("expected InboxCards, got {other:?}"),
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].actions.len(), 2);
+    for action in &entries[0].actions {
+        assert_eq!(
+            action.run,
+            InboxCardActionRun::PersonOnly {
+                reason: "it confirms an App action".into(),
+            },
+            "{}: outside-agent listing must mark App confirmation person-only",
+            action.label
+        );
+    }
+    for choice in ["confirm", "cancel"] {
+        let error = f
+            .external_request(
+                &grant,
+                LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                    session_id: f.session_id.clone(),
+                    interaction_id: "app-confirm-1247".into(),
+                    choice_id: choice.into(),
+                    custom_reply: None,
+                    passkey: None,
+                    passkey_remember_minutes: None,
+                }),
+            )
+            .await
+            .expect_err("external grant must not answer an App confirmation");
+        assert_eq!(
+            crate::runtime::kernel_access::Refusal::exact(&error),
+            Some(crate::runtime::kernel_access::Refusal::PersonCard),
+            "{choice}: {error}"
+        );
+    }
+
+    assert!(
+        receiver.try_recv().is_err(),
+        "none of the agent attempts may resolve the App confirmation"
+    );
+
+    // 3. Control: the person confirms the card in their terminal, and the waiting call resolves.
+    f.person_request(LocalDaemonRequest::RespondToInteraction(
+        RespondToInteractionRequest {
+            session_id: f.session_id.clone(),
+            interaction_id: "app-confirm-1247".into(),
+            choice_id: "confirm".into(),
+            custom_reply: None,
+            passkey: None,
+            passkey_remember_minutes: None,
+        },
+    ))
+    .await
+    .unwrap();
+    let resolution = receiver.await.unwrap();
+    assert_eq!(resolution.status, "answered");
+    assert_eq!(resolution.choice_id.as_deref(), Some("confirm"));
 }
 
 #[tokio::test]
@@ -596,6 +1059,7 @@ async fn row_1141_machines_processes_context_copy_and_forget_undo() {
         .person_request(LocalDaemonRequest::ApproveRemoteMachine(
             crate::local::ApproveRemoteMachineRequest {
                 machine_ref: "offline-laptop-1".into(),
+                forgotten_only: false,
             },
         ))
         .await
@@ -752,9 +1216,11 @@ async fn notifications_mute_stays_in_the_callers_room() {
         .await
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => {
-            (session.id().to_owned(), agent.id().to_owned())
-        }
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session.id().to_owned(), agent.id().to_owned()),
         other => panic!("unexpected {other:?}"),
     };
     assert_ne!(other_room, f.session_id);
@@ -1129,4 +1595,598 @@ async fn row_1172_files_sync_on_demand_command_and_zero_budget_impact() {
             "{action} must match person LocalDaemonRequest error"
         );
     }
+}
+
+/// Row 1141 (o#2282 review P2): `machines forget` and `machines undo_forget` act on the same
+/// target kernel. Forgetting an offline machine on a second kernel (`machine: "kernel-b"`) and
+/// undoing it there restores the forgotten registration via `ApproveRemoteMachine { forgotten_only: true }`,
+/// while refusing never-forgotten pending machines and ambiguous names on that target kernel.
+#[tokio::test]
+async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_refuses_unforgotten()
+{
+    use crate::transport::relay_crypto;
+    use chariox_relay::protocol::{RelayEnvelope, RelayError, RelayKernelPresence};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let f = fixture("remote-undo-forget");
+    // Target kernel B has its own KernelRuntimeState (so its own forgotten_remote_machines map),
+    // completely separate from caller kernel A's forgotten_remote_machines.
+    let target_app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let target_router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(target_app)),
+        4,
+    ));
+
+    // Register one approved offline machine and one pending (never forgotten) machine.
+    DaemonConfig::update_machine_registry(|machines| {
+        machines.push(PersistedMachineRegistration {
+            machine_id: "offline-laptop-b".into(),
+            display_name: Some("Remote Laptop".into()),
+            approved: true,
+            last_seen_ms: 1_700_000_000_000,
+            directory: Some("cloud:realm-b".into()),
+            public_key_thumbprint: Some("thumb-remote-b".into()),
+            paired_at_ms: Some(1_699_500_000_000),
+        });
+        machines.push(PersistedMachineRegistration {
+            machine_id: "pending-b".into(),
+            display_name: Some("Pending Remote".into()),
+            approved: false,
+            last_seen_ms: 1_700_000_000_000,
+            directory: Some("cloud:realm-b".into()),
+            public_key_thumbprint: None,
+            paired_at_ms: None,
+        });
+    })
+    .unwrap();
+    // Seed two ambiguous forgotten entries ONLY on target kernel B.
+    for id in ["twin-b1", "twin-b2"] {
+        target_router
+            .runtime_state()
+            .remember_forgotten_remote_machine(PersistedMachineRegistration {
+                machine_id: id.into(),
+                display_name: Some("Twin Remote".into()),
+                approved: true,
+                last_seen_ms: 1_700_000_000_000,
+                directory: Some("cloud:realm-b".into()),
+                public_key_thumbprint: None,
+                paired_at_ms: None,
+            });
+    }
+
+    // Minimal loopback Cloud API (/kernels/gateway-client + /relay/token) for kernel A's gateway.
+    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("ws://{}/", relay_listener.local_addr().unwrap());
+    let relay_aud = relay_url.clone();
+
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", api_listener.local_addr().unwrap());
+    let api_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = api_listener.accept().await else {
+                break;
+            };
+            let relay_aud = relay_aud.clone();
+            tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                let header_end = loop {
+                    let mut chunk = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = bytes.windows(4).position(|p| p == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&bytes[..header_end]);
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_owned();
+                while bytes.len() < header_end + length {
+                    let mut chunk = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                }
+                let body: serde_json::Value =
+                    serde_json::from_slice(&bytes[header_end..header_end + length])
+                        .unwrap_or_default();
+                let reply = if path == "/relay/token" {
+                    let claims = serde_json::json!({
+                        "realm_id": "realm",
+                        "aud": relay_aud,
+                        "public_key_thumbprint": body["publicKeyThumbprint"],
+                        "exp": 4_102_444_800_u64,
+                    });
+                    let encoded = base64::Engine::encode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        claims.to_string(),
+                    );
+                    serde_json::json!({
+                        "token": format!("header.{encoded}.signature"),
+                        "expiresAt": "2100-01-01T00:00:00Z",
+                    })
+                } else {
+                    serde_json::json!({})
+                };
+                let json = reply.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                let _ = socket.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    // Loopback encrypted relay that forwards ClientRequest directly to target kernel B's CommandRouter.
+    let target_private_key = relay_crypto::generate_private_key_base64();
+    let target_public_key =
+        relay_crypto::public_key_from_private_key_base64(&target_private_key).unwrap();
+    let relay_target = Arc::clone(&target_router);
+    let relay_priv = target_private_key.clone();
+    let relay_pub = target_public_key.clone();
+    let relay_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = relay_listener.accept().await else {
+                break;
+            };
+            let target_router = Arc::clone(&relay_target);
+            let priv_key = relay_priv.clone();
+            let pub_key = relay_pub.clone();
+            tokio::spawn(async move {
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let Some(Ok(Message::Text(connect))) = socket.next().await else {
+                    return;
+                };
+                let Ok(RelayEnvelope::ClientConnect { target, .. }) =
+                    serde_json::from_str(&connect)
+                else {
+                    return;
+                };
+                let connected = RelayEnvelope::ClientConnected {
+                    target,
+                    daemon_public_key: pub_key,
+                    ice_servers: Vec::new(),
+                };
+                socket
+                    .send(Message::Text(
+                        serde_json::to_string(&connected).unwrap().into(),
+                    ))
+                    .await
+                    .unwrap();
+                while let Some(Ok(Message::Text(frame))) = socket.next().await {
+                    let Ok(RelayEnvelope::ClientRequest {
+                        request_id,
+                        encrypted_request,
+                        ..
+                    }) = serde_json::from_str(&frame)
+                    else {
+                        continue;
+                    };
+                    let decrypted = relay_crypto::decrypt_payload_for_private_key(
+                        &priv_key,
+                        &encrypted_request,
+                    )
+                    .unwrap();
+                    let client_pub = decrypted.sender_public_key;
+                    let envelope: serde_json::Value =
+                        serde_json::from_slice(&decrypted.plaintext).unwrap();
+                    let req: LocalDaemonRequest =
+                        serde_json::from_value(envelope["request"].clone()).unwrap();
+                    let caller = target_router
+                        .local_command_caller(
+                            KernelCommandSource::LocalCli,
+                            KernelConnectionClass::Terminal,
+                        )
+                        .await;
+                    let command = KernelCommand::from_local_request_with_caller(
+                        format!("gw-{request_id}"),
+                        KernelCommandSource::LocalCli,
+                        caller,
+                        None,
+                        None,
+                        &req,
+                    );
+                    let response = match target_router.dispatch(command, req).await {
+                        Ok(resp) => {
+                            let payload = serde_json::to_string(&resp).unwrap();
+                            RelayEnvelope::ClientResponse {
+                                request_id,
+                                encrypted_response: Some(
+                                    relay_crypto::encrypt_payload_for_peer(
+                                        &priv_key,
+                                        &client_pub,
+                                        payload.as_bytes(),
+                                    )
+                                    .unwrap(),
+                                ),
+                                error: None,
+                            }
+                        }
+                        Err(err) => RelayEnvelope::ClientResponse {
+                            request_id,
+                            encrypted_response: None,
+                            error: Some(RelayError {
+                                code: "machines".into(),
+                                message: err.to_string(),
+                                retryable: false,
+                            }),
+                        },
+                    };
+                    if socket
+                        .send(Message::Text(
+                            serde_json::to_string(&response).unwrap().into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    // Configure caller kernel A with the loopback Cloud API, relay, and kernel-b presence.
+    let state_a = f.router.runtime_state();
+    let owner_id = f
+        .router
+        .app
+        .lock()
+        .await
+        .sessions()
+        .get_session(&f.session_id)
+        .unwrap()
+        .owner_user_id()
+        .to_owned();
+    let mut cfg = f.router.config_projection.snapshot();
+    cfg.relay_url = Some(relay_url.clone());
+    cfg.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        kernel_id: Some(cfg.daemon_id.clone()),
+        kernel_credential: Some("synthetic-test-credential".into()),
+        kernel_public_key_thumbprint: None,
+        api_url,
+        email: "user@example.test".into(),
+        account_id: "account".into(),
+        user_id: owner_id,
+        account_slug: "account".into(),
+        realm_id: "realm".into(),
+        relay_url,
+        issuer_id: "issuer".into(),
+        client_id: None,
+        client_alias: None,
+        machine_id: None,
+        machine_credential: None,
+        cloud_session_token: None,
+        cloud_session_expires_at_ms: None,
+        kernel_unlinked: false,
+        kernel_removal_pending: false,
+        token_expires_at_ms: None,
+        direct_lease_public_key: None,
+    });
+    f.router.config_projection.update(cfg);
+    f.router.remote_relay_inventory_projection.update(
+        Default::default(),
+        vec![RelayKernelPresence {
+            kernel_id: "kernel-b".into(),
+            machine_id: "machine-b".into(),
+            public_key: target_public_key,
+            machine_alias: Some("kernel-b".into()),
+            relay_alias: None,
+            kernel_alias: None,
+            capabilities: vec!["kernel_gateway_v1".into()],
+            available_providers: vec![],
+            provider_accounts: vec![],
+            accepting_remote_leases: false,
+            leased_agent_count: 0,
+            local_session_count: 0,
+            local_protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
+            kernel_started_at_ms: None,
+        }],
+    );
+
+    // 1) Forget `offline-laptop-b` on kernel-b through the agent room command.
+    let forgot = f
+        .run(
+            "machines",
+            serde_json::json!({
+                "action": "forget",
+                "machine_ref": "offline-laptop-b",
+                "machine": "kernel-b",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(forgot.ok, "{:?}", forgot.payload);
+    assert!(
+        state_a
+            .forgotten_remote_machine_id("offline-laptop-b")
+            .is_err(),
+        "forget on kernel-b must not populate kernel-a's forgotten map"
+    );
+    assert_eq!(
+        target_router
+            .runtime_state()
+            .forgotten_remote_machine_id("offline-laptop-b")
+            .as_deref(),
+        Ok("offline-laptop-b"),
+        "kernel-b holds the forgotten registration"
+    );
+
+    // 2) `undo_forget` on kernel-b refuses a never-forgotten pending machine and leaves it unapproved.
+    let never_forgotten = f
+        .run(
+            "machines",
+            serde_json::json!({
+                "action": "undo_forget",
+                "machine_ref": "pending-b",
+                "machine": "kernel-b",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        never_forgotten.contains("forgotten"),
+        "expected forgotten-only refusal on kernel-b, got: {never_forgotten}"
+    );
+    assert!(DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .any(|m| m.machine_id == "pending-b" && !m.approved));
+
+    // 3) `undo_forget` on kernel-b refuses an ambiguous forgotten name and leaves both forgotten.
+    let ambiguous = f
+        .run(
+            "machines",
+            serde_json::json!({
+                "action": "undo_forget",
+                "machine_ref": "Twin Remote",
+                "machine": "kernel-b",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        ambiguous.contains("twin-b1") && ambiguous.contains("twin-b2"),
+        "{ambiguous}"
+    );
+
+    // 4) `undo_forget` on kernel-b restores `offline-laptop-b` by its unique display name and keeps
+    //    its pairing metadata intact.
+    let undone = f
+        .run(
+            "machines",
+            serde_json::json!({
+                "action": "undo_forget",
+                "machine_ref": "Remote Laptop",
+                "machine": "kernel-b",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(undone.ok, "{:?}", undone.payload);
+    assert_eq!(
+        undone.payload["RemoteMachineApproved"]["machine"]["machine_id"],
+        "offline-laptop-b"
+    );
+    let restored = DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .find(|m| m.machine_id == "offline-laptop-b")
+        .expect("restored registration persisted");
+    assert_eq!(
+        restored.public_key_thumbprint.as_deref(),
+        Some("thumb-remote-b")
+    );
+    assert_eq!(restored.paired_at_ms, Some(1_699_500_000_000));
+    assert_eq!(restored.directory.as_deref(), Some("cloud:realm-b"));
+
+    relay_task.abort();
+    api_task.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row242_files_path_in_use_lists_holder_names_and_pids_only_and_reports_idle() {
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let f = fixture("row242-path-in-use");
+    let busy_dir = f.workspace.join("busy-folder");
+    let idle_dir = f.workspace.join("idle-folder");
+    std::fs::create_dir_all(&busy_dir).unwrap();
+    std::fs::create_dir_all(&idle_dir).unwrap();
+
+    // Command discovery finds `files path_in_use`.
+    let search = f
+        .call_tool(
+            "chariox.commands.search",
+            serde_json::json!({ "query": "path in use" }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        search.payload.to_string().contains("files"),
+        "expected files command in search result: {}",
+        search.payload
+    );
+
+    // Idle folder reports "not in use".
+    let idle = f
+        .run(
+            "files",
+            serde_json::json!({ "action": "path_in_use", "path": idle_dir.to_str().unwrap() }),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(idle["in_use"], false);
+    assert_eq!(idle["status"], "not in use");
+    assert_eq!(idle["processes"].as_array().unwrap().len(), 0);
+
+    // Unrelated process with an open file inside busy_dir is reported with pid and name only.
+    let busy_file = busy_dir.join("held.txt");
+    let open_handle = std::fs::File::create(&busy_file).unwrap();
+    let child = ChildGuard(
+        std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::from(open_handle))
+            .spawn()
+            .expect("spawn process holding open file"),
+    );
+    let child_pid = child.0.id();
+
+    let active = f
+        .run(
+            "files",
+            serde_json::json!({ "action": "path_in_use", "path": busy_dir.to_str().unwrap() }),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(active["in_use"], true);
+    assert_eq!(active["status"], "in use");
+    let procs = active["processes"].as_array().unwrap();
+    let matched = procs
+        .iter()
+        .find(|entry| entry["pid"].as_u64() == Some(u64::from(child_pid)))
+        .expect("holder pid must be reported");
+    let keys: Vec<&str> = matched
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys.len(), 2, "must expose pid and name only: {matched}");
+    assert!(matched["name"].as_str().is_some_and(|n| !n.is_empty()));
+
+    drop(child);
+
+    let cleared = f
+        .run(
+            "files",
+            serde_json::json!({ "action": "path_in_use", "path": busy_dir.to_str().unwrap() }),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(cleared["in_use"], false);
+    assert_eq!(cleared["status"], "not in use");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row609_machines_identity_reports_process_identity_protocol_and_executable_sha256() {
+    let f = fixture("row609-identity");
+
+    let search = f
+        .call_tool(
+            "chariox.commands.search",
+            serde_json::json!({ "query": "kernel identity binary sha" }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        search.payload.to_string().contains("machines"),
+        "expected machines command in search result: {}",
+        search.payload
+    );
+
+    let identity = f.run_line("machines identity").await;
+    assert!(
+        identity.ok,
+        "machines identity failed: {}",
+        identity.payload
+    );
+    let payload = &identity.payload;
+    assert_eq!(payload["pid"].as_u64(), Some(u64::from(std::process::id())));
+    assert_eq!(
+        payload["local_daemon_protocol_version"].as_u64(),
+        Some(u64::from(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION))
+    );
+    assert_eq!(
+        payload["release_version"].as_str(),
+        Some(crate::release_version())
+    );
+    assert!(payload["started_at_ms"].as_u64().is_some_and(|v| v > 0));
+    assert!(payload["linux_boot_id"]
+        .as_str()
+        .is_some_and(|b| b.len() == 36));
+    assert!(payload["start_time_ticks"]
+        .as_str()
+        .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())));
+    let sha = payload["executable_sha256"]
+        .as_str()
+        .expect("executable_sha256 must be present on Linux");
+    assert_eq!(sha.len(), 64);
+    assert!(sha
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+}
+
+/// Row 1459: `notifications` command docs and phone-settings guide show JSON object syntax
+/// (`{"card_ids":[...]}`) rather than positional `mark_read <card_id>` so agents following docs
+/// never hit `arguments must be one JSON object`.
+#[tokio::test]
+async fn row_1459_notifications_docs_use_json_object_syntax() {
+    let f = fixture("row-1459-notifications-docs");
+    let docs = f
+        .call_tool(
+            "chariox.commands.docs",
+            serde_json::json!({ "command": "notifications" }),
+        )
+        .await
+        .expect("notifications docs available");
+    let examples: Vec<&str> = docs.payload["examples"]
+        .as_array()
+        .expect("notifications docs examples array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        examples.contains(&r#"notifications mark_read '{"card_ids":["c1"]}'"#),
+        "notifications docs must show JSON object syntax for mark_read: {examples:?}"
+    );
+    assert!(
+        !examples
+            .iter()
+            .any(|example| example.contains("notifications mark_read <card_id>")),
+        "notifications docs must not show positional mark_read <card_id>: {examples:?}"
+    );
+    let usage = docs.payload["usage"].as_str().unwrap_or("");
+    assert!(
+        !usage.contains("[card_id]"),
+        "notifications usage must not show positional [card_id]: {usage}"
+    );
+    let guide = include_str!("../../metaagent_guides/device/phone-settings.md");
+    assert!(
+        !guide.contains("notifications mark_read <id>"),
+        "phone-settings guide must not show positional mark_read <id>"
+    );
 }

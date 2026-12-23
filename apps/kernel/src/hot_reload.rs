@@ -177,6 +177,10 @@ pub(crate) struct ProviderHandover {
     // alone. A program older than this field hands none over; the next one reads it at receive.
     #[serde(default)]
     tree: Option<TreeStop>,
+    // Row 637: a Stop landed while this reload was already handing over; the next program retires
+    // and ends the process instead of letting a follow-up prompt adopt the stopped turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    deferred_stop: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -575,6 +579,7 @@ pub fn receive() {
         }),
     );
     receive_agent_covered(&mut handover);
+    split_deferred_stop_providers(&mut handover);
     *lock(&UNCLAIMED_RUNS) = handover
         .providers
         .iter_mut()
@@ -1305,6 +1310,73 @@ pub(crate) fn release_leased_run(session_id: &str, agent_id: &str) -> std::io::R
     )
 }
 
+/// Row 637: records a Stop that landed on a provider run while a hot reload is already handing
+/// over so the replacement kernel retires and stops the process instead of adopting it.
+pub(crate) fn note_deferred_stop(run_id: &str) {
+    lock(&DEFERRED_STOP_RUNS).insert(run_id.to_string());
+}
+
+fn take_deferred_stop(run_id: &str) -> bool {
+    lock(&DEFERRED_STOP_RUNS).remove(run_id)
+}
+
+fn split_deferred_stop_providers(handover: &mut Handover) {
+    let mut live = Vec::with_capacity(handover.providers.len());
+    for provider in std::mem::take(&mut handover.providers) {
+        if provider.deferred_stop {
+            release_retained_goal_approval(&provider.run_id);
+            handover.retiring.push(provider);
+        } else {
+            live.push(provider);
+        }
+    }
+    handover.providers = live;
+}
+
+/// Row 637: ends any handed-over provider run belonging to a `Cancelling` prompt before restart
+/// recovery releases the prompt and promotes any queued follow-up turn.
+pub(crate) fn end_cancelled_provider_run(session_id: &str, agent_id: &str) {
+    let is_agents =
+        |session: &str, agent: Option<&str>| session == session_id && agent == Some(agent_id);
+    let mut to_retire = Vec::new();
+    {
+        let mut received = lock(&RECEIVED_PROVIDERS);
+        let mut unclaimed = lock(&UNCLAIMED_RUNS);
+        let mut kept = Vec::with_capacity(received.len());
+        for provider in std::mem::take(&mut *received) {
+            if is_agents(&provider.session_id, provider.agent_id.as_deref()) {
+                unclaimed.remove(&provider.run_id);
+                release_retained_goal_approval(&provider.run_id);
+                to_retire.push(provider);
+            } else {
+                kept.push(provider);
+            }
+        }
+        *received = kept;
+    }
+    {
+        let mut leased = lock(&LEASED_RUNS);
+        for held in leased.values_mut() {
+            if is_agents(held.run.session_id(), held.run.agent_instance_id()) {
+                if let Some(provider) = held.process.take() {
+                    release_retained_goal_approval(&provider.run_id);
+                    to_retire.push(provider);
+                }
+            }
+        }
+    }
+    if !to_retire.is_empty() {
+        lock(&RETIRING).extend(to_retire);
+    }
+    let _ = end_retiring(
+        |provider| is_agents(&provider.session_id, provider.agent_id.as_deref()),
+        "a cancelled turn's handed-over provider ends on recovery",
+    );
+}
+
+static DEFERRED_STOP_RUNS: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
 /// Stops the retiring processes `which` picks once more; the ones that end are gone. Err: one did
 /// not end, and it stays retiring.
 fn end_retiring(
@@ -1608,6 +1680,7 @@ pub(crate) fn pass_prepared_document_to_next_program_for_tests(
     let body = serde_json::to_vec(&document).expect("the handover is written");
     lock(&LEASED_RUNS).clear();
     let mut read = read_handover(&body).expect("the next program reads the handover");
+    split_deferred_stop_providers(&mut read.handover);
     *lock(&UNCLAIMED_RUNS) = read
         .handover
         .providers
@@ -1926,6 +1999,7 @@ fn provider_handover(
         identity: Some(RunIdentity::of(run)),
         process,
         tree: None,
+        deferred_stop: take_deferred_stop(run.id()),
     }
 }
 
@@ -4123,5 +4197,163 @@ mod tests {
             run_after_handover_for_tests(&run).settings_stale(),
             "hot-reload RunIdentity must retain settings_stale so adopted runs retire after turn end"
         );
+    }
+
+    #[test]
+    fn row637_deferred_stop_during_handover_routes_provider_to_retiring_and_blocks_claim() {
+        crate::test_support::isolated_env_test!();
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        let prepared = PreparedForTests::new();
+        let mut request = crate::provider::LaunchProviderRequest::new(
+            "session-r637",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-4-neon",
+        );
+        request.agent_id = Some("agent-r637".into());
+        let run = crate::provider::RuntimeProviderRun::new(
+            "run-r637-deferred",
+            &request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                process_label: "antigravity:acp".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: vec![],
+                pty_env: Default::default(),
+                pty_env_remove: vec![],
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        let (in_read, in_write) = os_pipe_fds();
+        let (out_read, out_write) = os_pipe_fds();
+        let (err_read, err_write) = os_pipe_fds();
+        unsafe {
+            libc::close(in_read);
+            libc::close(out_write);
+            libc::close(err_write);
+        }
+        let dummy_handover =
+            crate::provider::AntigravityHandover::for_tests(pid, in_write, out_read, err_read);
+        note_deferred_stop(run.id());
+        hand_over_antigravity(&run, dummy_handover);
+
+        let mut saw_deferred_stop = false;
+        pass_prepared_document_to_next_program_for_tests(prepared, |doc| {
+            saw_deferred_stop = doc["providers"][0]["deferred_stop"] == serde_json::json!(true);
+        });
+        assert!(
+            saw_deferred_stop,
+            "Handover JSON must carry deferred_stop=true for a run stopped during handover"
+        );
+        assert!(
+            !provider_handed_over("session-r637", "agent-r637"),
+            "a deferred-stop run must not remain adoptable in RECEIVED_PROVIDERS"
+        );
+        assert!(
+            claim_provider_run("session-r637", Some("agent-r637"), "antigravity").is_none(),
+            "a follow-up prompt must never claim a provider run whose Stop landed during handover"
+        );
+        end_cancelled_provider_run("session-r637", "agent-r637");
+        match child.wait() {
+            Ok(status) => assert!(
+                !status.success(),
+                "end_cancelled_provider_run must terminate the deferred-stop child process"
+            ),
+            Err(err) => assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ECHILD),
+                "unexpected wait error after end_cancelled_provider_run: {err}"
+            ),
+        }
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}/stat")).exists(),
+            "deferred-stop child process must be gone after end_cancelled_provider_run"
+        );
+    }
+
+    #[test]
+    fn row637_end_cancelled_provider_run_stops_received_provider_before_followup_claim() {
+        crate::test_support::isolated_env_test!();
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        let prepared = PreparedForTests::new();
+        let mut request = crate::provider::LaunchProviderRequest::new(
+            "session-r637-legacy",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-4-neon",
+        );
+        request.agent_id = Some("agent-r637-legacy".into());
+        let run = crate::provider::RuntimeProviderRun::new(
+            "run-r637-legacy",
+            &request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                process_label: "antigravity:acp".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: vec![],
+                pty_env: Default::default(),
+                pty_env_remove: vec![],
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        let (in_read, in_write) = os_pipe_fds();
+        let (out_read, out_write) = os_pipe_fds();
+        let (err_read, err_write) = os_pipe_fds();
+        unsafe {
+            libc::close(in_read);
+            libc::close(out_write);
+            libc::close(err_write);
+        }
+        let dummy_handover =
+            crate::provider::AntigravityHandover::for_tests(pid, in_write, out_read, err_read);
+        hand_over_antigravity(&run, dummy_handover);
+
+        pass_prepared_to_next_program_for_tests(prepared);
+        assert!(provider_handed_over(
+            "session-r637-legacy",
+            "agent-r637-legacy"
+        ));
+
+        // Simulates restart_recovery_runtime seeing PromptStatus::Cancelling before promoting any queued prompt.
+        end_cancelled_provider_run("session-r637-legacy", "agent-r637-legacy");
+        match child.wait() {
+            Ok(status) => assert!(
+                !status.success(),
+                "cancelled prompt recovery must terminate the handed-over child process"
+            ),
+            Err(err) => assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ECHILD),
+                "unexpected wait error after end_cancelled_provider_run: {err}"
+            ),
+        }
+        assert!(
+            !provider_handed_over("session-r637-legacy", "agent-r637-legacy"),
+            "cancelled prompt recovery must clear RECEIVED_PROVIDERS before promoting queued prompts"
+        );
+        assert!(claim_provider_run(
+            "session-r637-legacy",
+            Some("agent-r637-legacy"),
+            "antigravity"
+        )
+        .is_none());
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}/stat")).exists(),
+            "cancelled prompt recovery must end the handed-over child process"
+        );
+    }
+
+    fn os_pipe_fds() -> (i32, i32) {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
     }
 }

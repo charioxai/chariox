@@ -1,9 +1,12 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 [package]
 name = "chariox-app-runtime"
 version = "0.1.0"
 edition = "2021"
 description = "Kernel-owned Chariox App worker transport and lifecycle services"
-license = "MIT"
+license = "AGPL-3.0-only"
 
 [features]
 # Fixed, unsandboxed native test fixture only. Release-mode tests must target

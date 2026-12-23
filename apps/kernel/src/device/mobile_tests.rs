@@ -83,6 +83,12 @@ struct World {
     added: Vec<SettingsMap>,
     updated: Vec<String>,
     disconnects: usize,
+    /// MMModem3gppPacketServiceState: 0 unknown, 1 detached, 2 attached.
+    packet_service: u32,
+    /// How NetworkManager reaches the internet.
+    primary: &'static str,
+    /// ModemManager does not answer in time.
+    modem_busy: bool,
 }
 
 #[derive(Clone)]
@@ -160,6 +166,17 @@ impl Modem3gpp {
     #[zbus(property)]
     fn operator_name(&self) -> String {
         "Vodafone.de".into()
+    }
+    #[zbus(property)]
+    async fn packet_service_state(&self) -> u32 {
+        let (busy, state) = {
+            let world = self.0.get();
+            (world.modem_busy, world.packet_service)
+        };
+        if busy {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        state
     }
 }
 
@@ -255,6 +272,10 @@ impl Manager {
         Ok((saved, Self::activate(&mut world)))
     }
 
+    #[zbus(property)]
+    fn primary_connection_type(&self) -> String {
+        self.0.get().primary.into()
+    }
     #[zbus(property)]
     fn wwan_enabled(&self) -> bool {
         self.0.get().wwan_enabled
@@ -497,6 +518,9 @@ async fn phone(setup: Setup) -> Phone {
         added: Vec::new(),
         updated: Vec::new(),
         disconnects: 0,
+        packet_service: 2,
+        primary: "gsm",
+        modem_busy: false,
     })));
 
     let server = modem_manager.object_server();
@@ -1178,6 +1202,9 @@ async fn modem_selection_prefers_a_modem_with_a_sim_over_a_stale_sim_missing_mod
         added: Vec::new(),
         updated: Vec::new(),
         disconnects: 0,
+        packet_service: 2,
+        primary: "gsm",
+        modem_busy: false,
     })));
     phone
         ._modem_manager
@@ -1231,4 +1258,51 @@ fn the_sim_puk_and_new_pin_are_redacted_in_debug() {
     let debug = format!("{command:?}");
     assert!(!debug.contains("87654321"));
     assert!(!debug.contains("2468"));
+}
+
+#[tokio::test]
+async fn row_1568_only_a_call_that_cuts_the_mobile_data_in_use_counts_as_data_cut() {
+    let phone = phone(Setup::default()).await;
+    // (how it reaches the internet, packet service, data cut)
+    for (primary, packet_service, cut) in [
+        ("gsm", 2, false), // attached, as before a call and on a network that keeps data during calls
+        ("gsm", 1, true),
+        ("", 1, true), // NetworkManager has let the mobile connection go
+        ("", 2, false),
+        ("802-11-wireless", 1, false),
+        ("802-3-ethernet", 1, false),
+        ("wireguard", 1, false), // what it runs over is not known
+        ("gsm", 0, false),
+    ] {
+        {
+            let mut world = phone.world();
+            world.primary = primary;
+            world.packet_service = packet_service;
+        }
+        assert_eq!(
+            phone.services.mobile_data_cut().await,
+            cut,
+            "{primary:?} with packet service {packet_service}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn row_1568_a_machine_that_does_not_say_or_not_in_time_has_no_data_cut() {
+    let slow = phone(Setup::default()).await;
+    {
+        let mut world = slow.world();
+        world.packet_service = 1;
+        world.modem_busy = true;
+    }
+    let asked = std::time::Instant::now();
+    assert!(!slow.services.mobile_data_cut().await);
+    assert!(asked.elapsed() < std::time::Duration::from_millis(900));
+
+    let no_modem = phone(Setup {
+        modem: false,
+        ..Setup::default()
+    })
+    .await;
+    assert!(!no_modem.services.mobile_data_cut().await);
 }

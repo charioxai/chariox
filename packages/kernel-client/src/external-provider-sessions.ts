@@ -44,10 +44,19 @@ export type ExternalProviderSessionPage<T extends ExternalProviderSessionRecord 
     readonly sessions: T[]
   }
 
+const MAX_DATE_MS = 8_640_000_000_000_000
+
+function readOwnField<T extends object, K extends keyof T>(record: T | null | undefined, key: K): T[K] | undefined {
+  if (!record || typeof record !== "object" || Array.isArray(record)) return undefined
+  return Object.hasOwn(record, key) ? record[key] : undefined
+}
+
 export function externalProviderSessionsSorted<T extends ExternalProviderSessionRecord>(
   sessions: readonly T[] | null | undefined,
 ): T[] {
-  return [...(sessions ?? [])].sort(compareExternalProviderSessions)
+  if (!Array.isArray(sessions)) return []
+  return sessions.filter((entry): entry is T => Boolean(entry && typeof entry === "object" && !Array.isArray(entry)))
+    .sort(compareExternalProviderSessions)
 }
 
 export function externalProviderSessionPage<T extends ExternalProviderSessionRecord>(
@@ -62,7 +71,7 @@ export function externalProviderSessionPage<T extends ExternalProviderSessionRec
 export function externalProviderSessionPageSessions<T extends ExternalProviderSessionRecord>(
   page: ExternalProviderSessionPageLike<T> | null | undefined,
 ): T[] {
-  return externalProviderSessionsSorted(page?.externalProviderSessions ?? page?.sessions)
+  return externalProviderSessionsSorted(readOwnField(page, "externalProviderSessions") ?? readOwnField(page, "sessions"))
 }
 
 export function externalProviderSessionPageState(
@@ -78,14 +87,19 @@ export function externalProviderSessionPageState(
 export function externalProviderSessionPageHasMore(
   page: ExternalProviderSessionPageLike | null | undefined,
 ): boolean {
-  return page?.hasMore ?? page?.has_more ?? page?.externalProviderSessionsHasMore ?? false
+  const raw = readOwnField(page, "hasMore")
+    ?? readOwnField(page, "has_more")
+    ?? readOwnField(page, "externalProviderSessionsHasMore")
+  return typeof raw === "boolean" ? raw : false
 }
 
 export function externalProviderSessionPageNextCursor(
   page: ExternalProviderSessionPageLike | null | undefined,
 ): string | null {
-  const cursor = page?.nextCursor ?? page?.next_cursor ?? page?.externalProviderSessionsNextCursor ?? null
-  const normalized = cursor?.trim() ?? ""
+  const cursor = readOwnField(page, "nextCursor")
+    ?? readOwnField(page, "next_cursor")
+    ?? readOwnField(page, "externalProviderSessionsNextCursor")
+  const normalized = typeof cursor === "string" ? cursor.trim() : ""
   return normalized ? normalized : null
 }
 
@@ -94,7 +108,11 @@ export function mergeExternalProviderSessions<T extends ExternalProviderSessionR
 ): T[] {
   const sessionsById = new Map<string, T>()
   for (const group of groups) {
+    if (!Array.isArray(group)) continue
     for (const session of group) {
+      if (!session || typeof session !== "object" || Array.isArray(session) || typeof session.external_session_id !== "string" || !session.external_session_id) {
+        continue
+      }
       const existing = sessionsById.get(session.external_session_id)
       if (!existing) {
         sessionsById.set(session.external_session_id, session)
@@ -116,28 +134,33 @@ export function externalProviderSessionSelectionIndex(
   sessions: readonly ExternalProviderSessionRecord[],
   selection: ExternalProviderSessionSelection,
 ): number {
-  const selectedId = selection.selectedExternalProviderSessionId?.trim()
+  if (!Array.isArray(sessions)) return 0
+  const rawSelectedId = selection && typeof selection === "object" ? selection.selectedExternalProviderSessionId : null
+  const selectedId = typeof rawSelectedId === "string" ? rawSelectedId.trim() : ""
   if (selectedId) {
-    const index = sessions.findIndex((session) => session.external_session_id === selectedId)
+    const index = sessions.findIndex((session) => session?.external_session_id === selectedId)
     if (index >= 0) {
       return index
     }
   }
-  return clampExternalProviderSessionIndex(selection.selectedExternalProviderSessionIndex ?? 0, sessions.length)
+  const rawIndex = selection && typeof selection === "object" ? selection.selectedExternalProviderSessionIndex : 0
+  return clampExternalProviderSessionIndex(typeof rawIndex === "number" ? rawIndex : 0, sessions.length)
 }
 
 export function externalProviderSessionAtSelection<T extends ExternalProviderSessionRecord>(
   sessions: readonly T[],
   selection: ExternalProviderSessionSelection,
 ): T | null {
-  return sessions[externalProviderSessionSelectionIndex(sessions, selection)] ?? null
+  return Array.isArray(sessions) ? (sessions[externalProviderSessionSelectionIndex(sessions, selection)] ?? null) : null
 }
 
 export function externalProviderSessionTitle(session: ExternalProviderSessionRecord): string {
-  return session.title?.trim()
-    || session.first_prompt_preview?.trim()
-    || session.provider_session_id
-    || session.external_session_id
+  const title = typeof session?.title === "string" ? session.title.trim() : ""
+  const preview = typeof session?.first_prompt_preview === "string" ? session.first_prompt_preview.trim() : ""
+  return title
+    || preview
+    || (typeof session?.provider_session_id === "string" ? session.provider_session_id : "")
+    || (typeof session?.external_session_id === "string" ? session.external_session_id : "")
 }
 
 export function externalProviderSessionModeLabel(_session: ExternalProviderSessionRecord): string {
@@ -159,7 +182,9 @@ export function externalProviderSessionModifiedLabel(
 }
 
 export function externalProviderSessionModifiedMs(session: ExternalProviderSessionRecord): number {
-  return typeof session.last_modified_at_ms === "number" && Number.isFinite(session.last_modified_at_ms)
+  return typeof session?.last_modified_at_ms === "number"
+    && Number.isFinite(session.last_modified_at_ms)
+    && Math.abs(session.last_modified_at_ms) <= MAX_DATE_MS
     ? session.last_modified_at_ms
     : 0
 }
@@ -172,11 +197,11 @@ function compareExternalProviderSessions(
   if (modified !== 0) {
     return modified
   }
-  const provider = left.provider.localeCompare(right.provider)
+  const provider = String(left.provider ?? "").localeCompare(String(right.provider ?? ""))
   if (provider !== 0) {
     return provider
   }
-  return left.provider_session_id.localeCompare(right.provider_session_id)
+  return String(left.provider_session_id ?? "").localeCompare(String(right.provider_session_id ?? ""))
 }
 
 function mergeExternalProviderSessionRecord<T extends ExternalProviderSessionRecord>(
@@ -240,11 +265,11 @@ function mergeExternalProviderSessionCapabilities(
 }
 
 function meaningfulOptionalString(value: string | null | undefined): string | null | undefined {
-  return value?.trim() ? value : undefined
+  return typeof value === "string" && value.trim() ? value : undefined
 }
 
 function nonBlankString(value: string): string | undefined {
-  return value.trim() ? value : undefined
+  return typeof value === "string" && value.trim() ? value : undefined
 }
 
 function finiteNumber(value: number | null | undefined): number | undefined {

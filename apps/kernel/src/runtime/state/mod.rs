@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Shared runtime-state facade and async orchestration wiring.
 //!
 //! Domain modules own the concrete session/provider/prompt/workflow and workspace live sync mutations.
@@ -90,6 +92,8 @@ mod app_wake_pump_runtime;
 mod workflow_publication_app_copy;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod workflow_publication_apps_runtime;
+#[cfg(test)]
+pub(crate) use provider_account_copy_wait::COPY_RETRY_INTERVAL;
 #[cfg(all(
     test,
     any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
@@ -117,9 +121,9 @@ mod critical_approval_passkey;
 pub(in crate::runtime) mod kernel_access;
 #[cfg(test)]
 pub(crate) use kernel_access::force_open_access_decision_error_for_test;
-pub(crate) use kernel_access::is_agent_messages_write;
 pub(crate) use kernel_access::reach;
 pub(crate) use kernel_access::AccessSubmission;
+pub(crate) use kernel_access::{is_agent_messages_write, is_sms_send};
 mod outside_events;
 use outside_events::InteractionPhase;
 pub(crate) use outside_events::{is_outside_event_request, source_not_available, OutsideWaitGuard};
@@ -158,6 +162,7 @@ mod vault_generate;
 mod vault_use;
 mod visual;
 mod visual_preview;
+pub(crate) mod voice_slices_tools;
 pub(crate) use agent_process_watch::{WatchedHandover, WatchedProcessTransfer};
 pub(crate) use card_action_state::APPROVE_CHOICE_ID;
 #[cfg(test)]
@@ -218,6 +223,7 @@ pub(crate) use managed_kernel_quiescence_state::{
     ManagedKernelQuiescenceOutcome,
 };
 mod agent_grants;
+mod browser_h264_runtime;
 mod claude_permission_rules;
 mod provider_launch_defaults_owned_state;
 mod provider_relaunch_runtime;
@@ -285,6 +291,7 @@ pub(crate) struct KernelRuntimeState {
     in_flight_reads: Arc<in_flight_reads::InFlightReads>,
     leased_agent_operations: leased_agent_operations::LeasedAgentOperations,
     detached_workflow_provider_launches: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    assistant_prewarm_claims: Arc<std::sync::Mutex<BTreeSet<String>>>,
     /// Recovery operations this kernel life dispatched. One from an earlier life has no provider
     /// behind it any more, so restart recovery may supersede it instead of waiting for it.
     restart_recovery_dispatched: Arc<std::sync::Mutex<BTreeSet<String>>>,
@@ -387,6 +394,10 @@ struct KernelRuntimeOwnedState {
     sudo_timers: Arc<std::sync::Mutex<BTreeMap<String, (u64, u64)>>>,
     /// Pending machine-acquisition correlation tags, purposes, and anonymous-request dedup state.
     pending_machine_acquires: Arc<machine_acquisition::pending::PendingAcquires>,
+    /// Row 1256: conditional room tools latched per provider run token `(cancel_wait, hide_sub_agents)`
+    /// so once a wait or sub-agent appears for a running provider, the tool stays listed until the run
+    /// ends (arming at most one reload for Codex and avoiding repeated list_changed churn when waits end).
+    sticky_conditional_tools: Arc<std::sync::Mutex<BTreeMap<String, (bool, bool)>>>,
     /// Row 582: machines this kernel acquired that it already asked about while they await their context.
     agent_install_attempts: Arc<crate::runtime::agent_machine_install::InstallAttempts>,
     /// Row 582: active per-allocation watchers waiting for newly acquired managed machines to finish installing logins.
@@ -430,6 +441,7 @@ struct KernelRuntimeOwnedState {
     provider_process_tracking: ProviderProcessTrackingStore,
     provider_launch_failure_retries: ProviderLaunchFailureRetryStore,
     external_provider_sessions: ExternalProviderSessionIndexStore,
+    external_history_wake: Arc<tokio::sync::Notify>,
     attached_provider_transcript_cursors: AttachedProviderTranscriptCursorStore,
     slice_store: crate::slice::SliceStore,
     kernel_browser_host: crate::runtime::kernel_browser_host::KernelBrowserHost,
@@ -773,6 +785,8 @@ mod prompt_dispatch;
 #[cfg(unix)]
 mod prompt_reload_hold;
 mod resource_register;
+#[cfg(test)]
+pub(crate) use assistants::arm_assistant_prewarm_prep_pause_for_test;
 pub(crate) use assistants::DEFAULT_ASSISTANT;
 mod room_pin;
 mod session_activity_owned_state;
@@ -900,9 +914,11 @@ pub(crate) use waiting_tool_call_handover::{ActionCardRunner, WaitingToolCallKin
 mod kernel_browser_audience;
 mod kernel_browser_command_error;
 mod kernel_browser_downloads;
+mod kernel_browser_exclusive;
 mod kernel_browser_favicons;
 mod kernel_browser_find;
 mod kernel_browser_mirror;
+mod kernel_browser_password_save;
 mod kernel_browser_qr;
 mod kernel_browser_receipts;
 mod kernel_browser_reply;
@@ -916,6 +932,7 @@ mod kernel_browser_wait;
 mod owner_handoff_runtime;
 pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGATION_KIND};
 mod call_agent_failure;
+mod call_agent_stall;
 mod call_tools;
 pub(crate) mod calls_runtime;
 mod declined_workspace_trust_runtime;
@@ -924,7 +941,7 @@ mod declined_workspace_trust_runtime;
 mod device_events;
 #[cfg(test)]
 mod device_events_tests;
-mod device_runtime;
+pub(crate) mod device_runtime;
 mod dictation_runtime;
 #[cfg(test)]
 mod file_copy_tool_tests;
@@ -959,6 +976,7 @@ mod terminal_subscription_runtime;
 mod tool_dispatch;
 #[cfg(test)]
 pub(crate) use tool_dispatch::extra_runtime_tool_specs_for_test;
+pub(crate) use tool_dispatch::ui_command;
 mod transport_runtime_state;
 mod user_domain_access_runtime;
 #[cfg(test)]
@@ -1405,6 +1423,7 @@ impl KernelRuntimeState {
             in_flight_reads: Default::default(),
             leased_agent_operations: leased_agent_operations::LeasedAgentOperations::default(),
             detached_workflow_provider_launches: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            assistant_prewarm_claims: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             restart_recovery_dispatched: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             unknown_peer_follows: Default::default(),
             peer_spawns_in_flight: Default::default(),
@@ -1479,6 +1498,7 @@ impl KernelRuntimeState {
                 agent_auth_registrations: Default::default(),
                 sudo_timers: Default::default(),
                 pending_machine_acquires: Default::default(),
+                sticky_conditional_tools: Default::default(),
                 agent_install_attempts: Default::default(),
                 agent_install_watchers: Default::default(),
                 agent_install_contexts: Default::default(),
@@ -1512,6 +1532,7 @@ impl KernelRuntimeState {
                 provider_process_tracking,
                 provider_launch_failure_retries,
                 external_provider_sessions,
+                external_history_wake: Arc::new(tokio::sync::Notify::new()),
                 attached_provider_transcript_cursors,
                 slice_store,
                 kernel_browser_host,
@@ -1745,6 +1766,14 @@ impl KernelRuntimeState {
         // Access grants are process-bound and never survive a kernel restart.
         runtime.retire_notification_grants_at_start();
         runtime
+    }
+
+    pub(crate) fn notify_external_history_poller(&self) {
+        self.owned.external_history_wake.notify_one();
+    }
+
+    pub(crate) fn external_history_wake_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.owned.external_history_wake.notified()
     }
 
     #[cfg(test)]
@@ -2205,7 +2234,9 @@ mod turn_start_waits;
 #[cfg(test)]
 mod workflow_blocked_claim_retry_tests;
 // MD-3: typed internal seam for display integration; public protocol remains coordinator-owned.
-pub(crate) use kernel_browser_runtime::{KernelBrowserDisplayRequest, KernelBrowserPushCredit};
+pub(crate) use kernel_browser_runtime::{
+    listed_once_loaded, KernelBrowserDisplayRequest, KernelBrowserPushCredit,
+};
 
 #[cfg(test)]
 type DiskVolumeProbe = fn(&std::path::Path) -> Option<(u64, u64, u64)>;

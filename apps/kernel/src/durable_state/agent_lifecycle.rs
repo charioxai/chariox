@@ -26,12 +26,17 @@ mod live_wait_tests;
 mod start_failure_tests;
 pub(crate) mod start_failures;
 pub(crate) use deadline_clock::WorkerHeldDeadline;
+pub(in crate::durable_state) use deadlines::DeadlineClockState;
 pub(crate) use leased_processes::LeasedProcessMutation;
+#[cfg(test)]
+mod cancelled_delegate_wait_tests;
 #[cfg(test)]
 mod inbox_lookup_tests;
 #[cfg(test)]
 mod unread_steer_tests;
 mod unread_steers;
+#[cfg(test)]
+mod unread_work_tests;
 mod worker_stops;
 pub use leased_processes::{LeasedJobStatus, LeasedProcessBinding, LeasedProcessReceipt};
 pub(crate) use worker_stops::{UnstoppedWorkerRun, WorkerStopMutation};
@@ -461,6 +466,7 @@ impl DurableKernelStateStore {
         }
         // Any commit can end the last wait of a finished task: its publisher reads what is due.
         self.agent_lifecycle_committed.notify_one();
+        self.wake_scheduler_notify.notify_one();
         Ok(outcome)
     }
 
@@ -517,7 +523,13 @@ impl DurableKernelStateStore {
             transition_log::log_step(step, &outcome);
         }
         self.agent_lifecycle_committed.notify_one();
+        self.wake_scheduler_notify.notify_one();
         Ok(outcome)
+    }
+
+    /// Wakes the agent wake scheduler when durable wake/deadline state changes.
+    pub(crate) fn wake_scheduler_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.wake_scheduler_notify.notified()
     }
 
     /// Asks the finished-task publisher for another read, as a committed step does.
@@ -610,6 +622,18 @@ impl DurableKernelStateStore {
         self.read_tasks(
             "agent.lifecycle.waiting_tasks",
             "room_id=?1 AND state='waiting'",
+            [room],
+        )
+    }
+    /// Row 1256: tasks in `room` (waiting or settled) holding a cancelled `"delegate"` obligation,
+    /// so `agent_liveness` keeps suppressing that cancelled delegation after the parent settles.
+    pub(crate) fn agent_tasks_with_cancelled_delegate_waits(
+        &self,
+        room: &str,
+    ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+        self.read_tasks(
+            "agent.lifecycle.cancelled_delegate_waits",
+            "room_id=?1 AND obligated=1 AND payload LIKE '%\"delegate\"%' AND payload LIKE '%\"cancelled\"%'",
             [room],
         )
     }
@@ -1026,7 +1050,7 @@ impl DurableKernelStateStore {
         // Unfinished tasks and unreadable ones (state NULL, so decoding quarantines them), plus the
         // most recent `finished` done or cancelled ones, each found through the (room, state) index.
         let mut q = db
-            .prepare(
+            .prepare_cached(
                 "SELECT task_id,room_id,agent_id,prompt_id,payload FROM agent_tasks WHERE rowid IN (\
                  SELECT rowid FROM agent_tasks WHERE room_id=?1 AND state IN ('working','waiting','blocked') \
                  UNION ALL SELECT rowid FROM agent_tasks WHERE room_id=?1 AND state IS NULL \
@@ -1036,6 +1060,8 @@ impl DurableKernelStateStore {
                   ORDER BY rowid DESC LIMIT ?2)) ORDER BY rowid",
             )
             .map_err(sql)?;
+        #[cfg(test)]
+        q.reset_status(rusqlite::StatementStatus::VmStep);
         let rows = q
             .query_map(params![room, sql_integer(finished as u64)?], |r| {
                 Ok((
@@ -1257,7 +1283,7 @@ impl DurableKernelStateStore {
         agent: Option<&str>,
     ) -> Result<Vec<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.queued_messages")?;
-        let mut q = db.prepare(&format!("SELECT sequence,agent_id,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND (?2 IS NULL OR agent_id=?2) AND {OPEN_INBOX_PREDICATE} AND json_valid(payload) AND {QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) ORDER BY sequence LIMIT {INBOX_PAGE}")).map_err(sql)?;
+        let mut q = db.prepare_cached(&format!("SELECT sequence,agent_id,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND (?2 IS NULL OR agent_id=?2) AND {OPEN_INBOX_PREDICATE} AND json_valid(payload) AND {QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) ORDER BY sequence LIMIT {INBOX_PAGE}")).map_err(sql)?;
         let rows = q
             .query_map(params![room, agent], |r| {
                 Ok((
@@ -1949,6 +1975,26 @@ impl DurableKernelStateStore {
         Ok(count.max(0) as usize)
     }
 
+    /// Whether an open row the agent was never shown still asks something of it. A person's cancel
+    /// notice does not: it waits for a next turn, which it never starts.
+    pub(crate) fn agent_has_unread_work(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<bool, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.inbox.unread_work")?;
+        let mut q = db
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 \
+                 AND {OPEN_INBOX_PREDICATE} AND json_valid(payload) \
+                 AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' \
+                 AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence))"
+            ))
+            .map_err(sql)?;
+        q.query_row(params![room, agent], |row| row.get(0))
+            .map_err(sql)
+    }
+
     /// Open rows with `after < sequence <= upto` the agent was never shown by an inbox read, whatever
     /// cursor it passed: the read state is the ledger's, not the agent's.
     pub(crate) fn agent_unread_inbox(
@@ -2017,6 +2063,8 @@ pub(super) fn execute(
     request: Request,
     faults: &faults::AgentFaults,
     followed: &outside::Followed,
+    deadline_clock: &DeadlineClockState,
+    event_writes: &super::DurableEventWriteTracker,
 ) -> bool {
     if let Some(gate) = &request.gate {
         if gate
@@ -2046,6 +2094,11 @@ pub(super) fn execute(
     let changes_targets = match &request.operation {
         Operation::Outside(mutation) => Some(mutation.changes_targets()),
         _ => None,
+    };
+    let (updates_deadline_presence, updates_deadline_beat) = match &request.operation {
+        Operation::SetDeadline { deadline, .. } => (true, deadline.is_some()),
+        Operation::BeatDeadlineClock { .. } | Operation::ResumeDeadlines { .. } => (false, true),
+        _ => (false, false),
     };
     let started = std::time::Instant::now();
     let mut uncertain = false;
@@ -2116,6 +2169,12 @@ pub(super) fn execute(
     // target change, and after an outside mutation nobody may be waiting for that failed.
     if changes_targets.is_some_and(|changes| changes || result.is_err()) {
         followed.changed();
+    }
+    if result.is_ok() && (updates_deadline_presence || updates_deadline_beat) {
+        deadline_clock.sync_after_commit(db, updates_deadline_presence, updates_deadline_beat);
+    }
+    if result.is_ok() {
+        event_writes.sync_from_connection(db);
     }
     let _ = request.response.send(result);
     uncertain

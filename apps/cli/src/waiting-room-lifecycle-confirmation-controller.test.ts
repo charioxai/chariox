@@ -2,11 +2,11 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import type { SessionListEntry } from "./sessions.js"
-import { createWaitingRoomLifecycleConfirmationController } from "./waiting-room-lifecycle-confirmation-controller.js"
+import { createWaitingRoomLifecycleConfirmationController as createRoomListLifecycleConfirmationController } from "./waiting-room-lifecycle-confirmation-controller.js"
 
-test("waiting room lifecycle confirmation prompts before deleting a session", () => {
+test("room list lifecycle confirmation prompts before deleting a session", () => {
   let now = 10
-  const controller = createWaitingRoomLifecycleConfirmationController({
+  const controller = createRoomListLifecycleConfirmationController({
     now: () => now,
     confirmationWindowMs: 100,
   })
@@ -45,9 +45,9 @@ test("waiting room lifecycle confirmation prompts before deleting a session", ()
   assert.equal(controller.pending(), null)
 })
 
-test("waiting room lifecycle confirmation resets for changed or expired targets", () => {
+test("room list lifecycle confirmation resets for changed or expired targets", () => {
   let now = 10
-  const controller = createWaitingRoomLifecycleConfirmationController({
+  const controller = createRoomListLifecycleConfirmationController({
     now: () => now,
     confirmationWindowMs: 100,
   })
@@ -75,8 +75,8 @@ test("waiting room lifecycle confirmation resets for changed or expired targets"
   assert.equal(controller.pending()?.expiresAtMs, 210)
 })
 
-test("waiting room lifecycle confirmation formats bulk archive targets", () => {
-  const controller = createWaitingRoomLifecycleConfirmationController()
+test("room list lifecycle confirmation formats bulk archive targets", () => {
+  const controller = createRoomListLifecycleConfirmationController()
 
   const result = controller.confirm("archive", {
     action: "archive-all",
@@ -96,8 +96,8 @@ test("waiting room lifecycle confirmation formats bulk archive targets", () => {
   })
 })
 
-test("waiting room lifecycle confirmation requires the project shortcut twice", () => {
-  const controller = createWaitingRoomLifecycleConfirmationController()
+test("room list lifecycle confirmation requires the project shortcut twice", () => {
+  const controller = createRoomListLifecycleConfirmationController()
   const decision = {
     action: "archive-project" as const,
     project: {
@@ -127,8 +127,8 @@ test("waiting room lifecycle confirmation requires the project shortcut twice", 
   })
 })
 
-test("waiting room lifecycle confirmation formats slice delete targets", () => {
-  const controller = createWaitingRoomLifecycleConfirmationController()
+test("room list lifecycle confirmation formats slice delete targets", () => {
+  const controller = createRoomListLifecycleConfirmationController()
 
   const result = controller.confirm("delete", {
     action: "delete-slice",
@@ -149,8 +149,8 @@ test("waiting room lifecycle confirmation formats slice delete targets", () => {
   })
 })
 
-test("waiting room lifecycle confirmation can be cleared explicitly", () => {
-  const controller = createWaitingRoomLifecycleConfirmationController()
+test("room list lifecycle confirmation can be cleared explicitly", () => {
+  const controller = createRoomListLifecycleConfirmationController()
 
   controller.confirm("delete", {
     action: "delete-machine",

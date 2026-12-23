@@ -1344,12 +1344,29 @@ impl OAuthTokenManager {
     /// Returns `(username, valid_access_token)` for `credential_id`, using the
     /// in-memory or Vault-cached token when fresh and performing a single-flight
     /// refresh when expired or within the 60-second safety skew window.
+    #[cfg(test)]
     pub async fn valid_access_token(
         &self,
         credential_id: &str,
     ) -> Result<(Option<String>, Zeroizing<String>), OAuthError> {
+        self.access_for_endpoint(credential_id, "", "").await
+    }
+
+    pub(crate) async fn access_for_endpoint(
+        &self,
+        credential_id: &str,
+        host: &str,
+        binding: &str,
+    ) -> Result<(Option<String>, Zeroizing<String>), OAuthError> {
+        const GRAPH: &str = "https://graph.microsoft.com/Calendars.ReadWrite";
+        let graph = host == "graph.microsoft.com";
+        let key = if binding.is_empty() {
+            credential_id.to_owned()
+        } else {
+            format!("{binding}:{graph}")
+        };
         let now_ms = (self.clock)();
-        if let Some(hit) = self.cached_if_fresh(credential_id, now_ms) {
+        if let Some(hit) = self.cached_if_fresh(&key, now_ms) {
             return Ok(hit);
         }
 
@@ -1359,19 +1376,26 @@ impl OAuthTokenManager {
 
         // Double-check cache after acquiring lock: another stream may have just refreshed.
         let now_ms = (self.clock)();
-        if let Some(hit) = self.cached_if_fresh(credential_id, now_ms) {
+        if let Some(hit) = self.cached_if_fresh(&key, now_ms) {
             return Ok(hit);
         }
 
         let mut stored = self.store.load_oauth_credential(credential_id)?;
-        if let Some(ref token) = stored.cached_access_token {
+        // Microsoft issues one access token per audience. Only Outlook's
+        // token is persisted. Keep the Graph token in the binding cache.
+        let split = stored.provider_id == "microsoft" && stored.scopes.iter().any(|s| s == GRAPH);
+        if let Some(token) = stored
+            .cached_access_token
+            .as_ref()
+            .filter(|_| !(split && graph))
+        {
             if !token.trim().is_empty()
                 && stored.access_token_expires_at_ms
                     > now_ms.saturating_add(ACCESS_TOKEN_REFRESH_SKEW_MS)
             {
                 let pair = (stored.username.clone(), token.clone());
                 self.put_cache(
-                    credential_id,
+                    &key,
                     stored.username.clone(),
                     token.clone(),
                     stored.access_token_expires_at_ms,
@@ -1385,19 +1409,25 @@ impl OAuthTokenManager {
             .clone()
             .filter(|v| !v.trim().is_empty());
 
+        let mut audience = stored.clone();
+        if split {
+            audience.scopes.retain(|s| (s == GRAPH) == graph);
+        }
         let refreshed =
-            refresh_access_token(Arc::clone(&self.http), &stored, client_secret, now_ms).await?;
+            refresh_access_token(Arc::clone(&self.http), &audience, client_secret, now_ms).await?;
 
         // Persist rotated refresh token (when issued) and updated access-token cache in Vault.
         if let Some(rotated) = refreshed.refresh_token {
             stored.refresh_token = rotated;
         }
-        stored.cached_access_token = Some(refreshed.access_token.clone());
-        stored.access_token_expires_at_ms = refreshed.expires_at_ms;
+        if !(split && graph) {
+            stored.cached_access_token = Some(refreshed.access_token.clone());
+            stored.access_token_expires_at_ms = refreshed.expires_at_ms;
+        }
         self.store.save_oauth_credential(credential_id, &stored)?;
 
         self.put_cache(
-            credential_id,
+            &key,
             stored.username.clone(),
             refreshed.access_token.clone(),
             refreshed.expires_at_ms,
@@ -1554,12 +1584,35 @@ impl OAuthClientVaultConfig {
             client_secret: Some(Zeroizing::new(trimmed.to_owned())),
         })
     }
+
+    /// Parses a companion Vault entry (`oauth-client-<provider_id>-id`) holding a
+    /// public OAuth client ID paired with a plain captured client secret.
+    pub fn parse_client_id(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with('{') {
+            return Self::parse(trimmed)
+                .map(|cfg| cfg.client_id)
+                .filter(|id| !id.is_empty());
+        }
+        if trimmed.contains(['\r', '\n']) {
+            return None;
+        }
+        Some(trimmed.to_owned())
+    }
 }
 
 /// Vault persistence bridge used by `AppOAuthFlowRegistry` when completing an
 /// interactive RFC 8252 PKCE flow.
 pub trait OAuthVaultFlowStore: Send + Sync {
-    fn load_client_config(&self, vault_key: &str) -> Option<OAuthClientVaultConfig>;
+    /// The owner's OAuth client from the Vault. `Ok(None)` when none is stored (the provider's built-in
+    /// client then applies); `Err` when the Vault holds several matching entries and cannot pick one.
+    fn load_client_config(
+        &self,
+        vault_key: &str,
+    ) -> Result<Option<OAuthClientVaultConfig>, OAuthError>;
 
     fn store_oauth_credential(
         &self,
@@ -1675,14 +1728,41 @@ impl AppOAuthFlowRegistry {
             ));
         }
 
-        let vault_client = vault.load_client_config(&provider.vault_client_config_key);
+        let vault_client = vault
+            .load_client_config(&provider.vault_client_config_key)
+            .map_err(|mut error| {
+                error.provider_id = Some(provider.provider_id.clone());
+                error
+            })?;
+        let has_vault_secret = vault_client
+            .as_ref()
+            .and_then(|c| c.client_secret.as_ref())
+            .is_some_and(|s| !s.trim().is_empty());
         let client_id = match vault_client
             .as_ref()
             .map(|c| c.client_id.trim())
             .filter(|id| !id.is_empty())
         {
             Some(id) => id.to_owned(),
-            None => provider.resolve_client_id(None)?,
+            None => provider.resolve_client_id(None).map_err(|err| {
+                if has_vault_secret && err.code == OAuthErrorCode::ClientNotConfigured {
+                    OAuthError::new(
+                        OAuthErrorCode::ClientNotConfigured,
+                        Some(&provider.provider_id),
+                        format!(
+                            "OAuth client secret for `{}` is in Vault (`{}`), but its public client ID is missing (set `{}` in kernel env, store `{}-id` in Vault, or store the provider's downloaded client JSON in `{}`)",
+                            provider.provider_id,
+                            provider.vault_client_config_key,
+                            provider.client_id_env,
+                            provider.vault_client_config_key,
+                            provider.vault_client_config_key,
+                        ),
+                        false,
+                    )
+                } else {
+                    err
+                }
+            })?,
         };
         let client_secret = vault_client
             .and_then(|c| c.client_secret)
@@ -1907,6 +1987,21 @@ impl AppOAuthFlowRegistry {
             OAuthFlowState::Completed | OAuthFlowState::Failed => {}
         }
         Some(rec.snapshot.clone())
+    }
+
+    /// Row 1379: ends a flow whose sign-in page the person closed before the provider called back,
+    /// as `cancelled`. A flow already exchanging the provider's code finishes on its own.
+    pub fn abandon_flow(&self, owner: &str, flow_id: &str) {
+        let mut guard = self
+            .flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(rec) = guard.get_mut(flow_id).filter(|rec| rec.owner == owner) else {
+            return;
+        };
+        if rec.snapshot.state == OAuthFlowState::AwaitingCallback {
+            Self::abort_record(rec, "cancelled", "OAuth sign-in was cancelled".to_owned());
+        }
     }
 
     /// Ends a flow that has not received its callback yet with `err`, for a
@@ -2137,8 +2232,11 @@ mod tests {
     }
 
     impl OAuthVaultFlowStore for InMemoryVaultFlowStore {
-        fn load_client_config(&self, vault_key: &str) -> Option<OAuthClientVaultConfig> {
-            self.clients.lock().unwrap().get(vault_key).cloned()
+        fn load_client_config(
+            &self,
+            vault_key: &str,
+        ) -> Result<Option<OAuthClientVaultConfig>, OAuthError> {
+            Ok(self.clients.lock().unwrap().get(vault_key).cloned())
         }
 
         fn store_oauth_credential(
@@ -2298,6 +2396,46 @@ mod tests {
             .unwrap();
         let mismatch_err = server_task2.await.unwrap().unwrap_err();
         assert_eq!(mismatch_err.code, OAuthErrorCode::StateMismatch);
+    }
+
+    #[tokio::test]
+    async fn calendar_graph_access_does_not_replace_outlook_access() {
+        let http = Arc::new(MockOAuthHttp::new(Duration::ZERO));
+        let store = Arc::new(InMemoryOAuthStore::new());
+        let graph = "https://graph.microsoft.com/Calendars.ReadWrite";
+        store.insert(
+            "work",
+            StoredOAuthCredential {
+                provider_id: "microsoft".into(),
+                client_id: "test".into(),
+                scopes: vec![
+                    "https://outlook.office.com/IMAP.AccessAsUser.All".into(),
+                    graph.into(),
+                ],
+                username: None,
+                refresh_token: Zeroizing::new("fixture".into()),
+                cached_access_token: Some(Zeroizing::new("outlook".into())),
+                access_token_expires_at_ms: u64::MAX,
+                client_secret: None,
+            },
+        );
+        let manager = OAuthTokenManager::new(store.clone(), http.clone());
+        for _ in 0..2 {
+            let (_, access) = manager
+                .access_for_endpoint("work", "graph.microsoft.com", "v1")
+                .await
+                .unwrap();
+            assert_eq!(access.as_str(), "fresh-access-1");
+        }
+        let (_, mail) = manager
+            .access_for_endpoint("work", "outlook.office.com", "v1")
+            .await
+            .unwrap();
+        assert_eq!(mail.as_str(), "outlook");
+        assert_eq!(http.hits.load(Ordering::SeqCst), 1);
+        assert!(http.seen_fields.lock().unwrap()[0]
+            .iter()
+            .any(|(k, v)| k == "scope" && v == graph));
     }
 
     #[tokio::test]
@@ -2553,6 +2691,106 @@ mod tests {
     }
 
     #[test]
+    fn oauth_client_vault_config_parse_client_id_accepts_plain_and_json() {
+        assert_eq!(
+            OAuthClientVaultConfig::parse_client_id("  12345.apps.googleusercontent.com \n")
+                .as_deref(),
+            Some("12345.apps.googleusercontent.com")
+        );
+        assert_eq!(
+            OAuthClientVaultConfig::parse_client_id(
+                r#"{"installed":{"client_id":"json-cid.apps.googleusercontent.com"}}"#
+            )
+            .as_deref(),
+            Some("json-cid.apps.googleusercontent.com")
+        );
+        for bad in ["", " \n ", "{bad", r#"{"client_secret":"only"}"#, "a\nb"] {
+            assert!(
+                OAuthClientVaultConfig::parse_client_id(bad).is_none(),
+                "expected None for {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_client_plain_captured_secret_without_client_id_explains_env_and_companion_id() {
+        struct PlainSecretOnlyStore;
+        impl OAuthVaultFlowStore for PlainSecretOnlyStore {
+            fn load_client_config(
+                &self,
+                vault_key: &str,
+            ) -> Result<Option<OAuthClientVaultConfig>, OAuthError> {
+                Ok((vault_key == "oauth-client-google")
+                    .then(|| OAuthClientVaultConfig::parse("GOCSPX-top-secret-row1324").unwrap()))
+            }
+
+            fn store_oauth_credential(
+                &self,
+                _credential_id: &str,
+                _allowed_hosts: &[String],
+                _username: Option<&str>,
+                _credential: &StoredOAuthCredential,
+            ) -> Result<(), OAuthError> {
+                Ok(())
+            }
+        }
+
+        struct RestoreEnv(&'static str, Option<String>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.1.as_deref() {
+                    Some(val) => std::env::set_var(self.0, val),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let _restore = RestoreEnv(
+            ENV_OAUTH_GOOGLE_CLIENT_ID,
+            std::env::var(ENV_OAUTH_GOOGLE_CLIENT_ID).ok(),
+        );
+        std::env::remove_var(ENV_OAUTH_GOOGLE_CLIENT_ID);
+
+        let registry = AppOAuthFlowRegistry::default();
+        let err = registry
+            .start_flow(
+                StartOAuthFlowParams {
+                    owner: "owner-1".into(),
+                    installation_id: "inst-mail".into(),
+                    provider_id: "google".into(),
+                    vault_credential_id: "mail-google-test".into(),
+                    scopes: vec!["https://mail.google.com/".into()],
+                    allowed_hosts: vec!["imap.gmail.com".into()],
+                    login_hint: None,
+                    callback_timeout: Some(Duration::from_secs(30)),
+                },
+                Arc::new(PlainSecretOnlyStore),
+            )
+            .await
+            .expect_err("plain captured secret without client_id must return ClientNotConfigured");
+
+        assert_eq!(err.code, OAuthErrorCode::ClientNotConfigured);
+        assert!(
+            err.message.contains("oauth-client-google"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains(ENV_OAUTH_GOOGLE_CLIENT_ID),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("oauth-client-google-id"),
+            "{}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("GOCSPX-top-secret-row1324"),
+            "secret must never appear in error message"
+        );
+    }
+
+    #[test]
     fn oauth_credential_slot_conflicts_rejects_non_oauth_and_other_providers() {
         use crate::config::{
             UserCredentialConfig, UserCredentialInjectionConfig, UserCredentialMetadataConfig,
@@ -2781,6 +3019,57 @@ mod tests {
         );
         let after = registry.cancel_flow("owner-1", &started.flow_id).unwrap();
         assert_eq!(after.binding_status, Some(AppOAuthBindingStatus::Bound));
+    }
+
+    /// Row 1379: a closed sign-in page cancels a flow still waiting for the provider, and only that.
+    #[tokio::test]
+    async fn a_closed_sign_in_page_cancels_only_a_flow_still_waiting_for_the_provider() {
+        let registry = AppOAuthFlowRegistry::default();
+        let waiting = started_google_flow(&registry, "mail-google-closed").await;
+        let mut rx = registry
+            .subscribe_flow("owner-1", &waiting.flow_id)
+            .unwrap();
+        rx.borrow_and_update();
+
+        registry.abandon_flow("other-owner", &waiting.flow_id);
+        assert_eq!(
+            registry
+                .get_flow("owner-1", &waiting.flow_id)
+                .unwrap()
+                .state,
+            OAuthFlowState::AwaitingCallback
+        );
+        registry.abandon_flow("owner-1", &waiting.flow_id);
+        let cancelled = registry.get_flow("owner-1", &waiting.flow_id).unwrap();
+        assert_eq!(cancelled.state, OAuthFlowState::Failed);
+        assert_eq!(cancelled.error_code.as_deref(), Some("cancelled"));
+        rx.changed().await.expect("the presentation task wakes");
+
+        let exchanging = started_google_flow(&registry, "mail-google-exchanging").await;
+        AppOAuthFlowRegistry::mark_exchanging(&registry.flows, &exchanging.flow_id);
+        registry.abandon_flow("owner-1", &exchanging.flow_id);
+        assert_eq!(
+            registry
+                .get_flow("owner-1", &exchanging.flow_id)
+                .unwrap()
+                .state,
+            OAuthFlowState::Exchanging
+        );
+
+        let completed = started_google_flow(&registry, "mail-google-done").await;
+        AppOAuthFlowRegistry::mark_completed(
+            &registry.flows,
+            &completed.flow_id,
+            "mail-google-done".into(),
+        );
+        registry.abandon_flow("owner-1", &completed.flow_id);
+        assert_eq!(
+            registry
+                .get_flow("owner-1", &completed.flow_id)
+                .unwrap()
+                .state,
+            OAuthFlowState::Completed
+        );
     }
 
     /// Row 951: a sign-in browser that cannot show the provider's page ends the flow at once.

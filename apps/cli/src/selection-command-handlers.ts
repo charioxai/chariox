@@ -40,7 +40,7 @@ export async function handleModelSlashCommand(
   deps: SelectionCommandHandlerDeps,
   command: Extract<ParsedSlashCommand, { kind: "model" }>,
 ): Promise<void> {
-  const { value } = command
+  const value = typeof command.value === "string" ? command.value.trim() : ""
   if (!value) {
     deps.flashFooter("usage: /model <provider/model>", "error")
     return
@@ -52,7 +52,8 @@ export async function handleAccountSlashCommand(
   deps: SelectionCommandHandlerDeps,
   command: Extract<ParsedSlashCommand, { kind: "account" }>,
 ): Promise<void> {
-  if (!command.value) {
+  const value = typeof command.value === "string" ? command.value.trim() : ""
+  if (!value) {
     deps.flashFooter("usage: /account <account>", "error")
     return
   }
@@ -60,14 +61,14 @@ export async function handleAccountSlashCommand(
     deps.flashFooter("account selection is unavailable in this build", "error")
     return
   }
-  await deps.applyAccountSelection(command.value)
+  await deps.applyAccountSelection(value)
 }
 
 export async function handleVariantSlashCommand(
   deps: SelectionCommandHandlerDeps,
   command: Extract<ParsedSlashCommand, { kind: "variant" }>,
 ): Promise<void> {
-  const { value } = command
+  const value = typeof command.value === "string" ? command.value.trim() : ""
   if (!value) {
     deps.flashFooter("usage: /variant <name>", "error")
     return
@@ -79,7 +80,8 @@ export async function handleModeSlashCommand(
   deps: SelectionCommandHandlerDeps,
   command: Extract<ParsedSlashCommand, { kind: "mode" }>,
 ): Promise<void> {
-  if (!command.value) {
+  const value = typeof command.value === "string" ? command.value.trim() : ""
+  if (!value) {
     deps.flashFooter("usage: /mode <build|plan>", "error")
     return
   }
@@ -87,14 +89,15 @@ export async function handleModeSlashCommand(
     deps.flashFooter("mode selection is unavailable in this build", "error")
     return
   }
-  await deps.applyModeSelection(command.value)
+  await deps.applyModeSelection(value)
 }
 
 export async function handlePermissionsSlashCommand(
   deps: SelectionCommandHandlerDeps,
   command: Extract<ParsedSlashCommand, { kind: "permissions" }>,
 ): Promise<void> {
-  if (!command.value) {
+  const value = typeof command.value === "string" ? command.value.trim() : ""
+  if (!value) {
     deps.flashFooter("usage: /permissions <required|yolo>", "error")
     return
   }
@@ -102,7 +105,7 @@ export async function handlePermissionsSlashCommand(
     deps.flashFooter("permission selection is unavailable in this build", "error")
     return
   }
-  await deps.applyPermissionSelection(command.value)
+  await deps.applyPermissionSelection(value)
 }
 
 export async function handleViewSlashCommand(
@@ -132,14 +135,31 @@ export async function handleViewSlashCommand(
   })
   deps.setMultiAgentResponseLayout(nextLayout)
   deps.applyResponseLayout()
-  if (deps.isAttached() && deps.attachmentState()) {
+  const attachment = deps.attachmentState()
+  if (deps.isAttached() && attachment) {
+    const initialSessionId = deps.sessionState().id
+    const initialAttachmentId = attachment.id
     const updated = await deps.updateSessionResponseLayout(
-      deps.sessionState().id,
-      deps.attachmentState()!.id,
+      initialSessionId,
+      initialAttachmentId,
       nextLayout,
     )
+    if (
+      !deps.isAttached()
+      || deps.sessionState().id !== initialSessionId
+      || deps.attachmentState()?.id !== initialAttachmentId
+    ) {
+      return
+    }
     deps.applySessionState(updated.session)
     await deps.refreshAgentPanes(updated.session)
+    if (
+      !deps.isAttached()
+      || deps.sessionState().id !== initialSessionId
+      || deps.attachmentState()?.id !== initialAttachmentId
+    ) {
+      return
+    }
   }
   await deps.saveUiPreferences({ multiAgentResponseLayout: nextLayout })
   deps.rebuildTranscript()
@@ -155,7 +175,7 @@ export function parseRequestedViewLayout(
   | { kind: "summary" }
   | { kind: "invalid" }
   | { kind: "set"; layout: MultiAgentResponseLayout } {
-  const normalized = value.trim().toLowerCase()
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : ""
   if (!normalized) {
     return { kind: "summary" }
   }

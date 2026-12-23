@@ -10,8 +10,14 @@ export type UserAppViewPanel = { open: boolean; text: string }
 type BoundView = { client: UserAppViewClient; view: UserAppView }
 const usage = "/app views | /app view open INSTALLATION | show VIEW | close [VIEW] | call METHOD 'JSON' | approvals | answer INTERACTION CHOICE"
 function field(response: any, name: string): any {
-  if (!response || !(name in response)) throw new Error("The kernel did not confirm the App request")
-  return response[name]
+  if (!response || typeof response !== "object" || !Object.prototype.hasOwnProperty.call(response, name)) {
+    throw new Error("The kernel did not confirm the App request")
+  }
+  const value = response[name]
+  if (!value || typeof value !== "object") {
+    throw new Error("The kernel did not confirm the App request")
+  }
+  return value
 }
 function viewValue(value: any): UserAppView {
   if (!value || [value.view_id, value.installation_id, value.generation, value.origin].some(v => typeof v !== "string" || !v))
@@ -66,7 +72,14 @@ export function createUserAppViewController(deps: {
     work = work.then(task).catch(() => deps.notify("App action failed; check the current view with /app views")).finally(() => { queued-- })
   }
   async function close(id?: string) {
-    const bound = id ? { client: deps.client(), view: (await list(deps.client())).find(v => v.view_id === id)! } : active
+    let bound: BoundView | undefined
+    if (id) {
+      const client = deps.client()
+      const view = (await list(client)).find(v => v.view_id === id)
+      bound = view ? { client, view } : undefined
+    } else {
+      bound = active
+    }
     if (!bound?.view) throw new Error("Select an App view first")
     await owned(bound)
     const result = field(await bound.client.send(closeUserAppViewRequest(bound.view.view_id)), "UserAppViewClosed")
@@ -117,17 +130,18 @@ export function createUserAppViewController(deps: {
       const result = field(await bound.client.send(callUserAppViewRequest(bound.view.view_id, rest[0]!, JSON.parse(rest[1]!))), "UserAppViewCallResult")
       current(bound.client)
       if (result.error) throw new Error("The App refused this action")
-      deps.notify(appViewText(JSON.stringify(result.result), 2048))
+      deps.notify(appViewText(JSON.stringify(result.result) ?? "null", 2048))
     } else if (action === "approvals" && !rest.length) {
       const result = field(await client.send(subscribeUserAppViewsRequest(undefined, 0)), "UserAppViewsChanged")
       current(client); active = undefined
       if (!Array.isArray(result.interactions)) throw new Error("Invalid App approval list")
-      show(["Kernel approvals · user domain", ...result.interactions.map((item: any) => `${appViewText(item.id)}: ${appViewText(item.title)}\n${appViewText(item.message)}\n${item.level === "critical" ? "Critical: use F8 for the trusted passkey popup" : (item.choices ?? []).map((c: any) => `${appViewText(c.id)}: ${appViewText(c.label)}`).join(" · ")}`)].join("\n\n"))
+      show(["Kernel approvals · user domain", ...result.interactions.map((item: any) => `${appViewText(item.id)}: ${appViewText(item.title)}\n${appViewText(item.message)}\n${item.level === "critical" ? "Critical: use F8 for the trusted passkey popup" : (Array.isArray(item.choices) ? item.choices : []).map((c: any) => `${appViewText(c.id)}: ${appViewText(c.label)}`).join(" · ")}`)].join("\n\n"))
     } else if (action === "answer" && rest.length === 2) {
       const result = field(await client.send(subscribeUserAppViewsRequest(undefined, 0)), "UserAppViewsChanged")
       current(client)
-      const interaction = result.interactions?.find((item: any) => item.id === rest[0])
-      if (!interaction || !interaction.choices?.some((c: any) => c.id === rest[1])) throw new Error("No such pending App approval choice")
+      const interactions = Array.isArray(result.interactions) ? result.interactions : []
+      const interaction = interactions.find((item: any) => item && item.id === rest[0])
+      if (!interaction || !Array.isArray(interaction.choices) || !interaction.choices.some((c: any) => c && c.id === rest[1])) throw new Error("No such pending App approval choice")
       if (interaction.level === "critical") throw new Error("Use F8: passkeys belong in the trusted Chariox popup")
       const answer = field(await client.send(answerUserDomainInteractionRequest({ interactionId: rest[0]!, choiceId: rest[1]! })), "UserDomainInteractionAnswered")
       if (answer.interaction_id !== rest[0]) throw new Error("The kernel did not confirm the approval answer")

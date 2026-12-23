@@ -586,7 +586,11 @@ fn workflow_node_dispatch_blocks_and_retries_on_workspace_claim_release() {
         ))
         .expect("interactive session should be created")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let interactive_attachment = match harness

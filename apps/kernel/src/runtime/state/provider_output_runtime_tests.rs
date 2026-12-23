@@ -197,6 +197,7 @@ mod provider_turn_adoption;
 mod publication_settlement;
 mod pump_selection;
 mod quiet_drain_workflow;
+mod start_without_app_lock;
 mod steered_prompt;
 mod structured_exit_diagnostic;
 mod structured_output;
@@ -336,6 +337,9 @@ async fn mcp_catalog_continuation_uses_kernel_attachment_after_client_detach() {
         mcp_name: "mid_session_script".into(),
         previous_prompt: "invoke the granted script".into(),
         reload_reason: ProviderReloadReason::RuntimeToolCatalog,
+        added_runtime_tools: std::collections::BTreeSet::new(),
+        armed_provider_tool_keys: std::collections::BTreeSet::new(),
+        armed_provider_output_chars: 0,
     };
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
@@ -616,6 +620,7 @@ mod popup_notices;
 mod restored_turn_settlement;
 
 mod catalog_continuation;
+mod catalog_continuation_nested_loader;
 mod catalog_continuation_restart;
 
 mod native_context_rejection;

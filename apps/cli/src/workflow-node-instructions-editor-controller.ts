@@ -34,15 +34,20 @@ export function createWorkflowNodeInstructionsEditorController<TimerHandle>(
   deps: WorkflowNodeInstructionsEditorControllerDeps<TimerHandle>,
 ): WorkflowNodeInstructionsEditorController {
   let inputRef: WorkflowNodeInstructionsInputRef | undefined
+  let openGeneration = 0
 
   return {
     open(workflowId, nodeId, draft) {
+      const generation = ++openGeneration
       deps.setEditor({ workflowId, nodeId, draft })
       if (!deps.workflowScreenShowing()) {
         deps.setWorkspaceScreenMode("workflow")
       }
       deps.rebuildTranscript()
       deps.scheduleTimer(() => {
+        if (generation !== openGeneration || !deps.getEditor()) {
+          return
+        }
         inputRef?.focus()
       }, 0)
     },
@@ -50,6 +55,7 @@ export function createWorkflowNodeInstructionsEditorController<TimerHandle>(
       if (!deps.getEditor()) {
         return
       }
+      openGeneration += 1
       deps.setEditor(null)
       inputRef = undefined
       if (deps.workflowScreenShowing()) {
@@ -61,6 +67,7 @@ export function createWorkflowNodeInstructionsEditorController<TimerHandle>(
       if (!deps.getEditor()) {
         return
       }
+      openGeneration += 1
       deps.setEditor(null)
       inputRef = undefined
     },

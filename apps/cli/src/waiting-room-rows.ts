@@ -2,56 +2,56 @@ import { catalogModelOptions, providerCatalogIsLocalFallback, type ProviderCatal
 import type { SessionListEntry } from "./sessions.js"
 import { DEFAULT_THEME_REGISTRY, themeLabel, type ThemeRegistry } from "./theme-registry.js"
 import { waitingRoomChoice } from "./waiting-room-choice.js"
-import { waitingRoomInventoryPending, waitingRoomRemoteRows } from "./waiting-room-remote-rows.js"
+import { roomListInventoryPending, roomListRemoteRows } from "./room-list-remote-rows.js"
 import {
-  waitingRoomSessionRows,
-  waitingRoomSessions,
-  waitingRoomSessionTitleWidth,
-} from "./waiting-room-session-rows.js"
+  roomListSessionRows,
+  roomListSessions,
+  roomListSessionTitleWidth,
+} from "./room-list-session-rows.js"
 import {
-  waitingRoomExternalProviderSessionRows,
-  waitingRoomExternalProviderSessionTitleWidth,
-} from "./waiting-room-external-provider-session-rows.js"
+  roomListExternalProviderSessionRows,
+  roomListExternalProviderSessionTitleWidth,
+} from "./room-list-external-provider-session-rows.js"
 import {
   waitingRoomSliceRows,
   waitingRoomSliceTitleWidth,
 } from "./waiting-room-slice-rows.js"
 import { waitingRoomStartRows } from "./waiting-room-start-rows.js"
 import {
-  formatWaitingRoomTerminalTitle,
-  waitingRoomTerminalRows,
-  waitingRoomTerminals,
-} from "./waiting-room-terminal-rows.js"
+  formatRoomListTerminalTitle,
+  roomListTerminalRows,
+  roomListTerminals,
+} from "./room-list-terminal-rows.js"
 import type {
-  WaitingRoomRemoteState,
-  WaitingRoomRow,
-  WaitingRoomState,
-  WaitingRoomTargetState,
-} from "./waiting-room-types.js"
-import { waitingRoomProjectRows, waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
+  RoomListRemoteState,
+  RoomListRow,
+  RoomListState,
+  RoomListTargetState,
+} from "./room-list-types.js"
+import { roomListProjectRows, roomListProjectsForNavigation } from "./room-list-project-rows.js"
 
 export function waitingRoomRows(
-  state: WaitingRoomState,
+  state: RoomListState,
   sessions: SessionListEntry[],
   catalog: ProviderCatalog,
-  remote: WaitingRoomRemoteState = {},
-  targets?: WaitingRoomTargetState,
+  remote: RoomListRemoteState = {},
+  targets?: RoomListTargetState,
   themeRegistry: ThemeRegistry = DEFAULT_THEME_REGISTRY,
 ) {
   const choice = waitingRoomChoice(state, sessions, catalog, remote)
-  const inventoryLoading = waitingRoomInventoryPending(remote, waitingRoomSessions(sessions).length > 0)
+  const inventoryLoading = roomListInventoryPending(remote, roomListSessions(sessions).length > 0)
     || (providerCatalogIsLocalFallback(catalog)
       && !catalog.unavailable_reason
       && Boolean(remote.relay?.daemon_id))
   const loadingText = waitingRoomLoadingText(remote.loadingFrame)
   const modelOptions = catalogModelOptions(catalog, state.providerId)
-  const visibleSessions = waitingRoomSessions(sessions)
-  const terminals = waitingRoomTerminals(remote)
-  const terminalTitles = terminals.map(formatWaitingRoomTerminalTitle)
-  const projects = waitingRoomProjectsForNavigation(remote.projects)
+  const visibleSessions = roomListSessions(sessions)
+  const terminals = roomListTerminals(remote)
+  const terminalTitles = terminals.map(formatRoomListTerminalTitle)
+  const projects = roomListProjectsForNavigation(remote.projects)
   const titleWidth = Math.max(
-    waitingRoomSessionTitleWidth(sessions),
-    waitingRoomExternalProviderSessionTitleWidth(remote),
+    roomListSessionTitleWidth(sessions),
+    roomListExternalProviderSessionTitleWidth(remote),
     waitingRoomSliceTitleWidth(remote),
     ...terminalTitles.map((title) => Math.max(0, title.length)),
     "Add New Terminal".length,
@@ -61,7 +61,7 @@ export function waitingRoomRows(
     ...(remote.providerAccounts ?? []).map((profile) => profile.label.length),
     ...projects.map((project) => project.name.length),
   )
-  const rows: WaitingRoomRow[] = waitingRoomStartRows(state, choice, {
+  const rows: RoomListRow[] = waitingRoomStartRows(state, choice, {
     modelOptions,
     remote,
     ...(targets ? { targets } : {}),
@@ -83,16 +83,16 @@ export function waitingRoomRows(
       || ownerKernel?.machine_alias?.trim()
       || remote.relay?.machine_alias?.trim()
       || "Unnamed kernel"
-    rows.push(...waitingRoomProjectRows(state, remote.projects, sessions, { inventoryLoading, loadingText, titleWidth, kernelLabel }))
+    rows.push(...roomListProjectRows(state, remote.projects, sessions, { inventoryLoading, loadingText, titleWidth, kernelLabel }))
   } else {
-    rows.push(...waitingRoomSessionRows(state, sessions, { inventoryLoading, loadingText, titleWidth }))
+    rows.push(...roomListSessionRows(state, sessions, { inventoryLoading, loadingText, titleWidth }))
   }
-  rows.push(...waitingRoomExternalProviderSessionRows(state, remote, { inventoryLoading, loadingText, titleWidth }))
+  rows.push(...roomListExternalProviderSessionRows(state, remote, { inventoryLoading, loadingText, titleWidth }))
 
   rows.push(
-    ...waitingRoomRemoteRows(state, remote, titleWidth),
+    ...roomListRemoteRows(state, remote, titleWidth),
     ...waitingRoomSliceRows(state, remote, titleWidth),
-    ...waitingRoomTerminalRows(state, remote, titleWidth),
+    ...roomListTerminalRows(state, remote, titleWidth),
     {
       id: "provider-accounts",
       title: "Provider Accounts",

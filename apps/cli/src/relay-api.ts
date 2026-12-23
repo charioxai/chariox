@@ -1,8 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import { clearClientViews } from "./client-view-cache.js"
 import { invalidateClientInventories } from "./client-inventory-cache.js"
 import type {
-  WaitingRoomRelayStatusView,
-  WaitingRoomTerminalView,
+  RoomListRelayStatusView,
+  RoomListTerminalView,
 } from "./cli-types.js"
 import type { LocalIpcClient } from "./ipc.js"
 import type { RelayClientToken, RelayIssuerRecord, TerminalPairingLinkJoined } from "@chariox/kernel-client/kernel-types"
@@ -31,9 +32,9 @@ import { createCliRelayIdentityStore } from "./cli-relay-identity-store.js"
 import { expectVariant } from "./ipc-response.js"
 import { sendWithProtocolMinimum } from "./protocol-minimum-diagnostic.js"
 
-export type RelayStatusView = WaitingRoomRelayStatusView
-export type TerminalTypeView = WaitingRoomTerminalView["terminal_type"]
-export type TerminalView = WaitingRoomTerminalView
+export type RelayStatusView = RoomListRelayStatusView
+export type TerminalTypeView = RoomListTerminalView["terminal_type"]
+export type TerminalView = RoomListTerminalView
 
 export type TerminalPairingLinkView = {
   terminal_id: string
@@ -223,18 +224,6 @@ export async function issueKernelCloudRelayClientToken(
   }
 }
 
-// MP-11: a Cloud-free home kernel signs its terminals' tokens with EdDSA;
-// Cloud grants are HS256. The relay verifies either signature.
-export function isKernelIssuedRelayToken(token: string): boolean {
-  const header = token.trim().split(".")[0]
-  if (!header || token.length > 16_384) return false
-  try {
-    return JSON.parse(Buffer.from(header, "base64url").toString("utf8"))?.alg === "EdDSA"
-  } catch {
-    return false
-  }
-}
-
 export async function issueKernelRelayClientToken(
   client: LocalIpcClient,
   clientId: string,
@@ -301,6 +290,9 @@ export async function joinKernelTerminalPairingLink(
 }
 
 export function requireRelayTokenKeyBinding(token: string, expectedThumbprint: string, capability: string): void {
+  if (typeof expectedThumbprint !== "string" || expectedThumbprint.trim().length === 0) {
+    throw new Error(`${capability} requires a non-empty CLI public key thumbprint`)
+  }
   const payload = relayTokenPayload(token)
   if (!payload) {
     throw new Error(`${capability} requires a relay token bound to this CLI's public key`)
@@ -320,7 +312,7 @@ function relayTokenCanonicalTarget(token: string, requestedAlias: string): strin
 }
 
 function relayTokenPayload(token: string): Record<string, unknown> | undefined {
-  if (token.length > 16_384) return undefined
+  if (typeof token !== "string" || token.length > 16_384) return undefined
   const segments = token.trim().split(".")
   if (segments.length !== 3 || !segments[0] || !segments[1] || !segments[2]) return undefined
   try {
@@ -398,6 +390,7 @@ export function formatTerminalTypeLabel(value: TerminalTypeView) {
 }
 
 export function formatPairingExpiry(expiresAtMs: number) {
+  if (!Number.isFinite(expiresAtMs)) return "-"
   return new Date(expiresAtMs).toLocaleTimeString(undefined, {
     hour: "2-digit",
     minute: "2-digit",
@@ -406,7 +399,7 @@ export function formatPairingExpiry(expiresAtMs: number) {
 }
 
 export function wrapPairingLink(value: string, width: number) {
-  const normalizedWidth = Math.max(24, width)
+  const normalizedWidth = Number.isFinite(width) ? Math.max(24, Math.floor(width)) : 24
   const lines: string[] = []
   for (let index = 0; index < value.length; index += normalizedWidth) {
     lines.push(value.slice(index, index + normalizedWidth))

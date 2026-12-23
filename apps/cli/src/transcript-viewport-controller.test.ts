@@ -34,6 +34,13 @@ test("transcript viewport controller is idle without a mounted scrollbox", () =>
   assert.equal(harness.lastScrollTop, null)
 })
 
+test("transcript viewport controller sanitizes non-finite scroll metrics instead of writing NaN", () => {
+  const harness = viewportHarness({ scrollHeight: Number.NaN, height: Number.NaN, scrollLeft: Number.NaN })
+  assert.equal(harness.controller.scrollToBottom(), true)
+  assert.deepEqual(harness.scrolls, [{ x: 0, y: 0 }])
+  assert.equal(harness.lastScrollTop, 0)
+})
+
 function viewportHarness(options: {
   mounted?: boolean
   scrollHeight?: number

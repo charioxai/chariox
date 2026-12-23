@@ -21,7 +21,7 @@ impl DurableKernelStateStore {
         let operation = "durable_state.agents_marked_deleting";
         let connection = self.lock_connection(operation)?;
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "SELECT agent.value
                  FROM durable_state_events, json_each(payload_json, '$.agent_ids') AS agent
                  WHERE kind = ?1

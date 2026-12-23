@@ -279,7 +279,8 @@ export function externalProviderObservedHistoryRefreshSignal(
   value: unknown,
   text: string,
 ): boolean {
-  return readStringField(value, "kind") === "provider_status"
+  return typeof text === "string"
+    && readStringField(value, "kind") === "provider_status"
     && isExternalProviderObservedRecord(value)
     && text.trim() === terminalExternalProviderHistoryUpdatedStatus
 }
@@ -481,10 +482,11 @@ export function readExternalProviderObservation(
     return null
   }
   const observation = value as Record<string, unknown>
-  const settlesActivePrompt = observation.settles_active_prompt === true
+  const settlesActivePrompt = Object.hasOwn(observation, "settles_active_prompt") && observation.settles_active_prompt === true
+  const passiveTelemetry = Object.hasOwn(observation, "passive_telemetry") && observation.passive_telemetry === true
   return {
     settles_active_prompt: settlesActivePrompt,
-    passive_telemetry: settlesActivePrompt ? false : observation.passive_telemetry === true,
+    passive_telemetry: settlesActivePrompt ? false : passiveTelemetry,
   }
 }
 
@@ -637,7 +639,8 @@ function readNonBlankStringField(value: unknown, field: string): string | null {
 }
 
 function normalizeExternalProviderObservedSource(source: string | null | undefined): string | null {
-  const trimmed = source?.trim()
+  if (typeof source !== "string") return null
+  const trimmed = source.trim()
   return trimmed ? trimmed.toLowerCase() : null
 }
 
@@ -658,6 +661,7 @@ export function externalProviderObservedStatusSettlesActivePrompt(
 export function externalProviderObservedTurnMarker(
   entries: readonly Pick<TerminalOutputEntry, "source" | "externalProvider" | "externalProviderSessionId">[],
 ): ExternalProviderObservedTurnMarker | null {
+  if (!Array.isArray(entries)) return null
   const metadata = entries
     .map((entry) => externalProviderObservedEntryTurnMetadata(entry))
     .find((candidate) => candidate !== null)
@@ -691,7 +695,8 @@ function finiteNumber(value: number | null | undefined): number | null {
 }
 
 function nonBlankString(value: string | null | undefined): string | null {
-  const trimmed = value?.trim()
+  if (typeof value !== "string") return null
+  const trimmed = value.trim()
   return trimmed ? trimmed : null
 }
 
@@ -700,7 +705,7 @@ function normalizeExternalProviderId(value: string | null | undefined): string |
 }
 
 function externalProviderObservedIdFields(value: string | null | undefined): ExternalProviderObservedIdentityFields | null {
-  const parts = value?.split(":") ?? []
+  const parts = typeof value === "string" ? value.split(":") : []
   if (parts.length < 4 || parts[0] !== "external") {
     return null
   }

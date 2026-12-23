@@ -84,3 +84,40 @@ test("a page's own fullscreen is kept on later reconciles; a bar change applies 
   await applyBrowserBar(fake.connection, [], new Set(), true, applied);
   assert.equal(applied.size, 0, "closed windows are forgotten");
 });
+
+test("row 1449: transient window lookup failure preserves HTML fullscreen state and missing startup sessionId skips evaluate/detach", async () => {
+  const fake = fakeBrowser({ 1: "normal" }, { a: 1 });
+  const applied = new Map();
+  await applyBrowserBar(fake.connection, [{ targetId: "a" }], new Set(), true, applied);
+  assert.equal(fake.windows[1], "maximized");
+  fake.windows[1] = "fullscreen"; // Page entered HTML fullscreen.
+
+  // Transient Browser.getWindowForTarget failure must not wipe applied state and force the window out of fullscreen on the next reconcile.
+  const origSend = fake.connection.send;
+  let failOnce = true;
+  fake.connection.send = async (method, params) => {
+    if (method === "Browser.getWindowForTarget" && failOnce) {
+      failOnce = false;
+      throw new Error("transient CDP error");
+    }
+    return origSend(method, params);
+  };
+  await applyBrowserBar(fake.connection, [{ targetId: "a" }], new Set(), true, applied);
+  await applyBrowserBar(fake.connection, [{ targetId: "a" }], new Set(), true, applied);
+  assert.equal(fake.windows[1], "fullscreen", "transient lookup error must not evict applied state and break page fullscreen");
+
+  // Missing sessionId from Target.attachToTarget on startup about:blank must not run Runtime.evaluate or Target.detachFromTarget.
+  const startupCalls = [];
+  const startupConn = {
+    async send(method, params, sessionId) {
+      startupCalls.push({ method, params, sessionId });
+      if (method === "Target.attachToTarget") return {};
+      if (method === "Browser.getWindowForTarget") return { windowId: 1 };
+      if (method === "Browser.getWindowBounds") return { bounds: { windowState: "fullscreen" } };
+      return {};
+    },
+  };
+  await applyBrowserBar(startupConn, [{ targetId: "blank", url: "about:blank" }], new Set(), false);
+  assert.equal(startupCalls.some((c) => c.method === "Runtime.evaluate"), false);
+  assert.equal(startupCalls.some((c) => c.method === "Target.detachFromTarget"), false);
+});

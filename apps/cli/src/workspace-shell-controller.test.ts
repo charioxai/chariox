@@ -227,3 +227,37 @@ test("workspace commands use the recovered attachment and cannot restore a stale
   assert.equal(result.context.attachmentId, "second-recovery", "a late old command result must not overwrite recovery")
   assert.equal(context.attachmentId, "second-recovery")
 })
+
+test("submitWorkspaceShellCommand does not apply stale session refresh or select workflow after Room switch", async () => {
+  let current = session({ id: "s1", workflows: [{ id: "wf1", alias: "One", nodes: [] }] })
+  const applied: RuntimeSession[] = []
+  const selectedWorkflows: string[] = []
+  const initialContext = createDefaultShellContext({ sessionId: "s1" })
+
+  await submitWorkspaceShellCommand("@ workflow list", {
+    client: {} as LocalIpcClient,
+    executeShellLine: async () => ({ ok: true, context: { ...initialContext, workflowId: "wf1" } }),
+    workspaceShellContext: () => initialContext,
+    setWorkspaceShellContext: () => {},
+    nextEntryId: () => 1,
+    setWorkspaceShellEntries: () => {},
+    sessionState: () => current,
+    refreshSessionState: async () => {
+      current = session({ id: "s2", workflows: [{ id: "wf1", alias: "Collision", nodes: [] }] })
+      return session({ id: "s1" })
+    },
+    applySessionState: (next) => {
+      applied.push(next)
+    },
+    selectedWorkflowId: () => null,
+    setSelectedWorkflowId: (wfId) => {
+      selectedWorkflows.push(wfId)
+    },
+    setSelectedWorkflowNodeId: () => {},
+    rebuildTranscript: () => {},
+    flashFooter: () => {},
+  })
+
+  assert.deepEqual(applied, [])
+  assert.deepEqual(selectedWorkflows, [])
+})

@@ -35,3 +35,19 @@ test('MP-08/MP-10/MP-11 bounded correction refuses repeated small mismatches',as
  const fixture=windowFixture();fixture.measure=async()=>({width:1272,height:796});
  await assert.rejects(fitNativeViewport(fixture),/geometry differed/);assert.equal(fixture.sets,4);
 });
+test('Row 1449: fitNativeViewport rounds initial host DIP bounds for odd DPR2 targets and guards null measure',async()=>{
+ let bounds;
+ const connection={async send(method,params){
+  if(method==='Browser.setWindowBounds'){
+   assert.ok(Number.isInteger(params.bounds.width)&&Number.isInteger(params.bounds.height),'window bounds must be integer DIPs');
+   bounds={width:Math.round(params.bounds.width),height:Math.round(params.bounds.height)};
+  }
+  if(method==='Browser.getWindowBounds')return {bounds};
+  return {};
+ }};
+ await fitNativeViewport({connection,windowId:4,sessionId:'owned',width:901,height:603,hostScale:2,measure:async()=>({width:901,height:603}),wait:async()=>{}});
+ await assert.rejects(
+  fitNativeViewport({connection,windowId:4,sessionId:'owned',width:1280,height:800,hostScale:1,measure:async()=>null,wait:async()=>{}}),
+  /native viewport geometry differed/,
+ );
+});

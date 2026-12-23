@@ -1,5 +1,5 @@
 //! Row 1012: what the device services report reaches the notification centre: events as
-//! occurrences of the machine's `device` source for the agents that follow it, and the two
+//! occurrences of the machine's `device` source for the agents that follow it, and the
 //! conditions only the person can end as Inbox notices.
 use super::local_prompt_dispatch_runtime::tests::runtime_with_active_prompt_and_config;
 use super::*;
@@ -205,6 +205,41 @@ async fn a_low_battery_and_a_locked_sim_are_inbox_notices_for_as_long_as_they_la
     assert_eq!(left, ["The SIM card needs its PIN"]);
     says(DeviceCondition::SimPinRequired, false);
     assert_eq!(rig.device_notices(), vec![]);
+}
+
+#[tokio::test]
+async fn a_failed_call_recovery_is_one_inbox_notice_and_a_recovery_is_none() {
+    let rig = rig().await;
+    let failed = |holds| {
+        rig.runtime
+            .take_device_signal(DeviceSignal::Condition {
+                condition: DeviceCondition::IncomingCallsFailed,
+                holds,
+            })
+            .unwrap();
+    };
+    failed(false);
+    assert_eq!(rig.device_notices(), vec![]);
+
+    failed(true);
+    // Said again after a kernel start: still the one notice.
+    failed(true);
+    let notices = rig.device_notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].title, "Incoming calls may not ring");
+    assert_eq!(
+        notices[0].body.as_deref(),
+        Some("The mobile connection could not be repaired. Restart this phone to get calls again.")
+    );
+    assert_eq!(notices[0].origin, PersonInboxNoticeOrigin::Kernel);
+    assert_eq!(notices[0].priority, PersonInboxPriority::High);
+
+    failed(false);
+    assert_eq!(rig.device_notices(), vec![]);
+    // The next failure is a new notice, unread.
+    failed(true);
+    assert_eq!(rig.device_notices().len(), 1);
+    assert!(!rig.device_notices()[0].read);
 }
 
 #[tokio::test]

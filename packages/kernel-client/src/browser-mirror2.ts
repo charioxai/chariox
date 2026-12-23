@@ -42,6 +42,7 @@ const CREDIT_WINDOW = 8 // credits in flight at most (attachBrowserMirror2)
 const CREDIT_FLOOR = 4 // ...and at least, once packets are big
 const CREDIT_BYTES = 96 * 1024 // wire bytes one window of typical packets may hold
 const IMAGE_HOLD_MS = 3000 // resource-quiet time after which a missing visible image stops holding the handover
+const FONT_PAINT_HOLD_MS = 400 // max hold on an unheld mirror navigation while required native web fonts arrive
 const TEXT_LIMIT = 16384 // UTF-8 bytes per text action, matching the Rust boundary
 const DELETIONS: Record<string, string[]> = {
   deleteContentBackward: ['Backspace'], deleteContentForward: ['Delete'], deleteWordBackward: ['Ctrl+Backspace'], deleteWordForward: ['Ctrl+Delete'],
@@ -69,7 +70,20 @@ function wireBytes(packet: Mirror2WirePacket): number {
   for (const media of [...packet.resources ?? [], ...packet.tiles ?? []]) bytes += media.data_base64.length
   return bytes
 }
-function bytesOf(data: string): Uint8Array { return Uint8Array.from(atob(data), c => c.charCodeAt(0)) }
+const nativeFromBase64 = (Uint8Array as Uint8ArrayConstructor & { fromBase64?: (input: string) => Uint8Array<ArrayBuffer> }).fromBase64
+function bytesOf(data: string): Uint8Array<ArrayBuffer> {
+  if (typeof nativeFromBase64 === 'function') return nativeFromBase64.call(Uint8Array, data)
+  const raw = atob(data), out = new Uint8Array(raw.length)
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i)
+  return out
+}
+export function mirror2TileMime(bytes: Uint8Array): 'image/webp' | 'image/png' {
+  return bytes.length >= 12 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+    ? 'image/webp'
+    : 'image/png'
+}
 async function digest(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>)), b => b.toString(16).padStart(2, '0')).join('')
 }
@@ -496,14 +510,19 @@ export class BrowserMirror2Renderer {
   // A face whose bytes have not arrived points at an empty Blob: Chromium fetches a face only for text in its unicode-range,
   // so the faces the native page never loaded stay `unloaded` as there, and only a face the text needs fails until its bytes arrive.
   // Each resource has its own Blob: Chromium shares a font fetch by URL, so one failed face would fail every face naming the same URL.
-  private substitute(raw: string): string { return kernelScriptingCss(raw).replace(styledResourcePattern, (_match, key: string, suffix: string) => `url("${this.resources.get(key) ?? this.placeholder(key)}")${suffix ?? ''}`) }
+  private substitute(raw: string): string {
+    const base = kernelScriptingCss(raw)
+    return base.includes('url("mr:r')
+      ? base.replace(styledResourcePattern, (_match, key: string, suffix: string) => `url("${this.resources.get(key) ?? this.placeholder(key)}")${suffix ?? ''}`)
+      : base
+  }
   private placeholder(key: string): string {
     let url = this.placeholders.get(key)
     if (!url) { url = URL.createObjectURL(new Blob([])); this.placeholders.set(key, url) }
     return url
   }
   private clearPlaceholders(): void { for (const url of this.placeholders.values()) URL.revokeObjectURL(url); this.placeholders.clear() }
-  private keysOf(raw: string): string[] { return [...raw.matchAll(resourcePattern)].map(m => m[1]!) }
+  private keysOf(raw: string): string[] { return raw.includes('url("mr:r') ? [...raw.matchAll(resourcePattern)].map(m => m[1]!) : [] }
   private async addResource(resource: Mirror2Resource): Promise<void> {
     const bytes = bytesOf(resource.data_base64)
     if (await digest(bytes) !== resource.resource_id) throw Error('MP-11: mirror resource digest')
@@ -660,13 +679,23 @@ export class BrowserMirror2Renderer {
   private image(id: string, element: Element, key: string | null): void {
     const url = key ? this.resources.get(key) ?? null : null
     // A candidate at another density (`chariox-density`, the kernel's pick for this viewer) keeps that intrinsic size.
+    // Keep an already-painted image on screen while a replacement key's bytes are still in flight (DPR/src upgrades).
     if (element.localName === 'img') {
       const density = Number(this.records.get(id)?.attrs?.['chariox-density'] ?? 1), srcset = url && density !== 1 ? `${url} ${density}x` : null
-      if (srcset) element.setAttribute('srcset', srcset); else element.removeAttribute('srcset')
-      if (url && !srcset) element.setAttribute('src', url); else element.removeAttribute('src')
+      const painted = element.hasAttribute('srcset') || element.hasAttribute('src')
+      if (url || !key || !painted) {
+        if (srcset) element.setAttribute('srcset', srcset); else element.removeAttribute('srcset')
+        if (url && !srcset) element.setAttribute('src', url); else element.removeAttribute('src')
+      }
     }
-    else if (element.localName === 'use') { const file = url && key ? this.sprite(key) : null; if (file) element.setAttribute('href', `${file}${this.records.get(id)?.attrs?.href ?? ''}`); else element.removeAttribute('href') }
-    else if (element.namespaceURI === NS.svg) { if (url) element.setAttribute('href', url); else element.removeAttribute('href') }
+    else if (element.localName === 'input' && (element as HTMLInputElement).type === 'image') { if (url) element.setAttribute('src', url); else element.removeAttribute('src') }
+    else if (element.localName === 'use') {
+      if (!key || url) {
+        const file = url && key ? this.sprite(key) : null
+        if (file) element.setAttribute('href', `${file}${this.records.get(id)?.attrs?.href ?? ''}`); else element.removeAttribute('href')
+      }
+    }
+    else if (element.namespaceURI === NS.svg) { if (url) element.setAttribute('href', url); else if (!key) element.removeAttribute('href') }
     const record = this.records.get(id); if (record) { if (key) record.res = key; else delete record.res }
     if (record?.kind === 'tile' && element.localName === 'video') this.tilePoster(record, element as HTMLElement)
   }
@@ -792,9 +821,15 @@ export class BrowserMirror2Renderer {
     for (const record of records) if (record.id === rootId || record.parent !== null && ids.has(record.parent)) { ids.add(record.id); out.push(record) }
     return out
   }
+  private disableScrollAnchoring(doc: Document | null | undefined): void {
+    const style = doc?.documentElement?.style
+    if (style && (typeof style.getPropertyValue !== 'function' || style.getPropertyValue('overflow-anchor') !== 'none' || style.getPropertyPriority('overflow-anchor') !== 'important')) {
+      style.setProperty('overflow-anchor', 'none', 'important')
+    }
+  }
   private csp(doc: Document): void {
     // Resource hydration must not turn scroll anchoring into user input.
-    doc.documentElement.style.setProperty('overflow-anchor', 'none', 'important')
+    this.disableScrollAnchoring(doc)
     const head = doc.head ?? doc.documentElement.insertBefore(doc.createElement('head'), doc.documentElement.firstChild)
     const meta = doc.createElement('meta'); meta.httpEquiv = 'Content-Security-Policy'; meta.content = mirror2SandboxCsp; head.prepend(meta)
   }
@@ -807,8 +842,8 @@ export class BrowserMirror2Renderer {
     this.interactive = enabled; this.frame.inert = !enabled
     if (enabled && focus) this.takeFocus(this.kernelFocus)
   }
-  holdForHandover(): void { this.navigation.hold(); this.setInteractive(false) }
-  handover(focus = false): void { this.navigation.release(); this.setInteractive(true, focus); this.navigationPaint() }
+  holdForHandover(): void { this.clearFontPaintHold(); this.navigation.hold(); this.setInteractive(false) }
+  handover(focus = false): void { this.clearFontPaintHold(); this.navigation.release(); this.setInteractive(true, focus); this.navigationPaint() }
   // MP-08/MP-10/MP-11: fixed reasons only, no node/resource identities.
   private handoverStage = ''
   private documentAt = 0
@@ -818,6 +853,60 @@ export class BrowserMirror2Renderer {
   private fontRequirements = new Map<string, string[] | null>()
   private fontRequirementsVersion = 0
   private fontRequirementsNegotiated = false
+  private fontPaintTimer: ReturnType<typeof setTimeout> | undefined
+  private fontPaintExpired = false
+  private fontPaintComplete = false
+  private clearFontPaintHold(): void {
+    clearTimeout(this.fontPaintTimer); this.fontPaintTimer = undefined
+    this.fontPaintExpired = false; this.fontPaintComplete = false
+  }
+  // An opted-in mirror reset omits font bytes from packet 1 so DOM/CSS prepare in parallel with font
+  // materialization (kernel-browser-mirror2.mjs). On an unheld mirror-to-mirror navigation, hold reveal
+  // briefly until those required native faces load (bounded by FONT_PAINT_HOLD_MS) to avoid visible FOUT CLS.
+  private presentAfterFonts(complete: boolean): void {
+    this.fontPaintComplete = this.fontPaintComplete || complete
+    if (this.navigation.holding || this.navigation.painted || this.fontPaintExpired) {
+      this.navigation.present(this.fontPaintComplete)
+      this.navigationPaint()
+      return
+    }
+    const rootId = this.doc ? this.ids.get(this.doc) : undefined
+    const required = rootId ? this.fontRequirements.get(rootId) : undefined
+    const isComplete = this.fontPaintComplete
+    if (required === undefined || Array.isArray(required) && required.length === 0) {
+      this.clearFontPaintHold()
+      this.navigation.present(isComplete)
+      this.navigationPaint()
+      return
+    }
+    const finishReveal = (): void => {
+      const revealComplete = this.fontPaintComplete
+      const wasPainted = this.navigation.painted
+      this.clearFontPaintHold()
+      this.navigation.present(revealComplete)
+      this.navigationPaint()
+      if (!wasPainted && this.navigation.painted) this.onEmptyPaint?.()
+    }
+    if (this.fontPaintTimer === undefined) {
+      const doc = this.doc, serial = this.resetSerial
+      this.fontPaintTimer = setTimeout(() => {
+        this.fontPaintTimer = undefined
+        if (this.disposed || this.doc !== doc || this.resetSerial !== serial || this.navigation.holding || this.navigation.painted) return
+        const revealComplete = this.fontPaintComplete
+        const wasPainted = this.navigation.painted
+        this.fontPaintExpired = true
+        this.navigation.present(revealComplete)
+        this.navigationPaint()
+        if (!wasPainted && this.navigation.painted) this.onEmptyPaint?.()
+      }, FONT_PAINT_HOLD_MS)
+    }
+    if (required === null || !this.doc) return
+    const doc = this.doc, serial = this.resetSerial, fontVersion = this.fontRequirementsVersion
+    void mirror2DocumentFontsReady(doc, required, this.nativeFontFailures).then(fonts => {
+      if (this.disposed || !fonts.ready || this.doc !== doc || this.resetSerial !== serial || this.fontRequirementsVersion !== fontVersion || this.navigation.holding || this.navigation.painted) return
+      finishReveal()
+    }).catch(() => {})
+  }
   requireNativeFonts(negotiated: boolean): void { this.fontRequirementsNegotiated = negotiated; this.fontRequirementsVersion++ }
   private handoverDiagnostic(reason: string): void {
     if (this.handoverStage === reason) return
@@ -881,6 +970,7 @@ export class BrowserMirror2Renderer {
     // reset restarts resources still in slices (the kernel sends them again).
     if (packet.reset && packet.document_id !== this.documentId) { for (const url of [...this.resources.values(), ...this.sprites.values()]) if (url.startsWith('blob:')) URL.revokeObjectURL(url); this.resources.clear(); this.sprites.clear(); this.clearPlaceholders() }
     if (packet.reset && this.documentId && packet.document_id !== this.documentId) {
+      this.clearFontPaintHold()
       this.wheel.cancel(); this.scrollTargets.clear()
       if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
       this.navigationAt = performance.now()
@@ -892,7 +982,7 @@ export class BrowserMirror2Renderer {
       this.focusSent = null; this.pointerFocus = null; this.focusHold = null
       this.selectionDoc = null; this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false
     }
-    if (packet.reset) this.slices.clear()
+    if (packet.reset) { this.slices.clear(); if (!this.navigation.painted) this.clearFontPaintHold() }
     const complete: Mirror2Resource[] = []
     for (const slice of packet.resources) {
       if (slice.retained) { this.addRetained(slice); complete.push(slice); continue }
@@ -914,15 +1004,28 @@ export class BrowserMirror2Renderer {
       mark('apply_build')
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
-      for (const resource of complete) for (const entry of this.styled.values()) if (entry.keys.includes(resource.key)) this.restyle(entry)
-      for (const resource of complete) for (const [id, record] of this.records) if (record.res === resource.key) { const node = this.dom.get(id); if (node?.nodeType === 1) this.image(id, node as Element, record.res) }
+      if (complete.length > 0) {
+        const arrived = new Set<string>()
+        for (let i = 0; i < complete.length; i += 1) arrived.add(complete[i]!.key)
+        for (const entry of this.styled.values()) {
+          for (let i = 0; i < entry.keys.length; i += 1) {
+            if (arrived.has(entry.keys[i]!)) { this.restyle(entry); break }
+          }
+        }
+        for (const [id, record] of this.records) {
+          if (record.res && arrived.has(record.res)) {
+            const node = this.dom.get(id)
+            if (node?.nodeType === 1) this.image(id, node as Element, record.res)
+          }
+        }
+      }
       for (const tile of packet.tiles) this.tile(tile)
       mark('apply_resources')
       const states = this.states; this.states = []
       for (const element of states) this.uaState(element)
       this.targets(packet.fragment ?? null)
-      this.doc.documentElement.style.setProperty('overflow-anchor', 'none', 'important')
-      for (const id of this.frameDocuments) { const d = this.dom.get(id) as Document | undefined; if (d?.nodeType === 9) d.documentElement.style.setProperty('overflow-anchor', 'none', 'important') }
+      this.disableScrollAnchoring(this.doc)
+      for (const id of this.frameDocuments) { const d = this.dom.get(id) as Document | undefined; if (d?.nodeType === 9) this.disableScrollAnchoring(d) }
       // The viewer owns scroll while it scrolls; the kernel's positions (the latest per
       // scroller, kept while deferred) apply on reset or once the viewer settles.
       mark('apply_state')
@@ -932,21 +1035,25 @@ export class BrowserMirror2Renderer {
       // scroller positions, without laying out the growing tree per packet.
       if ((!this.navigation.holding || packet.snapshot_complete === true) && (packet.reset || !this.scrolling())) {
         const pending = this.deferred; this.deferred = new Map()
+        // Kernel-applied scroll positions must snap instantaneously even when the page sets `scroll-behavior: smooth`;
+        // otherwise Chromium starts an animation, `this.applied` records the pre-animation offset, and the animation's
+        // scroll events echo stale `scroll_to` inputs back to the kernel.
+        const instant = (left: number, top: number): ScrollToOptions => ({ left, top, behavior: 'instant' as ScrollBehavior })
         for (const [element, [x, y]] of pending as Map<Element, [number, number]>) {
           // A frame document scrolls its viewport (its root element: a quirks-mode viewer document would not).
           const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
-          if (doc) { const view = doc.defaultView; view?.scrollTo(x, y); if (view) this.applied.set(doc, [view.scrollX, view.scrollY]); continue }
-          if (element.scrollLeft !== x) element.scrollLeft = x; if (element.scrollTop !== y) element.scrollTop = y
+          if (doc) { const view = doc.defaultView; view?.scrollTo(instant(x, y)); if (view) this.applied.set(doc, [view.scrollX, view.scrollY]); continue }
+          if (typeof element.scrollTo === 'function') element.scrollTo(instant(x, y))
+          else { if (element.scrollLeft !== x) element.scrollLeft = x; if (element.scrollTop !== y) element.scrollTop = y }
           this.applied.set(element, [element.scrollLeft, element.scrollTop])
         }
-        const view = this.frame.contentWindow!, position = rootScroll ?? packet.scroll; view.scrollTo(position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY])
+        const view = this.frame.contentWindow!, position = rootScroll ?? packet.scroll; view.scrollTo(instant(position[0]!, position[1]!)); this.applied.set(this.doc, [view.scrollX, view.scrollY])
       }
       mark('apply_scroll')
       for (const entry of this.styled.values()) if (entry.kind === 'css') entry.fontStyle?.attach()
       mark('apply_fonts')
-      this.navigation.present(packet.snapshot_complete === true)
+      this.presentAfterFonts(packet.snapshot_complete === true)
       mark('apply_present')
-      this.navigationPaint()
       this.frame.inert = !this.interactive
       if (packet.document_id !== this.documentId) this.documentAt = performance.now()
       this.sequence = packet.sequence; this.documentId = packet.document_id
@@ -1078,7 +1185,8 @@ export class BrowserMirror2Renderer {
   private tile(tile: Mirror2Tile): void {
     const element = this.dom.get(tile.node_id) as HTMLElement | undefined; if (!element) return
     const old = this.tileUrls.get(tile.node_id); if (old) URL.revokeObjectURL(old)
-    const url = URL.createObjectURL(new Blob([bytesOf(tile.data_base64) as Uint8Array<ArrayBuffer>], { type: 'image/png' })); this.tileUrls.set(tile.node_id, url)
+    const bytes = bytesOf(tile.data_base64) as Uint8Array<ArrayBuffer>
+    const url = URL.createObjectURL(new Blob([bytes], { type: mirror2TileMime(bytes) })); this.tileUrls.set(tile.node_id, url)
     this.tileBoxes.set(tile.node_id, { x: tile.x, y: tile.y, width: tile.width, height: tile.height })
     const record = this.records.get(tile.node_id), clear = tile.data_base64 === CLEAR_STILL, wasClear = this.clearTiles.has(tile.node_id)
     if (clear) this.clearTiles.add(tile.node_id); else this.clearTiles.delete(tile.node_id)
@@ -1100,7 +1208,7 @@ export class BrowserMirror2Renderer {
     style.setProperty('background-position', `${tile.x - left}px ${tile.y - top}px`, 'important'); style.setProperty('background-size', `${tile.width}px ${tile.height}px`, 'important')
   }
   close(options?:{preserveFrame?:boolean}): void {
-    this.disposed = true; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.wheel.close()
+    this.disposed = true; this.clearFontPaintHold(); this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.wheel.close()
     const owner = this.container.ownerDocument
     owner.removeEventListener('pointerup', this.releasePointer, true)
     owner.removeEventListener('pointercancel', this.releasePointer, true)

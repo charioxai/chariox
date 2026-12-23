@@ -86,6 +86,12 @@ test("machine acquire says it waits for the owner's card, then prints the alloca
 test("machine status and release name the allocation", async () => {
   const status = await run(["machine", "status", "alloc-1"], answer(machine))
   assert.deepEqual(status.requests, [{ MachineAcquisition: { action: "status", allocation_ref: "alloc-1" } }])
+  const byRequest = await run(["machine", "status", "--request-id", "try-1"], answer({ request_id: "try-1", status: "unknown", message: "No record" }))
+  assert.deepEqual(byRequest.requests, [{ MachineAcquisition: { action: "status", request_id: "try-1" } }])
+  assert.equal(JSON.parse(byRequest.out).status, "unknown")
+  const both = await run(["machine", "status", "alloc-1", "--request-id", "try-1"], answer({}))
+  assert.equal(both.exit, 2)
+  assert.deepEqual(both.requests, [])
   const release = await run(["machine", "release", "alloc-1"], answer({ ...machine, state: "deleting" }))
   assert.deepEqual(release.requests, [{ MachineAcquisition: { action: "release", allocation_ref: "alloc-1" } }])
   assert.equal(JSON.parse(release.out).state, "deleting")
@@ -111,8 +117,8 @@ test("machine needs a known verb and a class", async () => {
 const reading = { limits: { account: { machines_at_once: 4, spend_per_day_micros: 10_000_000, currency: "EUR", version: 1 }, no_ask: { enabled: true, spend_per_day_micros: 15_000_000, effective_spend_per_day_micros: 10_000_000, clamped: true } } }
 
 test("machine options sends the search filters that were named", async () => {
-  const result = await run(["machine", "options", "--query", "gpu north", "--min-vcpu", "8", "--min-ram-gb", "32", "--max-rate", "0.05"], answer({ options: [], default: null }))
-  assert.deepEqual(result.requests, [{ MachineAcquisition: { action: "options", query: "gpu north", min_vcpu: 8, min_ram_gb: 32, max_rate_per_minute_micros: 50_000 } }])
+  const result = await run(["machine", "options", "--query", "gpu north", "--arch", "arm64", "--min-vcpu", "8", "--min-ram-gb", "32", "--max-rate", "0.05"], answer({ options: [], default: null }))
+  assert.deepEqual(result.requests, [{ MachineAcquisition: { action: "options", query: "gpu north", architecture: "arm64", min_vcpu: 8, min_ram_gb: 32, max_rate_per_minute_micros: 50_000 } }])
   const malformed = await run(["machine", "options", "--min-vcpu", "many"], answer({ options: [], default: null }))
   assert.deepEqual(malformed.requests, [])
   assert.notEqual(malformed.exit, undefined)

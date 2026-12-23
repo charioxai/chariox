@@ -39,11 +39,28 @@ impl DurableHolder {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
-        Self {
+        let started_holder = Self {
             holder: read("holder"),
             requester: read("requester"),
             dir,
+        };
+        // The requester is a copy of the shell until it becomes `sleep`, which changes its
+        // identity: a test takes that identity only once it has settled.
+        let shell = process::inspect(started_holder.holder)
+            .unwrap()
+            .0
+            .executable;
+        let started = Instant::now();
+        while process::inspect(started_holder.requester)
+            .map_or(true, |(requester, _)| requester.executable == shell)
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the requester never started its own program"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
+        started_holder
     }
 
     fn kill_and_wait(&mut self) {

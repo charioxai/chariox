@@ -40,9 +40,14 @@ export function createAgentPaneStreamingCommitController(
       return
     }
     const updatedEntry = sanitizedEntries.find((entry) => entry.id === updatedEntryId)
-    // Retention can evict siblings while keeping the streamed entry. Reconcile
-    // those removals before taking the single-entry render update shortcut.
-    if (updatedEntry && retainedEntries.length === nextEntries.length) {
+    // Retention, compaction, or appended entries can change the mounted list
+    // while keeping the streamed entry. Reconcile before taking the single-entry
+    // render update shortcut.
+    if (
+      updatedEntry
+      && retainedEntries.length === nextEntries.length
+      && sameMountedEntryStructure(currentEntries, sanitizedEntries)
+    ) {
       deps.updateAuxiliaryTranscriptEntry(agentId, updatedEntry)
       return
     }
@@ -52,4 +57,21 @@ export function createAgentPaneStreamingCommitController(
   return {
     commitStreamingEntry,
   }
+}
+
+function sameMountedEntryStructure(
+  currentEntries: readonly TranscriptEntry[],
+  nextEntries: readonly TranscriptEntry[],
+): boolean {
+  if (currentEntries.length !== nextEntries.length) {
+    return false
+  }
+  for (let index = 0; index < currentEntries.length; index += 1) {
+    const current = currentEntries[index]!
+    const next = nextEntries[index]!
+    if (current.id !== next.id || Boolean(current.hidden) !== Boolean(next.hidden)) {
+      return false
+    }
+  }
+  return true
 }

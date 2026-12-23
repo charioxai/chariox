@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A Room terminal's output pushed to one viewer as the program writes it.
 //!
 //! A viewer that polled with `ReadOutput` paid one request and one reply, each with its
@@ -471,7 +473,7 @@ mod protocol_shape {
             include_bytes!("../../local/api/tests/protocol_shapes/room-terminal-stream-1006.json");
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
-            "2ccffb89d5367c86423b0a14eda46780a1d592b28526954bf833e9c86a98d16e"
+            "b7027557f5789549c6bf4762490583197f25551aac1edcda40de9c2535404f30"
         );
         let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(

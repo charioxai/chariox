@@ -65,6 +65,35 @@ class BrowserDocumentPoint(unittest.TestCase):
         self.assertTrue(hit((48, 170), page, doubled))
         self.assertFalse(hit((48, 169), page, doubled))
 
+    def test_malformed_points_none_pid_and_invalid_keycodes_fail_closed(self):
+        from unittest.mock import patch
+        for bad_point in (None, [500], (True, 400), (500, False), (float('nan'), 400)):
+            self.assertFalse(hit(bad_point))
+
+        class Denied(ValueError):
+            pass
+
+        acc = types.SimpleNamespace(alive=lambda p: True, NativeInputDenied=Denied)
+        focus_win = types.SimpleNamespace(id=10)
+        root = types.SimpleNamespace(query_pointer=lambda: types.SimpleNamespace(root_x=1, root_y=0, child=focus_win))
+        conn = types.SimpleNamespace(
+            get_input_focus=lambda: types.SimpleNamespace(focus=focus_win),
+            screen=lambda: types.SimpleNamespace(root=root),
+        )
+        # Unknown owner_pid (None) must never match a process entry with {'pid': None}.
+        with patch.object(destination, 'owner_pid', return_value=None):
+            with self.assertRaises(Denied):
+                destination.input_destination(conn, [{'pid': None}], acc)
+        # Boolean coordinates must not match integer pointer coordinates (1, 0).
+        with patch.object(destination, 'owner_pid', return_value=42):
+            with self.assertRaises(Denied):
+                destination.input_destination(conn, [{'pid': 42}], acc, point=(True, False))
+            with self.assertRaises(Denied):
+                destination.input_destination(conn, 'not-a-list', acc)
+        for bad_codes in ('abc', [True], [7], [256]):
+            with self.assertRaises(ValueError):
+                destination.key_destinations(conn, bad_codes)
+
 
 if __name__ == '__main__':
     unittest.main()

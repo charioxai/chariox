@@ -38,7 +38,11 @@ export function workflowsWithDesignOp(
         if (typeof op.workflow.flush_agent_context_before_run === "boolean") {
           workflow.flush_agent_context_before_run = op.workflow.flush_agent_context_before_run
         }
-        if (typeof op.workflow.max_concurrent === "number") workflow.max_concurrent = op.workflow.max_concurrent
+        if (typeof op.workflow.max_concurrent === "number"
+          && Number.isSafeInteger(op.workflow.max_concurrent)
+          && op.workflow.max_concurrent >= 1) {
+          workflow.max_concurrent = op.workflow.max_concurrent
+        }
         if (Object.prototype.hasOwnProperty.call(op.workflow, "run_output_schema_ref")) {
           workflow.run_output_schema_ref = op.workflow.run_output_schema_ref ?? null
         }
@@ -54,7 +58,11 @@ export function workflowsWithDesignOp(
     case "workflow_archive":
       replaceWorkflow(op.workflow_id, (workflow) => ({
         ...workflow,
-        archived_at_ms: op.archived ? workflow.archived_at_ms ?? Date.now() : null,
+        archived_at_ms: op.archived
+          ? (typeof workflow.archived_at_ms === "number" && Number.isFinite(workflow.archived_at_ms)
+            ? workflow.archived_at_ms
+            : Date.now())
+          : null,
       }))
       break
     case "schema_add":
@@ -194,7 +202,11 @@ function workflowWithPatch(
   if (typeof patch.flush_agent_context_before_run === "boolean") {
     next.flush_agent_context_before_run = patch.flush_agent_context_before_run
   }
-  if (typeof patch.max_concurrent === "number") next.max_concurrent = patch.max_concurrent
+  if (typeof patch.max_concurrent === "number"
+    && Number.isSafeInteger(patch.max_concurrent)
+    && patch.max_concurrent >= 1) {
+    next.max_concurrent = patch.max_concurrent
+  }
   if (Object.prototype.hasOwnProperty.call(patch, "run_output_schema_ref")) {
     next.run_output_schema_ref = patch.run_output_schema_ref ?? null
   }
@@ -277,6 +289,9 @@ function canvasLayoutWithPosition(
   id: string,
   position: { x: number; y: number },
 ) {
+  if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) {
+    return current ?? null
+  }
   const layout = copyCanvasLayout(current)
   layout[collection] = { ...(layout[collection] ?? {}), [id]: { ...position } }
   layout.revision += 1
@@ -312,9 +327,12 @@ function canvasLayoutWithoutKey(
 }
 
 function copyCanvasLayout(current: NonNullable<WorkflowDefinition["canvas_layout"]> | null | undefined) {
+  const revision = typeof current?.revision === "number" && Number.isSafeInteger(current.revision) && current.revision >= 0
+    ? current.revision
+    : 0
   return {
     version: current?.version ?? 1,
-    revision: current?.revision ?? 0,
+    revision,
     coordinate_space: current?.coordinate_space ?? "workflow-canvas-v1",
     nodes: { ...(current?.nodes ?? {}) },
     endpoints: { ...(current?.endpoints ?? {}) },

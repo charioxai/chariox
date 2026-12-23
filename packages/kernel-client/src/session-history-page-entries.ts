@@ -8,9 +8,15 @@ import { sessionHistoryFragmentsAreAdjacent } from "./session-history-fragments.
 export function mergeAdjacentSessionHistoryPageEntries<T extends SessionHistoryPageEntry>(
   historyEntries: readonly T[],
 ): SessionHistoryPageEntry[] {
+  if (!Array.isArray(historyEntries)) {
+    return []
+  }
   const merged: SessionHistoryPageEntry[] = []
 
   for (const entry of historyEntries) {
+    if (!entry || typeof entry !== "object" || !entry.entry || typeof entry.entry !== "object") {
+      continue
+    }
     const previous = merged.at(-1)
     if (
       previous
@@ -20,7 +26,9 @@ export function mergeAdjacentSessionHistoryPageEntries<T extends SessionHistoryP
     ) {
       previous.fragment_end = entry.fragment_end
       previous.entry.text += entry.entry.text
-      previous.total_chars = Math.max(previous.total_chars, entry.total_chars)
+      const prevChars = Number.isFinite(previous.total_chars) ? previous.total_chars : 0
+      const nextChars = Number.isFinite(entry.total_chars) ? entry.total_chars : 0
+      previous.total_chars = Math.max(prevChars, nextChars)
       if (entry.entry.attachments !== undefined) {
         previous.entry.attachments = mergeSessionHistoryPromptAttachments(previous.entry.attachments, entry.entry.attachments)
       }
@@ -62,9 +70,14 @@ function nullableField(value: string | number | null | undefined): string | numb
 }
 
 function normalizedExternalObservation(entry: SessionHistoryEntry): string | undefined {
-  return entry.external_observation === undefined || entry.external_observation === null
-    ? undefined
-    : JSON.stringify(entry.external_observation)
+  if (entry.external_observation === undefined || entry.external_observation === null) {
+    return undefined
+  }
+  try {
+    return JSON.stringify(entry.external_observation)
+  } catch {
+    return undefined
+  }
 }
 
 export function cloneSessionHistoryEntry(entry: SessionHistoryEntry): SessionHistoryEntry {

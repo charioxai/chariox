@@ -1,7 +1,7 @@
 // MP-07 / MP-08 / MP-11: CLI projects a setup offer; the generic installer owns installation.
 import { spawn } from "node:child_process"
-import { readdirSync } from "node:fs"
-import { access, lstat, readFile, realpath } from "node:fs/promises"
+import { constants, readdirSync } from "node:fs"
+import { access, open, realpath, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { createInterface } from "node:readline/promises"
@@ -22,12 +22,27 @@ export async function hasLocalKernel(): Promise<boolean> {
     }
   } catch { /* no isolated installs */ }
   if (registries.some(directory => loadLocalKernelPresences(directory).length)) return true
-  const port = Number(process.env.CHARIOX_KERNEL_PORT ?? "43118")
+  const rawPort = process.env.CHARIOX_KERNEL_PORT?.trim() || "43118"
+  const port = /^\d+$/.test(rawPort) ? Number(rawPort) : Number.NaN
   return Number.isInteger(port) && port > 0 && port <= 65535
     ? isKernelEndpointReachable(`ws://127.0.0.1:${port}/kernel`) : false
 }
 // MP-07 / MP-08 / MP-11: resolve the marked CLI release before choosing Setup defaults.
 async function setupCommand(profile: RelayCloudProfile): Promise<{ executable: string; args: string[] }> {
+  let apiUrl: string
+  try {
+    const parsed = new URL(profile?.apiUrl ?? "")
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("unsupported protocol")
+    }
+    apiUrl = profile.apiUrl
+  } catch {
+    throw new Error("Chariox Setup requires a valid http(s) Cloud API URL")
+  }
+  const userId = typeof profile?.userId === "string" ? profile.userId.trim() : ""
+  if (!userId || userId.startsWith("-")) {
+    throw new Error("Chariox Setup requires a valid user ID")
+  }
   const invoking = await realpath(process.execPath), home = homedir()
   const installs = join(home, ".local/share/chariox/machines")
   const path = relative(installs, invoking).split("/")
@@ -36,24 +51,60 @@ async function setupCommand(profile: RelayCloudProfile): Promise<{ executable: s
   if (!/^[a-z][a-z0-9-]{0,47}$/.test(installId)) throw new Error("Invoking CLI has an invalid Chariox install ID")
   const root = join(installs, installId), markerPath = join(root, "install.json")
   let selection: { installId: string; port: number } | undefined
-  const metadata = await lstat(markerPath).catch(error => {
-    if (error.code === "ENOENT" && !marked) return null
-    throw new Error("Invoking Chariox install marker is missing")
-  })
-  if (metadata) {
-    if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.uid !== process.getuid?.() || (metadata.mode & 0o022) || metadata.size > 65536) throw new Error("Chariox install marker must be a bounded user-owned regular file")
-    const marker = JSON.parse(await readFile(markerPath, "utf8"))
-    const service = process.platform === "darwin" ? `com.chariox.kernel.${installId}.plist` : `chariox-machine-${installId}.service`
-    if (marker.format !== "chariox.machine-install.v1" || marker.installId !== installId || marker.service !== service || !Number.isInteger(marker.port) || marker.port < 1024 || marker.port > 65534 || [43117, 43118, 43119, 43120].includes(marker.port) || !/^sha256:[a-f0-9]{64}$/.test(marker.releaseDigest ?? "")) throw new Error("Chariox install marker has an invalid identity or port")
-    selection = { installId, port: marker.port }
+  let markerHandle
+  try {
+    markerHandle = await open(markerPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === "ENOENT" && !marked) markerHandle = null
+    else if (code === "ELOOP") throw new Error("Chariox install marker must be a bounded user-owned regular file")
+    else throw new Error("Invoking Chariox install marker is missing")
+  }
+  if (markerHandle) {
+    try {
+      const metadata = await markerHandle.stat()
+      if (!metadata.isFile() || metadata.uid !== process.getuid?.() || (metadata.mode & 0o022) || metadata.size > 65536) {
+        throw new Error("Chariox install marker must be a bounded user-owned regular file")
+      }
+      const raw = await markerHandle.readFile("utf8")
+      if (Buffer.byteLength(raw, "utf8") > 65536) {
+        throw new Error("Chariox install marker must be a bounded user-owned regular file")
+      }
+      let parsed: unknown
+      try { parsed = JSON.parse(raw) } catch { throw new Error("Chariox install marker has an invalid identity or port") }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Chariox install marker has an invalid identity or port")
+      }
+      const marker = parsed as { format?: unknown; installId?: unknown; service?: unknown; port?: unknown; releaseDigest?: unknown }
+      const service = process.platform === "darwin" ? `com.chariox.kernel.${installId}.plist` : `chariox-machine-${installId}.service`
+      if (
+        marker.format !== "chariox.machine-install.v1"
+        || marker.installId !== installId
+        || marker.service !== service
+        || typeof marker.port !== "number"
+        || !Number.isInteger(marker.port)
+        || marker.port < 1024
+        || marker.port > 65534
+        || [43117, 43118, 43119, 43120].includes(marker.port)
+        || typeof marker.releaseDigest !== "string"
+        || !/^sha256:[a-f0-9]{64}$/.test(marker.releaseDigest)
+      ) throw new Error("Chariox install marker has an invalid identity or port")
+      selection = { installId, port: marker.port }
+    } finally {
+      await markerHandle.close()
+    }
   }
   const candidates = marked
     ? [join(root, "current/bin/chariox-setup")]
     : [join(dirname(invoking), "chariox-setup"), join(home, ".local/bin/chariox-setup")]
   for (const executable of candidates) {
-    try { await access(executable) } catch { continue }
+    try {
+      const details = await stat(executable)
+      if (!details.isFile()) continue
+      await access(executable, constants.X_OK)
+    } catch { continue }
     // Account/user/API are public binding inputs, never terminal session credentials.
-    const args = ["--api-url", profile.apiUrl, "--user-id", profile.userId]
+    const args = ["--api-url", apiUrl, "--user-id", userId]
     if (selection) args.push("--id", selection.installId, "--port", String(selection.port), "--repair")
     return { executable, args }
   }
@@ -70,10 +121,21 @@ export async function startLocalKernelSetup(profile: RelayCloudProfile, notice?:
   for (const key of Object.keys(env)) if (key.startsWith("CHARIOX_")) delete env[key]
   await new Promise<void>((resolve, reject) => {
     const child = spawn(executable, args, { env, stdio: notice ? ["ignore", "pipe", "pipe"] : "inherit" })
-    let total = 0, stderr = ""
+    let total = 0, stderr = "", settled = false, stopped = false
+    const finish = (err?: Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve()
+    }
     const stop = () => {
-      if (child.exitCode !== null || child.signalCode !== null) return
-      if (typeof child.pid !== "number" || !Number.isSafeInteger(child.pid) || child.pid <= 1) throw new Error("refusing unsafe Setup process signal")
+      if (stopped || child.exitCode !== null || child.signalCode !== null) return
+      stopped = true
+      if (typeof child.pid !== "number" || !Number.isSafeInteger(child.pid) || child.pid <= 1) {
+        finish(new Error("refusing unsafe Setup process signal"))
+        return
+      }
       child.kill("SIGKILL")
     }
     for (const output of [child.stdout, child.stderr]) {
@@ -84,11 +146,11 @@ export async function startLocalKernelSetup(profile: RelayCloudProfile, notice?:
       })
     }
     const timer = setTimeout(stop, 900_000)
-    child.once("error", () => { clearTimeout(timer); reject(new Error("Chariox Setup could not start")) })
+    child.once("error", () => { finish(new Error("Chariox Setup could not start")) })
     child.once("close", code => {
-      clearTimeout(timer)
       const detail = stderr.trim().split(/\r?\n/).at(-1)?.slice(0, 2048)
-      code === 0 ? resolve() : reject(new Error(detail ? `Chariox Setup failed: ${detail}` : "Chariox Setup failed; check the release, user service and machine approval"))
+      if (code === 0) finish()
+      else finish(new Error(detail ? `Chariox Setup failed: ${detail}` : "Chariox Setup failed; check the release, user service and machine approval"))
     })
   })
 }

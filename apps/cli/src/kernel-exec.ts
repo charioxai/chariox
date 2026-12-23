@@ -7,8 +7,9 @@ import type { SendRequest } from "./kernel-files.js"
 
 export const MAX_INLINE_STDIN_BYTES = 64 * 1024
 export const EXEC_REQUEST_MARGIN_SECONDS = 30
+export type KernelExecInput = ProgramInput | { kind: "stream"; stream: Readable }
 export type KernelExecOptions = {
-  command: readonly string[]; directory?: string | undefined; timeoutSeconds: number; stdin?: ProgramInput | undefined; signals?: NodeJS.Process
+  command: readonly string[]; directory?: string | undefined; timeoutSeconds: number; stdin?: KernelExecInput | undefined; signals?: NodeJS.Process
 }
 
 const STDIN_PROBE_MS = 250
@@ -40,9 +41,16 @@ export const LATE_STDIN_NOTICE = "stdin data arrived after the command started a
  * stdin stays open (an agent's tool shell, cron) runs the command at once. A terminal is not read.
  */
 export async function readExecInput(input: Readable & { isTTY?: boolean }, options: ExecInputOptions): Promise<ProgramInput | undefined> {
-  if (options.file !== undefined) return { kind: "file", path: options.file }
+  if (options.file !== undefined) {
+    if (!options.file.trim()) throw new CommandFailure("usage", "--stdin-file must not be empty")
+    return { kind: "file", path: options.file }
+  }
+  if (!Number.isFinite(options.timeoutSeconds) || options.timeoutSeconds <= 0) {
+    throw new CommandFailure("usage", "--timeout needs a positive number of seconds")
+  }
   if (input.isTTY && !options.wait) return undefined
-  if (!options.wait && !options.regularFile && !(await showsDataOrEnd(input, options.probeMs ?? STDIN_PROBE_MS))) {
+  const probeMs = options.probeMs !== undefined && Number.isFinite(options.probeMs) && options.probeMs >= 0 ? options.probeMs : STDIN_PROBE_MS
+  if (!options.wait && !options.regularFile && !(await showsDataOrEnd(input, probeMs))) {
     // An idle stdin is not waited on, but it is watched without keeping this process alive: a producer that
     // writes while the command runs is told it was not heard.
     if (options.late) watchLate(input, options.late)
@@ -54,8 +62,9 @@ export async function readExecInput(input: Readable & { isTTY?: boolean }, optio
   const timer = setTimeout(() => input.destroy(new CommandFailure("exec_stdin_not_ended", `stdin did not end within ${options.timeoutSeconds} s; end it (for example </dev/null) or pipe the input in`)), options.timeoutSeconds * 1000)
   try {
     for await (const chunk of input) {
-      chunks.push(chunk as Buffer)
-      size += (chunk as Buffer).length
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string | Uint8Array)
+      chunks.push(bytes)
+      size += bytes.length
       if (size > MAX_INLINE_STDIN_BYTES) throw new CommandFailure("exec_stdin_too_large", `stdin is larger than ${MAX_INLINE_STDIN_BYTES} bytes (64 KiB), the most one exec carries; upload the file with chariox files put --kernel NAME and run it with --stdin-file KERNEL_PATH`)
     }
   } catch (error) {
@@ -125,7 +134,9 @@ function showsDataOrEnd(input: Readable, ms: number): Promise<boolean> {
 export function runKernelExec(options: KernelExecOptions, send: SendRequest, stdout: Writable): Promise<number> {
   const stdin = options.stdin?.kind === "inline"
     ? Readable.from([Buffer.from(options.stdin.data_base64, "base64")])
-    : undefined
+    : options.stdin?.kind === "stream"
+      ? options.stdin.stream
+      : undefined
   return runExec({
     command: options.command, directory: options.directory, timeoutSeconds: options.timeoutSeconds,
     stdinFile: options.stdin?.kind === "file" ? options.stdin.path : undefined,

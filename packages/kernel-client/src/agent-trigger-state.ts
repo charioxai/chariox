@@ -34,7 +34,13 @@ function agentTriggerStripItem(trigger: AgentTrigger): AgentTriggerStripItem {
     label: agentTriggerSourceLabel(trigger),
     busyPolicy: trigger.busy_policy,
     enabled: trigger.enabled,
-    nextRunAtMs: trigger.enabled && trigger.source.kind === "schedule" && !agentTriggerDone(trigger) ? trigger.source.next_run_at_ms : null,
+    nextRunAtMs: trigger.enabled
+      && trigger.source.kind === "schedule"
+      && !agentTriggerDone(trigger)
+      && typeof trigger.source.next_run_at_ms === "number"
+      && Number.isFinite(trigger.source.next_run_at_ms)
+      ? trigger.source.next_run_at_ms
+      : null,
     done: agentTriggerDone(trigger),
     ...(localUrl ? { localUrl } : {}),
     fired: trigger.fired,
@@ -53,17 +59,25 @@ export function agentTriggerSourceLabel(trigger: Pick<AgentTrigger, "source">): 
 
 /** A repeating schedule that fired its max runs: it stays listed, and never fires again. */
 export function agentTriggerDone(trigger: Pick<AgentTrigger, "source" | "fired">): boolean {
-  return trigger.source.kind === "schedule" && typeof trigger.source.max_runs === "number" && trigger.fired >= trigger.source.max_runs
+  return trigger.source.kind === "schedule"
+    && typeof trigger.source.max_runs === "number"
+    && Number.isFinite(trigger.source.max_runs)
+    && Number.isFinite(trigger.fired)
+    && trigger.fired >= trigger.source.max_runs
 }
 
 function formatInterval(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0s"
   if (seconds % 3600 === 0) return `${seconds / 3600}h`
   if (seconds % 60 === 0) return `${seconds / 60}m`
   return `${seconds}s`
 }
 
 export function agentTriggerLocalUrl(trigger: Pick<AgentTrigger, "source">): string | null {
-  return trigger.source.kind === "http" ? `http://127.0.0.1:${trigger.source.port}/${encodeURIComponent(trigger.source.ingress_id)}/` : null
+  if (trigger.source.kind !== "http") return null
+  if (!Number.isInteger(trigger.source.port) || trigger.source.port < 1 || trigger.source.port > 65535) return null
+  if (typeof trigger.source.ingress_id !== "string" || !trigger.source.ingress_id.trim()) return null
+  return `http://127.0.0.1:${trigger.source.port}/${encodeURIComponent(trigger.source.ingress_id)}/`
 }
 
 /** Unconfirmed firings outlive their one-shot trigger and remain actionable. */

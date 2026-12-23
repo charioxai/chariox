@@ -93,7 +93,11 @@ impl KernelRuntimeState {
     #[cfg(test)]
     pub(crate) fn install_kernel_browser_fixture(&self, user: &str, root: &std::path::Path) {
         self.install_unstarted_kernel_browser_fixture(user, root);
-        // MP-11: fixture setup explicitly starts.
+        self.start_kernel_browser_fixture(user);
+    }
+    // MP-11: fixture setup explicitly starts.
+    #[cfg(test)]
+    fn start_kernel_browser_fixture(&self, user: &str) {
         self.owned
             .kernel_browser_host
             .protected_request(
@@ -120,6 +124,7 @@ while IFS= read -r request; do
  case "$request" in
   *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
   *'"method":"host.revoke_subscriptions"'*) printf 'revoked\n' > "$1/subscriptions-revoked"; printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+  *'"method":"host.end_waits"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
   *'"method":"host.downloads.cleanup"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
   *'"method":"host.protect"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
   *'"method":"host.computer.retire"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
@@ -147,6 +152,24 @@ done
         self.owned
             .kernel_browser_host
             .install_fixture_backend(user, &script, root);
+    }
+    /// A controller whose requests may take longer than the usual fixture allows.
+    #[cfg(test)]
+    pub(crate) fn install_quiet_browser_fixture(
+        &self,
+        user: &str,
+        script: &std::path::Path,
+        root: &std::path::Path,
+    ) {
+        self.owned
+            .kernel_browser_host
+            .install_fixture_backend_with_timeout(
+                user,
+                script,
+                root,
+                std::time::Duration::from_secs(30),
+            );
+        self.start_kernel_browser_fixture(user);
     }
     #[cfg(test)]
     pub(crate) fn kernel_browser_fixture_actors(&self, user: &str) -> serde_json::Value {

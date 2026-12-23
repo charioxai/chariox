@@ -311,3 +311,106 @@ class FakeFileSystem {
     return { bavail: this.availableBytes ?? 1024 * 1024 * 1024, bsize: 1 };
   }
 }
+
+test("Row 1449: uploadBrowserFiles aborts immediately during chooser wait even when abort fires before chooserWait is assigned", async () => {
+  const controller = new AbortController();
+  let chooserCancelled = 0;
+  let rejectChooser;
+  const connection = {
+    async send(method) {
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "frame-1", loaderId: "loader-a" } } };
+      if (method === "DOM.resolveNode") return { object: { objectId: "btn-obj" } };
+      if (method === "Runtime.callFunctionOn") {
+        // First call inspects file input (returns "invalid" -> chooser button path); second call gets owningDocument.
+        if (!this._inspected) { this._inspected = true; return { result: { value: "invalid" } }; }
+        return { result: { objectId: "doc-obj" } };
+      }
+      if (method === "DOM.describeNode") return { node: { backendNodeId: 77 } };
+      if (method === "DOMSnapshot.captureSnapshot") {
+        return { strings: ["frame-1"], documents: [{ frameId: 0, nodes: { backendNodeId: [77] } }] };
+      }
+      if (method === "Runtime.releaseObject" || method === "Page.setInterceptFileChooserDialog") return {};
+      throw new Error(`unexpected ${method}`);
+    },
+    waitForEvent() {
+      const promise = new Promise((_resolve, reject) => { rejectChooser = reject; });
+      return {
+        promise,
+        cancel() {
+          chooserCancelled += 1;
+          rejectChooser(Object.assign(new Error("cancelled"), { code: "browser_cdp_event_cancelled" }));
+        },
+      };
+    },
+  };
+  const fileSystem = new FakeFileSystem({
+    "/safe": { realpath: "/safe", type: "directory" },
+    "/safe/a.txt": { realpath: "/safe/a.txt", type: "file", size: 4 },
+  });
+
+  // Case 1: abort fires inside clickChooser BEFORE withInput creates chooserWait -> must not hang 5 s waiting on chooserWait.
+  let unhandled = null;
+  const onUnhandled = err => { unhandled = err; };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const started = performance.now();
+    await assert.rejects(
+      uploadBrowserFiles({
+        connection,
+        sessionId: "s1",
+        targetId: "t1",
+        documentId: "loader-a",
+        nodeRef: "backend:10",
+        filePaths: ["/safe/a.txt"],
+        uploadRoots: ["/safe"],
+        fileSystem,
+        signal: controller.signal,
+        clickChooser: async ({ withInput }) => {
+          // Abort fires BEFORE withInput registers chooserWait, then clickChooser finishes normally.
+          controller.abort();
+          await withInput(async () => {});
+        },
+      }),
+      { code: "browser_action_cancelled" },
+    );
+    const elapsed = performance.now() - started;
+    await new Promise(r => setImmediate(r));
+    assert.equal(unhandled, null, "no unhandled rejection from cancelled chooserWait");
+    assert.ok(chooserCancelled >= 1, "chooserWait was cancelled");
+    assert.ok(elapsed < 500, `aborted chooser upload exited immediately (${elapsed.toFixed(1)} ms)`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("Row 1449: uploadBrowserFiles checks AbortSignal between file stat calls", async () => {
+  const controller = new AbortController();
+  const connection = new FakeFileConnection();
+  let realpathCalls = 0;
+  const fileSystem = {
+    async realpath(p) {
+      realpathCalls += 1;
+      if (p === "/safe/a.txt") controller.abort();
+      return p;
+    },
+    async stat(p) {
+      return { size: 4, isFile: () => p !== "/safe", isDirectory: () => p === "/safe" };
+    },
+  };
+  await assert.rejects(
+    uploadBrowserFiles({
+      connection,
+      sessionId: "s1",
+      targetId: "t1",
+      documentId: "loader-a",
+      nodeRef: "backend:10",
+      filePaths: ["/safe/a.txt", "/safe/b.txt", "/safe/c.txt"],
+      uploadRoots: ["/safe"],
+      fileSystem,
+      signal: controller.signal,
+    }),
+    { code: "browser_action_cancelled" },
+  );
+  // 1 root + 1 first file = 2; must stop before stat'ing b.txt and c.txt.
+  assert.equal(realpathCalls, 2, "stops resolving remaining upload paths after abort");
+});

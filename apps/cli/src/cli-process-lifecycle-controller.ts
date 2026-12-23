@@ -17,18 +17,29 @@ export function createCliProcessLifecycleController(
       if (started) {
         return
       }
-      started = true
       deps.startAutomationServer()
-      deps.onSigint(deps.handleSigint)
+      try {
+        deps.onSigint(deps.handleSigint)
+      } catch (error) {
+        deps.stopAutomationServer()
+        throw error
+      }
+      started = true
     },
     stop() {
       if (!started) {
         return
       }
       started = false
-      deps.offSigint(deps.handleSigint)
-      deps.stopAutomationServer()
-      deps.clearTerminalOutputRecordTimer()
+      try {
+        deps.offSigint(deps.handleSigint)
+      } finally {
+        try {
+          deps.stopAutomationServer()
+        } finally {
+          deps.clearTerminalOutputRecordTimer()
+        }
+      }
     },
   }
 }

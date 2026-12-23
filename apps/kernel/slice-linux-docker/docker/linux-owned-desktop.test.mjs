@@ -51,6 +51,21 @@ test('MP-08/MP-10/MP-11 encoder settings cross the owned desktop environment bou
   assert.equal(env.XAUTHORITY, '/owned/runtime/Xauthority');
 });
 
+test('Row 912: owned desktop environment forwards LIBVA_DRIVERS_PATH for bundled libva driver discovery', () => {
+  const env = desktopEnvironment(
+    {
+      LIBVA_DRIVER_NAME: 'iHD',
+      LIBVA_DRIVERS_PATH: '/custom/dri:/usr/lib/x86_64-linux-gnu/dri',
+      CHARIOX_TEST_CONTROL_SECRET: 'synthetic',
+    },
+    '/owned/runtime',
+    1000,
+  );
+  assert.equal(env.LIBVA_DRIVER_NAME, 'iHD');
+  assert.equal(env.LIBVA_DRIVERS_PATH, '/custom/dri:/usr/lib/x86_64-linux-gnu/dri');
+  assert.equal(env.CHARIOX_TEST_CONTROL_SECRET, undefined);
+});
+
 test('MP-11 root helpers never execute Python startup code from the browser home', {skip:process.platform!=='linux'||process.geteuid?.()!==0}, async () => {
   const root=await mkdtemp(path.join(os.tmpdir(),'culinux-python-home-'));
   try {

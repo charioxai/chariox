@@ -104,3 +104,26 @@ test("removePendingPromptAttachmentToken still clears pending state when token i
     tokenFound: false,
   })
 })
+
+test("prompt attachment tokens avoid collisions after deleting earlier items, dedupe intra-batch URLs, and ignore empty tokens", () => {
+  const remaining = [pending({ id: "img-2", url: "file:///img2", kind: "image", token: "[image 2]" })]
+  assert.equal(nextPromptAttachmentToken(remaining, "image"), "[image 3]")
+
+  const added = addPendingPromptAttachments(remaining, [
+    stored({ id: "img-3a", url: "file:///img3", kind: "image", mime: "image/png", filename: "3.png" }),
+    stored({ id: "img-3b", url: "file:///img3", kind: "image", mime: "image/png", filename: "3.png" }),
+  ])
+  assert.deepEqual(added.addedAttachments.map((file) => file.token), ["[image 3]"])
+  assert.deepEqual(added.nextAttachments.map((file) => file.token), ["[image 2]", "[image 3]"])
+
+  assert.deepEqual(removePendingPromptAttachmentToken({
+    attachments: remaining,
+    text: " hello",
+    token: "",
+  }), {
+    nextAttachments: remaining,
+    nextText: " hello",
+    cursorOffset: null,
+    tokenFound: false,
+  })
+})

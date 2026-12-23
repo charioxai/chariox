@@ -154,11 +154,19 @@ async fn generic_secret_placeholder_substitution_and_read_scrubbing() {
         format!("AUTH XOAUTH2 {expected_oauth}\r\n")
     );
 
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{placeholder}"));
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{secret}"));
+    assert_eq!(
+        stream.substitute_outbound(basic.as_bytes()).as_slice(),
+        encoded.as_bytes()
+    );
+
     // 4. Inbound read scrubbing removes echoed secret and encoded SASL payloads.
-    let echoed = format!("* BAD echoed {secret} and {expected_plain}\r\n");
+    let echoed = format!("* BAD echoed {secret} and {expected_plain} and {encoded}\r\n");
     let scrubbed = String::from_utf8(stream.scrub_inbound(echoed.into_bytes())).unwrap();
     assert!(!scrubbed.contains(secret));
     assert!(!scrubbed.contains(&expected_plain));
+    assert!(!scrubbed.contains(&encoded));
     assert!(scrubbed.contains("[redacted]"));
 }
 

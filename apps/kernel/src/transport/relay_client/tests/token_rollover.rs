@@ -70,7 +70,6 @@ fn token_rollover_preserves_room_list_during_large_peer_request() {
                     ),
                     ("client".into(), client_claim),
                 ]),
-                BTreeMap::new(),
                 None,
             )),
         );

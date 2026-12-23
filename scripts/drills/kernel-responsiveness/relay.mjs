@@ -1,17 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../lib/relay-test-issuer.mjs"
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { createHmac, createHash, randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, openSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { LocalIpcClient } from '../../../packages/kernel-client/dist/ipc.js'
 
 export async function disconnectPeer({ binary, relayBinary, env, root, evidence, freePort, rpc, measure }) {
-  const children = [], issuer = `responsiveness-${randomUUID()}`, secret = randomBytes(32).toString('base64url')
+  const children = [], issuer = `responsiveness-${randomUUID()}`, testIssuer = relayTestIssuer()
   const token = (subject, kind, actions) => {
-    const head = Buffer.from(JSON.stringify({alg:'HS256',typ:'JWT'})).toString('base64url')
-    const body = Buffer.from(JSON.stringify({iss:issuer,sub:subject,subject_kind:kind,realm_id:issuer,allowed_actions:actions,allowed_targets:null,iat:Math.floor(Date.now()/1000)-1,exp:Math.floor(Date.now()/1000)+600,jti:randomUUID(),user_id:'local'})).toString('base64url')
-    return `${head}.${body}.${createHmac('sha256',secret).update(`${head}.${body}`).digest('base64url')}`
+    return testIssuer.sign({iss:issuer,sub:subject,subject_kind:kind,realm_id:issuer,allowed_actions:actions,allowed_targets:null,iat:Math.floor(Date.now()/1000)-1,exp:Math.floor(Date.now()/1000)+600,jti:randomUUID(),user_id:'local'})
   }
   const start = (program, extra, name) => {
     const log = openSync(join(evidence,`${name}.log`),'a',0o600)
@@ -26,7 +26,7 @@ export async function disconnectPeer({ binary, relayBinary, env, root, evidence,
     for(const sub of ['chariox','home','config','cache','state','tmp','history','work','logs']) mkdirSync(join(peerRoot,sub))
     writeFileSync(join(peerRoot,'chariox/config.toml'),`[credential_vault]\nbackend = "chariox_encrypted"\npath = "${peerRoot}/chariox/vault.json"\nunlock_policy = "kernel_init"\n[state]\npath = "${peerRoot}/chariox/state.db"\n`,{mode:0o600})
     const relayPort = await freePort(), ports = await Promise.all(Array.from({length:4},freePort)), url = `ws://127.0.0.1:${relayPort}`
-    start(relayBinary,{HOME:relayRoot,CHARIOX_HOME:relayRoot,CHARIOX_RELAY_HOST:'127.0.0.1',CHARIOX_RELAY_PORT:String(relayPort),CHARIOX_RELAY_SCOPED_ISSUER:issuer,CHARIOX_RELAY_SCOPED_HMAC_SECRET:secret},'relay')
+    start(relayBinary,{HOME:relayRoot,CHARIOX_HOME:relayRoot,CHARIOX_RELAY_HOST:'127.0.0.1',CHARIOX_RELAY_PORT:String(relayPort),CHARIOX_RELAY_SCOPED_ISSUER:issuer,...testIssuer.env},'relay')
     const peerEnv = {...env,HOME:join(peerRoot,'home'),CHARIOX_HOME:join(peerRoot,'chariox'),TMPDIR:join(peerRoot,'tmp'),XDG_CONFIG_HOME:join(peerRoot,'config'),XDG_CACHE_HOME:join(peerRoot,'cache'),XDG_STATE_HOME:join(peerRoot,'state'),CHARIOX_SESSION_HISTORY_DIR:join(peerRoot,'history'),CHARIOX_LOG_DIR:join(peerRoot,'logs'),CHARIOX_DAEMON_SOCKET:join(peerRoot,'daemon.sock'),CHARIOX_DAEMON_ALIAS:'responsiveness-peer',CHARIOX_MACHINE_ALIAS:'responsiveness-peer',CHARIOX_KERNEL_PORT:String(ports[0]),CHARIOX_MCP_PORT:String(ports[1]),CHARIOX_OPENCODE_PORT:String(ports[2]),CHARIOX_CODEX_PORT:String(ports[3]),CHARIOX_SYNC_STALL_ROOT:peerRoot}
     const peer = start(binary,peerEnv,'relay-peer')
     client = new LocalIpcClient(`ws://127.0.0.1:${ports[0]}/kernel`,{localAuthEnvironment:peerEnv,controlRequestRetryDeadlineMs:1000})

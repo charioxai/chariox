@@ -46,15 +46,18 @@ export async function executeDeploymentSetupCommand(
 ): Promise<DeploymentSetupCommandOutput> {
   const action = argv[0] ?? "list"
   if (action === "list" || action === "ls") {
+    if (argv.length > 1) throw new Error(deploymentSetupUsage)
     const result = await listDeploymentSetups(profile)
+    const setups = Array.isArray(result.setups) ? result.setups : []
     return {
-      notice: result.setups.length > 0
-        ? result.setups.map(formatDeploymentSetupListItem).join("\n")
+      notice: setups.length > 0
+        ? setups.map(formatDeploymentSetupListItem).join("\n")
         : "No deployment setups.",
-      footer: `${result.setups.length} deployment setup${result.setups.length === 1 ? "" : "s"}`,
+      footer: `${setups.length} deployment setup${setups.length === 1 ? "" : "s"}`,
     }
   }
   if (action === "show" || action === "get") {
+    if (argv.length > 2) throw new Error(deploymentSetupUsage)
     const setupId = requiredArg(argv[1])
     const result = await getDeploymentSetup(profile, setupId)
     return { notice: formatDeploymentSetup(result.setup), footer: setupFooter(result.setup) }

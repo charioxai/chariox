@@ -179,7 +179,7 @@ async fn session_lookup_snapshots_project_runtime_view_from_owned_state() {
     );
 
     let resolved = runtime
-        .resolve_session_snapshot(crate::local::ResolveSessionRequest {
+        .resolve_session_for_read(crate::local::ResolveSessionRequest {
             session_ref: "lookup-projection".to_string(),
             workspace_id: Some(worktree.path().display().to_string()),
         })

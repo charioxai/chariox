@@ -4,6 +4,8 @@ use super::request_errors::map_relay_error;
 #[cfg(test)]
 mod app_tests;
 #[cfg(test)]
+pub(crate) use app_tests::forwarded_answer;
+#[cfg(test)]
 mod call_tests;
 #[cfg(test)]
 mod collaborator_gate_tests;
@@ -1037,8 +1039,8 @@ fn parse_relay_client_request(bytes: &[u8]) -> Result<ParsedRelayClientMessage, 
 fn has_request_field(bytes: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Probe {
-        #[allow(dead_code)]
-        request: serde::de::IgnoredAny,
+        #[serde(rename = "request")]
+        _request: serde::de::IgnoredAny,
     }
     serde_json::from_slice::<Probe>(bytes).is_ok()
 }
@@ -1236,6 +1238,8 @@ async fn dispatch_on_behalf_of(
                     Ok(response) => RelayDispatchOutcome::Response(serde_json::to_value(response).expect("typed exec response serializes")),
                     Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
                 }
+            } else if !from_the_person && crate::runtime::state::is_sms_send(&request) {
+                approved_agent_text_outcome(router, &command, request).await
             } else {
                 dispatch_relay_client_request(
                     router,
@@ -1281,6 +1285,30 @@ async fn dispatch_on_behalf_of(
         Settled::Unavailable(reason) => {
             RelayDispatchOutcome::RelayError(relay_error("ledger_unavailable", &reason, true))
         }
+    }
+}
+
+/// A text an agent on another kernel sends under the person's approval there (row 1336):
+/// recorded as the agent's, with no Send card.
+async fn approved_agent_text_outcome(
+    router: &CommandRouter,
+    command: &KernelCommand,
+    request: LocalDaemonRequest,
+) -> RelayDispatchOutcome {
+    let LocalDaemonRequest::Messages(request) = request else {
+        unreachable!("the caller matched a Messages send");
+    };
+    let owner = crate::runtime::command::command_caller_user_id(command);
+    match router
+        .runtime_state()
+        .messages_for_approved_agent(&owner, request.command)
+        .await
+    {
+        Ok(result) => RelayDispatchOutcome::Response(
+            serde_json::to_value(LocalDaemonResponse::Messages { result })
+                .expect("typed Messages response serializes"),
+        ),
+        Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
     }
 }
 

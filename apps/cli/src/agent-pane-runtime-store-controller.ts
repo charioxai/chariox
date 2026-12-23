@@ -23,8 +23,12 @@ export function createAgentPaneRuntimeStoreController<
     registerScrollbox: (agentId: string, scrollbox: TScrollbox) => {
       scrollboxes.set(agentId, scrollbox)
     },
-    getCurrentAuxiliaryAgentId: (auxiliaryIndex: number) => currentAuxiliaryAgentIds[auxiliaryIndex] ?? null,
+    getCurrentAuxiliaryAgentId: (auxiliaryIndex: number) => {
+      if (!Number.isSafeInteger(auxiliaryIndex) || auxiliaryIndex < 0) return null
+      return currentAuxiliaryAgentIds[auxiliaryIndex] ?? null
+    },
     setCurrentAuxiliaryAgentId: (auxiliaryIndex: number, agentId: string | null) => {
+      if (!Number.isSafeInteger(auxiliaryIndex) || auxiliaryIndex < 0) return
       currentAuxiliaryAgentIds[auxiliaryIndex] = agentId
     },
     clearCurrentAuxiliaryAgentIds: () => {

@@ -348,11 +348,13 @@ impl CommandRouter {
         if let Some(response) = self.dispatch_kernel_access(&command, &request)? {
             return Ok(response);
         }
-        crate::runtime::cloud_relay_authorization::authorize_kernel_cloud_request(
-            &self.config_projection.snapshot(),
-            &command,
-            &request,
-        )?;
+        if !self.admits_local_page_sign_in(&command, &request)? {
+            crate::runtime::cloud_relay_authorization::authorize_kernel_cloud_request(
+                &self.config_projection.snapshot(),
+                &command,
+                &request,
+            )?;
+        }
         self.audit_access_terminal_attempt(&command, &request)?;
         if let LocalDaemonRequest::RespondToInteraction(answer) = &request {
             if answer.session_id == crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE {
@@ -496,11 +498,16 @@ impl CommandRouter {
         }
         if let LocalDaemonRequest::SubmitPrompt(prompt) = &request {
             if prompt.prompt.trim() == "/goal" || prompt.prompt.trim_start().starts_with("/goal ") {
-                if command.caller.connection_class
-                    != Some(crate::local::KernelConnectionClass::Terminal)
-                {
+                if !matches!(
+                    command.caller.connection_class,
+                    Some(
+                        crate::local::KernelConnectionClass::Terminal
+                            | crate::local::KernelConnectionClass::ExternalAgent
+                            | crate::local::KernelConnectionClass::KernelAgent
+                    )
+                ) {
                     return Err(crate::runtime::kernel_access::error(
-                        "only the room owner terminal can start or control a goal",
+                        "only the room owner terminal or an owner-authorized agent can start or control a goal",
                     ));
                 }
                 if let Some(response) = Box::pin(self.runtime_state.control_goal_prompt(

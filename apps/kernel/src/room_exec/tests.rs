@@ -980,7 +980,7 @@ async fn an_offloaded_job_whose_run_cannot_be_read_past_its_wait_keeps_its_leade
     let go = directory.path().join("go");
     let service = RoomExecService::default();
     let id = service
-        .open_job_as(
+        .open_enveloped_job_as(
             "room",
             crate::session::DEFAULT_LOCAL_USER_ID,
             directory.path(),
@@ -988,6 +988,7 @@ async fn an_offloaded_job_whose_run_cannot_be_read_past_its_wait_keeps_its_leade
             &crate::local::JobNeeds::default(),
             None,
             Some("agent".into()),
+            None,
             None,
         )
         .unwrap();
@@ -1281,8 +1282,11 @@ async fn a_closed_exec_leaves_no_detached_job_running() {
     let id = open(
         &service,
         &format!(
-            "nohup {} </dev/null >/dev/null 2>&1 &",
+            // The command ends only once the job has detached itself: what is still in the
+            // command's own group at its end is ended with it.
+            "nohup {} </dev/null >/dev/null 2>&1 & while [ ! -s '{}' ]; do sleep 0.05; done",
             crate::test_support::detached_job(&format!("'{}'", pid_file.display()), 8897),
+            pid_file.display(),
         ),
     );
     let (_, _, outcome) = collect(&service, &id).await;

@@ -89,3 +89,72 @@ test('MP-08/MP-10 the bounded record cap reports the refused download and remove
   begin('latest-overflow');await downloads.settle();
   assert.equal(downloads.state().length,201);assert.equal(downloads.state().at(-1).download_id,'latest-overflow');
 }));
+
+test('Row 1449: cleanupSession removes files and records even when cancelDownload fails or completion races', () => using(async ({downloads,begin,progress}) => {
+  // Completed download + in-progress download in room-a.
+  begin('done-one');
+  await writeFile(path.join(downloads.spool, 'done-one'), 'saved-bytes');
+  progress('done-one', 'completed', 11);
+  await downloads.settle();
+  const savedPath = downloads.state()[0].path;
+  assert.ok(savedPath);
+
+  begin('active-one');
+  await writeFile(path.join(downloads.spool, 'active-one'), 'race-bytes');
+  await writeFile(path.join(downloads.spool, 'active-one.crdownload'), 'partial');
+
+  let completedNotifications = 0;
+  downloads.completed = () => { completedNotifications += 1; };
+
+  // Simulate Browser.cancelDownload failing while a completed event races in for active-one.
+  const origSend = downloads.connection.send;
+  downloads.connection.send = async (method, params) => {
+    if (method === 'Browser.cancelDownload') {
+      progress('active-one', 'completed', 10);
+      throw new Error('Download already finished or CDP disconnected');
+    }
+    return origSend(method, params);
+  };
+
+  await downloads.cleanupSession('room-a');
+  await assert.rejects(access(savedPath), 'completed file must be deleted even when cancelDownload rejects');
+  await assert.rejects(access(path.join(downloads.spool, 'active-one.crdownload')), 'partial spool file must be removed');
+  assert.deepEqual(downloads.completedFor('room-a'), []);
+  assert.equal(downloads.state().length, 0, 'all records for ended session must be purged');
+  assert.equal(completedNotifications, 1, 'racing completion must not fire an extra completed() for the ended session');
+}));
+
+test('Row 1449: cleanupSession tolerates concurrent close() and restart clears prior listener and stale state', async () => {
+  const handlersA = new Set();
+  const handlersB = new Set();
+  const ownerRoot = randomUUID();
+  const downloads = new HostDownloads({ ownerRoot, notify: () => {} });
+  const connA = { subscribe: f => { handlersA.add(f); return () => handlersA.delete(f); }, send: async () => {} };
+  const connB = { subscribe: f => { handlersB.add(f); return () => handlersB.delete(f); }, send: async () => {} };
+  const browser = { targetsByFrame: new Map([['fa', 'ta']]), targetsByDownload: new Map() };
+
+  await downloads.start(connA, browser);
+  downloads.bind({ tab_id: 'a', target_id: 'ta' }, 'room-a');
+  for (const h of handlersA) h({ method: 'Browser.downloadWillBegin', params: { guid: 'old-dl', frameId: 'fa', suggestedFilename: 'a.txt' } });
+  assert.equal(downloads.state().length, 1);
+
+  // Restart on a new connection without prior close() must detach connA and clear stale records.
+  await downloads.start(connB, browser);
+  assert.equal(handlersA.size, 0, 'restart must detach previous CDP subscription');
+  assert.equal(handlersB.size, 1);
+  assert.deepEqual(downloads.state(), [], 'restart must clear stale download records from previous browser');
+
+  // Concurrent close() while cleanupSession awaits cancelDownload must not throw TypeError on null root.
+  downloads.bind({ tab_id: 'a', target_id: 'ta' }, 'room-a');
+  for (const h of handlersB) h({ method: 'Browser.downloadWillBegin', params: { guid: 'race-dl', frameId: 'fa', suggestedFilename: 'b.txt' } });
+  let releaseCancel;
+  connB.send = async method => {
+    if (method === 'Browser.cancelDownload') await new Promise(r => { releaseCancel = r; });
+  };
+  const cleanupPromise = downloads.cleanupSession('room-a');
+  await Promise.resolve();
+  const closePromise = downloads.close();
+  releaseCancel();
+  await Promise.all([cleanupPromise, closePromise]);
+  assert.equal(handlersB.size, 0);
+});

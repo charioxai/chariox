@@ -1303,3 +1303,71 @@ async fn exhausted_inline_steer_retries_report_in_flight_not_undelivered() {
     );
     assert!(f.child_is_running());
 }
+
+/// Row 1454: when an urgent steer arrives while the agent's earlier turn-start message is still
+/// `submitting` (e.g. Antigravity starting its ACP turn), delivery must hand off (`HandedOff`)
+/// and report `queued` (unconfirmed) rather than falsely reporting `undelivered` while the steer
+/// is about to be delivered into the same turn.
+#[tokio::test]
+async fn row_1454_urgent_steer_behind_submitting_start_reports_queued_not_undelivered() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let start = f.message("START-antigravity", true, true);
+    let prompt_id = start.transport_prompt_id(false);
+
+    // Simulate an active turn whose start event is still in `submitting` (structured provider
+    // startup in flight, before its acceptance receipt settles).
+    f.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Attempt {
+            room: f.room.clone(),
+            agent: f.child.clone(),
+            sequence: start.sequence,
+            prompt: prompt_id.clone(),
+            target: None,
+            run: Some("run-antigravity-r1454".into()),
+            now: crate::session::unix_epoch_ms(),
+            work: None,
+            through: start.sequence,
+        })
+        .expect("start event enters submitting");
+    assert_eq!(f.state_of(start.sequence), "submitting");
+    let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+    f.runtime
+        .owned
+        .prompt_state_owner
+        .activate_prompt(
+            &session,
+            crate::session::PromptQueueItem::new(
+                &prompt_id,
+                "att-r1454",
+                &f.child,
+                "START-antigravity",
+                crate::session::PromptStatus::Running,
+            ),
+        )
+        .expect("activate submitting prompt");
+
+    let steer = f.message("LILAC-antigravity-41", true, false);
+    assert_eq!(f.state_of(steer.sequence), "pending");
+
+    let outcome = f
+        .runtime
+        .deliver_agent_inbox_with_outcome(&f.room, &f.child)
+        .await
+        .expect("deliver_agent_inbox_with_outcome succeeds");
+    assert_eq!(
+        outcome,
+        super::agent_inbox_delivery::InboxDeliveryOutcome::HandedOff,
+        "urgent steer behind a submitting start must report HandedOff, not Settled"
+    );
+    let attempt = super::agent_queued_messages::UrgentDeliveryAttempt::from_inbox_outcome(outcome);
+    let receipt = f
+        .runtime
+        .urgent_agent_message_receipt(&steer, &attempt)
+        .expect("receipt builds");
+    assert_eq!(
+        receipt["status"], "queued",
+        "urgent steer behind a submitting start must report queued (unconfirmed), never undelivered: {receipt}"
+    );
+}

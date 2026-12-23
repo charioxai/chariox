@@ -215,6 +215,7 @@ impl MetaagentGuideContext {
         }
     }
 
+    #[cfg(test)]
     fn embedded_only() -> Self {
         Self {
             workspace: None,
@@ -255,11 +256,7 @@ struct MetaagentGuideFrontmatter {
     commands: Vec<String>,
 }
 
-#[allow(dead_code)] // Retain the existing guide-list entry point for catalog consumers.
-pub(crate) fn list_guides(args: MetaagentGuideSearchArgs) -> Vec<serde_json::Value> {
-    search_guides(args).into_iter().collect()
-}
-
+#[cfg(test)]
 pub(crate) fn search_guides(args: MetaagentGuideSearchArgs) -> Vec<serde_json::Value> {
     search_guides_with_context(args, &MetaagentGuideContext::embedded_only())
 }

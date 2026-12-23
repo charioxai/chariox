@@ -16,12 +16,27 @@ type ProjectMutationResult = {
   sessions: Array<{ id: string; alias?: string | null }>
 }
 
+function requireNonBlank(value: string, label: string): void {
+  if (!value.trim()) throw new Error(`${label} must not be empty`)
+}
+
+function ownObject(record: Record<string, unknown>, key: string, message: string): Record<string, unknown> {
+  if (!Object.hasOwn(record, key)) throw new Error(message)
+  const value = record[key]
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(message)
+  return value as Record<string, unknown>
+}
+
 export async function listProjects(
   client: LocalIpcClient,
   includeArchived = true,
 ): Promise<RuntimeProject[]> {
   const response = await client.send<Record<string, unknown>>(listProjectsRequest(includeArchived))
-  return expectVariant<{ projects: RuntimeProject[] }>(response, "ProjectsListed").projects
+  const envelope = expectVariant<Record<string, unknown>>(response, "ProjectsListed")
+  if (!Object.hasOwn(envelope, "projects") || !Array.isArray(envelope.projects)) {
+    throw new Error("The kernel returned an unexpected project list.")
+  }
+  return envelope.projects as RuntimeProject[]
 }
 
 export async function renameProject(
@@ -29,8 +44,11 @@ export async function renameProject(
   projectId: string,
   name: string,
 ): Promise<RuntimeProject> {
+  requireNonBlank(projectId, "project ID")
+  requireNonBlank(name, "project name")
   const response = await client.send<Record<string, unknown>>(renameProjectRequest(projectId, name))
-  return expectVariant<{ project: RuntimeProject }>(response, "ProjectRenamed").project
+  const envelope = expectVariant<Record<string, unknown>>(response, "ProjectRenamed")
+  return ownObject(envelope, "project", "The kernel returned an unexpected renamed project.") as unknown as RuntimeProject
 }
 
 export async function updateProjectWorkspaces(
@@ -38,32 +56,50 @@ export async function updateProjectWorkspaces(
   projectId: string,
   workspaceIds: string[],
 ): Promise<RuntimeProject> {
+  requireNonBlank(projectId, "project ID")
   const response = await client.send<Record<string, unknown>>(
     updateProjectWorkspacesRequest(projectId, workspaceIds),
   )
-  return expectVariant<{ project: RuntimeProject }>(response, "ProjectWorkspacesUpdated").project
+  const envelope = expectVariant<Record<string, unknown>>(response, "ProjectWorkspacesUpdated")
+  return ownObject(envelope, "project", "The kernel returned an unexpected updated project.") as unknown as RuntimeProject
 }
 
 export async function archiveProject(
   client: LocalIpcClient,
   projectId: string,
 ): Promise<ProjectMutationResult> {
+  requireNonBlank(projectId, "project ID")
   const response = await client.send<Record<string, unknown>>(archiveProjectRequest(projectId))
-  return expectVariant<ProjectMutationResult>(response, "ProjectArchived")
+  const envelope = expectVariant<Record<string, unknown>>(response, "ProjectArchived")
+  const project = ownObject(envelope, "project", "The kernel returned an unexpected archived project.") as unknown as RuntimeProject
+  const sessions = Object.hasOwn(envelope, "sessions") && Array.isArray(envelope.sessions)
+    ? (envelope.sessions as ProjectMutationResult["sessions"])
+    : undefined
+  if (!sessions) throw new Error("The kernel returned an unexpected archived project sessions list.")
+  return { project, sessions }
 }
 
 export async function deleteProject(
   client: LocalIpcClient,
   projectId: string,
 ): Promise<ProjectMutationResult> {
+  requireNonBlank(projectId, "project ID")
   const response = await client.send<Record<string, unknown>>(deleteProjectRequest(projectId))
-  return expectVariant<ProjectMutationResult>(response, "ProjectDeleted")
+  const envelope = expectVariant<Record<string, unknown>>(response, "ProjectDeleted")
+  const project = ownObject(envelope, "project", "The kernel returned an unexpected deleted project.") as unknown as RuntimeProject
+  const sessions = Object.hasOwn(envelope, "sessions") && Array.isArray(envelope.sessions)
+    ? (envelope.sessions as ProjectMutationResult["sessions"])
+    : undefined
+  if (!sessions) throw new Error("The kernel returned an unexpected deleted project sessions list.")
+  return { project, sessions }
 }
 
 export async function restoreProject(
   client: LocalIpcClient,
   projectId: string,
 ): Promise<RuntimeProject> {
+  requireNonBlank(projectId, "project ID")
   const response = await client.send<Record<string, unknown>>(restoreProjectRequest(projectId))
-  return expectVariant<ProjectMutationResult>(response, "ProjectRestored").project
+  const envelope = expectVariant<Record<string, unknown>>(response, "ProjectRestored")
+  return ownObject(envelope, "project", "The kernel returned an unexpected restored project.") as unknown as RuntimeProject
 }

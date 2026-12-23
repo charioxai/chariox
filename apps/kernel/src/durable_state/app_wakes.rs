@@ -3,7 +3,31 @@
 use super::{DurableKernelStateStore, DurableWriterRequest};
 use chariox_app_runtime::managed_state::{self, DueWake, StateError, WakeFailureOutcome};
 use rusqlite::Connection;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+
+const APP_WAKE_CLOCK_RECHECK_MS: u64 = 30_000;
+const APP_WAKE_ERROR_RETRY_MS: u64 = 5_000;
+
+/// Wall-clock jump guard when a durable App wake is scheduled in the future.
+#[cfg(test)]
+const SCHEDULED_APP_WAKE_RECHECK_MS: u64 = 5_000;
+/// Idle fallback recheck when no durable App wake is scheduled (`app_wake_changed`
+/// still wakes the scheduler immediately on any schedule mutation).
+#[cfg(test)]
+const IDLE_APP_WAKE_RECHECK_MS: u64 = 30_000;
+/// Retry cadence when reading the next durable App wake transiently fails.
+#[cfg(test)]
+const ERROR_APP_WAKE_RETRY_MS: u64 = 1_000;
+
+#[cfg(test)]
+fn app_wake_wait_ms(next: Option<Result<Option<u64>, StateError>>, now: u64) -> Option<u64> {
+    match next {
+        Some(Ok(Some(due))) if due <= now => None,
+        Some(Ok(Some(due))) => Some(due.saturating_sub(now).min(SCHEDULED_APP_WAKE_RECHECK_MS)),
+        Some(Ok(None)) => Some(IDLE_APP_WAKE_RECHECK_MS),
+        Some(Err(_)) | None => Some(ERROR_APP_WAKE_RETRY_MS),
+    }
+}
 
 pub(crate) enum AppWakeOperation {
     Due {
@@ -32,6 +56,7 @@ pub(crate) enum AppWakeOutcome {
 
 pub(super) struct AppWakeRequest {
     operation: AppWakeOperation,
+    wake_changed: Arc<tokio::sync::Notify>,
     response: mpsc::Sender<Result<AppWakeOutcome, StateError>>,
 }
 impl std::fmt::Debug for AppWakeRequest {
@@ -60,10 +85,19 @@ impl DurableKernelStateStore {
     }
 
     /// Wait for the durable deadline or a committed schedule change. The one
-    /// scheduler reads again after notifications and periodically rechecks wall
-    /// time so a clock correction cannot strand a monotonic sleep (#764).
+    /// scheduler parks without polling when no wake is scheduled, and rechecks
+    /// wall time periodically while a wake is armed so a clock correction cannot
+    /// strand a monotonic sleep (#764).
     pub(crate) async fn wait_for_app_wake(&self) {
         loop {
+            let notified = self.app_wake_changed.notified();
+            tokio::pin!(notified);
+            // Register interest before reading SQLite so a wake committed
+            // while the blocking read is in flight cannot be missed.
+            notified.as_mut().enable();
+            #[cfg(test)]
+            self.app_wake_poll_count
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let store = self.clone();
             let next = tokio::task::spawn_blocking(move || {
                 store
@@ -76,14 +110,24 @@ impl DurableKernelStateStore {
             })
             .await;
             let now = crate::session::unix_epoch_ms();
-            let delay_ms = match next {
+            match next {
                 Ok(Ok(Some(due))) if due <= now => return,
-                Ok(Ok(Some(due))) => due.saturating_sub(now).min(1_000),
-                _ => 1_000,
-            };
-            tokio::select! {
-                _ = self.app_wake_changed.notified() => {},
-                _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {},
+                Ok(Ok(Some(due))) => {
+                    let delay_ms = due.saturating_sub(now).min(APP_WAKE_CLOCK_RECHECK_MS);
+                    tokio::select! {
+                        _ = notified => {},
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {},
+                    }
+                }
+                Ok(Ok(None)) => {
+                    notified.await;
+                }
+                Err(_) | Ok(Err(_)) => {
+                    tokio::select! {
+                        _ = notified => {},
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(APP_WAKE_ERROR_RETRY_MS)) => {},
+                    }
+                }
             }
         }
     }
@@ -96,6 +140,7 @@ impl DurableKernelStateStore {
         self.writer
             .enqueue(DurableWriterRequest::AppWake(Box::new(AppWakeRequest {
                 operation,
+                wake_changed: self.app_wake_changed.clone(),
                 response,
             })))
             .map_err(|_| StateError::Corrupt)?;
@@ -104,6 +149,10 @@ impl DurableKernelStateStore {
 }
 
 pub(super) fn execute(connection: &mut Connection, request: AppWakeRequest) {
+    let changes_schedule = matches!(
+        request.operation,
+        AppWakeOperation::Failed { .. } | AppWakeOperation::Postponed { .. }
+    );
     let result = match request.operation {
         AppWakeOperation::Due { now_ms, limit } => {
             managed_state::due_wakes(connection, now_ms, limit).map(AppWakeOutcome::Due)
@@ -121,6 +170,9 @@ pub(super) fn execute(connection: &mut Connection, request: AppWakeRequest) {
                 .map(|()| AppWakeOutcome::Recorded)
         }
     };
+    if result.is_ok() && changes_schedule {
+        request.wake_changed.notify_one();
+    }
     let _ = request.response.send(result);
 }
 
@@ -154,4 +206,30 @@ fn failed(
     )?;
     transaction.commit()?;
     Ok(AppWakeOutcome::Recorded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_wake_wait_backs_off_when_idle_and_honors_exact_near_deadlines() {
+        let now = 1_000_000;
+        assert_eq!(app_wake_wait_ms(Some(Ok(Some(now))), now), None);
+        assert_eq!(app_wake_wait_ms(Some(Ok(Some(now - 5))), now), None);
+        assert_eq!(app_wake_wait_ms(Some(Ok(Some(now + 400))), now), Some(400));
+        assert_eq!(
+            app_wake_wait_ms(Some(Ok(Some(now + 60_000))), now),
+            Some(SCHEDULED_APP_WAKE_RECHECK_MS)
+        );
+        assert_eq!(
+            app_wake_wait_ms(Some(Ok(None)), now),
+            Some(IDLE_APP_WAKE_RECHECK_MS)
+        );
+        assert_eq!(
+            app_wake_wait_ms(Some(Err(StateError::Corrupt)), now),
+            Some(ERROR_APP_WAKE_RETRY_MS)
+        );
+        assert_eq!(app_wake_wait_ms(None, now), Some(ERROR_APP_WAKE_RETRY_MS));
+    }
 }

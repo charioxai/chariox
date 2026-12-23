@@ -603,12 +603,12 @@ test('R1: a screencast region\'s exact still is its crop at the lease density',a
  f.host.screenshot=async(tab,clip,protectedCapture)=>{shots.push({clip,protectedCapture});return {data_base64:encodePng(clip.width*clip.scale,clip.height*clip.scale,Buffer.alloc(clip.width*clip.scale*clip.height*clip.scale*4,255)),protected_regions:[]};};
  await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Screencast});
  const stream=[...f.host.displays.values()][0];
- // R1 review 2: the page is scrolled to y=500; a CDP clip is in page coordinates.
+ // R1 review 2: the page is scrolled to y=500; the clip is the viewport box plus that origin.
  let origins=[{pageX:0,pageY:500,scale:1}];stream.regionSource.sessionId='s';
  stream.regionSource.connection={send:async method=>{assert.equal(method,'Page.getLayoutMetrics');return {cssVisualViewport:origins.length>1?origins.shift():origins[0]};}};
  try{
   const shot=await stream.regionSource.options.exact();
-  assert.deepEqual(shots,[{clip:{x:10,y:520,width:100,height:50,scale:2},protectedCapture:true}],'the lease rect offset by the viewport page origin');
+  assert.deepEqual(shots,[{clip:{x:10,y:20,width:100,height:50,scale:2,origin:{pageX:0,pageY:500,scale:1}},protectedCapture:true}],'the lease rect with the page origin it was measured at');
   assert.deepEqual([shot.width,shot.height],[200,100],'css size x DPR');
   origins=[{pageX:0,pageY:500,scale:1},{pageX:0,pageY:520,scale:1}];
   await assert.rejects(stream.regionSource.options.exact(),/moved/,'a viewport that moved during the capture refuses');
@@ -1050,7 +1050,7 @@ test('row 1218 fix 4: subscribeScreencastRegion wires in-place moveRegionCrop an
   // Exact capture after a translation must request the moved viewport rectangle, not the stale subscription origin.
   await stream.regionSource.exactCapture();
   assert.equal(directShots.length,1);
-  assert.deepEqual({x:directShots[0].x,y:directShots[0].y,width:directShots[0].width,height:directShots[0].height},{x:35,y:67,width:100,height:50});
+  assert.deepEqual(directShots[0],{x:30,y:60,width:100,height:50,scale:directShots[0].scale,origin:{pageX:5,pageY:7,scale:1}});
   // Size change or clipping must return false so lease retires cleanly.
   assert.equal(await stream.moveRegionCrop({box:[30,60,140,50],rect:{x:30,y:60,width:140,height:50},composited:false}),false);
   assert.equal(await stream.moveRegionCrop({box:[30,60,100,50],rect:{x:40,y:60,width:90,height:50},composited:false}),false);
@@ -1083,7 +1083,7 @@ test('row 1218 fix 4: subscribeScreencastRegion wires in-place moveRegionCrop an
   assert.deepEqual({left:streamSc.regionSource.rect.left,top:streamSc.regionSource.rect.top},{left:42,top:74});
   await streamSc.regionSource.exactCapture();
   assert.equal(scShots.length,1);
-  assert.deepEqual({x:scShots[0].x,y:scShots[0].y,width:scShots[0].width,height:scShots[0].height},{x:52,y:94,width:100,height:50});
+  assert.deepEqual(scShots[0],{x:42,y:74,width:100,height:50,scale:scShots[0].scale,origin:{pageX:10,pageY:20,scale:1}});
  }finally{await streamSc.close();}
 });
 
@@ -1179,7 +1179,7 @@ test('row 1218 fix 6: DirectVideoCapture moveRegionCrop preserves negotiated exa
   assert.equal(exact.width,818*sub.device_scale_factor,'exact still width must match negotiated css_width * device_scale_factor');
   assert.equal(exact.height,460*sub.device_scale_factor,'exact still height must match negotiated css_height * device_scale_factor');
   // Deliver a live motion keyframe, then the settled exact still after fractional move, and verify DisplayPresenter.validate() accepts both.
-  const presenter={binding:{...sub,tab_id:'t'},validate:BrowserDisplayPresenter.prototype.validate};
+  const presenter=Object.assign(Object.create(BrowserDisplayPresenter.prototype),{binding:{...sub,tab_id:'t'}});
   const motionFrame=await stream.frame({data_base64:'AAAA',width:818,height:460,motion:true,document_id:'doc',generation:2,crop:{preencoded:true,key:true,acceleration:'prefer-hardware'}},'doc',0,async()=>true);
   assert.ok(motionFrame,'DisplayStream.frame must emit live motion frame');
   assert.equal(presenter.validate(motionFrame,0),true,'DisplayPresenter.validate must accept live motion frame');

@@ -561,3 +561,132 @@ test('MP-08/MP-10: revalidateStreamLeases coalesces overlapping layout deltas an
   assert.equal(lease.isAlive(), false);
   assert.deepEqual(f.host.removed, ['display-2']);
 });
+
+test('Row 1449: Shadow DOM container scroll fences slotted light-DOM and nested-shadow leases while sparing same-shadow and external siblings', async () => {
+  const f = fixture();
+  // Tree:
+  // n1 (doc)
+  //  ├─ n2 (scroll-host)
+  //  │   ├─ n3 (shadow)
+  //  │   │   ├─ n4 (scroller inside shadow)
+  //  │   │   │   └─ n12 (inner-host) -> n13 (shadow) -> n14 (deep scroller)
+  //  │   │   └─ n10 (sibling tile in same shadow, NOT inside n4)
+  //  │   ├─ n6 (slotted light-DOM tile)
+  //  │   └─ n7 (slotted card host) -> n8 (shadow) -> n9 (nested shadow tile)
+  //  └─ n11 (unrelated external tile)
+  f.regions.record(f.stream, {
+    reset: true,
+    nodes: [
+      { id: 'n1', parent: null, kind: 'document' },
+      { id: 'n2', parent: 'n1', kind: 'element' },
+      { id: 'n3', parent: 'n2', kind: 'shadow' },
+      { id: 'n4', parent: 'n3', kind: 'element' },
+      { id: 'n12', parent: 'n4', kind: 'element' },
+      { id: 'n13', parent: 'n12', kind: 'shadow' },
+      { id: 'n14', parent: 'n13', kind: 'element' },
+      { id: 'n10', parent: 'n3', kind: 'tile' },
+      { id: 'n6', parent: 'n2', kind: 'tile' },
+      { id: 'n7', parent: 'n2', kind: 'element' },
+      { id: 'n8', parent: 'n7', kind: 'shadow' },
+      { id: 'n9', parent: 'n8', kind: 'tile' },
+      { id: 'n11', parent: 'n1', kind: 'tile' },
+    ],
+  });
+  for (const id of ['n4', 'n6', 'n7', 'n8', 'n9', 'n10', 'n11', 'n12', 'n13', 'n14']) f.stream.introduced.set(id, 3);
+  f.setBoxes([
+    { id: 'n6', box: [10, 20, 200, 100] },
+    { id: 'n9', box: [10, 140, 200, 100] },
+    { id: 'n10', box: [240, 20, 120, 80] },
+    { id: 'n11', box: [400, 20, 120, 80] },
+  ]);
+  const ended = { n6: 0, n9: 0, n10: 0, n11: 0 };
+  const leases = {};
+  for (const rid of ['n6', 'n9', 'n10', 'n11']) {
+    const l = await f.regions.resolve({ ...f.target, region_id: rid }, 'owner');
+    const disp = { subscription_id: `disp-${rid}`, observed_by: 'owner', tab_id: 'tab', endLease() { ended[rid]++; } };
+    l.attachDisplay(disp);
+    f.host.displays.set(disp.subscription_id, disp);
+    leases[rid] = l;
+  }
+
+  // Scrolling n4 (inside n2's shadow) must fence n6 (slotted light tile) and n9 (tile inside slotted card shadow),
+  // while keeping n10 (same-shadow sibling of n4) and n11 (external sibling) steady!
+  const watchedOuter = f.regions.prepareScroll(f.stream, 'n4').sort();
+  assert.deepEqual(watchedOuter, ['n6', 'n9'], 'Shadow DOM scroller n4 must watch slotted n6 and nested-shadow n9 only');
+  assert.equal(ended.n6, 1, 'slotted light-DOM tile n6 must end direct lease');
+  assert.equal(ended.n9, 1, 'nested-shadow tile n9 inside slotted card must end direct lease');
+  assert.equal(ended.n10, 0, 'same-shadow sibling n10 outside n4 must stay untouched');
+  assert.equal(ended.n11, 0, 'unrelated external tile n11 must stay untouched');
+  assert.equal(leases.n10.isSteady(), true);
+  assert.equal(leases.n11.isSteady(), true);
+
+  // Scrolling deeper nested Shadow DOM scroller n14 (inside n12 -> n4 -> n3 -> n2) must also watch n6 and n9, never n10/n11!
+  const watchedDeep = f.regions.prepareScroll(f.stream, 'n14').sort();
+  assert.deepEqual(watchedDeep, ['n6', 'n9'], 'nested Shadow DOM scroller n14 must still watch outer slotted n6 and n9 only');
+  assert.equal(ended.n10, 0);
+  assert.equal(ended.n11, 0);
+});
+
+test('Row 1449: Shadow DOM wrapper attr mutations end direct leases and break steadiness for slotted regions while sparing same-shadow and external siblings', async () => {
+  const f = fixture();
+  f.stream.attrSequence = new Map();
+  const nodes = [
+    { id: 'n1', parent: null, kind: 'document' },
+    { id: 'n2', parent: 'n1', kind: 'element' },
+    { id: 'n3', parent: 'n2', kind: 'element' }, // shadow host
+    { id: 'n4', parent: 'n3', kind: 'shadow' },  // host's shadow root
+    { id: 'n5', parent: 'n4', kind: 'element' }, // wrapper around <slot> inside shadow root
+    { id: 'n6', parent: 'n4', kind: 'tile' },    // same-shadow sibling region
+    { id: 'n7', parent: 'n3', kind: 'tile' },    // slotted light-DOM region
+    { id: 'n8', parent: 'n3', kind: 'element' }, // slotted light-DOM nested host
+    { id: 'n9', parent: 'n8', kind: 'shadow' },  // nested shadow root
+    { id: 'n10', parent: 'n9', kind: 'tile' },   // nested-shadow slotted region
+    { id: 'n11', parent: 'n2', kind: 'tile' },   // external sibling region
+  ];
+  for (const n of nodes) f.stream.introduced.set(n.id, 1);
+  f.regions.record(f.stream, { reset: true, nodes });
+  const boxes = [
+    { id: 'n6', box: [10, 10, 100, 60] },
+    { id: 'n7', box: [10, 90, 100, 60] },
+    { id: 'n10', box: [10, 170, 100, 60] },
+    { id: 'n11', box: [200, 10, 100, 60] },
+  ];
+  f.setBoxes(boxes);
+  const open = async (region_id, sub) => {
+    const lease = await f.regions.resolve({ ...f.target, region_id }, 'owner');
+    let ended = 0;
+    lease.attachDisplay({ subscription_id: sub, observed_by: 'owner', tab_id: 'tab', endLease: () => { ended++; } });
+    return { lease, ended: () => ended };
+  };
+  const sameShadow = await open('n6', 'd-same');
+  const slotted = await open('n7', 'd-slotted');
+  const nestedSlotted = await open('n10', 'd-nested');
+  const external = await open('n11', 'd-ext');
+
+  assert.equal(sameShadow.lease.isSteady(), true);
+  assert.equal(slotted.lease.isSteady(), true);
+  assert.equal(nestedSlotted.lease.isSteady(), true);
+  assert.equal(external.lease.isSteady(), true);
+
+  // 1. Non-layout attribute mutation (e.g. data-zoom="1") on Shadow DOM wrapper n5 breaks steadiness for slotted regions only.
+  f.stream.attrSequence.set('n5', 7);
+  f.regions.noteAttrNodes?.(f.stream, ['n5'], 7);
+  assert.equal(slotted.lease.isSteady(), false, 'slotted light-DOM region must break steadiness on shadow wrapper attr');
+  assert.equal(nestedSlotted.lease.isSteady(), false, 'nested-shadow slotted region must break steadiness on outer shadow wrapper attr');
+  assert.equal(sameShadow.lease.isSteady(), true, 'same-shadow sibling must stay steady');
+  assert.equal(external.lease.isSteady(), true, 'external sibling must stay steady');
+
+  // Re-verify slotted leases via publishCurrent().
+  assert.equal(await slotted.lease.publishCurrent(), true);
+  assert.equal(await nestedSlotted.lease.publishCurrent(), true);
+  assert.equal(slotted.lease.isSteady(), true);
+  assert.equal(nestedSlotted.lease.isSteady(), true);
+
+  // 2. Layout-affecting attr mutation on Shadow DOM wrapper n5 ends direct leases for slotted regions only.
+  f.regions.endDirectLeasesForNodes(f.stream, ['n5']);
+  assert.equal(slotted.ended(), 1, 'slotted light-DOM region direct lease must end on shadow wrapper layout attr');
+  assert.equal(nestedSlotted.ended(), 1, 'nested-shadow slotted region direct lease must end on outer shadow wrapper layout attr');
+  assert.equal(sameShadow.ended(), 0, 'same-shadow sibling direct lease must stay active');
+  assert.equal(external.ended(), 0, 'external sibling direct lease must stay active');
+  await f.stream.chain;
+});

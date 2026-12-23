@@ -15,20 +15,27 @@ import { formatSessionHomeKernelLabel } from "./session-runtime-labels.js"
 import { sessionAgentBusyForProviderRunRecovery } from "./session-prompt-work.js"
 import { formatWorkspaceLiveSyncModeLabel } from "./workspace-live-sync-mode.js"
 
+function nonNegativeInt(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
+}
+
 export function formatSessionList(sessions: RuntimeSession[], currentSessionId?: string): string {
-  if (sessions.length === 0) {
+  if (!Array.isArray(sessions) || sessions.length === 0) {
     return "No sessions found."
   }
   return [
     "Sessions",
     ...sessions.map((session) => {
       const name = session.alias ? `\`${session.alias}\` (\`${session.id}\`)` : `\`${session.id}\``
-      const location = basename(session.worktree_id) || session.worktree_id
-      const attachments = `${session.connected_cli_count} ${session.connected_cli_count === 1 ? "CLI" : "CLIs"}`
+      const worktree = typeof session.worktree_id === "string" ? session.worktree_id : ""
+      const location = basename(worktree) || worktree
+      const cliCount = nonNegativeInt(session.connected_cli_count)
+      const attachments = `${cliCount} ${cliCount === 1 ? "CLI" : "CLIs"}`
       const runtime = formatSessionRuntimeSummary(session)
       const remote = formatSessionRemoteRuntime(session)
       const current = session.id === currentSessionId ? " current" : ""
-      return `- ${name} - ${session.status.toLowerCase()} - ${attachments} - ${location}${runtime}${remote}${current}`
+      const status = typeof session.status === "string" ? session.status.toLowerCase() : "unknown"
+      return `- ${name} - ${status} - ${attachments} - ${location}${runtime}${remote}${current}`
     }),
   ].join("\n")
 }
@@ -43,7 +50,8 @@ function formatSessionRuntimeSummary(session: RuntimeSession): string {
 }
 
 function formatSessionRemoteRuntime(session: RuntimeSession): string {
-  const remoteAgents = session.agents.filter((agent) => agent.remote_execution)
+  const agents = Array.isArray(session.agents) ? session.agents : []
+  const remoteAgents = agents.filter((agent) => agent?.remote_execution)
   if (remoteAgents.length === 0) return ""
   const workerRunGaps = remoteAgents.filter((agent) => remoteAgentHasWorkerRunGap(session, agent))
   const sliceAgents = remoteAgents.filter(remoteAgentIsSliceBacked)
@@ -74,10 +82,11 @@ function remoteAgentIsSliceBacked(agent: RuntimeSession["agents"][number]): bool
 
 export function formatSessionMembers(members: SessionMember[], invites: SessionInvite[]): string {
   const lines = ["Session members"]
-  if (members.length === 0) {
+  const safeMembers = Array.isArray(members) ? members : []
+  if (safeMembers.length === 0) {
     lines.push("- none")
   } else {
-    for (const member of members) {
+    for (const member of safeMembers) {
       const inviter = member.invited_by_user_id ? ` invited_by=${member.invited_by_user_id}` : ""
       lines.push(`- ${member.user_id}${inviter}`)
     }
@@ -88,17 +97,20 @@ export function formatSessionMembers(members: SessionMember[], invites: SessionI
 
 export function formatSessionInvites(invites: SessionInvite[], nowMs = Date.now()): string {
   const lines = ["Session invites"]
-  const activeInvites = invites.filter((invite) => (
-    invite.revoked_at_ms == null
-    && (invite.expires_at_ms == null || invite.expires_at_ms > nowMs)
-    && (invite.max_uses == null || invite.used_count < invite.max_uses)
+  const safeNow = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now()
+  const safeInvites = Array.isArray(invites) ? invites : []
+  const activeInvites = safeInvites.filter((invite) => (
+    invite
+    && invite.revoked_at_ms == null
+    && (invite.expires_at_ms == null || (typeof invite.expires_at_ms === "number" && Number.isFinite(invite.expires_at_ms) && invite.expires_at_ms > safeNow))
+    && (invite.max_uses == null || (typeof invite.max_uses === "number" && Number.isFinite(invite.max_uses) && typeof invite.used_count === "number" && Number.isFinite(invite.used_count) && invite.used_count < invite.max_uses))
   ))
   if (activeInvites.length === 0) {
     lines.push("- none")
   } else {
     for (const invite of activeInvites) {
       const maxUses = invite.max_uses ?? "unlimited"
-      lines.push(`- ${invite.invite_id} uses=${invite.used_count}/${maxUses}`)
+      lines.push(`- ${invite.invite_id} uses=${nonNegativeInt(invite.used_count)}/${maxUses}`)
     }
   }
   return lines.join("\n")
@@ -111,7 +123,7 @@ export function formatSessionInvite(invite: SessionInvite, inviteToken: string):
 }
 
 export function formatCloudMembers(members: CloudSessionMember[]): string {
-  if (members.length === 0) {
+  if (!Array.isArray(members) || members.length === 0) {
     return "no cloud members in session"
   }
   return members.map((member) => (
@@ -120,10 +132,10 @@ export function formatCloudMembers(members: CloudSessionMember[]): string {
 }
 
 export function formatCloudCollaborators(collaborators: CloudCollaborator[]): string {
-  if (collaborators.length === 0) {
+  if (!Array.isArray(collaborators) || collaborators.length === 0) {
     return "no recent cloud collaborators"
   }
   return collaborators.map((collaborator) => (
-    `${collaborator.user_id} ${collaborator.email} shared_sessions=${collaborator.shared_session_count}`
+    `${collaborator.user_id} ${collaborator.email} shared_sessions=${nonNegativeInt(collaborator.shared_session_count)}`
   )).join("\n")
 }

@@ -188,6 +188,32 @@ test("workflow schedule controller lists toggles and removes schedules", async (
   ])
 })
 
+test("workflow watchdog controller skips stale session refresh on Room switch and normalizes non-array lists", async () => {
+  let activeSession = "session-1"
+  const refreshed: RuntimeSession[] = []
+  const controller = createWorkflowWatchdogController({
+    sessionId: () => activeSession,
+    applyWorkflowSessionRefresh: (nextSession) => {
+      refreshed.push(nextSession)
+    },
+    sendRequest: async (request) => {
+      if ("RemoveWorkflowWatchdog" in request) {
+        activeSession = "session-2"
+        return { WorkflowWatchdogRemoved: { watchdog: watchdog("w-1"), session: session("session-1") } }
+      }
+      if ("ListWorkflowSchedules" in request) {
+        return { WorkflowSchedulesListed: { schedules: null } }
+      }
+      return { WorkflowWatchdogsListed: {} }
+    },
+  })
+
+  await controller.removeWorkflowWatchdog("w-1")
+  assert.deepEqual(refreshed, [])
+  assert.deepEqual(await controller.listWorkflowSchedules(), { schedules: [] })
+  assert.deepEqual(await controller.listWorkflowWatchdogs(), { watchdogs: [] })
+})
+
 function createHarness(
   responses: Record<string, Record<string, unknown>>,
   refreshedSessions: RuntimeSession[] = [],

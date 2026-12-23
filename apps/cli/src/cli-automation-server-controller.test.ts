@@ -107,3 +107,80 @@ function createHarness(options: {
 function fakeServer(id: string): CliAutomationServer {
   return { id } as unknown as CliAutomationServer
 }
+
+test("cli automation server controller stops late-resolving server when stopped mid-start and ignores duplicate start", async () => {
+  const calls: string[] = []
+  let resolveStart!: (server: CliAutomationServer) => void
+  const controller = createCliAutomationServerController({
+    socketPath: "/tmp/chariox-late.sock",
+    handleRequest: () => ({ ok: true }),
+    startServer: async ({ socketPath, onListening }) => {
+      calls.push(`start:${socketPath}`)
+      return await new Promise<CliAutomationServer>((resolve) => {
+        resolveStart = (srv) => {
+          onListening?.(socketPath)
+          resolve(srv)
+        }
+      })
+    },
+    stopServer: (srv, socketPath) => {
+      calls.push(`stop:${String((srv as { id?: unknown }).id)}:${socketPath}`)
+    },
+    formatError: (error) => String(error),
+    logger: {
+      info: (msg) => calls.push(`info:${msg}`),
+      error: (msg) => calls.push(`error:${msg}`),
+    },
+    flashFooter: (msg) => calls.push(`flash:${msg}`),
+  })
+
+  controller.start()
+  controller.start()
+  controller.stop()
+  resolveStart(fakeServer("late-srv"))
+  await Promise.resolve()
+  await Promise.resolve()
+
+  assert.deepEqual(calls, [
+    "start:/tmp/chariox-late.sock",
+    "stop:late-srv:/tmp/chariox-late.sock",
+  ])
+})
+
+test("cli automation server controller suppresses start errors after stop and allows restart after failure", async () => {
+  const calls: string[] = []
+  let rejectStart!: (error: Error) => void
+  let attempt = 0
+  const controller = createCliAutomationServerController({
+    socketPath: "/tmp/chariox-err.sock",
+    handleRequest: () => ({ ok: true }),
+    startServer: async ({ socketPath }) => {
+      attempt += 1
+      calls.push(`start-${attempt}:${socketPath}`)
+      if (attempt === 1) {
+        return await new Promise<CliAutomationServer>((_, reject) => { rejectStart = reject })
+      }
+      return fakeServer(`srv-${attempt}`)
+    },
+    stopServer: (srv) => calls.push(`stop:${String((srv as { id?: unknown }).id)}`),
+    formatError: (error) => error instanceof Error ? error.message : String(error),
+    flashFooter: (msg) => calls.push(`flash:${msg}`),
+  })
+
+  controller.start()
+  controller.stop()
+  rejectStart(new Error("aborted"))
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.deepEqual(calls, ["start-1:/tmp/chariox-err.sock"])
+
+  controller.start()
+  await Promise.resolve()
+  await Promise.resolve()
+  controller.stop()
+  assert.deepEqual(calls, [
+    "start-1:/tmp/chariox-err.sock",
+    "start-2:/tmp/chariox-err.sock",
+    "stop:srv-2",
+  ])
+})

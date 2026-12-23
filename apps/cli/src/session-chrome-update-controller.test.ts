@@ -117,3 +117,32 @@ test("session chrome skips pending and new updates after renderer destruction", 
   assert.equal(updates(), 0)
   assert.equal(timers.length, 1)
 })
+
+test("session chrome update controller ignores stale timer callbacks after clearTimer and clamps invalid delayMs", () => {
+  const timers: FakeTimer[] = []
+  let updates = 0
+  const controller = createSessionChromeUpdateController<FakeTimer>({
+    delayMs: Number.NaN,
+    scheduleTimer(callback, delayMs) {
+      const timer = { callback, delayMs, cleared: false }
+      timers.push(timer)
+      return timer
+    },
+    clearTimer(timer) {
+      timer.cleared = true
+    },
+    isBatched: () => false,
+    applyUpdate() {
+      updates += 1
+    },
+  })
+
+  controller.request(true)
+  assert.equal(timers[0]?.delayMs, 0)
+  controller.clearTimer()
+  controller.request(true)
+  timers[0]?.callback()
+  assert.equal(updates, 0)
+  timers[1]?.callback()
+  assert.equal(updates, 1)
+})

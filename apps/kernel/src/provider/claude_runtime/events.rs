@@ -11,6 +11,15 @@ use super::super::{
 use super::usage::merge_claude_account_usage;
 use super::ClaudeRuntimeState;
 
+/// Claude's `system/api_retry`: an API call failed and Claude waits to try it again. The detail is for logs only.
+fn claude_api_retry_detail(value: &Value) -> String {
+    let error = string_field(value, "error").unwrap_or_else(|| "unknown error".to_string());
+    match value.get("error_status").and_then(Value::as_u64) {
+        Some(status) => format!("{error} (HTTP {status})"),
+        None => error,
+    }
+}
+
 pub(super) fn apply_claude_message(
     provider_run_id: &str,
     state: &mut ClaudeRuntimeState,
@@ -161,6 +170,9 @@ fn apply_system_message(
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
         ),
+        Some("api_retry") => {
+            batch.provider_api_retry = Some(claude_api_retry_detail(value));
+        }
         _ => {}
     }
     if batch.resolved_model.is_none() {
@@ -1416,6 +1428,29 @@ mod accounting_tests {
         assert_eq!(
             crate::provider::TurnOutcome::classify("claude", failure).kind,
             crate::provider::TurnOutcomeKind::UsageLimit
+        );
+    }
+
+    #[test]
+    fn claude_api_retry_is_reported_without_counting_as_output() {
+        let retry = json!({
+            "type": "system",
+            "subtype": "api_retry",
+            "attempt": 1,
+            "max_retries": 10,
+            "retry_delay_ms": 500,
+            "error_status": 503,
+            "error": "Connection error"
+        });
+        let (mut state, mut batch) = super::super::tests::parser_state();
+        apply_claude_message("run-call-retry", &mut state, retry, &mut batch);
+        assert_eq!(
+            batch.provider_api_retry.as_deref(),
+            Some("Connection error (HTTP 503)")
+        );
+        assert!(
+            !batch.has_output(),
+            "api_retry must not count as forward provider output"
         );
     }
 }

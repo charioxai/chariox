@@ -3,6 +3,7 @@
 export class SampleLane {
   constructor() { this.active=false;this.waiting=[]; }
   run(kind,operation) {
+    if(typeof operation!=='function')return Promise.reject(new TypeError('MD-DISPLAY: sample lane operation must be a function'));
     if(this.waiting.length>=64)return Promise.reject(Error('MD-DISPLAY: sample lane full'));
     return new Promise((resolve,reject)=>{this.waiting.push({kind,operation,resolve,reject});this.pump()});
   }

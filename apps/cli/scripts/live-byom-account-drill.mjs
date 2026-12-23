@@ -4,7 +4,7 @@
 // enrolled through Add this machine, and the real TUI. Cells:
 //  signout  - two tabs of one sign-in; Sign out in one ends the other's Cloud
 //             session (API 401) and the relay closes its WSS.
-//  control  - visible Sign out in My kernels and the waiting room.
+//  control  - visible Sign out in My kernels and the room list.
 //  shallow  - Copy of a shallow clone shows a specific, actionable refusal.
 //  names    - two kernels of one host stay distinguishable where targets are picked.
 // Capabilities and cookies stay in process memory; only statuses are recorded.
@@ -213,16 +213,16 @@ try {
     await save(); console.log('MP-08 / MP-10 / MP-11 BY-03 shallow DPR' + dpr, shallow.status)
     await dialog.getByRole('button', {name: 'Close', exact: true}).click()
 
-    // control: visible Sign out on My kernels and the waiting room.
+    // control: visible Sign out on My kernels and the room list.
     const control = {cell: 'control', dpr}; cells.push(control)
     control.myKernels = await page.getByRole('button', {name: 'Sign out', exact: true}).count()
     await shot(page, `dpr${dpr}-control-my-kernels`)
     await page.goto(origin + '/waiting-room'); await page.locator('[data-app-sidebar]').first().waitFor({timeout: 60000})
     const rail = page.locator('[data-app-sidebar]').getByRole('button', {name: 'Sign out', exact: true})
-    control.waitingRoom = await rail.count()
-    if (control.waitingRoom) await rail.hover()
-    await shot(page, `dpr${dpr}-control-waiting-room`)
-    control.status = control.myKernels === 1 && control.waitingRoom === 1 ? 'PASS' : 'FAIL'
+    control.roomList = await rail.count()
+    if (control.roomList) await rail.hover()
+    await shot(page, `dpr${dpr}-control-room-list`)
+    control.status = control.myKernels === 1 && control.roomList === 1 ? 'PASS' : 'FAIL'
     await save(); console.log('MP-08 / MP-10 / MP-11 BY-03 control DPR' + dpr, control.status)
     }
     await context.close()

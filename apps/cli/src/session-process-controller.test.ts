@@ -64,3 +64,31 @@ test("the process overlay includes terminal jobs from Room resources", async () 
   assert.deepEqual(reads, ["room-probe"])
   panel.close()
 })
+
+test("session process controller guards non-finite metrics, NaN pageSize, and resolves superseded confirmation on open", async () => {
+  const badRow = {
+    ...row(999, 50_000),
+    resident_set_bytes: Number.NaN,
+    cpu_millis: Number.POSITIVE_INFINITY,
+    age_ms: Number.NaN,
+  }
+  const rendered = sessionProcessLines([badRow], 50_000).join("\n")
+  assert.match(rendered, /0\.0 MiB.*0\.0%.*0s/)
+
+  const panel = createSessionProcessController({
+    processes: () => [row(123)],
+    sessionId: () => "room-probe",
+    readRoomProcesses: async () => [],
+    ownerLabel: (p) => p.owner.id,
+    render: () => {},
+    schedule: () => {},
+    pageSize: () => Number.NaN,
+  })
+  const confirmPromise = panel.confirmAgentStop("agent-a")
+  panel.open()
+  assert.equal(await confirmPromise, false)
+  assert.equal(panel.confirming(), false)
+  panel.handleKey({ name: "pagedown" })
+  assert.ok(panel.visibleLines().length >= 2)
+  panel.close()
+})

@@ -2,10 +2,10 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import type { SliceRecord } from "./cli-types.js"
-import { waitingRoomAllSlices, waitingRoomSliceRows } from "./waiting-room-slice-rows.js"
+import { waitingRoomAllSlices as roomListAllSlices, waitingRoomSliceRows as roomListSliceRows } from "./waiting-room-slice-rows.js"
 
-test("waiting room slice rows list slices with lifecycle and auth context", () => {
-  const rows = waitingRoomSliceRows({ focus: "slice-entry", sliceIndex: 0 }, {
+test("room list slice rows list slices with lifecycle and auth context", () => {
+  const rows = roomListSliceRows({ focus: "slice-entry", sliceIndex: 0 }, {
     slices: [
       slice({ id: "slice-b", name: "beta" }),
       slice({
@@ -31,8 +31,8 @@ test("waiting room slice rows list slices with lifecycle and auth context", () =
   assert.equal(rows[1]?.selectable, true)
 })
 
-test("waiting room slice rows show partial provider auth coverage", () => {
-  const rows = waitingRoomSliceRows({ focus: "slice-entry", sliceIndex: 0 }, {
+test("room list slice rows show partial provider auth coverage", () => {
+  const rows = roomListSliceRows({ focus: "slice-entry", sliceIndex: 0 }, {
     slices: [
       slice({
         id: "slice-a",
@@ -50,20 +50,20 @@ test("waiting room slice rows show partial provider auth coverage", () => {
   assert.equal(rows[1]?.value, "running headless 0 agents - auth codex default (acct-1),claude default (auth missing)/state=unknown,missing opencode,refresh claude")
 })
 
-test("waiting room slice rows show empty and loading states", () => {
+test("room list slice rows show empty and loading states", () => {
   assert.deepEqual(
-    waitingRoomSliceRows({ focus: "new", sliceIndex: 0 }, { slices: [] }, 16).map((row) => [row.id, row.value]),
+    roomListSliceRows({ focus: "new", sliceIndex: 0 }, { slices: [] }, 16).map((row) => [row.id, row.value]),
     [["slices-header", "0 configured"], ["slices-none", "none"]],
   )
   assert.deepEqual(
-    waitingRoomSliceRows({ focus: "new", sliceIndex: 0 }, { inventoryStatus: "loading", loadingFrame: 2, slices: [] }, 16).map((row) => [row.id, row.value]),
+    roomListSliceRows({ focus: "new", sliceIndex: 0 }, { inventoryStatus: "loading", loadingFrame: 2, slices: [] }, 16).map((row) => [row.id, row.value]),
     [["slices-header", "loading.."], ["slices-none", "loading.."]],
   )
 })
 
-test("waiting room all slices are sorted by display label", () => {
+test("room list all slices are sorted by display label", () => {
   assert.deepEqual(
-    waitingRoomAllSlices({ slices: [slice({ name: "zeta" }), slice({ name: "alpha" })] }).map((entry) => entry.name),
+    roomListAllSlices({ slices: [slice({ name: "zeta" }), slice({ name: "alpha" })] }).map((entry) => entry.name),
     ["alpha", "zeta"],
   )
 })

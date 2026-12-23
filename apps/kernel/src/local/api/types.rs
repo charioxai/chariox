@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 use crate::session::{
@@ -43,6 +45,7 @@ mod kernel_computer;
 mod kernel_files;
 mod kernel_gateway;
 mod kernel_resources;
+mod local_ui_state;
 mod machine_acquire;
 mod managed_context;
 mod messages;
@@ -119,6 +122,7 @@ pub use kernel_computer::*;
 pub use kernel_files::*;
 pub use kernel_gateway::*;
 pub use kernel_resources::*;
+pub use local_ui_state::*;
 pub use machine_acquire::*;
 pub use managed_context::*;
 pub use messages::*;
@@ -902,4 +906,24 @@ pub use workspace::*;
 /// agents, a person-only `app_agent_prompt` card (Allow once / Always / Deny); `agents.prompt` answers
 /// `{promptId: null, awaiting: "person"}` while it is open. `ListAppAgentPermissions` and
 /// `RevokeAppAgentPermission` -> `AppAgentPermissions` list and end the kept answers (`AppAgentPermissionSummary`).
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1042;
+/// Local 1042 (row 1439): machine-local owner UI continuity state (`ReadLocalUiState` -> `LocalUiStateSnapshot`,
+/// `SaveLocalUiState` -> `LocalUiStateSaved`) carrying Desk order/selection and unsent composer drafts across origins.
+/// Local 1051 (L22 union, Relay peer 469): consolidates L22 protocol additions above L21.1 (1042):
+/// - o#2918 (MH-4): sealed screen offer WebRTC grant without relay (originally 1045 / peer 466-468).
+/// - o#2371 (row 1256): `HideSubAgents` -> `SubAgentsHidden`, `AgentTreeNode.hidden`, optional `attachment_id` on `CancelAgentWake` / `CancelAgentWait`.
+/// - o#2566 (row 1291): `CreateSessionRequest.no_default_agent` and optional `SessionCreated.agent`.
+/// - o#2691 (row 1141): `ApproveRemoteMachineRequest.forgotten_only` for local and gateway-forwarded `machines undo_forget`.
+/// - o#2749: Settings default remote-job policy (`SettingsDefaultRemoteJobPolicy`).
+/// - o#2784: `machines.status` `request_id` lookup on `MachineAcquisitionRequest::Status`.
+/// - o#2872 (row 1386): optional non-PII `LockScreenCard.origin_label`.
+/// - o#2225 (row 303): optional `KernelProcessHealthSnapshot.cpu` (`KernelCpuAttributionSnapshot`, originally 1048).
+/// - o#2245 (row 834): optional `MachineOption.architecture` and `MachineAcquisitionRequest::Options.architecture` filter (originally 1049; >=1049 satisfies Cloud gate).
+/// - o#2524 (row 1281): versioned read-only `CallServiceStatus.default_system_prompt` (`CallDefaultSystemPrompt`, originally 1050).
+/// - o#2570 (row 1425): `CallCommand::HandToAgent` for mid-call person-to-call-agent handoff.
+/// - o#2599 (row 1437): separate ringer volume control (`SoundTarget::Ringer` and optional `SoundState.ringer: RingerState`).
+/// - o#2611 (row 1446): Location status, machine and shared agent switches, current fix and run log.
+/// - o#2908 (row 1247): `ListInboxCards` -> `InboxCards`, the Inbox as the Notification Center lists it.
+/// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
+/// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
+/// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1051;

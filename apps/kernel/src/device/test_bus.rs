@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A private D-Bus for device tests: the real daemon, a socket in the test's own directory.
 use std::os::fd::AsRawFd;
 use std::process::{Child, Command, Stdio};
@@ -77,6 +79,8 @@ impl PrivateBus {
             rfkill: dir.join("no-rfkill"),
             rfkill_dir: dir.join("no-rfkill-state"),
             lock_state_path: dir.join("device-lock.json"),
+            devices: Default::default(),
+            ringer_volume_path: Some(dir.join("call-volume.json")),
             waits: super::DeviceWaits {
                 call: wait,
                 wifi_join: wait,
@@ -85,15 +89,23 @@ impl PrivateBus {
                 bluetooth_scan: Duration::from_secs(120),
                 shell_notify: wait,
                 event_hold: Duration::from_secs(5),
+                connectivity_revert: super::connectivity_guard::DEFAULT_CONNECTIVITY_REVERT_WAIT,
+                connectivity_revert_retry: Duration::from_millis(10),
             },
         }
     }
 
     /// Owns `name` on this bus for as long as the returned connection lives, like the real service.
     pub(crate) async fn serve(&self, name: &str) -> Connection {
+        let service = self.connect().await;
+        service.request_name(name).await.unwrap();
+        service
+    }
+
+    /// A service without its name yet. Whoever follows the bus reads a service as soon as it has
+    /// its name, so a stand-in adds its objects before it asks for the name (`request_name`).
+    pub(crate) async fn connect(&self) -> Connection {
         zbus::connection::Builder::address(self.address.as_str())
-            .unwrap()
-            .name(name)
             .unwrap()
             .build()
             .await

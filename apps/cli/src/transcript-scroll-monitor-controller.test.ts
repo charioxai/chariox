@@ -14,6 +14,25 @@ test("transcript scroll monitor starts and stops one interval", () => {
   assert.deepEqual(harness.calls(), ["interval:75", "clear:timer-1"])
 })
 
+test("transcript scroll monitor normalizes invalid intervalMs and ignores stale interval ticks after stop", () => {
+  const calls: string[] = []
+  const callbacks: Array<() => void> = []
+  const controller = createTranscriptScrollMonitorController<string>({
+    intervalMs: Number.NaN,
+    scheduleInterval: (cb, ms) => {
+      callbacks.push(cb)
+      calls.push(`interval:${ms}`)
+      return "t1"
+    },
+    clearInterval: (h) => { calls.push(`clear:${h}`) },
+    monitorScroll: () => { calls.push("monitor") },
+  })
+  controller.start()
+  controller.stop()
+  callbacks[0]?.()
+  assert.deepEqual(calls, ["interval:50", "clear:t1"])
+})
+
 function createHarness() {
   const calls: string[] = []
   const controller = createTranscriptScrollMonitorController<string>({

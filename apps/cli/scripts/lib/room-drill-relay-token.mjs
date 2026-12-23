@@ -1,7 +1,7 @@
-import { createHmac } from "node:crypto"
+// SPDX-License-Identifier: AGPL-3.0-only
 import { roomDrillCompanionTimeoutMs } from "./room-drill-companion-budget.mjs"
 
-export function roomDrillRelayToken({ issuer, secret, machineId, subject, subjectKind,
+export function roomDrillRelayToken({ issuer, testIssuer, machineId, subject, subjectKind,
   actions, userId = null, publicKeyThumbprint = null, env = process.env, nowMs = Date.now(), minimumLifetimeMs = 0 }) {
   // Static fixture credentials have no hosted renewal service. Cover the
   // bounded companion wait plus provisioning and cleanup, not just setup.
@@ -33,7 +33,5 @@ export function roomDrillRelayToken({ issuer, secret, machineId, subject, subjec
     public_key_thumbprint: publicKeyThumbprint,
     entitlements_version: "room-pointer-drill",
   }
-  const payload = Buffer.from(JSON.stringify(claims)).toString("base64url")
-  const signature = createHmac("sha256", secret).update(payload).digest("base64url")
-  return `chariox-scoped-v1.${payload}.${signature}`
+  return testIssuer.issue(claims)
 }

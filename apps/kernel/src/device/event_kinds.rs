@@ -1,5 +1,5 @@
 //! What a machine's device services tell the kernel by themselves: events an agent or a workflow
-//! can follow, and the two conditions the person is told about. Plain values, on every system.
+//! can follow, and the conditions the person is told about. Plain values, on every system.
 
 /// Something that happened to the device and held long enough to count.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +60,8 @@ impl DeviceEvent {
 pub(crate) enum DeviceCondition {
     BatteryLow,
     SimPinRequired,
+    /// The device pack tried to repair lost incoming calls and gave up.
+    IncomingCallsFailed,
 }
 
 /// What the watcher of a machine's device services reports.

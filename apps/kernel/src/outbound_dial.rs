@@ -30,8 +30,9 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const ADDRESS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Delay before the next address is raced against attempts still in flight.
 const RACE_STAGGER: Duration = Duration::from_millis(250);
-/// Whole budget for a websocket TCP connect.
-const SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Whole budget for a websocket TCP connect. Allows lossy mobile links to
+/// complete TCP SYN retransmissions (1s + 2s + 4s RTO) without aborting early.
+const SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long the address that last connected to a host:port is tried first, so
 /// only the first call over a dead path pays for it.
@@ -68,6 +69,17 @@ fn remember_connected_address(netloc: String, address: SocketAddr) {
     families
         .get_or_insert_with(HashMap::new)
         .insert(netloc, (address, Instant::now()));
+}
+
+/// Drops remembered peer addresses after a network path change so fresh dials do not bias toward
+/// an address family that only worked on the previous network.
+pub(crate) fn clear_connected_addresses() {
+    let mut families = CONNECTED_ADDRESSES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(map) = families.as_mut() {
+        map.clear();
+    }
 }
 
 /// Interleaves families, starting with the address that last connected to

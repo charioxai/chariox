@@ -426,3 +426,46 @@ fn a_native_profile_in_error_is_rechecked_like_an_authenticated_one_except_codex
     profile.provider = "codex".to_string();
     assert!(!needs_validation(&profile, a_day_later), "codex");
 }
+
+#[test]
+fn row1435_authenticated_login_recheck_uses_10_minute_cadence() {
+    let dir = crate::test_support::TestTempDir::new("row1435-recheck-cadence");
+    let registry_path = dir.path().join("provider-accounts.json");
+    let registry = ProviderAccountProfileRegistry::open(&registry_path).unwrap();
+    registry
+        .migrate_effective_defaults(OWNER, dir.path())
+        .unwrap();
+    let mut profile = claude_profile(&registry, false);
+    let base_ms = 1_000_000;
+    profile.auth_state = ProviderAccountAuthState::Authenticated;
+    profile.last_validated_at_ms = Some(base_ms);
+
+    assert!(
+        !needs_validation(&profile, base_ms + LOGIN_RECHECK_MS),
+        "authenticated login must not recheck after 60s"
+    );
+    assert!(
+        !needs_validation(&profile, base_ms + 600_000 - 1),
+        "authenticated login must wait full 10-minute cadence"
+    );
+    assert!(
+        needs_validation(&profile, base_ms + 600_000),
+        "authenticated login rechecks at 10 minutes"
+    );
+
+    profile.auth_state = ProviderAccountAuthState::NotConfigured;
+    assert!(
+        needs_validation(&profile, base_ms + LOGIN_RECHECK_MS),
+        "signed-out login still rechecks after 60s"
+    );
+    profile.auth_state = ProviderAccountAuthState::Expired;
+    assert!(
+        needs_validation(&profile, base_ms + LOGIN_RECHECK_MS),
+        "expired login still rechecks after 60s"
+    );
+    profile.auth_state = ProviderAccountAuthState::Unknown;
+    assert!(
+        needs_validation(&profile, base_ms),
+        "unknown login checks immediately"
+    );
+}

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The relay connections a home kernel holds, and the one route every
 //! home-to-worker request for a leased agent takes over them.
 
@@ -59,6 +61,21 @@ impl ConnectedRelays {
         None
     }
 
+    /// Keep a private peer on the primary transport even with no relay socket.
+    /// A slice's separate connector still owns its own requests.
+    pub(crate) async fn state_for_peer(
+        &self,
+        config: &crate::config::DaemonConfig,
+        target: &chariox_relay::protocol::ClientTarget,
+    ) -> Option<SharedRelayClientState> {
+        if let Some(state) = self.state_for_config(config).await {
+            return Some(state);
+        }
+        let id = target.daemon_id.as_deref()?;
+        super::paired_worker(config, &self.primary, id).await?;
+        Some(Arc::clone(&self.primary))
+    }
+
     /// The relay connection that already reaches the worker (its identity and
     /// its cached peer key), else a temporary connection on the binding's
     /// relay. A temporary connection discovers the worker through relay
@@ -71,7 +88,7 @@ impl ConnectedRelays {
         response_timeout: Duration,
         authorize: impl Fn() -> Result<(), DaemonError> + Send + Sync,
     ) -> Result<RelayPeerResponseWaiter, DaemonError> {
-        match self.state_for_config(config).await {
+        match self.state_for_peer(config, &target).await {
             Some(relay_state) => {
                 enqueue_peer_request_via_connected_relay_authorized(
                     config,

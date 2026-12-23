@@ -25,10 +25,13 @@ export function createPrimaryTranscriptRuntimeStoreController<
   }
 
   const setLastScrollTop = (scrollTop: number) => {
-    lastTranscriptScrollTop = scrollTop
+    lastTranscriptScrollTop = Number.isFinite(scrollTop) && scrollTop >= 0 ? scrollTop : 0
   }
 
-  const entryWrapperY = (entryId: number) => transcriptRenderables.get(entryId)?.wrapper.y ?? null
+  const entryWrapperY = (entryId: number) => {
+    const y = transcriptRenderables.get(entryId)?.wrapper.y
+    return typeof y === "number" && Number.isFinite(y) ? y : null
+  }
 
   const setMountedTranscriptAgentId = (agentId: string | null) => {
     mountedTranscriptAgentId = agentId

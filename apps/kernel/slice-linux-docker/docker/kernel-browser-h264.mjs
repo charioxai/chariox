@@ -16,12 +16,16 @@ function baselineSps(nal) {
     if (nal[i] === 3 && nal[i-1] === 0 && nal[i-2] === 0) continue;
     input += bits(nal[i]);
   }
-  let at = 24; // profile, constraint flags and level
-  const flag = () => input[at++] === '1';
+  let at = 24, overflow = false; // profile, constraint flags and level
+  const flag = () => {
+    if (at >= input.length) { overflow = true; return false; }
+    return input[at++] === '1';
+  };
   const readUE = () => {
     const one = input.indexOf('1', at);
-    if (one < at || one - at > 31) { at = input.length; return -1; }
-    at = one + 1 + (one - at);
+    const end = one + 1 + (one - at);
+    if (one < at || one - at > 31 || end > input.length) { overflow = true; at = input.length; return -1; }
+    at = end;
     return parseInt(input.slice(one, at), 2) - 1;
   };
   readUE(); // parameter set id
@@ -48,7 +52,7 @@ function baselineSps(nal) {
   if (flag() || flag()) return null; // unsupported HRD parameters
   flag(); // pic_struct_present_flag
   // Only replace an absent restriction followed by a valid RBSP stop bit.
-  if (!/^010{0,7}$/.test(input.slice(at))) return null;
+  if (overflow || at >= input.length || !/^010{0,7}$/.test(input.slice(at))) return null;
   const output = input.slice(0, at) + '11' + [0, 0, 16, 16, 0, references].map(ue).join('') + '1';
   const data = [nal[0]];
   for (let i = 0; i < output.length; i += 8) {
@@ -60,16 +64,19 @@ function baselineSps(nal) {
 }
 
 export function lowDelayBaselineKey(data) {
+  if (typeof data !== 'string' || !data) return data;
   const bytes = Buffer.from(data, 'base64');
   const header = bytes.subarray(0, 4096);
   let offset = header.indexOf(startCode);
   while (offset >= 0) {
     const begin = offset + startCode.length;
+    if (begin >= bytes.length) break;
     const next = header.indexOf(startCode, begin);
     const type = bytes[begin] & 31;
     if (type === 1 || type === 5 || next < 0) break;
     if (type === 7) {
-      const end = bytes[next - 1] === 0 ? next - 1 : next;
+      let end = next;
+      while (end > begin && bytes[end - 1] === 0) end--;
       const sps = baselineSps(bytes.subarray(begin, end));
       if (!sps) break;
       return Buffer.concat([bytes.subarray(0, begin), sps, bytes.subarray(end)]).toString('base64');

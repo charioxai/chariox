@@ -395,7 +395,7 @@ function summarizeSnapshot(snapshot, manifest) {
     visibleTexts: entries.map((entry) => entry.text).filter(Boolean),
     queuedPrompts: queued.map((entry) => entry.queuedPrompt),
     queuedPromptStrips: queuedPromptStrips(snapshot),
-    waitingRoomRows: snapshot.waitingRoom?.rows ?? null,
+    roomListRows: snapshot.waitingRoom?.rows ?? null,
   }
 }
 
@@ -580,43 +580,43 @@ function assertBlobSnapshot(snapshot, manifest, summary) {
   )
 }
 
-function assertWaitingRoomSnapshot(snapshot, manifest) {
-  assert(snapshot.waitingRoom, 'snapshot should be detached in waiting room')
+function assertRoomListSnapshot(snapshot, manifest) {
+  assert(snapshot.waitingRoom, 'snapshot should be detached on the room list')
   const rows = Array.isArray(snapshot.waitingRoom.rows) ? snapshot.waitingRoom.rows : []
-  assert(rows.length > 0, 'waiting room should render at least one row')
+  assert(rows.length > 0, 'room list should render at least one row')
   const rowIds = rows.map((row) => row.id).filter(Boolean)
-  const idleRowId = `session:${manifest.waitingRoom?.idleSessionId}`
-  const doneRowId = `session:${manifest.waitingRoom?.doneSessionId}`
+  const idleRowId = `session:${manifest.roomList?.idleSessionId}`
+  const doneRowId = `session:${manifest.roomList?.doneSessionId}`
   assert(
     rowIds.includes(idleRowId),
-    `waiting room rows should include seeded idle session ${idleRowId}`,
+    `room list rows should include seeded idle session ${idleRowId}`,
   )
   assert(
     rowIds.includes(doneRowId),
-    `waiting room rows should include seeded done session ${doneRowId}`,
+    `room list rows should include seeded done session ${doneRowId}`,
   )
   const rowText = rows.map((row) => `${row.focused ? '> ' : '  '}${row.title ?? ''} ${row.value ?? ''}`.trimEnd())
   assert(
     rowText.some((line) => line.includes('wr-idle-parity')),
-    'waiting room rows should include idle session alias text',
+    'room list rows should include idle session alias text',
   )
   assert(
     rowText.some((line) => line.includes('wr-done-parity') || line.includes('DONE')),
-    'waiting room rows should include done session state',
+    'room list rows should include done session state',
   )
   const sessionRowText = rows
     .filter((row) => typeof row.id === 'string' && row.id.startsWith('session:'))
     .map((row) => `${row.title ?? ''} ${row.value ?? ''}`.trimEnd())
   assert(
     sessionRowText.every((line) => line.length <= 120),
-    `waiting room session row projection should stay bounded for visual drill summaries: ${sessionRowText.find((line) => line.length > 120)}`,
+    `room list session row projection should stay bounded for visual drill summaries: ${sessionRowText.find((line) => line.length > 120)}`,
   )
 }
 
 function assertParitySnapshot(snapshot, manifest, summary) {
   if (snapshot.waitingRoom) {
-    assert(Array.isArray(snapshot.waitingRoom.rows), 'waiting room snapshot should expose rows')
-    assert(snapshot.waitingRoom.rows.length > 0, 'waiting room should render at least one row')
+    assert(Array.isArray(snapshot.waitingRoom.rows), 'room list snapshot should expose rows')
+    assert(snapshot.waitingRoom.rows.length > 0, 'room list should render at least one row')
     return
   }
 
@@ -678,7 +678,7 @@ async function writeReport(manifest) {
       loadedHistoryBlobDetail: 'requires expand-history-blob and loaded-history-layout snapshots proving lazy history placeholders become loaded text entries',
       queuedPromptSteeringCancel: 'requires attached-initial and post-raw-steer snapshots plus narrow/wide terminal captures after raw PTY shortcut delivery',
       footersAndPromptArea: 'requires generated narrow/wide terminal screenshots and status/footer snapshot summaries',
-      waitingRoom: 'requires request-waiting-room snapshot with seeded idle/done rows and bounded session row summaries',
+      roomList: 'requires detached room-list snapshot with seeded idle/done rows and bounded session row summaries',
       queuedPromptStripProjection: 'automation snapshots expose queuedPromptStrips with selectedIndex, prompt text, status, attachment count, steer, and cancel actionability',
       queuedPromptActions: 'steer-queued and cancel-queued route through the same queued_prompt_action automation path as the TUI strip action handler',
     },
@@ -849,7 +849,7 @@ async function main() {
     } else if (options.action === 'assert-blobs') {
       assertBlobSnapshot(snapshot, manifest, summary)
     } else if (options.action === 'waiting-room') {
-      assertWaitingRoomSnapshot(snapshot, manifest)
+      assertRoomListSnapshot(snapshot, manifest)
     }
     const evidence = await writeEvidence(manifest, label, snapshot, summary)
     const captures = options.action === 'capture-layouts'

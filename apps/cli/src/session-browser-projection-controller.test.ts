@@ -35,7 +35,7 @@ test("session browser projection switches hotkey sections by attachment state", 
 
   assert.deepEqual(controller.hotkeySections().map((section) => section.title), ["Global", "Session"])
   attached = false
-  assert.deepEqual(controller.hotkeySections().map((section) => section.title), ["Global", "Waiting room"])
+  assert.deepEqual(controller.hotkeySections().map((section) => section.title), ["Global", "Room list"])
 })
 
 test("live session insertion keeps the selected session and subsequent arrows move normally", () => {

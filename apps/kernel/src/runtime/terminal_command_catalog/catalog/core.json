@@ -1,11 +1,11 @@
 [
-  {"id":"sudo","label":"/sudo","description":"Authorize one sudo turn with the Chariox passkey","value":"/sudo ","searchAliases":["sudo","elevate","critical approval"]},
+  {"id":"sudo","label":"/sudo","description":"Authorize one sudo turn with the Chariox passkey","value":"/sudo ","search_aliases":["sudo","elevate","critical approval"]},
   {
     "id": "meta",
     "label": "/meta",
     "description": "Start a temporary Meta mode task on the focused agent",
     "value": "/meta ",
-    "searchAliases": [
+    "search_aliases": [
       "meta mode",
       "metaagent",
       "planner",
@@ -19,7 +19,7 @@
     "label": "/loop",
     "description": "Run the iterate-until-done workflow immediately with a prompt",
     "value": "/loop ",
-    "searchAliases": [
+    "search_aliases": [
       "workflow",
       "iterate until done",
       "loop until done",
@@ -32,7 +32,7 @@
     "label": "/goal",
     "description": "Run the planner-worker-reviewer workflow immediately with a prompt",
     "value": "/goal ",
-    "searchAliases": [
+    "search_aliases": [
       "workflow",
       "planner worker reviewer",
       "implementation goal",
@@ -48,7 +48,7 @@
     "examples": [
       "/wait-in 15 Check the latest build"
     ],
-    "searchAliases": [
+    "search_aliases": [
       "remind agent",
       "delayed prompt",
       "continue later",
@@ -63,7 +63,7 @@
     "examples": [
       "/wait-every 30 Report progress"
     ],
-    "searchAliases": [
+    "search_aliases": [
       "recurring prompt",
       "repeat reminder",
       "continue periodically",
@@ -82,7 +82,7 @@
       "/trigger notification Release pipeline-2 Summarize what failed",
       "/trigger list"
     ],
-    "searchAliases": [
+    "search_aliases": [
       "agent trigger",
       "schedule trigger",
       "recurring prompt",
@@ -116,7 +116,7 @@
         "description": "List available sessions",
         "value": "/session list",
         "surfaces": ["session", "room_list"],
-        "searchAliases": [
+        "search_aliases": [
           "active sessions",
           "join existing session",
           "remote sessions",
@@ -132,7 +132,7 @@
         "label": "status",
         "description": "Show current session owner, runtime placement, live sync, and blockers",
         "value": "/session status",
-        "searchAliases": [
+        "search_aliases": [
           "session info",
           "session inspect",
           "home kernel",
@@ -168,7 +168,7 @@
     "label": "/room",
     "description": "Inspect and control the current Room environment",
     "value": "/room ",
-    "searchAliases": [
+    "search_aliases": [
       "room environment",
       "shared browser",
       "shared computer"
@@ -179,7 +179,7 @@
         "label": "status",
         "description": "Show Room environment lifecycle, health, viewport, focused tab, actors, input ownership, and latest action",
         "value": "/room status",
-        "searchAliases": [
+        "search_aliases": [
           "room environment",
           "browser status",
           "computer status",
@@ -196,7 +196,7 @@
           "/room bind desktop",
           "/room bind slice-7"
         ],
-        "searchAliases": [
+        "search_aliases": [
           "bind slice",
           "room slice",
           "environment slice",
@@ -213,7 +213,7 @@
           "/room start",
           "/room start 1440x900 2"
         ],
-        "searchAliases": [
+        "search_aliases": [
           "start browser",
           "start computer",
           "start environment"
@@ -224,7 +224,7 @@
         "label": "stop",
         "description": "Stop the Room Environment while preserving its identity",
         "value": "/room stop",
-        "searchAliases": [
+        "search_aliases": [
           "stop browser",
           "stop computer",
           "stop environment"
@@ -235,7 +235,7 @@
         "label": "retry",
         "description": "Retry a failed Room Environment with a fresh runtime generation",
         "value": "/room retry",
-        "searchAliases": [
+        "search_aliases": [
           "restart browser",
           "retry computer",
           "recover environment"
@@ -246,7 +246,7 @@
         "label": "reconnect",
         "description": "Reconnect this TUI to the Room event stream and resume from its last received event",
         "value": "/room reconnect",
-        "searchAliases": [
+        "search_aliases": [
           "reconnect room",
           "resume events",
           "recover terminal"
@@ -257,7 +257,7 @@
         "label": "view",
         "description": "Open the focused agent's Room Environment in the authenticated Chariox Cloud Web View",
         "value": "/room view",
-        "searchAliases": [
+        "search_aliases": [
           "view room",
           "open browser",
           "open computer",
@@ -269,7 +269,7 @@
         "label": "screenshot",
         "description": "Capture the Room Environment and save a verified PNG on this TUI host",
         "value": "/room screenshot",
-        "searchAliases": [
+        "search_aliases": [
           "capture screen",
           "save screenshot",
           "computer image"
@@ -287,7 +287,7 @@
           "/room browser activate tab-2",
           "/room browser close tab-1"
         ],
-        "searchAliases": [
+        "search_aliases": [
           "browser back",
           "browser forward",
           "reload tab",
@@ -307,7 +307,7 @@
           "/room takeover",
           "/room takeover tab tab-1"
         ],
-        "searchAliases": [
+        "search_aliases": [
           "take control",
           "input ownership",
           "control browser",
@@ -323,7 +323,7 @@
           "/room release",
           "/room release tab tab-1"
         ],
-        "searchAliases": [
+        "search_aliases": [
           "release control",
           "release input",
           "unlock browser",
@@ -338,7 +338,7 @@
         "examples": [
           "/room cancel action-7"
         ],
-        "searchAliases": [
+        "search_aliases": [
           "cancel browser action",
           "cancel computer action",
           "stop agent input",
@@ -354,7 +354,7 @@
           "/room save restart",
           "/room save shutdown"
         ],
-        "searchAliases": [
+        "search_aliases": [
           "save and restart agents",
           "save and shut down slice",
           "persist Room environment"
@@ -373,7 +373,7 @@
         "label": "spawn",
         "description": "Spawn local, remote, or slice agents; choose slice off, new, or reuse existing in the dialog",
         "value": "/agent spawn",
-        "searchAliases": [
+        "search_aliases": [
           "new agent",
           "remote agent",
           "slice agent",
@@ -437,7 +437,7 @@
         "label": "list",
         "description": "List all agents in the session",
         "value": "/agent list",
-        "searchAliases": [
+        "search_aliases": [
           "where agents run",
           "agent placement",
           "session agents",
@@ -452,7 +452,7 @@
         "label": "inspect",
         "description": "Show agent placement, grants, and sync state; aliases /agent info and /agent show",
         "value": "/agent inspect ",
-        "searchAliases": [
+        "search_aliases": [
           "where does this run",
           "where agent runs",
           "agent placement",
@@ -476,7 +476,7 @@
         "label": "task",
         "description": "View or control the focused agent's Meta mode task",
         "value": "/agent task ",
-        "searchAliases": [
+        "search_aliases": [
           "meta mode task",
           "metaagent task",
           "planner task",
@@ -733,7 +733,7 @@
         "description": "Open home authority, worker runs, slices, home-proxy tools, and live sync readiness",
         "value": "/kernel remote-runtime",
         "surfaces": ["session", "room_list"],
-        "searchAliases": [
+        "search_aliases": [
           "remote runtime",
           "remote readiness",
           "home proxy",
@@ -770,7 +770,7 @@
         "description": "Alias for /kernel remote-runtime",
         "value": "/kernel runtime",
         "surfaces": ["session", "room_list"],
-        "searchAliases": [
+        "search_aliases": [
           "remote runtime",
           "remote readiness",
           "home proxy",
@@ -818,7 +818,7 @@
         "description": "List live kernels and worker readiness for a machine",
         "value": "/machine kernels ",
         "surfaces": ["session", "room_list"],
-        "searchAliases": [
+        "search_aliases": [
           "worker readiness",
           "remote readiness",
           "provider cli missing",

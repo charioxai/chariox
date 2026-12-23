@@ -850,3 +850,183 @@ async fn the_rentals_toggle_alone_decides_even_for_a_sudo_task() {
     );
     waiting.abort();
 }
+
+#[tokio::test]
+async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_after_revoke() {
+    let f = fixture_with_options(None, true);
+    let backend = Arc::new(crate::messages::sms_backend::MockSmsBackend::capable(
+        "mock-modem",
+    ));
+    f.state.set_messages_backend(Arc::clone(&backend) as _);
+
+    let session_id = f.run.session_id().to_string();
+    let agent_id = f
+        .run
+        .agent_instance_id()
+        .expect("fixture agent id")
+        .to_string();
+
+    // Without /sudo or a standing grant, sending an SMS waits on an sms_reply_approval card.
+    let gated = f
+        .state
+        .dispatch_meta_runtime_tool_call_for_agent(
+            &session_id,
+            &agent_id,
+            crate::transport::runtime_tools::MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000424", "body": "Before sudo" }),
+        )
+        .await
+        .expect("gated send returns approval_requested");
+    assert_eq!(gated.payload["kind"], "approval_requested");
+    assert!(
+        backend.sent_messages().is_empty(),
+        "nothing sent without /sudo or standing grant"
+    );
+
+    // Inside a live /sudo turn, chariox.messages.send skips sms_reply_approval and sends at once.
+    let turn = running(&f);
+    let sent = f
+        .state
+        .dispatch_meta_runtime_tool_call_for_agent(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::transport::runtime_tools::MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000424", "body": "Sent under sudo" }),
+        )
+        .await
+        .expect("sudo send succeeds without approval card");
+    assert_eq!(sent.payload["kind"], "sent", "{}", sent.payload);
+    assert_eq!(backend.sent_messages().len(), 1);
+    assert_eq!(backend.sent_messages()[0].2, "Sent under sudo");
+
+    // A text to another kernel's phone leaves under the window, so that kernel knows the person
+    // approved it; any other request keeps the agent's own identity.
+    let reach = format!(
+        "{}{}",
+        crate::runtime::state::reach::REACH_PREFIX,
+        f.run.id()
+    );
+    let text = LocalDaemonRequest::Messages(crate::local::MessagesRequest {
+        command: crate::local::MessagesCommand::Send {
+            to: "+15550000424".into(),
+            body: "Through another kernel".into(),
+        },
+    });
+    let list = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
+    assert_eq!(f.state.forwarding_grant_id(&reach, &text), turn.entry_id);
+    assert_eq!(f.state.forwarding_grant_id(&reach, &list), reach);
+
+    // Once /sudo ends, the sms_reply_approval gate returns immediately.
+    f.state
+        .revoke_sudo(None, Some(&turn.entry_id), "test_done")
+        .unwrap();
+    let gated_again = f
+        .state
+        .dispatch_meta_runtime_tool_call_for_agent(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::transport::runtime_tools::MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000424", "body": "After sudo" }),
+        )
+        .await
+        .expect("post-sudo send asks for approval again");
+    assert_eq!(gated_again.payload["kind"], "approval_requested");
+    assert_eq!(
+        backend.sent_messages().len(),
+        1,
+        "post-sudo send must not bypass approval"
+    );
+    assert_eq!(f.state.forwarding_grant_id(&reach, &text), reach);
+}
+
+/// Row 1336: the other kernel keeps a text's receipt under the window it was sent under. The agent
+/// that sent it reads it back as the same caller, during /sudo and after, and nothing is sent again.
+#[tokio::test]
+async fn a_text_sent_through_another_kernel_under_sudo_has_a_readable_receipt() {
+    use crate::transport::relay_client::forwarded_answer;
+    let f = fixture_with_options(None, true);
+    let window = running(&f);
+    let caller = format!(
+        "{}{}",
+        crate::runtime::state::reach::REACH_PREFIX,
+        f.run.id()
+    );
+
+    // The kernel with the phone.
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.daemon_id = "phone-kernel".into();
+    let app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
+    let owner = crate::runtime::self_host_terminal_grants::owner_user_id(app.config());
+    let phone = crate::runtime::router::CommandRouter::with_interactive_capacity(
+        Arc::new(tokio::sync::Mutex::new(app)),
+        8,
+    );
+    let backend = Arc::new(crate::messages::sms_backend::MockSmsBackend::capable(
+        "mock-modem",
+    ));
+    phone
+        .runtime_state()
+        .set_messages_backend(Arc::clone(&backend) as _);
+    let forward = |command_id: &'static str, request: LocalDaemonRequest| {
+        let identity = f
+            .state
+            .forwarding_identity(&caller, "phone-kernel", command_id, &request);
+        let (phone, owner) = (&phone, owner.as_str());
+        async move { forwarded_answer(phone, owner, &identity, command_id, request).await }
+    };
+    let status_of = |command_id: &str| {
+        LocalDaemonRequest::GetGatewayCommandStatus(crate::local::GetGatewayCommandStatusRequest {
+            command_id: command_id.into(),
+        })
+    };
+
+    let sent = forward(
+        "text-1",
+        LocalDaemonRequest::Messages(crate::local::MessagesRequest {
+            command: crate::local::MessagesCommand::Send {
+                to: "+15550000424".into(),
+                body: "Through another kernel".into(),
+            },
+        }),
+    )
+    .await
+    .expect("a /sudo text is sent");
+    assert_eq!(sent["Messages"]["result"]["kind"], "sent", "{sent}");
+
+    let receipt = |answer: Result<serde_json::Value, String>| {
+        let answer = answer.expect("the sender reads its receipt");
+        let status = answer["GatewayCommandStatus"]["status"].clone();
+        assert_eq!(status["state"], "ran", "{status}");
+        status
+    };
+    let live = receipt(forward("status-1", status_of("text-1")).await);
+    assert!(
+        live.to_string().contains("Through another kernel"),
+        "{live}"
+    );
+    f.state
+        .revoke_sudo(None, Some(&window.entry_id), "test_done")
+        .unwrap();
+    assert_eq!(
+        receipt(forward("status-2", status_of("text-1")).await),
+        live
+    );
+    assert_eq!(
+        backend.sent_messages().len(),
+        1,
+        "a status read sends nothing"
+    );
+
+    // Only that command, for that caller, on that kernel.
+    for (id, kernel, command) in [
+        (caller.as_str(), "phone-kernel", "text-2"),
+        (caller.as_str(), "other-kernel", "text-1"),
+        ("reach:another-run", "phone-kernel", "text-1"),
+    ] {
+        assert_eq!(
+            f.state
+                .forwarding_identity(id, kernel, "status-3", &status_of(command)),
+            id
+        );
+    }
+}

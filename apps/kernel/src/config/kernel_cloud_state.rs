@@ -10,6 +10,8 @@ struct KernelCloudState {
     profile: Option<PersistedCloudRelayProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     former_cloud_kernel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signed_out_owner_user_id: Option<String>,
     relay_url: Option<String>,
     relay_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -22,7 +24,7 @@ impl DaemonConfig {
     pub(super) fn kernel_cloud_state_exists(&self) -> bool {
         self.kernel_cloud_state_path().exists()
     }
-    pub(super) fn try_load_kernel_cloud_state(
+    pub(crate) fn try_load_kernel_cloud_state(
         &mut self,
         relay_override: bool,
     ) -> Result<(), DaemonError> {
@@ -61,6 +63,7 @@ impl DaemonConfig {
             .and_then(PersistedCloudRelayProfile::enrolled_kernel_id)
             .map(str::to_owned);
         self.former_cloud_kernel_id = state.former_cloud_kernel_id;
+        self.signed_out_owner_user_id = state.signed_out_owner_user_id;
         if !relay_override {
             self.cloud_relay = state.profile;
             self.relay_url = state.relay_url;
@@ -105,6 +108,7 @@ impl DaemonConfig {
             kernel_id: self.daemon_id.clone(),
             profile: self.cloud_relay.clone(),
             former_cloud_kernel_id: self.former_cloud_kernel_id.clone(),
+            signed_out_owner_user_id: self.signed_out_owner_user_id.clone(),
             relay_url: self.relay_url.clone(),
             relay_token: self.relay_token.clone(),
             cloud_store_url: self.cloud_store_url.clone(),

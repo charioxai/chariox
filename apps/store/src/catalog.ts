@@ -175,6 +175,13 @@ interface ParsedManifest {
   runtime?: { engine?: string };
   capabilities?: {
     network?: Array<{ origin?: string; methods?: string[] }>;
+    tcp?: {
+      allowedPorts?: number[];
+      allowDynamicHosts?: boolean;
+      dnsSrvPrefixes?: string[];
+      requireTls?: boolean;
+      allowStartTls?: boolean;
+    };
     externalFiles?: string[];
     agents?: unknown[];
     clipboard?: string[];
@@ -182,6 +189,7 @@ interface ParsedManifest {
     connections?: Array<{ generator?: string; actions?: string[] }>;
     eventRouting?: { generator?: string; incoming?: string[] };
     workspace?: { credential?: string };
+    deviceCamera?: boolean;
   };
 }
 
@@ -209,6 +217,38 @@ export function summarizeManifestAccess(manifest: ParsedManifest): string[] {
     if (origins.length > 0) {
       lines.push(`Network access to ${origins.join(", ")}`);
     }
+  }
+  if (caps.tcp && typeof caps.tcp === "object") {
+    const dynamic = caps.tcp.allowDynamicHosts === true;
+    const ports = Array.from(
+      new Set(
+        (Array.isArray(caps.tcp.allowedPorts) ? caps.tcp.allowedPorts : []).filter(
+          (port): port is number => typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535,
+        ),
+      ),
+    ).sort((a, b) => a - b);
+    if (dynamic) {
+      if (ports.length === 0) {
+        lines.push("Looks up DNS records for any server");
+      } else {
+        const suffix = ports.length === 1 ? `port ${ports[0]}` : `ports ${ports.join(", ")}`;
+        lines.push(`Connects to any server (${suffix})`);
+      }
+    } else {
+      const prefixes = Array.from(
+        new Set(
+          (Array.isArray(caps.tcp.dnsSrvPrefixes) ? caps.tcp.dnsSrvPrefixes : [])
+            .filter((prefix): prefix is string => typeof prefix === "string" && prefix.trim().length > 0)
+            .map(prefix => prefix.trim()),
+        ),
+      );
+      if (prefixes.length > 0) {
+        lines.push(`Looks up DNS SRV records (${prefixes.join(", ")})`);
+      }
+    }
+  }
+  if (caps.deviceCamera === true) {
+    lines.push("Use this machine's camera");
   }
   if (Array.isArray(caps.connections) && caps.connections.length > 0) {
     const names = caps.connections

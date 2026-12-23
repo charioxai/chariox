@@ -5,7 +5,7 @@
     "description": "Discover, install, inspect, reconnect, and remove kernel notification services",
     "value": "/notifications",
     "surfaces": ["session", "room_list"],
-    "searchAliases": ["notification center", "events", "AEGS", "event connections"],
+    "search_aliases": ["notification center", "events", "AEGS", "event connections"],
     "children": [
       {
         "id": "notifications-catalog",

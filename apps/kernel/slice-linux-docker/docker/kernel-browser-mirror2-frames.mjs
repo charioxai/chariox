@@ -13,7 +13,7 @@ export const rebaseId = (id, slot) => slot ? `n${slot * FRAME_SLOT + Number(id.s
 export const rebaseKey = (key, slot) => slot ? `r${slot * KEY_SLOT + Number(key.slice(1))}` : key;
 export const slotOf = id => Math.floor(Number(id.slice(1)) / FRAME_SLOT);
 export const localId = id => `n${Number(id.slice(1)) % FRAME_SLOT}`;
-const rebaseCss = (text, slot) => text.replace(/mr:r([0-9]{1,6})/g, (_, n) => `mr:${rebaseKey(`r${n}`, slot)}`);
+const rebaseCss = (text, slot) => text.replace(/mr:r([0-9]{1,6})(?![0-9])/g, (_, n) => `mr:${rebaseKey(`r${n}`, slot)}`);
 
 // Schema-driven rebasing (audit 2026-10-10 step 5): every field of a child record, op and delta is
 // named here with how it carries ids, resource keys or CSS; an unnamed field is refused, so a new
@@ -60,14 +60,36 @@ export class MirrorFrames {
     const find = node => node.frame.id === world.frame?.id ? node : (node.childFrames ?? []).map(find).find(Boolean);
     const below = node => (node.childFrames ?? []).flatMap(child => [child.frame, ...below(child)]);
     const { targetInfos = [] } = await world.connection.send('Target.getTargets');
-    const candidates = [...below(find(frameTree) ?? frameTree), ...targetInfos.filter(t => t.type === 'iframe').map(t => ({ id: t.targetId, url: t.url, oopif: true }))];
+    const seen = new Set();
+    const unique = list => list.filter(frame => frame?.id && !seen.has(frame.id) && (seen.add(frame.id), true));
+    const inProcess = unique(below(find(frameTree) ?? frameTree));
+    const browser = this.mirror?.host?.browser;
+    const tabTargetId = browser?.targetsBySession?.get?.(world.sessionId)
+      ?? browser?.frameSessions?.sessions?.get?.(world.sessionId)?.targetId ?? null;
+    const sameTabOopif = [], otherOopif = [];
+    for (const target of targetInfos) {
+      if (target?.type !== 'iframe' || !target.targetId || seen.has(target.targetId)) continue;
+      seen.add(target.targetId);
+      const entry = { id: target.targetId, url: target.url, oopif: true };
+      const ownerTarget = tabTargetId ? browser?.targetsByFrame?.get?.(target.targetId) : null;
+      if (tabTargetId && ownerTarget === tabTargetId) sameTabOopif.push(entry);
+      else if (tabTargetId && ownerTarget && ownerTarget !== tabTargetId) continue;
+      else otherOopif.push(entry);
+    }
+    const candidates = [...inProcess, ...sameTabOopif, ...otherOopif];
     const owners = new Map();
-    for (const frame of candidates.slice(0, 64)) {
+    for (const frame of candidates.slice(0, 256)) {
+      if (owners.size >= 64) break;
       try {
         const { backendNodeId } = await world.connection.send('DOM.getFrameOwner', { frameId: frame.id }, world.sessionId);
         const { object } = await world.connection.send('DOM.resolveNode', { backendNodeId, executionContextId: world.contextId }, world.sessionId);
-        const reply = await world.connection.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(){return ${world.ref}.idOfNode.call(this)}`, returnByValue: true }, world.sessionId, { timeoutMs: world.patience?.() });
-        await world.connection.send('Runtime.releaseObject', { objectId: object.objectId }, world.sessionId).catch(() => {});
+        if (!object?.objectId) continue;
+        let reply;
+        try {
+          reply = await world.connection.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(){return ${world.ref}.idOfNode.call(this)}`, returnByValue: true }, world.sessionId, { timeoutMs: world.patience?.() });
+        } finally {
+          await world.connection.send('Runtime.releaseObject', { objectId: object.objectId }, world.sessionId).catch(() => {});
+        }
         const id = reply.result?.value;
         if (typeof id === 'string' && /^n[1-9][0-9]*$/.test(id)) owners.set(id, frame); else this.failed('owner_id', id);
       } catch (error) { if (!frame.oopif) this.failed('owner', error); }
@@ -105,11 +127,24 @@ export class MirrorFrames {
   // Stylesheets the child's CSSOM cannot read: CDP reads them in the child's own
   // session; the CSS op is rebased into the frame slot like its records.
   async sheetOps(child, slot, sheets = []) {
-    const ops = [];
-    for (const { id, url } of sheets) {
-      // An incomplete copy is never published: the verdict reaches the caller, which shows the frame as video.
-      const text = await this.mirror.crossOriginSheet(child, url).catch(error => { if (error?.mirrorReason === 'css_incomplete') throw error; this.failed('sheet', error); return null; });
-      if (text !== null) ops.push(rebaseOp({ op: 'css', id, css: text }, slot));
+    const ops = [], reads = new Map();
+    const read = url => {
+      if (!reads.has(url)) {
+        reads.set(url, this.mirror.crossOriginSheet(child, url).catch(error => {
+          if (error?.mirrorReason === 'css_incomplete') throw error;
+          this.failed('sheet', error);
+          return null;
+        }));
+      }
+      return reads.get(url);
+    };
+    for (let at = 0; at < sheets.length; at += 4) {
+      const batch = await Promise.all(sheets.slice(at, at + 4).map(async ({ id, url }) => {
+        // An incomplete copy is never published: the verdict reaches the caller, which shows the frame as video.
+        const text = await read(url);
+        return text !== null ? [rebaseOp({ op: 'css', id, css: text }, slot)] : [];
+      }));
+      ops.push(...batch.flat());
     }
     return ops;
   }
@@ -268,29 +303,34 @@ export class MirrorFrames {
       if(!Number.isSafeInteger(base.scroll_gen)&&!Number.isSafeInteger(extra?.scroll_gen))return base;
       return {...base,scroll_gen:(Number.isSafeInteger(base.scroll_gen)?base.scroll_gen:0)+(Number.isSafeInteger(extra?.scroll_gen)?extra.scroll_gen:0)};
     };
-    for(const [owner,entry] of stream.frames){
+    const currentChild = async entry => await this.loaderId(entry.child).catch(() => null) === entry.loaderId;
+    for(const [owner,entry] of [...stream.frames]){
+      if(stream.frames.get(owner)!==entry)continue;
       const host=this.hostWorld(stream,entry),at=entry.hostSlot?placed.get(entry.hostSlot):{offset:[0,0],distorted:false,page_origin:null};
       if(!host||!at)continue;
-      if(await this.loaderId(entry.child) !== entry.loaderId) continue;
-      await this.mirror.protectTargets(entry.child,tab,policy,`frame:${entry.child.frame.id}:${entry.loaderId}:`);
-      // A frame owner with no visible box (a 0x0 iframe in a closed dialog) holds no region; it must not fail the page's others.
-      const geometry=await this.mirror.evaluate(host,`${host.ref}.regionShape(${JSON.stringify(entry.hostSlot?localId(owner):owner)})`).catch(error=>{if(error?.message==='MP-11: mirror observation unavailable')return null;throw error;});
-      if(!geometry)continue;
-      // The crop maps a child's rectangle into the page by translation only: no region inside a rotated/scaled owner (opacity, filter and blending do not move pixels).
-      if(geometry.moved)continue;
-      const [hx,hy]=at.offset,distorted=geometry.distorted||at.distorted,content=[geometry.contentBox[0]+hx,geometry.contentBox[1]+hy,geometry.contentBox[2],geometry.contentBox[3]];
-      let clip=[geometry.clip[0]+hx,geometry.clip[1]+hy,geometry.clip[2],geometry.clip[3]];
-      if(at.clip)clip=intersect(clip,at.clip);
-      const page_origin=entry.hostSlot?mergeOrigin(at.page_origin,geometry.page_origin):(geometry.page_origin??null);
-      placed.set(entry.slot,{offset:[content[0],content[1]],clip:intersect(content,clip),distorted,page_origin});
-      const boxes=(await this.mirror.evaluate(entry.child,`${entry.child.ref}.regionBoxes()`)).filter(b=>!stream.frames.has(rebaseId(b.id,entry.slot)));
-      if(await this.loaderId(entry.child) !== entry.loaderId) continue;
-      const [ox,oy,w,h]=content;
-      for(const b of boxes){
-        const [x,y,bw,bh]=b.clip,left=Math.max(x+ox,ox,clip[0]),top=Math.max(y+oy,oy,clip[1]);
-        const right=Math.min(x+ox+bw,ox+w,clip[0]+clip[2]),bottom=Math.min(y+oy+bh,oy+h,clip[1]+clip[3]);
-        const boxOrigin=mergeOrigin(page_origin,b.page_origin);
-        if(right>left&&bottom>top)out.push({id:rebaseId(b.id,entry.slot),box:[b.box[0]+ox,b.box[1]+oy,b.box[2],b.box[3]],clip:[left,top,right-left,bottom-top],distorted:b.distorted||distorted,media:b.media===true,...(boxOrigin?{page_origin:boxOrigin}:{})});
+      if(!await currentChild(entry)) continue;
+      try {
+        await this.mirror.protectTargets(entry.child,tab,policy,`frame:${entry.child.frame.id}:${entry.loaderId}:`);
+        // A frame owner with no visible box (a 0x0 iframe in a closed dialog) holds no region; it must not fail the page's others.
+        const geometry=await this.mirror.evaluate(host,`${host.ref}.regionShape(${JSON.stringify(entry.hostSlot?localId(owner):owner)})`).catch(error=>{if(error?.message==='MP-11: mirror observation unavailable')return null;throw error;});
+        if(!geometry||geometry.moved)continue;
+        const [hx,hy]=at.offset,distorted=geometry.distorted||at.distorted,content=[geometry.contentBox[0]+hx,geometry.contentBox[1]+hy,geometry.contentBox[2],geometry.contentBox[3]];
+        let clip=[geometry.clip[0]+hx,geometry.clip[1]+hy,geometry.clip[2],geometry.clip[3]];
+        if(at.clip)clip=intersect(clip,at.clip);
+        const page_origin=entry.hostSlot?mergeOrigin(at.page_origin,geometry.page_origin):(geometry.page_origin??null);
+        const boxes=(await this.mirror.evaluate(entry.child,`${entry.child.ref}.regionBoxes()`)).filter(b=>!stream.frames.has(rebaseId(b.id,entry.slot)));
+        if(!await currentChild(entry)) continue;
+        placed.set(entry.slot,{offset:[content[0],content[1]],clip:intersect(content,clip),distorted,page_origin});
+        const [ox,oy,w,h]=content;
+        for(const b of boxes){
+          const [x,y,bw,bh]=b.clip,left=Math.max(x+ox,ox,clip[0]),top=Math.max(y+oy,oy,clip[1]);
+          const right=Math.min(x+ox+bw,ox+w,clip[0]+clip[2]),bottom=Math.min(y+oy+bh,oy+h,clip[1]+clip[3]);
+          const boxOrigin=mergeOrigin(page_origin,b.page_origin);
+          if(right>left&&bottom>top)out.push({id:rebaseId(b.id,entry.slot),box:[b.box[0]+ox,b.box[1]+oy,b.box[2],b.box[3]],clip:[left,top,right-left,bottom-top],distorted:b.distorted||distorted,media:b.media===true,...(boxOrigin?{page_origin:boxOrigin}:{})});
+        }
+      } catch (error) {
+        const hostEntry = entry.hostSlot ? stream.frameSlots.get(entry.hostSlot) : null;
+        if (await currentChild(entry) && (!entry.hostSlot || hostEntry && await currentChild(hostEntry))) throw error;
       }
     }
     return out;
@@ -310,7 +350,7 @@ export class MirrorFrames {
         const origin = await this.origin(stream, entry, parent);
         const boxes = await this.mirror.evaluate(entry.child, `${entry.child.ref}.opaqueBoxes()`);
         const place = box => [origin[0] + (origin[2] ?? 1) * box[0], origin[1] + (origin[3] ?? 1) * box[1], (origin[2] ?? 1) * box[2], (origin[3] ?? 1) * box[3]];
-        for (const { id, box, ink, distorted, tag, foreign } of boxes) if (!foreign || !stream.frames.has(rebaseId(id, entry.slot))) out.push({ id: rebaseId(id, entry.slot), box: place(box), ...(ink ? { ink: place(ink) } : {}), ...(distorted ? { distorted, tag } : {}) });
+        for (const { id, box, ink, distorted, tag, foreign, posterOnly } of boxes) if (!foreign || !stream.frames.has(rebaseId(id, entry.slot))) out.push({ id: rebaseId(id, entry.slot), box: place(box), ...(ink ? { ink: place(ink) } : {}), ...(foreign ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(distorted ? { distorted, tag } : {}) });
       } catch {}
     }
     return out;

@@ -27,7 +27,6 @@ pub struct WorkflowCodeApplyReport {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub queue_ids: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde(alias = "watchdog_ids")]
     pub schedule_ids: BTreeMap<String, String>,
     pub canvas_layout_applied: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -1027,3 +1027,63 @@ fn ending_session_clears_tracked_provider_processes() {
         .expect("provider processes should list")
         .is_empty());
 }
+
+#[test]
+fn provider_process_gc_reaps_idle_external_assistant_run_even_when_attached() {
+    let mut app =
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
+    let worktree = crate::test_support::TestWorktree::new("process-gc-external-assistant");
+    let mut request = worktree.session_request().with_hidden(true);
+    request.assistant = Some(crate::session::SessionAssistant::new("Assistant".into()));
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(request)
+        .expect("assistant session create should succeed");
+    let _attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(AttachRequest::new(
+            session.id(),
+            "assistant-client-1",
+            ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("assistant session should attach");
+
+    let run_request = LaunchProviderRequest::new(
+        session.id(),
+        "claude",
+        "claude",
+        "default",
+        "claude-sonnet-5-5",
+    )
+    .with_agent_id(agent.id());
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        "provider-run-external-assistant-idle",
+        &run_request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "claude:stream-json".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    run.mark_running();
+    app.providers.write().insert_run_for_test(run.clone());
+
+    let future_now = run.last_activity_at_ms().saturating_add(500);
+    let summary = app
+        .reap_idle_provider_processes(future_now, 50)
+        .expect("provider process gc should succeed");
+
+    assert_eq!(summary.tracked_processes_reaped, 1);
+    assert_eq!(
+        app.providers()
+            .get_run(run.id())
+            .expect("external assistant run should remain stored")
+            .state(),
+        ProviderRunState::Ended,
+        "idle external assistant run (like Claude) must retire after provider_process_idle_ttl_ms"
+    );
+}

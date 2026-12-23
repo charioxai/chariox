@@ -408,6 +408,35 @@ fn pause_after_spawn_for_test() {
     }
 }
 
+#[cfg(target_os = "linux")]
+const CLAUDE_MIMALLOC_PURGE_DELAY_ENV: &str = "MIMALLOC_PURGE_DELAY";
+#[cfg(target_os = "linux")]
+const CLAUDE_IDLE_MIMALLOC_PURGE_DELAY: &str = "-1";
+
+/// Disables mimalloc's 10 Hz background `mi-scavenger` purge thread in idle
+/// Claude CLI processes on Linux unless the owner explicitly configured or
+/// cleared `MIMALLOC_PURGE_DELAY`.
+#[cfg(target_os = "linux")]
+fn apply_claude_idle_allocator_env(
+    command: &mut std::process::Command,
+    inherited_purge_delay: Option<&std::ffi::OsStr>,
+    env_remove: &[String],
+) {
+    let explicitly_configured = command
+        .get_envs()
+        .any(|(name, value)| name == CLAUDE_MIMALLOC_PURGE_DELAY_ENV && value.is_some());
+    let explicitly_removed = env_remove
+        .iter()
+        .any(|name| name == CLAUDE_MIMALLOC_PURGE_DELAY_ENV);
+    let inherited_non_empty = inherited_purge_delay.is_some_and(|value| !value.is_empty());
+    if !explicitly_configured && !explicitly_removed && !inherited_non_empty {
+        command.env(
+            CLAUDE_MIMALLOC_PURGE_DELAY_ENV,
+            CLAUDE_IDLE_MIMALLOC_PURGE_DELAY,
+        );
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Preserve the existing spawn_claude_child operation signature and explicit context arguments"
@@ -468,6 +497,12 @@ pub(super) fn spawn_claude_child(
     for (name, value) in provider_credential_env.iter() {
         command.env(name, value);
     }
+    #[cfg(target_os = "linux")]
+    apply_claude_idle_allocator_env(
+        &mut command,
+        std::env::var_os(CLAUDE_MIMALLOC_PURGE_DELAY_ENV).as_deref(),
+        env_remove,
+    );
     crate::provider::process_owner::stamp(&mut command);
     // Row 554: what the agent's tools leave running is attributable to this run, wherever it is
     // reparented to. Run ids repeat from kernel to kernel: the owner marker above tells them apart.
@@ -837,6 +872,156 @@ pub(super) mod tests {
         assert!(
             reaped.is_some(),
             "Claude was not reaped once its end was over"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn command_env_value<'a>(
+        command: &'a std::process::Command,
+        key: &str,
+    ) -> Option<Option<&'a std::ffi::OsStr>> {
+        command
+            .get_envs()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claude_idle_allocator_env_sets_purge_delay_minus_one_by_default() {
+        let mut command = std::process::Command::new("/bin/true");
+        super::apply_claude_idle_allocator_env(&mut command, None, &[]);
+        assert_eq!(
+            command_env_value(&command, super::CLAUDE_MIMALLOC_PURGE_DELAY_ENV),
+            Some(Some(std::ffi::OsStr::new("-1")))
+        );
+
+        // An empty inherited value is ignored by mimalloc (falls back to 100 ms),
+        // so Chariox still applies `-1`.
+        let mut empty_inherited = std::process::Command::new("/bin/true");
+        super::apply_claude_idle_allocator_env(
+            &mut empty_inherited,
+            Some(std::ffi::OsStr::new("")),
+            &[],
+        );
+        assert_eq!(
+            command_env_value(&empty_inherited, super::CLAUDE_MIMALLOC_PURGE_DELAY_ENV),
+            Some(Some(std::ffi::OsStr::new("-1")))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claude_idle_allocator_env_preserves_explicit_owner_and_inherited_settings() {
+        // Explicit Room/provider environment value wins.
+        let mut explicit_room = std::process::Command::new("/bin/true");
+        explicit_room.env(super::CLAUDE_MIMALLOC_PURGE_DELAY_ENV, "250");
+        super::apply_claude_idle_allocator_env(&mut explicit_room, None, &[]);
+        assert_eq!(
+            command_env_value(&explicit_room, super::CLAUDE_MIMALLOC_PURGE_DELAY_ENV),
+            Some(Some(std::ffi::OsStr::new("250")))
+        );
+
+        // Explicit non-empty inherited kernel environment value is preserved.
+        let mut inherited = std::process::Command::new("/bin/true");
+        super::apply_claude_idle_allocator_env(
+            &mut inherited,
+            Some(std::ffi::OsStr::new("500")),
+            &[],
+        );
+        assert_eq!(
+            command_env_value(&inherited, super::CLAUDE_MIMALLOC_PURGE_DELAY_ENV),
+            None
+        );
+
+        // Explicit env_remove keeps the variable unset rather than re-injecting `-1`.
+        let mut removed = std::process::Command::new("/bin/true");
+        removed.env_remove(super::CLAUDE_MIMALLOC_PURGE_DELAY_ENV);
+        super::apply_claude_idle_allocator_env(
+            &mut removed,
+            None,
+            &[super::CLAUDE_MIMALLOC_PURGE_DELAY_ENV.to_string()],
+        );
+        assert_eq!(
+            command_env_value(&removed, super::CLAUDE_MIMALLOC_PURGE_DELAY_ENV),
+            Some(None)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_claude_child_passes_mimalloc_purge_delay_without_overriding_owner_env() {
+        use super::{ClaudeRuntimeMessage, ClaudeRuntimeProcess};
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        let read_purge_delay =
+            |run_id: &str, env: &BTreeMap<String, String>, env_remove: &[String]| -> String {
+                let args = vec![
+                    "-c".to_string(),
+                    r#"printf '{"purge_delay":"%s"}\n' "${MIMALLOC_PURGE_DELAY:-unset}""#
+                        .to_string(),
+                ];
+                let (child, _stdin, output, _resources) = super::spawn_claude_child(
+                    run_id,
+                    run_id,
+                    "/bin/sh",
+                    &args,
+                    env,
+                    &crate::provider::ProviderCredentialEnvironment::default(),
+                    env_remove,
+                    None,
+                    "test_claude_mimalloc_env",
+                    &crate::provider::output_ready::ProviderEventNotifier::default(),
+                )
+                .expect("spawn /bin/sh through spawn_claude_child");
+
+                let message = output
+                    .receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("expected JSON stdout line from spawned child");
+                let value = match message {
+                    ClaudeRuntimeMessage::Stdout(json) => json["purge_delay"]
+                        .as_str()
+                        .expect("purge_delay string")
+                        .to_string(),
+                    ClaudeRuntimeMessage::StdoutParseError(err) => {
+                        panic!("unexpected stdout parse error: {err}")
+                    }
+                    ClaudeRuntimeMessage::Stderr(line) => {
+                        panic!("unexpected stderr line: {line}")
+                    }
+                };
+                ClaudeRuntimeProcess::new(child).retire();
+                value
+            };
+
+        let expected_default = std::env::var(super::CLAUDE_MIMALLOC_PURGE_DELAY_ENV)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "-1".to_string());
+        assert_eq!(
+            read_purge_delay("claude-mimalloc-default", &BTreeMap::new(), &[]),
+            expected_default
+        );
+
+        let mut owner_env = BTreeMap::new();
+        owner_env.insert(
+            super::CLAUDE_MIMALLOC_PURGE_DELAY_ENV.to_string(),
+            "250".to_string(),
+        );
+        assert_eq!(
+            read_purge_delay("claude-mimalloc-override", &owner_env, &[]),
+            "250"
+        );
+
+        assert_eq!(
+            read_purge_delay(
+                "claude-mimalloc-removed",
+                &BTreeMap::new(),
+                &[super::CLAUDE_MIMALLOC_PURGE_DELAY_ENV.to_string()],
+            ),
+            "unset"
         );
     }
 }

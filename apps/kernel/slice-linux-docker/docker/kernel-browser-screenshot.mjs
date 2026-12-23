@@ -34,7 +34,22 @@ export async function capturePageScreenshot(host,tab,clip=null,protectedCapture=
           if(clip)compositor?.pause();
           try{return await host.browser.inputCapture.run(connection,sessionId,async()=>{
             if (owner) owner.assertCurrent();
-            const shoot=()=>connection.send("Page.captureScreenshot", { format, ...(format === "jpeg" ? {quality:95} : {}), captureBeyondViewport: false, optimizeForSpeed, ...(clip ? { clip } : {}) }, sessionId);
+            let cdpClip = clip;
+            if (clip) {
+              // A clip is a viewport box (as in captureProtectedPage/maskPixels); CDP takes page coordinates. A caller that
+              // measured its box at a known scroll position passes that `origin`, so a scroll since then moves neither.
+              const { origin: measured, ...box } = clip;
+              let origin = measured;
+              if (!origin) {
+                const metrics = await connection.send("Page.getLayoutMetrics", {}, sessionId);
+                if (owner) owner.assertCurrent();
+                origin = metrics?.cssVisualViewport ?? metrics?.visualViewport;
+              }
+              const ox = Number.isFinite(origin?.pageX) ? origin.pageX : 0;
+              const oy = Number.isFinite(origin?.pageY) ? origin.pageY : 0;
+              cdpClip = { ...box, x: box.x + ox, y: box.y + oy };
+            }
+            const shoot=()=>connection.send("Page.captureScreenshot", { format, ...(format === "jpeg" ? {quality:95} : {}), captureBeyondViewport: false, optimizeForSpeed, ...(cdpClip ? { clip: cdpClip } : {}) }, sessionId);
             const first=await shoot();
             // A page that navigated to another renderer after the layout was applied can keep the old viewport: apply it again.
             if(clip||!staleSurface(first.data,width,height))return first;

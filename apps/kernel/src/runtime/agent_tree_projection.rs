@@ -331,6 +331,7 @@ pub(crate) fn project_agent_tree(
                 .map(|prompt| prompt.id().to_owned()),
             usage_limit_stop: agent.usage_limit_wait().cloned(),
             liveness,
+            hidden: agent.hidden(),
         });
     }
     let totals = totals_of(&nodes);

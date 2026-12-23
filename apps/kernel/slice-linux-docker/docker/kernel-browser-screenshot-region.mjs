@@ -55,17 +55,18 @@ async function fullPage(host, tab) {
   const { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
   await assertCurrentDocument(connection, sessionId, tab.target_id, tab.document_id);
   const metrics = await connection.send('Page.getLayoutMetrics', {}, sessionId);
-  const size = metrics.cssContentSize ?? metrics.contentSize;
-  const width = Math.min(MAX_SIDE, Math.max(1, Math.ceil(size?.width)));
-  const pageHeight = Math.max(1, Math.ceil(size?.height));
+  const size = metrics?.cssContentSize ?? metrics?.contentSize;
+  if (!Number.isFinite(size?.width) || !Number.isFinite(size?.height)) throw new AgentToolRefusal('image_too_large');
+  const width = Math.min(MAX_SIDE, Math.max(1, Math.ceil(size.width)));
+  const pageHeight = Math.max(1, Math.ceil(size.height));
   const height = Math.min(MAX_SIDE, pageHeight);
-  if (!Number.isFinite(width) || !Number.isFinite(pageHeight)) throw new AgentToolRefusal('image_too_large');
-  const density = host.scales.get(tab.tab_id) ?? host.viewport().device_scale_factor;
-  const viewport = host.pageSize(tab.tab_id), visual = metrics.cssVisualViewport;
+  const rawDensity = host.scales.get(tab.tab_id) ?? host.viewport().device_scale_factor;
+  const density = Number.isFinite(rawDensity) && rawDensity > 0 ? rawDensity : 1;
+  const viewport = host.pageSize(tab.tab_id), visual = metrics?.cssVisualViewport;
   // At the document origin a whole page that fits the viewport already has complete trusted mask geometry.
   const protectedPage = host.protection.targets.some(target => target.target_id === tab.target_id) ||
     [...(host.browser.fillTargets?.values() ?? [])].some(target => target.target_id === tab.target_id);
-  if (protectedPage && width <= viewport.width && pageHeight <= viewport.height && visual?.pageX === 0 && visual?.pageY === 0) {
+  if (protectedPage && !host.protection.unknown && width <= viewport.width && pageHeight <= viewport.height && visual?.pageX === 0 && visual?.pageY === 0) {
     return { ...await captureProtectedDisplay(host, tab, { x: 0, y: 0, width, height, scale: 1 / density }, true, true), page_height: pageHeight };
   }
   // One image pixel per CSS pixel, whatever the page density. A page whose PNG does not fit gets smaller encodings.
@@ -77,7 +78,7 @@ async function fullPage(host, tab) {
     await assertFullPageProtection(host, tab, connection, sessionId);
     for (const attempt of FULL_PAGE_ATTEMPTS) {
       const shot = await shoot(attempt);
-      if (typeof shot.data === 'string' && shot.data.length <= IMAGE_LIMIT) {
+      if (typeof shot?.data === 'string' && shot.data.length <= IMAGE_LIMIT) {
         await assertFullPageProtection(host, tab, connection, sessionId);
         return { ...attempt, data: shot.data };
       }

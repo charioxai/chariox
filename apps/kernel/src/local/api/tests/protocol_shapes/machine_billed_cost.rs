@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1041: managed machine rental billed cost on `ControlPlaneResponse::Machine` and
 //! `ControlPlaneMachineRow` (row 570).
 use super::*;
@@ -8,7 +10,7 @@ fn machine_billed_cost_1041_snapshot_and_hash() {
     let bytes = include_bytes!("machine-billed-cost-1041.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "b5753b90650881becbbdf43dd1912fb299d1acaecf4102c474e0153bded60ef5"
+        "276eee98a991c815f210dcdf0e489ca374d938f8f5ee5105a75676e11081d3ac"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

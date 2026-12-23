@@ -40,22 +40,27 @@ export function sessionChromeProjection(options: {
   }
 }
 
+function nonNegativeInt(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
+}
+
 export function sessionFooterHint(options: {
   readonly fatalError: string | null
   readonly activePromptId: string | null
   readonly queueDepth: number
   readonly statusLine: string
 }): string {
+  const queueDepth = nonNegativeInt(options.queueDepth)
   if (options.fatalError) {
     return options.fatalError
   }
   if (options.activePromptId) {
-    return options.queueDepth > 0
-      ? `Processing ${options.activePromptId}; ${options.queueDepth} queued.`
+    return queueDepth > 0
+      ? `Processing ${options.activePromptId}; ${queueDepth} queued.`
       : `Processing ${options.activePromptId}.`
   }
-  if (options.queueDepth > 0) {
-    return `${options.queueDepth} queued prompt${options.queueDepth === 1 ? "" : "s"}.`
+  if (queueDepth > 0) {
+    return `${queueDepth} queued prompt${queueDepth === 1 ? "" : "s"}.`
   }
   return options.statusLine
 }
@@ -68,20 +73,24 @@ export function sessionAttachedFooterSummary(options: {
   readonly hotkeyToggleLabel: string
   readonly workspaceLiveSyncStatus?: WorkspaceLiveSyncStatus | null
 }): string {
+  const connectedClientCount = nonNegativeInt(options.connectedClientCount)
   const navigationInfo = options.multiAgentMode ? " • Tab cycles focus • Ctrl+P opens workflow" : ""
   const agentInfo = sessionVisibleAgentSummary(options.session)
   const workspaceLiveSyncInfo = options.workspaceLiveSyncStatus
     ? ` • ${workspaceLiveSyncFooterSummary(options.workspaceLiveSyncStatus)}`
     : ""
 
-  return `Session ${options.session.alias ?? options.session.id} • ${options.connectedClientCount} ${options.connectedClientCount === 1 ? "CLI" : "CLIs"} connected • ${agentInfo}${workspaceLiveSyncInfo}${options.sessionStatusMode === "working" ? " • Ctrl+C to stop" : ""}${navigationInfo} • ${options.hotkeyToggleLabel} hotkeys`
+  return `Session ${options.session.alias ?? options.session.id} • ${connectedClientCount} ${connectedClientCount === 1 ? "CLI" : "CLIs"} connected • ${agentInfo}${workspaceLiveSyncInfo}${options.sessionStatusMode === "working" ? " • Ctrl+C to stop" : ""}${navigationInfo} • ${options.hotkeyToggleLabel} hotkeys`
 }
 
 export function sessionVisibleAgentSummary(session: RuntimeSession): string {
   const counts = session.collaboration_agent_counts
-  const visibleCount = counts?.owned_agent_count ?? session.agents.length
-  const otherCount = counts?.other_user_agent_count ?? 0
-  const collaboratorCount = counts?.collaborator_count ?? 0
+  const fallbackAgents = Array.isArray(session.agents) ? session.agents.length : 0
+  const visibleCount = counts?.owned_agent_count !== undefined
+    ? nonNegativeInt(counts.owned_agent_count)
+    : fallbackAgents
+  const otherCount = nonNegativeInt(counts?.other_user_agent_count)
+  const collaboratorCount = nonNegativeInt(counts?.collaborator_count)
   const ownLabel = `${visibleCount} visible ${visibleCount === 1 ? "agent" : "agents"}`
   const parts = [ownLabel]
 

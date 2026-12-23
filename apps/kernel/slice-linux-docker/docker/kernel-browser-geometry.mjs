@@ -12,11 +12,14 @@ export const pageLimit=pageBound.headless;
 // The page a kernel lays out for a wanted size: that size when it fits the bound, else the largest even size of its shape
 // inside it (the viewer scales it up to the pane: never a band, never another layout width).
 export function boundedPage(width,height,bound){
+ if(!Number.isFinite(width)||!Number.isFinite(height)||width<=0||height<=0||!bound||!Number.isFinite(bound.side)||!Number.isFinite(bound.area)||bound.side<=0||bound.area<=0){
+  throw Error('MD-DISPLAY: invalid page bounds');
+ }
  const k=Math.min(1,bound.side/width,bound.side/height,Math.sqrt(bound.area/(width*height)));
  return k===1?{width,height}:{width:Math.max(320,Math.floor(width*k/2)*2),height:Math.max(200,Math.floor(height*k/2)*2)};
 }
 // The headed video path's raster bound (device px): 2560 per side, 2560x1600 in area.
-export const videoFits=(width,height)=>width>=1&&height>=1&&width<=2560&&height<=2560&&width*height<=2560*1600;
+export const videoFits=(width,height)=>Number.isSafeInteger(width)&&Number.isSafeInteger(height)&&width>=1&&height>=1&&width<=2560&&height<=2560&&width*height<=2560*1600;
 
 // MP-08/MP-10: CDP deviceScaleFactor selects screenshot density. The separate
 // view-image scale is a page transform on the native window; keep it at unity

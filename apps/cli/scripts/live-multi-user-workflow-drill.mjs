@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 import { spawn } from 'node:child_process'
-import { createHmac } from 'node:crypto'
 import { access, mkdir, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -11,7 +12,7 @@ const cliRoot = path.resolve(scriptDir, '..')
 const repoRoot = path.resolve(cliRoot, '..', '..')
 
 const RELAY_ISSUER = 'chariox-multi-user-workflow-drill'
-const RELAY_SECRET = 'chariox-multi-user-workflow-drill-secret'
+const testIssuer = relayTestIssuer()
 const RELAY_REALM = 'multi-user-workflow-drill'
 const DEFAULT_WORKSPACE = repoRoot
 const DEFAULT_WORKTREE = repoRoot
@@ -88,14 +89,8 @@ function opencodeCodexModel(model) {
   return model
 }
 
-function base64url(input) {
-  return Buffer.from(input).toString('base64url')
-}
-
 function signRelayToken(claims) {
-  const claimsPayload = base64url(JSON.stringify(claims))
-  const signature = createHmac('sha256', RELAY_SECRET).update(claimsPayload).digest('base64url')
-  return `chariox-scoped-v1.${claimsPayload}.${signature}`
+  return testIssuer.issue(claims)
 }
 
 function relayClaims({ subject, subjectKind, actions, userId = null }) {
@@ -148,7 +143,7 @@ function makeChildrenEnv(ports, rootDir) {
       CHARIOX_RELAY_HOST: '127.0.0.1',
       CHARIOX_RELAY_PORT: String(ports.relayPort),
       CHARIOX_RELAY_SCOPED_ISSUER: RELAY_ISSUER,
-      CHARIOX_RELAY_SCOPED_HMAC_SECRET: RELAY_SECRET,
+      ...testIssuer.env,
     },
     daemonEnv: {
       ...process.env,

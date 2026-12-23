@@ -43,16 +43,22 @@ export function mergeDirectoryTreeEntries(
   basePath: string,
   entries: DirectoryTreeEntry[],
 ) {
-  const prefix = basePath ? `${basePath}/` : ""
+  const cleanBase = basePath.replace(/^\/+|\/+$/g, "")
+  const prefix = cleanBase ? `${cleanBase}/` : ""
   const merged = new Map(state.entries.map((entry) => [entry.relative_path, entry]))
   for (const entry of entries) {
-    merged.set(`${prefix}${entry.relative_path}`.replace(/^\//, ""), {
+    const cleanRel = entry.relative_path.replace(/^\/+/, "")
+    const relativePath = `${prefix}${cleanRel}`.replace(/^\/+/, "")
+    if (!relativePath) {
+      continue
+    }
+    merged.set(relativePath, {
       ...entry,
-      relative_path: `${prefix}${entry.relative_path}`.replace(/^\//, ""),
+      relative_path: relativePath,
     })
   }
   const loadedPaths = new Set(state.loadedPaths)
-  loadedPaths.add(basePath)
+  loadedPaths.add(cleanBase)
   return {
     ...state,
     entries: [...merged.values()],
@@ -146,6 +152,9 @@ function buildTree(rootPath: string, entries: DirectoryTreeEntry[]) {
         name,
         kind,
         children: new Map(),
+      }
+      if (existing && (index < segments.length - 1 || kind === "directory")) {
+        existing.kind = "directory"
       }
       if (!existing) {
         current.children.set(name, next)

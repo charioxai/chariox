@@ -85,28 +85,43 @@ function classifyError(error: unknown): { status: "refused" | "failed"; code?: s
   return { status: refused ? "refused" : "failed", message }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value))
+}
+
 function parseSubmitOutcome(response: unknown): { status: string; prompt_id?: string } {
-  const submitted = (response as { PromptSubmitted?: { outcome?: Record<string, { prompt?: { id?: string } }> } })
-    ?.PromptSubmitted
-  const outcome = submitted?.outcome
-  if (outcome && "Started" in outcome) {
-    return { status: "started", ...(outcome.Started?.prompt?.id ? { prompt_id: outcome.Started.prompt.id } : {}) }
+  const submitted = isPlainRecord(response) && isPlainRecord(response.PromptSubmitted)
+    ? response.PromptSubmitted
+    : null
+  const outcome = submitted && isPlainRecord(submitted.outcome) ? submitted.outcome : null
+  if (outcome && Object.hasOwn(outcome, "Started")) {
+    const started = isPlainRecord(outcome.Started) ? outcome.Started : null
+    const prompt = started && isPlainRecord(started.prompt) ? started.prompt : null
+    const promptId = typeof prompt?.id === "string" && prompt.id ? prompt.id : undefined
+    return { status: "started", ...(promptId ? { prompt_id: promptId } : {}) }
   }
-  if (outcome && "Queued" in outcome) {
-    return { status: "queued", ...(outcome.Queued?.prompt?.id ? { prompt_id: outcome.Queued.prompt.id } : {}) }
+  if (outcome && Object.hasOwn(outcome, "Queued")) {
+    const queued = isPlainRecord(outcome.Queued) ? outcome.Queued : null
+    const prompt = queued && isPlainRecord(queued.prompt) ? queued.prompt : null
+    const promptId = typeof prompt?.id === "string" && prompt.id ? prompt.id : undefined
+    return { status: "queued", ...(promptId ? { prompt_id: promptId } : {}) }
   }
   return { status: "queued" }
 }
 
 function parseSteerOutcome(response: unknown): { status: string; prompt_id?: string; active_prompt_id?: string } {
-  const steered = (response as {
-    ActivePromptSteered?: { steer_id?: string; active_prompt_id?: string }
-  })?.ActivePromptSteered
+  const steered = isPlainRecord(response) && isPlainRecord(response.ActivePromptSteered)
+    ? response.ActivePromptSteered
+    : null
   if (steered) {
+    const steerId = typeof steered.steer_id === "string" && steered.steer_id ? steered.steer_id : undefined
+    const activePromptId = typeof steered.active_prompt_id === "string" && steered.active_prompt_id
+      ? steered.active_prompt_id
+      : undefined
     return {
       status: "steered",
-      ...(steered.steer_id ? { prompt_id: steered.steer_id } : {}),
-      ...(steered.active_prompt_id ? { active_prompt_id: steered.active_prompt_id } : {}),
+      ...(steerId ? { prompt_id: steerId } : {}),
+      ...(activePromptId ? { active_prompt_id: activePromptId } : {}),
     }
   }
   return parseSubmitOutcome(response)
@@ -114,8 +129,8 @@ function parseSteerOutcome(response: unknown): { status: string; prompt_id?: str
 
 async function resolveRoomId(room: string | undefined, send: SendRequest): Promise<string> {
   if (room?.trim()) return room.trim()
-  const listed = (await send({ ListSessions: null })) as { SessionsListed: { sessions: { id: string }[] } }
-  const sessions = listed.SessionsListed.sessions
+  const listed = (await send({ ListSessions: null })) as { SessionsListed?: { sessions?: { id: string }[] } } | null
+  const sessions = listed?.SessionsListed?.sessions ?? []
   if (sessions.length === 1) return sessions[0]!.id
   if (sessions.length === 0) throw new CommandFailure("usage", "no active Room found")
   throw new CommandFailure("usage", "multiple Rooms exist; supply --session ROOM")
@@ -210,10 +225,10 @@ export async function runAgentMessage(
     const root = await resolveAgentTarget(input.descendantsOf, input.room, send)
     singleRoomId = root.room
     const tree = (await send({ ListDescendants: { session_id: root.room, agent_id: root.agent.id } })) as {
-      AgentTree: { tree: { nodes: { agent_id: string; alias?: string | null; room_id?: string | null; state?: string }[] } }
-    }
+      AgentTree?: { tree?: { nodes?: { agent_id: string; alias?: string | null; room_id?: string | null; state?: string }[] } }
+    } | null
     const seen = new Set<string>([`${root.room}/${root.agent.id}`])
-    for (const node of tree.AgentTree.tree.nodes) {
+    for (const node of tree?.AgentTree?.tree?.nodes ?? []) {
       if (node.state === "ended") continue
       const nodeRoom = node.room_id ?? root.room
       const key = `${nodeRoom}/${node.agent_id}`
@@ -235,10 +250,10 @@ export async function runAgentMessage(
     const roomId = await resolveRoomId(input.room, send)
     singleRoomId = roomId
     const listed = (await send({ ListAgents: { session_id: roomId } })) as {
-      AgentsListed: { agents: { id: string; alias?: string | null }[] }
-    }
+      AgentsListed?: { agents?: { id: string; alias?: string | null }[] }
+    } | null
     const seen = new Set<string>()
-    for (const agent of listed.AgentsListed.agents) {
+    for (const agent of listed?.AgentsListed?.agents ?? []) {
       if (!seen.has(agent.id)) {
         seen.add(agent.id)
         entries.push({
@@ -247,9 +262,9 @@ export async function runAgentMessage(
         })
       }
       const tree = (await send({ ListDescendants: { session_id: roomId, agent_id: agent.id } }).catch(() => null)) as {
-        AgentTree?: { tree: { nodes: { agent_id: string; alias?: string | null; room_id?: string | null; state?: string }[] } }
+        AgentTree?: { tree?: { nodes?: { agent_id: string; alias?: string | null; room_id?: string | null; state?: string }[] } }
       } | null
-      for (const node of tree?.AgentTree?.tree.nodes ?? []) {
+      for (const node of tree?.AgentTree?.tree?.nodes ?? []) {
         if (node.state === "ended") continue
         const nodeRoom = node.room_id ?? roomId
         if (nodeRoom !== roomId || seen.has(node.agent_id)) continue
@@ -281,8 +296,12 @@ export async function runAgentMessage(
     for (const roomId of roomsNeeded) {
       const attached = (await send(
         attachToSessionRequest(roomId, `cli-agent-${input.mode}-${randomUUID().slice(0, 8)}`),
-      )) as { SessionAttached: { attachment: { id: string } } }
-      attachments.set(roomId, attached.SessionAttached.attachment.id)
+      )) as { SessionAttached?: { attachment?: { id?: unknown } } } | null
+      const attachmentId = attached?.SessionAttached?.attachment?.id
+      if (typeof attachmentId !== "string" || !attachmentId) {
+        throw new CommandFailure("kernel", "kernel returned an invalid session attachment")
+      }
+      attachments.set(roomId, attachmentId)
       if (input.mode === "steer") {
         activePromptsByRoom.set(roomId, await resolveActivePrompts(roomId, send))
       }

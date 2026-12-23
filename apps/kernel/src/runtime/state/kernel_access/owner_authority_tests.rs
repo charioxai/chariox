@@ -32,6 +32,16 @@ fn owner_requests() -> Vec<LocalDaemonRequest> {
             directory: None,
             operation: RoomTerminalOperation::List,
         }),
+        // Row 1501: provider updates are neither a payment nor a secret.
+        LocalDaemonRequest::ListComponentUpdates(ListComponentUpdatesRequest { check_now: true }),
+        LocalDaemonRequest::SkipComponentUpdate(SkipComponentUpdateRequest {
+            install_id: "i".into(),
+            expected_available_version: "1.0.0".into(),
+        }),
+        LocalDaemonRequest::ApplyComponentUpdate(ApplyComponentUpdateRequest {
+            install_id: "i".into(),
+            expected_available_version: "1.0.0".into(),
+        }),
         LocalDaemonRequest::HideAgent(HideAgentRequest {
             session_id: "s".into(),
             agent_id: "a".into(),
@@ -55,6 +65,8 @@ fn owner_requests() -> Vec<LocalDaemonRequest> {
         // Row 623: owner agents may list Vault entry metadata without secret values.
         LocalDaemonRequest::ListCredentials(ListCredentialsRequest),
         config("agents.usage_limit_resume"),
+        config("agents.assistant_tool_loading"),
+        config("agents.room_agent_tool_loading"),
         // PA8: deletes and machine admin.
         LocalDaemonRequest::DeleteProject(DeleteProjectRequest {
             project_id: "p".into(),
@@ -73,6 +85,7 @@ fn owner_requests() -> Vec<LocalDaemonRequest> {
         }),
         LocalDaemonRequest::ApproveRemoteMachine(ApproveRemoteMachineRequest {
             machine_ref: "m".into(),
+            forgotten_only: false,
         }),
         // PA7: a rental is governed by the rentals toggle alone, never by the classifier.
         LocalDaemonRequest::ControlPlane(ControlPlaneRequest::AcquireJob {

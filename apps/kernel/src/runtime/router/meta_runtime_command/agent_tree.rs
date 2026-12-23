@@ -294,17 +294,60 @@ impl CommandRouter {
                     .iter()
                     .any(|arg| matches!(arg.as_str(), "--room" | "--kernel" | "--machine")) =>
             {
-                let result = async {
-                    let [reference, option, room] = args else {
-                        return Err(meta_command_error(
-                            "usage: agent delete <agent> [--room <room>]",
-                        ));
+                let usage = "usage: agent delete <agent> [--room <room> [--kernel <kernel>|--machine <machine>]]";
+                let Some((reference, options)) = args.split_first() else {
+                    return Ok(Some(meta_command_failure_result(
+                        command,
+                        meta_command_error(usage),
+                    )));
+                };
+                let Some(PeerTarget {
+                    room: Some(room),
+                    kernel,
+                    ..
+                }) = PeerTarget::parse(options, false)
+                else {
+                    return Ok(Some(meta_command_failure_result(
+                        command,
+                        meta_command_error(usage),
+                    )));
+                };
+                if let Some(kernel) = kernel {
+                    let is_local = {
+                        let config = self.config_projection.snapshot();
+                        let trimmed = kernel.trim();
+                        trimmed == config.daemon_id
+                            || config
+                                .machine_name()
+                                .as_deref()
+                                .is_some_and(|name| name == trimmed)
                     };
-                    if option != "--room" {
-                        return Err(meta_command_error(
-                            "usage: agent delete <agent> [--room <room>]",
+                    if !is_local {
+                        return Ok(Some(
+                            match self
+                                .delete_agent_on_kernel(
+                                    provider_run,
+                                    session,
+                                    caller,
+                                    kernel,
+                                    room,
+                                    reference,
+                                )
+                                .await
+                            {
+                                Ok(response) => RuntimeToolResult {
+                                    ok: true,
+                                    payload: serde_json::json!({
+                                        "command": command,
+                                        "response": response,
+                                    }),
+                                },
+                                Err(error) => meta_command_failure_result(command, error),
+                            },
                         ));
                     }
+                }
+                let result = async {
                     let room = self
                         .runtime_state
                         .resolve_session_ref_id(room, None)
@@ -728,6 +771,130 @@ impl CommandRouter {
             )),
             Err(error) => Ok(meta_command_failure_result(command, error)),
         }
+    }
+
+    /// `agent delete <agent> --room <room> --kernel <kernel>` on another kernel of the owner.
+    async fn delete_agent_on_kernel(
+        &self,
+        provider_run: Option<&crate::provider::RuntimeProviderRun>,
+        session: &crate::session::RuntimeSession,
+        caller: &crate::agent::AgentInstance,
+        kernel: &str,
+        room: &str,
+        reference: &str,
+    ) -> Result<serde_json::Value, DaemonError> {
+        if self.runtime_state.drives_as_room_guest(session, caller) {
+            return Err(crate::runtime::room_tool_admission::denied(
+                "only the kernel owner's agents can delete agents on another kernel",
+            ));
+        }
+        let Some(provider_run) = provider_run else {
+            return Err(meta_command_error(
+                "deleting an agent on another kernel requires a live provider run",
+            ));
+        };
+        let reach = self.runtime_state.reach_caller_for_run(provider_run.id())?;
+        let resolved = self
+            .forward_room_agent_request(
+                &reach,
+                kernel,
+                LocalDaemonRequest::ResolveSession(crate::local::ResolveSessionRequest {
+                    session_ref: room.into(),
+                    workspace_id: None,
+                }),
+            )
+            .await?;
+        let session_id = resolved
+            .pointer("/SessionResolved/session/id")
+            .or_else(|| resolved.pointer("/SessionResolved/session_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                meta_command_error(format!(
+                    "room `{room}` could not be resolved on kernel `{kernel}`"
+                ))
+            })?;
+        let listed = self
+            .forward_room_agent_request(
+                &reach,
+                kernel,
+                LocalDaemonRequest::ListAgents(crate::local::ListAgentsRequest {
+                    session_id: session_id.clone(),
+                }),
+            )
+            .await?;
+        let wanted = reference.trim_start_matches('@');
+        let matches = listed
+            .pointer("/AgentsListed/agents")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|agent| {
+                agent.get("id").and_then(serde_json::Value::as_str) == Some(wanted)
+                    || agent.get("agent_ref").and_then(serde_json::Value::as_str) == Some(wanted)
+                    || agent.get("alias").and_then(serde_json::Value::as_str) == Some(wanted)
+            })
+            .filter_map(|agent| {
+                agent
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>();
+        let agent_id = match matches.as_slice() {
+            [id] => id.clone(),
+            [] => {
+                return Err(meta_command_error(format!(
+                    "agent `{reference}` was not found in room `{room}` on kernel `{kernel}`"
+                )));
+            }
+            _ => {
+                return Err(meta_command_error(format!(
+                    "multiple agents match `{reference}` in room `{room}` on kernel `{kernel}`"
+                )));
+            }
+        };
+        let destroyed = self
+            .forward_room_agent_request(
+                &reach,
+                kernel,
+                LocalDaemonRequest::DestroyAgent(DestroyAgentRequest {
+                    session_id: session_id.clone(),
+                    agent_id: agent_id.clone(),
+                }),
+            )
+            .await?;
+        Ok(serde_json::json!({
+            "type": "AgentDestroyed",
+            "kernel": kernel,
+            "room": session_id,
+            "agent": destroyed.pointer("/AgentDestroyed/agent").cloned().unwrap_or_else(|| serde_json::json!({"id": agent_id})),
+        }))
+    }
+
+    async fn forward_room_agent_request(
+        &self,
+        reach: &crate::runtime::state::reach::ReachCaller,
+        kernel: &str,
+        request: LocalDaemonRequest,
+    ) -> Result<serde_json::Value, DaemonError> {
+        self.runtime_state
+            .authorize_gateway_request(&reach.id, &request)?;
+        let origin = reach.origin();
+        let command_id = format!("{}:{}", reach.id, rand::random::<u64>());
+        crate::runtime::kernel_gateway::forward_audited(
+            self,
+            &origin,
+            &origin,
+            &command_id,
+            kernel,
+            &request,
+        )
+        .await
+        .map_err(|failure| DaemonError::LocalTransport {
+            operation: "agent.delete",
+            message: failure.message(),
+        })
     }
 
     /// `agent cancel <agent> --room <room> --kernel <kernel>` on another kernel of the owner.

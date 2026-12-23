@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -364,6 +365,8 @@ pub(crate) struct BrowserControllerProcessStdioBackend {
     process: Option<BrowserControllerChild>,
     next_request_id: u64,
     host: bool,
+    /// Whether browser video may use H.264: read at each controller start.
+    h264: Arc<AtomicBool>,
     action_cancellation: Option<Arc<cancellation::CancellationSignal>>,
     retire_lane: RetireLane,
     shutdown_handle: ShutdownHandle,
@@ -382,6 +385,7 @@ impl BrowserControllerProcessStdioBackend {
             process: None,
             next_request_id: 1,
             host: false,
+            h264: Arc::new(AtomicBool::new(true)),
             action_cancellation: None,
             retire_lane: RetireLane::default(),
             shutdown_handle: ShutdownHandle::default(),
@@ -407,6 +411,11 @@ impl BrowserControllerProcessStdioBackend {
 
     pub(crate) fn for_host(mut self) -> Self {
         self.host = true;
+        self
+    }
+
+    pub(crate) fn with_h264(mut self, h264: Arc<AtomicBool>) -> Self {
+        self.h264 = h264;
         self
     }
 
@@ -449,6 +458,8 @@ impl BrowserControllerProcessStdioBackend {
                 }
             }
             command.envs(super::kernel_browser_features::host_environment());
+            let h264 = self.h264.load(Ordering::SeqCst);
+            command.env("CHARIOX_BROWSER_H264", if h264 { "1" } else { "0" });
         }
         #[cfg(all(feature = "native-display", target_os = "linux"))]
         {
@@ -1502,8 +1513,6 @@ fn open_frame_channel(
     }
 }
 
-use std::sync::atomic::Ordering;
-
 /// Controllers running right now without the native frame channel (daemon health carries it).
 static FRAME_CHANNELS_UNAVAILABLE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -1691,7 +1700,12 @@ fn read_controller_responses(
                             == Some(1)
                 }) {
                     if let Some(group) = ownership.as_mut() {
+                        let at = Instant::now();
                         group.refresh();
+                        crate::transport::kernel_browser_display::timing(
+                            "frame_identity_refresh",
+                            at,
+                        );
                     }
                 }
                 if let Some(id) = response.id {

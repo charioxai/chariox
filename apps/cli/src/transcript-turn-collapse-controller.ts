@@ -22,7 +22,7 @@ export function createTranscriptTurnCollapseController(deps: TranscriptTurnColla
     turnId: number | null | undefined,
     expanded: boolean,
   ) => {
-    if (!agentId || turnId === null || turnId === undefined) {
+    if (!agentId || turnId === null || turnId === undefined || !Number.isFinite(turnId)) {
       return
     }
     deps.updateCollapsedTurnIdsByAgent((current) =>
@@ -44,6 +44,9 @@ export function createTranscriptTurnCollapseController(deps: TranscriptTurnColla
     agentId: string | null | undefined,
     paneEntries: TranscriptEntry[],
   ) => {
+    if (!agentId) {
+      return []
+    }
     const nextTurnIds = collapseLatestTranscriptTurn(
       paneEntries,
       deps.collapsedTurnIdsForAgent(agentId),

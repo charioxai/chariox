@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -58,7 +60,9 @@ test('build-node bundles a TypeScript App into standalone ESM with external char
       ['tiny-mit', 'tiny-mpl'],
     );
     const sdkLicense = await readFile(join(noticesDir, 'chariox-sdk/LICENSE'), 'utf8');
-    assert.ok(sdkLicense.length > 0);
+    assert.equal(sdkLicense, await readFile(new URL("../app-sdk-js/LICENSE", import.meta.url), "utf8"));
+    assert.match(sdkLicense, /MIT OR Apache-2\.0/);
+    assert.match(sdkLicense, /Copyright \(c\)/);
     const buildMeta = JSON.parse(await readFile(join(noticesDir, 'chariox-sdk/BUILD.json'), 'utf8'));
     assert.equal(buildMeta.engine, 'node');
   } finally {

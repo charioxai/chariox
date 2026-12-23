@@ -24,7 +24,6 @@ impl KernelRuntimeOwnedState {
         Some((&run).into())
     }
 
-    #[allow(dead_code)]
     pub(super) fn workflow_completion_snapshot(
         &self,
         session_id: &str,
@@ -113,7 +112,6 @@ impl KernelRuntimeOwnedState {
             .unwrap_or(false)
     }
 
-    #[allow(dead_code)]
     pub(super) fn workflow_max_turns(&self, session_id: &str) -> Option<usize> {
         self.session_store
             .get_session(session_id)

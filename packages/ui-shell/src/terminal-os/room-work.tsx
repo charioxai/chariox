@@ -1,0 +1,247 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// The stripes at the bottom of an agent pane: its queued prompts, goal, /waits
+// and the other work the kernel holds for it. A queued prompt can be edited or
+// cancelled; the kernel owns the rest, so those stripes only show it.
+import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { reportUiError } from "./ui-error.js"
+import { useActionFailureNotice } from "./data/data-context.js"
+import { formatRollbackReason, useAction } from "./data/use-action.js"
+import { MachineContributionsContext } from "./machine-contributions.js"
+import { formatSentAt, type AgentRef, type Navigator, type RoomBanner, type RoomSudoWindow } from "@chariox/terminal-domain"
+import { useSessionProcessActions } from "./data/use-remote-jobs.js"
+import { useAgentTriggers } from "./data/use-agent-triggers.js"
+
+import type { PasskeyPopupEntry } from "@chariox/terminal-domain"
+import { ActionControl } from "./action-control.js"
+import { PhoneLocalButton } from "./phone-local-button.js"
+import { Icon } from "./icon.js"
+import { NoticeRow } from "./lazy-surfaces.js"
+import { useAgentNotices } from "./data/person-notices.js"
+import { InteractionStripes, type InteractionActions } from "./interaction-stripes.js"
+import { cancelPhoneField } from "./phone-sheet.js"
+import { useCompact } from "./use-compact.js"
+import { Overlay } from "./overlay.js"
+import { SubAgentsStripe } from "./sub-agents-stripe.js"
+import { subAgentStripe } from "./sub-agent-list.js"
+import type { AgentTree } from "./sub-agent-tree.js"
+import { useWorkRowMotion } from "./use-work-row-motion.js"
+import { formatLocaleTime } from "./locale-format.js"
+import { useFilteredStore } from "./use-store.js"
+import { OpenMachinesRowContext } from "./pane-turn-info.js"
+import { usePaneNow } from "./pane-tick.js"
+import { useQuarterMinuteNow } from "./minute-tick.js"
+
+/** A command waiting longer than this shows a chip that opens its row in Machines. */
+const LONG_WAIT_MS = 120_000
+
+/** "/goal · PAUSED" reads as the kind "/goal" with the detail "PAUSED". */
+function kindAndDetail(label: string): { readonly kind: string; readonly detail: string } {
+  const [head = label, ...rest] = label.split(" · ")
+  if (rest.length > 0) return { kind: head, detail: rest.join(" · ") }
+  const [first = head, ...more] = head.split(" ")
+  return { kind: first, detail: more.join(" ") }
+}
+
+export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, agent, name, banners, requests = null, hasWorkChoice = false, usageLimit = null, sudoWindows = [], passkeys = [], interactionActions, subAgents, revokeSudo, readOnly = false, canControlGoal = false }: { /** A pane the person only reads: its rows show, and none of them can be edited, sent, stopped or revoked. */ readonly readOnly?: boolean; /** Only the Room's owner controls a goal; collaborators read its state and reason without action buttons. */ readonly canControlGoal?: boolean; /** The request stripes of this agent: every question or permission the pane waits on. */ readonly requests?: ReactNode; /** Whether `requests` renders a `.work-choice` action row so the stack can drop CSS `:has(.work-choice)`. */ readonly hasWorkChoice?: boolean; /** The stripe of a usage limit that stopped the agent. */ readonly usageLimit?: ReactNode; readonly deskActive?: boolean; readonly revokeSudo?: (id: string) => Promise<void>; readonly navigator: Navigator; readonly agent: AgentRef; readonly name: string; readonly banners: readonly RoomBanner[]; readonly sudoWindows?: readonly RoomSudoWindow[]; readonly passkeys?: readonly PasskeyPopupEntry[]; readonly interactionActions?: InteractionActions; /** The room agent's sub-agents and what a click on one does; the stripe shows only in the panel of the tree's root agent. */ readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void } }) {
+  const phone = useCompact()
+  const [inspecting, inspect] = useState<string | null>(null)
+  const notices = useAgentNotices(agent.kernelId, agent.sessionId, agent.agentId)
+  const [editing, setEditing] = useState<RoomBanner | null>(null)
+  const [editingGoal, setEditingGoal] = useState<RoomBanner | null>(null)
+  const notifyFailure = useActionFailureNotice()
+  const processes = useSessionProcessActions(navigator, agent)
+  const triggers = useAgentTriggers(navigator, agent, banners)
+  const machines = useContext(MachineContributionsContext)
+  const openMachinesRow = useContext(OpenMachinesRowContext)
+  useEffect(() => { if (!deskActive) { setEditing(null); setEditingGoal(null) } }, [deskActive])
+  const stack = useRef<HTMLElement | null>(null)
+  // A prompt still on its way to the kernel's queue is a queue row already (`queue:` id): the same element, without the controls the kernel's id gives it.
+  const inQueue = (banner: RoomBanner) => banner.queuedPromptId !== undefined || banner.id.startsWith("queue:")
+  // Queue changes show at once (UI-OPTIMISTIC-01): a removed or steered prompt leaves its row, an edited one shows its new text.
+  const queueChanges = useFilteredStore(
+    navigator.prompts.queueChanges,
+    `${agent.kernelId}\0${agent.sessionId}\0${agent.agentId}`,
+    row => row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId,
+  )
+  const shown = useMemo(() => triggers.banners.flatMap(banner => {
+    const change = banner.queuedPromptId ? queueChanges.find(row => row.promptId === banner.queuedPromptId && row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId) : undefined
+    return !change ? [banner] : change.kind === "edit" ? [{ ...banner, text: change.prompt ?? banner.text }] : []
+  }), [triggers.banners, queueChanges, agent.kernelId, agent.sessionId, agent.agentId])
+  const [deadlineNow, setDeadlineNow] = useState(Date.now)
+  const ticking = shown.some(banner => banner.nextRunAtMs !== undefined || banner.expiresAtMs !== undefined || banner.waitingSinceMs !== undefined)
+  const paneNow = usePaneNow(ticking)
+  const now = ticking ? Math.max(paneNow, deadlineNow) : deadlineNow
+  // A wait whose deadline has passed is over: its row leaves then, without waiting for the kernel's next report.
+  const passed = shown.filter(banner => banner.untilMs !== undefined && banner.untilMs <= now).map(banner => banner.id).join("\n")
+  const nextEnd = Math.min(...shown.flatMap(banner => banner.untilMs !== undefined && banner.untilMs > now ? [banner.untilMs] : []))
+  useEffect(() => { if (!Number.isFinite(nextEnd)) return; const timer = setTimeout(() => setDeadlineNow(Date.now()), Math.min(2 ** 31 - 1, nextEnd - Date.now() + 50)); return () => clearTimeout(timer) }, [nextEnd])
+  const current = useMemo(() => { const gone = new Set(passed.split("\n")); return shown.filter(banner => !gone.has(banner.id)) }, [shown, passed])
+  const settled = useSettledQueue(current, banner => banner.id.startsWith("queue:local:"))
+  const ordered = useMemo(() => [...settled.filter(banner => banner.processId), ...settled.filter(banner => !banner.processId && !inQueue(banner)), ...settled.filter(inQueue)], [settled])
+  const rows = useWorkRowMotion(stack, ordered)
+  const run = async (action: () => Promise<void>) => {
+    try { await action(); setEditing(null) } catch (error) { reportUiError("room-work", error) }
+  }
+  const goalAction = useAction("goal.control", async (verb: string, action: () => Promise<void>) => {
+    try {
+      await action()
+      setEditingGoal(null)
+    } catch (error) {
+      reportUiError("room-work", error)
+      notifyFailure?.(formatRollbackReason(`Couldn’t ${verb} goal`, error instanceof Error ? error.message : String(error)))
+    }
+  })
+  const selected = deskActive ? current.find(banner => banner.id === inspecting && (phone || banner.goal !== undefined)) : undefined
+  useEffect(() => {
+    if (!selected) { inspect(null); if (phone) { setEditing(null); setEditingGoal(null) } }
+  }, [phone, selected])
+  const isUnfinishedGoal = (goal: RoomBanner["goal"]) => goal !== undefined && goal.state !== "completed" && goal.state !== "cancelled"
+  const workActions = (banner: RoomBanner) => {
+    const queued = banner.queuedPromptId
+    const deadline = banner.expiresAtMs ?? banner.nextRunAtMs
+    const activeGoal = isUnfinishedGoal(banner.goal) ? banner.goal : undefined
+    return (
+        <span className="work-actions">
+          {banner.launchWait ? <span className="work-countdown">{banner.launchWait}</span> : null}
+          {banner.estimate && banner.remoteAvailable ? machines?.renderEstimate(banner.estimate) : null}
+          {banner.notificationOffline ? <span className="work-countdown">offline</span> : null}
+          {banner.outcome ? <span className="work-countdown">{banner.outcome}</span> : null}
+          {banner.untilMs !== undefined ? <span className="work-countdown">until {formatSentAt(banner.untilMs, now)}</span> : null}
+          {deadline !== undefined ? <span className="work-countdown" title={`${banner.expiresAtMs !== undefined ? "Grant ends" : "Next run"} at ${formatLocaleTime(deadline)}`}>{Math.floor(Math.max(0, deadline - now) / 60000)}:{String(Math.floor(Math.max(0, deadline - now) / 1000) % 60).padStart(2, "0")}</span> : null}
+          {!readOnly && canControlGoal && activeGoal && (activeGoal.state === "blocked" || activeGoal.paused) ? <button type="button" className="button-ghost button-compact" data-action="resume-goal" aria-label={`Resume ${banner.label}`} disabled={goalAction.busy} onClick={() => { void goalAction.run("resume", () => navigator.prompts.resumeGoal(agent, activeGoal)) }}>Resume</button> : null}
+          {!readOnly && canControlGoal && activeGoal && !activeGoal.paused && activeGoal.state !== "blocked" ? <button type="button" className="button-ghost button-compact" data-action="pause-goal" aria-label={`Pause ${banner.label}`} disabled={goalAction.busy} onClick={() => { void goalAction.run("pause", () => navigator.prompts.pauseGoal(agent, activeGoal)) }}>Pause</button> : null}
+          {!readOnly && canControlGoal && activeGoal ? <><button type="button" className="button-ghost button-compact" data-action="edit-goal" aria-label={`Edit ${banner.label}`} disabled={goalAction.busy} onClick={() => setEditingGoal(banner)}>Edit</button><button type="button" className="button-ghost button-compact" data-action="cancel-goal" aria-label={`Cancel ${banner.label}`} disabled={goalAction.busy} onClick={() => { void goalAction.run("cancel", () => navigator.prompts.cancelGoal(agent, activeGoal)) }}>Cancel</button></> : null}
+          {!readOnly && queued && banner.canSteer ? <ActionControl action="agent.queue"><button type="button" className="button-ghost button-compact" data-action="send-queued-prompt" aria-label={`Steer ${banner.label}`} onClick={() => { void run(() => navigator.prompts.sendQueued(agent, queued)) }}>Steer</button></ActionControl> : null}
+          {!readOnly && queued && banner.canCancel !== false ? <ActionControl action="agent.queue"><button type="button" className="work-icon-action work-delete" data-action="cancel-queued-prompt" aria-label={`Remove ${banner.label} from the queue`} data-tooltip="Remove from queue" onClick={() => { void run(() => navigator.prompts.cancelQueued(agent, queued)) }}><Icon name="close" /></button></ActionControl> : null}
+          {banner.counts ? <span className="work-countdown">{banner.counts}</span> : null}
+          {banner.triggerId ? <span className="work-state" data-trigger-state>{banner.triggerEnabled ? "On" : "Off"}</span> : null}
+          {!readOnly && banner.triggerId ? <><ActionControl action="agent.trigger"><button type="button" className="button-ghost button-compact" data-action="toggle-trigger" aria-label={`${banner.triggerEnabled ? "Turn off" : "Turn on"} ${banner.label} ${banner.text}`} onClick={() => { void triggers.toggle(banner.triggerId!, !banner.triggerEnabled) }}>{banner.triggerEnabled ? "Turn off" : "Turn on"}</button></ActionControl><ActionControl action="agent.trigger"><button type="button" className="work-icon-action work-delete" data-action="delete-trigger" aria-label={`Delete ${banner.label} ${banner.text}`} onClick={() => { void triggers.remove(banner.triggerId!) }}><Icon name="trash" /></button></ActionControl></> : null}
+          {banner.processId && banner.waitingSinceMs !== undefined && openMachinesRow && now - banner.waitingSinceMs >= LONG_WAIT_MS ? <><span className="work-countdown">{Math.floor((now - banner.waitingSinceMs) / 60000)} min</span><ActionControl action="room.job"><button type="button" className="work-icon-action" data-action="open-machines-row" aria-label={`Waiting ${Math.floor((now - banner.waitingSinceMs) / 60000)} min: show in Machines`} title="Show in Machines" onClick={() => openMachinesRow(banner.processId!)}><Icon name="desktop" /></button></ActionControl></> : null}
+          {!readOnly && banner.processId && banner.remoteAvailable && processes.available ? <ActionControl action="room.job"><button type="button" className="work-icon-action" data-action="run-queued-job-remotely" aria-label={`Run on a VM now: ${banner.text}`} title="Run it on a VM" disabled={processes.remote.busy} onClick={() => { void processes.remote.run(banner.processId!) }}><Icon name="cloud" /></button></ActionControl> : null}
+          {!readOnly && banner.processId ? <ActionControl action="room.job"><button type="button" className="work-icon-action work-delete" data-action="stop-queued-job" aria-label={`Stop ${banner.text}`} title="Stop" onClick={() => { void processes.stop.run(banner.processId!) }}><Icon name="trash" /></button></ActionControl> : null}
+          {!readOnly && banner.revokeId && revokeSudo ? <ActionControl action="room.sudo"><button type="button" className="work-icon-action work-delete" aria-label="Revoke task machine access" title="Delete revokes machine access" onClick={() => { void run(() => revokeSudo(banner.revokeId!)) }}><Icon name="trash" /></button></ActionControl> : null}
+        </span>
+    )
+  }
+  const renderRow = ({ banner, leaving }: typeof rows[number]) => {
+    const { kind, detail } = kindAndDetail(banner.label)
+    const queued = banner.queuedPromptId
+    const inspectProps = { type: "button" as const, className: "work-copy", "data-action": "inspect-work", "aria-haspopup": "dialog" as const, "aria-label": `${banner.label}: ${banner.text}`, onClick: (event: React.MouseEvent<HTMLButtonElement>) => { event.currentTarget.focus(); inspect(banner.id) } }
+    return (
+      <div role="status" key={banner.id} className={`pane-work-status ${leaving ? "ap-leave" : "ap-enter"}`} inert={leaving} data-banner-id={banner.id}>
+        <span className="work-kind" data-tooltip={kind !== banner.label ? banner.label : undefined}>{kind}</span>
+        {phone ? (
+          queued || inQueue(banner) ? <ActionControl action="agent.queue"><button {...inspectProps}><span>{banner.text}</span></button></ActionControl>
+            : banner.triggerId ? <ActionControl action="agent.trigger"><button {...inspectProps}><span>{banner.text}</span></button></ActionControl>
+            : banner.processId ? <ActionControl action="room.job"><button {...inspectProps}><span>{banner.text}</span></button></ActionControl>
+            : banner.revokeId ? <ActionControl action="room.sudo"><button {...inspectProps}><span>{banner.text}</span></button></ActionControl>
+            : <PhoneLocalButton data-phone-local="work-inspect" {...inspectProps}><span>{banner.text}</span></PhoneLocalButton>
+        ) : banner.goal ? (
+          <button type="button" className="work-copy" data-action="inspect-work" aria-haspopup="dialog" aria-label={`Open ${banner.label}: ${banner.text}`} title={banner.need ?? banner.text} onClick={event => { event.currentTarget.focus(); inspect(banner.id) }}>
+            <span>
+              {detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text}
+              {banner.goal.state === "blocked" && banner.goal.reason ? <span className="work-goal-reason" data-goal-reason> — {banner.goal.reason}</span> : null}
+            </span>
+          </button>
+        ) : queued && !readOnly ? (
+          <ActionControl action="agent.queue"><button type="button" className="work-copy" data-action="edit-queued-prompt" aria-label={`Edit ${banner.label}: ${banner.text}`} data-tooltip="Edit" onClick={() => setEditing(banner)}><span>{banner.text}</span></button></ActionControl>
+        ) : inQueue(banner) ? (
+          <ActionControl action="agent.queue"><button type="button" className="work-copy" disabled aria-label={`${banner.label}: ${banner.text}`}><span>{banner.text}</span></button></ActionControl>
+        ) : (
+          <span className="work-copy" title={banner.need} data-tooltip={banner.need ? undefined : (detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text)} data-tooltip-overflow={banner.need ? undefined : "span"}><span>{detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text}</span></span>
+        )}
+        {!phone && workActions(banner)}
+      </div>
+    )
+  }
+  const sudoNow = useQuarterMinuteNow(Boolean(interactionActions) && sudoWindows.length > 0)
+  const hasLiveSudo = Boolean(interactionActions) && sudoWindows.some(window => window.expiresAtMs > sudoNow)
+  const stackHasWorkChoice = hasWorkChoice || (Boolean(interactionActions) && passkeys.length > 0) || hasLiveSudo
+  const subAgentTree = subAgents && subAgents.tree.root === agent.agentId && subAgentStripe(subAgents.tree) !== null ? subAgents : null
+  const hasDecisionCard = Boolean(requests) || (Boolean(interactionActions) && passkeys.length > 0)
+  if (rows.length === 0 && sudoWindows.length === 0 && passkeys.length === 0 && !subAgentTree && !requests && !usageLimit && notices.entries.length === 0) return null
+  return (
+    <>
+      <section ref={stack} className="agent-work-stack" data-agent-work-stack data-has-work-choice={stackHasWorkChoice ? "true" : undefined} aria-label={name ? `Work for ${name}` : "Work"} tabIndex={0}>
+        {rows.filter(row => row.banner.processId).map(renderRow)}
+        {subAgentTree ? <SubAgentsStripe navigator={navigator} room={agent} tree={subAgentTree.tree} onOpenSubAgent={subAgentTree.open} readOnly={readOnly} /> : null}
+        {requests}
+        {usageLimit}
+        {interactionActions ? <InteractionStripes sudoWindows={sudoWindows} passkeys={passkeys} actions={interactionActions} /> : null}
+        {!hasDecisionCard ? notices.entries.map(entry => entry.card.kind === "notice" ? <NoticeRow key={entry.key} cardId={entry.card.cardId} notice={entry.card.notice} origin={null} held={!entry.answerable} onOpenLink={() => notices.dismiss(entry)} onDismiss={() => notices.dismiss(entry)} /> : null) : null}
+        {rows.filter(row => !row.banner.processId).map(renderRow)}
+      </section>
+      {selected && <Overlay label={selected.label} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={() => inspect(null)}>
+        <div className="app-popup-body" data-work-detail={selected.id}>
+          <div className="work-kind">{selected.label}</div>
+          <p data-goal-full-objective={selected.goal ? selected.goal.id : undefined}>{selected.text}</p>
+          {selected.goal?.state === "blocked" && selected.goal.reason
+            ? <p data-goal-reason>{selected.goal.reason}</p>
+            : selected.need && selected.need !== selected.text ? <p>{selected.need}</p> : null}
+          {selected.queuedPromptId && !readOnly && <ActionControl action="agent.queue"><button type="button" className="work-icon-action" data-action="edit-queued-prompt" onClick={() => setEditing(selected)}>Edit</button></ActionControl>}
+          {workActions(selected)}
+        </div>
+      </Overlay>}
+      {deskActive && editing?.queuedPromptId && (!phone || selected?.id === editing.id) ? <QueuedPromptEditor banner={editing} queuedId={editing.queuedPromptId} onSave={prompt => run(() => navigator.prompts.updateQueued(agent, editing.queuedPromptId!, prompt))} onDelete={() => run(() => navigator.prompts.cancelQueued(agent, editing.queuedPromptId!))} onClose={() => setEditing(null)} /> : null}
+      {deskActive && editingGoal?.goal && (!phone || selected?.id === editingGoal.id) ? <GoalObjectiveEditor banner={editingGoal} goalId={editingGoal.goal.id} busy={goalAction.busy} onSave={async objective => { await goalAction.run("edit", () => navigator.prompts.editGoal(agent, editingGoal.goal!, objective)) }} onClose={() => setEditingGoal(null)} /> : null}
+    </>
+  )
+})
+
+/** How long a prompt that joins the queue waits before its row shows. */
+const QUEUE_HOLD_MS = 250
+
+/**
+ * The banners to show: the person's own prompt that joins the queue after the first frame shows once it has waited QUEUE_HOLD_MS, so a
+ * prompt the kernel starts at once (its agent was just finishing) goes straight to its turn instead of flashing in the queue. Rows there
+ * at first, and the kernel's queue as the Room lists it, show at once.
+ */
+function useSettledQueue(banners: readonly RoomBanner[], held: (banner: RoomBanner) => boolean): readonly RoomBanner[] {
+  const [, wake] = useState(0)
+  const since = useRef<Map<string, number> | null>(null)
+  const now = Date.now()
+  since.current ??= new Map(banners.filter(held).map(banner => [banner.id, -Infinity]))
+  for (const banner of banners) if (held(banner) && !since.current.has(banner.id)) since.current.set(banner.id, now)
+  for (const id of [...since.current.keys()]) if (!banners.some(banner => banner.id === id)) since.current.delete(id)
+  const waiting = [...since.current.values()].filter(at => now - at < QUEUE_HOLD_MS)
+  const next = waiting.length ? QUEUE_HOLD_MS - (now - Math.min(...waiting)) : null
+  useEffect(() => { if (next === null) return; const timer = setTimeout(() => wake(count => count + 1), next); return () => clearTimeout(timer) }, [next])
+  const key = banners.filter(banner => !held(banner) || now - since.current!.get(banner.id)! >= QUEUE_HOLD_MS).map(banner => banner.id).join("\n")
+  return useMemo(() => { const shown = new Set(key.split("\n")); return banners.filter(banner => shown.has(banner.id)) }, [banners, key])
+}
+
+function QueuedPromptEditor({ banner, queuedId, onSave, onDelete, onClose }: { readonly banner: RoomBanner; readonly queuedId: string; readonly onSave: (prompt: string) => Promise<void>; readonly onDelete: () => Promise<void>; readonly onClose: () => void }) {
+  const [prompt, setPrompt] = useState(banner.text)
+  return (
+    <Overlay label={banner.label} className="app-popup work-editor-popup" layer="app-popup-layer" onClose={onClose}>
+      <div data-queued-prompt={queuedId}>
+        <div className="app-popup-body">
+          <label className="work-editor-field"><span>Prompt</span><textarea className="ui-textarea" rows={7} onKeyDown={event => { cancelPhoneField(event, () => setPrompt(banner.text)) }} value={prompt} required autoFocus aria-label={`Queued prompt ${queuedId}`} onInput={event => setPrompt(event.currentTarget.value)} /></label>
+          <footer className="dialog-actions">
+            {banner.canCancel !== false ? <ActionControl action="agent.queue"><button type="button" className="button-danger dialog-actions-lead" onClick={() => { void onDelete() }}><Icon name="trash" /> Delete</button></ActionControl> : null}
+            <ActionControl action="agent.queue"><button type="button" className="button-inverted" disabled={!prompt.trim()} onClick={() => { void onSave(prompt) }}>Save</button></ActionControl>
+          </footer>
+        </div>
+      </div>
+    </Overlay>
+  )
+}
+
+function GoalObjectiveEditor({ banner, goalId, busy, onSave, onClose }: { readonly banner: RoomBanner; readonly goalId: string; readonly busy: boolean; readonly onSave: (objective: string) => Promise<void>; readonly onClose: () => void }) {
+  const [objective, setObjective] = useState(banner.text)
+  return (
+    <Overlay label="Edit goal" className="app-popup work-editor-popup" layer="app-popup-layer" onClose={onClose}>
+      <div data-goal-editor={goalId}>
+        <div className="app-popup-body">
+          <label className="work-editor-field"><span>Objective</span><textarea className="ui-textarea" rows={6} onKeyDown={event => { cancelPhoneField(event, () => setObjective(banner.text)) }} value={objective} required autoFocus aria-label="Goal objective" onInput={event => setObjective(event.currentTarget.value)} /></label>
+          <footer className="dialog-actions">
+            <button type="button" className="button-ghost" onClick={onClose}>Cancel</button>
+            <button type="button" className="button-inverted" data-action="save-goal-edit" disabled={busy || !objective.trim()} onClick={() => { void onSave(objective) }}>Save</button>
+          </footer>
+        </div>
+      </div>
+    </Overlay>
+  )
+}
+

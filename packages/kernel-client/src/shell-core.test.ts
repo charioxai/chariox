@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import { PROVIDER_NAMESPACE_COMMAND_IDS } from "./provider-namespace-command.js"
 import {
   applyShellCommandResult,
   createDefaultShellContext,
@@ -44,7 +45,9 @@ test("parseShellCommand classifies shell-local and tui-only commands", () => {
   const waiting = parseShellCommand("/waiting")
   assert.equal(waiting.kind, "tui-only")
   assert.match(waiting.reason ?? "", /TUI/)
-  assert.equal(parseShellCommand("/opencode status").kind, "tui-only")
+  for (const provider of PROVIDER_NAMESPACE_COMMAND_IDS) {
+    assert.equal(parseShellCommand(`/${provider} status`).kind, "tui-only")
+  }
 })
 
 test("parseShellCommand rejects invalid assignments and unknown variables", () => {

@@ -26,6 +26,11 @@ test("transcript turn collapse controller ignores invalid targets", () => {
 
   harness.controller.setExpandedTurnState(null, 2, true)
   harness.controller.setExpandedTurnState("agent-1", null, true)
+  harness.controller.setExpandedTurnState("agent-1", Number.NaN, false)
+  assert.deepEqual(harness.controller.collapseLatestTurnForAgent(null, [
+    entry(1, "user", "first", 1),
+    entry(2, "assistant", "summary", 1),
+  ]), [])
 
   assert.deepEqual(harness.collapsedTurnIdsByAgent, { "agent-1": [2] })
 })

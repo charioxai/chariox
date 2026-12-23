@@ -31,7 +31,7 @@ type CliDialogOverlayControllerDeps<TFocus extends CliDialogFocusTarget, TBox = 
   setTerminalPairingQrLines: (lines: string[]) => void
   loadSessions?: () => Promise<void>
   getSessionCount: () => number
-  getWaitingRoomSessionIndex: () => number
+  getRoomListSessionIndex: () => number
   setSessionBrowserIndex: (index: number) => void
   clampSessionBrowserIndex: (index: number, sessionCount: number) => number
   renderOverlay: (mode: CliDialogOverlayMode, onDismiss: () => void, overlayBox: TBox | undefined) => void
@@ -66,6 +66,9 @@ export function createCliDialogOverlayController<TFocus extends CliDialogFocusTa
   const formatError = deps.formatError ?? ((error: unknown) => error instanceof Error ? error.message : String(error))
   let savedFocus: TFocus | null = null
   let overlayBox: TBox | undefined
+  let focusGeneration = 0
+  let pairingGeneration = 0
+  let sessionBrowserGeneration = 0
 
   const focusSnapshot = (target: TFocus | null | undefined) => deps.describeFocus?.(target) ?? null
   const focusType = (target: TFocus | null | undefined) => focusSnapshot(target)?.type ?? "none"
@@ -134,6 +137,7 @@ export function createCliDialogOverlayController<TFocus extends CliDialogFocusTa
       )
     },
     closeTerminalPairing() {
+      pairingGeneration += 1
       if (!deps.getOpenState().terminalPairingOpen) {
         return
       }
@@ -143,6 +147,7 @@ export function createCliDialogOverlayController<TFocus extends CliDialogFocusTa
       restoreFocusLater(restoreTarget)
     },
     closeSessionBrowser() {
+      sessionBrowserGeneration += 1
       if (!deps.getOpenState().sessionBrowserOpen) {
         return
       }
@@ -190,6 +195,7 @@ export function createCliDialogOverlayController<TFocus extends CliDialogFocusTa
       if (deps.getOpenState().terminalPairingOpen) {
         return
       }
+      const generation = ++pairingGeneration
       captureFocus()
       deps.setTerminalPairing(null)
       deps.setTerminalPairingQrLines([])
@@ -198,18 +204,31 @@ export function createCliDialogOverlayController<TFocus extends CliDialogFocusTa
       controller.render()
       try {
         const pairing = await deps.createTerminalPairingLink()
+        if (generation !== pairingGeneration || !deps.getOpenState().terminalPairingOpen) {
+          return
+        }
         const qrLines = await deps.renderTerminalPairingQr(pairing.pairing_link)
+        if (generation !== pairingGeneration || !deps.getOpenState().terminalPairingOpen) {
+          return
+        }
         deps.setTerminalPairing(pairing)
         deps.setTerminalPairingQrLines(qrLines)
         controller.render()
         deps.flashFooter("terminal pairing link created", "info")
       } catch (error) {
+        if (generation !== pairingGeneration || !deps.getOpenState().terminalPairingOpen) {
+          return
+        }
         controller.closeTerminalPairing()
         deps.flashFooter(formatError(error), "error")
       }
     },
     openSessionBrowser() {
+      const generation = ++sessionBrowserGeneration
       const show = () => {
+        if (generation !== sessionBrowserGeneration) {
+          return
+        }
         if (deps.getOpenState().sessionBrowserOpen) {
           return
         }
@@ -219,16 +238,22 @@ export function createCliDialogOverlayController<TFocus extends CliDialogFocusTa
           return
         }
         captureFocus()
+        pairingGeneration += 1
         deps.setHotkeysOpen(false)
         deps.setTerminalPairingOpen(false)
-        deps.setSessionBrowserIndex(deps.clampSessionBrowserIndex(deps.getWaitingRoomSessionIndex(), sessionCount))
+        deps.setSessionBrowserIndex(deps.clampSessionBrowserIndex(deps.getRoomListSessionIndex(), sessionCount))
         deps.setSessionBrowserOpen(true)
         controller.render()
         deps.flashFooter("select a session to open, archive, or delete", "info")
       }
       if (deps.loadSessions) {
         deps.flashFooter("loading sessions…", "info")
-        void deps.loadSessions().then(show, error => deps.flashFooter(formatError(error), "error"))
+        void deps.loadSessions().then(show, (error) => {
+          if (generation !== sessionBrowserGeneration) {
+            return
+          }
+          deps.flashFooter(formatError(error), "error")
+        })
       } else show()
     },
     openManagedMachine() {
@@ -236,6 +261,8 @@ export function createCliDialogOverlayController<TFocus extends CliDialogFocusTa
         return
       }
       captureFocus()
+      pairingGeneration += 1
+      sessionBrowserGeneration += 1
       deps.setHotkeysOpen(false)
       deps.setTerminalPairingOpen(false)
       deps.setSessionBrowserOpen(false)
@@ -268,6 +295,7 @@ export function createCliDialogOverlayController<TFocus extends CliDialogFocusTa
   }
 
   const captureFocus = () => {
+    focusGeneration += 1
     const focused = deps.getCurrentFocus()
     savedFocus = captureCliDialogFocus(focused, deps.getPromptFocus())
     return focused
@@ -278,7 +306,12 @@ export function createCliDialogOverlayController<TFocus extends CliDialogFocusTa
     onRestored?: () => void,
     onSkipped?: () => void,
   ) => {
+    const generation = ++focusGeneration
     deps.scheduleFocusRestore(() => {
+      if (generation !== focusGeneration || controller.isOpen()) {
+        onSkipped?.()
+        return
+      }
       const restored = restoreCliDialogFocus(restoreTarget)
       if (restored) {
         onRestored?.()

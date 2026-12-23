@@ -150,6 +150,8 @@ test("#1263 P2 workspace image reads share redraws, invalidate on completion and
   images.refresh([{ ...turn, completedAtMs: 2, kernelSettled: true }])
   const second = images.load(element, "cost.png")
   assert.ok(second !== first, "completion starts a new read")
+  await Promise.resolve() // A read starts just after load returns.
+  assert.equal(pending.length, 2, "one read before and one after the completion")
   pending[0]!({ kind: "loaded", src: "blob:old", sizeBytes: 10 })
   assert.equal((await first).kind, "unavailable")
   pending[1]!({ kind: "loaded", src: "blob:new", sizeBytes: 20 })

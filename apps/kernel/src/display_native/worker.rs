@@ -34,6 +34,12 @@ struct Config {
     /// L3: Node's synchronous retire pipe is fd 3; state records need it.
     #[serde(default)]
     retires: bool,
+    /// Off: this worker only reads the screen, so it needs no H.264 library.
+    #[serde(default = "h264_by_default")]
+    h264: bool,
+}
+fn h264_by_default() -> bool {
+    true
 }
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -702,7 +708,9 @@ pub(super) fn run() -> Result<(), String> {
     let owner = if config.desktop { 0 } else { config.pid };
     // MP-08/MP-10: the existing owned-desktop environment presents the root.
     let automatic = i32::from(std::env::var("CHARIOX_OWNED_VIRTUAL_DISPLAY").as_deref() == Ok("1"));
-    super::probe_codec()?;
+    if config.h264 {
+        super::probe_codec()?;
+    }
     // MP-08/MP-10: a viewer at the other density resizes the window just
     // before this start; X applies it asynchronously. Wait up to one second.
     let mut capture = Capture(std::ptr::null_mut());
@@ -962,7 +970,11 @@ pub(super) fn run() -> Result<(), String> {
                             slot.shift = raster::Shift::read(capture.0);
                             slot.base = admitted;
                             let shift_header = slot.shift.clone();
-                            let motion_height = unsafe { ffi::cx_capture_motion_height(capture.0) };
+                            let motion_height = if changed == 0 && refresh {
+                                h
+                            } else {
+                                unsafe { ffi::cx_capture_motion_height(capture.0) }
+                            };
                             let mut cpu = [0f64; 3];
                             unsafe {
                                 ffi::cx_capture_cpu(capture.0, cpu.as_mut_ptr());

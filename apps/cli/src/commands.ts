@@ -114,6 +114,16 @@ export type SlashCommandHandlers = {
   onExtension: (command: Extract<ParsedSlashCommand, { kind: "extension" }>) => Promise<unknown> | unknown
 }
 
+const STRICT_DECIMAL_MINUTES = /^(?:\d+(?:\.\d+)?|\.\d+)$/
+
+function matchesSlashPrefix(input: string, prefix: string): boolean {
+  if (!input.startsWith(prefix)) {
+    return false
+  }
+  const next = input.charAt(prefix.length)
+  return next === "" || /\s/.test(next)
+}
+
 export function parseSlashCommand(input: string): ParsedSlashCommand | null {
   const trimmed = input.trim()
   if (!trimmed.startsWith("/")) {
@@ -132,10 +142,10 @@ export function parseSlashCommand(input: string): ParsedSlashCommand | null {
   if (trimmed === "/stop") {
     return { kind: "stop", raw: trimmed }
   }
-  if (trimmed.startsWith("/attach")) {
+  if (matchesSlashPrefix(trimmed, "/attach")) {
     return { kind: "attachment", raw: input }
   }
-  if (trimmed.startsWith("/session")) {
+  if (matchesSlashPrefix(trimmed, "/session")) {
     const [_, action, ...args] = trimmed.split(/\s+/)
     return {
       kind: "session",
@@ -146,130 +156,130 @@ export function parseSlashCommand(input: string): ParsedSlashCommand | null {
     }
   }
   if (trimmed === "/processes") return { kind: "provider", raw: trimmed, value: "session-processes" }
-  if (trimmed.startsWith("/provider")) {
+  if (matchesSlashPrefix(trimmed, "/provider")) {
     return {
       kind: "provider",
       raw: trimmed,
-      value: trimmed.replace(/^\/provider\s*/, "").trim(),
+      value: trimmed.slice("/provider".length).trim(),
     }
   }
-  if (trimmed.startsWith("/account")) {
+  if (matchesSlashPrefix(trimmed, "/account")) {
     return {
       kind: "account",
       raw: trimmed,
-      value: trimmed.replace(/^\/account\s*/, "").trim(),
+      value: trimmed.slice("/account".length).trim(),
     }
   }
-  if (trimmed.startsWith("/model")) {
+  if (matchesSlashPrefix(trimmed, "/model")) {
     return {
       kind: "model",
       raw: trimmed,
-      value: trimmed.replace(/^\/model\s*/, "").trim(),
+      value: trimmed.slice("/model".length).trim(),
     }
   }
-  if (trimmed.startsWith("/variant")) {
+  if (matchesSlashPrefix(trimmed, "/variant")) {
     return {
       kind: "variant",
       raw: trimmed,
-      value: trimmed.replace(/^\/variant\s*/, "").trim(),
+      value: trimmed.slice("/variant".length).trim(),
     }
   }
-  if (trimmed === "/mode" || trimmed.startsWith("/mode ")) {
+  if (matchesSlashPrefix(trimmed, "/mode")) {
     return {
       kind: "mode",
       raw: trimmed,
-      value: trimmed.replace(/^\/mode\s*/, "").trim(),
+      value: trimmed.slice("/mode".length).trim(),
     }
   }
-  if (trimmed === "/permissions" || trimmed.startsWith("/permissions ")) {
+  if (matchesSlashPrefix(trimmed, "/permissions")) {
     return {
       kind: "permissions",
       raw: trimmed,
-      value: trimmed.replace(/^\/permissions\s*/, "").trim(),
+      value: trimmed.slice("/permissions".length).trim(),
     }
   }
-  if (trimmed.startsWith("/view")) {
+  if (matchesSlashPrefix(trimmed, "/view")) {
     return {
       kind: "view",
       raw: trimmed,
-      value: trimmed.replace(/^\/view\s*/, "").trim(),
+      value: trimmed.slice("/view".length).trim(),
     }
   }
-  if (trimmed.startsWith("/undo")) {
+  if (matchesSlashPrefix(trimmed, "/undo")) {
     return {
       kind: "undo",
       raw: trimmed,
-      args: trimmed.replace(/^\/undo\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/undo".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/fork")) {
+  if (matchesSlashPrefix(trimmed, "/fork")) {
     return {
       kind: "fork",
       raw: trimmed,
-      args: trimmed.replace(/^\/fork\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/fork".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/agent")) {
+  if (matchesSlashPrefix(trimmed, "/agent")) {
     return {
       kind: "agent",
       raw: trimmed,
-      args: trimmed.replace(/^\/agent\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/agent".length).trim().split(/\s+/).filter(Boolean),
     }
   }
   // MP-08/MP-10/MP-11 A04: window controls; any other `/sudo …` is a prompt.
   const sudo = /^\/sudo\s+(extend|revoke|status)(?:\s+(sudo:[0-9a-f]+))?\s*$/u.exec(trimmed)
   if (sudo) return { kind: "kernel", raw: trimmed, args: ["sudo", sudo[1]!, ...(sudo[2] ? [sudo[2]] : [])] }
-  if (trimmed.startsWith("/kernel")) {
+  if (matchesSlashPrefix(trimmed, "/kernel")) {
     return {
       kind: "kernel",
       raw: trimmed,
-      args: trimmed.replace(/^\/kernel\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/kernel".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/machine")) {
+  if (matchesSlashPrefix(trimmed, "/machine")) {
     return {
       kind: "machine",
       raw: trimmed,
-      args: trimmed.replace(/^\/machine\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/machine".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/slice")) {
+  if (matchesSlashPrefix(trimmed, "/slice")) {
     return {
       kind: "slice",
       raw: trimmed,
-      args: trimmed.replace(/^\/slice\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/slice".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed === "/room" || trimmed.startsWith("/room ")) {
+  if (matchesSlashPrefix(trimmed, "/room")) {
     return {
       kind: "room",
       raw: trimmed,
-      args: trimmed.replace(/^\/room\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/room".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/relay")) {
+  if (matchesSlashPrefix(trimmed, "/relay")) {
     return {
       kind: "relay",
       raw: trimmed,
-      args: trimmed.replace(/^\/relay\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/relay".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/cloud")) {
+  if (matchesSlashPrefix(trimmed, "/cloud")) {
     return {
       kind: "cloud",
       raw: trimmed,
-      args: trimmed.replace(/^\/cloud\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/cloud".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/collab")) {
+  if (matchesSlashPrefix(trimmed, "/collab")) {
     return {
       kind: "collab",
       raw: trimmed,
-      args: trimmed.replace(/^\/collab\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/collab".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/config")) {
-    const rest = trimmed.replace(/^\/config\s*/, "").trim()
+  if (matchesSlashPrefix(trimmed, "/config")) {
+    const rest = trimmed.slice("/config".length).trim()
     if (rest === "agents-offload" || /^agents-offload\s/.test(rest)) {
       try {
         return {
@@ -292,18 +302,18 @@ export function parseSlashCommand(input: string): ParsedSlashCommand | null {
       args: rest ? rest.split(/\s+/).filter(Boolean) : [],
     }
   }
-  if (trimmed.startsWith("/workspace")) {
+  if (matchesSlashPrefix(trimmed, "/workspace")) {
     return {
       kind: "workspace",
       raw: trimmed,
-      args: trimmed.replace(/^\/workspace\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/workspace".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/worktree")) {
+  if (matchesSlashPrefix(trimmed, "/worktree")) {
     return {
       kind: "worktree",
       raw: trimmed,
-      args: trimmed.replace(/^\/worktree\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/worktree".length).trim().split(/\s+/).filter(Boolean),
     }
   }
   if (/^\/computer(?:\s|$)/.test(trimmed)) {
@@ -320,102 +330,102 @@ export function parseSlashCommand(input: string): ParsedSlashCommand | null {
       return { kind: "app", raw: trimmed, args: trimmed.slice(4).trim().split(/\s+/).filter(Boolean) }
     }
   }
-  if (trimmed === "/notifications" || trimmed.startsWith("/notifications ")) {
+  if (matchesSlashPrefix(trimmed, "/notifications")) {
     return {
       kind: "notifications",
       raw: trimmed,
-      args: trimmed.replace(/^\/notifications\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/notifications".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed === "/settings prompts" || trimmed.startsWith("/settings prompts ")) {
+  if (matchesSlashPrefix(trimmed, "/settings prompts")) {
     return {
       kind: "settings",
       raw: trimmed,
       args: trimmed.replace(/^\/settings\s+/, "").trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed === "/loop" || trimmed.startsWith("/loop ")) {
+  if (matchesSlashPrefix(trimmed, "/loop")) {
     return {
       kind: "loop",
       raw: trimmed,
-      prompt: trimmed.replace(/^\/loop\s*/, "").trim(),
+      prompt: trimmed.slice("/loop".length).trim(),
     }
   }
   const sudoGoalControl = /^\/sudo\s+\/goal\s+((?:pause|resume|cancel|interval|edit)(?:\s+[\s\S]*)?)$/u.exec(trimmed)
   if (sudoGoalControl) {
     return { kind: "goal", raw: trimmed, prompt: sudoGoalControl[1]!.trim() }
   }
-  if (trimmed === "/goal" || trimmed.startsWith("/goal ")) {
+  if (matchesSlashPrefix(trimmed, "/goal")) {
     return {
       kind: "goal",
       raw: trimmed,
-      prompt: trimmed.replace(/^\/goal\s*/, "").trim(),
+      prompt: trimmed.slice("/goal".length).trim(),
     }
   }
-  if (trimmed === "/wait-in" || trimmed.startsWith("/wait-in ")) {
+  if (matchesSlashPrefix(trimmed, "/wait-in")) {
     return parseScheduleTrigger(trimmed, trimmed.slice("/wait-in".length), "once", "/wait-in")
   }
-  if (trimmed === "/wait-every" || trimmed.startsWith("/wait-every ")) {
+  if (matchesSlashPrefix(trimmed, "/wait-every")) {
     return parseScheduleTrigger(trimmed, trimmed.slice("/wait-every".length), "every", "/wait-every")
   }
-  if (trimmed === "/trigger" || trimmed.startsWith("/trigger ")) {
+  if (matchesSlashPrefix(trimmed, "/trigger")) {
     return parseTriggerCommand(trimmed)
   }
-  if (trimmed.startsWith("/workflow")) {
+  if (matchesSlashPrefix(trimmed, "/workflow")) {
     return {
       kind: "workflow",
       raw: trimmed,
-      args: trimmed.replace(/^\/workflow\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/workflow".length).trim().split(/\s+/).filter(Boolean),
     }
   }
 
-  if (trimmed.startsWith("/mcp")) {
+  if (matchesSlashPrefix(trimmed, "/mcp")) {
     return {
       kind: "mcp",
       raw: trimmed,
-      args: trimmed.replace(/^\/mcp\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/mcp".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/skill") || trimmed.startsWith("/skills")) {
+  if (matchesSlashPrefix(trimmed, "/skill") || matchesSlashPrefix(trimmed, "/skills")) {
     return {
       kind: "skill",
       raw: trimmed,
-      args: trimmed.replace(/^\/skills?\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.replace(/^\/skills?(?:\s+|$)/, "").trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/env") || trimmed.startsWith("/environment")) {
+  if (matchesSlashPrefix(trimmed, "/env") || matchesSlashPrefix(trimmed, "/environment")) {
     return {
       kind: "env",
       raw: trimmed,
-      args: trimmed.replace(/^\/(?:environment|env)\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.replace(/^\/(?:environment|env)(?:\s+|$)/, "").trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/script")) {
+  if (matchesSlashPrefix(trimmed, "/script")) {
     return {
       kind: "script",
       raw: trimmed,
-      args: trimmed.replace(/^\/script\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/script".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/credential")) {
+  if (matchesSlashPrefix(trimmed, "/credential")) {
     return {
       kind: "credential",
       raw: trimmed,
-      args: trimmed.replace(/^\/credential\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/credential".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/connector")) {
+  if (matchesSlashPrefix(trimmed, "/connector")) {
     return {
       kind: "connector",
       raw: trimmed,
-      args: trimmed.replace(/^\/connector\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/connector".length).trim().split(/\s+/).filter(Boolean),
     }
   }
-  if (trimmed.startsWith("/extension")) {
+  if (matchesSlashPrefix(trimmed, "/extension")) {
     return {
       kind: "extension",
       raw: trimmed,
-      args: trimmed.replace(/^\/extension\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: trimmed.slice("/extension".length).trim().split(/\s+/).filter(Boolean),
     }
   }
   return null
@@ -427,25 +437,19 @@ export function sharedShellCommandForSlashCommand(input: string): string | null 
   // shell tokenizer strips the quotes of an inbox test's JSON payload. The
   // handler (appSlashArgs) keeps that payload exact, like the web palette.
   if (/^\/app(?:\s|$)/.test(command)) return null
-  if (command === "/settings prompts" || command.startsWith("/settings prompts ")) {
+  if (matchesSlashPrefix(command, "/settings prompts")) {
     return command.slice(1)
   }
   if (command === "/collab invites" || command === "/collab invites list") {
     return "session invites"
   }
   if (
-    command === "/workflow code"
-    || command.startsWith("/workflow code ")
-    || command === "/workflow trigger"
-    || command.startsWith("/workflow trigger ")
-    || command === "/workflow notifications"
-    || command.startsWith("/workflow notifications ")
-    || command === "/workflow registry"
-    || command.startsWith("/workflow registry ")
-    || command === "/workflow load"
-    || command.startsWith("/workflow load ")
-    || command === "/workflow schedule preview"
-    || command.startsWith("/workflow schedule preview ")
+    matchesSlashPrefix(command, "/workflow code")
+    || matchesSlashPrefix(command, "/workflow trigger")
+    || matchesSlashPrefix(command, "/workflow notifications")
+    || matchesSlashPrefix(command, "/workflow registry")
+    || matchesSlashPrefix(command, "/workflow load")
+    || matchesSlashPrefix(command, "/workflow schedule preview")
     || (
       /^\/workflow\s+run\s+\S+\s+/.test(command)
       && /(?:^|\s)--(?:endpoint|prompt|provider-rebinding|provider-rebind)(?:\s|$)/.test(command)
@@ -496,7 +500,8 @@ function parseScheduleTrigger(
   usagePrefix: string,
 ): Extract<ParsedSlashCommand, { kind: "trigger" }> {
   const words = remainder.trim().split(/\s+/).filter(Boolean)
-  const minutes = Number(words[0] ?? "")
+  const rawMinutes = words[0] ?? ""
+  const minutes = STRICT_DECIMAL_MINUTES.test(rawMinutes) ? Number(rawMinutes) : Number.NaN
   let busyPolicy: "queue" | "steer" = "queue"
   let promptWords = words.slice(1)
   // Only /trigger takes a policy; the /wait aliases always queue.
@@ -505,7 +510,7 @@ function parseScheduleTrigger(
     promptWords = promptWords.slice(1)
   }
   const prompt = promptWords.join(" ")
-  if (!words[0] || !Number.isFinite(minutes) || minutes <= 0 || !prompt) {
+  if (!rawMinutes || !Number.isFinite(minutes) || minutes <= 0 || !prompt) {
     const policy = usagePrefix.startsWith("/trigger") ? " [--steer|--queue]" : ""
     return { kind: "trigger", raw: command, action: null, error: `usage: ${usagePrefix} <minutes>${policy} <prompt>` }
   }

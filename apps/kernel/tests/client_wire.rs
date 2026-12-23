@@ -28,6 +28,29 @@ const FAKE_CODEX: &str = include_str!("hot_reload/fake_codex.py");
 const NO_PROVIDER: &str = "a kernel with no provider CLI";
 const CODEX_SIGNED_IN: &str =
     "a kernel with Codex signed in (tests/hot_reload/fake_codex.py and a login file in CODEX_HOME)";
+const CODEX_ACCOUNTS: &str = "a kernel with two Codex accounts that offer different models \
+    (tests/hot_reload/fake_codex.py; a login file and models.json in each account's CODEX_HOME, the second linked)";
+
+/// What each Codex account's `model/list` answers: model, display name and reasoning efforts. The
+/// two lists are those of the two accounts of the Mac kernel Cloud's pickers were first tested with.
+type ListedModel = (&'static str, &'static str, &'static [&'static str]);
+const LOW_TO_MAX: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const LOW_TO_ULTRA: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+const DEFAULT_ACCOUNT_MODELS: &[ListedModel] = &[
+    ("gpt-6.1-sol", "GPT-6.1-Sol", LOW_TO_ULTRA),
+    ("gpt-6.1-terra", "GPT-6.1 Terra", LOW_TO_ULTRA),
+    ("gpt-6-astra", "GPT-6-Astra", LOW_TO_ULTRA),
+    ("gpt-6-sol", "GPT-6-Sol", LOW_TO_ULTRA),
+    ("gpt-6-luna", "GPT-6-Luna", LOW_TO_MAX),
+    ("gpt-5.6-sol", "GPT-5.6-Sol", LOW_TO_ULTRA),
+    ("gpt-5.6-terra", "GPT-5.6-Terra", LOW_TO_ULTRA),
+    ("gpt-5.6-luna", "GPT-5.6-Luna", LOW_TO_MAX),
+];
+const LINKED_ACCOUNT_MODELS: &[ListedModel] = &[
+    ("gpt-6-luna", "GPT-6-Luna", LOW_TO_MAX),
+    ("gpt-5.6-terra", "GPT-5.6-Terra", LOW_TO_ULTRA),
+    ("gpt-5.6-luna", "GPT-5.6-Luna", LOW_TO_MAX),
+];
 
 /// Values that differ on every run or machine. Each is read at its JSON pointer and replaced by
 /// its placeholder wherever it appears in the recorded files, so the files are the same bytes on
@@ -40,6 +63,21 @@ const PLACEHOLDERS: &[(&str, &str, &str)] = &[
     ),
     (
         "client-catalog-snapshot-codex-signed-in",
+        "/ClientCatalogSnapshot/snapshot/revisions/provider_accounts",
+        "<provider-accounts-revision>",
+    ),
+    (
+        "client-catalog-snapshot-two-codex-accounts",
+        "/ClientCatalogSnapshot/snapshot/revisions/provider_accounts",
+        "<provider-accounts-revision>",
+    ),
+    (
+        "client-catalog-snapshot-codex-default-account",
+        "/ClientCatalogSnapshot/snapshot/revisions/provider_accounts",
+        "<provider-accounts-revision>",
+    ),
+    (
+        "client-catalog-snapshot-codex-linked-account",
         "/ClientCatalogSnapshot/snapshot/revisions/provider_accounts",
         "<provider-accounts-revision>",
     ),
@@ -81,7 +119,9 @@ const PLACEHOLDERS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// In every catalog snapshot, each account's random profile id becomes `<{provider}-profile-id>`.
+/// In every catalog snapshot, each account's random profile id becomes `<{provider}-profile-id>` for
+/// the provider's default account and `<{label}-profile-id>` for any other, and the times it was
+/// last checked and its usage last read become [`RECORDED_AT_MS`].
 const PROFILE_IDS: &str = "/ClientCatalogSnapshot/snapshot/provider_accounts";
 
 /// Times keep their number type: each becomes this instant (2026-01-01T00:00:00Z).
@@ -97,10 +137,6 @@ const TIMES: &[(&str, &str)] = &[
     (
         "session-state",
         "/SessionState/session/agents/0/last_activity_at_ms",
-    ),
-    (
-        "client-catalog-snapshot-codex-signed-in",
-        "/ClientCatalogSnapshot/snapshot/provider_accounts/1/last_validated_at_ms",
     ),
 ];
 
@@ -130,6 +166,13 @@ fn stop(kernel: Kernel, scenario: &str) {
 fn catalog_snapshot_request() -> Value {
     json!({"GetClientCatalogSnapshot": {"scope": {"provider": null, "account_profiles": {},
         "execution_location": {"kind": "local"}}, "known": null}})
+}
+
+/// The catalog of one Codex account, asked the way a client asks for an account's pickers.
+fn account_catalog_request(profile_id: &str) -> Value {
+    json!({"GetClientCatalogSnapshot": {"scope": {"provider": "codex",
+        "account_profiles": {"codex": profile_id}, "execution_location": {"kind": "local"}},
+        "known": null}})
 }
 
 async fn ask(
@@ -226,16 +269,33 @@ fn codex_tools(scratch: &Path) -> OsString {
     bin.into_os_string()
 }
 
-async fn record_with_codex_signed_in(scratch: &Path) -> Vec<Recorded> {
-    for directory in ["codex-home", "codex-record"] {
-        std::fs::create_dir_all(scratch.join(directory)).unwrap();
+/// A signed-in Codex home: discovery asks Codex about the login only when CODEX_HOME holds one.
+/// With `models`, its `model/list` answers those instead of the fake's one model.
+fn codex_home(home: &Path, models: Option<&[ListedModel]>) {
+    std::fs::create_dir_all(home).unwrap();
+    std::fs::write(home.join("auth.json"), r#"{"OPENAI_API_KEY":"fixture"}"#).unwrap();
+    if let Some(models) = models {
+        let listed: Vec<Value> = models
+            .iter()
+            .enumerate()
+            .map(|(index, (model, name, efforts))| {
+                let efforts: Vec<Value> = efforts
+                    .iter()
+                    .map(|effort| json!({"reasoningEffort": effort, "description": effort}))
+                    .collect();
+                json!({"id": model, "model": model, "displayName": name, "isDefault": index == 0,
+                    "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "medium"})
+            })
+            .collect();
+        std::fs::write(home.join("models.json"), Value::Array(listed).to_string()).unwrap();
     }
-    // Discovery asks Codex about the login only when CODEX_HOME holds one.
-    std::fs::write(
-        scratch.join("codex-home/auth.json"),
-        r#"{"OPENAI_API_KEY":"fixture"}"#,
-    )
-    .unwrap();
+    // A linked account's folder must be private to its user.
+    std::fs::set_permissions(home, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+}
+
+/// A kernel whose Codex is the fake app-server, signed in with the login in `home`.
+fn start_with_fake_codex(scratch: &Path, home: &Path, scenario: &str) -> Kernel {
+    std::fs::create_dir_all(scratch.join("codex-record")).unwrap();
     std::fs::write(scratch.join("fake_codex.py"), FAKE_CODEX).unwrap();
     let codex = scratch.join("codex");
     std::fs::write(
@@ -247,7 +307,7 @@ async fn record_with_codex_signed_in(scratch: &Path) -> Vec<Recorded> {
     )
     .unwrap();
     std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let kernel: Kernel = real_kernel::start(
+    real_kernel::start(
         scratch,
         &[
             ("PATH", codex_tools(scratch)),
@@ -256,41 +316,168 @@ async fn record_with_codex_signed_in(scratch: &Path) -> Vec<Recorded> {
                 "CHARIOX_FAKE_CODEX_RECORD",
                 scratch.join("codex-record").into_os_string(),
             ),
-            ("CODEX_HOME", scratch.join("codex-home").into_os_string()),
+            ("CODEX_HOME", home.as_os_str().to_os_string()),
             (
                 "CHARIOX_DAEMON_SOCKET",
-                short_socket("codex").into_os_string(),
+                short_socket(scenario).into_os_string(),
             ),
         ],
         None,
-    );
-    let mut socket = connect(&kernel).await;
-    // The kernel finds the login in its discovery pass after it starts; a client that asks
-    // before then sees Codex signed out.
+    )
+}
+
+/// Asks until the snapshot in the reply is `ready`: the kernel finds logins and models after it
+/// starts or links an account, and a client that asks before then sees the state before.
+async fn ask_until(
+    socket: &mut Socket,
+    name: &'static str,
+    kernel: &'static str,
+    body: Value,
+    waiting_for: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> Recorded {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let snapshot = ask(
-            &mut socket,
-            "client-catalog-snapshot-codex-signed-in",
-            CODEX_SIGNED_IN,
-            catalog_snapshot_request(),
-        )
-        .await;
-        let connected =
-            &snapshot.reply["ClientCatalogSnapshot"]["snapshot"]["provider_catalog"]["connected"];
-        if connected
-            .as_array()
-            .is_some_and(|ids| ids.contains(&json!("codex")))
-        {
-            stop(kernel, "codex");
-            return vec![snapshot];
+        let recorded = ask(socket, name, kernel, body.clone()).await;
+        let snapshot = &recorded.reply["ClientCatalogSnapshot"]["snapshot"];
+        if ready(snapshot) {
+            return recorded;
         }
         assert!(
             Instant::now() < deadline,
-            "Codex was not signed in within 60 s: {connected}"
+            "{waiting_for} took longer than 60 s: {snapshot}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+fn codex_connected(snapshot: &Value) -> bool {
+    snapshot["provider_catalog"]["connected"]
+        .as_array()
+        .is_some_and(|ids| ids.contains(&json!("codex")))
+}
+
+fn codex_model_count(snapshot: &Value) -> usize {
+    snapshot["provider_catalog"]["all"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|provider| provider["id"] == "codex")
+        .and_then(|provider| provider["models"].as_object())
+        .map_or(0, |models| models.len())
+}
+
+fn codex_accounts(snapshot: &Value) -> Vec<&Value> {
+    snapshot["provider_accounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|account| account["provider"] == "codex")
+        .collect()
+}
+
+async fn record_with_codex_signed_in(scratch: &Path) -> Vec<Recorded> {
+    let home = scratch.join("codex-home");
+    codex_home(&home, None);
+    let kernel = start_with_fake_codex(scratch, &home, "codex");
+    let mut socket = connect(&kernel).await;
+    let snapshot = ask_until(
+        &mut socket,
+        "client-catalog-snapshot-codex-signed-in",
+        CODEX_SIGNED_IN,
+        catalog_snapshot_request(),
+        "Codex signing in",
+        codex_connected,
+    )
+    .await;
+    stop(kernel, "codex");
+    vec![snapshot]
+}
+
+/// Two Codex accounts with different models: the kernel's own and a second one linked from its
+/// folder. Each account's catalog comes from its own Codex, started with its CODEX_HOME.
+async fn record_with_two_codex_accounts(scratch: &Path) -> Vec<Recorded> {
+    let (home, linked) = (scratch.join("codex-home"), scratch.join("codex-linked"));
+    codex_home(&home, Some(DEFAULT_ACCOUNT_MODELS));
+    codex_home(&linked, Some(LINKED_ACCOUNT_MODELS));
+    let kernel = start_with_fake_codex(scratch, &home, "codex-accounts");
+    let mut socket = connect(&kernel).await;
+    let first = ask_until(
+        &mut socket,
+        "client-catalog-snapshot-two-codex-accounts",
+        CODEX_ACCOUNTS,
+        catalog_snapshot_request(),
+        "Codex signing in with its models",
+        |snapshot| codex_model_count(snapshot) == DEFAULT_ACCOUNT_MODELS.len(),
+    )
+    .await;
+    let default_profile = codex_accounts(&first.reply["ClientCatalogSnapshot"]["snapshot"])
+        .into_iter()
+        .find(|account| account["is_default"] == true)
+        .and_then(|account| account["profile_id"].as_str())
+        .expect("Codex has a default account")
+        .to_string();
+    let linked_reply = request(
+        &mut socket,
+        json!({"LinkProviderAccountProfile": {"provider": "codex", "label": "codex-secondary",
+            "path": linked.display().to_string()}}),
+    )
+    .await
+    .expect("the kernel links the second Codex account");
+    let linked_profile = linked_reply["ProviderAccountProfile"]["profile"]["profile_id"]
+        .as_str()
+        .expect("the linked account has a profile id")
+        .to_string();
+    request(
+        &mut socket,
+        json!({"RefreshProviderAccountProfile": {"provider": "codex", "account_profile": linked_profile}}),
+    )
+    .await
+    .expect("the kernel checks the linked account's login");
+    let mut recorded = vec![
+        ask_until(
+            &mut socket,
+            "client-catalog-snapshot-two-codex-accounts",
+            CODEX_ACCOUNTS,
+            catalog_snapshot_request(),
+            "both Codex accounts signing in",
+            |snapshot| {
+                let accounts = codex_accounts(snapshot);
+                accounts.len() == 2
+                    && accounts
+                        .iter()
+                        .all(|account| account["auth_state"] == "authenticated")
+                    && codex_model_count(snapshot) == DEFAULT_ACCOUNT_MODELS.len()
+            },
+        )
+        .await,
+    ];
+    for (name, profile, models) in [
+        (
+            "client-catalog-snapshot-codex-default-account",
+            &default_profile,
+            DEFAULT_ACCOUNT_MODELS,
+        ),
+        (
+            "client-catalog-snapshot-codex-linked-account",
+            &linked_profile,
+            LINKED_ACCOUNT_MODELS,
+        ),
+    ] {
+        recorded.push(
+            ask_until(
+                &mut socket,
+                name,
+                CODEX_ACCOUNTS,
+                account_catalog_request(profile),
+                "the account's own Codex models",
+                |snapshot| codex_model_count(snapshot) == models.len(),
+            )
+            .await,
+        );
+    }
+    stop(kernel, "codex-accounts");
+    recorded
 }
 
 fn pointed<'a>(recorded: &'a mut [Recorded], file: &str, pointer: &str) -> &'a mut Value {
@@ -314,21 +501,29 @@ fn files(mut recorded: Vec<Recorded>) -> Vec<(Recorded, String)> {
             .to_string();
         values.push((text, placeholder.to_string()));
     }
-    for entry in &recorded {
+    for entry in &mut recorded {
         for account in entry
             .reply
-            .pointer(PROFILE_IDS)
-            .and_then(Value::as_array)
+            .pointer_mut(PROFILE_IDS)
+            .and_then(Value::as_array_mut)
             .into_iter()
             .flatten()
         {
-            let provider = account["provider"]
-                .as_str()
-                .expect("an account names its provider");
+            let name = if account["is_default"] == true {
+                account["provider"].as_str()
+            } else {
+                account["label"].as_str()
+            }
+            .expect("an account names its provider and label");
             let profile = account["profile_id"]
                 .as_str()
                 .expect("an account has a profile id");
-            values.push((profile.to_string(), format!("<{provider}-profile-id>")));
+            values.push((profile.to_string(), format!("<{name}-profile-id>")));
+            for time in ["/last_validated_at_ms", "/usage/observed_at_ms"] {
+                if let Some(time) = account.pointer_mut(time) {
+                    *time = json!(RECORDED_AT_MS);
+                }
+            }
         }
     }
     for (file, pointer) in TIMES {
@@ -377,7 +572,21 @@ fn manifest(files: &[(Recorded, String)]) -> String {
     placeholders
         .entry("<{provider}-profile-id>".to_string())
         .or_default()
-        .push(format!("every catalog snapshot {PROFILE_IDS}/*/profile_id"));
+        .push(format!(
+            "every catalog snapshot {PROFILE_IDS}/*/profile_id of a default account"
+        ));
+    placeholders
+        .entry("<{label}-profile-id>".to_string())
+        .or_default()
+        .push(format!(
+            "every catalog snapshot {PROFILE_IDS}/*/profile_id of any other account"
+        ));
+    placeholders
+        .entry(RECORDED_AT_MS.to_string())
+        .or_default()
+        .push(format!(
+            "every catalog snapshot {PROFILE_IDS}/*/last_validated_at_ms and */usage/observed_at_ms"
+        ));
     for (file, pointer) in TIMES {
         placeholders
             .entry(RECORDED_AT_MS.to_string())
@@ -406,6 +615,7 @@ fn clients_receive_the_recorded_replies() {
         .block_on(async {
             let mut recorded = record_without_providers(&scratch.join("no-provider")).await;
             recorded.extend(record_with_codex_signed_in(&scratch.join("codex-signed-in")).await);
+            recorded.extend(record_with_two_codex_accounts(&scratch.join("codex-accounts")).await);
             recorded
         });
     let _ = std::fs::remove_dir_all(&scratch);

@@ -1,0 +1,33 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Settings > Archived Rooms (approved mock r9): every Room the person archived, on every machine, with Restore. Rows are the Removed
+// kernels rows: the Room's name, then machine · project · when it was archived.
+import { formatElapsed } from "@chariox/terminal-domain"
+
+import { ActionControl } from "./action-control.js"
+import type { ArchivedRoomRow, useArchivedRooms } from "./data/use-archived-rooms.js"
+
+const week = 7 * 24 * 60 * 60 * 1000
+
+export function archivedWhen(at: number | null, now: number): string | null {
+  if (at === null) return null
+  return now - at < week ? `archived ${formatElapsed(at, now)} ago` : `archived ${new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`
+}
+
+export function ArchivedRooms({ archived: { rows, restore } }: { readonly archived: ReturnType<typeof useArchivedRooms> }) {
+  const now = Date.now()
+  const sub = (row: ArchivedRoomRow) => [row.kernelName, row.projectName ?? "No project", archivedWhen(row.room.archived_at_ms, now)].filter(Boolean).join(" · ")
+  return (
+    <div className="settings-window" data-archived-rooms>
+      <h3 className="settings-window-section" data-owner-view-row>Archived Rooms</h3>
+      <div className="settings-kernel-inventory">
+        {rows.map(row => <div key={`${row.kernelId}/${row.room.id}`} className="settings-kernel settings-kernel-management-row" data-archived-room={row.room.id}>
+          <span className="kernel-choice-name"><span>{row.room.alias ?? row.room.id}</span><small>{sub(row)}</small></span>
+          <ActionControl action="room.restore">
+            <button type="button" className="workflow-settings-button" aria-label={`Restore ${(row.room.alias ?? row.room.id)}`} onClick={() => { void restore.run(row) }}>Restore</button>
+          </ActionControl>
+        </div>)}
+      </div>
+    </div>
+  )
+}

@@ -17,7 +17,8 @@ type ImageSource =
   | { readonly kind: "workspace"; readonly path: string; readonly file: string }
   | { readonly kind: "unsupported"; readonly src: string }
 
-const inlineImagePattern = /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i
+const inlineImagePattern = /^data:image\/(?:png|jpe?g|gif|webp);base64,\s*[a-z0-9+/][a-z0-9+/=\s]*$/i
+const inlineBase64PayloadPattern = /^[a-z0-9+/]+={0,2}$/i
 const imageFilePattern = /\.(?:png|jpe?g|gif|webp)$/i
 type ImageState = {
   readonly approvedRemoteSources: Set<string>
@@ -61,11 +62,19 @@ export function renderMarkdownImage(rawSrc: string, alt: string, escapeHtml: (va
 
 export function classifyImageSource(rawSrc: string): ImageSource {
   const src = rawSrc.trim()
-  if (inlineImagePattern.test(src)) return { kind: "inline", src: src.replace(/\s+/g, "") }
+  if (inlineImagePattern.test(src)) {
+    const compact = src.replace(/\s+/g, "")
+    const payload = compact.slice(compact.indexOf(",") + 1)
+    if (inlineBase64PayloadPattern.test(payload)) return { kind: "inline", src: compact }
+    return { kind: "unsupported", src }
+  }
   if (/^https?:\/\//i.test(src)) {
     try {
       const url = new URL(src)
-      return { kind: "remote", src: url.href, host: url.host, file: decodeURIComponent(url.pathname.split("/").pop() ?? "") }
+      const rawSegment = url.pathname.split("/").pop() ?? ""
+      let file = rawSegment
+      try { file = decodeURIComponent(rawSegment) } catch { file = rawSegment }
+      return { kind: "remote", src: url.href, host: url.host, file }
     } catch {
       return { kind: "unsupported", src }
     }
@@ -82,7 +91,7 @@ export function classifyImageSource(rawSrc: string): ImageSource {
 export function handleMarkdownImageLoadClick(button: HTMLElement): boolean {
   const container = button.closest<HTMLElement>("[data-md-image='remote']")
   const src = container?.dataset.mdImageSrc
-  if (!container || !src) return false
+  if (!container || !src || !/^https?:\/\//i.test(src)) return false
   imageState(container.ownerDocument).approvedRemoteSources.add(src)
   const owner = container.ownerDocument
   for (const element of owner.querySelectorAll<HTMLElement>("[data-md-image='remote'][data-md-image-state='blocked']")) {
@@ -139,6 +148,7 @@ export function resetMarkdownImagesForTests(): void {
 }
 
 function loadRemoteImage(container: HTMLElement, src: string): void {
+  if (!/^https?:\/\//i.test(src)) return
   const owner = container.ownerDocument
   container.dataset.mdImageState = "loading"
   const image = owner.createElement("img")
@@ -191,7 +201,7 @@ function setStatus(container: HTMLElement, message: string): void {
 
 function inlineImageBytes(src: string): number {
   const data = src.slice(src.indexOf(",") + 1)
-  return Math.floor(data.length * 3 / 4) - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0)
+  return Math.max(0, Math.floor(data.length * 3 / 4) - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0))
 }
 
 export function formatBytes(bytes: number): string {

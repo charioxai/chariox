@@ -2,10 +2,10 @@
 // insets and browser-owned Tab dimensions, independent of page emulation.
 import {videoFits} from './kernel-browser-geometry.mjs';
 export function nativePageRect(window, viewport, scale) {
-  const insets = window.frame_insets;
+  const insets = window?.frame_insets;
   if (![1, 2].includes(scale) || !Array.isArray(insets) || insets.length !== 4 ||
       !insets.every(n => Number.isSafeInteger(n) && n >= 0 && n <= 64) ||
-      ![window.width, window.height, viewport?.width, viewport?.height].every(n => Number.isSafeInteger(n) && n > 0))
+      ![window?.width, window?.height, viewport?.width, viewport?.height].every(n => Number.isSafeInteger(n) && n > 0))
     throw Error('MP-11: native page origin unavailable');
   const [left, right, minimumTop, bottom] = insets;
   const width = viewport.width * scale, height = viewport.height * scale;

@@ -8,11 +8,14 @@ pub enum MachineAcquisitionRequest {
     /// The machines the connected service offers now, with their stock. Each filter that is set
     /// narrows the list, so a caller can search a long catalog for the machine it needs.
     Options {
-        /// Words the option's class, region or note must all contain (case is ignored).
+        /// Words the option's class, region, architecture or note must all contain (case is ignored).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         region: Option<String>,
+        /// CPU architecture filter (e.g. `"x86_64"` or `"arm64"`, accepting `"amd64"` and `"aarch64"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        architecture: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_vcpu: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,10 +40,14 @@ pub enum MachineAcquisitionRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         purpose: Option<String>,
     },
-    /// One allocation's state; without `allocation_ref`, every allocation of the owner that is not deleted.
+    /// One allocation's state by `allocation_ref`, one local acquire request's state by
+    /// `request_id` (without contacting the remote machine service), or with neither, every
+    /// allocation of the owner that is not deleted. Passing both is refused.
     Status {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allocation_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     Release {
         allocation_ref: String,
@@ -112,6 +119,7 @@ pub struct NoAskLimitsReading {
 /// The answer to a [`MachineAcquisitionRequest`], and the payload of the `chariox.machines.*` tools.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 pub enum MachineAcquisitionResult {
     Options {
         options: Vec<MachineOption>,
@@ -133,6 +141,44 @@ pub enum MachineAcquisitionResult {
     Machine(ControlPlaneResponse),
     /// Both sets of limits, after a read or a change.
     Limits { limits: MachineLimitsReading },
+    /// Local status of one acquisition `request_id`, read without calling the connected service.
+    RequestStatus(MachineAcquisitionRequestStatus),
+}
+
+/// Local status of a caller's machine acquisition request identified by `request_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineAcquisitionRequestState {
+    Allocated,
+    WaitingForOwner,
+    Approved,
+    Denied,
+    TimedOut,
+    Closed,
+    Pending,
+    Unknown,
+}
+
+/// Answer to `MachineAcquisitionRequest::Status { request_id: Some(..) }`, read locally without
+/// contacting the connected machine service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineAcquisitionRequestStatus {
+    pub request_id: String,
+    pub status: MachineAcquisitionRequestState,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocation_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
 }
 
 /// What the acquisition was made under: the named option, or the service's default offer. The answer

@@ -1147,3 +1147,96 @@ test('done_text settles when confirmation appears in a visible sibling modal or 
     { state: 'unavailable', reason: 'Browser element disappeared' },
   );
 }));
+
+test('Row 1449: resolveCardRegion closes created verification on rememberCardFrame failure or abort and aborts child/frame registration waits', () => withHost(async ({ host, snapshot, state }) => {
+  await snapshot();
+  const connection = await host.browser.ensureConnection();
+  const { resolveCardRegion } = await import('./kernel-browser-card-region.mjs');
+
+  // Case 1: abort during frameOwnerRef 100 ms delay exits immediately instead of waiting out the timer.
+  const refs = host.cardReferences.get('agent:a').get('one');
+  refs.frameRoots.add('backend:42');
+  refs.frameOwners.set('backend:42', 'backend:42');
+  const delayAbort = new AbortController();
+  const delayStart = Date.now();
+  const pendingDelay = resolveCardRegion(
+    host,
+    { op: 'popup_region', tab_id: 'one', ref: 'backend:42', card_id: 'abort-delay', after: { rect: { x: 1, y: 1, width: 10, height: 10 }, viewport_width: 800, viewport_height: 600 } },
+    'agent:a',
+    delayAbort.signal,
+  );
+  setTimeout(() => delayAbort.abort(), 15);
+  await assert.rejects(pendingDelay, /cancelled/i);
+  const elapsedMs = Date.now() - delayStart;
+  assert.ok(elapsedMs < 80, `aborted frame-owner delay should stop immediately, took ${elapsedMs}ms`);
+  refs.frameRoots.delete('backend:42');
+  refs.frameOwners.delete('backend:42');
+
+  // Case 2: if rememberCardFrame fails (cardFrames limit full) after BrowserCardVerification.create,
+  // anchor must NOT stay in host.cardAnchors and the created verification listener must be unsubscribed.
+  state.box = { left: 20, top: 20, right: 120, bottom: 80 };
+  for (let i = 0; i < 1024; i++) {
+    host.cardFrames.set(`filled-${i}`, { tab_id: 'one', frame: { page_origin: 'https://example.com', frame_origin: 'https://example.com', id: '', name: '', title: '' } });
+  }
+  refs.frameIdentities = new Map([['backend:42', { page_origin: 'https://example.com', frame_origin: 'https://challenge.example', id: '', name: '', title: 'C' }]]);
+  const listeners = new Set();
+  const origSubscribe = connection.subscribe?.bind(connection);
+  connection.subscribe = listener => {
+    listeners.add(listener);
+    const unsub = origSubscribe ? origSubscribe(listener) : () => {};
+    return () => {
+      listeners.delete(listener);
+      unsub();
+    };
+  };
+  await assert.rejects(
+    resolveCardRegion(
+      host,
+      {
+        op: 'popup_region',
+        tab_id: 'one',
+        ref: 'backend:42',
+        card_id: 'limit-hit',
+        verification: { challenge_id: 'limit-hit', url: 'https://example.com/verify', accepted_json_pointer: '/accepted' },
+      },
+      'agent:a',
+    ),
+    /Browser card limit reached/,
+  );
+  assert.equal(host.cardAnchors.has('agent:a\0limit-hit'), false, 'failed card registration must not retain anchor');
+  assert.equal(listeners.size, 0, 'verification listener must be closed when rememberCardFrame fails');
+
+  // Case 3: concurrent verification creation for same card_id must not leak duplicate verification listener or overwrite live anchor.
+  host.cardFrames.clear();
+  refs.frameIdentities.clear();
+  let releaseNetEnable;
+  let netEnableCount = 0;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, sessionId) => {
+    if (method === 'Network.enable') {
+      netEnableCount++;
+      if (netEnableCount === 1) {
+        await new Promise(resolve => { releaseNetEnable = resolve; });
+      }
+      return {};
+    }
+    return origSend(method, params, sessionId);
+  };
+  const cmd = {
+    op: 'popup_region',
+    tab_id: 'one',
+    ref: 'backend:42',
+    card_id: 'concurrent-verify',
+    verification: { challenge_id: 'c1', url: 'https://example.com/verify', accepted_json_pointer: '/accepted' },
+  };
+  const first = resolveCardRegion(host, cmd, 'agent:a');
+  await new Promise(r => setImmediate(r));
+  const second = await resolveCardRegion(host, cmd, 'agent:a');
+  assert.equal(second.state, 'present');
+  const liveAnchor = host.cardAnchors.get('agent:a\0concurrent-verify');
+  releaseNetEnable();
+  const firstRes = await first;
+  assert.equal(firstRes.state, 'present');
+  assert.equal(host.cardAnchors.get('agent:a\0concurrent-verify'), liveAnchor, 'late concurrent registration must not overwrite live anchor');
+  assert.equal(listeners.size, 1, 'duplicate verification listener must be closed');
+}));

@@ -343,6 +343,7 @@ fn the_agent_tree_read_and_change_event_have_their_shapes() {
                 }))
                 .unwrap(),
             ),
+            hidden: false,
         }],
     };
     let mut failed = tree.nodes[0].clone();

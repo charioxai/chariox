@@ -119,12 +119,16 @@ export async function waitForHostedCloudRelayConnection(
   if (!deps.getRelayStatus || status?.connected) {
     return status
   }
-  const timeoutMs = deps.cloudRelayConnectTimeoutMs ?? HOSTED_CLOUD_RELAY_CONNECT_TIMEOUT_MS
-  const pollMs = deps.cloudRelayConnectPollMs ?? HOSTED_CLOUD_RELAY_CONNECT_POLL_MS
-  const deadline = Date.now() + Math.max(timeoutMs, 0)
+  const timeoutMs = typeof deps.cloudRelayConnectTimeoutMs === "number" && Number.isFinite(deps.cloudRelayConnectTimeoutMs)
+    ? Math.max(deps.cloudRelayConnectTimeoutMs, 0)
+    : HOSTED_CLOUD_RELAY_CONNECT_TIMEOUT_MS
+  const pollMs = typeof deps.cloudRelayConnectPollMs === "number" && Number.isFinite(deps.cloudRelayConnectPollMs)
+    ? Math.max(deps.cloudRelayConnectPollMs, 1)
+    : HOSTED_CLOUD_RELAY_CONNECT_POLL_MS
+  const deadline = Date.now() + timeoutMs
   let latest = status
   while (!latest?.connected && Date.now() < deadline) {
-    await sleep(Math.max(pollMs, 1))
+    await sleep(pollMs)
     latest = await deps.getRelayStatus()
   }
   return latest
@@ -193,8 +197,11 @@ export async function startHostedCloudLink(deps: CloudCommandLifecycleDeps): Pro
       TERMINAL_LINK_OPEN_HINT,
     ].join("\n"),
   )
-  let intervalMs = Math.max(started.intervalSeconds, 1) * 1000
-  while (Date.now() < started.expiresAtMs) {
+  let intervalMs = finitePollIntervalMs(started.intervalSeconds)
+  const expiresAtMs = typeof started.expiresAtMs === "number" && Number.isFinite(started.expiresAtMs)
+    ? started.expiresAtMs
+    : 0
+  while (Date.now() < expiresAtMs) {
     const polled = await deps.pollCloudDeviceLogin(started.apiUrl, started.deviceCode)
     if (polled.status === "approved") {
       let profile = polled.profile
@@ -236,10 +243,17 @@ export async function startHostedCloudLink(deps: CloudCommandLifecycleDeps): Pro
       appendCloudNotice(deps, "cloud login expired")
       return
     }
-    intervalMs = Math.max(polled.intervalSeconds, 1) * 1000
+    intervalMs = finitePollIntervalMs(polled.intervalSeconds)
     await sleep(intervalMs)
   }
   appendCloudNotice(deps, "cloud login expired")
+}
+
+function finitePollIntervalMs(intervalSeconds: number | null | undefined): number {
+  const seconds = typeof intervalSeconds === "number" && Number.isFinite(intervalSeconds)
+    ? Math.max(intervalSeconds, 1)
+    : 1
+  return seconds * 1000
 }
 
 async function ensureHostedCloudRelay(

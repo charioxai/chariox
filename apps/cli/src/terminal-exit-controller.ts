@@ -5,11 +5,14 @@ type TerminalExitRenderer = {
   destroy: () => void
 }
 
+type TerminalExitModeStep = "kitty_keyboard" | "stdout_interception"
+
 type TerminalExitControllerOptions = {
   renderer: TerminalExitRenderer
   sleep: (delayMs: number) => Promise<void>
   exitProcess: (exitCode: number) => never
   onRendererDestroyFailed: (error: unknown) => void
+  onModeRestoreFailed?: (step: TerminalExitModeStep, error: unknown) => void
 }
 
 export type TerminalExitController = {
@@ -23,10 +26,14 @@ export function createTerminalExitController(
     async restoreAndExit(exitCode) {
       try {
         options.renderer.disableKittyKeyboard()
-      } catch {}
+      } catch (error) {
+        options.onModeRestoreFailed?.("kitty_keyboard", error)
+      }
       try {
         options.renderer.disableStdoutInterception()
-      } catch {}
+      } catch (error) {
+        options.onModeRestoreFailed?.("stdout_interception", error)
+      }
       try {
         if (!options.renderer.isDestroyed) {
           options.renderer.destroy()

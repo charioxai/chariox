@@ -14,7 +14,7 @@ import {
   spawnAgentRequest,
 } from "../ipc-requests.js"
 
-export type NativeProviderId = "claude" | "codex" | "opencode"
+export type NativeProviderId = string
 export type NativeExecutionMode = "build" | "plan"
 export type NativePermissionLevel = "required" | "yolo"
 

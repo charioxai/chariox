@@ -58,6 +58,7 @@ fn call_agent() -> CallAgentChoice {
         provider: "claude".into(),
         model: "claude-haiku-5-5".into(),
         account_id: None,
+        system_prompt_additions: None,
     }
 }
 
@@ -283,6 +284,7 @@ impl Phone {
             instruction: "Take the order.".into(),
             opening: None,
             context,
+            system_prompt_additions: None,
         };
         let person = CallActor::Person {
             client: "phone".into(),
@@ -782,7 +784,8 @@ async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade(
         open.audit
             .voice_fallback
             .as_deref()
-            .is_some_and(|reason| reason == "Live voice stopped, so the phone's voice took over."),
+            .is_some_and(|reason| reason
+                == "Live voice stopped: Live voice connection was interrupted. The phone's voice took over."),
         "the record says the live voice stopped: {:?}",
         open.audit.voice_fallback
     );
@@ -1039,12 +1042,33 @@ fn row_1371_live_voice_instructions_allow_taking_appointment_requests_without_ag
         incoming: true,
         instruction: "Screen the call.",
         context: &context,
+        system_prompt_additions: None,
     };
     let instructions = super::live_voice::live_voice_instructions(&brief);
     assert!(
         instructions.to_ascii_lowercase().contains("appointment")
             && instructions.to_ascii_lowercase().contains("take messages"),
         "live voice must be told to take messages and appointment requests without agreeing: {instructions}"
+    );
+    assert!(
+        !instructions.contains("Additional instructions from the person"),
+        "no additions section when unset: {instructions}"
+    );
+
+    let with_additions = super::live_voice::LiveVoiceBrief {
+        system_prompt_additions: Some("Speak Finnish if the caller starts in Finnish."),
+        ..brief
+    };
+    let composed = super::live_voice::live_voice_instructions(&with_additions);
+    let rules_pos = composed
+        .find(super::agent_call::LIVE_VOICE_CALL_RULES)
+        .unwrap();
+    let extra_pos = composed
+        .find("Speak Finnish if the caller starts in Finnish.")
+        .unwrap();
+    assert!(
+        rules_pos < extra_pos,
+        "Chariox rules must come before person additions in live voice instructions: {composed}"
     );
 }
 
@@ -1240,6 +1264,11 @@ async fn row_1334_first_live_audio_delta_flushes_immediately_without_waiting_for
         synth_to_out.p95_ms.unwrap_or(u64::MAX) <= 5,
         "first audio delta must flush immediately without waiting for the 20 ms tick: {synth_to_out:?}"
     );
+    assert_eq!(
+        phone.voice.sink.stop_count(),
+        0,
+        "idle speech_started between clean turns must not kill and cold-respawn the playback sink"
+    );
 
     let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
 }
@@ -1265,7 +1294,7 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
     let fallback = open.audit.voice_fallback.as_deref().unwrap_or_default();
     assert_eq!(
         fallback,
-        "Live voice was unavailable, so the phone's voice was used."
+        "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used."
     );
     let lines = phone.service.lines(&call_id, 0);
     let note = lines
@@ -1274,9 +1303,15 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
         .expect("transcript fallback note");
     assert_eq!(
         note.text,
-        "Live voice was unavailable, so the phone's voice was used."
+        "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used."
     );
-    for forbidden in ["kernel", "duplex speech", "voice_duplex", "ws://"] {
+    for forbidden in [
+        "kernel",
+        "duplex speech",
+        "voice_duplex",
+        "ws://",
+        "127.0.0.1",
+    ] {
         assert!(
             !fallback.to_ascii_lowercase().contains(forbidden),
             "fallback leaked {forbidden:?}: {fallback:?}"
@@ -1304,14 +1339,56 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
     assert!(matches!(told, Heard::VoiceChanged(_)), "got {told:?}");
     let open2 = phone2.service.open_call(&call_id2).unwrap();
     let fallback2 = open2.audit.voice_fallback.as_deref().unwrap_or_default();
+    // Row 1364: the drop's own plain reason is kept.
     assert_eq!(
         fallback2,
-        "Live voice stopped, so the phone's voice took over."
+        "Live voice stopped: Live voice connection was interrupted. The phone's voice took over."
     );
-    for forbidden in ["kernel", "duplex speech", "voice_duplex", "ws://"] {
+    for forbidden in [
+        "kernel",
+        "duplex speech",
+        "voice_duplex",
+        "ws://",
+        "127.0.0.1",
+    ] {
         assert!(
             !fallback2.to_ascii_lowercase().contains(forbidden),
             "mid-call fallback leaked {forbidden:?}: {fallback2:?}"
+        );
+    }
+}
+
+#[test]
+fn row1364_fallback_notes_preserve_plain_connection_reasons_and_hide_internal_jargon() {
+    assert_eq!(
+        super::live_voice::fallback_on_start_note(
+            "Could not connect to live voice. Check your connection and API key."
+        ),
+        "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used."
+    );
+    assert_eq!(
+        super::live_voice::fallback_on_start_note("Could not prepare the live voice connection."),
+        "Live voice was unavailable: Could not prepare the live voice connection. The phone's voice was used."
+    );
+    assert_eq!(
+        super::live_voice::fallback_mid_call_note("OpenAI ended the live voice: session expired"),
+        "Live voice stopped: OpenAI ended the live voice: session expired. The phone's voice took over."
+    );
+    for raw in [
+        "",
+        "ws://127.0.0.1:9999/v1/realtime failed: Connection refused (os error 111)",
+        "kernel duplex speech error: voice_duplex_closed",
+        "unexpected tungstenite frame",
+    ] {
+        assert_eq!(
+            super::live_voice::fallback_on_start_note(raw),
+            "Live voice was unavailable, so the phone's voice was used.",
+            "raw start reason must collapse: {raw:?}"
+        );
+        assert_eq!(
+            super::live_voice::fallback_mid_call_note(raw),
+            "Live voice stopped, so the phone's voice took over.",
+            "raw mid-call reason must collapse: {raw:?}"
         );
     }
 }
@@ -1335,6 +1412,7 @@ fn live_voice_instructions_strips_agent_preamble_phone_numbers_and_forbids_spoke
         incoming: false,
         instruction: raw_instruction,
         context: &context,
+        system_prompt_additions: None,
     };
     let instructions = super::live_voice::live_voice_instructions(&brief);
     let lower = instructions.to_ascii_lowercase();
@@ -1423,6 +1501,7 @@ async fn live_voice_session_update_never_sends_agent_preamble_or_phone_number() 
     )
     .await;
     let binding = AgentBinding {
+        system_prompt_additions: None,
         owner_id: OWNER.into(),
         live_voice: phone.live_voice.clone(),
         session_id: "phone-room".into(),
@@ -1492,6 +1571,7 @@ fn live_voice_instructions_introduces_owner_by_name_and_falls_back_when_unset_or
         incoming: false,
         instruction: "Take Alex's message.",
         context: &named_context,
+        system_prompt_additions: None,
     };
     let named = super::live_voice::live_voice_instructions(&named_brief);
     assert!(
@@ -1521,6 +1601,7 @@ fn live_voice_instructions_introduces_owner_by_name_and_falls_back_when_unset_or
             incoming: false,
             instruction: "Take a message.",
             context: &ctx,
+            system_prompt_additions: None,
         };
         let instructions = super::live_voice::live_voice_instructions(&brief);
         assert!(
@@ -1714,6 +1795,7 @@ async fn take_over_during_live_voice_startup_closes_started_duplex_session() {
         instruction: "Ask for opening hours.".into(),
         opening: None,
         context: Default::default(),
+        system_prompt_additions: None,
     };
     let super::PlaceOutcome::Placed(placed) = phone
         .service
@@ -1762,4 +1844,217 @@ async fn take_over_during_live_voice_startup_closes_started_duplex_session() {
     assert!(!open.audit.disclosure_played);
 
     server.abort();
+}
+
+/// Simulates `AlsaCallAudioSink` on OnePlus 6 `hw:0,3` where cold `aplay` startup takes ~60 ms
+/// while writing to an already-warmed handle is instantaneous.
+struct SlowColdSpawnSink {
+    spawn_delay: Duration,
+    state: Mutex<SlowSinkState>,
+}
+
+#[derive(Default)]
+struct SlowSinkState {
+    warm: bool,
+    written: bool,
+    spawns: u64,
+    stops: usize,
+    bytes: usize,
+}
+
+impl SlowColdSpawnSink {
+    fn new(spawn_delay: Duration) -> Self {
+        Self {
+            spawn_delay,
+            state: Mutex::default(),
+        }
+    }
+
+    fn bytes_written(&self) -> usize {
+        self.state.lock().unwrap().bytes
+    }
+
+    fn stop_count(&self) -> usize {
+        self.state.lock().unwrap().stops
+    }
+
+    fn ensure_warm(&self, state: &mut SlowSinkState) {
+        if !state.warm {
+            std::thread::sleep(self.spawn_delay);
+            state.warm = true;
+            state.written = false;
+            state.spawns += 1;
+        }
+    }
+}
+
+impl super::agent_loop::CallAudioSink for SlowColdSpawnSink {
+    fn warm_playback(&self) -> Result<(), DaemonError> {
+        let mut state = self.state.lock().unwrap();
+        self.ensure_warm(&mut state);
+        Ok(())
+    }
+
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        let mut state = self.state.lock().unwrap();
+        if state.warm && state.written {
+            state.warm = false;
+            state.written = false;
+        }
+        Ok(())
+    }
+
+    fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+        if pcm_16khz_s16le.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.lock().unwrap();
+        self.ensure_warm(&mut state);
+        state.written = true;
+        state.bytes += pcm_16khz_s16le.len();
+        Ok(())
+    }
+
+    fn stop_playback(&self) -> Result<(), DaemonError> {
+        let mut state = self.state.lock().unwrap();
+        state.stops += 1;
+        state.warm = false;
+        state.written = false;
+        Ok(())
+    }
+
+    fn spawn_count(&self) -> u64 {
+        self.state.lock().unwrap().spawns
+    }
+}
+
+/// Row 1245: Live voice must pre-warm a slow playback sink off-loop during caller turns so
+/// `SynthFirstAudio -> FirstAudioOut` avoids the ~60 ms cold `aplay` spawn stall, while real
+/// mid-reply barge-in still calls `stop_playback` immediately.
+#[tokio::test]
+async fn row1245_live_voice_prewarms_slow_sink_across_turns_and_preserves_barge_in() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "row1245-live-warm-sink",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let slow_sink = Arc::new(SlowColdSpawnSink::new(Duration::from_millis(60)));
+    phone.voice.set_sink_override(slow_sink.clone());
+
+    let (call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+        })
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while slow_sink.bytes_written() < 6_400 || conversation.is_agent_speaking() {
+        assert!(Instant::now() < deadline, "opening reply never finished");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        slow_sink.stop_count(),
+        0,
+        "idle line must not invoke stop_playback before any barge-in"
+    );
+
+    // 3 normal caller turns: StopPlayback arrives on an idle line, recycles the drained handle,
+    // and pre-warms in the background during caller speech (~120 ms > 60 ms spawn delay).
+    for idx in 0..3 {
+        let before_bytes = slow_sink.bytes_written();
+        voice
+            .send
+            .send(json!({"type": "input_audio_buffer.speech_started"}))
+            .unwrap();
+        // Realistic caller utterance time gives background warm_playback time to complete.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        for frame in [
+            json!({"type": "input_audio_buffer.speech_stopped"}),
+            json!({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": format!("Warm turn {idx}.")
+            }),
+        ] {
+            voice.send.send(frame).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        for frame in reply(&format!("Warm reply {idx}.")) {
+            voice.send.send(frame).unwrap();
+        }
+        let turn_deadline = Instant::now() + Duration::from_secs(5);
+        while slow_sink.bytes_written() < before_bytes + 6_400 || conversation.is_agent_speaking() {
+            assert!(Instant::now() < turn_deadline, "turn {idx} never finished");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            heard(&conversation).await,
+            Heard::Reply(format!("Warm turn {idx}."))
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    assert_eq!(
+        slow_sink.stop_count(),
+        0,
+        "idle StopPlayback events must recycle+warm instead of killing via stop_playback"
+    );
+    let timing_before_barge = conversation
+        .voice_timing()
+        .expect("live voice recorded per-turn timing");
+    let synth_to_out = timing_before_barge
+        .stages
+        .iter()
+        .find(|stage| {
+            stage.from == CallVoiceStage::SynthFirstAudio
+                && stage.to == CallVoiceStage::FirstAudioOut
+        })
+        .expect("SynthFirstAudio -> FirstAudioOut stage recorded");
+    assert!(
+        synth_to_out.count >= 3,
+        "expected >= 3 timed replies: {timing_before_barge:?}"
+    );
+    assert!(
+        synth_to_out.p95_ms.unwrap_or(u64::MAX) <= 15,
+        "warmed sink must avoid the 60 ms cold-spawn stall on SynthFirstAudio -> FirstAudioOut: {synth_to_out:?}"
+    );
+
+    // Now prove real mid-reply barge-in still halts playback immediately via stop_playback.
+    let before_barge_bytes = slow_sink.bytes_written();
+    for frame in reply_lasting("Let me read the entire schedule slowly.", 2_000) {
+        voice.send.send(frame).unwrap();
+    }
+    let barge_deadline = Instant::now() + Duration::from_secs(5);
+    while slow_sink.bytes_written() < before_barge_bytes + 6_400
+        || !conversation.is_agent_speaking()
+    {
+        assert!(Instant::now() < barge_deadline, "long reply never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for frame in [
+        json!({"type": "input_audio_buffer.speech_started"}),
+        json!({"type": "input_audio_buffer.speech_stopped"}),
+        json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "Stop, just Friday."
+        }),
+    ] {
+        voice.send.send(frame).unwrap();
+    }
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Interrupted("Stop, just Friday.".into())
+    );
+    assert!(
+        slow_sink.stop_count() >= 1,
+        "mid-reply barge-in must call stop_playback immediately"
+    );
+
+    let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
 }

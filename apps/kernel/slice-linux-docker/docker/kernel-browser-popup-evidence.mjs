@@ -16,31 +16,44 @@ export class BrowserPopupEvidence {
   async source(browser, tab) {
     const connection=await browser.ensureConnection();
     if(this.connection!==connection){this.clear();this.connection=connection;this.off=connection.subscribe(message=>this.observe(message));}
-    let source=this.sources.get(tab.target_id);
     const sessionId=await browser.ensureTargetSession(connection,tab.target_id);
+    if(this.connection!==connection)return {sessionId,sessions:new Set(),installing:new Map(),actionId:null,dispatches:0,expires:0,opens:[]};
+    let source=this.sources.get(tab.target_id);
     if(source?.sessionId!==sessionId)source=null;
-    source??={sessionId,sessions:new Set(),actionId:null,dispatches:0,expires:0,opens:[]};
+    if(!source){
+      source={sessionId,sessions:new Set(),installing:new Map(),actionId:null,dispatches:0,expires:0,opens:[]};
+      this.sources.set(tab.target_id,source);
+      while(this.sources.size>this.limit)this.sources.delete(this.sources.keys().next().value);
+    }
     const sessions=[sessionId,...[...(browser.frameSessions?.sessions??[])].filter(([,entry])=>entry.targetId===tab.target_id).map(([id])=>id)];
     source.sessions=new Set([...source.sessions].filter(id=>sessions.includes(id)));
     for(const id of sessions){
       if(source.sessions.has(id))continue;
-      // MP-08/MP-11: child CDP sessions enable Page, but binding events require Runtime.
-      await connection.send('Runtime.enable',{},id);
-      const {frameTree}=await connection.send('Page.getFrameTree',{},id);
-      await connection.send('Runtime.addBinding',{name:BINDING,executionContextName:WORLD},id);
-      await connection.send('Page.addScriptToEvaluateOnNewDocument',{source:OBSERVER,worldName:WORLD},id);
-      const install=async tree=>{
-        const {executionContextId}=await connection.send('Page.createIsolatedWorld',{frameId:tree.frame.id,worldName:WORLD},id);
-        await connection.send('Runtime.evaluate',{expression:OBSERVER,contextId:executionContextId},id);
-        for(const child of tree.childFrames??[])await install(child);
-      };
-      await install(frameTree);source.sessions.add(id);
+      let pending=source.installing.get(id);
+      if(!pending){
+        pending=(async()=>{
+          // MP-08/MP-11: child CDP sessions enable Page, but binding events require Runtime.
+          await connection.send('Runtime.enable',{},id);
+          const {frameTree}=await connection.send('Page.getFrameTree',{},id);
+          await connection.send('Runtime.addBinding',{name:BINDING,executionContextName:WORLD},id);
+          await connection.send('Page.addScriptToEvaluateOnNewDocument',{source:OBSERVER,worldName:WORLD},id);
+          const install=async tree=>{
+            const {executionContextId}=await connection.send('Page.createIsolatedWorld',{frameId:tree.frame.id,worldName:WORLD},id);
+            await connection.send('Runtime.evaluate',{expression:OBSERVER,contextId:executionContextId},id);
+            for(const child of tree.childFrames??[])await install(child);
+          };
+          await install(frameTree);
+          if(this.connection===connection&&this.sources.get(tab.target_id)===source)source.sessions.add(id);
+        })().finally(()=>{if(source.installing.get(id)===pending)source.installing.delete(id);});
+        source.installing.set(id,pending);
+      }
+      await pending;
+      if(this.connection!==connection)return source;
     }
-    this.sources.set(tab.target_id,source);
-    while(this.sources.size>this.limit)this.sources.delete(this.sources.keys().next().value);
     return source;
   }
   observe(message) {
+    if(message.method==='Chariox.browserDisconnected'){this.clear();return;}
     const source=[...this.sources.values()].find(s=>s.sessions.has(message.sessionId));
     if(message.method==='Runtime.bindingCalled'&&message.params?.name===BINDING&&source&&!source.dispatches){source.actionId=null;source.opens=[];}
     if(message.method==='Page.windowOpen'&&source&&message.params?.userGesture&&source.actionId&&Date.now()<=source.expires){
@@ -59,14 +72,16 @@ export class BrowserPopupEvidence {
   async capture(browser, tab, actionId, operation) {
     if(typeof actionId!=='string'||!actionId)return operation(()=>{});
     const source=await this.source(browser,tab);
+    let active=0;
     try{return await operation(()=>{
-      source.actionId=actionId;source.expires=Date.now()+5000;source.opens=[];++source.dispatches;
-      return ()=>{source.dispatches=Math.max(0,source.dispatches-1);};
+      source.actionId=actionId;source.expires=Date.now()+5000;source.opens=[];++source.dispatches;++active;
+      let ended=false;
+      return ()=>{if(ended)return;ended=true;active=Math.max(0,active-1);source.dispatches=Math.max(0,source.dispatches-1);};
     });}catch(error){
-      if(source.actionId===actionId){source.actionId=null;source.opens=[];source.dispatches=0;}
+      if(source.actionId===actionId){source.actionId=null;source.opens=[];}
       for(const [target,evidence]of this.targets)if(evidence.actionId===actionId)this.targets.delete(target);
       throw error;
-    }finally{source.dispatches=0;}
+    }finally{if(active>0)source.dispatches=Math.max(0,source.dispatches-active);}
   }
   inventory(tabs) {
     const live=new Set(tabs.map(tab=>tab.target_id));

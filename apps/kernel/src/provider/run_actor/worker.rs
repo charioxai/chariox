@@ -137,6 +137,9 @@ impl ProviderRunWorkerDeps {
     }
 
     fn execute(&self, command: ProviderRunActorCommand, _permit: OwnedSemaphorePermit) -> bool {
+        let _cpu = crate::runtime::cpu_attribution::CpuScope::enter(
+            crate::runtime::cpu_attribution::CpuSubsystem::ProviderRuns,
+        );
         match command {
             ProviderRunActorCommand::Submit {
                 session_id,

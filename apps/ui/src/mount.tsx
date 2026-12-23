@@ -1,0 +1,115 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import { createSelfHostedControlPlane, storedKernelsKey, type StoredKernel } from "@chariox/control-plane-none"
+import { DEFAULT_CONTROL_PLANE_URL } from "@chariox/kernel-client/default-control-plane"
+import { browserRelayKeyStore } from "@chariox/kernel-transport/browser-relay-identity"
+import { createDataStore, personDocResource, startNavigator, whenKernelReady, type ClientStorage } from "@chariox/terminal-domain"
+import type { KernelId, Navigator } from "@chariox/terminal-domain"
+import { closeOtherMachineWindows, loadShellState, lookKit, saveShellState, type ShellState } from "@chariox/terminal-os-model"
+import { startTerminalOs } from "@chariox/ui-shell"
+import { promptCaptureHost } from "@chariox/ui-shell/platform/prompt-capture"
+import { promptNotesHost } from "@chariox/ui-shell/platform/prompt-notes"
+import { createKernelSetup } from "@chariox/ui-shell/terminal-os/kernel-setup"
+import { openProgram } from "@chariox/ui-shell/terminal-os/programs/open-program"
+import { ownerViewTabIdentity } from "@chariox/ui-shell/terminal-os/owner-view-tab"
+import { CloudAccount } from "@chariox/ui-shell/terminal-os/settings-cloud-account"
+import { browserClientStorage } from "@chariox/ui-web-platform/browser-client-storage"
+import { browserDictationRecorder } from "@chariox/ui-web-platform/browser-dictation"
+import { browserKernelLinks } from "@chariox/ui-web-platform/browser-kernel-links"
+import { browserLook } from "@chariox/ui-web-platform/browser-look"
+import { browserClipboard } from "@chariox/ui-web-platform/clipboard"
+import { indexedDbResourcePersistence, personDocDatabase } from "@chariox/ui-web-platform/indexeddb-resource-persistence"
+import { localUiAccount } from "@chariox/ui-web-platform/local-ui-account"
+import type { connectLocalUi } from "@chariox/ui-web-platform/local-ui-session"
+import { readRememberedRecords } from "@chariox/ui-web-platform/remembered-records"
+import { roomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
+
+function pairedMachines(storage: ClientStorage, openLinks: typeof browserKernelLinks) {
+  const host = (globalThis as {
+    __charioxDesktopHost?: { kind: string; controlPlane: string; localKernel?: Omit<StoredKernel, "admission"> }
+  }).__charioxDesktopHost
+  const seed = host?.kind === "chariox-desktop" && host.controlPlane === "local" ? host.localKernel : undefined
+  if (seed) {
+    const other = (storage.read(storedKernelsKey) ?? []).filter(entry => entry.kernelId !== seed.kernelId)
+    const result = storage.write(storedKernelsKey, [...other, { ...seed, displayName: seed.displayName || seed.kernelId, admission: { state: "paired" } }])
+    if (!result.saved) throw new Error(result.reason)
+  }
+  const controlPlane = createSelfHostedControlPlane(storage)
+  const links = openLinks(controlPlane.relayAccess, browserRelayKeyStore(globalThis.indexedDB))
+  const setup = createKernelSetup({ controlPlane, openKernelLink: links.open, publicKeyThumbprint: links.publicKeyThumbprint })
+  return {
+    identity: controlPlane.identity, directory: controlPlane.kernelDirectory, openKernelLink: links.open,
+    localKernelId: seed?.kernelId as KernelId | undefined,
+    display: links.display, linkCarriers: links.linkCarriers, machineEnrollment: { kind: "pairing" as const, setup },
+  }
+}
+
+/** The account of the device this page belongs to. A change opens every page of the device anew. */
+function deviceAccount(view: Window, storage: ClientStorage, principal: string, kernelId: KernelId, cloudOrigin: string, navigator: Navigator) {
+  const pages = new BroadcastChannel("chariox-local-account")
+  const openAnew = (change: (state: ShellState) => ShellState) => {
+    saveShellState(storage, principal, change(loadShellState(storage, principal).state))
+    view.location.reload()
+  }
+  // Each page keeps its own windows, so each closes those of the machines it no longer reaches.
+  const signedOut = () => openAnew(state => closeOtherMachineWindows(state, kernelId))
+  pages.onmessage = (event: MessageEvent<"signed-in" | "signed-out">) => event.data === "signed-out" ? signedOut() : view.location.reload()
+  return localUiAccount({
+    cloudOrigin,
+    request: request => navigator.requestKernel(kernelId, request),
+    linkUp: () => new Promise(resolve => {
+      const up = () => navigator.kernels.get().byId[kernelId]?.link?.state === "ready"
+      if (up()) return resolve()
+      const stop = navigator.kernels.subscribe(() => { if (up()) { stop(); resolve() } })
+    }),
+    ready: () => whenKernelReady(navigator.kernels, kernelId),
+    changed: account => {
+      pages.postMessage(account)
+      // The page comes back to Settings, also from the approval page in Browser.
+      if (account === "signed-in") openAnew(state => openProgram(state, { programId: "settings", kernelId: null }))
+      else signedOut()
+    },
+  })
+}
+
+/** Starts the shell on the local kernel's session, or without one on the machines this browser paired, whose links `openLinks` opens. Returns its stop. */
+export async function mount(document: Document, local: Awaited<ReturnType<typeof connectLocalUi>> | null, openLinks: typeof browserKernelLinks = browserKernelLinks) {
+  const view = document.defaultView!
+  const storage = browserClientStorage()
+  const connection = local ?? pairedMachines(storage, openLinks)
+  const { identity, directory, openKernelLink, linkCarriers, display } = connection
+  const principal = await identity.principal()
+  const remembered = await readRememberedRecords(principal)
+  const data = createDataStore({ principal, persistence: indexedDbResourcePersistence(), remembered })
+  // What an earlier owner or an earlier local kernel left in this browser goes at each start (row 1570).
+  void data.settlePrincipal(principal)
+  view.addEventListener("pagehide", () => { void data.flush() })
+  const navigator = startNavigator({ directory, openKernelLink, data })
+  const look = browserLook(view, async (show, preview) => {
+    const { startPersonDoc, navigatorPersonDocKernels } = await import("@chariox/ui-web-platform/person-doc-start")
+    return startPersonDoc({ kernels: navigatorPersonDocKernels(navigator), data, resource: personDocResource, lookKit, show, preview,
+      store: globalThis.indexedDB ? { database: personDocDatabase() } : null })
+  })
+  const accountUrl = new URL("/terminal", local?.accountOrigin ?? DEFAULT_CONTROL_PLANE_URL)
+  // Only a page of the device's own kernel that names its Cloud signs that device in; any other page links to Cloud.
+  const account = local?.accountOrigin ? deviceAccount(view, storage, principal, local.localKernelId, local.accountOrigin, navigator) : null
+  const stopShell = startTerminalOs(document, {
+    identity, storage, navigator, data, look, linkCarriers,
+    localKernelId: connection.localKernelId,
+    callScreenDrawn: local?.callScreenDrawn,
+    ownerViewTab: () => ownerViewTabIdentity(view),
+    roomBrowser: roomBrowserHost({ open: openKernelLink, display }),
+    clipboard: browserClipboard(view.navigator),
+    dictation: browserDictationRecorder(),
+    promptCapture: promptCaptureHost,
+    promptNotes: promptNotesHost,
+    machineEnrollment: "machineEnrollment" in connection ? connection.machineEnrollment : undefined,
+    extensions: {
+      settings: { subsections: [{
+        id: "connect-account", targetSection: "machines", placement: "after-list",
+        render: () => account ? <CloudAccount account={account} /> : <a className="nav-row nav-row-primary" href={accountUrl.href} target="_blank" rel="noopener noreferrer">Connect an account</a>,
+      }] },
+    },
+  })
+  return () => { stopShell(); void navigator.close() }
+}

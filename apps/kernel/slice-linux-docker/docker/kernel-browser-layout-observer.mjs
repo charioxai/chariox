@@ -30,7 +30,7 @@ export const observerSource=binding=>`(()=>{
 export async function observeLayout(connection,sessionId,now=()=>performance.now()){
   if(typeof connection?.subscribe!=='function')return null;
   const world=`chariox-layout-${randomUUID()}`,binding=`charioxLayout${randomUUID().replaceAll('-','')}`;
-  let generation=0,confirmed=-1,confirmedAt=0,dead=false,contextId=null,installing=true;
+  let generation=0,confirmed=-1,confirmedAt=0,dead=false,closed=false,contextId=null,installing=true;
   const retire=()=>{generation++;retireNativeStates();};
   const kill=()=>{dead=true;retire();off();};
   // Best effort: stop the page-side observers while their context lives, then drop the binding.
@@ -41,7 +41,7 @@ export async function observeLayout(connection,sessionId,now=()=>performance.now
   const off=connection.subscribe(message=>{
     const {method,params}=message;
     if(method==='Chariox.browserDisconnected'){kill();return;}
-    if(method==='Target.detachedFromTarget'&&params?.sessionId===sessionId||message.sessionId===sessionId&&method==='Inspector.detached'){kill();return;}
+    if(method==='Target.detachedFromTarget'&&params?.sessionId===sessionId||message.sessionId===sessionId&&(method==='Inspector.detached'||method==='Inspector.targetCrashed')){kill();return;}
     if(message.sessionId!==sessionId)return;
     if(method==='Runtime.bindingCalled'&&params?.name===binding){if(params.executionContextId===contextId||installing)retire();return;}
     // A top-level navigation or any loss of the observer's context ends it for good.
@@ -55,6 +55,7 @@ export async function observeLayout(connection,sessionId,now=()=>performance.now
     const result=await connection.send('Runtime.evaluate',{expression:observerSource(binding),contextId},sessionId);
     if(result.exceptionDetails)throw Error('layout observer install');
   }catch{kill();teardown();return null;}
+  if(dead){teardown();return null;}
   installing=false;retire();
   return {
     /** True only while the last matching fresh read is still provably current. */
@@ -67,6 +68,8 @@ export async function observeLayout(connection,sessionId,now=()=>performance.now
     },
     /** Disconnect the page-side observers (while their context lives), then drop the binding. */
     close(){
+      if(closed)return;
+      closed=true;
       const live=!dead;off();dead=true;
       if(live)teardown();else connection.send('Runtime.removeBinding',{name:binding},sessionId).catch(()=>{});
     },

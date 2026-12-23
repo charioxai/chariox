@@ -129,6 +129,60 @@ async fn until(condition: impl Fn() -> bool) -> Option<()> {
     .ok()
 }
 
+/// Leases `agent_id` to the silent worker as `leased_agent_id`, with a turn running there.
+fn lease_running_turn(
+    app: &mut crate::app::DaemonApp,
+    session_id: &str,
+    agent_id: &str,
+    attachment_id: &str,
+    leased_agent_id: &str,
+) -> crate::session::PromptQueueItem {
+    app.agents
+        .bind_remote_execution(
+            agent_id,
+            crate::agent::RemoteAgentBinding {
+                worker_kernel_id: WORKER_ID.to_string(),
+                worker_machine_id: "worker-machine-sweep-stall".to_string(),
+                execution_lease_id: format!("worker-lease-{leased_agent_id}"),
+                leased_agent_id: leased_agent_id.to_string(),
+                active_worker_provider_run_id: Some(WORKER_RUN_ID.to_string()),
+                relay_url: None,
+                relay_token: None,
+                relay_peer_protocol_version: Some(
+                    crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                ),
+                worker_worktree_id: None,
+            },
+        )
+        .unwrap();
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .prompt_owner_submit_prepared_prompt(
+            session_id,
+            crate::session::PromptQueueItem::new(
+                format!("home-prompt-{leased_agent_id}"),
+                attachment_id,
+                agent_id,
+                "run on the worker",
+                crate::session::PromptStatus::Queued,
+            ),
+            false,
+        )
+        .unwrap()
+    else {
+        panic!("the leased agent's turn should be running");
+    };
+    app.mark_active_prompt_delivery(
+        session_id,
+        agent_id,
+        prompt.id(),
+        crate::session::DurablePromptDeliveryPhase::Delivered,
+        Some(WORKER_RUN_ID.to_string()),
+        None,
+    )
+    .unwrap();
+    prompt
+}
+
 /// A room with a parent and a leased child whose turn runs on the worker.
 struct Stalled {
     runtime: KernelRuntimeState,
@@ -137,6 +191,7 @@ struct Stalled {
     parent: String,
     child: String,
     child_task: AgentTaskExecution,
+    attachment: String,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -189,49 +244,13 @@ impl Stalled {
                 crate::attachment::ClientCapabilityLevel::FullTerminal,
             ))
             .unwrap();
-        app.agents
-            .bind_remote_execution(
-                child.id(),
-                crate::agent::RemoteAgentBinding {
-                    worker_kernel_id: WORKER_ID.to_string(),
-                    worker_machine_id: "worker-machine-sweep-stall".to_string(),
-                    execution_lease_id: "worker-lease-sweep-stall".to_string(),
-                    leased_agent_id: LEASED_AGENT_ID.to_string(),
-                    active_worker_provider_run_id: Some(WORKER_RUN_ID.to_string()),
-                    relay_url: None,
-                    relay_token: None,
-                    relay_peer_protocol_version: Some(
-                        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
-                    ),
-                    worker_worktree_id: None,
-                },
-            )
-            .unwrap();
-        let crate::session::PromptSubmissionOutcome::Started { prompt } = app
-            .prompt_owner_submit_prepared_prompt(
-                session.id(),
-                crate::session::PromptQueueItem::new(
-                    "home-prompt-sweep-stall",
-                    attachment.id(),
-                    child.id(),
-                    "run on the worker",
-                    crate::session::PromptStatus::Queued,
-                ),
-                false,
-            )
-            .unwrap()
-        else {
-            panic!("the leased child's turn should be running");
-        };
-        app.mark_active_prompt_delivery(
+        let prompt = lease_running_turn(
+            &mut app,
             session.id(),
             child.id(),
-            prompt.id(),
-            crate::session::DurablePromptDeliveryPhase::Delivered,
-            Some(WORKER_RUN_ID.to_string()),
-            None,
-        )
-        .unwrap();
+            attachment.id(),
+            LEASED_AGENT_ID,
+        );
         let app = Arc::new(Mutex::new(app));
         let runtime = owned_runtime_state(&app).await;
         let Outcome::Task(child_task) = runtime
@@ -259,6 +278,7 @@ impl Stalled {
             parent: parent.id().into(),
             child: child.id().into(),
             child_task,
+            attachment: attachment.id().into(),
             server,
         }
     }
@@ -449,6 +469,28 @@ impl Stalled {
                 now: crate::session::unix_epoch_ms(),
             })
             .unwrap();
+    }
+
+    /// Another agent whose turn runs on the silent worker. No task of the sweep covers it, so
+    /// nothing cancels its turn.
+    async fn another_leased_agent(&self) -> String {
+        self.runtime
+            .with_app_side_effect(|app| {
+                let agent = crate::app::KernelSessionService::new(app)
+                    .spawn_agent(crate::agent::CreateAgentRequest::new(
+                        &self.room, "dev-stub",
+                    ))
+                    .unwrap();
+                lease_running_turn(
+                    app,
+                    &self.room,
+                    agent.id(),
+                    &self.attachment,
+                    "leased-agent-steered",
+                );
+                agent.id().to_string()
+            })
+            .await
     }
 
     fn bystander_status(&self) -> String {

@@ -8,6 +8,20 @@ pub enum OffloadPolicy {
     WhenBusy,
     AlwaysHeavy,
 }
+
+impl OffloadPolicy {
+    pub fn parse(field: &'static str, value: &str) -> Result<Self, crate::error::DaemonError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "when_busy" => Ok(Self::WhenBusy),
+            "always_heavy" => Ok(Self::AlwaysHeavy),
+            _ => Err(crate::error::DaemonError::InvalidConfig {
+                field,
+                message: "value must be `off`, `when_busy`, or `always_heavy`",
+            }),
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GetRemoteJobPolicyRequest {

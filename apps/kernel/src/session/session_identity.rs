@@ -122,6 +122,10 @@ impl SessionAgentDefaults {
 pub struct CreateSessionRequest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_subscribe: bool,
+    /// When true, create the Room with no initial default idle agent so the caller can spawn
+    /// only the specific agent(s) it needs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_default_agent: bool,
     pub workspace_id: String,
     pub worktree_id: String,
     pub alias: Option<String>,
@@ -160,6 +164,7 @@ impl CreateSessionRequest {
     pub fn new(workspace_id: impl Into<String>, worktree_id: impl Into<String>) -> Self {
         Self {
             no_subscribe: false,
+            no_default_agent: false,
             workspace_id: workspace_id.into(),
             worktree_id: worktree_id.into(),
             alias: None,
@@ -222,6 +227,11 @@ impl CreateSessionRequest {
 
     pub fn with_setup(mut self, setup: super::RoomSetupRequest) -> Self {
         self.setup = Some(setup);
+        self
+    }
+
+    pub fn with_no_default_agent(mut self, no_default_agent: bool) -> Self {
+        self.no_default_agent = no_default_agent;
         self
     }
 

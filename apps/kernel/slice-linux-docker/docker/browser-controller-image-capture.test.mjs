@@ -98,3 +98,36 @@ function fixture(scenario, width = 8, height = 6, dpr = 1) {
   browser.viewportByTarget.set("tab", { key: JSON.stringify(browser.targetMetrics("tab", canonical)) });
   return { browser, connection, source, request: { target_id: "tab", document_id: "doc-root", browser_generation: 1, viewport: canonical, kind: "image" } };
 }
+
+test("Row 1449: captureProtectedBrowserImage rejects non-PNG bytes, missing data, and oversized unprotected payloads", async () => {
+  const { captureProtectedBrowserImage } = await import("./browser-controller-image.mjs");
+  const { MAX_BROWSER_ARTIFACT_BYTES } = await import("./browser-controller-artifacts.mjs");
+  const geometry = { pageX: 0, pageY: 0, clientWidth: 8, clientHeight: 6, scale: 1 };
+  const makeConn = (shotReply) => ({
+    async send(method) {
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "root", loaderId: "doc-root" }, childFrames: [] } };
+      if (method === "Target.getTargets") return { targetInfos: [] };
+      if (method === "Page.captureScreenshot") return shotReply;
+      return {};
+    },
+  });
+
+  const nonPng = Buffer.alloc(32, 0);
+  nonPng.writeUInt32BE(8, 16);
+  nonPng.writeUInt32BE(6, 20);
+  await assert.rejects(
+    captureProtectedBrowserImage({ connection: makeConn({ data: nonPng.toString("base64") }), sessionId: "root", targetId: "tab", documentId: "doc-root", viewport, geometry, protectedValues: new Set() }),
+    { code: "browser_artifact_invalid" },
+  );
+
+  await assert.rejects(
+    captureProtectedBrowserImage({ connection: makeConn({}), sessionId: "root", targetId: "tab", documentId: "doc-root", viewport, geometry, protectedValues: new Set() }),
+    { code: "browser_artifact_invalid" },
+  );
+
+  const oversized = Buffer.concat([blackPng(8, 6), Buffer.alloc(MAX_BROWSER_ARTIFACT_BYTES + 1, 0x41)]);
+  await assert.rejects(
+    captureProtectedBrowserImage({ connection: makeConn({ data: oversized.toString("base64") }), sessionId: "root", targetId: "tab", documentId: "doc-root", viewport, geometry, protectedValues: new Set() }),
+    { code: "browser_artifact_invalid" },
+  );
+});

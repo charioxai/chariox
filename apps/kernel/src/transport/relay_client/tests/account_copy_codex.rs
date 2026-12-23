@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Native Codex copy follows the public source router and encrypted target transaction.
 use super::*;
 use crate::account_profile::{ProviderAccountAuthState, ProviderAccountProfileRegistry};
@@ -531,7 +533,6 @@ exit 90
                 (source.relay_token.clone().unwrap(), claim(&source)),
                 (target.relay_token.clone().unwrap(), claim(&target)),
             ]),
-            BTreeMap::new(),
             None,
         );
         let relay = RelayServer::with_auth_verifier(
@@ -961,7 +962,6 @@ fn codex_copy_succeeds_immediately_when_target_vault_is_locked() {
                 (source.relay_token.clone().unwrap(), claim(&source)),
                 (target.relay_token.clone().unwrap(), claim(&target)),
             ]),
-            BTreeMap::new(),
             None,
         );
         let relay = RelayServer::with_auth_verifier(
@@ -1248,7 +1248,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns"
                 (source.relay_token.clone().unwrap(), claim(&source)),
                 (target.relay_token.clone().unwrap(), claim(&target)),
             ]),
-            BTreeMap::new(),
             None,
         );
         let relay = RelayServer::with_auth_verifier(
@@ -1423,7 +1422,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns"
                 "only the paused real install may own this reply channel"
             );
             let pending = state.pending_peer_requests.values_mut().next().unwrap();
-            std::mem::replace(pending, target_finished)
+            std::mem::replace(&mut pending.sender, target_finished)
         };
         // Receive the real target response without releasing its original source await.
         release.send(()).unwrap();

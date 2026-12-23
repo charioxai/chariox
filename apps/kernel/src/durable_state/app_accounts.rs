@@ -96,6 +96,14 @@ impl AccountBinding {
 }
 
 pub(crate) enum AccountCommand {
+    Calendar {
+        owner: String,
+        installation: String,
+        account: String,
+        expected: String,
+        host: Option<String>,
+        revision: String,
+    },
     Bind {
         owner: String,
         installation: String,
@@ -286,6 +294,44 @@ fn storage<E>(_: E) -> &'static str {
 fn apply(connection: &mut Connection, command: AccountCommand) -> Result<(), &'static str> {
     let transaction = connection.transaction().map_err(storage)?;
     match command {
+        AccountCommand::Calendar {
+            owner,
+            installation,
+            account,
+            expected,
+            host,
+            revision,
+        } => {
+            // A concurrent revoke or rebind must never be undone by stale setup.
+            let (kind,json):(String,String)=transaction.query_row(
+                "SELECT auth_kind,tcp_endpoints_json FROM app_account_bindings
+                 WHERE owner_id=?1 AND installation_id=?2 AND account=?3 AND vault_binding_id=?4 AND allow='write'",
+                params![owner,installation,account,expected],|r|Ok((r.get(0)?,r.get(1)?)))
+                .optional().map_err(storage)?.ok_or("NOT_FOUND")?;
+            let mut endpoints: Vec<AccountEndpoint> =
+                serde_json::from_str(&json).map_err(storage)?;
+            endpoints.retain(|e| e.port != 443);
+            let credential = if let Some(host) = host {
+                if kind != "secret" {
+                    return Err("INVALID_REQUEST");
+                }
+                endpoints.push(AccountEndpoint {
+                    host,
+                    port: 443,
+                    starttls: false,
+                });
+                "mail-calendar"
+            } else {
+                "mail-account"
+            };
+            transaction.execute(
+                "UPDATE app_account_bindings SET credential=?1,tcp_endpoints_json=?2,vault_binding_id=?3
+                 WHERE owner_id=?4 AND installation_id=?5 AND account=?6",
+                params![credential,serde_json::to_string(&endpoints).map_err(storage)?,revision,owner,installation,account]
+            ).map_err(storage)?;
+            super::app_standing::forget_account(&transaction, &owner, &installation, &account)
+                .map_err(storage)?;
+        }
         AccountCommand::Bind {
             owner,
             installation,
@@ -392,6 +438,35 @@ mod tests {
             allow,
             5,
         )
+    }
+
+    #[test]
+    fn calendar_share_cannot_restore_revoked_or_replaced_password() {
+        let mut db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        super::super::app_standing::initialize(&db).unwrap();
+        let mut grant = binding("work", RouteSafety::Write);
+        grant.auth_kind = AccountAuthKind::Secret;
+        let expected = grant.vault_binding_id.clone();
+        apply(
+            &mut db,
+            AccountCommand::Bind {
+                owner: "owner".into(),
+                installation: "mail".into(),
+                binding: grant,
+            },
+        )
+        .unwrap();
+        let share = || AccountCommand::Calendar {
+            owner: "owner".into(),
+            installation: "mail".into(),
+            account: "work".into(),
+            expected: expected.clone(),
+            host: Some("dav.example.org".into()),
+            revision: "next".into(),
+        };
+        apply(&mut db, share()).unwrap();
+        assert_eq!(apply(&mut db, share()), Err("NOT_FOUND"));
     }
 
     #[test]

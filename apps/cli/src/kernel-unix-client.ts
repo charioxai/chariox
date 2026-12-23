@@ -88,20 +88,43 @@ export function kernelUnixClient(socket?: string, route: Pick<LocalIpcClientOpti
     // A selection (a home, an endpoint, a scoped worker's id) names the retained identity; the bare case asks who is running.
     if (endpoint || home || daemonId) {
       try {
-        const registry = JSON.parse(readFileSync(join(configRoot, "kernels", "registry.json"), "utf8")) as { kernels?: Record<string, { kernel_id: string }> }
+        const registry = JSON.parse(readFileSync(join(configRoot, "kernels", "registry.json"), "utf8")) as unknown
+        const entries = typeof registry === "object" && registry !== null && !Array.isArray(registry)
+          && Object.hasOwn(registry, "kernels")
+          && typeof (registry as { kernels?: unknown }).kernels === "object"
+          && (registry as { kernels?: unknown }).kernels !== null
+          && !Array.isArray((registry as { kernels?: unknown }).kernels)
+          ? (registry as { kernels: Record<string, unknown> }).kernels
+          : {}
+        const ownKernelId = (key: string): string | undefined => {
+          if (!Object.hasOwn(entries, key)) return undefined
+          const entry = entries[key]
+          if (typeof entry !== "object" || entry === null || Array.isArray(entry) || !Object.hasOwn(entry, "kernel_id")) return undefined
+          const candidate = (entry as { kernel_id?: unknown }).kernel_id
+          return typeof candidate === "string" && candidate.trim() ? candidate : undefined
+        }
         // The retained endpoint identity also names sockets for scoped slice workers.
-        const entries = registry.kernels ?? {}
+        const entryKeys = Object.keys(entries)
         const retained = endpoint
-          ? entries[endpoint]?.kernel_id
-          : entries["127.0.0.1:43118"]?.kernel_id ?? (Object.keys(entries).length === 1 ? Object.values(entries)[0]?.kernel_id : undefined)
+          ? ownKernelId(endpoint)
+          : ownKernelId("127.0.0.1:43118") ?? (entryKeys.length === 1 ? ownKernelId(entryKeys[0]!) : undefined)
         kernelId = retained || kernelId
       } catch { /* nothing retained for this selection: look for a running kernel */ }
     }
     if (!kernelId) ({ kernelId, home: kernelHome } = discoveredKernel(configRoot, endpoint))
-    if (kernelId.includes("/") || kernelId === "..") throw new CommandFailure("kernel_unreachable", "The kernel id is not usable. Pass --socket PATH.")
+    if (
+      !kernelId.trim()
+      || kernelId.includes("/")
+      || kernelId.includes("\\")
+      || kernelId.includes("\0")
+      || kernelId === "."
+      || kernelId === ".."
+    ) {
+      throw new CommandFailure("kernel_unreachable", "The kernel id is not usable. Pass --socket PATH.")
+    }
     socketPath = defaultKernelUnixSocketPath(kernelId, kernelHome)
   }
-  if (!socketPath.startsWith("/")) throw new Error("--socket requires an absolute path")
+  if (!socketPath.startsWith("/") || socketPath.includes("\0") || !socketPath.trim()) throw new Error("--socket requires an absolute path")
   const jobFile = process.env.CHARIOX_ACCESS_JOB_FILE?.trim()
   const accessJobToken = jobFile ? readAccessJobFile(jobFile) : undefined
   return new LocalIpcClient(`ws+unix://${socketPath}`, {

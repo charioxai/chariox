@@ -85,23 +85,40 @@ function runClipboardCommand(command: string, args: string[], text: string) {
     const child = spawn(command, args, {
       stdio: ["pipe", "ignore", "ignore"],
     })
+    let settled = false
+    const killChild = () => {
+      // This exact child belongs to this invocation; never signal a system PID.
+      if (child.exitCode === null && child.signalCode === null && Number.isInteger(child.pid) && child.pid! > 1) {
+        child.kill("SIGKILL")
+      }
+    }
+    const finish = (cb: () => void) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      cb()
+    }
 
     const timer = setTimeout(() => {
-      // This exact child belongs to this invocation; never signal a system PID.
-      if (Number.isInteger(child.pid) && child.pid! > 1) child.kill("SIGKILL")
-      reject(new Error("clipboard helper timed out"))
+      killChild()
+      finish(() => reject(new Error("clipboard helper timed out")))
     }, 2_000)
-    child.once("error", (error) => { clearTimeout(timer); reject(error) })
+    timer.unref()
+    child.once("error", (error) => finish(() => reject(error)))
     child.once("close", (code) => {
-      clearTimeout(timer)
-      if (code === 0) {
-        resolve()
-        return
-      }
-      reject(new Error(`${command} exited with code ${code ?? "unknown"}`))
+      finish(() => {
+        if (code === 0) {
+          resolve()
+          return
+        }
+        reject(new Error(`${command} exited with code ${code ?? "unknown"}`))
+      })
     })
 
-    child.stdin?.once("error", reject)
+    child.stdin?.once("error", (error) => {
+      killChild()
+      finish(() => reject(error))
+    })
     child.stdin?.end(text)
   })
 }

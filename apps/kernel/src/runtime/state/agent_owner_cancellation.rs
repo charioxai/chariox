@@ -21,9 +21,27 @@ impl KernelRuntimeState {
             session.owner_user_id(),
             &crate::runtime::command::command_caller_user_id(command),
         );
+        if session.owner_user_id() != owner {
+            return Err(crate::durable_state::agent_lifecycle::error(
+                "only the room owner terminal can cancel an agent's wait or timer; ask the room owner to cancel it",
+            ));
+        }
+        // Row 1256: CLI and Room agent parity may omit `attachment_id` (terminal clients still pass
+        // their attachment and have its capability level checked).
+        if attachment.trim().is_empty() {
+            if command.is_terminal_caller() {
+                self.authorize_current_external_command()?;
+                return Ok(owner);
+            }
+            if command.caller.metaagent_id.is_some() {
+                return Ok(owner);
+            }
+            return Err(crate::durable_state::agent_lifecycle::error(
+                "only the room owner or an authorized agent can cancel an agent's wait or timer",
+            ));
+        }
         let attachment = self.owned.ensure_attachment_in_session(room, attachment)?;
         if !command.is_terminal_caller()
-            || session.owner_user_id() != owner
             || attachment.owner_user_id() != owner
             || !matches!(
                 attachment.capability_level(),

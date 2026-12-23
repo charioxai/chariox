@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
+import { generateKeyPairSync } from "node:crypto"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import path from "node:path"
@@ -57,13 +60,17 @@ async function main() {
 
   const apiUrl = `http://127.0.0.1:${ports.cloudPort}`
 
+  const { privateKey } = generateKeyPairSync("ed25519")
+  const testIssuer = relayTestIssuer({ privateKey, audience: `ws://127.0.0.1:${ports.relayPort}` })
   const relayEnv = {
     ...process.env,
     CHARIOX_RELAY_HOST: "127.0.0.1",
     CHARIOX_RELAY_PORT: String(ports.relayPort),
     CHARIOX_RELAY_SCOPED_ISSUER: CLOUD_ISSUER,
+    ...testIssuer.env,
     CHARIOX_RELAY_SCOPED_HMAC_SECRET: CLOUD_SECRET,
   }
+  delete relayEnv.CHARIOX_CLOUD_RELAY_SIGNING_KEY
   const daemonEnv = {
     ...process.env,
     HOME: home,
@@ -80,6 +87,7 @@ async function main() {
     CHARIOX_DAEMON_SOCKET: path.join(stateRoot, "daemon.sock"),
     CHARIOX_SESSION_HISTORY_DIR: path.join(stateRoot, "session-history"),
   }
+  delete daemonEnv.CHARIOX_CLOUD_RELAY_SIGNING_KEY
   const cloudEnv = {
     ...process.env,
     HOST: "127.0.0.1",
@@ -88,6 +96,7 @@ async function main() {
     CHARIOX_CLOUD_RELAY_URL: `ws://127.0.0.1:${ports.relayPort}`,
     CHARIOX_CLOUD_ISSUER_ID: CLOUD_ISSUER,
     CHARIOX_CLOUD_RELAY_TOKEN_SECRET: CLOUD_SECRET,
+    CHARIOX_CLOUD_RELAY_SIGNING_KEY: privateKey.export({ format: "pem", type: "pkcs8" }),
     CHARIOX_CLOUD_TEST_AUTH0_IDENTITY_HEADER: "1",
     CHARIOX_CLOUD_DEV_AUTH_SECRET: DEV_AUTH_SECRET,
   }

@@ -6,7 +6,7 @@ use super::{
 use crate::error::DaemonError;
 
 impl CharioxUserConfig {
-    pub(super) fn set_value(&mut self, key_path: &str, value: String) -> Result<(), DaemonError> {
+    pub(crate) fn set_value(&mut self, key_path: &str, value: String) -> Result<(), DaemonError> {
         let normalized = key_path.trim();
         validate_config_key_path(normalized)?;
         if normalized.starts_with("web_bot_auth.") {
@@ -154,6 +154,12 @@ impl CharioxUserConfig {
                 self.relay.accept_remote_leases =
                     Some(parse_config_bool("relay.accept_remote_leases", &value)?)
             }
+            "agents.offload_default_policy" => {
+                self.agents.offload_default_policy = Some(crate::local::OffloadPolicy::parse(
+                    "agents.offload_default_policy",
+                    &value,
+                )?)
+            }
             "agents.offload_without_asking" => {
                 self.agents.offload_without_asking =
                     Some(parse_config_bool("agents.offload_without_asking", &value)?)
@@ -165,9 +171,22 @@ impl CharioxUserConfig {
                     false,
                 )?)
             }
+            "browser.h264" => self.browser.h264 = parse_config_bool("browser.h264", &value)?,
             "agents.usage_limit_resume" => {
                 self.agents.usage_limit_resume = Some(super::UsageLimitResume::parse(
                     "agents.usage_limit_resume",
+                    &value,
+                )?)
+            }
+            "agents.assistant_tool_loading" => {
+                self.agents.assistant_tool_loading = Some(super::ToolLoadingMode::parse(
+                    "agents.assistant_tool_loading",
+                    &value,
+                )?)
+            }
+            "agents.room_agent_tool_loading" => {
+                self.agents.room_agent_tool_loading = Some(super::ToolLoadingMode::parse(
+                    "agents.room_agent_tool_loading",
                     &value,
                 )?)
             }
@@ -555,7 +574,7 @@ impl CharioxUserConfig {
         self.validate()
     }
 
-    pub(super) fn unset_value(&mut self, key_path: &str) -> Result<(), DaemonError> {
+    pub(crate) fn unset_value(&mut self, key_path: &str) -> Result<(), DaemonError> {
         let normalized = key_path.trim();
         validate_config_key_path(normalized)?;
         if normalized.starts_with("kernel_access.") {
@@ -607,9 +626,13 @@ impl CharioxUserConfig {
             "store.key_id" => self.store.key_id = None,
             "store.public_key_base64" => self.store.public_key_base64 = None,
             "relay.accept_remote_leases" => self.relay.accept_remote_leases = None,
+            "agents.offload_default_policy" => self.agents.offload_default_policy = None,
             "agents.offload_without_asking" => self.agents.offload_without_asking = None,
             "agents.offload_daily_cap_micros" => self.agents.offload_daily_cap_micros = None,
+            "browser.h264" => self.browser = super::UserBrowserConfig::default(),
             "agents.usage_limit_resume" => self.agents.usage_limit_resume = None,
+            "agents.assistant_tool_loading" => self.agents.assistant_tool_loading = None,
+            "agents.room_agent_tool_loading" => self.agents.room_agent_tool_loading = None,
             "history.operational.backend" => {
                 return Err(DaemonError::InvalidConfig {
                     field: "history.operational.backend",

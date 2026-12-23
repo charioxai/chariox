@@ -1,7 +1,7 @@
 //! This machine's device events in the notification centre. The device services watch the
 //! machine's own system services (`device::events`); what they report becomes occurrences of
 //! one notification source, `device`, that the owner's agents and workflows subscribe to like
-//! any other, and the two conditions only the person can end become Inbox notices. A machine
+//! any other, and the conditions only the person can end become Inbox notices. A machine
 //! without those services has no source and costs nothing.
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
@@ -62,7 +62,13 @@ impl KernelRuntimeState {
     /// Runs for as long as the kernel does on a machine with a system bus, and ends at once on
     /// a machine without one.
     pub(crate) async fn run_device_events(&self) {
+        let connectivity_recovery = self
+            .device_services_arc()
+            .recover_pending_connectivity_revert();
         let (signals, mut reported) = mpsc::channel(SIGNALS_QUEUED);
+        let calls_watch = self
+            .device_services()
+            .watch_telephony_health(signals.clone());
         let watch = self.device_services().watch_events(signals);
         let take = async {
             while let Some(signal) = reported.recv().await {
@@ -97,7 +103,24 @@ impl KernelRuntimeState {
                 was_locked = locked;
             }
         };
-        tokio::join!(watch, take, lock_watch, lock_cleanup);
+        // The person talks, or is about to: the screen must not lock itself under the call.
+        let call_hold = async {
+            let calls = &self.owned.calls;
+            loop {
+                let seen = calls.changes().sequence();
+                self.device_services().set_call_active(calls.call_open());
+                calls.changes().wait_for_change_after(seen).await;
+            }
+        };
+        tokio::join!(
+            watch,
+            calls_watch,
+            take,
+            lock_watch,
+            lock_cleanup,
+            call_hold,
+            connectivity_recovery
+        );
     }
 
     /// Puts one report of the device services where it belongs.

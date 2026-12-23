@@ -13,15 +13,22 @@ export type ThemeLoadOptions = {
   onWarning?: (warning: ThemeLoadWarning) => void
 }
 
+function isUsableDirPath(value?: string | null): value is string {
+  return typeof value === "string" && value.trim().length > 0 && !value.includes("\0")
+}
+
 export function themeDirectories(workspace?: string | null) {
   const directories = [path.join(configRoot(), "themes")]
-  if (workspace?.trim()) {
+  if (isUsableDirPath(workspace)) {
     directories.push(path.join(workspace, ".chariox", "themes"))
   }
   return directories
 }
 
 export async function themeFiles(directory: string) {
+  if (!isUsableDirPath(directory)) {
+    return []
+  }
   try {
     return (await readdir(directory, { withFileTypes: true }))
       .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
@@ -33,9 +40,9 @@ export async function themeFiles(directory: string) {
 }
 
 function configRoot() {
-  const xdg = process.env.XDG_CONFIG_HOME?.trim()
-  if (xdg) {
-    return path.join(xdg, "chariox")
+  const rawXdg = process.env.XDG_CONFIG_HOME
+  if (isUsableDirPath(rawXdg)) {
+    return path.join(rawXdg.trim(), "chariox")
   }
   return path.join(os.homedir(), ".chariox")
 }

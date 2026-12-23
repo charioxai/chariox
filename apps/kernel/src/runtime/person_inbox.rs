@@ -25,6 +25,7 @@ pub(crate) mod cloud_machine;
 #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 mod device;
 pub(crate) mod kernel_presence;
+pub(crate) mod listing;
 pub(crate) mod phone;
 mod provider_account;
 mod sms;
@@ -1167,6 +1168,21 @@ impl OwnedInbox {
 
     /// High-priority notices first, then newest first.
     fn response(self) -> LocalDaemonResponse {
+        let (cards, mutes, app_rules) = self.into_parts();
+        LocalDaemonResponse::PersonInbox {
+            cards,
+            mutes,
+            app_rules,
+        }
+    }
+
+    fn into_parts(
+        self,
+    ) -> (
+        Vec<PersonInboxCard>,
+        Vec<crate::local::PersonInboxOrigin>,
+        Vec<crate::local::AppNotificationRuleEntry>,
+    ) {
         let snoozed = |card_id: &str| self.state.snoozes.get(card_id).copied();
         let app_rules = self.build_app_rules();
         let mut cards = self
@@ -1281,11 +1297,7 @@ impl OwnedInbox {
                 .cmp(&sort_key(left))
                 .then_with(|| left.card_id.cmp(&right.card_id))
         });
-        LocalDaemonResponse::PersonInbox {
-            cards,
-            mutes: self.state.mutes,
-            app_rules,
-        }
+        (cards, self.state.mutes, app_rules)
     }
 }
 

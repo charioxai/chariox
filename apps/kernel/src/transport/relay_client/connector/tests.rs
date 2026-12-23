@@ -35,6 +35,7 @@ fn missing_relay_config_with_cloud_profile_is_cloud_unavailable() {
         kernel_unlinked: false,
         kernel_removal_pending: false,
         token_expires_at_ms: None,
+        direct_lease_public_key: None,
     });
 
     assert!(should_refresh_cloud_relay(&config));
@@ -281,13 +282,35 @@ fn relay_reconnect_delay_is_stable_jittered_and_bounded() {
 }
 
 #[test]
-fn relay_reconnect_after_a_long_outage_waits_at_most_two_seconds() {
-    // A person's link that comes back after seconds must not wait out a long backoff (V1-INT-15).
+fn relay_reconnect_delay_backs_off_exponentially_with_jitter_and_cap() {
+    // Row 1429: repeated connect timeouts on a lossy mobile link must back off
+    // exponentially with per-attempt jitter instead of hammering every 1 s, while
+    // still staying bounded (<= 16 s) for fast recovery once the link clears.
     for daemon in ["daemon-a", "daemon-b", "0123456789abcdef"] {
-        for attempt in [4, 20, 99] {
-            assert!(relay_reconnect_delay(daemon, attempt) <= Duration::from_secs(2));
-        }
+        let a0 = relay_reconnect_delay(daemon, 0);
+        let a2 = relay_reconnect_delay(daemon, 2);
+        let a4 = relay_reconnect_delay(daemon, 4);
+        let a99 = relay_reconnect_delay(daemon, 99);
+        assert!(a0 < a2, "expected exponential growth: a0={a0:?}, a2={a2:?}");
+        assert!(a2 < a4, "expected exponential growth: a2={a2:?}, a4={a4:?}");
+        assert!(
+            a99 >= Duration::from_millis(RELAY_RECONNECT_MAX_DELAY_MS)
+                && a99
+                    < Duration::from_millis(
+                        RELAY_RECONNECT_MAX_DELAY_MS + RELAY_RECONNECT_JITTER_SPREAD_MS
+                    ),
+            "capped delay out of bounds: {a99:?}"
+        );
     }
+    assert!(registration::is_transient_registration_disconnect(
+        "relay connection idle timeout"
+    ));
+    assert!(registration::is_transient_registration_disconnect(
+        "relay closed before acknowledging registration"
+    ));
+    assert!(!registration::is_transient_registration_disconnect(
+        "invalid relay token"
+    ));
 }
 
 #[tokio::test]
@@ -878,6 +901,7 @@ fn retained_cloud_private_relay_does_not_hydrate_cloud_transport() {
         kernel_unlinked: false,
         kernel_removal_pending: false,
         token_expires_at_ms: None,
+        direct_lease_public_key: None,
     });
 
     config.relay_url = Some("ws://127.0.0.1:47000".into());
@@ -917,6 +941,25 @@ fn token_renewal_waits_at_least_the_hinted_time_and_at_most_a_minute_of_backoff(
         assert!(delay <= Duration::from_secs(61));
     }
     assert!(token_renewal_retry_delay("daemon-a", 0, None) < Duration::from_secs(2));
+}
+
+#[test]
+fn a_saved_grant_without_the_direct_screen_key_is_renewed_once_per_start() {
+    crate::test_support::isolated_env_test!();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.cloud_relay = Some(Default::default());
+    let mut fetch = true;
+    assert_eq!(grant_to_replace(None, &config, &mut fetch), None);
+    config.relay_token = Some("saved".into());
+    assert_eq!(grant_to_replace(None, &config, &mut fetch), Some("saved"));
+    assert_eq!(grant_to_replace(None, &config, &mut fetch), None);
+    let refused = RefusedCredentials::new("wss://relay.example.test", "refused");
+    assert_eq!(
+        grant_to_replace(Some(&refused), &config, &mut fetch),
+        Some("refused")
+    );
+    config.cloud_relay.as_mut().unwrap().direct_lease_public_key = Some("key".into());
+    assert_eq!(grant_to_replace(None, &config, &mut true), None);
 }
 
 #[test]

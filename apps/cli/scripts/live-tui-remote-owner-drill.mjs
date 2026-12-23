@@ -463,7 +463,7 @@ async function main() {
     await waitForAutomationSnapshot(
       automation,
       (snapshot) => (snapshot.waitingRoom?.rows ?? []).some((row) => row.id === `remote-kernel:${peerDaemonId}`),
-      "peer kernel row in TUI waiting room",
+      "peer kernel row in TUI room list",
       30_000,
     )
     await automation.send("set_waiting_room_launch", {

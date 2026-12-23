@@ -65,8 +65,8 @@ test("primary transcript render controller reconciles by rebuilding on workflow 
   assert.deepEqual(harness.scrollbox?.childIds(), ["workflow"])
 })
 
-test("MP-08/MP-11 refresh retains selected waiting-room text and rebuilds once the selection ends", () => {
-  const harness = renderHarness({ scrollbox: scrollbox(), waitingRoom: true })
+test("MP-08/MP-11 refresh retains selected room-list text and rebuilds once the selection ends", () => {
+  const harness = renderHarness({ scrollbox: scrollbox(), roomList: true })
   harness.controller.rebuildTranscript()
   const selected = harness.emptyRenderable!
   harness.preserveSelection = true
@@ -88,7 +88,7 @@ test("MP-08/MP-11 a selection never blocks leaving an attached transcript or a r
   harness.controller.rebuildTranscript()
   assert.deepEqual(harness.scrollbox?.childIds(), ["entry-1"])
   // transitionToNoSession: the attached transcript text is still selected.
-  harness.waitingRoom = true
+  harness.roomList = true
   harness.preserveSelection = true
   harness.visibleEntries = []
   harness.controller.rebuildTranscript()
@@ -108,12 +108,12 @@ function renderHarness(options: {
   showWorkflowOutline?: boolean
   workflowRenderable?: FakeChild
   preserveSelection?: boolean
-  waitingRoom?: boolean
+  roomList?: boolean
 } = {}) {
   const harness = {
     scrollbox: options.scrollbox,
     preserveSelection: options.preserveSelection ?? false,
-    waitingRoom: options.waitingRoom ?? false,
+    roomList: options.roomList ?? false,
     emptyRenderable: options.emptyRenderable,
     renderables: options.renderables ?? new Map<number, FakeTranscriptRenderable>(),
     visibleEntries: options.visibleEntries ?? [],
@@ -129,8 +129,8 @@ function renderHarness(options: {
   }
   harness.controller = createPrimaryTranscriptRenderController({
     getScrollbox: () => harness.scrollbox,
-    preserveTextSelection: () => harness.waitingRoom && harness.preserveSelection,
-    textSelectionView: () => harness.waitingRoom,
+    preserveTextSelection: () => harness.roomList && harness.preserveSelection,
+    textSelectionView: () => harness.roomList,
     getEmptyRenderable: () => harness.emptyRenderable,
     setEmptyRenderable: (renderable) => {
       harness.emptyRenderable = renderable

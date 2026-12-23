@@ -160,7 +160,7 @@ impl KernelRuntimeState {
                     // launching the replacement provider run for this queued prompt.
                     self.retire_stale_local_run_for_next_turn(session_id, agent_id, false)
                         .await?;
-                    let provider_run_id = match self
+                    let (started, fresh_context) = match self
                         .with_project_prompt_environment_until_cancelled(
                             session_id,
                             agent_id,
@@ -171,14 +171,12 @@ impl KernelRuntimeState {
                             },
                             |app| {
                                 crate::app::KernelAgentService::new(app)
-                                    .prepare_queued_prompt_provider_run(
-                                        session_id, agent_id, &queued,
-                                    )
+                                    .start_queued_prompt_provider_run(session_id, agent_id, &queued)
                             },
                         )
                         .await
                     {
-                        Ok(provider_run_id) => provider_run_id,
+                        Ok(started) => started,
                         Err(
                             refusal @ DaemonError::VaultUnlock {
                                 code: "vault_unlock_declined",
@@ -196,6 +194,21 @@ impl KernelRuntimeState {
                         }
                         Err(error) => return Err(error),
                     };
+                    let mut provider_run_id = self.finish_prompt_provider_start(started).await?;
+                    if fresh_context {
+                        provider_run_id = self
+                            .with_app_side_effect(|app| {
+                                crate::app::workflow_runtime::bind_workflow_prompt_provider_run(
+                                    app,
+                                    session_id,
+                                    agent_id,
+                                    &queued,
+                                    fresh_context,
+                                    provider_run_id,
+                                )
+                            })
+                            .await?;
+                    }
                     let run = self.owned.provider_store.get_run(&provider_run_id)?;
                     if run.state() == crate::provider::ProviderRunState::Starting {
                         waiting_for_launch = true;

@@ -33,14 +33,28 @@ export function toggleTranscriptDetails(deps: {
   void (async () => {
     const contents: { agentId: string; content: SessionHistoryBlobContent }[] = []
     try {
-      for (const [agentId, ids] of targets) contents.push(...(await deps.load!(agentId, [...ids])).map(content => ({ agentId, content })))
+      for (const [agentId, ids] of targets) {
+        const fetched = await deps.load!(agentId, [...ids])
+        if (Array.isArray(fetched)) {
+          contents.push(...fetched.map(content => ({ agentId, content })))
+        }
+      }
       const latest = cloneCompactTranscriptDisplayEntries(deps.entries())
+      const hasStillLoading = latest.some((entry) => entry.historyBlobLoading && targets.get(entry.historyBlobAgentId ?? "")?.has(entry.historyBlobId ?? ""))
+      if (!hasStillLoading) return
       deps.commit(latest, replaceSessionHistoryBlobPlaceholders(latest, contents, deps.collapsedTurns()) as TranscriptEntry[])
     } catch (error) {
       const latest = cloneCompactTranscriptDisplayEntries(deps.entries())
-      deps.commit(latest, latest.map((entry) => targets.get(entry.historyBlobAgentId ?? "")?.has(entry.historyBlobId ?? "")
-        ? { ...entry, historyBlobLoading: false, historyBlobError: deps.formatError?.(error) ?? String(error), blobSummary: "failed to load" }
-        : entry))
+      let changed = false
+      const updated = latest.map((entry) => {
+        if (entry.historyBlobLoading && targets.get(entry.historyBlobAgentId ?? "")?.has(entry.historyBlobId ?? "")) {
+          changed = true
+          return { ...entry, historyBlobLoading: false, historyBlobError: deps.formatError?.(error) ?? String(error), blobSummary: "failed to load" }
+        }
+        return entry
+      })
+      if (!changed) return
+      deps.commit(latest, projectCompactTranscriptDisplayState(updated, deps.collapsedTurns()).entries)
     }
   })()
 }

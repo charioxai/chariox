@@ -74,6 +74,13 @@ pub enum CallCommand {
     TakeOver {
         call_id: String,
     },
+    /// The person hands an active person-handled call to the configured call agent mid-call:
+    /// the handset microphone is cut and the call agent's live voice (or cascade fallback) takes over (row 1425).
+    HandToAgent {
+        call_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        instruction: String,
+    },
     /// Attaches exclusive bidirectional call audio streaming to this client for an active call (row 1052).
     AttachAudio {
         call_id: String,
@@ -185,6 +192,23 @@ pub enum CallResult {
     },
 }
 
+/// Read-only versioned Chariox default system prompt for the call agent (row 1281).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallDefaultSystemPrompt {
+    pub version: String,
+    pub prompt: String,
+}
+
+impl CallDefaultSystemPrompt {
+    pub fn current() -> Self {
+        Self {
+            version: crate::calls::CALL_AGENT_DEFAULT_PROMPT_VERSION.to_owned(),
+            prompt: crate::calls::CALL_AGENT_DEFAULT_PROMPT.to_owned(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallServiceStatus {
@@ -200,6 +224,9 @@ pub struct CallServiceStatus {
     /// Unhandled missed incoming calls since the person last viewed Recents or called back (row 1225).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub missed_count: u32,
+    /// Versioned read-only Chariox default system prompt for the call agent (row 1281).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_system_prompt: Option<CallDefaultSystemPrompt>,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -405,6 +432,9 @@ pub struct CallAudit {
     pub voice_fallback: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_timing: Option<CallVoiceTiming>,
+    /// Version of the Chariox default call-agent system prompt used on this call (row 1281).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

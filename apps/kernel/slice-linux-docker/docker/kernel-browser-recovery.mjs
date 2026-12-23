@@ -16,6 +16,7 @@ export class BrowserRecovery {
     clearTimeout(this.timer);
     clearTimeout(this.stable);
     this.timer = this.stable = null;
+    this.notBefore = 0;
     this.off?.(); this.off = null;
   }
   stop() { this.enabled = false; this.disarm(); }
@@ -24,15 +25,22 @@ export class BrowserRecovery {
     this.enabled = true;
     this.stable = setTimeout(() => { this.attempts = 0; this.host.noteBrowserStable?.(); }, STABLE_MS);
     this.stable.unref?.();
-    this.off = connection.subscribe(event => {
-      if (event.method === 'Chariox.browserDisconnected') {
-        if (!connection.exitInfo && this.host.browserExitInfo) {
-          connection.exitInfo = this.host.browserExitInfo(this.host.browser) ?? null;
-        }
-        this.schedule();
+    let disconnected = false;
+    const onDisconnect = () => {
+      if (disconnected) return;
+      disconnected = true;
+      this.off?.(); this.off = null;
+      if (!connection.exitInfo && this.host.browserExitInfo) {
+        connection.exitInfo = this.host.browserExitInfo(this.host.browser) ?? null;
       }
+      this.schedule();
+    };
+    const off = connection.subscribe(event => {
+      if (event.method === 'Chariox.browserDisconnected') onDisconnect();
     });
-    if (connection.isOpen?.() === false) this.schedule();
+    this.off = off;
+    if (disconnected) { this.off?.(); this.off = null; }
+    else if (connection.isOpen?.() === false) onDisconnect();
   }
   // Observation (a viewer reading state or mirror) waits out the backoff; an agent action is its own request and starts the browser at once.
   waiting() { return Date.now() < this.notBefore; }

@@ -62,8 +62,8 @@ type KernelEventControllerDeps = {
   setStatusLine: (value: string) => void
   updateSessionChrome: () => void
   isAttached: () => boolean
-  restartWaitingRoomEventStream: () => void
-  onWaitingRoomTransportClosed: () => void
+  restartRoomListEventStream: () => void
+  onRoomListTransportClosed: () => void
   appendNotice: (message: string, tone?: "default" | "warning") => void
   consumeHydratedNotice?: (message: string) => boolean
   finishHydratedNoticeCatchup?: () => void
@@ -298,8 +298,8 @@ export function createKernelEventController(deps: KernelEventControllerDeps) {
     }
     // Control and event closes share this signal. Replace the event binding
     // first so the next rows report is guaranteed to be a complete baseline.
-    deps.restartWaitingRoomEventStream()
-    deps.onWaitingRoomTransportClosed()
+    deps.restartRoomListEventStream()
+    deps.onRoomListTransportClosed()
   }
 
   const applyTransportResumed = (bindingRecovered = false) => {

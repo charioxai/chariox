@@ -45,6 +45,7 @@ impl CommandRouter {
             OutboundRequester {
                 user_id: crate::session::DEFAULT_LOCAL_USER_ID,
                 session_id: context.session_id.as_deref(),
+                defer_transient_stopped_report: true,
             },
             LocalDaemonRequest::StartManagedContextTransfer(Box::new(
                 crate::local::StartManagedContextTransferRequest {
@@ -82,6 +83,7 @@ impl CommandRouter {
             OutboundRequester {
                 user_id: crate::session::DEFAULT_LOCAL_USER_ID,
                 session_id: None,
+                defer_transient_stopped_report: false,
             },
             LocalDaemonRequest::GetManagedContextTransferStatus(
                 crate::local::GetManagedContextTransferStatusRequest {
@@ -96,6 +98,20 @@ impl CommandRouter {
                 message: "unexpected response reading managed context transfer status".into(),
             }),
         }
+    }
+
+    /// Reports a deferred `CopyBlock::Stopped` failure to Cloud after `agent_machine_install`
+    /// exhausts automatic retries.
+    pub(crate) async fn report_agent_machine_install_stopped(
+        &self,
+        ticket: crate::managed_context::outbound_service::ManagedContextTransferTicket,
+    ) {
+        crate::managed_context::outbound_service::report_deferred_stopped_transfer(
+            self.config_projection.snapshot(),
+            self.managed_context_outbound.clone(),
+            ticket,
+        )
+        .await;
     }
 
     // Keep unrelated request handlers out of the active router poll frame.
@@ -131,6 +147,7 @@ impl CommandRouter {
                         OutboundRequester {
                             user_id: caller_user_id,
                             session_id,
+                            defer_transient_stopped_report: false,
                         },
                         request.clone(),
                     )

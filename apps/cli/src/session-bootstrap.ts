@@ -2,7 +2,7 @@ import { requestInitialSessionView } from "./initial-session-view.js"
 import { reconcileComposerCatalogs } from "./composer-catalog-reconciliation.js"
 import { createComposerInventoryLoader } from "./composer-inventory-loader.js"
 import { getRelayStatus, getKernelCloudRelayProfile } from "./relay-api.js"
-import { bootstrapWaitingRoom } from "./waiting-room-bootstrap.js"
+import { bootstrapRoomList } from "./room-list-bootstrap.js"
 import type { CharioxLogger } from "./logging.js"
 import type { CharioxPreferences } from "./preferences.js"
 import type { TerminalCommandCatalog } from "@chariox/kernel-client/kernel-types"
@@ -30,7 +30,7 @@ import type {
 } from "./cli-types.js"
 import type { LocalIpcClient } from "./ipc.js"
 import type { ProviderAccountProfile } from "@chariox/kernel-client"
-import { selectedProviderAccountStartBlockReason } from "./waiting-room-provider-accounts.js"
+import { selectedProviderAccountStartBlockReason } from "./room-list-provider-accounts.js"
 
 export type BootstrapDeps = {
   getClientCatalogRevisions?: typeof import("./client-catalog-api.js").getClientCatalogRevisions
@@ -107,13 +107,13 @@ export async function bootstrapSession(
   deps: BootstrapDeps,
 ): Promise<BootstrapState> {
   if (decideBootstrapAction(options, [], workspace, worktree).action === "none") {
-    return bootstrapWaitingRoom(client, options, preferences, deps)
+    return bootstrapRoomList(client, options, preferences, deps)
   }
   let createdSession = false
   let session: RuntimeSession | null = null
 
   // MP-08 / MP-10 / MP-11: an explicit attach observes its existing
-  // agent selection. Waiting-room inventory and new-session launch defaults
+  // agent selection. Room-list inventory and new-session launch defaults
   // cannot affect its target and must not hold its first screen hostage.
   const explicitAttach = Boolean(options.sessionId && !options.createSession)
   const configuredPromise: Promise<{ provider?: string; model?: string; effort?: string }> = !explicitAttach && (!options.provider || options.model === "default" || !options.effort.trim())

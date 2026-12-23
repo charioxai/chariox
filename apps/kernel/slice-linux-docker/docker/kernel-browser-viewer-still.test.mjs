@@ -54,7 +54,7 @@ function stillHost({ regions = [], origins = [{ pageX: 0, pageY: 300, scale: 1 }
 test('row 341 A: the viewer-density still is the protected, masked viewport through a clip at viewer/page scale', async () => {
   const { host, compositor, shots } = stillHost();
   const still = await viewerDensityStill({ host, tab: { tab_id: 't' }, compositor, stream: binding });
-  assert.deepEqual(shots, [{ clip: { x: 0, y: 300, width: 128, height: 64, scale: 2 }, protectedCapture: true, format: 'png', optimizeForSpeed: false, mask: true }]);
+  assert.deepEqual(shots, [{ clip: { x: 0, y: 0, width: 128, height: 64, scale: 2, origin: { pageX: 0, pageY: 300, scale: 1 } }, protectedCapture: true, format: 'png', optimizeForSpeed: false, mask: true }]);
   assert.equal(still.viewer_density, 2); assert.equal(still.width, 256); assert.equal(still.height, 128); assert.equal(still.device_scale_factor, 2);
 });
 
@@ -228,4 +228,33 @@ test('#1706 P2: while the canvas is at the viewer density, the refiner asks the 
     await credit();
     assert.deepEqual(asked, [false, true], 'at the page density, repairs stay tiles');
   } finally { await stream.refiner?.close(); }
+});
+
+test('Row 1449: viewerDensityStill rejects mid-capture pinch zoom and non-PNG payloads with matching width/height offsets', async () => {
+  const { viewerDensityStill } = await import('./kernel-browser-viewer-still.mjs');
+  let metricCalls = 0;
+  const zoomHost = {
+    scales: new Map([['t', 1]]),
+    timing: { event() {} },
+    browser: { resolvePageTarget: async () => ({ sessionId: 's', connection: { send: async () => ({ cssVisualViewport: { scale: ++metricCalls === 1 ? 1 : 1.5, pageX: 0, pageY: 0 } }) } }) },
+    screenshot: async () => ({ data_base64: png(256, 128), protected_regions: [] }),
+  };
+  await assert.rejects(
+    viewerDensityStill({ host: zoomHost, tab: { tab_id: 't', target_id: 'target' }, stream: { viewer_scale: 2, css_width: 128, css_height: 64 } }),
+    error => error?.busy === true,
+  );
+
+  const fakePng = Buffer.alloc(32, 0);
+  fakePng.writeUInt32BE(256, 16);
+  fakePng.writeUInt32BE(128, 20);
+  const outcomes = [];
+  const badMagicHost = {
+    scales: new Map([['t', 1]]),
+    timing: { event(_name, data) { outcomes.push(data.outcome); } },
+    browser: { resolvePageTarget: async () => ({ sessionId: 's', connection: { send: async () => ({ cssVisualViewport: { scale: 1, pageX: 0, pageY: 0 } }) } }) },
+    screenshot: async () => ({ data_base64: fakePng.toString('base64'), protected_regions: [] }),
+  };
+  const result = await viewerDensityStill({ host: badMagicHost, tab: { tab_id: 't', target_id: 'target' }, stream: { viewer_scale: 2, css_width: 128, css_height: 64 } });
+  assert.equal(result, null);
+  assert.deepEqual(outcomes, ['dimensions']);
 });

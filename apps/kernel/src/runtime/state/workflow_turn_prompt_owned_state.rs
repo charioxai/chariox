@@ -6,7 +6,6 @@
 use super::*;
 
 impl KernelRuntimeOwnedState {
-    #[allow(dead_code)]
     pub(super) fn workflow_control_mailbox_text(
         &self,
         session_id: &str,
@@ -26,7 +25,6 @@ impl KernelRuntimeOwnedState {
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
-    #[allow(dead_code)]
     pub(super) fn workflow_outgoing_edge_contracts_text(
         &self,
         session_id: &str,

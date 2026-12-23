@@ -7,7 +7,7 @@ import { createSessionBrowserController, type SessionBrowserControllerDeps } fro
 import { clampSessionBrowserIndex, sessionBrowserVisibleSessions } from "@chariox/kernel-client/session-browser-policy"
 import type { SessionListEntry } from "./sessions.js"
 import { createWaitingRoomState } from "./waiting-room-state.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 
 test("session browser controller moves selection and requests a rerender", () => {
   const harness = createHarness({ selectedIndex: 0 })
@@ -101,7 +101,7 @@ function createHarness(options: {
   let renderCount = 0
   const footerMessages: Array<{ message: string; tone: "info" | "error" }> = []
   const attachedSessions: Array<{ session: SessionListEntry; createNew: boolean }> = []
-  const lifecycleActions: Array<{ action: string; state: WaitingRoomState }> = []
+  const lifecycleActions: Array<{ action: string; state: RoomListState }> = []
 
   const deps: SessionBrowserControllerDeps = {
     isOpen: () => open,
@@ -195,4 +195,24 @@ test("TUI picker can join an older Room loaded beyond the recent hundred", async
   createSessionBrowserController(harness.deps).handleKey({ name: "enter" })
   await flushMicrotasks()
   assert.equal(harness.attachedSessions().at(0)?.session.id, "room-150")
+})
+
+test("session browser controller reports lifecycle errors and skips stale rerender when closed", async () => {
+  const errHarness = createHarness({
+    applyLifecycleAction: async () => { throw new Error("archive failed") },
+  })
+  createSessionBrowserController(errHarness.deps).handleKey({ name: "a" })
+  await flushMicrotasks()
+  assert.deepEqual(errHarness.footerMessages(), [{ message: "archive failed", tone: "error" }])
+
+  let finishLifecycle!: () => void
+  const closedHarness = createHarness({
+    applyLifecycleAction: () => new Promise<void>((resolve) => { finishLifecycle = resolve }),
+  })
+  const controller = createSessionBrowserController(closedHarness.deps)
+  controller.handleKey({ name: "a" })
+  controller.handleKey({ name: "escape" })
+  finishLifecycle()
+  await flushMicrotasks()
+  assert.equal(closedHarness.renderCount(), 0)
 })

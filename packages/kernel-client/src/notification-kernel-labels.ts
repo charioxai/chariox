@@ -14,16 +14,23 @@ type Client = { send(request: Record<string, unknown>): Promise<Record<string, u
 export async function notificationKernelLabels(client: Client, kernelIds: ReadonlySet<string>): Promise<ReadonlyMap<string, string>> {
   const labels = new Map<string, string>()
   if (kernelIds.size === 0) return labels
-  const own = (await client.send(relayStatusRequest())).RelayStatus as { status: RelayStatus } | undefined
-  if (own && kernelIds.has(own.status.daemon_id)) labels.set(own.status.daemon_id, own.status.machine_alias ?? own.status.machine_id)
+  const own = (await client.send(relayStatusRequest()))?.RelayStatus as { status?: RelayStatus } | undefined
+  if (own?.status && kernelIds.has(own.status.daemon_id)) {
+    labels.set(own.status.daemon_id, own.status.machine_alias?.trim() || own.status.machine_id)
+  }
   if ([...kernelIds].every(id => labels.has(id))) return labels
   // The labels are display only: with no relay the other kernels show their ids.
   try {
-    const machines = ((await client.send(listRemoteMachinesRequest())).RemoteMachinesListed as { machines: RemoteMachineRecord[] }).machines
+    const listedMachines = (await client.send(listRemoteMachinesRequest()))?.RemoteMachinesListed as { machines?: RemoteMachineRecord[] } | undefined
+    const machines = Array.isArray(listedMachines?.machines) ? listedMachines.machines : []
     for (const machine of machines.filter(m => m.presence === "online" && m.kernel_count > 0)) {
       if ([...kernelIds].every(id => labels.has(id))) break
-      const listed = (await client.send(listRemoteMachineKernelsRequest(machine.machine_id))).RemoteMachineKernelsListed as { kernels: RelayKernelPresence[] }
-      for (const kernel of listed.kernels) if (kernelIds.has(kernel.kernel_id)) labels.set(kernel.kernel_id, formatRemoteMachineLabel(machine))
+      try {
+        const listed = (await client.send(listRemoteMachineKernelsRequest(machine.machine_id)))?.RemoteMachineKernelsListed as { kernels?: RelayKernelPresence[] } | undefined
+        for (const kernel of listed?.kernels ?? []) if (kernelIds.has(kernel.kernel_id)) labels.set(kernel.kernel_id, formatRemoteMachineLabel(machine))
+      } catch {
+        // Skip unreachable machine; remaining online machines may still resolve other kernel labels.
+      }
     }
   } catch {
     return labels

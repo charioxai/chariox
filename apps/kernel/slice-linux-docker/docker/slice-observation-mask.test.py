@@ -99,9 +99,21 @@ class MaskTests(unittest.TestCase):
         capture.assert_not_called()
 
     def test_invalid_region_cannot_release_raw_pixels(self):
-        for regions in ([[0, 0, 0, 1]], [[float('nan'), 1, 2, 3]]):
-            with self.assertRaises(module.ObservationRedacted):
+        for regions in ([[0, 0, 0, 1]], [[float('nan'), 1, 2, 3]], [[True, 0, 10, 10]]):
+            with self.subTest(capture_regions=regions), self.assertRaises(module.ObservationRedacted):
                 module.capture_masked({}, lambda _: regions, lambda: Image.new('RGB', (40, 40), 'white'))
+        for regions in ([[0, 0, 0, 1]], [[float('nan'), 1, 2, 3]], [[True, 0, 10, 10]],
+                        [[0, 0, False, 10]], ['abcd'], [{'a': 1, 'b': 2, 'c': 3, 'd': 4}], None, 'bad'):
+            with self.subTest(regions=regions), self.assertRaises(module.ObservationRedacted):
+                module.mask_image(Image.new('RGB', (40, 40), 'white'), regions)
+        for bad_margin in (-1, True, 1.5, '8'):
+            with self.subTest(margin=bad_margin), self.assertRaises(module.ObservationRedacted):
+                module.mask_image(Image.new('RGB', (40, 40), 'white'), [[1, 1, 5, 5]], margin=bad_margin)
+        for bad_coverage in ('bad', [], {'available': True, 'complete': True, 'masks': None},
+                             {'available': True, 'complete': True, 'masks': 'bad'}):
+            with self.subTest(coverage=bad_coverage), self.assertRaises(module.ObservationRedacted):
+                module.capture_masked({}, lambda _: [], lambda: Image.new('RGB', (40, 40), 'white'),
+                                      lambda: bad_coverage)
 
     def test_known_offscreen_region_does_not_block_benign_pixels(self):
         image = module.capture_masked({}, lambda _: [[100, 100, 10, 10]], lambda: Image.new('RGB', (40, 40), 'white'))

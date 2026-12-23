@@ -33,7 +33,9 @@ async fn place(world: &World, kernel_ref: &str) -> Outcome {
         )
         .await
         .map(|response| match response {
-            LocalDaemonResponse::SessionCreated { agent, .. } => agent.remote_execution().is_some(),
+            LocalDaemonResponse::SessionCreated {
+                agent: Some(agent), ..
+            } => agent.remote_execution().is_some(),
             other => panic!("unexpected {other:?}"),
         })
         .map_err(|error| error.to_string());

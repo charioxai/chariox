@@ -9,6 +9,24 @@ const SETTLED_EXIT: Record<Exclude<VaultSecretStatus, "pending">, number> = { st
 
 type Send = (body: Record<string, unknown>) => Promise<unknown>
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function expectOwnRecord(response: unknown, key: string): Record<string, unknown> {
+  if (!isPlainRecord(response) || !Object.hasOwn(response, key) || !isPlainRecord(response[key])) {
+    throw new Error(`Unexpected kernel response: expected ${key}`)
+  }
+  return response[key] as Record<string, unknown>
+}
+
+function settledExitCode(state: unknown): number {
+  if (typeof state === "string" && Object.hasOwn(SETTLED_EXIT, state)) {
+    return SETTLED_EXIT[state as keyof typeof SETTLED_EXIT]
+  }
+  return 1
+}
+
 function seconds(value: string | true | undefined): number {
   if (value === undefined) return WAIT_SECONDS
   const parsed = Number(value)
@@ -17,18 +35,25 @@ function seconds(value: string | true | undefined): number {
 }
 
 async function status(send: Send, interactionId: string): Promise<VaultSecretStatusResponse["VaultSecretStatusReported"]> {
-  return ((await send({ GetVaultSecretStatus: { interaction_id: interactionId } })) as VaultSecretStatusResponse).VaultSecretStatusReported
+  return expectOwnRecord(
+    await send({ GetVaultSecretStatus: { interaction_id: interactionId } }),
+    "VaultSecretStatusReported",
+  ) as unknown as VaultSecretStatusResponse["VaultSecretStatusReported"]
 }
 
 async function request(argv: string[]): Promise<number> {
   const { flags, repeated, positionals } = parseArguments("secret request", argv)
+  const credentialId = positionals[0]?.trim()
+  if (!credentialId) throw new CommandFailure("usage", usageOf("secret request"))
   const label = flags.get("--label")
   if (typeof label !== "string" || !label.trim()) throw new CommandFailure("usage", usageOf("secret request"))
+  const hosts = repeated.get("--host") ?? []
+  if (hosts.some(host => !host.trim())) throw new CommandFailure("usage", usageOf("secret request"))
   const socket = flags.get("--socket") as string | undefined
   const waitSeconds = seconds(flags.get("--timeout"))
   return withKernel({ socket, timeoutSeconds: REQUEST_SECONDS }, async send => {
-    const asked = await send({ RequestVaultSecret: { credential_id: positionals[0], label, hosts: repeated.get("--host") ?? [], overwrite: flags.has("--overwrite") } })
-    const requested = (asked as VaultSecretRequestedResponse).VaultSecretRequested
+    const asked = await send({ RequestVaultSecret: { credential_id: positionals[0], label, hosts, overwrite: flags.has("--overwrite") } })
+    const requested = expectOwnRecord(asked, "VaultSecretRequested") as unknown as VaultSecretRequestedResponse["VaultSecretRequested"]
     console.log(requested.link)
     console.log(JSON.stringify(requested))
     if (flags.has("--no-wait")) return 6
@@ -37,15 +62,13 @@ async function request(argv: string[]): Promise<number> {
       const current = await status(send, requested.interaction_id)
       if (current.status !== "pending") {
         console.log(JSON.stringify({ interaction_id: current.interaction_id, credential_id: current.credential_id, status: current.status }))
-        return SETTLED_EXIT[current.status]
+        return settledExitCode(current.status)
       }
       if (Date.now() >= deadline) throw new CommandFailure("kernel_request_timeout", `the user has not answered yet; run chariox secret status ${requested.interaction_id}`)
       await new Promise(resolve => setTimeout(resolve, POLL_MS))
     }
   })
 }
-
-type CredentialsListedResponse = { CredentialsListed: { credentials: Array<Record<string, unknown>> } }
 
 async function list(argv: string[]): Promise<number> {
   const { flags } = parseArguments("secret list", argv)
@@ -55,7 +78,7 @@ async function list(argv: string[]): Promise<number> {
       kernel: flags.get("--kernel") as string | undefined,
       timeoutSeconds: REQUEST_SECONDS,
     },
-    async send => ((await send({ ListCredentials: null })) as CredentialsListedResponse).CredentialsListed,
+    async send => expectOwnRecord(await send({ ListCredentials: null }), "CredentialsListed"),
   )
   console.log(JSON.stringify(listed))
   return 0
@@ -63,9 +86,10 @@ async function list(argv: string[]): Promise<number> {
 
 async function statusOf(argv: string[]): Promise<number> {
   const { flags, positionals } = parseArguments("secret status", argv)
+  if (!positionals[0]?.trim()) throw new CommandFailure("usage", usageOf("secret status"))
   const current = await withKernel({ socket: flags.get("--socket") as string | undefined, timeoutSeconds: REQUEST_SECONDS }, send => status(send, positionals[0]!))
   console.log(JSON.stringify(current))
-  return current.status === "pending" ? 6 : SETTLED_EXIT[current.status]
+  return current.status === "pending" ? 6 : settledExitCode(current.status)
 }
 
 export async function runSecretCommand(argv: string[]): Promise<boolean> {

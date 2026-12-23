@@ -47,6 +47,16 @@ test("poller degradation controller ignores zero-failure recovery callbacks", ()
   assert.deepEqual(harness.calls(), [])
 })
 
+test("poller degradation controller ignores NaN and negative failure counts on recovery", () => {
+  const harness = createHarness()
+  harness.controller.markDegraded("polling terminal output", "Waiting to reconnect.")
+  harness.clearCalls()
+  harness.controller.markRecovered("polling terminal output", Number.NaN)
+  harness.controller.markRecovered("polling terminal output", -2)
+  assert.deepEqual(harness.controller.degradedOperations(), ["polling terminal output"])
+  assert.deepEqual(harness.calls(), [])
+})
+
 test("poller degradation controller waits for all degraded pollers before marking recovered", () => {
   const harness = createHarness()
 

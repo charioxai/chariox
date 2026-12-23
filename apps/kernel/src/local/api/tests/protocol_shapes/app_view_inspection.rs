@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-10/MP-11: A4's coordinator allocation, strict read-only shape.
 use crate::local::*;
 use chariox_app_runtime::view_catalog::{ViewCatalog, ViewWarning};
@@ -57,6 +59,6 @@ fn app_view_inspection_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "1a7a4b6ac97d5bb4e552caa5f8f74349725a26cc35c236c24b48e874e548203d"
+        "c2ded334f73c385b91bd185b771aa3b5ebc6cb4e00d4d6dacc8bb72f6336b76d"
     );
 }

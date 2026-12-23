@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::session::{unix_epoch_ms, RuntimeSession};
 use serde::{Deserialize, Serialize};
 
@@ -30,9 +31,7 @@ pub use agent_liveness::{
     AgentWaitingOn, SilentAgentHealth,
 };
 pub(crate) use agent_runtime_projection::{AgentRuntimeProjection, AgentRuntimeProjectionStore};
-pub(crate) use config_projection::{
-    same_cloud_enrollment, DaemonConfigProjectionStore, RenewalSave,
-};
+pub(crate) use config_projection::{same_cloud_enrollment, DaemonConfigProjectionStore};
 pub use daemon_health_model::{
     ActorQueueSnapshot, AgentRuntimeProjectionHealthSnapshot, DaemonHealthProjection,
     ProjectionInvariantHealthSnapshot, ProjectionInvariantMismatch, ProviderCatalogHealthSnapshot,

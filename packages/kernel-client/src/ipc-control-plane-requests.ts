@@ -78,7 +78,7 @@ export type MachineAcquisitionOffer = {
 /** One machine the connected service offers: size, rate in the account's currency, region and stock now. */
 export type MachineOption = {
   class_id: string; region: string; vcpu: number; ram_gb: number; disk_gb: number
-  rate_per_minute: { amount_micros: number; currency: string }; available: boolean; note?: string
+  rate_per_minute: { amount_micros: number; currency: string }; available: boolean; architecture?: string; note?: string
 }
 
 export type JobMachineOffer = { class_id: string; vcpu: number; usable_memory_mib: number; disk_gib: number; rate_per_minute: { amount_micros: number; currency: string } }

@@ -45,3 +45,23 @@ test("prompt input ref controller drops a destroyed prompt input", () => {
   assert.equal(input.blurCount, 0)
   assert.equal(input.clearCount, 0)
 })
+
+test("prompt input ref controller falls back when input height is non-finite or negative", () => {
+  const input: PromptInputRefRenderable = {
+    height: Number.NaN,
+    focused: false,
+    plainText: "",
+    syntaxStyle: null,
+    isDestroyed: false,
+    focus() {},
+    blur() {},
+    clear() {},
+  }
+  const controller = createPromptInputRefController<PromptInputRefRenderable>()
+  controller.assignInput(input)
+  assert.equal(controller.height(3), 3)
+  input.height = -2
+  assert.equal(controller.height(3), 3)
+  input.height = 5
+  assert.equal(controller.height(3), 5)
+})

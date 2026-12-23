@@ -12,6 +12,16 @@ impl DaemonConfig {
             .or(self.persisted_cloud_kernel_id.as_deref())
     }
 
+    /// The account this kernel belongs to: the linked one, else the one that signed out last. Its
+    /// Rooms stay usable here without Cloud. It names an owner and confers no Cloud authority,
+    /// which needs the active profile. `None` on a kernel that was never linked.
+    pub(crate) fn owner_user_id(&self) -> Option<&str> {
+        self.cloud_relay
+            .as_ref()
+            .map(|profile| profile.user_id.as_str())
+            .or(self.signed_out_owner_user_id.as_deref())
+    }
+
     pub(crate) fn persist_cloud_relay_token(
         &mut self,
         profile: PersistedCloudRelayProfile,
@@ -121,7 +131,9 @@ impl DaemonConfig {
 
     fn with_cloud_relay_profile(&self, profile: Option<PersistedCloudRelayProfile>) -> Self {
         let mut updated = self.clone();
+        updated.signed_out_owner_user_id = None;
         if profile.is_none() {
+            updated.signed_out_owner_user_id = self.owner_user_id().map(str::to_owned);
             if let Some(kernel_id) = updated.enrolled_cloud_kernel_id() {
                 updated.former_cloud_kernel_id = Some(kernel_id.to_owned());
             }

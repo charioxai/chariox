@@ -17,9 +17,9 @@ import type {
   WaitingRoomLaunchConfig,
 } from "./waiting-room-controller.js"
 import type {
-  WaitingRoomRemoteState,
-  WaitingRoomState,
-} from "./waiting-room-types.js"
+  RoomListRemoteState,
+  RoomListState,
+} from "./room-list-types.js"
 
 test("MP-08 / MP-11 existing slice activation uses worker-owned authentication", async () => {
   const harness = createHarness({
@@ -478,7 +478,7 @@ test("waiting room prompt bootstrap creates from launch defaults without using f
     createSessionDecision: { action: "create", launch },
   })
 
-  const session = await harness.controller.startSessionFromWaitingRoomDefaults()
+  const session = await harness.controller.startSessionFromRoomListDefaults()
 
   assert.ok(session)
   assert.equal(session.id, "created-session")
@@ -632,8 +632,8 @@ function createHarness(options: {
   browseKernelInventory?: (kernelId: string, machineId: string) => Promise<number>
   deleteSlice?: (sliceRef: string) => Promise<void>
   prepareSessionOwnerClient?: (launch: WaitingRoomLaunchConfig) => Promise<void>
-  startState?: Partial<WaitingRoomState>
-  remoteState?: WaitingRoomRemoteState
+  startState?: Partial<RoomListState>
+  remoteState?: RoomListRemoteState
 }) {
   const calls: string[] = []
   const attachedSessions: Array<{
@@ -666,8 +666,8 @@ function createHarness(options: {
     connectKernel: async () => {
       calls.push("connectKernel")
     },
-    getWaitingRoomState: () => (options.startState ?? {}) as WaitingRoomState,
-    getRemoteState: () => options.remoteState ?? ({} as WaitingRoomRemoteState),
+    getWaitingRoomState: () => (options.startState ?? {}) as RoomListState,
+    getRemoteState: () => options.remoteState ?? ({} as RoomListRemoteState),
     getWorkspaceTarget: () => workspaceTarget,
     getWorktreeTarget: () => worktreeTarget,
     getAvailableSessions: () => [],
@@ -902,7 +902,7 @@ test("machine acquisition activates the service offer without creating or attach
   const acquired: unknown[] = []
   const harness = createHarness({ controlDecision: { action: "none" }, activationDecision: { action: "acquire-machine", capability }, createSessionDecision: { action: "acquire-machine", capability }, acquireMachine: async offer => { acquired.push(offer) } })
   await harness.controller.activate()
-  await harness.controller.startSessionFromWaitingRoomDefaults()
+  await harness.controller.startSessionFromRoomListDefaults()
   assert.deepEqual(acquired, [capability, capability])
   assert.deepEqual(harness.createdLaunches, [])
   assert.deepEqual(harness.attachedSessions, [])

@@ -650,6 +650,7 @@
       "kind": "session_jobs",
       "wire": {
         "SessionState": {
+          "viewer_owns_room": false,
           "room_workflows": {
             "session_id": "room",
             "home_kernel_id": "home",
@@ -733,7 +734,7 @@
           ]
         }
       },
-      "sha256": "abe05ee7be0ffe367f6a59b2bedc5b26875c7992608bf9499230804337d89dfd"
+      "sha256": "f2fdbdeb500ea3b9f3884eafc9d8ac3690e988b5355daeb822e52d2c3953f716"
     }
   ]
 }

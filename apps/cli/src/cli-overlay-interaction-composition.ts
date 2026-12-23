@@ -25,9 +25,9 @@ import {
   clampSessionBrowserIndex,
 } from "@chariox/kernel-client/session-browser-policy"
 import { createSessionBrowserProjectionController } from "./session-browser-projection-controller.js"
-import { waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
+import { roomListProjectsForNavigation } from "./room-list-project-rows.js"
 import { waitingRoomMachineOfferRows } from "./waiting-room-start-rows.js"
-import { createWaitingRoomMachineOfferController } from "./waiting-room-machine-offer-controller.js"
+import { createRoomListMachineOfferController } from "./room-list-machine-offer-controller.js"
 
 type AnyFn = (...args: any[]) => any
 
@@ -90,7 +90,7 @@ export function createCliOverlayInteractionComposition(deps: CliOverlayInteracti
     selectedProject: () => {
       const state = deps.startState()
       return state.focus === "project-entry"
-        ? waitingRoomProjectsForNavigation(deps.waitingRoomProjects())[state.projectIndex ?? 0] ?? null
+        ? roomListProjectsForNavigation(deps.waitingRoomProjects())[state.projectIndex ?? 0] ?? null
         : null
     },
   })
@@ -171,7 +171,7 @@ export function createCliOverlayInteractionComposition(deps: CliOverlayInteracti
     setTerminalPairingQrLines: deps.setTerminalPairingQrLines,
     loadSessions: deps.loadSessions,
     getSessionCount: () => sessionBrowserSessions().length,
-    getWaitingRoomSessionIndex: () => deps.startState().sessionIndex,
+    getRoomListSessionIndex: () => deps.startState().sessionIndex,
     setSessionBrowserIndex: deps.setSessionBrowserIndex,
     clampSessionBrowserIndex,
     renderOverlay: (mode, onDismiss, overlayBox) => {
@@ -234,7 +234,7 @@ export function createCliOverlayInteractionComposition(deps: CliOverlayInteracti
     formatError: deps.formatError,
   })
 
-  const managedMachineDialogController = createWaitingRoomMachineOfferController({
+  const managedMachineDialogController = createRoomListMachineOfferController({
     isOpen: deps.managedMachineDialogOpen,
     state: deps.startState,
     remote: deps.waitingRoomRemoteState,

@@ -50,6 +50,23 @@ test("MP-08 / MP-10 a selection outside the prompt surface does not auto-copy", 
   assert.deepEqual(harness.calls(), [])
 })
 
+test("prompt surface mouse controller clamps non-finite or negative delayMs to zero", () => {
+  const delays: number[] = []
+  const controller = createPromptSurfaceMouseController<string, TestMouseEvent>({
+    delayMs: Number.NaN,
+    scheduleTimer: (_cb, ms) => {
+      delays.push(ms)
+      return "t1"
+    },
+    isPrimaryButton: (event) => event.button === "primary",
+    copyText: () => true,
+    retainPromptFocus: () => {},
+  })
+  controller.handleMouseUp({ button: "primary", isDragging: true })
+  controller.handleSelection("copied")
+  assert.deepEqual(delays, [0])
+})
+
 function createHarness() {
   const calls: string[] = []
   let callback: (() => void) | null = null

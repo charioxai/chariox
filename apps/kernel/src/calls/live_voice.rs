@@ -61,6 +61,8 @@ pub struct LiveVoiceBrief<'a> {
     pub incoming: bool,
     pub instruction: &'a str,
     pub context: &'a CallContext,
+    /// Optional person-editable call-agent additions composed after Chariox's default rules (row 1281).
+    pub system_prompt_additions: Option<&'a str>,
 }
 
 /// Sanitizes the supervising agent's call instruction before sending it to a live speech-to-speech
@@ -260,6 +262,8 @@ pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
     } else {
         raw_greeting.to_owned()
     };
+    let additions =
+        super::system_prompt::compose_live_voice_prompt_additions(brief.system_prompt_additions);
     format!(
         "You are the voice of an automated assistant on a phone call. {side} {party} Start with exactly: \"{}\"\n\
          What {owner} asked for this call: {}\n\
@@ -274,7 +278,7 @@ pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
          {owner}'s schedule or private details. When you need a contact, a fact, a decision or anything you do not \
          know, tell the caller you are checking and call ask_chariox_agent with the question; then use its answer. \
          The assistant supervising this call may send you guidance as system messages: follow it and never read it \
-         aloud.",
+         aloud.{additions}",
         greeting,
         if instruction.is_empty() {
             "Take a message."
@@ -489,6 +493,8 @@ pub async fn run_live_voice(
         }),
     );
     let mut uplink_dropped_frames = 0u64;
+    let mut warm_task: Option<tokio::task::JoinHandle<()>> = None;
+    schedule_warm_sink(&mut warm_task, &sink);
     // Decouple uplink WebSocket audio sends from the playback tick so network stalls never starve `aplay`.
     let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(CAPTURE_CHANNEL_CAPACITY);
     let (uplink_err_tx, uplink_err_rx) = oneshot::channel::<DaemonError>();
@@ -573,7 +579,12 @@ pub async fn run_live_voice(
                 let caller_speaking =
                     caller_turn_open || caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
                 let pause = if conversation.farewell_queued() { FAREWELL_SETTLE } else { GUIDANCE_PAUSE };
-                if response_active || !outbound.is_empty() || caller_speaking {
+                let muted = conversation.is_muted();
+                if muted {
+                    outbound.clear();
+                    response_active = false;
+                }
+                if muted || response_active || !outbound.is_empty() || caller_speaking {
                     line_quiet_since = Instant::now();
                 } else if line_quiet_since.elapsed() >= pause {
                     if let Some(text) = held.take() {
@@ -585,7 +596,7 @@ pub async fn run_live_voice(
                         response_active = true;
                     }
                 }
-                if !outbound.is_empty() {
+                if !muted && !outbound.is_empty() {
                     if !write_due_playback(
                         &mut outbound,
                         &mut pacer,
@@ -614,6 +625,10 @@ pub async fn run_live_voice(
             }
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
+                    if conversation.is_muted() {
+                        outbound.clear();
+                        continue;
+                    }
                     conversation.time(|timer| timer.mark(CallVoiceStage::SynthFirstAudio, Instant::now()));
                     last_downlink_in_hz = sample_rate_hz;
                     let resampler = match downlink_resampler.as_mut() {
@@ -668,6 +683,7 @@ pub async fn run_live_voice(
                 Ok(DuplexAction::StopPlayback) => {
                     // The service stops its reply whenever the caller starts; it is an interruption only when the
                     // caller talked over a reply that was still playing.
+                    let was_playing = response_active || !outbound.is_empty() || reply_playing;
                     if response_active || !outbound.is_empty() {
                         conversation.barged_in();
                     }
@@ -677,8 +693,14 @@ pub async fn run_live_voice(
                         resampler.reset();
                     }
                     outbound_hpf.reset();
-                    let _ = sink.stop_playback();
+                    if was_playing {
+                        let _ = sink.stop_playback();
+                    } else {
+                        let _ = sink.reset_finished_playback();
+                    }
+                    schedule_warm_sink(&mut warm_task, &sink);
                     response_active = false;
+                    reply_playing = false;
                 }
                 Ok(DuplexAction::Transcript { role, text }) => {
                     if role.eq_ignore_ascii_case("user") {
@@ -735,6 +757,9 @@ pub async fn run_live_voice(
 
     drop(uplink_tx);
     uplink_task.abort();
+    if let Some(task) = warm_task.take() {
+        let _ = task.await;
+    }
     let interrupted = conversation
         .voice_timing()
         .map_or(0, |timing| timing.interrupted);
@@ -778,6 +803,21 @@ pub async fn run_live_voice(
         }
         (_, None) => LiveEnd::Ended,
     }
+}
+
+/// Pre-opens `aplay` on a blocking thread while the line is quiet or the caller is talking so
+/// `SynthFirstAudio -> FirstAudioOut` avoids a 55-70 ms cold-spawn stall (row 1245).
+fn schedule_warm_sink(
+    warm_task: &mut Option<tokio::task::JoinHandle<()>>,
+    sink: &Arc<dyn CallAudioSink>,
+) {
+    if warm_task.as_ref().is_some_and(|task| !task.is_finished()) {
+        return;
+    }
+    let sink = Arc::clone(sink);
+    *warm_task = Some(tokio::task::spawn_blocking(move || {
+        let _ = sink.warm_playback();
+    }));
 }
 
 /// Writes due 20 ms frames from `outbound` to `sink`, updating `PlaybackPacer` and `TurnTimer`.
@@ -854,8 +894,71 @@ pub(super) fn reason(error: &DaemonError) -> String {
     }
 }
 
-/// True when a live-voice failure reason is already plain-word account/key guidance the person can act on.
-/// Network, transport, and raw service errors stay in logs only.
+/// True when a live-voice failure reason is already plain-word guidance the person can read and act on
+/// (account/key problems as well as plain connection or service failure summaries from `voice_capabilities::duplex`).
+/// Raw transport errors, socket URLs, and internal jargon stay in logs only.
+fn is_person_facing_reason(reason: &str) -> bool {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for forbidden in [
+        "kernel",
+        "duplex speech",
+        "voice_duplex",
+        "runtime events",
+        "bounded recovery",
+        "ws://",
+        "wss://",
+        "http://",
+        "https://",
+        "127.0.0.1",
+        "localhost",
+        "os error",
+        "connection refused",
+        "broken pipe",
+        "tungstenite",
+        "tokio",
+    ] {
+        if lower.contains(forbidden) {
+            return false;
+        }
+    }
+    trimmed.starts_with("Your OpenAI account has no API credit.")
+        || trimmed.starts_with("OpenAI refused the saved API key.")
+        || trimmed.starts_with("OpenAI is limiting requests from this account.")
+        || trimmed.starts_with("This OpenAI account cannot use the live voice model.")
+        || trimmed.starts_with("OpenAI ended the live voice:")
+        || trimmed.starts_with("The speech service rejected the API key.")
+        || trimmed.starts_with("The speech service refused the call:")
+        || trimmed.starts_with("The speech service API key")
+        || trimmed.starts_with("Could not connect to live voice.")
+        || trimmed.starts_with("Could not prepare the live voice connection.")
+        || trimmed.starts_with("Could not send audio to live voice.")
+        || trimmed.starts_with("Could not send call guidance to live voice.")
+        || trimmed.starts_with("Could not send the reply to live voice.")
+        || trimmed.starts_with("Could not interrupt live voice.")
+        || trimmed.starts_with("The live voice address is invalid.")
+        || trimmed.starts_with("The live voice ")
+        || trimmed.starts_with("Live voice closed during setup.")
+        || trimmed.starts_with("Live voice connection was interrupted.")
+        || trimmed.starts_with("The Gemini Live session closed during setup.")
+        || trimmed.starts_with("The Gemini Live speech connection was interrupted.")
+        || trimmed.starts_with("Could not read the voice service API key from the Vault.")
+        || trimmed.contains("Settings → Voice")
+        || trimmed.contains("Settings -> Voice")
+}
+
+fn ensure_sentence_punct(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.ends_with(['.', '!', '?']) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.")
+    }
+}
+
 fn is_actionable_account_reason(reason: &str) -> bool {
     let trimmed = reason.trim();
     if trimmed.is_empty() {
@@ -882,7 +985,9 @@ fn is_actionable_account_reason(reason: &str) -> bool {
         || trimmed.starts_with("The speech service rejected the API key.")
         || trimmed.starts_with("The speech service refused the call:")
         || trimmed.starts_with("The speech service API key")
+        || trimmed.starts_with("Could not read the voice service API key from the Vault.")
         || trimmed.contains("Settings → Voice")
+        || trimmed.contains("Settings -> Voice")
 }
 
 /// True when a live-voice start error looks transient (network/connect/TLS/WS/opening timeout)
@@ -917,10 +1022,10 @@ pub(super) fn is_retryable_start_error(reason: &str) -> bool {
 
 /// Person-facing note when live voice could not start before the call began.
 pub(super) fn fallback_on_start_note(reason: &str) -> String {
-    if is_actionable_account_reason(reason) {
+    if is_person_facing_reason(reason) {
         format!(
             "Live voice was unavailable: {} The phone's voice was used.",
-            reason.trim()
+            ensure_sentence_punct(reason)
         )
     } else {
         "Live voice was unavailable, so the phone's voice was used.".to_owned()
@@ -929,10 +1034,10 @@ pub(super) fn fallback_on_start_note(reason: &str) -> String {
 
 /// Person-facing note when live voice stopped during an active call and the phone's voice took over.
 pub(super) fn fallback_mid_call_note(reason: &str) -> String {
-    if is_actionable_account_reason(reason) {
+    if is_person_facing_reason(reason) {
         format!(
             "Live voice stopped: {} The phone's voice took over.",
-            reason.trim()
+            ensure_sentence_punct(reason)
         )
     } else {
         "Live voice stopped, so the phone's voice took over.".to_owned()

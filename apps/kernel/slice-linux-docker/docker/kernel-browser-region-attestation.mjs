@@ -18,6 +18,7 @@ function mediaMask(boxes,width,height){
 }
 const ringWidth=3;
 export function attestationPlan(region,media,scale){
+ if(!Number.isFinite(scale)||scale<=0||!Array.isArray(media))throw Error('MP-11: media attestation geometry');
  const boxes=media.map(({box})=>{
   if(!Array.isArray(box)||box.length!==4||!box.every(Number.isFinite)||box[2]<=0||box[3]<=0)throw Error('MP-11: media attestation geometry');
   return {x:box[0]*scale,y:box[1]*scale,width:box[2]*scale,height:box[3]*scale};
@@ -37,7 +38,9 @@ export function attestationPlan(region,media,scale){
 // reach them and the two rasters rasterize them differently; their pixels carry no identity proof (zeroed in
 // both rasters) but never count as a protected region.
 export function assertAttestationPixels(raw,reference,media,protectedRegions,strips=[]){
- if(!raw||raw.width!==reference.width||raw.height!==reference.height||raw.pixels.length!==raw.width*raw.height*4||reference.pixels.length!==raw.pixels.length)
+ if(!raw||!reference||!Number.isSafeInteger(raw.width)||!Number.isSafeInteger(raw.height)||raw.width<1||raw.height<1||
+    raw.width!==reference.width||raw.height!==reference.height||!raw.pixels||!reference.pixels||
+    raw.pixels.length!==raw.width*raw.height*4||reference.pixels.length!==raw.pixels.length)
   throw Error('MP-11: native region attestation geometry');
  const masked=mediaMask(media,raw.width,raw.height),protectedMask=attestationMask(protectedRegions,raw.width,raw.height),blankMask=attestationMask([...protectedRegions,...strips],raw.width,raw.height);
  const excluded=masked.reduce((n,v)=>n+v,0),total=masked.length;

@@ -20,6 +20,7 @@ type AgentAppEffectStore = {
   readonly sessionOverlays: Map<string, Map<string, AgentAppStoredAsset>>
   readonly persistentPatches: Map<string, AgentAppStoredAsset>
   readonly invocationRoutes: Map<string, AgentAppInvocationContext>
+  readonly expiryTimers: Map<string, ReturnType<typeof setTimeout>>
   readonly stateFile?: string
 }
 
@@ -38,6 +39,10 @@ const effectStores = new Map<string, AgentAppEffectStore>()
 const INVOCATION_EFFECT_TTL_MS = 10 * 60 * 1000
 
 export function clearAgentAppEffectStoresForTests(): void {
+  for (const store of effectStores.values()) {
+    for (const timer of store.expiryTimers.values()) clearTimeout(timer)
+    store.expiryTimers.clear()
+  }
   effectStores.clear()
 }
 
@@ -103,6 +108,11 @@ export function expireAgentAppInvocationEffects(
 ): void {
   if (publication.agent_app?.enabled !== true || !requestId) return
   const store = storeForPublication(publication)
+  const timer = store.expiryTimers.get(requestId)
+  if (timer) {
+    clearTimeout(timer)
+    store.expiryTimers.delete(requestId)
+  }
   store.invocationOverlays.delete(requestId)
   store.invocationRoutes.delete(requestId)
   persistStore(publication)
@@ -176,9 +186,14 @@ function routeAllowsOverlay(route: AgentAppRouteConfig | undefined, path: string
 }
 
 function normalizeAppPath(value: string): string | null {
+  if (!value || value.includes("\0") || value.includes("\\")) return null
+  const rawSegments = value.split("/")
+  if (rawSegments.some((segment) => segment === "..")) return null
   const normalized = normalize(`/${value}`).replaceAll(sep, "/")
-  if (normalized.includes("\0") || normalized.includes("..")) return null
-  return normalized.startsWith("/") ? normalized : `/${normalized}`
+  if (normalized.includes("\0")) return null
+  const rooted = normalized.startsWith("/") ? normalized : `/${normalized}`
+  const trimmed = rooted.length > 1 ? rooted.replace(/\/+$/, "") : rooted
+  return trimmed || "/"
 }
 
 function pathMatchesPattern(path: string, pattern: string): boolean {
@@ -205,6 +220,7 @@ function storeForPublication(publication: WorkflowPublicationConfig): AgentAppEf
     sessionOverlays: new Map(),
     persistentPatches: new Map(),
     invocationRoutes: new Map(),
+    expiryTimers: new Map(),
     ...(stateFile ? { stateFile } : {}),
   }
   effectStores.set(key, created)
@@ -220,8 +236,15 @@ function mapForKey<K, V>(store: Map<string, Map<K, V>>, key: string): Map<K, V> 
 }
 
 function scheduleInvocationEffectExpiry(publication: WorkflowPublicationConfig, requestId: string): void {
-  const timeout = setTimeout(() => expireAgentAppInvocationEffects(publication, requestId), INVOCATION_EFFECT_TTL_MS)
+  const store = storeForPublication(publication)
+  const existing = store.expiryTimers.get(requestId)
+  if (existing) clearTimeout(existing)
+  const timeout = setTimeout(() => {
+    store.expiryTimers.delete(requestId)
+    expireAgentAppInvocationEffects(publication, requestId)
+  }, INVOCATION_EFFECT_TTL_MS)
   timeout.unref?.()
+  store.expiryTimers.set(requestId, timeout)
 }
 
 type PersistedAgentAppEffectStore = {
@@ -248,13 +271,18 @@ function loadPersistedStore(publication: WorkflowPublicationConfig): AgentAppEff
   const stateFile = stateFileForPublication(publication)
   if (!stateFile || !existsSync(stateFile)) return null
   try {
-    const persisted = JSON.parse(readFileSync(stateFile, "utf8")) as PersistedAgentAppEffectStore
-    if (persisted.schema_version !== 1) return null
+    const persisted = JSON.parse(readFileSync(stateFile, "utf8")) as PersistedAgentAppEffectStore | null
+    if (!persisted || typeof persisted !== "object" || Array.isArray(persisted) || persisted.schema_version !== 1) return null
     return {
       invocationOverlays: persistedOverlayMap(persisted.invocation_overlays),
       sessionOverlays: persistedOverlayMap(persisted.session_overlays),
-      persistentPatches: assetMapFromArray(persisted.persistent_patches ?? []),
-      invocationRoutes: invocationRoutesFromRecord(persisted.invocation_routes ?? {}),
+      persistentPatches: assetMapFromArray(Array.isArray(persisted.persistent_patches) ? persisted.persistent_patches : []),
+      invocationRoutes: invocationRoutesFromRecord(
+        persisted.invocation_routes && typeof persisted.invocation_routes === "object" && !Array.isArray(persisted.invocation_routes)
+          ? persisted.invocation_routes
+          : {},
+      ),
+      expiryTimers: new Map(),
       stateFile,
     }
   } catch {
@@ -263,6 +291,7 @@ function loadPersistedStore(publication: WorkflowPublicationConfig): AgentAppEff
       sessionOverlays: new Map(),
       persistentPatches: new Map(),
       invocationRoutes: new Map(),
+      expiryTimers: new Map(),
       stateFile,
     }
   }
@@ -361,5 +390,7 @@ function invocationRoutesToRecord(
 }
 
 function safeStateSegment(value: string): string {
-  return value.replace(/[^a-zA-Z0-9_.-]/g, "_") || "publication"
+  const sanitized = value.replace(/[^a-zA-Z0-9_.-]/g, "_")
+  if (!sanitized || sanitized === "." || sanitized === "..") return "publication"
+  return sanitized
 }

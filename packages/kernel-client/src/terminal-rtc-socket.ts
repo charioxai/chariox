@@ -124,6 +124,7 @@ export class TerminalRtcSocket extends EventEmitter {
 
   /** Internal: delivers events from the `--rtc-dial` stdout reader. */
   handleBridgeEvent(event: Record<string, unknown>): void {
+    if (!event || typeof event !== "object" || Array.isArray(event)) return
     if (event.event === "path") {
       this.usesTurn = event.uses_turn === true
       this.turnExpiresAtMs = typeof event.turn_expires_at_ms === "number" && Number.isFinite(event.turn_expires_at_ms)
@@ -180,9 +181,15 @@ export class TerminalRtcSocket extends EventEmitter {
 
   async measureRttMs(samples = 3, timeoutMs = 1_500): Promise<number | null> {
     if (this.readyState !== WebSocket.OPEN) return null
+    const safeSamples = typeof samples === "number" && Number.isFinite(samples)
+      ? Math.min(32, Math.max(1, Math.trunc(samples)))
+      : 1
+    const safeTimeoutMs = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.min(2_147_483_647, Math.trunc(timeoutMs))
+      : 1_500
     const rtts: number[] = []
-    for (let i = 0; i < Math.max(1, samples); i += 1) {
-      const sample = await this.singlePingRttMs(timeoutMs)
+    for (let i = 0; i < safeSamples; i += 1) {
+      const sample = await this.singlePingRttMs(safeTimeoutMs)
       if (sample === null) break
       rtts.push(sample)
     }
@@ -220,6 +227,9 @@ export class TerminalRtcSocket extends EventEmitter {
   close(code = 1000, reason = "", graceMs = 500): void {
     if (this.readyState === WebSocket.CLOSED) return
     this.readyState = WebSocket.CLOSED
+    const safeGraceMs = typeof graceMs === "number" && Number.isFinite(graceMs) && graceMs >= 0
+      ? Math.min(60_000, Math.trunc(graceMs))
+      : 500
     for (const waiter of this.pingWaiters.values()) waiter(null)
     this.pingWaiters.clear()
     let sentClose = false
@@ -235,7 +245,7 @@ export class TerminalRtcSocket extends EventEmitter {
         this.shutdownKillTimer = null
         try { this.child.stdin?.destroy() } catch { /* ignore */ }
         try { if (this.child.exitCode === null && !this.child.killed) this.child.kill("SIGTERM") } catch { /* ignore */ }
-      }, graceMs)
+      }, safeGraceMs)
       this.shutdownKillTimer.unref()
     } else {
       try { this.child.stdin?.destroy() } catch { /* ignore */ }
@@ -307,12 +317,14 @@ export async function createTerminalRtcOffer(
   }
 
   lines.on("line", (raw) => {
-    let event: Record<string, unknown>
+    let parsed: unknown
     try {
-      event = JSON.parse(raw) as Record<string, unknown>
+      parsed = JSON.parse(raw)
     } catch {
       return
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
+    const event = parsed as Record<string, unknown>
     if (activeSocket) {
       activeSocket.handleBridgeEvent(event)
       return
@@ -348,6 +360,7 @@ export async function createTerminalRtcOffer(
   })
 
   child.once("exit", () => {
+    lines.close()
     if (activeSocket) {
       activeSocket.finish(1006, "terminal rtc dialer exited")
     } else {
@@ -358,6 +371,7 @@ export async function createTerminalRtcOffer(
     }
   })
   child.once("error", (err) => {
+    lines.close()
     if (activeSocket) {
       activeSocket.finish(1006, err.message)
     } else {
@@ -368,6 +382,9 @@ export async function createTerminalRtcOffer(
     }
   })
 
+  const safeTimeoutMs = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.min(2_147_483_147, Math.trunc(timeoutMs))
+    : 4_000
   const offerSdp = await new Promise<string>((resolveOffer, rejectOffer) => {
     offerResolve = resolveOffer
     offerReject = rejectOffer
@@ -375,7 +392,7 @@ export async function createTerminalRtcOffer(
       offerResolve = null; offerReject = null
       killChild()
       rejectOffer(new Error("terminal rtc offer timed out"))
-    }, timeoutMs)
+    }, safeTimeoutMs)
     timer.unref()
     const origResolve = resolveOffer
     offerResolve = (sdp) => { clearTimeout(timer); origResolve(sdp) }
@@ -386,7 +403,7 @@ export async function createTerminalRtcOffer(
       stun_urls: stunUrls,
       ice_servers: iceServers,
       relay_url: relayUrl,
-      timeout_ms: timeoutMs,
+      timeout_ms: safeTimeoutMs,
     })}\n`)
   })
 
@@ -397,7 +414,7 @@ export async function createTerminalRtcOffer(
         openResolve = null; openReject = null
         killChild()
         rejectOpen(new Error("terminal rtc connect timed out"))
-      }, timeoutMs + 500)
+      }, safeTimeoutMs + 500)
       timer.unref()
       openResolve = (socket) => { clearTimeout(timer); resolveOpen(socket) }
       openReject = (err) => { clearTimeout(timer); rejectOpen(err) }

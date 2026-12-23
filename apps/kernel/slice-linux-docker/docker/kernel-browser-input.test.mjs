@@ -227,8 +227,14 @@ test('MP-08/MP-10 viewer keys route to the owned display only for a focused page
       [['keyDown',' ','Space',8,32,' '],['keyUp',' ','Space',8,32,undefined]],
     );
   }
+  assert.deepEqual(await run({key:'Shift+Enter'}),{result:'ok',keys:[[0xff0d,true]],dispatched:1,cdp:0},'Shift+Enter keeps its Shift: a chat page breaks the line instead of sending');
+  {
+    const {result,cdp,sent}=await run({key:'Shift+Enter',focused:false,raw:true});
+    assert.deepEqual([result,cdp],['ok',2]);
+    assert.deepEqual(sent.filter(x=>x.method==='Input.dispatchKeyEvent').map(x=>[x.params.type,x.params.key,x.params.modifiers,x.params.text]),[['keyDown','Enter',8,'\r'],['keyUp','Enter',8,undefined]]);
+  }
   assert.deepEqual(await run({key:'Shift+ArrowLeft'}),{result:'ok',keys:[[0xff51,true]],dispatched:1,cdp:0},'MP-08: review #941-2 Shift extends the selection');
-  for (const key of ['Shift+Enter','Shift+Backspace','Shift+a','Ctrl+ArrowLeft','Shift+Shift+Home','Ctrl+a','Ctrl+Shift+Backspace','Ctrl+Ctrl+Delete']) assert.equal((await run({key})).result,'MD-2: unsupported key',key);
+  for (const key of ['Shift+Backspace','Shift+a','Ctrl+ArrowLeft','Shift+Shift+Home','Ctrl+a','Ctrl+Shift+Backspace','Ctrl+Ctrl+Delete']) assert.equal((await run({key})).result,'MD-2: unsupported key',key);
   for (const key of ['Ctrl+Backspace','Ctrl+Delete']) {
     const {result,keys,cdp,sent}=await run({key,raw:true});
     assert.deepEqual([result,keys,cdp],['ok',[],2],`MP-08: review #320-2 ${key} deletes a word through CDP (XTest presses no Ctrl)`);
@@ -447,6 +453,42 @@ test('MP-11 ordinary page input applies a retired visible crop guard before any 
  const browser={resolvePageTarget:async()=>({connection,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
  await assert.rejects(inputHostTab(browser,{target_id:'t',document_id:'d'},{kind:'click',x:12,y:700},{inputGuard:async()=>{throw Error('retired visible crop');}}),/retired visible crop/);
  assert(!sent.some(m=>m.startsWith('Input.')),'a retired crop must dispatch no button press');
+});
+
+test('MP-11 Row 1449: drag applies inputGuard before any mouse press, uses PointerOutsideViewport on to_x/to_y, and forwards inputTimestamp', async () => {
+  const { inputHostTab } = await import('./kernel-browser-input.mjs');
+  const { PointerOutsideViewport } = await import('./kernel-browser-refusal.mjs');
+  const sent = [];
+  const connection = { send: async (method, params) => { sent.push({ method, params }); if (method === 'Page.getFrameTree') return { frameTree: { frame: { loaderId: 'd' } } }; return {}; } };
+  const browser = { resolvePageTarget: async () => ({ connection, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
+  let guardCalls = 0;
+  await assert.rejects(
+    inputHostTab(browser, { target_id: 't', document_id: 'd' }, { kind: 'drag', x: 10, y: 10, to_x: 100, to_y: 20 }, {
+      inputGuard: async () => { guardCalls++; throw new Error('retired visible crop'); },
+    }),
+    /retired visible crop/,
+  );
+  assert.equal(guardCalls, 1, 'drag must invoke inputGuard before dispatching');
+  assert.equal(sent.some(s => s.method.startsWith('Input.')), false, 'a refused inputGuard must dispatch no drag events');
+
+  // Out-of-bounds drag destination throws structured PointerOutsideViewport.
+  await assert.rejects(
+    inputHostTab(browser, { target_id: 't', document_id: 'd' }, { kind: 'drag', x: 10, y: 10, to_x: 99999, to_y: 20 }),
+    error => error instanceof PointerOutsideViewport,
+  );
+
+  // Permitted drag runs inputGuard once, does not duplicate check(), and forwards inputTimestamp.
+  sent.length = 0;
+  guardCalls = 0;
+  await inputHostTab(browser, { target_id: 't', document_id: 'd' }, { kind: 'drag', x: 10, y: 10, to_x: 50, to_y: 20 }, {
+    inputGuard: async () => { guardCalls++; },
+    inputTimestamp: 42.5,
+  });
+  assert.equal(guardCalls, 1);
+  assert.equal(sent.filter(s => s.method === 'Page.getFrameTree').length, 2, 'drag checks document at entry and before guard without a redundant duplicate check');
+  const mouseEvents = sent.filter(s => s.method === 'Input.dispatchMouseEvent');
+  assert.equal(mouseEvents.length, 10);
+  assert.ok(mouseEvents.every(s => s.params.timestamp === 42.5), 'all drag mouse events must carry inputTimestamp');
 });
 
 test('MP-08/MP-11: an empty claimed text insertion leaves the focused value alone', async () => {

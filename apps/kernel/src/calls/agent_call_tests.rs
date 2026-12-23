@@ -123,6 +123,7 @@ fn binding(instruction: &str, opening: Option<&str>) -> AgentBinding {
         instruction: instruction.into(),
         opening: opening.map(str::to_string),
         context: Default::default(),
+        system_prompt_additions: None,
     }
 }
 
@@ -373,42 +374,44 @@ async fn cell_7_the_caller_talks_over_the_agent_and_its_voice_stops_within_200_m
         .await;
     phone.caller_starts(&conversation).await;
     let pre_reply_bytes = phone.voice.sink.total_bytes_written();
+    // Long enough that a stalled test still interrupts it: 0.4 s a sentence.
+    let reply = format!(
+        "First sentence. {}Last sentence.",
+        "Another sentence. ".repeat(40)
+    );
     let waiting = {
         let conversation = conversation.clone();
-        tokio::spawn(async move {
-            conversation
-                .speak(
-                    "First sentence. Second sentence. Third sentence. Fourth sentence.",
-                    true,
-                )
-                .await
-        })
+        tokio::spawn(async move { conversation.speak(&reply, true).await })
     };
     phone.until_spoken("First sentence.").await;
     let deadline = Instant::now() + Duration::from_secs(2);
     while phone.voice.sink.total_bytes_written() == pre_reply_bytes && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let before = phone.voice.sink.total_bytes_written();
-
+    // The caller's speech is the clock (20 ms a frame): after this much of it the voice must have
+    // stopped. How long the loop waits for the processor says nothing about that.
+    let budget = DEFAULT_MIN_SPEECH_FRAMES + 1;
     phone
         .voice
-        .caller_says("Sorry, can I just leave my number?");
+        .caller_interrupts("Sorry, can I just leave my number?", budget);
 
     let (heard, _) = waiting.await.unwrap();
     assert_eq!(
         heard,
         Heard::Interrupted("Sorry, can I just leave my number?".into())
     );
-    assert!(phone.voice.sink.stop_count() >= 1, "playback stopped");
-    let after_onset = phone.voice.sink.total_bytes_written() - before;
-    let budget = (DEFAULT_MIN_SPEECH_FRAMES + 1) * VAD_FRAME_BYTES;
+    let held = phone.voice.held().expect("the caller waited for the voice");
     assert!(
-        after_onset <= budget,
-        "{after_onset} bytes after the caller spoke"
+        held.stopped,
+        "the voice did not stop after {budget} frames of the caller's speech"
+    );
+    assert_eq!(
+        phone.voice.sink.total_bytes_written(),
+        held.bytes_written,
+        "nothing more is played once the voice stopped"
     );
     assert!(
-        budget <= 200 * 32,
+        budget * VAD_FRAME_BYTES <= 200 * 32,
         "the onset budget is at most 200 ms of audio"
     );
     assert!(
@@ -416,7 +419,7 @@ async fn cell_7_the_caller_talks_over_the_agent_and_its_voice_stops_within_200_m
             .voice
             .spoken()
             .iter()
-            .any(|said| said.contains("Fourth")),
+            .any(|said| said.contains("Last")),
         "the rest was not said"
     );
 }
@@ -1087,4 +1090,232 @@ async fn take_over_while_dialing_or_ringing_out_hands_microphone_to_person_and_s
             "agent voice must not start after person took over during {target_state:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn row_1425_hand_to_agent_cuts_handset_mic_switches_handler_and_round_trips_with_take_over() {
+    let phone = Phone::new("calls-1425-hand-to-agent").await;
+    let (ringing, modem_call_id) = phone.ring("+491701234567").await;
+    let call_id = ringing.call_id;
+
+    // Person answers first: handset microphone is active and handler is Person.
+    let answered = phone.service.answer(&call_id, person()).await.unwrap();
+    phone.service.audio_settled().await;
+    assert_eq!(answered.state, CallState::Active);
+    assert_eq!(answered.handler, CallHandler::Person);
+    assert_eq!(
+        phone.bridge.audio_use(&modem_call_id),
+        Some(CallAudioUse::Person)
+    );
+
+    // Hand to agent mid-call: cuts handset mic, switches handler/audio_owner to Agent, plays disclosure.
+    let (handed, conversation) = phone
+        .service
+        .hand_to_agent(
+            &call_id,
+            binding(
+                "Help the caller finish scheduling.",
+                Some("I'm taking over from here."),
+            ),
+            person(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(handed.handler, CallHandler::Agent { ref agent_id, .. } if agent_id == "agent-1"),
+        "handler must become Agent: {handed:?}"
+    );
+    assert_eq!(
+        handed.audio_owner,
+        Some(crate::local::CallAudioOwner::Agent)
+    );
+    assert_eq!(
+        phone.bridge.audio_use(&modem_call_id),
+        Some(CallAudioUse::KernelVoice),
+        "handset microphone must be cut when handed to agent"
+    );
+    phone.until_spoken("I'm taking over from here.").await;
+    phone.until_quiet(&conversation).await;
+    conversation.note("First segment note: caller asked for callback.");
+    conversation.record_tool("chariox.call.note");
+
+    // Duplicate hand_to_agent while already agent-handled must be refused cleanly.
+    let dup = phone
+        .service
+        .hand_to_agent(&call_id, binding("Duplicate handoff.", None), person())
+        .await
+        .err()
+        .expect("already-agent call must refuse hand_to_agent");
+    assert!(
+        matches!(dup, crate::DaemonError::RelayTransport { ref code, .. } if code == "call_already_agent"),
+        "expected call_already_agent, got {dup:?}"
+    );
+
+    // Take over returns call to Person and restores handset mic.
+    let taken = phone.service.take_over(&call_id, person()).await.unwrap();
+    assert_eq!(taken.handler, CallHandler::Person);
+    assert_eq!(taken.audio_owner, Some(crate::local::CallAudioOwner::Phone));
+    assert_eq!(
+        phone.bridge.audio_use(&modem_call_id),
+        Some(CallAudioUse::Person)
+    );
+    let before_second_handoff = phone.service.lines(&call_id, 0);
+    let cursor = before_second_handoff
+        .last()
+        .expect("first segment must record transcript lines")
+        .seq;
+
+    // Handing back to the agent a second time must preserve earlier transcript lines and keep seq monotonic.
+    let (handed_again, conversation_two) = phone
+        .service
+        .hand_to_agent(
+            &call_id,
+            binding("Take a final message.", Some("I'm back on the line.")),
+            person(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(handed_again.handler, CallHandler::Agent { .. }));
+    assert_eq!(
+        phone.bridge.audio_use(&modem_call_id),
+        Some(CallAudioUse::KernelVoice)
+    );
+    phone.until_spoken("I'm back on the line.").await;
+    conversation_two.note("Second segment note: confirmed callback number.");
+
+    let full_lines = phone.service.lines(&call_id, 0);
+    assert!(
+        full_lines.windows(2).all(|pair| pair[0].seq < pair[1].seq),
+        "transcript sequence must stay strictly monotonic across repeated handoffs: {full_lines:?}"
+    );
+    for expected in [
+        "I'm taking over from here.",
+        "First segment note: caller asked for callback.",
+        "The person took over the call.",
+        "The person handed the call to the assistant.",
+        "I'm back on the line.",
+        "Second segment note: confirmed callback number.",
+    ] {
+        assert!(
+            full_lines.iter().any(|line| line.text.contains(expected)),
+            "expected {expected:?} in combined transcript: {full_lines:?}"
+        );
+    }
+    let incremental = phone.service.lines(&call_id, cursor);
+    assert!(
+        incremental
+            .iter()
+            .any(|line| line.text.contains("I'm back on the line.")),
+        "reader keeping pre-handoff cursor {cursor} must see segment 2 lines immediately: {incremental:?}"
+    );
+    assert!(
+        incremental.iter().any(|line| line
+            .text
+            .contains("Second segment note: confirmed callback number.")),
+        "reader keeping pre-handoff cursor {cursor} must see segment 2 notes: {incremental:?}"
+    );
+    assert!(
+        phone
+            .service
+            .agent_tools_used(&call_id)
+            .iter()
+            .any(|tool| tool == "chariox.call.note"),
+        "tools recorded in segment 1 must be preserved across repeated handoffs"
+    );
+    phone.service.hangup(&call_id, person()).await.unwrap();
+}
+
+#[tokio::test]
+async fn row_1425_hand_to_agent_refuses_non_active_and_ended_calls() {
+    let phone = Phone::new("calls-1425-refusals").await;
+    let (ringing, _) = phone.ring("+491701234567").await;
+    let call_id = ringing.call_id;
+
+    let ringing_err = phone
+        .service
+        .hand_to_agent(&call_id, binding("Take over.", None), person())
+        .await
+        .err()
+        .expect("ringing call must refuse hand_to_agent");
+    assert!(
+        matches!(ringing_err, crate::DaemonError::RelayTransport { ref code, .. } if code == "call_not_active"),
+        "expected call_not_active, got {ringing_err:?}"
+    );
+
+    phone.service.decline(&call_id, person()).await.unwrap();
+    let ended_err = phone
+        .service
+        .hand_to_agent(&call_id, binding("Take over.", None), person())
+        .await
+        .err()
+        .expect("ended call must refuse hand_to_agent");
+    assert!(
+        matches!(ended_err, crate::DaemonError::RelayTransport { ref code, .. } if code == "call_not_found"),
+        "expected call_not_found, got {ended_err:?}"
+    );
+}
+
+/// Row 1245: Cascade `call.speak()` must wake TTS synthesis immediately via notify (no up-to-20 ms
+/// poll lag) and flush the first due audio frames right when synthesis completes (no second up-to-
+/// 20 ms tick wait).
+#[tokio::test]
+async fn row_1245_cascade_wakes_immediately_on_speak_and_flushes_first_audio_without_tick_wait() {
+    let phone = Phone::new("calls-agent-cascade-flush").await;
+    let (_call_id, _modem_call, conversation) = phone
+        .agent_answers("+491701234567", "Answer concisely.", None)
+        .await;
+    phone.until_spoken(DISCLOSURE_INCOMING).await;
+    phone.until_quiet(&conversation).await;
+
+    // Stagger 5 cascade turns across non-multiples of the 20 ms playback tick so a tick-aligned
+    // loop reliably waits 10..19 ms on both ModelFirstToken -> SynthFirstAudio and
+    // SynthFirstAudio -> FirstAudioOut.
+    for (idx, stagger_ms) in [7_u64, 13, 17, 11, 15].into_iter().enumerate() {
+        let waiting = {
+            let conversation = conversation.clone();
+            tokio::spawn(async move { conversation.speak("", true).await })
+        };
+        phone
+            .voice
+            .caller_says(&format!("Cascade turn {idx} question."));
+        let (heard, _) = waiting.await.unwrap();
+        assert_eq!(heard, Heard::Reply(format!("Cascade turn {idx} question.")));
+        tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+        let reply_text = format!("Cascade turn {idx} answer.");
+        let (_, spoken) = conversation.speak(&reply_text, false).await;
+        assert!(spoken > 0, "turn {idx} reply must queue");
+        phone.until_spoken(&reply_text).await;
+        phone.until_quiet(&conversation).await;
+    }
+
+    let timing = conversation
+        .voice_timing()
+        .expect("cascade recorded per-turn timing");
+    assert_eq!(timing.replies, 5, "{timing:?}");
+    assert_eq!(timing.interrupted, 0, "{timing:?}");
+
+    let stage_p95 = |from: CallVoiceStage, to: CallVoiceStage| {
+        timing
+            .stages
+            .iter()
+            .find(|stage| stage.from == from && stage.to == to)
+            .and_then(|stage| stage.p95_ms)
+            .unwrap_or(u64::MAX)
+    };
+    let model_to_synth = stage_p95(
+        CallVoiceStage::ModelFirstToken,
+        CallVoiceStage::SynthFirstAudio,
+    );
+    let synth_to_out = stage_p95(
+        CallVoiceStage::SynthFirstAudio,
+        CallVoiceStage::FirstAudioOut,
+    );
+    assert!(
+        model_to_synth <= 8,
+        "call.speak() must wake TTS without waiting for a 20 ms tick: p95={model_to_synth}ms ({timing:?})"
+    );
+    assert!(
+        synth_to_out <= 8,
+        "first synthesized cascade audio must flush without waiting for a 20 ms tick: p95={synth_to_out}ms ({timing:?})"
+    );
 }

@@ -309,8 +309,8 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         }
       } else if (input.kind === "key") {
         const printable = typeof input.key === "string" && /^[^\p{C}]$/u.test(input.key);
-        // Shift only with focus/selection/scroll keys: Shift+Tab moves focus back, Shift+Space scrolls up, Shift+Arrow/Home/End/PageUp/PageDown extend the selection.
-        const shift = !printable && typeof input.key === "string" && /^Shift\+(Tab|Space|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|PageUp|PageDown)$/.test(input.key);
+        // Shift only with keys it gives another meaning: Shift+Enter breaks the line where Enter sends, Shift+Tab moves focus back, Shift+Space scrolls up, Shift+Arrow/Home/End/PageUp/PageDown extend the selection.
+        const shift = !printable && typeof input.key === "string" && /^Shift\+(Enter|Tab|Space|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|PageUp|PageDown)$/.test(input.key);
         // Ctrl only with word deletion (CDP only: the native path presses no Ctrl).
         const ctrl = !printable && typeof input.key === "string" && /^Ctrl\+(Backspace|Delete)$/.test(input.key);
         if (!printable && !shift && !ctrl && !["BrowserBack", "BrowserForward", "Tab", "Enter", "Space", "Escape", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(input.key)) throw new Error("MD-2: unsupported key");
@@ -451,10 +451,10 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           return { ack };
         } else if (input.kind === "drag" && !resolved) {
           // Protocol 530: a primary-button drag in the page (text selection for Notes on the video path).
-          if (!Number.isInteger(input.to_x) || input.to_x < 0 || input.to_x >= viewport.css_width || !Number.isInteger(input.to_y) || input.to_y < 0 || input.to_y >= viewport.css_height) throw new Error("MD-2: pointer outside viewport");
+          if (!Number.isInteger(input.to_x) || input.to_x < 0 || input.to_x >= viewport.css_width || !Number.isInteger(input.to_y) || input.to_y < 0 || input.to_y >= viewport.css_height) throw new PointerOutsideViewport(viewport);
           const from = [input.x * viewScale, input.y * viewScale], to = [input.to_x * viewScale, input.to_y * viewScale];
           await check();
-          await check();
+          await mirrorGuard?.();
           // Once pressed, the moves and the release are queued with it: cancellation or navigation
           // cannot strand the button (as for a click).
           clearLastClick();
@@ -470,9 +470,9 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           const unsubscribe = typeof connection.subscribe === "function" ? connection.subscribe(message => { if (message?.method === "Input.dragIntercepted" && message.sessionId === sessionId) dragData = message.params?.data ?? null; }) : null;
           try {
             enabling = unsubscribe ? connection.send("Input.setInterceptDrags", { enabled: true }, sessionId).catch(() => {}) : null;
-            const sent = [connection.send("Input.dispatchMouseEvent", { type: "mousePressed", ...at(0), button: "left", buttons: 1, clickCount: 1 }, sessionId)];
-            for (let i = 1; i <= steps; i++) sent.push(connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...at(i), button: "left", buttons: 1 }, sessionId));
-            sent.push(connection.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at(steps), button: "left", buttons: 0, clickCount: 1 }, sessionId));
+            const sent = [connection.send("Input.dispatchMouseEvent", { type: "mousePressed", ...at(0), button: "left", buttons: 1, clickCount: 1, ...stamp }, sessionId)];
+            for (let i = 1; i <= steps; i++) sent.push(connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...at(i), button: "left", buttons: 1, ...stamp }, sessionId));
+            sent.push(connection.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at(steps), button: "left", buttons: 0, clickCount: 1, ...stamp }, sessionId));
             try {
               const failed = (await Promise.allSettled(sent)).find(reply => reply.status === "rejected");
               if (failed) throw failed.reason;

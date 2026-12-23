@@ -19,6 +19,7 @@ pub(crate) struct ProviderLaunchProcessRuntime<'a> {
 pub(crate) struct ProviderProcessReapSummary {
     pub(crate) tracked_processes_reaped: usize,
     pub(crate) orphan_processes_reaped: usize,
+    pub(crate) idle_runs_parked: usize,
 }
 
 struct LaunchedProcess<'a> {
@@ -512,7 +513,10 @@ impl<'a> ProviderProcessTracker<'a> {
         self.finish_pending_retirements();
         let safe_processes = Self::snapshot(self.app)
             .into_iter()
-            .filter(|process| process.teardown_safe)
+            .filter(|process| {
+                process.teardown_safe
+                    || Self::idle_assistant_tracked_process_reapable(self.app, process)
+            })
             .filter(|process| now_ms.saturating_sub(process.last_activity_at_ms) >= idle_ttl_ms)
             .collect::<Vec<_>>();
 
@@ -524,11 +528,249 @@ impl<'a> ProviderProcessTracker<'a> {
             }
         }
 
+        summary.tracked_processes_reaped +=
+            self.reap_idle_assistant_external_runs(now_ms, idle_ttl_ms)?;
+        summary.idle_runs_parked = self.park_idle_provider_runs(now_ms, idle_ttl_ms)?;
+
         summary.orphan_processes_reaped = stop_processes_left_by_dead_kernels();
 
         self.app
             .update_provider_process_projection(Self::snapshot(self.app));
         Ok(summary)
+    }
+
+    /// An Assistant's thread stays attached whenever the home UI is open, so an unused pre-warmed
+    /// or idle Assistant process must still retire once `provider_process_idle_ttl_ms` elapses.
+    fn idle_assistant_tracked_process_reapable(
+        app: &DaemonApp,
+        process: &ProviderProcessInfo,
+    ) -> bool {
+        if !process.active_workflow_run_ids.is_empty()
+            || process
+                .teardown_blockers
+                .iter()
+                .any(|blocker| blocker == "active prompt")
+            || process.owner_provider_run_ids.is_empty()
+        {
+            return false;
+        }
+        let mut checked_any = false;
+        for run_id in &process.owner_provider_run_ids {
+            let Ok(run) = app.providers.get_run(run_id) else {
+                continue;
+            };
+            if run.state() == ProviderRunState::Ended {
+                continue;
+            }
+            checked_any = true;
+            if !Self::idle_assistant_run_reapable(app, &run) {
+                return false;
+            }
+        }
+        checked_any
+    }
+
+    fn idle_assistant_run_reapable(app: &DaemonApp, run: &RuntimeProviderRun) -> bool {
+        if run.state() != ProviderRunState::Running {
+            return false;
+        }
+        let Ok(session) = app.sessions.get_session(run.session_id()) else {
+            return false;
+        };
+        if session.assistant().is_none() {
+            return false;
+        }
+        if app.prompt_state_owner.has_any_active_prompt(&session) {
+            return false;
+        }
+        if let Some(agent_id) = run.agent_instance_id() {
+            if app
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, agent_id)
+                .is_some()
+            {
+                return false;
+            }
+        }
+        let has_active_workflow = session.workflow_runs().iter().any(|workflow_run| {
+            !matches!(
+                workflow_run.status(),
+                crate::session::WorkflowRunStatus::Completed
+                    | crate::session::WorkflowRunStatus::Failed
+                    | crate::session::WorkflowRunStatus::Stopped
+            )
+        });
+        if has_active_workflow {
+            return false;
+        }
+        let has_background_calls = app
+            .operational_history_store()
+            .load_provider_tool_entries_for_run(run.session_id(), run.id())
+            .is_ok_and(|entries| {
+                crate::app::background_calls(entries) == crate::app::BackgroundCalls::Running
+            });
+        !has_background_calls
+    }
+
+    fn reap_idle_assistant_external_runs(
+        &mut self,
+        now_ms: u64,
+        idle_ttl_ms: u64,
+    ) -> Result<usize, DaemonError> {
+        let candidates = self
+            .app
+            .providers
+            .list_runs()
+            .into_iter()
+            .filter(|run| run.endpoint_mode() == AgentEndpointMode::External)
+            .filter(|run| now_ms.saturating_sub(run.last_activity_at_ms()) >= idle_ttl_ms)
+            .filter(|run| Self::idle_assistant_run_reapable(self.app, run))
+            .collect::<Vec<_>>();
+        let mut reaped = 0usize;
+        for run in candidates {
+            let Ok(session) = self.app.sessions.get_session(run.session_id()) else {
+                continue;
+            };
+            let providers = &self.app.providers;
+            let Some(outcome) =
+                self.app
+                    .prompt_state_owner
+                    .while_sessions_idle(&[session], || {
+                        Ok(providers
+                            .terminate_run_provider_only(run.session_id(), run.id())
+                            .ok())
+                    })?
+            else {
+                continue;
+            };
+            let Some(outcome) = outcome else {
+                continue;
+            };
+            clear_active_provider_run_session_pointer(
+                self.app,
+                outcome.run().session_id(),
+                outcome.run().id(),
+            )?;
+            self.app.update_provider_run_projection(outcome.into_run());
+            reaped += 1;
+        }
+        Ok(reaped)
+    }
+
+    /// Parks idle structured provider CLI runs (e.g. resident `claude` processes)
+    /// once they exceed `idle_ttl_ms` without active prompts or workflows, using
+    /// `ProviderRunService::park_run_provider_only` so the next prompt resumes
+    /// seamlessly with `--resume` and zero lost conversation state.
+    fn park_idle_provider_runs(
+        &mut self,
+        now_ms: u64,
+        idle_ttl_ms: u64,
+    ) -> Result<usize, DaemonError> {
+        let busy_runs: BTreeSet<String> = self
+            .app
+            .providers
+            .run_actor_mailbox()
+            .busy_runs()
+            .into_iter()
+            .collect();
+        let candidates = self
+            .app
+            .providers
+            .list_runs()
+            .into_iter()
+            .filter(|run| {
+                run.adapter_key() == "claude"
+                    && run.client_interface().is_chariox()
+                    && matches!(
+                        run.state(),
+                        ProviderRunState::Running | ProviderRunState::Parked
+                    )
+                    && !busy_runs.contains(run.id())
+                    && now_ms.saturating_sub(run.last_activity_at_ms()) >= idle_ttl_ms
+                    && self
+                        .app
+                        .providers
+                        .claude_run_has_live_unparked_process(run.id())
+            })
+            .collect::<Vec<_>>();
+
+        let mut parked_count = 0usize;
+        for run in candidates {
+            let Ok(session) = self.app.sessions.get_session(run.session_id()) else {
+                continue;
+            };
+            let has_active_workflow = session.workflow_runs().iter().any(|wf| {
+                !matches!(
+                    wf.status(),
+                    crate::session::WorkflowRunStatus::Completed
+                        | crate::session::WorkflowRunStatus::Failed
+                        | crate::session::WorkflowRunStatus::Stopped
+                )
+            });
+            if has_active_workflow {
+                continue;
+            }
+            let providers = &self.app.providers;
+            let Some(parked_result) = self.app.prompt_state_owner.while_sessions_idle(
+                std::slice::from_ref(&session),
+                || {
+                    let Ok(current) = providers.get_run(run.id()) else {
+                        return Ok(None);
+                    };
+                    if !matches!(
+                        current.state(),
+                        ProviderRunState::Running | ProviderRunState::Parked
+                    ) || providers
+                        .run_actor_mailbox()
+                        .busy_runs()
+                        .iter()
+                        .any(|id| id == current.id())
+                    {
+                        return Ok(None);
+                    }
+                    if !providers.park_idle_claude_process(&current) {
+                        return Ok(None);
+                    }
+                    let outcome = if current.state() == ProviderRunState::Running {
+                        match providers.park_run_provider_only(current.session_id(), current.id()) {
+                            Ok(outcome) => Some(outcome),
+                            Err(DaemonError::InvalidProviderRunState { .. }) => None,
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        None
+                    };
+                    Ok(Some((current, outcome)))
+                },
+            )?
+            else {
+                continue;
+            };
+            let Some((parked_run, maybe_outcome)) = parked_result else {
+                continue;
+            };
+            if let Some(outcome) = maybe_outcome {
+                clear_active_provider_run_session_pointer(
+                    self.app,
+                    outcome.run().session_id(),
+                    outcome.run().id(),
+                )?;
+                self.app.update_provider_run_projection(outcome.into_run());
+            }
+            parked_count += 1;
+            crate::logging::info_with_fields(
+                "daemon.provider_process_gc",
+                "parked idle provider CLI process after idle TTL",
+                serde_json::json!({
+                    "provider_run_id": parked_run.id(),
+                    "session_id": parked_run.session_id(),
+                    "agent_id": parked_run.agent_instance_id(),
+                    "provider": parked_run.provider(),
+                    "idle_ttl_ms": idle_ttl_ms,
+                }),
+            );
+        }
+        Ok(parked_count)
     }
 
     pub(super) fn reap_tracked_process(

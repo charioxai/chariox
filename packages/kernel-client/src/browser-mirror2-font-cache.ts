@@ -6,11 +6,14 @@ export class Mirror2FontCache {
   private readonly blobs = new Map<string, Blob>()
   private bytes = 0
   remember(resourceId: string, blob: Blob): void {
+    if (typeof resourceId !== 'string' || resourceId.length < 24 || !blob || typeof blob.size !== 'number' || !Number.isFinite(blob.size) || blob.size < 0) return
     const digest = resourceId.slice(0, 24)
     if (this.blobs.has(digest) || this.blobs.size >= MAX_FONTS || blob.size > MAX_BYTES - this.bytes) return
     this.blobs.set(digest, blob); this.bytes += blob.size
   }
-  take(resourceId: string): Blob | undefined { return this.blobs.get(resourceId.slice(0, 24)) }
+  take(resourceId: string): Blob | undefined {
+    return typeof resourceId === 'string' && resourceId.length >= 24 ? this.blobs.get(resourceId.slice(0, 24)) : undefined
+  }
   digests(): string[] { return [...this.blobs.keys()] }
   // Before a new subscription of the same view lists the cache, the oldest fonts make room for the next page's.
   makeRoom(): void {

@@ -1,4 +1,8 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 [package]
+license = "MIT OR Apache-2.0"
 name = "chariox-app-package-fuzz"
 version = "0.0.0"
 publish = false

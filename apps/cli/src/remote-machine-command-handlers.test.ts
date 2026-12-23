@@ -102,7 +102,7 @@ function remoteMachineHarness(kernelOverrides: Record<string, unknown> = {}) {
     flashFooter: (message, tone) => { footers.push({ message, tone }) },
     appendNotice: (message) => { notices.push(message) },
     refreshWaitingRoomData: async () => {
-      throw new Error("should not refresh waiting-room inventory after remote machine mutation")
+      throw new Error("should not refresh room-list inventory after remote machine mutation")
     },
     getRemoteMachines: () => machines,
     setRemoteMachines: (next) => {
@@ -211,4 +211,34 @@ test("a machine whose name has spaces is listed through the command the machine 
   deps.listRemoteMachineKernels = async (machineRef) => { asked.push(machineRef); return listed(machineRef) }
   await handleRemoteMachineSlashCommand(deps, parsed as ReturnType<typeof command>)
   assert.deepEqual(asked, ["machine-3c9f"])
+})
+
+test("approving a newly discovered remote machine preserves existing cached machines and clears pending", async () => {
+  const harness = remoteMachineHarness()
+  await handleRemoteMachineSlashCommand(harness.deps, command("approve", "machine-3"))
+  assert.deepEqual(
+    harness.machines.map((machine) => [machine.machine_id, machine.trust_status, machine.pending]),
+    [
+      ["machine-1", "approved", false],
+      ["machine-2", "pending", true],
+      ["machine-3", "approved", false],
+    ],
+  )
+  await handleRemoteMachineSlashCommand(harness.deps, command("approve", "machine-2"))
+  assert.equal(harness.machines.find((m) => m.machine_id === "machine-2")?.pending, false)
+})
+
+test("machine slash commands reject trailing extra arguments and whitespace-only refs", async () => {
+  const harness = remoteMachineHarness()
+  await handleRemoteMachineSlashCommand(harness.deps, command("list", "extra"))
+  await handleRemoteMachineSlashCommand(harness.deps, command("approve", "   "))
+  await handleRemoteMachineSlashCommand(harness.deps, command("kernels", "machine-1", "extra"))
+  assert.deepEqual(
+    harness.footers.map((entry) => [entry.tone, entry.message]),
+    [
+      ["error", "usage: /machine list"],
+      ["error", "usage: /machine approve <machine-ref>"],
+      ["error", "usage: /machine kernels <machine-ref>"],
+    ],
+  )
 })

@@ -1580,3 +1580,377 @@ async fn cascade_two_sentence_reply_finishes_playback_once_after_both_sentences(
         "finish_turn_playback must fire exactly once after all 10 frames of both sentences, got {finishes:?}"
     );
 }
+
+/// Row 1245: `AlsaCallAudioSink::warm_playback` pre-opens `aplay` before first audio arrives,
+/// `reset_finished_playback` leaves an unused warm child intact while recycling a drained one,
+/// and `stop_playback` reaps the child cleanly with zero leaked processes.
+#[test]
+fn row1245_alsa_sink_warm_playback_reuses_clean_child_and_recycles_finished_child() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("row1245-alsa-warm-sink");
+    let pid_log = dir.path().join("aplay-pids.log");
+    let aplay = dir.path().join("fake-aplay.sh");
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\necho \"$$\" >> \"{}\"\nexec cat >/dev/null\n",
+            pid_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "1245".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams =
+        AlsaCallBridge::with_binaries("/bin/true".to_string(), aplay.to_string_lossy().to_string());
+    let sink = streams.open_sink(&handle).expect("open sink");
+
+    // 1. Pre-warm opens one child; repeated warm or idle reset before first write keeps it alive.
+    sink.warm_playback().expect("warm playback");
+    assert_eq!(sink.spawn_count(), 1);
+    sink.reset_finished_playback()
+        .expect("reset unused warm child");
+    sink.warm_playback().expect("idempotent warm");
+    assert_eq!(
+        sink.spawn_count(),
+        1,
+        "unused warm aplay must not be respawned"
+    );
+
+    // Wait for fake-aplay to record its first PID.
+    let wait_for_pids = |expected: usize| -> Vec<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let lines: Vec<String> = std::fs::read_to_string(&pid_log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            if lines.len() >= expected || std::time::Instant::now() >= deadline {
+                return lines;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let pids1 = wait_for_pids(1);
+    assert_eq!(pids1.len(), 1);
+
+    // 2. First write uses the already-warm child without spawning a new process.
+    sink.write_16khz_pcm(&speech_frame_20ms(4_000))
+        .expect("write to warm child");
+    assert_eq!(
+        sink.spawn_count(),
+        1,
+        "writing to a warm child must not spawn a second aplay"
+    );
+
+    // 3. After a finished reply, reset_finished_playback drops the drained child and warm_playback
+    // prepares a fresh clean child for the next turn.
+    sink.reset_finished_playback()
+        .expect("recycle drained child");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{}", pids1[0])).exists(),
+        "drained aplay pid {} must be reaped",
+        pids1[0]
+    );
+    sink.warm_playback().expect("warm second turn child");
+    assert_eq!(sink.spawn_count(), 2);
+    let pids2 = wait_for_pids(2);
+    assert_eq!(pids2.len(), 2);
+    assert_ne!(pids2[0], pids2[1]);
+
+    // 4. Second turn writes directly to the warmed child and stop_playback reaps it cleanly.
+    sink.write_16khz_pcm(&speech_frame_20ms(4_000))
+        .expect("write to second warm child");
+    assert_eq!(sink.spawn_count(), 2);
+    sink.stop_playback().expect("stop playback");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{}", pids2[1])).exists(),
+        "active aplay pid {} must be reaped on stop_playback",
+        pids2[1]
+    );
+}
+
+#[tokio::test]
+async fn row1335_cascade_tts_wait_between_sentences_is_not_counted_as_late_ticks() {
+    struct SlowAfterFirstTts {
+        inner: RecordingTts,
+        delay: std::time::Duration,
+    }
+
+    impl TtsEngine for SlowAfterFirstTts {
+        fn synthesize(
+            &self,
+            dir: &Path,
+            voice: &VoiceSpec,
+            text: &str,
+        ) -> Result<SynthesizedAudio, DaemonError> {
+            if !self.inner.calls().is_empty() {
+                std::thread::sleep(self.delay);
+            }
+            self.inner.synthesize(dir, voice, text)
+        }
+
+        fn release(&self) {}
+    }
+
+    struct CountingSink {
+        writes: AtomicUsize,
+    }
+
+    impl CallAudioSink for CountingSink {
+        fn write_16khz_pcm(&self, _pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn stop_playback(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    let logs = crate::logging::capture::start();
+    let dir = TestTempDir::new("chariox-r1335-tts-wait");
+    let sink = Arc::new(CountingSink {
+        writes: AtomicUsize::new(0),
+    });
+    // 5 frames (100 ms) per sentence; synthesis of each later sentence takes 250 ms, so the
+    // reply waits about 150 ms for speech between sentences.
+    let tts = Arc::new(SlowAfterFirstTts {
+        inner: RecordingTts::new(16_000, 1_600),
+        delay: std::time::Duration::from_millis(250),
+    });
+    let call_id = "call-row1335-tts-wait";
+    let session = CallAgentSession::new(
+        CallAgentConfig::new(
+            call_id,
+            "0",
+            "+14155550199",
+            ModemCallDirection::Incoming,
+            dir.path().to_path_buf(),
+        ),
+        Arc::new(FixedTranscriber("")),
+        Arc::new(StaticResponder {
+            reply: Ok(String::new()),
+        }),
+        tts,
+        sink.clone(),
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: Arc::new(AtomicUsize::new(0)),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_owned(
+        session,
+        capture,
+        cancel.clone(),
+        ResponderOnly,
+        Some("Sentence one. Sentence two. Sentence three.".to_string()),
+    ));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while sink.writes.load(Ordering::Relaxed) < 15 && std::time::Instant::now() < deadline {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    drop(tx);
+    cancel.store(true, Ordering::Release);
+    let _summary = driver.await.unwrap().expect("driver exits cleanly");
+    assert_eq!(
+        sink.writes.load(Ordering::Relaxed),
+        15,
+        "all 3 sentences must play"
+    );
+
+    let audio_logs: Vec<String> = logs
+        .records()
+        .into_iter()
+        .filter(|record| record.starts_with("calls.audio ") && record.contains(call_id))
+        .collect();
+    assert_eq!(audio_logs.len(), 1, "{audio_logs:?}");
+    let line = &audio_logs[0];
+    let max_lag = line
+        .split("\"max_tick_lag_ms\":")
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .expect("max_tick_lag_ms in calls.audio summary");
+    assert!(
+        max_lag < 100,
+        "waiting ~150 ms for the next sentence's speech must not be reported as tick lag: {line}"
+    );
+}
+
+#[test]
+fn row1335_alsa_sink_does_not_count_the_underrun_left_by_an_idle_pause() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestTempDir::new("chariox-r1335-alsa-pause");
+    let arecord = dir.path().join("fake-arecord");
+    let aplay = dir.path().join("fake-aplay");
+    let frame = speech_frame_20ms(4_000);
+    std::fs::write(&arecord, "#!/bin/sh\nexit 0\n").unwrap();
+    // Like ALSA, report the xrun when the writes after a gap arrive: once after the second
+    // frame (which follows an idle pause) and once after the third (a short stall).
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\n\
+             head -c {two} >/dev/null\n\
+             echo \"underrun!!! (at least 1180.000 ms long)\" >&2\n\
+             head -c {one} >/dev/null\n\
+             echo \"underrun!!! (at least 60.000 ms long)\" >&2\n\
+             cat >/dev/null\n",
+            two = frame.len() * 2,
+            one = frame.len(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "r1335-pause".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
+    let sink = streams.open_sink(&handle).expect("open sink");
+    sink.write_16khz_pcm(&frame).unwrap();
+    // An idle caller turn between two replies.
+    std::thread::sleep(std::time::Duration::from_millis(1_200));
+    sink.write_16khz_pcm(&frame).unwrap();
+    // A short stall inside the reply: aplay reports a second xrun, which is a real dropout.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    sink.write_16khz_pcm(&frame).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sink.underrun_count() < 1 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    sink.stop_playback().unwrap();
+    assert_eq!(
+        sink.underrun_count(),
+        1,
+        "the xrun after an idle pause between replies is not a dropout; the later one is"
+    );
+}
+
+#[test]
+fn row1335_alsa_sink_stop_does_not_wait_for_a_stderr_pipe_held_by_a_descendant() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestTempDir::new("chariox-r1335-alsa-held-stderr");
+    let arecord = dir.path().join("fake-arecord");
+    let aplay = dir.path().join("fake-aplay");
+    std::fs::write(&arecord, "#!/bin/sh\nexit 0\n").unwrap();
+    // A background descendant keeps aplay's stderr open after aplay itself is killed.
+    std::fs::write(
+        &aplay,
+        "#!/bin/sh\nsleep 4 </dev/null >/dev/null &\ncat >/dev/null\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "r1335-held-stderr".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
+    let sink = streams.open_sink(&handle).expect("open sink");
+    sink.write_16khz_pcm(&speech_frame_20ms(4_000)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    let started = std::time::Instant::now();
+    sink.stop_playback().unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "stop_playback must not wait for the stderr reader of a reaped aplay: {elapsed:?}"
+    );
+}
+
+#[test]
+fn row1335_alsa_sink_counts_underruns_of_an_aplay_restarted_after_barge_in() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestTempDir::new("chariox-r1335-alsa-restart");
+    let arecord = dir.path().join("fake-arecord");
+    let aplay = dir.path().join("fake-aplay");
+    let frame = speech_frame_20ms(4_000);
+    std::fs::write(&arecord, "#!/bin/sh\nexit 0\n").unwrap();
+    // Every aplay reports one xrun after its first frame: a real dropout at the start of playback.
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\n\
+             head -c {one} >/dev/null\n\
+             echo \"underrun!!! (at least 30.000 ms long)\" >&2\n\
+             cat >/dev/null\n",
+            one = frame.len(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "r1335-restart".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
+    let sink = streams.open_sink(&handle).expect("open sink");
+    sink.write_16khz_pcm(&frame).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1_200));
+    // Barge-in stops playback; the next reply starts a new aplay after more than the idle pause.
+    sink.stop_playback().unwrap();
+    sink.write_16khz_pcm(&frame).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sink.underrun_count() < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    sink.stop_playback().unwrap();
+    assert_eq!(
+        sink.underrun_count(),
+        2,
+        "a restarted aplay has no pause behind it: its xrun is a dropout"
+    );
+}

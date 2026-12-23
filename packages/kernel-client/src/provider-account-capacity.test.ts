@@ -196,3 +196,43 @@ test("inline status names only what stops an account, and healthy accounts have 
     assert.equal(providerAccountStatusLabel({ ...profile("codex", []), auth_state: authState }, nowMs), label, authState)
   }
 })
+
+test("first-party credit fallback and recovery reset apply to any fifth provider", () => {
+  const healthyCredits = { ...credits, state: "healthy" as const, resets_at_ms: null }
+  const fifthWarning = profile("fifth", [usage, healthyCredits])
+  assert.deepEqual(providerAccountCapacity(fifthWarning, nowMs), {
+    state: "warning",
+    detail: "usage allowance exhausted · credits available",
+  })
+  assert.equal(providerAccountAdmissionBlocked(fifthWarning, nowMs), false)
+
+  const exhaustedCredits = { ...credits, state: "exhausted" as const, resets_at_ms: nowMs + 600_000 }
+  const fifthExhausted = profile("fifth", [{ ...usage, resets_at_ms: nowMs + 3_600_000 }, exhaustedCredits])
+  assert.deepEqual(providerAccountCapacity(fifthExhausted, nowMs), {
+    state: "exhausted",
+    detail: "usage allowance and credits exhausted",
+  })
+  assert.equal(providerAccountAdmissionBlocked(fifthExhausted, nowMs), true)
+  assert.equal(
+    providerAccountCapacityResetLabel(fifthExhausted, nowMs),
+    `resets ${new Date(nowMs + 600_000).toISOString().slice(0, 16).replace("T", " ")} UTC`,
+  )
+})
+
+test("ignores non-finite or out-of-range reset and observation timestamps safely", () => {
+  const day = Date.UTC(2026, 9, 22, 6, 13)
+  for (const badReset of [Number.NaN, Number.POSITIVE_INFINITY, 9e15]) {
+    const account = profile("codex", [
+      { ...usage, resets_at_ms: badReset, observed_at_ms: day - 1_000 },
+      { ...credits, observed_at_ms: day - 1_000 },
+    ])
+    assert.equal(providerAccountCapacity(account, day - 1_000).state, "exhausted")
+    assert.equal(providerAccountStatusLabel(account, day - 1_000), "usage limit reached")
+    assert.equal(providerAccountCapacityResetLabel(account, day - 1_000), null)
+  }
+  const infiniteObserved = profile("codex", [
+    { ...usage, observed_at_ms: Number.POSITIVE_INFINITY },
+    { ...credits, observed_at_ms: Number.POSITIVE_INFINITY },
+  ])
+  assert.equal(providerAccountCapacity(infiniteObserved, day).state, "unknown")
+})

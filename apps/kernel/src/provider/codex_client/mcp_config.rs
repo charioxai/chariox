@@ -11,10 +11,7 @@ pub(super) fn append_runtime_mcp_overrides(
     server_url: &str,
     auth_token: &str,
 ) {
-    overrides.insert(
-        "mcp_servers.chariox.transport".to_string(),
-        json!("streamable_http"),
-    );
+    // Codex infers Streamable HTTP transport from `url` and rejects `mcp_servers.*.transport`.
     overrides.insert(
         "mcp_servers.chariox.url".to_string(),
         json!(server_url.to_string()),
@@ -99,7 +96,7 @@ pub(super) fn append_codex_mcp_overrides(
                 credential_http_headers: _,
                 env_http_headers,
             } => {
-                overrides.insert(format!("{prefix}.transport"), json!("streamable_http"));
+                // Codex infers Streamable HTTP transport from `url` and rejects `mcp_servers.*.transport`.
                 overrides.insert(format!("{prefix}.url"), json!(url));
                 if let Some(env_var) = bearer_token_env_var {
                     overrides.insert(format!("{prefix}.bearer_token_env_var"), json!(env_var));
@@ -133,6 +130,8 @@ pub(super) fn append_codex_mcp_overrides(
 
 #[cfg(test)]
 mod tests {
+    use crate::mcp::CharioxMcpServerConfig;
+
     // The reach passthrough is retired (docs/design/sub-agents.md 7.2).
     #[test]
     fn a_room_agent_gets_only_the_chariox_mcp_server() {
@@ -147,6 +146,39 @@ mod tests {
                 .keys()
                 .all(|key| key.starts_with("mcp_servers.chariox.")),
             "{:?}",
+            overrides.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn streamable_http_overrides_omit_unsupported_transport_field() {
+        let mut overrides = std::collections::BTreeMap::new();
+        super::append_runtime_mcp_overrides(
+            &mut overrides,
+            "http://127.0.0.1:43120/mcp",
+            "private-token",
+        );
+        let proxied = super::codex_provider_facing_mcp_proxy_configs(
+            &[CharioxMcpServerConfig::streamable_http(
+                "docs",
+                "https://mcp.example.invalid/mcp",
+            )],
+            Some("http://127.0.0.1:43120/mcp"),
+            Some("private-token"),
+        )
+        .expect("proxy configs");
+        super::append_codex_mcp_overrides(&mut overrides, &proxied);
+        assert_eq!(
+            overrides.get("mcp_servers.chariox.url"),
+            Some(&serde_json::json!("http://127.0.0.1:43120/mcp"))
+        );
+        assert_eq!(
+            overrides.get("mcp_servers.chariox_mcp_docs.url"),
+            Some(&serde_json::json!("http://127.0.0.1:43120/mcp/proxy/docs"))
+        );
+        assert!(
+            overrides.keys().all(|key| !key.ends_with(".transport")),
+            "Codex rejects mcp_servers.*.transport: {:?}",
             overrides.keys().collect::<Vec<_>>()
         );
     }

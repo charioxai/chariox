@@ -163,8 +163,10 @@ export function formatRemoteExtensionSyncStatus(agent: AgentInstance): string {
     `active worker run: ${agent.remote_execution.active_worker_provider_run_id ?? "none"}`,
   ]
   if (status?.manifest_hash) rows.push(`manifest hash: ${status.manifest_hash}`)
-  if (status?.last_synced_at_ms) rows.push(`last synced: ${new Date(status.last_synced_at_ms).toISOString()}`)
-  if (status?.last_attempted_at_ms) rows.push(`last attempted: ${new Date(status.last_attempted_at_ms).toISOString()}`)
+  const lastSynced = status?.last_synced_at_ms ? formatIsoTimestamp(status.last_synced_at_ms) : null
+  if (lastSynced) rows.push(`last synced: ${lastSynced}`)
+  const lastAttempted = status?.last_attempted_at_ms ? formatIsoTimestamp(status.last_attempted_at_ms) : null
+  if (lastAttempted) rows.push(`last attempted: ${lastAttempted}`)
   if (status?.last_error) rows.push(`last error: ${status.last_error}`)
   if (status?.pending_revoke) rows.push("revoke state: pending worker acknowledgement")
   const nextAction = remoteExtensionSyncNextAction(
@@ -207,7 +209,7 @@ export function formatHomeExtensionAuditEvents(events: readonly Record<string, u
     const name = typeof tool.tool_name === "string"
       ? ` ${tool.tool_name}`
       : typeof grant.name === "string" ? ` ${grant.name}` : ""
-    const at = typeof event.timestamp_ms === "number" ? new Date(event.timestamp_ms).toISOString() : "unknown-time"
+    const at = formatIsoTimestamp(event.timestamp_ms) ?? "unknown-time"
     const rows = [`${at} ${String(event.kind ?? "event")}${name}${status}`]
     const actor = [
       fieldPart("home", payload.home_user_id),
@@ -356,6 +358,13 @@ function remoteExtensionSyncStatusNext(
   }
   return remoteExtensionSyncNextAction(status, options.agentRef, options.workerMachineId)
     ?? `run /extension sync-status ${options.agentRef}`
+}
+
+function formatIsoTimestamp(ms: unknown): string | null {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || Math.abs(ms) > 8_640_000_000_000_000) {
+    return null
+  }
+  return new Date(ms).toISOString()
 }
 
 function fieldPart(label: string, value: unknown): string | null {

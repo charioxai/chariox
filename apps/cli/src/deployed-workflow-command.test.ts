@@ -201,6 +201,9 @@ test("deployed workflow TUI command drives destination credentials without expos
       "credentials", "setup", "provider", "codex", "Production Codex",
     ])).notice)
     notices.push((await executeDeployedWorkflowCommand(profile, [
+      "credentials", "setup", "provider", "fifth", "Production Fifth",
+    ])).notice)
+    notices.push((await executeDeployedWorkflowCommand(profile, [
       "credentials", "connect", "integration", "slack", "Customer Slack",
     ])).notice)
     notices.push((await executeDeployedWorkflowCommand(profile, [
@@ -229,7 +232,7 @@ test("deployed workflow TUI command drives destination credentials without expos
     ])
 
     const setupCalls = calls.filter((call) => call.pathname === "/deployment-credentials" && call.body)
-    assert.equal(setupCalls.length, 2)
+    assert.equal(setupCalls.length, 3)
     assert.deepEqual(setupCalls[0]?.body, {
       accountId: "account-1",
       kind: "provider",
@@ -237,6 +240,12 @@ test("deployed workflow TUI command drives destination credentials without expos
       label: "Production Codex",
     })
     assert.deepEqual(setupCalls[1]?.body, {
+      accountId: "account-1",
+      kind: "provider",
+      provider: "fifth",
+      label: "Production Fifth",
+    })
+    assert.deepEqual(setupCalls[2]?.body, {
       accountId: "account-1",
       kind: "integration",
       integration: "slack",
@@ -267,8 +276,8 @@ test("deployed workflow TUI command drives destination credentials without expos
       false,
     )
     await assert.rejects(
-      executeDeployedWorkflowCommand(profile, ["credentials", "setup", "provider", "unknown", "Invalid"]),
-      /must be codex, claude, opencode, or dev-stub/,
+      executeDeployedWorkflowCommand(profile, ["credentials", "setup", "provider", "bad provider!", "Invalid"]),
+      /lowercase provider identifier/,
     )
   } finally {
     globalThis.fetch = originalFetch

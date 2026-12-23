@@ -12,7 +12,7 @@ import {
   themeOptions,
 } from "./theme-registry.js"
 
-test("theme registry normalizes and labels waiting room options", () => {
+test("theme registry normalizes and labels Room list options", () => {
   assert.equal(normalizeThemeName("sober"), "sober")
   assert.equal(normalizeThemeName("missing"), "opencode")
   assert.equal(themeLabel("tokyonight"), "Tokyonight")

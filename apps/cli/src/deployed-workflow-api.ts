@@ -59,7 +59,8 @@ export async function getDeploymentProject(
   profile: RelayCloudProfile,
   projectId: string,
 ): Promise<DeploymentProjectResult> {
-  return getJson(profile, `/deployment-projects/${encodeURIComponent(projectId)}`, {
+  const safeProjectId = requireNonBlank(projectId, "deployment project id")
+  return getJson(profile, `/deployment-projects/${encodeURIComponent(safeProjectId)}`, {
     accountId: profile.accountId,
   })
 }
@@ -89,10 +90,11 @@ export async function createDeploymentRelease(
   projectId: string,
   packagePath: string,
 ): Promise<PublicationReleaseResult & DeploymentCloudRequestIdentity> {
+  const safeProjectId = requireNonBlank(projectId, "deployment project id")
   const prepared = await preparePublicationReleasePackage(packagePath)
   return postJsonWithRequestIdentity(
     profile,
-    `/deployment-projects/${encodeURIComponent(projectId)}/releases`,
+    `/deployment-projects/${encodeURIComponent(safeProjectId)}/releases`,
     {
       accountId: profile.accountId,
       ...prepared,
@@ -113,8 +115,7 @@ export async function promoteDeploymentRelease(
 ): Promise<ReleasePromotionResult & DeploymentCloudRequestIdentity> {
   return postJsonWithRequestIdentity(
     profile,
-    `/deployment-projects/${encodeURIComponent(input.projectId)}`
-      + `/environments/${encodeURIComponent(input.environmentId)}/promotions`,
+    `${deploymentEnvironmentPath(input.projectId, input.environmentId)}/promotions`,
     {
       accountId: profile.accountId,
       releaseId: input.releaseId,
@@ -136,8 +137,7 @@ export async function rollbackDeploymentEnvironment(
 ): Promise<ReleasePromotionResult & DeploymentCloudRequestIdentity> {
   return postJsonWithRequestIdentity(
     profile,
-    `/deployment-projects/${encodeURIComponent(input.projectId)}`
-      + `/environments/${encodeURIComponent(input.environmentId)}/rollbacks`,
+    `${deploymentEnvironmentPath(input.projectId, input.environmentId)}/rollbacks`,
     {
       accountId: profile.accountId,
       promotionId: input.promotionId,
@@ -157,8 +157,7 @@ export async function changeDeploymentEnvironmentLifecycle(
 ): Promise<DeploymentEnvironmentResult> {
   return postJson(
     profile,
-    `/deployment-projects/${encodeURIComponent(input.projectId)}`
-      + `/environments/${encodeURIComponent(input.environmentId)}/${input.action}`,
+    `${deploymentEnvironmentPath(input.projectId, input.environmentId)}/${input.action}`,
     {
       accountId: profile.accountId,
       idempotencyKey: input.idempotencyKey,
@@ -244,7 +243,7 @@ export async function createDeploymentClaim(
     readonly expiresInSeconds?: number
   },
 ): Promise<CreateDeploymentClaimResult> {
-  return postJson(profile, `/deployment-projects/${encodeURIComponent(input.projectId)}/claims`, {
+  return postJson(profile, `/deployment-projects/${encodeURIComponent(requireNonBlank(input.projectId, "deployment project id"))}/claims`, {
     accountId: profile.accountId,
     releaseId: input.releaseId,
     ownershipMode: input.ownershipMode,
@@ -288,9 +287,11 @@ export async function revokeDeploymentClaim(
   projectId: string,
   claimId: string,
 ): Promise<DeploymentClaimResult> {
+  const safeProjectId = requireNonBlank(projectId, "deployment project id")
+  const safeClaimId = requireNonBlank(claimId, "deployment claim id")
   return postJson(
     profile,
-    `/deployment-projects/${encodeURIComponent(projectId)}/claims/${encodeURIComponent(claimId)}/revoke`,
+    `/deployment-projects/${encodeURIComponent(safeProjectId)}/claims/${encodeURIComponent(safeClaimId)}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -299,7 +300,8 @@ export async function getDeploymentAccess(
   profile: RelayCloudProfile,
   projectId: string,
 ): Promise<DeploymentAccessResult> {
-  return getJson(profile, `/deployment-projects/${encodeURIComponent(projectId)}/access`, {
+  const safeProjectId = requireNonBlank(projectId, "deployment project id")
+  return getJson(profile, `/deployment-projects/${encodeURIComponent(safeProjectId)}/access`, {
     accountId: profile.accountId,
   })
 }
@@ -313,7 +315,7 @@ export async function upsertDeploymentProjectMember(
     readonly role: DeploymentControlRole
   },
 ): Promise<DeploymentAccessResult> {
-  return postJson(profile, `/deployment-projects/${encodeURIComponent(input.projectId)}/members`, {
+  return postJson(profile, `/deployment-projects/${encodeURIComponent(requireNonBlank(input.projectId, "deployment project id"))}/members`, {
     accountId: profile.accountId,
     granteeAccountId: input.granteeAccountId,
     userEmail: input.userEmail,
@@ -326,9 +328,11 @@ export async function revokeDeploymentProjectMember(
   projectId: string,
   memberId: string,
 ): Promise<DeploymentAccessResult> {
+  const safeProjectId = requireNonBlank(projectId, "deployment project id")
+  const safeMemberId = requireNonBlank(memberId, "deployment member id")
   return postJson(
     profile,
-    `/deployment-projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}/revoke`,
+    `/deployment-projects/${encodeURIComponent(safeProjectId)}/members/${encodeURIComponent(safeMemberId)}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -387,9 +391,10 @@ export async function revokeDeploymentAudienceGrant(
   environmentId: string,
   grantId: string,
 ): Promise<DeploymentAudienceResult> {
+  const safeGrantId = requireNonBlank(grantId, "deployment audience grant id")
   return postJson(
     profile,
-    `${deploymentAudiencePath(projectId, environmentId)}/grants/${encodeURIComponent(grantId)}/revoke`,
+    `${deploymentAudiencePath(projectId, environmentId)}/grants/${encodeURIComponent(safeGrantId)}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -418,9 +423,10 @@ export async function revokeDeploymentAudienceApiKey(
   environmentId: string,
   apiKeyId: string,
 ): Promise<DeploymentAudienceResult> {
+  const safeApiKeyId = requireNonBlank(apiKeyId, "deployment audience API key id")
   return postJson(
     profile,
-    `${deploymentAudiencePath(projectId, environmentId)}/api-keys/${encodeURIComponent(apiKeyId)}/revoke`,
+    `${deploymentAudiencePath(projectId, environmentId)}/api-keys/${encodeURIComponent(safeApiKeyId)}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -477,9 +483,10 @@ export async function revokeDeploymentAudienceMachineCredential(
   environmentId: string,
   credentialId: string,
 ): Promise<DeploymentAudienceResult> {
+  const safeCredentialId = requireNonBlank(credentialId, "deployment audience credential id")
   return postJson(
     profile,
-    `${deploymentAudiencePath(projectId, environmentId)}/machine-credentials/${encodeURIComponent(credentialId)}/revoke`,
+    `${deploymentAudiencePath(projectId, environmentId)}/machine-credentials/${encodeURIComponent(safeCredentialId)}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -499,6 +506,9 @@ export async function listDeploymentCredentialProfiles(
     "/deployment-credentials",
     { accountId: profile.accountId },
   )
+  if (!Array.isArray(result.profiles)) {
+    throw new Error("deployed workflow request returned malformed credential profiles")
+  }
   return {
     profiles: result.profiles.map(withoutCredentialEnrollmentSetupDetails),
     setupAccess: result.setupAccess === "available" ? "available" : "restricted",
@@ -509,9 +519,10 @@ export async function getDeploymentCredentialEnrollment(
   profile: RelayCloudProfile,
   profileId: string,
 ): Promise<DeploymentCredentialEnrollmentResult> {
+  const safeProfileId = requireNonBlank(profileId, "deployment credential profile id")
   return getJson(
     profile,
-    `/deployment-credentials/${encodeURIComponent(profileId)}/enrollment`,
+    `/deployment-credentials/${encodeURIComponent(safeProfileId)}/enrollment`,
     { accountId: profile.accountId },
   )
 }
@@ -535,7 +546,7 @@ export async function armDeploymentCredentialCallbackChannel(
   const { profileId, ...body } = input
   return postJson(
     profile,
-    `/deployment-credentials/${encodeURIComponent(profileId)}/enrollment/callback-channel/arm`,
+    `/deployment-credentials/${encodeURIComponent(requireNonBlank(profileId, "deployment credential profile id"))}/enrollment/callback-channel/arm`,
     body,
   )
 }
@@ -548,8 +559,14 @@ export async function waitForDeploymentCredentialEnrollment(
     readonly maxAttempts?: number
   } = {},
 ): Promise<DeploymentCredentialEnrollmentResult> {
-  const intervalMs = Math.max(0, options.intervalMs ?? 1_000)
-  const maxAttempts = Math.max(1, options.maxAttempts ?? 6)
+  const rawInterval = options.intervalMs
+  const intervalMs = typeof rawInterval === "number" && Number.isFinite(rawInterval)
+    ? Math.max(0, Math.trunc(rawInterval))
+    : 1_000
+  const rawAttempts = options.maxAttempts
+  const maxAttempts = typeof rawAttempts === "number" && Number.isFinite(rawAttempts)
+    ? Math.max(1, Math.trunc(rawAttempts))
+    : 6
   let latest: DeploymentCredentialEnrollmentResult = { enrollment: null }
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     latest = await getDeploymentCredentialEnrollment(profile, profileId)
@@ -591,10 +608,11 @@ export async function requestDeploymentCredentialOperation(
     readonly waitForEnrollmentDetails?: boolean
   } = {},
 ): Promise<DeploymentCredentialProfileResult> {
+  const safeProfileId = requireNonBlank(profileId, "deployment credential profile id")
   const routeOperation = operation === "retry" ? "setup" : operation
   const result = await postJson<DeploymentCredentialProfileResult>(
     profile,
-    `/deployment-credentials/${encodeURIComponent(profileId)}/${routeOperation}`,
+    `/deployment-credentials/${encodeURIComponent(safeProfileId)}/${routeOperation}`,
     { accountId: profile.accountId },
   )
   if (operation !== "rotate" && operation !== "retry") return result
@@ -613,8 +631,7 @@ export async function getDeploymentEnvironmentCredentials(
 ): Promise<DeploymentEnvironmentCredentialsResult> {
   return getJson(
     profile,
-    `/deployment-projects/${encodeURIComponent(input.projectId)}`
-      + `/environments/${encodeURIComponent(input.environmentId)}/credentials`,
+    `${deploymentEnvironmentPath(input.projectId, input.environmentId)}/credentials`,
     {
       accountId: profile.accountId,
       ...(input.releaseId ? { releaseId: input.releaseId } : {}),
@@ -634,8 +651,7 @@ export async function bindDeploymentEnvironmentCredential(
 ): Promise<DeploymentEnvironmentCredentialsResult & DeploymentCloudRequestIdentity> {
   return postJsonWithRequestIdentity(
     profile,
-    `/deployment-projects/${encodeURIComponent(input.projectId)}`
-      + `/environments/${encodeURIComponent(input.environmentId)}/credential-bindings`,
+    `${deploymentEnvironmentPath(input.projectId, input.environmentId)}/credential-bindings`,
     {
       accountId: profile.accountId,
       releaseId: input.releaseId,
@@ -655,8 +671,7 @@ export async function revokeDeploymentEnvironmentCredentialBinding(
 ): Promise<DeploymentEnvironmentCredentialsResult> {
   return postJson(
     profile,
-    `/deployment-projects/${encodeURIComponent(input.projectId)}`
-      + `/environments/${encodeURIComponent(input.environmentId)}/credential-bindings/revoke`,
+    `${deploymentEnvironmentPath(input.projectId, input.environmentId)}/credential-bindings/revoke`,
     { accountId: profile.accountId, slotId: input.slotId },
   )
 }
@@ -753,10 +768,11 @@ export async function operateDeploymentEnvironmentDomain(
     readonly operation: "verify" | "canonical" | "remove"
   },
 ): Promise<DeploymentEnvironmentDomainsResult> {
+  const safeDomainId = requireNonBlank(input.domainId, "deployment domain id")
   return postJson(
     profile,
     `${deploymentDomainsPath(input.projectId, input.environmentId)}`
-      + `/${encodeURIComponent(input.domainId)}/${input.operation}`,
+      + `/${encodeURIComponent(safeDomainId)}/${input.operation}`,
     { accountId: profile.accountId },
   )
 }
@@ -770,8 +786,16 @@ function deploymentAudiencePath(projectId: string, environmentId: string): strin
 }
 
 function deploymentEnvironmentPath(projectId: string, environmentId: string): string {
-  return `/deployment-projects/${encodeURIComponent(projectId)}`
-    + `/environments/${encodeURIComponent(environmentId)}`
+  const safeProjectId = requireNonBlank(projectId, "deployment project id")
+  const safeEnvironmentId = requireNonBlank(environmentId, "deployment environment id")
+  return `/deployment-projects/${encodeURIComponent(safeProjectId)}`
+    + `/environments/${encodeURIComponent(safeEnvironmentId)}`
+}
+
+function requireNonBlank(value: string, label: string): string {
+  const trimmed = typeof value === "string" ? value.trim() : ""
+  if (!trimmed) throw new Error(`${label} is required`)
+  return trimmed
 }
 
 async function getJson<TResponse>(
@@ -816,15 +840,21 @@ async function postJsonResponse<TResponse>(
 }
 
 async function readJson<TResponse>(response: Response): Promise<TResponse> {
-  const body = await response.json().catch(() => null)
+  const body: unknown = await response.json().catch(() => null)
   if (!response.ok) {
-    const message = typeof body?.error?.message === "string"
-      ? body.error.message
+    const errorRecord = body && typeof body === "object" && !Array.isArray(body)
+      ? (body as { error?: { message?: unknown } }).error
+      : undefined
+    const message = typeof errorRecord?.message === "string"
+      ? errorRecord.message
       : `deployed workflow request failed with ${response.status}`
     throw new Error(message)
   }
   if (body === null) {
     throw new Error(`deployed workflow request returned non-JSON HTTP ${response.status}`)
+  }
+  if (typeof body !== "object" || Array.isArray(body)) {
+    throw new Error(`deployed workflow request returned invalid JSON object HTTP ${response.status}`)
   }
   return body as TResponse
 }

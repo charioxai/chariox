@@ -522,6 +522,18 @@
   }
 }
 
+@media (max-width: 420px) {
+  .list-controls-row {
+    gap: 4px;
+  }
+  .filter-pills {
+    gap: 4px;
+  }
+  .pill-btn {
+    padding: 0 7px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .msg-row,
   .ptr-indicator {

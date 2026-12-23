@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-10 / MP-11: regenerate landing pins from the two Rust constants.
 import { readFileSync, writeFileSync } from "node:fs"
 import { repositoryRoot, localProtocolVersion, relayPeerProtocolVersion } from "./lib/protocol-versions.mjs"
@@ -17,12 +19,15 @@ const currentSnapshots = [
   "apps/kernel/src/local/api/tests/protocol_shapes/account-kernels-1015.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/account-limits-1023.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/assistants-1041.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/inbox-cards-1049.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/pane-feed-1015.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/voice-conversation-1041.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/agent-profile-turn-end.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/local-browser-expires-in-1014.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/folded-answer-1013.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/browser-mirror2-page-wheel-1014.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/browser-mirror2-media-playing-1015.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/browser-mirror2-continued-build-1051.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/browser-mirror2-layout-delta-1015.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/browser-display-resize-rebind-1015.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/agent-finished-cleanup-1040.json",
@@ -53,6 +58,8 @@ const currentSnapshots = [
   "apps/kernel/src/local/api/tests/protocol_shapes/peer-workflow-start-1040.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/workflow-node-ran-on-1028.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/workflow-registry-source-1041.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/daemon-health-cpu-1048.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/machine-option-architecture-1049.json",
   "apps/kernel/src/agent_move/protocol-639-241.json",
   "fixtures/cross-room-cards-protocol.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/room-list-1011.json",
@@ -90,6 +97,7 @@ const currentSnapshots = [
   "apps/kernel/src/local/api/tests/protocol_shapes/remote-agent-binding-worktree-1000.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/room-pin-588.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/archived-rooms-1041.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/voice-conversation-1041.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/session-feed-596.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/session-outline-delta-1014.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/session-outline-tool-image-count-1000.json",

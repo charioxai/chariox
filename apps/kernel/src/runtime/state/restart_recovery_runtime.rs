@@ -1153,6 +1153,10 @@ impl KernelRuntimeState {
             return summary;
         }
         if prompt.status() == crate::session::PromptStatus::Cancelling {
+            // Row 637: retire and end any handed-over provider for this cancelling turn before
+            // releasing the prompt and promoting any queued follow-up turn.
+            #[cfg(unix)]
+            crate::hot_reload::end_cancelled_provider_run(session.id(), agent_id);
             if let Err(error) = self.withdraw_catalog_continuation_of_cancelled_loader(
                 session.id(),
                 agent_id,
@@ -1496,6 +1500,14 @@ impl KernelRuntimeState {
         }
         let agent = self.owned.agent_store.get_agent(agent_id)?;
         if agent.remote_execution().is_some() {
+            return Ok(None);
+        }
+        // The held turn's settlement starts the queue; this path starts a provider before it
+        // claims the promotion.
+        if self
+            .owned
+            .local_queue_waits_for_ended_turn(session_id, agent_id)
+        {
             return Ok(None);
         }
         if self

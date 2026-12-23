@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
 # Chariox
 
 Chariox is a daemon-centered framework for running and orchestrating native AI coding CLIs and compatible agent runtimes through a shared terminal interface.
@@ -275,3 +278,11 @@ The code in this repository is guided by a few non-negotiable rules:
 - implement reusable behavior below any one client surface
 
 These constraints are described in more detail in `agents/AGENTS.md`, `docs/spec-v1.md`, and `docs/ARCHITECTURE.md`.
+
+## Licensing
+
+The [GNU Affero General Public License, version 3 only](LICENSE) covers
+the platform and first-party Apps, including Store. The SDKs, protocols,
+connection libraries, adapters and examples offer a choice of the
+[MIT License](LICENSE-MIT) or [Apache License 2.0](LICENSE-APACHE).
+Check the package's licence and any third-party notices when redistributing it.

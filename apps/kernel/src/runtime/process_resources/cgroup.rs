@@ -175,9 +175,10 @@ pub(super) static UNFREEZABLE: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTre
 pub(super) static UNREADABLE: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 
 /// Members whose kill a test withholds, as one asleep where no signal is
-/// taken (uninterruptible I/O) stays after its kill.
+/// taken (uninterruptible I/O) stays after its kill, each with how many kills
+/// of its run it outlived.
 #[cfg(test)]
-pub(super) static WITHHELD: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+pub(super) static WITHHELD: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
 
 /// Members whose pin a test fails, as a descriptor shortage would, each with
 /// how many more pins fail.
@@ -446,12 +447,12 @@ impl Domain {
         // test lets the run's members be read.
         #[cfg(test)]
         if std::fs::read_to_string(self.path.join("cgroup.procs")).is_ok_and(|procs| {
-            parse_members(&procs).iter().any(|pid| {
-                WITHHELD
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains(pid)
-            })
+            let mut withheld = WITHHELD.lock().unwrap_or_else(|e| e.into_inner());
+            parse_members(&procs)
+                .iter()
+                .filter_map(|pid| withheld.get_mut(pid).map(|kills| *kills += 1))
+                .count()
+                > 0
         }) {
             return;
         }
@@ -669,7 +670,7 @@ pub(super) fn signal_member(pid: u32, start: u64, signal: libc::c_int) -> Signal
         if WITHHELD
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&pid)
+            .contains_key(&pid)
         {
             return Signal::Signalled;
         }

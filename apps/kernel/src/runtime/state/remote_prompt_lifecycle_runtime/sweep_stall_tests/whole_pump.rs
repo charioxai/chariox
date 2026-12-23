@@ -11,6 +11,19 @@ use crate::session::AgentTriggerBusyPolicy;
 /// With nothing to wait for the pump takes well under a second.
 const WHOLE_PUMP_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The kernel records the steer as unanswered right before it sends it to the worker.
+fn steer_waits_for_the_worker(f: &Stalled, agent_id: &str) -> bool {
+    let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+    let (_, queued) = f
+        .runtime
+        .owned
+        .prompt_state_owner
+        .state_parts(&session, agent_id);
+    queued
+        .iter()
+        .any(|prompt| prompt.remote_steer_outcome_uncertainty().is_some())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_pump_returns_while_the_sweep_a_launch_retry_and_a_trigger_are_all_stuck() {
     let f = Stalled::new(true).await;
@@ -26,10 +39,13 @@ async fn the_pump_returns_while_the_sweep_a_launch_retry_and_a_trigger_are_all_s
         schedule_launch_failure_retry(&f.runtime, run_id);
     }
     let held = f.runtime.provider_runtime_lanes.acquire(held_run_id).await;
+    // Not the child: the sweep cancels the child's turn, and a turn that is being cancelled
+    // refuses the steer, so the trigger would be done instead of stuck.
+    let steered = f.another_leased_agent().await;
     add_due_trigger(
         &f.runtime,
         &f.room,
-        &f.child,
+        &steered,
         "stuck",
         AgentTriggerBusyPolicy::Steer,
     );
@@ -60,6 +76,9 @@ async fn the_pump_returns_while_the_sweep_a_launch_retry_and_a_trigger_are_all_s
     })
     .await
     .expect("the other trigger did not fire");
+    until(|| steer_waits_for_the_worker(&f, &steered))
+        .await
+        .expect("the stuck trigger did not steer the turn on the worker");
     // The stuck parts are still stuck, and kept.
     assert!(retry_pending(&f.runtime, held_run_id));
     assert!(trigger(&f.runtime, &f.room, "stuck").dispatch_in_flight());

@@ -292,6 +292,7 @@ mod tests {
                 guidance: Vec::new(),
                 voice_fallback: None,
                 voice_timing: None,
+                system_prompt_version: None,
             },
             agent_unavailable: None,
         }

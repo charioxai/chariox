@@ -17,20 +17,24 @@ export class DisplaySessions {
   }
   async retire(stream) {
     if(this.host.removeDisplay)return this.host.removeDisplay(stream);
-    this.host.displays.delete(stream.subscription_id);await stream.close();
+    this.host.displays.delete(stream.subscription_id);this.host.cpuGovernor?.unregister?.(stream.subscription_id);await stream.close();
   }
   async suspend(id,owner,generation,binding) {
     const stream=this.require(id,owner,generation),now=this.now();
     if(stream.expires<=now){await this.retire(stream);throw new UserDomainRefusal('stale_reference');}
     if(stream.resumeBinding)return {generation,suspended:true}; // never extend grace
     let source;
-    try{source=await binding(stream);}catch(error){await this.retire(stream);throw error;}
-    if(this.host.displays.get(id)!==stream)throw new UserDomainRefusal('stale_reference');
+    try{source=await binding(stream);}catch(error){if(this.host.displays.get(id)===stream)await this.retire(stream);throw error;}
+    if(this.host.displays.get(id)!==stream||generation!==this.host.generation)throw new UserDomainRefusal('stale_reference');
+    if(stream.resumeBinding)return {generation,suspended:true};
+    const at=this.now();
+    if(stream.expires<=at){await this.retire(stream);throw new UserDomainRefusal('stale_reference');}
     stream.resumeBinding={source,policy:this.host.protection};
     stream.resumeUntil=this.clock()+displayResumeGraceMs;
     stream.deliveryEpoch=(stream.deliveryEpoch??0)+1;
     stream.suspended=true;
-    stream.expires=Math.min(stream.expires,now+displayResumeGraceMs);
+    this.host.cpuGovernor?.setSuspended?.(id,true);
+    stream.expires=Math.min(stream.expires,at+displayResumeGraceMs);
     // Keeps the producer/encoder. Its bounded queue holds a newly independent
     // protected frame through the grace; obsolete reference packets retire.
     stream.invalidate();this.host.armDisplayExpiry(stream);
@@ -43,13 +47,15 @@ export class DisplaySessions {
       await this.suspend(id,owner,generation,binding);
     }
     let source;
-    try{source=await binding(stream);}catch(error){await this.retire(stream);throw error;}
-    if(stream.expires<=this.now()||this.clock()>=stream.resumeUntil||stream.resumeBinding.source!==source||stream.resumeBinding.policy!==this.host.protection){await this.retire(stream);throw new UserDomainRefusal('stale_reference');}
-    if(this.host.displays.get(id)!==stream)throw new UserDomainRefusal('stale_reference');
+    try{source=await binding(stream);}catch(error){if(this.host.displays.get(id)===stream)await this.retire(stream);throw error;}
+    if(this.host.displays.get(id)!==stream||!stream.resumeBinding)throw new UserDomainRefusal('stale_reference');
+    if(generation!==this.host.generation||stream.expires<=this.now()||this.clock()>=stream.resumeUntil||stream.resumeBinding.source!==source||stream.resumeBinding.policy!==this.host.protection){await this.retire(stream);throw new UserDomainRefusal('stale_reference');}
     const next=this.id();
     this.host.displays.delete(id);stream.subscription_id=next;
+    this.host.cpuGovernor?.rename?.(id,next);
     stream.deliveryEpoch=(stream.deliveryEpoch??0)+1;
     stream.sequence=0;stream.suspended=false;stream.resumeBinding=null;stream.resumeUntil=null;
+    this.host.cpuGovernor?.setSuspended?.(next,false);
     stream.resumed=true;stream.lastCreditAt=this.now();stream.expires=this.now()+60000;
     this.host.displays.set(next,stream);this.host.armDisplayExpiry(stream);
     return {generation,subscription_id:next,codec:stream.codec,bitrate:stream.bitrate,

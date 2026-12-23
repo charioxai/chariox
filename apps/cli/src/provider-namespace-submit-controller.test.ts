@@ -206,6 +206,7 @@ function createHarness(options: {
   hasAgent?: (agentId: string) => boolean
   attachment?: RuntimeAttachment | null
   session?: RuntimeSession
+  getSessionId?: () => string
   submitProviderNamespacePrompt?: ProviderNamespaceSubmitControllerDeps["submitProviderNamespacePrompt"]
 } = {}) {
   const submissions: Array<{ attachmentId: string; targetAgentId: string | null; prompt: string }> = []
@@ -243,7 +244,7 @@ function createHarness(options: {
     setProviderActivityLabel: () => {},
     setActiveStatusLabel: () => {},
     getAttachment: () => options.attachment === undefined ? { id: "attachment-1", session_id: "session-1" } : options.attachment,
-    getSessionId: () => "session-1",
+    getSessionId: options.getSessionId ?? (() => "session-1"),
     clearPromptText: () => {
       clearPromptCount += 1
     },
@@ -384,3 +385,46 @@ function agent(id: string): RuntimeSession["agents"][number] {
     last_activity_at_ms: 1,
   }
 }
+
+test("provider namespace submit skips applying stale session state or restoring draft after Room switch", async () => {
+  let sessionId = "session-1"
+  let markOkEntered!: () => void
+  const okEntered = new Promise<void>((resolve) => { markOkEntered = resolve })
+  let releaseOk!: () => void
+  const okGate = new Promise<void>((resolve) => { releaseOk = resolve })
+  const okHarness = createHarness({
+    getSessionId: () => sessionId,
+    submitProviderNamespacePrompt: async () => {
+      markOkEntered()
+      await okGate
+      return promptSubmissionResult("session-1", "agent-1")
+    },
+  })
+  const okPending = okHarness.controller.submit("/opencode status")
+  await okEntered
+  sessionId = "session-2"
+  releaseOk()
+  await okPending
+  assert.equal(okHarness.appliedSessions().length, 0)
+  assert.equal(okHarness.appendedPrompts().length, 0)
+
+  sessionId = "session-1"
+  let markErrEntered!: () => void
+  const errEntered = new Promise<void>((resolve) => { markErrEntered = resolve })
+  let rejectErr!: (error: Error) => void
+  const errGate = new Promise<never>((_, reject) => { rejectErr = reject })
+  const errHarness = createHarness({
+    getSessionId: () => sessionId,
+    submitProviderNamespacePrompt: () => {
+      markErrEntered()
+      return errGate
+    },
+  })
+  const errPending = errHarness.controller.submit("/opencode status")
+  await errEntered
+  sessionId = "session-2"
+  rejectErr(new Error("stale fail"))
+  await errPending
+  assert.equal(errHarness.restoredSnapshots().length, 0)
+  assert.equal(errHarness.fatalErrors().length, 0)
+})

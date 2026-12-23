@@ -23,6 +23,30 @@ pub(crate) async fn forward_audited(
     }
     let started = std::time::Instant::now();
     let gateway = router.kernel_gateway();
+    let caller = origin;
+    let kernel_id = gateway
+        .directory
+        .known_kernel_id(kernel)
+        .unwrap_or_else(|| kernel.to_owned());
+    let origin = &Origin {
+        grant_id: router.runtime_state().forwarding_identity(
+            &caller.grant_id,
+            &kernel_id,
+            command_id,
+            request,
+        ),
+        harness: caller.harness.clone(),
+    };
+    // A text's receipt is read under the window it was sent under, which may have ended since. The
+    // caller's own access is what must be live.
+    if matches!(request, LocalDaemonRequest::GetGatewayCommandStatus(_))
+        && origin.grant_id != caller.grant_id
+    {
+        return tokio::select! {
+            answered = gateway.forward_receipt_read(kernel, caller, origin, command_id, request) => answered,
+            error = gateway.until_local_access_ended(kernel, caller) => Err(error),
+        };
+    }
     if matches!(request, LocalDaemonRequest::RequestKernelSudo(_))
         || matches!(request, LocalDaemonRequest::RunCommand(command) if matches!(command.operation, crate::local::RunCommandOperation::ExecOpen { .. }))
     {

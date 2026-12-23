@@ -48,6 +48,11 @@ export function normalizeAccountLabel(raw, fallback = 'mail-acct') {
   return cleaned || fallback;
 }
 
+const CALENDAR_ACCESS = {
+  google: { host: 'www.googleapis.com', scope: 'https://www.googleapis.com/auth/calendar' },
+  microsoft: { host: 'graph.microsoft.com', scope: 'https://graph.microsoft.com/Calendars.ReadWrite' },
+};
+
 export function buildHostOAuthStartPayload({
   providerId,
   email,
@@ -55,10 +60,12 @@ export function buildHostOAuthStartPayload({
   imap,
   smtp,
   scopes,
+  calendar = false,
 }) {
   const normalizedProvider = String(providerId || '').trim().toLowerCase();
   const account = normalizeAccountLabel(vaultAccountLabel || email?.split('@')[0], 'mail-acct');
   const vaultCredentialId = `mail-oauth-${normalizedProvider || 'provider'}-${account}`.slice(0, 128);
+  const extra = calendar && CALENDAR_ACCESS[normalizedProvider];
   const resolvedScopes =
     Array.isArray(scopes) && scopes.length > 0
       ? scopes
@@ -66,15 +73,16 @@ export function buildHostOAuthStartPayload({
   return {
     provider_id: normalizedProvider,
     vault_credential_id: vaultCredentialId,
-    scopes: resolvedScopes,
+    scopes: extra ? [...resolvedScopes, extra.scope] : resolvedScopes,
     tcp_endpoints: [
       { host: imap.host, port: imap.port, ...(imap.starttls ? { starttls: true } : {}) },
       { host: smtp.host, port: smtp.port, ...(smtp.starttls ? { starttls: true } : {}) },
+      ...(extra ? [{ host: extra.host, port: 443 }] : []),
     ],
     login_hint: email,
     bind_on_complete: {
       account,
-      credential: 'mail-account',
+      credential: extra ? 'mail-calendar' : 'mail-account',
       allow: 'write',
     },
   };
@@ -86,7 +94,7 @@ export function describeOAuthErrorCode(errorCode, providerId) {
   const label = OAUTH_PROVIDER_LABELS[providerId] || providerId || 'this provider';
   switch (errorCode) {
     case 'cancelled':
-      return 'Sign-in was cancelled. No account credentials were stored.';
+      return 'Sign-in was cancelled.';
     case 'imap_disabled_by_tenant':
       return `${label} organization policy has IMAP disabled or requires admin consent. Ask your tenant administrator to enable IMAP/SMTP OAuth or switch to another mailbox.`;
     case 'redirect_rejected':
@@ -189,7 +197,13 @@ export function createSettingsController({
     discoverBtn.dataset.setupAction = 'discover';
     discoverBtn.textContent = 'Continue with another provider';
 
-    actionsWrap.append(oauthRow, discoverBtn);
+    const calendarLabel = document.createElement('label');
+    const calendar = document.createElement('input');
+    calendar.type = 'checkbox';
+    const calendarText = document.createElement('span');
+    calendarText.textContent = 'Also connect Calendar';
+    calendarLabel.append(calendar, calendarText);
+    actionsWrap.append(calendarLabel, oauthRow, discoverBtn);
 
     const statusMsg = document.createElement('div');
     statusMsg.className = 'setup-status';
@@ -229,6 +243,7 @@ export function createSettingsController({
     const displayName = mkField('Your name', 'text', '', 'Your name (optional)');
     const vaultLabel = mkField('Vault account label', 'text', '', 'my-mail');
 
+    const dav = mkField('CalDAV server (optional)', 'text', '', 'caldav.icloud.com');
     const authField = document.createElement('label');
     authField.className = 'field';
     const authSpan = document.createElement('span');
@@ -260,6 +275,7 @@ export function createSettingsController({
       displayName.wrap,
       vaultLabel.wrap,
       authField,
+      dav.wrap,
       imapRow,
       smtpRow,
       saveBtn,
@@ -272,6 +288,8 @@ export function createSettingsController({
     const syncAuthButtons = () => {
       const supportsHostOAuth =
         authSel.value === 'oauth2' && Boolean(OAUTH_PROVIDER_SCOPES[activeProviderId]);
+      dav.wrap.hidden = authSel.value !== 'app_password';
+      calendarLabel.hidden = !supportsHostOAuth || !CALENDAR_ACCESS[activeProviderId];
       oauthRow.classList.toggle('hidden', !supportsHostOAuth);
       oauthBtn.textContent = `Sign in with ${activeProviderLabel}`;
       saveBtn.className = supportsHostOAuth ? 'btn-ghost' : 'btn-primary';
@@ -362,6 +380,10 @@ export function createSettingsController({
         (rawLabel && rawLabel !== 'mail-acct' ? rawLabel : defaultVaultLabelFor(email));
       const vaultAccountLabel = normalizeAccountLabel(effectiveLabel, 'mail-default');
       const id = vaultAccountLabel;
+      if (authSel.value === 'app_password' && dav.inp.value.trim()) {
+        const grant = await callBackend('mail_connect_caldav', { account: id, host: dav.inp.value.trim() });
+        vaultBindingIdOverride = grant.bindingId;
+      }
       await callBackend('mail_account_register', {
         id,
         email,
@@ -437,6 +459,7 @@ export function createSettingsController({
           starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
         },
         scopes: activeCfg.oauth?.scopes,
+        calendar: calendar.checked,
       });
       stopOAuthPoll();
       const thisAttempt = attempt;
@@ -475,6 +498,7 @@ export function createSettingsController({
             pollFailures += 1;
             if (err?.code === 'NOT_FOUND' || pollFailures >= OAUTH_POLL_MAX_FAILURES) {
               stopOAuthPoll();
+              statusMsg.textContent = '';
               errBox.textContent = `Lost track of the ${providerLabel} sign-in. Try signing in again.`;
             }
             return;
@@ -486,7 +510,14 @@ export function createSettingsController({
               statusMsg.textContent = `Finishing ${providerLabel} sign-in…`;
             } else if (flow.status === 'failed') {
               stopOAuthPoll();
-              errBox.textContent = describeOAuthErrorCode(flow.error_code, providerId);
+              // Row 1379: closing the sign-in tab (or Cancel there) ends the flow as `cancelled`:
+              // that is the person's own choice, not an error.
+              if (flow.error_code === 'cancelled') {
+                statusMsg.textContent = describeOAuthErrorCode('cancelled', providerId);
+              } else {
+                statusMsg.textContent = '';
+                errBox.textContent = describeOAuthErrorCode(flow.error_code, providerId);
+              }
             } else if (flow.status === 'completed') {
               if (flow.binding_status === 'awaiting_approval') {
                 statusMsg.textContent = 'Approve connecting your account to finish.';

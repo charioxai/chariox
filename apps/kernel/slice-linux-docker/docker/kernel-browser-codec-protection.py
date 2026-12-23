@@ -5,17 +5,29 @@ import math
 import av
 
 
+def _region_values(region):
+    if not isinstance(region, dict):
+        raise ValueError('mask geometry unavailable')
+    try:
+        values = [region[k] for k in ('x', 'y', 'width', 'height')]
+    except KeyError as error:
+        raise ValueError('mask geometry unavailable') from error
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in values):
+        raise ValueError('mask geometry unavailable')
+    x, y, w, h = values
+    if w < 0 or h < 0:
+        raise ValueError('mask geometry unavailable')
+    return x, y, w, h
+
+
 def bounds(regions, width, height):
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+        raise ValueError('mask geometry unavailable')
     if not isinstance(regions, list) or len(regions) > 50000:
         raise ValueError('mask metadata unavailable')
     result = []
     for region in regions:
-        values = [region[k] for k in ('x', 'y', 'width', 'height')]
-        if any(type(v) not in (int, float) or not math.isfinite(v) for v in values):
-            raise ValueError('mask geometry unavailable')
-        x, y, w, h = values
-        if w < 0 or h < 0:
-            raise ValueError('mask geometry unavailable')
+        x, y, w, h = _region_values(region)
         left, top = min(width, max(0, math.floor(x))), min(height, max(0, math.floor(y)))
         right, bottom = min(width, max(0, math.ceil(x + w))), min(height, max(0, math.ceil(y + h)))
         if left < right and top < bottom:
@@ -24,7 +36,7 @@ def bounds(regions, width, height):
 
 
 def black_input(pixels, width, height, regions):
-    if len(pixels) != width * height * 4:
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0 or len(pixels) != width * height * 4:
         raise ValueError('mask raster unavailable')
     for left, top, right, bottom in bounds(regions, width, height):
         for y in range(top, bottom):
@@ -38,7 +50,7 @@ def mask_private(pixels, width, height, regions):
     Same outward four-pixel padding as the host's exact/crop mask path.
     Validate all metadata before touching bytes; the capture lease is immutable.
     """
-    if len(pixels) != width * height * 4:
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0 or len(pixels) != width * height * 4:
         raise ValueError('mask raster unavailable')
     bounds(regions, width, height)
     padded = [dict(x=math.floor(r['x'])-4, y=math.floor(r['y'])-4,
@@ -52,20 +64,42 @@ def mask_private(pixels, width, height, regions):
 
 class DecodedMaskGuard:
     def __init__(self, codec):
-        self.decoder = av.CodecContext.create('h264' if codec.startswith('avc1') else 'vp8' if codec == 'vp8' else 'vp9', 'r')
+        if not isinstance(codec, str):
+            raise ValueError('unsupported mask guard codec')
+        if codec.startswith('avc1'):
+            name = 'h264'
+        elif codec == 'vp8':
+            name = 'vp8'
+        elif codec == 'vp9' or codec.startswith('vp09'):
+            name = 'vp9'
+        else:
+            raise ValueError('unsupported mask guard codec')
+        self.decoder = av.CodecContext.create(name, 'r')
         self.decoder.thread_count = 1
 
     def safe(self, packet, regions, width, height, *, y=0, source_width=None, source_height=None):
+        if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+            raise ValueError('mask geometry unavailable')
+        if type(y) not in (int, float) or not math.isfinite(y):
+            raise ValueError('mask geometry unavailable')
+        if source_width is not None and (type(source_width) not in (int, float) or not math.isfinite(source_width) or source_width <= 0):
+            raise ValueError('mask geometry unavailable')
+        if source_height is not None and (type(source_height) not in (int, float) or not math.isfinite(source_height) or source_height <= 0):
+            raise ValueError('mask geometry unavailable')
+        if not isinstance(regions, list) or len(regions) > 50000:
+            raise ValueError('mask metadata unavailable')
+        sx = width / (width if source_width is None else source_width)
+        sy = height / (height if source_height is None else source_height)
+        mapped = []
+        for r in regions:
+            rx, ry, rw, rh = _region_values(r)
+            mapped.append(dict(x=rx * sx, y=(ry - y) * sy,
+                               width=rw * sx, height=rh * sy))
         frames = self.decoder.decode(av.Packet(packet))
         if len(frames) != 1 or frames[0].width != width or frames[0].height != height:
             raise ValueError('mask decode unavailable')
         frame = frames[0].reformat(format='rgb24')
         pixels = bytes(frame.planes[0]); stride = frame.planes[0].line_size
-        mapped = []
-        for r in regions:
-            sx = width / (source_width or width); sy = height / (source_height or height)
-            mapped.append(dict(x=r['x'] * sx, y=(r['y'] - y) * sy,
-                               width=r['width'] * sx, height=r['height'] * sy))
         for left, top, right, bottom in bounds(mapped, width, height):
             for row in range(top, bottom):
                 # Keep headroom below the unchanged client RGB64 gate for

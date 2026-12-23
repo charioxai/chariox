@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What a kernel with no client sends: nothing the relay and Cloud do not need to keep it listed.
 //! Real sockets (fake relay and Cloud ends), not hosted acceptance.
 use super::support::*;
@@ -146,7 +148,8 @@ fn presence_refreshes_share_one_cloud_connection() {
         let registration = router.relay_registration();
         for round in 0..3 {
             let outcome =
-                publish_cloud_presence(&router, true, "idle drill", Some(&registration)).await;
+                publish_cloud_presence(&router, true, "idle drill", None, Some(&registration))
+                    .await;
             assert_eq!(outcome, CloudPresencePublishOutcome::Published, "{round}");
         }
 

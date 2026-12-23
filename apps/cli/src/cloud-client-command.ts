@@ -54,9 +54,22 @@ export async function runCloudClientCommand(argv: string[]): Promise<boolean> {
   if (argv[0] !== "cloud" || !["login", "logout", "status", "kernels", "setup"].includes(argv[1] ?? "")) return false
   const preferences = await loadPreferences()
   let apiUrl = resolveConfiguredCloudRelayApiUrl(preferences) ?? DEFAULT_CONTROL_PLANE_URL
-  for (let index=2; index<argv.length; index++) {
-    if (argv[index] !== "--api-url" || !argv[index+1]) throw new Error("usage: chariox cloud login|logout|status|kernels [--api-url <url>]")
-    apiUrl = argv[++index]!
+  let sawApiUrl = false
+  for (let index = 2; index < argv.length; index++) {
+    const candidate = argv[index + 1]
+    if (argv[index] !== "--api-url" || !candidate || !candidate.trim() || sawApiUrl) {
+      throw new Error("usage: chariox cloud login|logout|status|kernels [--api-url <url>]")
+    }
+    let parsed: URL
+    try { parsed = new URL(candidate) } catch {
+      throw new Error("invalid --api-url: expected an http:// or https:// URL")
+    }
+    if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || parsed.username || parsed.password) {
+      throw new Error("invalid --api-url: expected a credential-free http:// or https:// URL")
+    }
+    sawApiUrl = true
+    apiUrl = candidate
+    index += 1
   }
   const client = new CloudClient()
   try {

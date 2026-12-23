@@ -122,6 +122,21 @@ export async function cancelActivePrompt(
   await client.send<Record<string, unknown>>(cancelActivePromptRequest(sessionId, attachmentId, targetAgentId))
 }
 
+/** A field the reply itself carries: undefined for a missing or malformed reply. */
+function ownValue(value: unknown, key: string): unknown {
+  return typeof value === "object" && value !== null && !Array.isArray(value) && Object.hasOwn(value, key)
+    ? (value as Record<string, unknown>)[key]
+    : undefined
+}
+
+function queuedPromptReceipt<T>(response: Record<string, unknown>, variant: string, sessionId: string, promptId: string): T {
+  const receipt = expectVariant<unknown>(response, variant)
+  if (ownValue(receipt, "session_id") !== sessionId || ownValue(ownValue(receipt, "prompt"), "id") !== promptId) {
+    throw new Error("The kernel did not confirm this queued prompt for its Room.")
+  }
+  return receipt as T
+}
+
 export async function steerQueuedPrompt(
   client: LocalIpcClient,
   sessionId: string,
@@ -132,11 +147,7 @@ export async function steerQueuedPrompt(
   const response = await client.send<Record<string, unknown>>(
     steerQueuedPromptRequest(sessionId, attachmentId, targetAgentId, promptId),
   )
-  const receipt = expectVariant<QueuedPromptSteeredPayload>(response, "QueuedPromptSteered")
-  if (receipt.session_id !== sessionId || receipt.prompt.id !== promptId) {
-    throw new Error("The kernel did not confirm this queued prompt for its Room.")
-  }
-  return receipt
+  return queuedPromptReceipt<QueuedPromptSteeredPayload>(response, "QueuedPromptSteered", sessionId, promptId)
 }
 
 export async function cancelQueuedPrompt(
@@ -149,11 +160,7 @@ export async function cancelQueuedPrompt(
   const response = await client.send<Record<string, unknown>>(
     cancelQueuedPromptRequest(sessionId, attachmentId, targetAgentId, promptId),
   )
-  const receipt = expectVariant<QueuedPromptCancelledPayload>(response, "QueuedPromptCancelled")
-  if (receipt.session_id !== sessionId || receipt.prompt.id !== promptId) {
-    throw new Error("The kernel did not confirm this queued prompt for its Room.")
-  }
-  return receipt
+  return queuedPromptReceipt<QueuedPromptCancelledPayload>(response, "QueuedPromptCancelled", sessionId, promptId)
 }
 
 export async function respondToInteraction(
@@ -164,11 +171,14 @@ export async function respondToInteraction(
   customReply: string | null,
   proof?: InteractionPasskeyProof | null,
 ): Promise<RuntimeSession> {
+  if (!sessionId.trim() || !interactionId.trim() || !choiceId.trim()) {
+    throw new Error("interaction response requires non-empty session, interaction, and choice IDs")
+  }
   const response = await client.send<Record<string, unknown>>(
     respondToInteractionRequest(sessionId, interactionId, choiceId, customReply, proof),
   )
-  const payload = expectVariant<{ interaction_id: string; choice_id: string; outcome: string }>(response, "InteractionResponded")
-  if (payload.interaction_id !== interactionId || payload.choice_id !== choiceId) {
+  const payload = expectVariant<unknown>(response, "InteractionResponded")
+  if (ownValue(payload, "interaction_id") !== interactionId || ownValue(payload, "choice_id") !== choiceId) {
     throw new Error("interaction response identity mismatch")
   }
   // The kernel's reply is an acknowledgement; the terminal reads the Room it repaints from the kernel.
@@ -188,11 +198,16 @@ export async function respondToHandoff(
   interactionId: string,
   action: import("@chariox/kernel-client/owner-handoff").HandoffResponseAction,
 ): Promise<import("@chariox/kernel-client/owner-handoff").HandoffOutcome> {
+  if (!sessionId.trim() || !interactionId.trim()) {
+    throw new Error("hand-off response requires non-empty session and interaction IDs")
+  }
   const { respondToHandoffRequest } = await import("@chariox/kernel-client/owner-handoff")
   const response = await client.send<Record<string, unknown>>(respondToHandoffRequest(sessionId, interactionId, action))
-  const payload = expectVariant<{ outcome: import("@chariox/kernel-client/owner-handoff").HandoffOutcome }>(response, "HandoffResolved")
-  if (payload.outcome?.handoff_id !== interactionId) throw new Error("hand-off response identity mismatch")
-  return payload.outcome
+  const outcome = ownValue(expectVariant<unknown>(response, "HandoffResolved"), "outcome")
+  if (ownValue(outcome, "handoff_id") !== interactionId) {
+    throw new Error("hand-off response identity mismatch")
+  }
+  return outcome as import("@chariox/kernel-client/owner-handoff").HandoffOutcome
 }
 
 /** MP-08 / MP-10 / MP-11: kernel-wide access or Vault value popup; no session projection. */
@@ -200,9 +215,14 @@ export async function respondToKernelAccessDecision(
   client: LocalIpcClient, interactionId: string, choiceId: string,
   proof?: InteractionPasskeyProof | null, customReply: string | null = null,
 ): Promise<void> {
+  if (!interactionId.trim() || !choiceId.trim()) {
+    throw new Error("access response requires non-empty interaction and choice IDs")
+  }
   const response = await client.send<Record<string, unknown>>(
     respondToInteractionRequest("kernel-access", interactionId, choiceId, customReply, proof),
   )
-  const payload = expectVariant<{ interaction_id: string }>(response, "KernelAccessDecisionResponded")
-  if (payload.interaction_id !== interactionId) throw new Error("access response identity mismatch")
+  const payload = expectVariant<unknown>(response, "KernelAccessDecisionResponded")
+  if (ownValue(payload, "interaction_id") !== interactionId) {
+    throw new Error("access response identity mismatch")
+  }
 }

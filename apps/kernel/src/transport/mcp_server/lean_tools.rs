@@ -1,22 +1,31 @@
-//! A provider that cannot defer MCP tools itself lists only its upfront tools (`agent_upfront_tools.json`) and
-//! `chariox.tools.find`. Finding a tool adds it to that run's listing and the run is told with the standard
-//! `notifications/tools/list_changed`. The set lives and dies with the run's token: a new run starts lean again.
+//! Progressive tool discovery for every provider: a run lists only its upfront tools
+//! (`agent_upfront_tools.json`), `chariox.tools.find` and the Browser and Computer tools its agent
+//! loaded with their own loader. Finding a tool adds it to that run's
+//! listing and emits the standard `notifications/tools/list_changed`, while `call:{name,arguments}`
+//! executes newly discovered tools immediately in the same turn. The loaded set lives and dies
+//! with the run's token: a new run starts lean again.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use serde_json::Value;
 
 use super::tool_loading::{upfront_names, ToolLoadingRole};
+use crate::config::ToolLoadingMode;
 use crate::transport::runtime_tools::RuntimeToolSpec;
 
 pub(super) const FIND_TOOL: &str = "chariox.tools.find";
 const FIND_LIMIT: usize = 8;
+const LEAN_AGENT_INSTRUCTIONS: &str = "Chariox runtime tools: chariox.agents.run, chariox.events.inbox, chariox.events.ack and chariox.tools.find are loaded. Load any other tool on demand with chariox.tools.find (by query or names), or invoke it in the same turn with call:{name,arguments}.";
+const LEAN_SUB_AGENT_INSTRUCTIONS: &str = "Chariox runtime tools: chariox.events.inbox, chariox.events.ack, chariox.events.blocked and chariox.tools.find are loaded. Load any other tool (for example chariox.events.yield, chariox.send_agent_message, chariox.vault.use_env) with chariox.tools.find, or invoke it in the same turn with call:{name,arguments}.";
+const LEAN_ASSISTANT_INSTRUCTIONS: &str = "Chariox assistant tools: chariox.ui_invoke (call directly for app.open with \"messages\", \"phone\", \"browser\", \"files\", \"notifications\", \"contacts\", \"store\", or app.open_installed), chariox.list_extensions, chariox.request_extension, chariox.load_kernel_browser and chariox.tools.find are loaded. Load any other Chariox tool on demand with chariox.tools.find (by query or names), or invoke it in the same turn with call:{name,arguments}.";
+const LEAN_ASSISTANT_ON_DEMAND_INSTRUCTIONS: &str = "Chariox assistant tools are loaded on demand. Load any Chariox tool (for example chariox.ui_invoke, chariox.list_extensions, chariox.request_extension, chariox.load_kernel_browser, chariox.messages.list_threads) with chariox.tools.find (by query or names), or invoke it in the same turn with call:{name,arguments}.";
 
 /// How one lean run lists its tools.
 #[derive(Debug, Clone)]
 pub(super) struct LeanListing {
     provider: String,
     role: ToolLoadingRole,
+    mode: ToolLoadingMode,
     loads: LeanLoads,
 }
 
@@ -76,32 +85,51 @@ fn is_find_tool_name(raw_name: &str) -> bool {
 }
 
 impl LeanListing {
-    /// `Some` for a run whose provider's upfront list names tools; `None` for Claude (it defers by itself) and for a
-    /// provider whose list is `"*"`.
+    /// `Some` for any run whose provider has an explicit upfront list in `agent_upfront_tools.json`;
+    /// `None` only for providers with `"*"` or no upfront list (such as `dev-stub`).
     pub(super) fn for_run(
         router: &crate::runtime::router::CommandRouter,
         auth_token: &str,
     ) -> Option<Self> {
         let run = router.runtime_mcp_provider_run(auth_token)?;
         let provider = run.adapter_key();
-        if provider == "claude" {
+        let role = ToolLoadingRole::for_run(&run);
+        let mode = role.tool_loading_mode(&router.user_agents_config());
+        if role == ToolLoadingRole::Agent && mode == ToolLoadingMode::Upfront {
             return None;
         }
         let lean = Self {
             provider: provider.to_owned(),
-            role: ToolLoadingRole::for_run(&run),
+            role,
+            mode,
             loads: router.lean_loads().clone(),
         };
-        (!lean.upfront().is_empty()).then_some(lean)
+        (!upfront_names(&lean.provider, lean.role.as_str()).is_empty()).then_some(lean)
+    }
+
+    pub(super) fn instructions(&self) -> &'static str {
+        match (self.role, self.mode) {
+            (ToolLoadingRole::Agent, _) => LEAN_AGENT_INSTRUCTIONS,
+            (ToolLoadingRole::SubAgent, _) => LEAN_SUB_AGENT_INSTRUCTIONS,
+            (ToolLoadingRole::Assistant, ToolLoadingMode::Upfront) => LEAN_ASSISTANT_INSTRUCTIONS,
+            (ToolLoadingRole::Assistant, ToolLoadingMode::OnDemand) => {
+                LEAN_ASSISTANT_ON_DEMAND_INSTRUCTIONS
+            }
+        }
     }
 
     fn upfront(&self) -> &'static [String] {
-        upfront_names(&self.provider, self.role.as_str())
+        if self.role == ToolLoadingRole::Assistant && self.mode == ToolLoadingMode::OnDemand {
+            &[]
+        } else {
+            upfront_names(&self.provider, self.role.as_str())
+        }
     }
 
     fn lists(&self, token: &str, name: &str) -> bool {
         // A live call cannot wait for a second discovery round.
         name.starts_with("chariox.call.")
+            || crate::runtime::state::listed_once_loaded(name)
             || self.upfront().iter().any(|upfront| upfront == name)
             || upfront_names(&self.provider, "workflow_turn")
                 .iter()
@@ -356,6 +384,7 @@ mod tests {
         let lean = LeanListing {
             provider: "antigravity".to_owned(),
             role: ToolLoadingRole::Agent,
+            mode: ToolLoadingMode::OnDemand,
             loads: LeanLoads::default(),
         };
         let found = lean.find(
@@ -413,6 +442,7 @@ mod tests {
         let lean = LeanListing {
             provider: "antigravity".to_owned(),
             role: ToolLoadingRole::Agent,
+            mode: ToolLoadingMode::OnDemand,
             loads: LeanLoads::default(),
         };
 
@@ -488,6 +518,7 @@ mod tests {
         let lean = LeanListing {
             provider: "opencode".to_owned(),
             role: ToolLoadingRole::Agent,
+            mode: ToolLoadingMode::OnDemand,
             loads: LeanLoads::default(),
         };
         let found = lean.find(

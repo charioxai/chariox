@@ -63,3 +63,22 @@ test("unapplied edit/write calls keep generic status and error/output", () => {
     }
   }
 })
+
+test("binary artifact byte size accounts for base64 padding/whitespace and readNamedEditFile supports fromPath", async () => {
+  const { readNamedEditFile } = await import("./edit-tool-diff.js")
+  const [singleByte] = readApplyPatchFiles({
+    id: "w1",
+    tool: "chariox.write_artifact",
+    status: "completed",
+    input: { path: "dot.bin", content_base64: " AA== \n" },
+  })
+  assert.equal(singleByte?.note, "Binary file · 1 B")
+  const moved = readNamedEditFile({
+    id: "m1",
+    tool: "chariox.move_artifact",
+    status: "running",
+    input: { fromPath: "old.txt", toPath: "new.txt" },
+  })
+  assert.equal(moved?.filePath, "old.txt")
+  assert.equal(moved?.title, "Moved old.txt")
+})

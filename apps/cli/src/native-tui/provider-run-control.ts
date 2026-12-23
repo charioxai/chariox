@@ -40,7 +40,10 @@ export async function requestNativeProviderRunLaunch(
       nativeBinding,
     ),
   )
-  return "ProviderRunLaunched" in response
+  const isLaunched = Boolean(
+    response && typeof response === "object" && !Array.isArray(response) && Object.hasOwn(response, "ProviderRunLaunched"),
+  )
+  return isLaunched
     ? expectVariant<{ provider_run: RuntimeProviderRun }>(response, "ProviderRunLaunched").provider_run
     : expectVariant<{ provider_run: RuntimeProviderRun }>(response, "ProviderRunLaunchAccepted").provider_run
 }
@@ -60,7 +63,13 @@ export async function waitForNativeProviderRunReady(
   providerRunId: string,
   options: { timeoutMs?: number, pollIntervalMs?: number, allowParkedEndpoint?: boolean } = {},
 ): Promise<RuntimeProviderRun> {
-  const deadline = Date.now() + (options.timeoutMs ?? 60_000)
+  const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : 60_000
+  const pollIntervalMs = typeof options.pollIntervalMs === "number" && Number.isFinite(options.pollIntervalMs)
+    ? Math.min(5_000, Math.max(10, Math.floor(options.pollIntervalMs)))
+    : 250
+  const deadline = Date.now() + timeoutMs
   let latest: RuntimeProviderRun | null = null
   const timeoutError = () => new Error(`timed out waiting for Codex provider run to become ready: ${providerRunId} (${latest?.state ?? "unknown"})`)
   while (Date.now() < deadline) {
@@ -70,6 +79,7 @@ export async function waitForNativeProviderRunReady(
         getNativeProviderRun(client, providerRunId),
         new Promise<never>((_resolve, reject) => {
           timeout = setTimeout(() => reject(timeoutError()), Math.max(0, deadline - Date.now()))
+          timeout.unref?.()
         }),
       ])
     } finally {
@@ -81,13 +91,13 @@ export async function waitForNativeProviderRunReady(
       throw new Error(`Codex provider run ${latest.state.toLowerCase()} before attach was ready: ${providerRunId}`)
     }
     if (latest.state === "Running") return latest
-    await sleep(Math.min(options.pollIntervalMs ?? 250, Math.max(0, deadline - Date.now())))
+    await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())))
   }
   throw timeoutError()
 }
 
 function expectVariant<T>(response: Record<string, unknown>, variant: string): T {
-  if (!(variant in response)) {
+  if (!response || typeof response !== "object" || Array.isArray(response) || !Object.hasOwn(response, variant)) {
     throw new Error(`expected ${variant} response, received ${JSON.stringify(response)}`)
   }
   return response[variant] as T

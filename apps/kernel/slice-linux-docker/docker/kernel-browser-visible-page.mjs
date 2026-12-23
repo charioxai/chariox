@@ -7,11 +7,12 @@ import {cropProtectedPng,displayMaskRegions} from './kernel-browser-pixels.mjs';
 export function visiblePageGeometry(window,viewport){
  if(window?.role!=='tabbed'||typeof window.isCurrent!=='function'||!window.isCurrent()||!Number.isSafeInteger(window.xid)||window.xid<=1)
   throw Error('MP-11: visible page binding retired');
- const p=window.page_rect;
+ if(![1,2].includes(window.scale))throw Error('MP-11: visible page origin unavailable');
+ const p=window.page_rect,b=window.bounds;
  if(viewport&&(![viewport.clientWidth,viewport.clientHeight].every(n=>Number.isSafeInteger(n)&&n>0)||viewport.zoom!==1||viewport.scale!==1))throw Error('MP-11: visible page layout unavailable');
- if(!p||p.top<=0)throw Error('MP-11: visible page origin unavailable');
+ if(!p||!b||![p.left,p.top,p.width,p.height,b.width,b.height].every(Number.isSafeInteger)||p.top<=0||p.width<2||p.height<2)throw Error('MP-11: visible page origin unavailable');
  const width=Math.min(p.width,viewport?viewport.clientWidth*window.scale:p.width),height=Math.min(p.height,viewport?viewport.clientHeight*window.scale:p.height);
- return windowRegionGeometry('page',{id:window.xid,width:window.bounds.width,height:window.bounds.height},
+ return windowRegionGeometry('page',{id:window.xid,width:b.width,height:b.height},
   {left:p.left,top:p.top,width:width-width%2,height:height-height%2},p.height,window.scale,p);
 }
 export class VisiblePageCapture extends LinuxCapture{

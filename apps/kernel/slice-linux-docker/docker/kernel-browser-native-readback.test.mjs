@@ -1,12 +1,12 @@
 // MP-08/MP-10/MP-11: retired captures do not become ownership failures or start workers.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,mkdir} from 'node:fs/promises';
+import {mkdtemp,rm,mkdir,writeFile,chmod} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {OwnedDisplay} from './kernel-browser-owned-display.mjs';
 import {LinuxCapture} from './kernel-browser-native.mjs';
-import {startNativeReadback,attachNativeWorkerHooks} from './kernel-browser-native-readback.mjs';
+import {startNativeReadback,attachNativeWorkerHooks,nativeReadbackFailure} from './kernel-browser-native-readback.mjs';
 import {CapturePresentationFence} from './browser-capture-presentation.mjs';
 
 async function displayFixture(run){
@@ -94,4 +94,55 @@ test('row 532: attachNativeWorkerHooks fails closed on nativeArm, nativeGrant, a
  assert.ok(raw.nativeArm({encoder:'e1',bitrate:1_000_000,reduced:false,until_ms:1500}),'arm resumes after fence restores');
  assert.ok(raw.nativeGrant({generation:1}),'grant resumes after fence restores');
  assert.equal(calls.arm,2);assert.equal(calls.grant,2);
+});
+
+test('MP-08/MP-10 startNativeReadback publishes frames cleanly when capture.timing is omitted',async()=>{
+ assert.equal(nativeReadbackFailure(null,'msg').nativeStage,undefined);
+ await displayFixture(async(display,root)=>{
+  const helper=path.join(root,'fake-python.sh');
+  await writeFile(helper,[
+   '#!/usr/bin/env python3',
+   'import json,struct,sys',
+   'sys.stdin.readline()',
+   'sys.stderr.write("MD-DISPLAY: native rejected serial_skipped 1\\n")',
+   'sys.stderr.write("MD-DISPLAY: native geometry requested 2x2 owned 2x2\\n")',
+   'sys.stderr.flush()',
+   'hdr=json.dumps({"width":2,"height":2,"serial":1,"captured_ms":100,"capture_ms":1,"damage_ms":101,"native_read_ms":101,"native_cpu":[0.1,0.1,0.1],"shift_adjacent":True,"signature":"0"*16,"length":16}).encode()',
+   'sys.stdout.buffer.write(struct.pack(">I",len(hdr))+hdr+bytes(16))',
+   'sys.stdout.buffer.flush()',
+   'sys.stdin.readline()',
+  ].join('\n'));
+  await chmod(helper,0o700);
+  const prevPy=process.env.CHARIOX_BROWSER_DISPLAY_PYTHON;
+  const prevWorker=process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;
+  let child=null;
+  try{
+   process.env.CHARIOX_BROWSER_DISPLAY_PYTHON=helper;
+   delete process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;
+   const poolRoot=path.join(root,'pool');await mkdir(poolRoot);
+   let published=0,fencedBeforePublish=false;
+   const done=Promise.withResolvers();
+   const capture={
+    display,pid:process.pid,poolRoot,closed:false,
+    valid:()=>true,
+    fence(){if(!published)fencedBeforePublish=true;done.resolve();},
+    publish(){published++;done.resolve();},
+    rejected(){},
+    control(){},
+   };
+   await startNativeReadback(capture,{width:2,height:2});
+   child=capture.child;
+   await Promise.race([done.promise,new Promise((_,r)=>setTimeout(()=>r(Error('timed out waiting for frame')),3000))]);
+   assert.equal(published,1,'frame must publish even without capture.timing');
+   assert.equal(fencedBeforePublish,false,'missing capture.timing must not fence readback');
+  }finally{
+   if(child){
+    const exited=child.exitCode!==null?Promise.resolve():new Promise(r=>child.once('exit',r));
+    child.stdin.end();
+    await Promise.race([exited,new Promise(r=>setTimeout(r,2000))]);
+   }
+   if(prevPy===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_PYTHON;else process.env.CHARIOX_BROWSER_DISPLAY_PYTHON=prevPy;
+   if(prevWorker===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;else process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER=prevWorker;
+  }
+ });
 });

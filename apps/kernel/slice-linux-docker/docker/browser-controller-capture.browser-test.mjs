@@ -157,3 +157,61 @@ for (const dpr of [1, 2]) {
     assert.equal(captured.redaction,'fill_targets');
   }));
 }
+
+test('Row 1449: clipboard capture succeeds and restores hook when copy button unmounts on click or copies from Shadow DOM', () => setup(2, async ({ ref, capture, evaluate }) => {
+  // 1. Copy button that unmounts itself immediately on click.
+  await evaluate(`(() => {
+    const b = document.createElement('button');
+    b.id = 'copy-unmount';
+    b.style.cssText = 'position:absolute;left:560px;top:240px';
+    b.textContent = 'Copy and close';
+    b.onclick = () => {
+      navigator.clipboard.writeText(${JSON.stringify(secret)});
+      b.remove();
+    };
+    document.body.appendChild(b);
+  })()`);
+  assert.equal(await capture({ node_ref: await ref('#copy-unmount'), read: 'clipboard' }), secret);
+  assert.equal(await evaluate("document.querySelector('#copy-unmount')"), null, 'button unmounted on click');
+  assert.equal(await evaluate('Object.keys(window).filter(k=>k.startsWith("__charioxCapture")).length'), 0, 'clipboard recorder must still be removed after button unmount');
+
+  // 2. Copy event reading selection from an <input> inside an open ShadowRoot.
+  await evaluate(`(() => {
+    const host = document.createElement('div');
+    host.id = 'shadow-host';
+    host.style.cssText = 'position:absolute;left:560px;top:290px';
+    const sr = host.attachShadow({ mode: 'open' });
+    const input = document.createElement('input');
+    input.value = ${JSON.stringify(secret)};
+    sr.appendChild(input);
+    document.body.appendChild(host);
+    const b = document.createElement('button');
+    b.id = 'copy-shadow';
+    b.style.cssText = 'position:absolute;left:560px;top:330px';
+    b.textContent = 'Copy shadow';
+    b.onclick = () => {
+      input.focus();
+      input.setSelectionRange(0, input.value.length);
+      window.dispatchEvent(new ClipboardEvent('copy', { bubbles: true, cancelable: true }));
+    };
+    document.body.appendChild(b);
+  })()`);
+  assert.equal(await capture({ node_ref: await ref('#copy-shadow'), read: 'clipboard' }), secret);
+  assert.equal(await evaluate('Object.keys(window).filter(k=>k.startsWith("__charioxCapture")).length'), 0);
+
+  // 3. Copy button when native clipboard.writeText throws synchronously.
+  await evaluate(`(() => {
+    const orig = navigator.clipboard.writeText;
+    navigator.clipboard.writeText = () => { throw new DOMException('Denied', 'NotAllowedError'); };
+    window.__origWriteText = orig;
+    const b = document.createElement('button');
+    b.id = 'copy-sync-throw';
+    b.style.cssText = 'position:absolute;left:560px;top:370px';
+    b.textContent = 'Copy throw';
+    b.onclick = () => { navigator.clipboard.writeText(${JSON.stringify(secret)}).then(() => { b.textContent = 'CopiedThrow'; }); };
+    document.body.appendChild(b);
+  })()`);
+  assert.equal(await capture({ node_ref: await ref('#copy-sync-throw'), read: 'clipboard' }), secret);
+  assert.equal(await evaluate("document.querySelector('#copy-sync-throw').textContent"), 'CopiedThrow');
+  assert.equal(await evaluate('Object.keys(window).filter(k=>k.startsWith("__charioxCapture")).length'), 0);
+}));

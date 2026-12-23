@@ -19,22 +19,47 @@ type ShellKernelClient = {
   send: (request: Record<string, unknown>) => Promise<Record<string, unknown>>
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function isPromptSetting(value: unknown): value is PromptSetting {
+  return isPlainRecord(value)
+    && typeof value.id === "string"
+    && value.id.length > 0
+    && typeof value.current_sha256 === "string"
+    && typeof value.revision === "number"
+    && Number.isSafeInteger(value.revision)
+    && value.revision >= 0
+    && typeof value.editable === "boolean"
+    && typeof value.protected === "boolean"
+    && typeof value.source === "string"
+}
+
 function listed(response: Record<string, unknown>): PromptSetting[] {
+  if (!isPlainRecord(response) || !Object.hasOwn(response, "PromptSettingsListed")) {
+    throw new Error("kernel did not return prompt settings")
+  }
   const payload = response.PromptSettingsListed
-  if (!payload || typeof payload !== "object") throw new Error("kernel did not return prompt settings")
-  const settings = (payload as { settings?: unknown }).settings
-  if (!Array.isArray(settings)) throw new Error("kernel returned an invalid prompt settings catalog")
-  return settings as PromptSetting[]
+  if (!isPlainRecord(payload)) throw new Error("kernel did not return prompt settings")
+  const settings = Object.hasOwn(payload, "settings") ? payload.settings : undefined
+  if (!Array.isArray(settings) || !settings.every(isPromptSetting)) {
+    throw new Error("kernel returned an invalid prompt settings catalog")
+  }
+  return settings
 }
 
 function resetResult(response: Record<string, unknown>): PromptSetting[] {
-  if (response.PromptSetting && typeof response.PromptSetting === "object") {
-    const setting = (response.PromptSetting as { setting?: PromptSetting }).setting
-    return setting ? [setting] : []
+  if (!isPlainRecord(response)) {
+    throw new Error("kernel did not return a reset result")
   }
-  if (response.PromptSettingsReset && typeof response.PromptSettingsReset === "object") {
-    const settings = (response.PromptSettingsReset as { settings?: unknown }).settings
-    return Array.isArray(settings) ? settings as PromptSetting[] : []
+  if (Object.hasOwn(response, "PromptSetting") && isPlainRecord(response.PromptSetting)) {
+    const setting = Object.hasOwn(response.PromptSetting, "setting") ? response.PromptSetting.setting : undefined
+    return isPromptSetting(setting) ? [setting] : []
+  }
+  if (Object.hasOwn(response, "PromptSettingsReset") && isPlainRecord(response.PromptSettingsReset)) {
+    const settings = Object.hasOwn(response.PromptSettingsReset, "settings") ? response.PromptSettingsReset.settings : undefined
+    return Array.isArray(settings) ? settings.filter(isPromptSetting) : []
   }
   throw new Error("kernel did not return a reset result")
 }
@@ -43,11 +68,13 @@ export async function executePromptSettingsCommand(
   args: string[],
   client: ShellKernelClient,
 ): Promise<ShellCommandResult> {
-  const [action = "list", ...rest] = args
+  const [action = "list", ...rest] = Array.isArray(args) ? args : []
   const id = action === "reset" ? rest[0] : undefined
   const flags = action === "reset" ? rest.slice(1) : rest
-  const confirmed = flags.includes("--confirm")
   if (action === "list") {
+    if (rest.length > 0) {
+      return { ok: false, message: "usage: settings prompts list|reset <id> [--confirm]|reset-all [--confirm]" }
+    }
     const settings = listed(await client.send(listPromptSettingsRequest()))
     return {
       ok: true,
@@ -60,6 +87,13 @@ export async function executePromptSettingsCommand(
   if (action !== "reset" && action !== "reset-all") {
     return { ok: false, message: "usage: settings prompts list|reset <id> [--confirm]|reset-all [--confirm]" }
   }
+  if (action === "reset" && (!id || id.startsWith("--"))) {
+    return { ok: false, message: "usage: settings prompts reset <id> --confirm" }
+  }
+  if (flags.some((flag) => flag !== "--confirm")) {
+    return { ok: false, message: "usage: settings prompts list|reset <id> [--confirm]|reset-all [--confirm]" }
+  }
+  const confirmed = flags.includes("--confirm")
   if (!confirmed) {
     return { ok: false, message: `reset requires --confirm (settings prompts ${action}${id ? ` ${id}` : ""} --confirm)` }
   }

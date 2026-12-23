@@ -16,12 +16,21 @@ export class DisplayDocuments {
   if(!entry){
    // Install one shared admission before yielding, so parallel viewers cannot
    // attach duplicate observers or overwrite newer navigation events.
-   entry={browser,revision:0,document:null,retired:false};this.entries.set(stored.target_id,entry);
+   entry={browser,revision:0,document:null,retired:false,waiters:new Set()};this.entries.set(stored.target_id,entry);
    entry.ready=this.admit(entry,stored.target_id).catch(error=>{this.retire(entry,stored.target_id);throw error});
   }
   await entry.ready;
   if(entry.retired||entry.connection.isOpen?.()===false)throw Error('MP-11: display document unavailable');
-  for(const until=Date.now()+wait;entry.pending&&!entry.retired&&Date.now()<until;)await new Promise(resolve=>setTimeout(resolve,40));
+  if(entry.pending&&!entry.retired&&wait>0){
+   await new Promise(resolve=>{
+    let settled=false;
+    const finish=()=>{if(settled)return;settled=true;clearTimeout(timer);entry.waiters.delete(onChange);resolve();};
+    const onChange=()=>{if(!entry.pending||entry.retired)finish();};
+    const timer=setTimeout(finish,wait);
+    entry.waiters.add(onChange);
+    onChange();
+   });
+  }
   if(entry.retired||entry.connection.isOpen?.()===false)throw Error('MP-11: display document unavailable');
   if(entry.pending)throw new DisplayDocumentPending();
   if(!entry.document)throw Error('MP-11: display document unavailable');
@@ -29,18 +38,20 @@ export class DisplayDocuments {
   Object.defineProperty(tab,snapshot,{value:{entry,revision:entry.revision}});
   return tab;
  }
+ wake(entry){for(const fn of [...entry.waiters])fn();}
  retire(entry,target){
   entry.retired=true;entry.revision++;entry.off?.();entry.off=null;
   if(this.entries.get(target)===entry)this.entries.delete(target);
+  this.wake(entry);
  }
  async admit(entry,target){
   const {connection,sessionId}=await entry.browser.resolvePageTarget(target);Object.assign(entry,{connection,sessionId});
   if(entry.retired||this.entries.get(target)!==entry)throw Error('MP-11: display document unavailable');
   entry.off=connection.subscribe(message=>{
-   if(message.method==='Chariox.browserDisconnected'||message.method==='Target.targetDestroyed'&&message.params?.targetId===target||message.method==='Target.detachedFromTarget'&&message.params?.sessionId===sessionId){this.retire(entry,target);return;}
+   if(message.method==='Chariox.browserDisconnected'||(message.method==='Target.targetDestroyed'||message.method==='Target.targetCrashed')&&message.params?.targetId===target||message.method==='Target.detachedFromTarget'&&message.params?.sessionId===sessionId){this.retire(entry,target);return;}
    if(message.sessionId!==sessionId)return;
    if(message.method==='Page.frameNavigated'&&!message.params?.frame?.parentId){
-    entry.revision++;entry.frame=message.params?.frame?.id;entry.document=message.params?.frame?.loaderId??null;entry.pending=!entry.document;
+    entry.revision++;entry.frame=message.params?.frame?.id;entry.document=message.params?.frame?.loaderId??null;entry.pending=!entry.document;this.wake(entry);
    }else if(message.method==='Page.frameStartedLoading'&&message.params?.frameId===entry.frame){
     // Refuse captures while a document transition is not yet identified.
     entry.revision++;entry.pending=true;
@@ -48,7 +59,7 @@ export class DisplayDocuments {
     // Completion can retain the old loader (cancelled load/download).
     // Resolve it on the event path with the existing revision fence.
     entry.revision++;entry.pending=true;void this.refresh(entry).catch(()=>{this.retire(entry,target);});
-   }else if(message.method==='Inspector.detached'){this.retire(entry,target);}
+   }else if(message.method==='Inspector.detached'||message.method==='Inspector.targetCrashed'){this.retire(entry,target);}
   });
   // A renderer parsing a large document answers Page.getFrameTree only after load. The event-bound frame of this live
   // connection and session is the document that query would return; later navigation events still retire it.
@@ -62,6 +73,7 @@ export class DisplayDocuments {
   if(entry.revision!==revision||entry.retired)return;
   const frame=frameTree?.frame;
   entry.frame=frame?.id;entry.document=frame?.loaderId??null;entry.pending=!entry.document;
+  this.wake(entry);
  }
  current(tab){
   const s=tab[snapshot];return Boolean(s&&!s.entry.retired&&!s.entry.pending&&s.entry.connection.isOpen?.()!==false&&this.entries.get(tab.target_id)===s.entry&&s.entry.revision===s.revision&&s.entry.document===tab.document_id);

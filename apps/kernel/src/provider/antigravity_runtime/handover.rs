@@ -18,11 +18,10 @@ use crate::runtime::process_resources::{PreparedDomain, ProcessDomain};
 use crate::usage_accounting::Usage as AccountingUsage;
 
 use super::process::{AntigravityChild, AntigravityOutput, AntigravityRuntimeMessage};
-use super::state::{AntigravityRuntimeState, AntigravityToolCallMeta};
+use super::state::{AntigravityRuntimeState, AntigravityToolCallMeta, AntigravityTurnSegments};
 use super::steer_hooks::{
     cleanup_antigravity_steer_hook_dir, AntigravitySteerChannel, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
-use super::watchdog::AntigravityTurnWatchdog;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct AntigravityHandover {
@@ -59,6 +58,8 @@ struct AntigravityTurn {
     active_tool_ids: BTreeSet<String>,
     tool_calls: BTreeMap<String, AntigravityToolCallMeta>,
     turn_emitted_assistant_output: bool,
+    #[serde(default)]
+    turn_segments: AntigravityTurnSegments,
     last_context_window: Option<u64>,
     active_prompt_accounting: Option<AccountingUsage>,
     active_prompt_model_usage: BTreeMap<String, ModelTokenCounts>,
@@ -74,6 +75,45 @@ impl AntigravityHandover {
 
     pub(crate) fn fds(&self) -> [RawFd; 3] {
         [self.stdin, self.stdout, self.stderr]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(pid: u32, stdin: RawFd, stdout: RawFd, stderr: RawFd) -> Self {
+        Self {
+            pid,
+            stdin,
+            stdout,
+            stderr,
+            stdout_unread: Vec::new(),
+            stderr_unread: Vec::new(),
+            steer_hook_dir: None,
+            steer_next_sequence: 0,
+            cgroup: None,
+            turn: AntigravityTurn {
+                session_id: None,
+                pending_resume_session_id: None,
+                session_system_prompt_hash: None,
+                delivered_hidden_base: None,
+                pending_hidden_base: None,
+                supports_system_prompt_append: false,
+                active_model: None,
+                active_variant: None,
+                active_mode: None,
+                active_execution_mode: AgentExecutionMode::default(),
+                active_permission_level: AgentPermissionLevel::default(),
+                active_prompt_request_id: Some(1),
+                active_tool_ids: BTreeSet::new(),
+                tool_calls: BTreeMap::new(),
+                turn_segments: Default::default(),
+                turn_emitted_assistant_output: false,
+                last_context_window: None,
+                active_prompt_accounting: None,
+                active_prompt_model_usage: BTreeMap::new(),
+                next_request_id: 2,
+                result_number: 0,
+                stdout_closed: false,
+            },
+        }
     }
 }
 
@@ -163,6 +203,7 @@ pub(crate) fn hand_over_antigravity_runtime(
             active_tool_ids: std::mem::take(&mut state.active_tool_ids),
             tool_calls: std::mem::take(&mut state.tool_calls),
             turn_emitted_assistant_output: state.turn_emitted_assistant_output,
+            turn_segments: state.turn_segments,
             last_context_window: state.last_context_window,
             active_prompt_accounting: state.active_prompt_accounting,
             active_prompt_model_usage: std::mem::take(&mut state.active_prompt_model_usage),
@@ -235,12 +276,6 @@ pub(super) unsafe fn adopt(
     let steer_channel = handover
         .steer_hook_dir
         .map(|root| AntigravitySteerChannel::adopt(root, handover.steer_next_sequence));
-    let mut turn_watchdog = AntigravityTurnWatchdog::default();
-    if handover.turn.active_prompt_request_id.is_some() {
-        let now = std::time::Instant::now();
-        turn_watchdog.begin(now);
-        turn_watchdog.record_runtime_message(now);
-    }
     let program = run.pty_program().unwrap_or("agy").to_string();
     Ok(AntigravityRuntimeState {
         resource_unit,
@@ -275,12 +310,11 @@ pub(super) unsafe fn adopt(
         active_execution_mode: handover.turn.active_execution_mode,
         active_permission_level: handover.turn.active_permission_level,
         active_prompt_request_id: handover.turn.active_prompt_request_id,
-        active_prompt_retry: None,
         active_tool_ids: handover.turn.active_tool_ids,
         turn_emitted_assistant_output: handover.turn.turn_emitted_assistant_output,
+        turn_segments: handover.turn.turn_segments,
         turn_error_banner: None,
-        turn_watchdog,
-        steer_rejected_while_paused_at: None,
+        last_turn_usage_used: None,
         cancel_requested_at: None,
         result_number: handover.turn.result_number,
         stdout_closed: handover.turn.stdout_closed,
