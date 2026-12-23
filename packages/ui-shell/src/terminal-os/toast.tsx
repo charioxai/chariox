@@ -7,8 +7,18 @@ import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { useMessagePlace } from "./message-place.js"
 
-/** Time to read a message before it closes by itself. A pointer or the keyboard on it holds it open. */
+/** Time to read a message before it closes by itself. A pointer or the keyboard on it holds it open; time in which nobody can see it does not count. */
 const readingTime = (message: string): number => 6000 + message.length * 50
+const COUNT_MS = 500
+
+/** Whether the message is in sight: the page is shown, and no panel, call or lock screen lies over the message. */
+function inSight(message: HTMLElement | null): boolean {
+  const doc = message?.ownerDocument
+  if (!message || !doc || doc.visibilityState === "hidden") return false
+  if (!doc.elementFromPoint) return true
+  const { left, top, width, height } = message.getBoundingClientRect(), on = doc.elementFromPoint(left + width / 2, top + height / 2)
+  return on !== null && message.contains(on)
+}
 
 export const Toast = memo(function Toast({ message, onDismiss, download }: { readonly message: string | null; readonly onDismiss?: () => void; readonly download?: DownloadAnnouncement | undefined }) {
   const [dismissed, setDismissed] = useState<string | null>(null)
@@ -30,8 +40,9 @@ export const Toast = memo(function Toast({ message, onDismiss, download }: { rea
   dismiss.current = () => { setDismissed(message); onDismiss?.() }
   useEffect(() => {
     if (!visible || held || !message) return
-    const timer = setTimeout(() => dismiss.current(), readingTime(message))
-    return () => clearTimeout(timer)
+    let left = readingTime(message)
+    const timer = setInterval(() => { if (inSight(toastRef.current) && (left -= COUNT_MS) <= 0) dismiss.current() }, COUNT_MS)
+    return () => clearInterval(timer)
   }, [visible, held, message])
   if (!visible) return null
   return <div ref={toastRef} className={download ? "toast toast-download" : "toast"} role="status" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)} onFocus={() => setHeld(true)} onBlur={() => setHeld(false)}>
