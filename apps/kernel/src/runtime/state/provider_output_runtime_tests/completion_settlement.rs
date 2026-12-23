@@ -3517,7 +3517,13 @@ async fn a02_r6_interrupted_delivery_retries_without_an_owner_interaction() {
     config.room_agent_tools = true;
     let mut app = DaemonApp::bootstrap(config).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-        .create_session(worktree.session_request())
+        // A start with this account is refused at once, whatever programs this machine has.
+        .create_session(
+            worktree.session_request().with_agent_defaults(
+                crate::session::SessionAgentDefaults::new("codex")
+                    .with_account_profile("am2-r6-unlinked"),
+            ),
+        )
         .unwrap();
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
@@ -3549,17 +3555,23 @@ async fn a02_r6_interrupted_delivery_retries_without_an_owner_interaction() {
             through: 0,
         })
         .unwrap();
+    // The start that a sweep tries can still run after the sweep's own work has ended; it hands the
+    // message back when it fails, on a busy machine only later.
+    let pending_again = || async {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            runtime.task_work_settled().await;
+            let inbox = store.agent_inbox(session.id(), agent.id(), 0).unwrap();
+            if inbox.iter().all(|event| event.state == "pending")
+                || std::time::Instant::now() > until
+            {
+                return inbox;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
     runtime.sweep_agent_lifecycle().await.unwrap();
-    eprintln!(
-        "SWEEP689-DEBUG after pass: row={:?}",
-        store.agent_inbox(session.id(), agent.id(), 0).unwrap()
-    );
-    runtime.task_work_settled().await;
-    eprintln!(
-        "SWEEP689-DEBUG after settled: row={:?}",
-        store.agent_inbox(session.id(), agent.id(), 0).unwrap()
-    );
-    let retry = store.agent_inbox(session.id(), agent.id(), 0).unwrap();
+    let retry = pending_again().await;
     assert_eq!(retry.len(), 1, "recovery must retain the same inbox event");
     assert_eq!(retry[0].sequence, e.sequence);
     assert_eq!(retry[0].state, "pending");
@@ -3579,17 +3591,14 @@ async fn a02_r6_interrupted_delivery_retries_without_an_owner_interaction() {
         "a receipt for the interrupted attempt must not settle its pending retry"
     );
     runtime.sweep_agent_lifecycle().await.unwrap();
-    runtime.task_work_settled().await;
+    let after_another_sweep = pending_again().await;
     // Row 554: the agent is idle with nothing armed, so the message starts its turn and every
     // sweep tries again until the provider takes it: only the time of the last try moves.
     let untimed = |mut events: Vec<InboxEvent>| {
         events.iter_mut().for_each(|e| e.attempted_at_ms = None);
         events
     };
-    assert_eq!(
-        untimed(store.agent_inbox(session.id(), agent.id(), 0).unwrap()),
-        untimed(retry.clone())
-    );
+    assert_eq!(untimed(after_another_sweep), untimed(retry.clone()));
     assert!(
         store
             .agent_tasks(Some(session.id()), Some(agent.id()))
