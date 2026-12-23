@@ -565,13 +565,18 @@ test("1394 Wave 24: PhoneStatusBar bottom home-edge drag targets the active Desk
   assert.equal(inactiveFrame.dataset.homeDragging, undefined, "retained Desk 1 frame must not be modified")
   assert.equal(inactiveFrame.style.transform, "")
 
+  const dock = shell.querySelector<HTMLElement>(":scope > .dock")!, prompt = shell.querySelector<HTMLElement>(":scope > .prompt-bar")!
+  await act(async () => { fire("touchend", 216, 720, 280) })
+  assert.equal(shell.getAttribute("data-phone-window"), "true", "the page has not drawn the Desk yet")
+  assert.equal(dock.style.transform, "none", "the Dock comes in with the finger's lift")
+  assert.equal(prompt.style.transform, "var(--prompt-desk-place)", "the input bar goes to its place on the Desk with the finger's lift")
   await act(async () => {
-    fire("touchend", 216, 720, 280)
     const endEv = new doc.defaultView!.Event("transitionend", { bubbles: true })
     Object.assign(endEv, { propertyName: "transform" })
     activeFrame.dispatchEvent(endEv)
   })
   assert.equal(shell.getAttribute("data-phone-window"), null, "completing active Desk 2 swipe returns to Desk")
+  assert.deepEqual([dock.style.transform, dock.style.opacity, prompt.style.transform], ["", "", ""], "the Desk's own rules hold the bars again")
   assert.equal(activeHome.dataset.homeDragging, undefined)
   assert.equal(activeFrame.dataset.homeDragging, undefined)
 })

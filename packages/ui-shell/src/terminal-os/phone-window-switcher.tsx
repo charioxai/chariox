@@ -10,6 +10,7 @@ import { StartButton } from "./start-button.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { leaveMoving } from "./phone-leave.js"
+import { arriveWindow, readyWindow } from "./phone-window-arrive.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 import { isDeliberateSwipeUp, isUpwardSwipeLock, SWIPE_CANCEL_X_PX, useOverviewSwipeClose } from "./use-overview-swipe-close.js"
@@ -62,6 +63,9 @@ export type PhoneWindowSwitcherProps = {
   dismiss: () => void; start: () => void; totals: PersonAgentTotals; status: (tab: WindowTab) => string | undefined; prewarm?: boolean
 }
 
+// The list has come in and its cards stand still.
+const LIST_AT_REST_MS = 320
+
 export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow, dismiss, start, totals, status, prewarm = false }: PhoneWindowSwitcherProps) {
   const surface = useRef<HTMLDivElement>(null)
   const track = useRef<HTMLDivElement>(null)
@@ -99,6 +103,7 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
       return
     }
     closingRef.current = true
+    arriveWindow(layer, winId)
     let done = false
     const finish = () => {
       if (done) return
@@ -175,6 +180,12 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
       setSelected(centered()?.card.dataset.phoneCard ?? null)
     }
   }, [windows, selected, prewarm])
+  useEffect(() => {
+    if (prewarm) return
+    let rest: (() => void) | undefined
+    const timer = setTimeout(() => { rest = readyWindow(surface.current, selected) }, LIST_AT_REST_MS)
+    return () => { clearTimeout(timer); rest?.() }
+  }, [prewarm, selected])
   // A chosen card has already moved into its window.
   useLayoutEffect(() => {
     const layer = prewarm ? null : surface.current?.closest<HTMLElement>(".phone-switcher-layer")
