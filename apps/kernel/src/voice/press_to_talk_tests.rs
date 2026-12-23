@@ -664,3 +664,51 @@ async fn the_answer_is_said_piece_by_piece_and_the_player_is_waited_for() {
         "{args}"
     );
 }
+
+/// A player that takes no sound, or takes it and never ends.
+async fn hangs(takes: &str, sound: usize) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = crate::test_support::TestTempDir::new("press-to-talk-hanging-player");
+    let (player, number) = (temp.path().join("pw-play"), temp.path().join("number"));
+    let script = format!(
+        "#!/bin/sh\necho $$ > '{0}.n'; mv '{0}.n' '{0}'\n{takes} exec sleep 600\n",
+        number.display()
+    );
+    std::fs::write(&player, script).unwrap();
+    std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // 400 000 bytes last 0.4 s here and do not fit into the pipe.
+    let mut speaker = Speaker::start(&player, temp.path(), 500_000).unwrap();
+    while !number.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let process = std::fs::read_to_string(&number).unwrap().trim().to_owned();
+    let started = std::time::Instant::now();
+    let given = speaker.say(&vec![0; sound]).await;
+    assert_eq!(given.is_ok(), sound == 2_000);
+    speaker.finish().await;
+    let waited = started.elapsed();
+    assert!(
+        waited > PLAYER_LATE && waited < PLAYER_LATE * 2,
+        "{takes}{sound}: {waited:?}"
+    );
+    let runs = || {
+        std::fs::read_to_string(format!("/proc/{process}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+    };
+    for _ in 0..100 {
+        if !runs() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!runs(), "the player still runs");
+}
+
+#[tokio::test]
+async fn a_player_that_hangs_is_ended_and_nobody_waits_for_it() {
+    tokio::join!(
+        hangs("cat > /dev/null;", 2_000),
+        hangs("", 2_000),
+        hangs("", 400_000)
+    );
+}

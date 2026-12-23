@@ -19,6 +19,7 @@ use crate::dictation::streaming::{
 };
 use crate::error::DaemonError;
 use crate::local::{LockTalk, LockTalkState};
+use crate::runtime::bounded_process::AsyncChildOwner as _;
 
 /// A press in a pocket: nobody speaks, and the microphone goes off again.
 pub(crate) const NOBODY_SPEAKS: Duration = Duration::from_secs(6);
@@ -168,7 +169,13 @@ fn compare_voice(
 pub(crate) struct Speaker {
     sound: tokio::process::ChildStdin,
     process: tokio::process::Child,
+    bytes_a_second: u32,
+    /// When everything it was given so far is heard, if it plays without a break.
+    heard_by: Instant,
 }
+
+/// A player that is this much late has stopped playing: its sound device is gone, or it hangs.
+const PLAYER_LATE: Duration = Duration::from_secs(5);
 
 impl Speaker {
     pub(crate) fn start(player: &Path, runtime_dir: &Path, rate: u32) -> std::io::Result<Self> {
@@ -182,19 +189,33 @@ impl Speaker {
             .kill_on_drop(true)
             .spawn()?;
         let sound = process.stdin.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
-        Ok(Self { sound, process })
+        Ok(Self {
+            sound,
+            process,
+            bytes_a_second: rate * 2,
+            heard_by: Instant::now(),
+        })
     }
 
     pub(crate) async fn say(&mut self, sound: &[u8]) -> std::io::Result<()> {
-        self.sound.write_all(sound).await?;
-        self.sound.flush().await
+        let lasts = sound.len() as f64 / f64::from(self.bytes_a_second.max(1));
+        self.heard_by = self.heard_by.max(Instant::now()) + Duration::from_secs_f64(lasts);
+        let give = async {
+            self.sound.write_all(sound).await?;
+            self.sound.flush().await
+        };
+        tokio::time::timeout_at(self.heard_by + PLAYER_LATE, give)
+            .await
+            .map_err(|_| std::io::ErrorKind::TimedOut)?
     }
 
-    /// Waits until everything was heard.
+    /// Waits until everything was heard, but not for a player that hangs: that one is ended.
     pub(crate) async fn finish(mut self) {
         drop(self.sound);
         // A failure: the answer is still on the screen.
-        let _ = self.process.wait().await;
+        let _ =
+            tokio::time::timeout_at(self.heard_by + PLAYER_LATE, self.process.supervised_wait())
+                .await;
     }
 }
 
