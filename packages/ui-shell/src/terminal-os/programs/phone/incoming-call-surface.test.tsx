@@ -3114,3 +3114,29 @@ test("row 1553 failed incoming-call guidance keeps the text and shows the error 
   assert.doesNotMatch(note.textContent ?? "", /Sent to call agent/i)
   assert.match(note.textContent ?? "", /Couldn’t hand the call to your agent.*No call agent set/i)
 })
+
+test("row 1553 failed Decline on raw browser fetch error tells the person to try again instead of leaking Failed to fetch", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c-fetch-err", "+491705550101", "Anna")]
+  const send = phoneKernel.send.bind(phoneKernel)
+  phoneKernel.send = (async (request: KernelRequest) => {
+    if ("RespondToInteraction" in request) throw new TypeError("Failed to fetch")
+    return send(request)
+  }) as typeof phoneKernel.send
+
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+
+  const screen = () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c-fetch-err']")
+  assert.ok(screen())
+  await shell.click("[data-incoming-call-fullscreen='call-ring-c-fetch-err'] [data-choice-id='decline']")
+  await settle()
+  const alert = screen()?.querySelector<HTMLElement>("[data-call-action-error]")
+  assert.ok(alert, "failed Decline shows an actionable alert on the call screen")
+  assert.equal(alert.textContent, "Couldn’t decline the call. Try again.")
+  assert.doesNotMatch(alert.textContent ?? "", /Failed to fetch/i)
+})
