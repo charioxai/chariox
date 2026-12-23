@@ -7624,3 +7624,26 @@ test("Row 1768: a closed connection does not count as a page that is being left"
   const { connection } = host.browser; host.browser.connection = { isOpen: () => false };
   try { assert.equal(await host.leaving(command), false); } finally { host.browser.connection = connection; }
 }, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title>", delay_ms: 6000 } }));
+// Row 1835: a scroll waited for that page too, 5 s, and everything else in the Browser behind it.
+const tallLeavingPage = `${leavingPage}<div style="height:4000px">tall</div>`;
+test("Row 1835: scrolling a page that is being left is answered at once and holds nothing up", () => mirrored(tallLeavingPage, async context => {
+  const { snapshot, field } = await beginLeaving(context), { input, host, tab_id, generation } = context;
+  for (const y of [100, 200, 300]) { const { outcome, ms } = await timed(input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y })); assert.equal(outcome, "taken"); assert.ok(ms < 1500, `a scroll was answered in ${ms} ms`); }
+  assert.equal(host.busyInputs.parked("adapter"), 1, "only the newest place waits");
+  assert.match((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "Z" }))).outcome, /mirror_policy_stale/, "typing still goes back to its viewer");
+  const at = performance.now(), origin = new URL(host.tabs.get(tab_id).url).origin;
+  await host.request({ op: "navigate", tab_id, generation, url: `${origin}/elsewhere` });
+  for (let i = 0; i < 200 && await context.evaluate("location.pathname").catch(() => "") !== "/elsewhere"; i++) await settle(20);
+  assert.ok(performance.now() - at < 3000, `the new address was there after ${performance.now() - at} ms`);
+  for (let i = 0; i < 60 && host.busyInputs.parked("adapter"); i++) await settle(50);
+  assert.equal(host.busyInputs.parked("adapter"), 0); assert.equal(await context.evaluate("scrollY"), 0, "the next page stands at its top");
+}, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title>", delay_ms: 30000 }, "/elsewhere": { type: "text/html", body: '<!doctype html><title>elsewhere</title><div style="height:4000px">tall</div>' } }));
+test("Row 1835: after a load that comes to nothing the page that stays stands where it was scrolled to, and so after a second one", () => mirrored(tallLeavingPage, async context => {
+  const { snapshot, field } = await beginLeaving(context), { input, evaluate, requested, host } = context, to = y => timed(input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y }));
+  const stands = async y => { const at = performance.now(); while (performance.now() - at < 9000) { if (await evaluate("scrollY") === y) return true; await settle(50); } return false; };
+  for (const y of [100, 300]) { const { outcome, ms } = await to(y); assert.equal(outcome, "taken"); assert.ok(ms < 1500, `a scroll was answered in ${ms} ms`); }
+  assert.ok(await stands(300), "the newest place arrives once the page answers again");
+  requested.length = 0; await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);
+  assert.ok((await to(700)).ms < 1500); assert.ok(await stands(700));
+  assert.equal(host.busyInputs.parked("adapter"), 0); assert.equal((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "a" }))).outcome, "taken"); assert.equal(await evaluate("document.querySelector('#f').value"), "a");
+}, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 3000 } }));

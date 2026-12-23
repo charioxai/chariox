@@ -181,7 +181,7 @@ export class KernelBrowserHost {
     let tick = timestamp();
     setInterval(() => { const now = timestamp(), late = now - tick - 100; tick = now; if (late > 400) this.timing('node_loop_stall', now - late); }, 100).unref();
     this.leavingProbes = new WeakMap();
-    this.busyInputs = new BusyInputQueue(this.requestNow.bind(this), command => this.parkedState(command.observed_by ?? "adapter"), { lane: command => this.inputLane(command), refusal: command => this.leavingFrame(command) && heldByViewer(command) ? leavingRefusal() : null, sameDocument: command => command.generation === this.generation && typeof command.document_id === 'string' && this.tabs.get(command.tab_id)?.document_id === command.document_id, event: (name, cause) => this.timing(cause ? hostErrorLabel(cause).replace('host_error', `busy_${name} by`) : `busy_${name}`, timestamp()) });
+    this.busyInputs = new BusyInputQueue(this.requestNow.bind(this), command => this.parkedState(command.observed_by ?? "adapter"), { lane: command => this.inputLane(command), away: command => Boolean(this.leavingFrame(command)), refusal: command => this.leavingFrame(command) && heldByViewer(command) ? leavingRefusal() : null, sameDocument: command => command.generation === this.generation && typeof command.document_id === 'string' && this.tabs.get(command.tab_id)?.document_id === command.document_id, event: (name, cause) => this.timing(cause ? hostErrorLabel(cause).replace('host_error', `busy_${name} by`) : `busy_${name}`, timestamp()) });
     this.retiredEpochs = new Map();
     this.chromium = chromium;
     // MP-08/MP-10/MP-11 (§2b): the native Chrome window binding and its input arbiter.
@@ -1862,7 +1862,7 @@ export class KernelBrowserHost {
     let probe = this.leavingProbes.get(frame);
     if (!probe) {
       probe = { until: performance.now() + LEAVING_PROBE_MS, answered: false };
-      probe.done = frame.connection.send('Runtime.evaluate', { expression: '0' }, frame.sessionId, { timeoutMs: null }).then(() => { probe.answered = true; }, () => { this.leavingProbes.delete(frame); });
+      probe.done = frame.connection.send('Runtime.evaluate', { expression: '0' }, frame.sessionId, { timeoutMs: null }).then(() => { probe.answered = true; this.busyInputs.wake(); }, () => { this.leavingProbes.delete(frame); });
       this.leavingProbes.set(frame, probe);
     }
     const left = probe.until - performance.now();
@@ -1886,10 +1886,12 @@ export class KernelBrowserHost {
     if (acting) this.noteAgentBusy(acting, 1);
     try {
       // Refused at once, so nothing else waits behind it: its viewer keeps it in order and repeats it, to the next page or to this one.
-      if (command.op === 'input' && person && (heldByViewer(command) || passingBy(command)) && await this.leaving(command)) {
+      if (command.op === 'input' && person && await this.leaving(command)) {
         this.timing('busy_input_page_leaving', timestamp());
         if (heldByViewer(command)) throw leavingRefusal();
-        return this.parkedState(command.observed_by ?? "adapter"); // a pointer passing over a page that goes away moves nothing
+        if (passingBy(command)) return this.parkedState(command.observed_by ?? "adapter"); // a pointer passing over a page that goes away moves nothing
+        // Row 1835: a scroll or a form choice waits here from the start, not after a fence of 5 s: carried out if this page stays.
+        return this.busyInputs.hold(command.observed_by ?? "adapter", command, options);
       }
       return await (command.op === "input" && person
         ? this.busyInputs.submit(command.observed_by ?? "adapter", command, options) : this.requestNow(command, options));

@@ -155,3 +155,14 @@ test('Row 1768: an input whose page went away while it waited is refused, not pa
  assert.deepEqual(await queue.submit('terminal:b', { id: 'Z', held: true }), { parked: true }, 'a page that is only busy still parks');
  queue.stop();
 });
+// Row 1835: a scroll on a page that may be going away waits here from the start; asked first, that page held everything else up for 5 s.
+test('Row 1835: a scroll for a page that is being left waits unasked, only its newest place, and goes when the page answers again', async () => {
+ const events = [], ran = []; let away = true; const at = (node_id, y) => ({ tab_id: 't', document_id: 'd', input: { kind: 'mirror', action: { kind: 'scroll_to', node_id, x: 0, y } } });
+ const queue = new BusyInputQueue(async command => { ran.push(command.input.action); return {}; }, () => ({ parked: true }), { retryMs: 5, away: () => away, event: name => events.push(name) });
+ for (const command of [at(null, 10), at(null, 20), at(null, 30), at('list', 5)]) assert.deepEqual(queue.hold('terminal:a', command), { parked: true });
+ await new Promise(resolve => setTimeout(resolve, 40));
+ assert.deepEqual(ran, [], 'that page is not asked'); assert.equal(queue.parked('terminal:a'), 2);
+ away = false; queue.wake(); await new Promise(resolve => setTimeout(resolve, 20));
+ assert.deepEqual(ran.map(({ node_id, y }) => [node_id, y]), [[null, 30], ['list', 5]]); assert.equal(queue.parked('terminal:a'), 0);
+ queue.stop();
+});
