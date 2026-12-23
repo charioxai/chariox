@@ -3,7 +3,7 @@
 import { copyDisplayReceive } from "./browser-display-receive-timing.js"
 import { isRetiredBrowserLifecycleFailure } from "./browser-kernel-errors.js"
 import { createRelayKeypair, type RelayKeypair } from "./relay-crypto.js"
-import type { BrowserKernelRequestCorrelation, KernelSocketLane } from "./browser-kernel-request-correlation.js"
+import type { BrowserKernelRequestCorrelation } from "./browser-kernel-request-correlation.js"
 import type { RelayEventFrame, RelayTarget } from "./browser-kernel-transport.js"
 
 export type BrowserDisplayRecovery = {binding:Record<string,unknown>;release:()=>Promise<void>;activate:()=>Promise<void>}
@@ -15,19 +15,8 @@ type DisplayBinding = {
   active?:boolean; held?:RelayEventFrame[]; heldBytes?:number
 }
 
-/** Row 1448: pictures and what the viewer sends for them share one socket, and the person's clicks and keys take another.
- * On a line with jitter or loss a click waited behind every small confirmation written before it. */
-export const browserDisplayLane = "inventory_event" satisfies KernelSocketLane
-
-const displayStreamOps = new Set(["display_next", "display_ack"])
-/** Requests that belong to a registered display's own socket. */
-export function isDisplayStreamRequest(request: unknown): boolean {
-  const op = (request as {KernelBrowser?:{command?:{op?:unknown}}} | null)?.KernelBrowser?.command?.op
-  return typeof op === "string" && displayStreamOps.has(op)
-}
-
 /** Delivery registration only. The kernel owns the stream and actor admission.
- * Registration and credits share the display lane's socket and one sender keypair;
+ * Registration and credits share the control socket and one sender keypair;
  * fresh relay IDs fence events from a retired socket without session cursors. */
 export class BrowserKernelDisplayTransport {
   private displays = new Map<string, DisplayBinding>()
@@ -124,8 +113,6 @@ export class BrowserKernelDisplayTransport {
     await this.deps.handleEvent(admittedFrame,binding.eventPeer,binding.keypair.privateKey, () => this.routes.get(frame.subscription_id) === binding && this.displays.get(binding.id) === binding && !binding.ready)
   }
 
-  owns(relayId: string): boolean { return this.routes.has(relayId) }
-
   disconnected(): boolean {
     // Registrations have no command envelope and cannot replay as control RPCs.
     this.deps.pending.rejectWhere(p=>p.requestKind==="BrowserDisplaySubscribe"||p.requestKind==="BrowserDisplayUnsubscribe"||p.requestKind==="BrowserDisplayResume","Browser display connection changed")
@@ -181,7 +168,7 @@ export class BrowserKernelDisplayTransport {
         : kind==="BrowserDisplaySubscribe"||kind==="BrowserDisplayResume"
           ? isRetiredBrowserLifecycleFailure
           : undefined
-      this.deps.pending.register({lane:browserDisplayLane,requestId,requestKind:kind,...(expectedFailure?{expectedFailure}:{}),resolve,reject,relayPrivateKey:binding.keypair.privateKey,relayDaemonPublicKey:binding.peer,timeoutMs:30_000,timeoutMessage:"Browser display registration timed out"})
+      this.deps.pending.register({lane:"control",requestId,requestKind:kind,...(expectedFailure?{expectedFailure}:{}),resolve,reject,relayPrivateKey:binding.keypair.privateKey,relayDaemonPublicKey:binding.peer,timeoutMs:30_000,timeoutMessage:"Browser display registration timed out"})
       try {socket.send(JSON.stringify({...frame(),request_id:requestId}))}
       catch(error){this.deps.pending.delete(requestId);reject(error)}
     })
