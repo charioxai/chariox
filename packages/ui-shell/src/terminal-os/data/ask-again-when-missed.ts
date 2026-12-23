@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { announcesMissedEvents, type KernelId, type Navigator } from "@chariox/terminal-domain"
+import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
 /**
  * Starts `ask` with `start`, and starts it afresh when the machine's link announces that its events have a gap (a reconnect,
  * or the unlock of the device's screen) and the last question got no answer. Returns what ends it.
  */
 export function askAgainWhenMissed(
-  navigator: Pick<Navigator, "openViewLink">,
+  navigator: Pick<Navigator, "onMissedEvents">,
   kernelId: KernelId,
   ask: () => Promise<unknown>,
   start: (run: () => Promise<unknown>) => () => void,
@@ -34,12 +34,10 @@ export function askAgainWhenMissed(
     stop()
     stop = start(run)
   }
-  const link = navigator.openViewLink(kernelId)
-  const stopEvents = link.onEvent(event => {
-    if (!announcesMissedEvents(event)) return
+  const stopEvents = navigator.onMissedEvents(kernelId, () => {
     if (asking) missed = true
     else if (failed) begin()
   })
   begin()
-  return () => { ended = true; stop(); stopEvents(); void link.close() }
+  return () => { ended = true; stop(); stopEvents() }
 }

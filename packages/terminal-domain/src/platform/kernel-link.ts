@@ -108,6 +108,10 @@ export function announcesMissedEvents(event: KernelEventRecord): boolean {
   return !(resume.source === "carrier_switch" && resume.resumed_from_event_id !== null && resume.resumed_from_event_id !== undefined)
 }
 
+/** Whether the event is the shared link's word that this device's own screen was unlocked, so its kernel answers and sends again. */
+export const announcesUnlock = (event: KernelEventRecord): boolean =>
+  event.event === "transport_resumed" && (event as { readonly source?: unknown }).source === "device_unlocked"
+
 /** The state of a device's own screen lock that a `kernel_resource_changed` event carries; null for every other event. */
 export function deviceLockedIn(event: KernelEventRecord): boolean | null {
   const change = event as { readonly resource?: unknown; readonly body?: { readonly snapshot?: { readonly data?: { readonly result?: { readonly op?: unknown; readonly lock?: { readonly locked?: unknown; readonly enforced_for_client?: unknown } } } } } }

@@ -161,6 +161,11 @@ export interface Navigator {
   pinRoom(kernelId: KernelId, roomId: string, pinned: boolean): Promise<KernelChangeResult>
   /** A lease on the shared link for one view of a Room that talks to the kernel itself; the view closes it. */
   openViewLink(kernelId: KernelId): KernelLink
+  /**
+   * Called when events of a kernel may have been missed (`announcesMissedEvents`), so what failed or stopped meanwhile is asked for again.
+   * It follows the Navigator's own link, also after that link was replaced.
+   */
+  onMissedEvents(kernelId: KernelId, listener: (event: KernelEventRecord) => void): () => void
   /** A native Files subscription owns its watch set and closes this dedicated event link. */
   openFileWatchLink(kernelId: KernelId): KernelLink
   /** What this person's client remembers (the data layer); none when nothing is remembered. */
@@ -305,6 +310,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   let machinesFrom: KernelId | null = null
   /** Kernels that refused the machine list: they are not asked again. */
   const machinesRefused = new Set<KernelId>()
+  const missedEventListeners = new Map<KernelId, Set<(event: KernelEventRecord) => void>>()
   /** Every change of the kernels also records what the machine list says of each machine. */
   const updateKernels = (change: (state: KernelsState) => KernelsState) => kernels.update(state => applyRemoteProtocols(applyMachinePresence(change(state), machines.get(), now()), machineKernelProtocols(machines.get())))
   const retryDelay = (kernelId: KernelId) => automaticKernelRetryDelay(kernels.get().byId[kernelId])
@@ -805,6 +811,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     if (machinesFrom === kernelId) connection.machines.hear(event)
     if (event.event === "client_catalog_changed" || event.event === "room_list_changed") { connection.inventory.revalidate("changed"); return }
     if (announcesMissedEvents(event)) {
+      for (const listener of [...missedEventListeners.get(kernelId) ?? []]) listener(event)
       connection.staleSnapshot = connection.staleSnapshot ?? connection.snapshot
       connection.snapshot = null
       if (connection.inventory.reading()) connection.readInvalidated = true
@@ -1235,6 +1242,13 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     toolLoading,
     browserH264,
     openViewLink: kernelId => openKernelLink(kernelId),
+    onMissedEvents(kernelId, listener) {
+      // Its own entry per call, so two views that pass the same function do not end each other.
+      const held = (event: KernelEventRecord) => listener(event)
+      const listeners = missedEventListeners.get(kernelId) ?? new Set()
+      missedEventListeners.set(kernelId, listeners.add(held))
+      return () => { listeners.delete(held) }
+    },
     openFileWatchLink: kernelId => deps.openKernelLink(kernelId),
     data,
     watchKernelResource(kernelId, resource, params, feedParams, show) {

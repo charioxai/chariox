@@ -11,7 +11,7 @@ export const StoreAvailable = createContext(false)
 
 // The machine checks signatures, expiry and its own registry settings. A remembered
 // catalog can keep a window open but does not prove a registry is still reachable.
-export function useReachableStores(navigator: Pick<Navigator, "requestKernel" | "openViewLink">, machines: readonly OutlineKernel[]) {
+export function useReachableStores(navigator: Pick<Navigator, "requestKernel" | "onMissedEvents">, machines: readonly OutlineKernel[]) {
   const eligible = machines.filter(machine => !machine.shared && machine.connectivity.state === "connected")
     .map(machine => machine.id).join("\n")
   const [available, setAvailable] = useState<ReadonlySet<KernelId>>(new Set())

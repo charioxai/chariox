@@ -105,7 +105,7 @@ const emptyKernelsStore = {
 export interface LocalUiContinuityOptions {
   readonly kernelId: KernelId | null
   readonly identity: Pick<Identity, "principal"> & Partial<Pick<Identity, "generation">>
-  readonly navigator: Pick<Navigator, "requestKernel" | "openViewLink"> & Partial<Pick<Navigator, "kernels">>
+  readonly navigator: Pick<Navigator, "requestKernel" | "onMissedEvents"> & Partial<Pick<Navigator, "kernels">>
   readonly storage: ClientStorage
   readonly session: ShellSession
   readonly debounceMs?: number
