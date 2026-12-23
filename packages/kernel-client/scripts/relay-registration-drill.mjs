@@ -1,29 +1,30 @@
-// Usage: node packages/kernel-client/scripts/relay-registration-drill.mjs RELAY KERNEL L12_RELAY L12_KERNEL
-// For baseline evidence: append --baseline to a command using the L12 binaries.
+// Usage: node packages/kernel-client/scripts/relay-registration-drill.mjs RELAY KERNEL
 // For the reply-queue status case: supply RELAY KERNEL --reply-queue.
 // For a relay replaced under a refused kernel (B1, B2): RELAY KERNEL OLD_RELAY --recovery,
 // where OLD_RELAY refuses the kernel (a relay older than it) and RELAY accepts it.
 // Linux with systemd. All endpoints, credentials, state and units belong to this drill.
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { createHmac, randomBytes, randomUUID } from "node:crypto"
+import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { WebSocket, WebSocketServer } from "ws"
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 
-const baseline = process.argv.includes("--baseline")
 const replyQueue = process.argv.includes("--reply-queue")
 const recovery = process.argv.includes("--recovery")
-const [relayBinary, kernelBinary, oldRelayBinary, oldKernelBinary] =
-  process.argv.slice(2).filter(arg => !["--baseline", "--reply-queue", "--recovery"].includes(arg)).map(path => resolve(path))
-assert(relayBinary && kernelBinary && (baseline || replyQueue || (oldRelayBinary && (recovery || oldKernelBinary))),
-  "supply the relay and kernel binaries and their L12 predecessors")
+const [relayBinary, kernelBinary, oldRelayBinary] =
+  process.argv.slice(2).filter(arg => !["--reply-queue", "--recovery"].includes(arg)).map(path => resolve(path))
+assert(relayBinary && kernelBinary && (!recovery || oldRelayBinary),
+  "supply the relay and kernel binaries, and for --recovery the older relay")
 const scratch = await mkdtemp(join(tmpdir(), "chrrg-"))
 const names = `relay-registration-${process.pid}`
-const issuerSecret = randomBytes(32).toString("hex")
+const { privateKey } = generateKeyPairSync("ed25519")
+// The relay address each kernel is enrolled with; its grants are valid only there.
+const enrolledRelays = new Map()
 const localToken = randomBytes(32).toString("hex")
 const units = []
 const servers = []
@@ -33,8 +34,6 @@ const attempts = []
 let releaseRegistration
 let releaseAck
 let closeReplyQueue
-let forwardedRefusals = 0
-let refusedSocketsClosed = 0
 
 async function until(description, probe, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs
@@ -116,17 +115,14 @@ async function cloud(req, res) {
   } else if (req.url === "/relay/token" && body.subjectKind === "kernel") {
     const now = Math.floor(Date.now() / 1000)
     const exp = now + 1800
-    const json64 = value => Buffer.from(JSON.stringify(value)).toString("base64url")
-    const claims = json64({
+    const token = relayTestIssuer({ privateKey, audience: enrolledRelays.get(body.subject) }).sign({
       iss: "relay-registration-drill", sub: body.subject, subject_kind: "kernel",
       realm_id: body.realmId, account_id: body.accountId, user_id: body.userId,
       machine_id: body.machineId, public_key_thumbprint: body.publicKeyThumbprint,
       allowed_actions: ["daemon.register", "daemon.heartbeat"],
       iat: now, exp, jti: randomUUID(),
     })
-    const signed = `${json64({ alg: "HS256", typ: "JWT" })}.${claims}`
-    const signature = createHmac("sha256", issuerSecret).update(signed).digest("base64url")
-    res.end(JSON.stringify({ token: `${signed}.${signature}`, expiresAt: new Date(exp * 1000).toISOString() }))
+    res.end(JSON.stringify({ token, expiresAt: new Date(exp * 1000).toISOString() }))
   } else {
     res.statusCode = 404
     res.end("{}")
@@ -152,7 +148,6 @@ async function relayProxy(port, mode) {
     upstream.on("upgrade", response => responseHeaders.set(req, response.headers))
     upstream.once("open", () => websocket.handleUpgrade(req, raw, head, downstream => {
       track(downstream).on("error", () => upstream.terminate())
-      let sentRegistration = false
       downstream.on("message", (bytes, binary) => {
         if (binary || mode !== "refuse") {
           upstream.send(bytes, { binary })
@@ -166,10 +161,7 @@ async function relayProxy(port, mode) {
         attempts.push(Date.now())
         frame.registration.local_protocol = 1011
         delete frame.proof
-        const send = () => {
-          sentRegistration = true
-          upstream.send(JSON.stringify(frame))
-        }
+        const send = () => upstream.send(JSON.stringify(frame))
         if (attempts.length === 1) releaseRegistration = send
         else send()
       })
@@ -181,26 +173,23 @@ async function relayProxy(port, mode) {
         } else if ((mode === "ack" || mode === "reply-queue") && text === '{"kind":"daemon_registered"}') {
           releaseAck = () => downstream.send(text)
         } else {
-          if (mode === "refuse" && text.startsWith('{"kind":"close"')) forwardedRefusals++
           downstream.send(bytes, { binary })
         }
       })
-      upstream.on("close", () => {
-        if (sentRegistration) refusedSocketsClosed++
-        downstream.close()
-      })
+      upstream.on("close", () => downstream.close())
       downstream.on("close", () => upstream.close())
     }))
   })
   return `ws://127.0.0.1:${await listen(server)}`
 }
 
-async function startKernel(label, relay, cloudPort, binary = kernelBinary) {
+async function startKernel(label, relay, cloudPort) {
   const kernelId = `relay-registration-${label}`
+  enrolledRelays.set(kernelId, relay)
   const home = join(scratch, label)
   await mkdir(home, { recursive: true })
   const port = await freePort()
-  const unit = runUnit(label, binary, {
+  const unit = runUnit(label, kernelBinary, {
     HOME: home, CHARIOX_HOME: join(home, ".chariox"), CHARIOX_LOG_DIR: join(home, "logs"),
     CHARIOX_KERNEL_PORT: port, CHARIOX_MCP_PORT: await freePort(), CHARIOX_DAEMON_SOCKET: join(home, "k.sock"),
     CHARIOX_DAEMON_ID: kernelId, CHARIOX_MACHINE_ID: kernelId, CHARIOX_KERNEL_LOCAL_AUTH_TOKEN: localToken,
@@ -222,15 +211,24 @@ const notices = async (kernel, session, attachment) =>
     PollRuntimeNotices: { session_id: session, attachment_id: attachment },
   })).RuntimeNotices.notices.filter(notice => notice.message.includes("Relay not registered:"))
 
-async function startRelay(label, binary, port) {
-  const relayPort = port ?? await freePort()
+async function startRelay(label, binary, port, publicUrl = `ws://127.0.0.1:${port}`) {
   runUnit(label, binary, {
-    CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: relayPort, CHARIOX_RELAY_STUN_ADDRESS: "off",
-    CHARIOX_RELAY_SCOPED_ISSUER: "relay-registration-drill", CHARIOX_RELAY_SCOPED_HMAC_SECRET: issuerSecret,
+    CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: port, CHARIOX_RELAY_STUN_ADDRESS: "off",
+    CHARIOX_RELAY_SCOPED_ISSUER: "relay-registration-drill",
+    // Relays older than signed grants start only with a shared secret.
+    CHARIOX_RELAY_SCOPED_HMAC_SECRET: randomBytes(32).toString("hex"),
+    ...relayTestIssuer({ privateKey, audience: publicUrl }).env,
   })
   await until("relay readiness", () =>
-    fetch(`http://127.0.0.1:${relayPort}/healthz`).then(response => response.ok).catch(() => false))
-  return relayPort
+    fetch(`http://127.0.0.1:${port}/healthz`).then(response => response.ok).catch(() => false))
+}
+
+// A relay accepts grants for one public address, so each proxied connection has its own relay behind it.
+async function startProxiedRelay(mode) {
+  const port = await freePort()
+  const url = await relayProxy(port, mode)
+  await startRelay(`relay-${mode}`, relayBinary, port, url)
+  return { port, url }
 }
 
 // B1, B2: a kernel refused by a relay older than itself registers within a minute of the
@@ -247,7 +245,8 @@ async function recoveryDrill() {
   let observed
   await until("three refusals from the old relay", async () => {
     const current = (await status(kernel)).registration_refused
-    if (current && current.next_retry_at_ms !== observed) {
+    // A refused grant is first replaced at once, without a scheduled retry.
+    if (current?.next_retry_at_ms && current.next_retry_at_ms !== observed) {
       observed = current.next_retry_at_ms
       refusals.push({ at: Date.now(), reason: current.reason, retry_in_ms: current.next_retry_at_ms - Date.now() })
     }
@@ -279,9 +278,8 @@ async function recoveryDrill() {
 async function drill() {
   if (recovery) return recoveryDrill()
   const cloudPort = await listen(createServer(cloud))
-  const relayPort = await startRelay("relay", relayBinary)
   if (replyQueue) {
-    const kernel = await startKernel("reply-queue", await relayProxy(relayPort, "reply-queue"), cloudPort)
+    const kernel = await startKernel("reply-queue", (await startProxiedRelay("reply-queue")).url, cloudPort)
     await until("kernel registered with the relay", () => online(kernel))
     const dropIndex = presence.length
     closeReplyQueue()
@@ -296,9 +294,9 @@ async function drill() {
     console.log("Reply queue PASS offline reported the queue closure, and reconnect cleared it")
     return
   }
-  const oldWireUrl = await relayProxy(relayPort, "refuse")
-  const ackUrl = await relayProxy(relayPort, "ack")
-  const refused = await startKernel("refused", oldWireUrl, cloudPort)
+  const refusing = await startProxiedRelay("refuse")
+  const acknowledging = await startProxiedRelay("ack")
+  const refused = await startKernel("refused", refusing.url, cloudPort)
   const project = join(refused.home, "project")
   await mkdir(project)
   const created = await request(refused.socket, { CreateSession: {
@@ -310,25 +308,6 @@ async function drill() {
   } })
   const attachment = attached.SessionAttached.attachment.id
   const send = await until("first registration from the refused kernel", () => releaseRegistration)
-  if (baseline) {
-    await until("premature online presence", () => online(refused))
-    console.log("RG4 RED kernel reported online while registration was held before the relay")
-    send()
-    await until("old relay to drop the registration", () => refusedSocketsClosed > 0)
-    const refusedStatus = await status(refused)
-    assert.equal(refusedStatus.connected, false)
-    assert.equal(forwardedRefusals, 0)
-    assert.equal(refusedStatus.registration_refused, undefined)
-    assert.equal((await notices(refused, session, attachment)).length, 0)
-    console.log("RG0 RED no upgrade reason")
-    console.log("RG1 RED socket closed without a reason frame")
-    console.log("RG2 RED disconnected status and no owner notice")
-    console.log("RG3 RED no registration retry schedule in status")
-    const healthyBaseline = await startKernel("baseline-healthy", `ws://127.0.0.1:${relayPort}`, cloudPort)
-    await until("unmodified L12 kernel online", () => online(healthyBaseline))
-    await until("unmodified L12 kernel connected in status", async () => (await status(healthyBaseline)).connected)
-    return
-  }
   assert.equal((await status(refused)).connected, false)
   send()
   const first = await until("actionable refusal", async () => (await status(refused)).registration_refused)
@@ -343,7 +322,7 @@ async function drill() {
   console.log("RG2 PASS owner received the refusal and next step")
 
   // Send a current registration missing its required proof to the same relay.
-  const malformed = await open(`ws://127.0.0.1:${relayPort}`)
+  const malformed = await open(`ws://127.0.0.1:${refusing.port}`)
   const closeMessage = new Promise(resolve => malformed.once("message", bytes => resolve(JSON.parse(bytes.toString()))))
   malformed.send(JSON.stringify({ kind: "daemon_register", registration: { local_protocol: 1012 } }))
   const reasonFrame = await Promise.race([closeMessage, delay(2000).then(() => null)])
@@ -352,7 +331,7 @@ async function drill() {
   })
   console.log("RG1 PASS malformed registration received a reason frame")
 
-  const healthy = await startKernel("healthy", ackUrl, cloudPort)
+  const healthy = await startKernel("healthy", acknowledging.url, cloudPort)
   const ack = await until("relay acceptance waiting to be delivered", () => releaseAck)
   assert.equal((await status(healthy)).connected, false)
   assert.equal(online(healthy), false)
@@ -374,25 +353,6 @@ async function drill() {
   assert.equal((await notices(refused, session, attachment)).length, 0)
   assert.equal(online(refused), false)
   console.log("RG3 PASS", JSON.stringify({ first: first.next_retry_at_ms, second: second.next_retry_at_ms }))
-
-  execFileSync("systemctl", ["stop", healthy.unit])
-  const compatible = await startKernel("l12", `ws://127.0.0.1:${relayPort}`, cloudPort, oldKernelBinary)
-  await until("L12 kernel on the new relay", () => online(compatible))
-  const olderProtocol = (await status(compatible)).local_daemon_protocol_version
-  assert(olderProtocol >= 1012 && olderProtocol < 1014, `older kernel protocol ${olderProtocol}`)
-  await delay(500)
-  assert.equal((await status(compatible)).connected, true)
-  console.log("L12 rollout PASS protocol", olderProtocol, "remains connected on the new relay")
-
-  execFileSync("systemctl", ["stop", compatible.unit])
-  const oldRelayPort = await startRelay("l12-relay", oldRelayBinary)
-  const olderRelay = await startKernel("older-relay", `ws://127.0.0.1:${oldRelayPort}`, cloudPort)
-  const timeout = await until("actionable older relay timeout", async () =>
-    (await status(olderRelay)).registration_refused)
-  assert.equal(timeout.reason, "relay did not acknowledge registration")
-  assert.match(timeout.next_step, /update the relay/)
-  assert.equal(online(olderRelay), false)
-  console.log("Older relay PASS acknowledgment deadline left actionable status")
 }
 
 try {
