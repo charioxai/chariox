@@ -129,7 +129,7 @@ test("row 1809: AddDialog shows sign-in start error with Try again and leaves no
 })
 
 test("row 1809: RemoveDialog shows plain-word refusal naming the Room when an account is still in use", async t => {
-  const refusal = "An agent in Room Design still uses this account. Choose another account for it or stop it, then remove."
+  const refusal = "An agent in Room Design still uses this account. Choose another account for it or delete the agent first."
   const { host } = await mountAccounts(t, [defaultProfile, secondProfile], async request => {
     if ("RemoveProviderAccountProfile" in request) {
       throw Object.assign(new Error(refusal), { code: "provider_account_in_use" })
@@ -143,11 +143,10 @@ test("row 1809: RemoveDialog shows plain-word refusal naming the Room when an ac
   const row = host.querySelector('[data-settings-account="acct-work"]')!
   await act(async () => { row.querySelector<HTMLButtonElement>('[data-action="account-options"]')!.click() })
   let removeOption: HTMLButtonElement | undefined
-  for (let i = 0; i < 20 && !removeOption; i++) {
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+  while (!removeOption) {
+    await settle()
     removeOption = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find(button => /Remove/i.test(button.textContent ?? ""))
   }
-  assert.ok(removeOption, "Remove menu item should render")
   await act(async () => { removeOption!.click() })
   await settle()
 

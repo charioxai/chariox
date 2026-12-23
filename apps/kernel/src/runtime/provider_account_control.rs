@@ -457,7 +457,7 @@ fn ensure_profile_has_no_active_agents_or_runs(
     }
     if has_active_provider_run_for_profile(runtime_state, registry, owner_user_id, &profile) {
         return Err(DaemonError::ProviderAccountInUse {
-            message: "An active run still uses this account. Stop it, then remove.".to_string(),
+            message: "An active run still uses this account. Stop it first.".to_string(),
         });
     }
     Ok(profile)
@@ -499,7 +499,7 @@ fn agents_of_removed_profile(
 ) -> Result<Vec<(String, String, String)>, DaemonError> {
     if has_active_provider_run_for_profile(runtime_state, registry, owner_user_id, profile) {
         return Err(DaemonError::ProviderAccountInUse {
-            message: "An active run still uses this account. Stop it, then remove.".to_string(),
+            message: "An active run still uses this account. Stop it first.".to_string(),
         });
     }
     let bound = bound_agent_bindings(
@@ -590,20 +590,20 @@ fn format_in_use_agents_message(bindings: &[BoundAgentBinding]) -> String {
     let plural = bindings.len() > 1;
     match (named_rooms.as_slice(), has_unnamed, plural) {
         ([room], false, false) => format!(
-            "An agent in Room {room} still uses this account. Choose another account for it or stop it, then remove."
+            "An agent in Room {room} still uses this account. Choose another account for it or delete the agent first."
         ),
         ([room], false, true) => format!(
-            "Agents in Room {room} still use this account. Choose another account for them or stop them, then remove."
+            "Agents in Room {room} still use this account. Choose another account for them or delete the agents first."
         ),
         ([], true, false) => {
-            "An agent in a Room still uses this account. Choose another account for it or stop it, then remove."
+            "An agent in a Room still uses this account. Choose another account for it or delete the agent first."
                 .to_string()
         }
         (rooms, false, _) if !rooms.is_empty() => format!(
-            "Agents in Rooms {} still use this account. Choose another account for them or stop them, then remove.",
+            "Agents in Rooms {} still use this account. Choose another account for them or delete the agents first.",
             rooms.join(", ")
         ),
-        _ => "Agents in open Rooms still use this account. Choose another account for them or stop them, then remove."
+        _ => "Agents in open Rooms still use this account. Choose another account for them or delete the agents first."
             .to_string(),
     }
 }

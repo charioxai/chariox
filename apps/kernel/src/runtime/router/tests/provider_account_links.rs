@@ -514,14 +514,16 @@ async fn row_1809_broken_unauthenticated_trial_bound_agent_falls_back_to_default
         "default",
         "bound agent must fall back to the default account"
     );
+    let notice = format!(
+        "Account \"broken-trial\" could not sign in and was removed. {} now uses the default Codex account.",
+        agent.alias().unwrap_or(agent.id())
+    );
     let notices = router
         .runtime_state()
-        .session_notices_for_test(session.id());
+        .agent_notices_for_test(session.id(), &agent_id);
     assert!(
-        notices
-            .iter()
-            .any(|text| text.contains("fell back to the default") && text.contains("broken-trial")),
-        "Room must record a clear fallback notice, got {notices:?}",
+        notices.contains(&notice),
+        "the agent whose account changed must have the notice, got {notices:?}",
     );
     router.runtime_state().shutdown_cleanup().await.unwrap();
 }
@@ -711,7 +713,7 @@ async fn row_1809_in_use_removal_refusal_names_room_in_plain_words() {
     .expect_err("linked profile in use must refuse removal");
     assert_eq!(
         error.to_string(),
-        "An agent in Room design still uses this account. Choose another account for it or stop it, then remove."
+        "An agent in Room design still uses this account. Choose another account for it or delete the agent first."
     );
     assert_eq!(
         crate::transport::kernel_protocol::map_kernel_error(&error).code,

@@ -387,26 +387,36 @@ impl KernelRuntimeOwnedState {
             .map(|descriptor| descriptor.display_name)
             .unwrap_or(provider);
         for (session_id, agent_id, agent_label) in bindings {
-            let updated = {
+            let (updated, fallback) = {
                 let mut agents = self.agent_store.write();
                 let Ok(mut agent) = agents.get_agent(agent_id) else {
                     continue;
                 };
-                if !agent.fallback_account_profile_to_default(provider_family, &matches_profile) {
+                let fallback =
+                    agent.fallback_account_profile_to_default(provider_family, &matches_profile);
+                if fallback == crate::agent::AccountFallback::default() {
                     continue;
                 }
-                agents.restore_agent(agent)
+                (agents.restore_agent(agent), fallback)
+            };
+            let change = if fallback.current {
+                format!("{agent_label} now uses the default {provider_display} account.")
+            } else if fallback.planned {
+                format!("The change planned for {agent_label} no longer uses it.")
+            } else {
+                format!(
+                    "A substitute of {agent_label} now uses the default {provider_display} account."
+                )
             };
             self.persist_agent_profile_record(&updated)?;
             let _ = self.session_snapshot(session_id);
-            self.record_notice(
+            self.record_notice_for_agent(
                 session_id,
+                None,
                 Some(agent_id),
                 self.attachment_store
                     .list_session_attachment_ids(session_id),
-                format!(
-                    "{agent_label} fell back to the default {provider_display} account because \"{profile_label}\" could not sign in and was removed."
-                ),
+                format!("Account \"{profile_label}\" could not sign in and was removed. {change}"),
             );
         }
         Ok(())

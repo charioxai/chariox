@@ -287,7 +287,8 @@ fn falling_back_to_the_default_account_drops_only_what_belongs_to_the_removed_on
         "thread-of-the-removed-account",
     ));
     bound.set_pending_profile(Some(pending("work")));
-    assert!(bound.fallback_account_profile_to_default(Some("codex"), on_removed));
+    let fallback = bound.fallback_account_profile_to_default(Some("codex"), on_removed);
+    assert!(fallback.current && !fallback.planned && !fallback.substitute);
     assert_eq!(bound.provider_account_profile(), "default");
     assert_eq!(
         bound.provider_resume_state().provider_session_id("codex"),
@@ -300,8 +301,12 @@ fn falling_back_to_the_default_account_drops_only_what_belongs_to_the_removed_on
     only_pending.set_provider_resume_state(
         crate::provider::ProviderResumeState::from_codex_thread_id("thread-of-the-kept-account"),
     );
-    only_pending.set_pending_profile(Some(pending("removed")));
-    assert!(only_pending.fallback_account_profile_to_default(Some("codex"), on_removed));
+    only_pending.set_pending_profile(Some(PendingAgentProfile {
+        model: Some("gpt-5.4".to_string()),
+        ..pending("removed")
+    }));
+    let fallback = only_pending.fallback_account_profile_to_default(Some("codex"), on_removed);
+    assert!(!fallback.current && fallback.planned && !fallback.substitute);
     assert_eq!(only_pending.provider_account_profile(), "work");
     assert_eq!(
         only_pending
@@ -309,9 +314,27 @@ fn falling_back_to_the_default_account_drops_only_what_belongs_to_the_removed_on
             .provider_session_id("codex"),
         Some("thread-of-the-kept-account")
     );
+    // The model chosen with it stays chosen, on the account the agent keeps.
+    assert_eq!(
+        only_pending.pending_profile(),
+        Some(&PendingAgentProfile {
+            model: Some("gpt-5.4".to_string()),
+            ..pending("work")
+        })
+    );
+
+    // A choice of nothing but that account leaves nothing to change.
+    only_pending.set_pending_profile(Some(PendingAgentProfile {
+        model: Some("gpt-6.1-sol".to_string()),
+        ..pending("removed")
+    }));
+    only_pending.fallback_account_profile_to_default(Some("codex"), on_removed);
     assert_eq!(only_pending.pending_profile(), None);
 
     let mut untouched = only_pending.clone();
-    assert!(!untouched.fallback_account_profile_to_default(Some("codex"), on_removed));
+    assert_eq!(
+        untouched.fallback_account_profile_to_default(Some("codex"), on_removed),
+        crate::agent::AccountFallback::default()
+    );
     assert_eq!(untouched, only_pending);
 }

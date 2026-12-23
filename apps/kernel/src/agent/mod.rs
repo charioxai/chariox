@@ -20,6 +20,7 @@ pub(crate) use service_store::agent_write_hook;
 pub use service_store::AgentServiceStore;
 pub(crate) use service_store::ProviderResumeClearOutcome;
 pub use store::AgentStore;
+pub(crate) use types::AccountFallback;
 pub use types::{
     calculate_agent_layout, generate_agent_ref, recalculate_positions, AgentInstance,
     AgentOperatingMode, AgentRef, AgentRole, AgentState, AgentSubstituteProfile,

@@ -27,6 +27,8 @@ const terminalTaskStatusNoticePatterns = [
   // A change of the agent's own settings: "Model changed to X, continuing." or "Model changes to X when this turn ends."
   /^(?:provider|account|model|effort|mode|permission|directory) changed to .+(?:, continuing)?\.$/i,
   /^(?:provider|account|model|effort|mode|permission|directory) changes to .+ when this turn ends\.$/i,
+  // Row 1809: an agent lost an account whose sign-in never worked.
+  /^Account ".+" could not sign in and was removed\. /,
   // Row 325: turn-less Room and workspace notices from the kernel.
   /^Chariox trusted .+ for Claude Code\.$/,
   /^\/sudo <prompt> replaces \/meta\./,

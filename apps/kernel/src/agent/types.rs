@@ -281,6 +281,14 @@ impl AgentRef {
     }
 }
 
+/// Where an agent named an account that is gone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AccountFallback {
+    pub(crate) current: bool,
+    pub(crate) planned: bool,
+    pub(crate) substitute: bool,
+}
+
 /// A validated provider profile waiting for the agent's turn to settle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAgentProfile {
@@ -893,13 +901,13 @@ impl AgentInstance {
     }
 
     /// Puts the default account of that provider in the place of the matching one, wherever this
-    /// agent names it.
+    /// agent names it, and says where that was.
     pub(crate) fn fallback_account_profile_to_default(
         &mut self,
         provider_family: Option<&str>,
         mut matches_profile: impl FnMut(&str) -> bool,
-    ) -> bool {
-        let mut changed = false;
+    ) -> AccountFallback {
+        let mut fallback = AccountFallback::default();
         if crate::provider::canonical_provider_family(&self.provider) == provider_family
             && matches_profile(self.provider_account_profile())
         {
@@ -911,25 +919,37 @@ impl AgentInstance {
                 "default",
             );
             self.set_account_profile(None);
-            changed = true;
+            fallback.current = true;
         }
-        // Another account chosen for after the turn stays chosen.
-        if self.pending_profile.as_ref().is_some_and(|pending| {
+        // Another account chosen for after the turn stays chosen; the other settings chosen
+        // together with this one stay too.
+        if let Some(mut pending) = self.pending_profile.take_if(|pending| {
             crate::provider::canonical_provider_family(&pending.provider) == provider_family
                 && matches_profile(&pending.account_profile)
         }) {
-            self.pending_profile = None;
-            changed = true;
+            let same_family =
+                crate::provider::canonical_provider_family(&self.provider) == provider_family;
+            pending.account_profile = if same_family {
+                self.provider_account_profile().to_string()
+            } else {
+                "default".to_string()
+            };
+            let changes_nothing = pending.provider == self.provider
+                && pending.model == self.model
+                && pending.effort == self.effort
+                && pending.service_tier == self.service_tier;
+            self.pending_profile = (!changes_nothing).then_some(pending);
+            fallback.planned = true;
         }
         for substitute in &mut self.substitutes {
             if crate::provider::canonical_provider_family(&substitute.provider) == provider_family
                 && matches_profile(substitute.account_profile.as_deref().unwrap_or("default"))
             {
                 substitute.account_profile = None;
-                changed = true;
+                fallback.substitute = true;
             }
         }
-        changed
+        fallback
     }
 
     pub fn set_execution_mode_override(&mut self, execution_mode: Option<AgentExecutionMode>) {
