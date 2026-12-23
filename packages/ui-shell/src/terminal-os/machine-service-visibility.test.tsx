@@ -8,6 +8,7 @@ import { saveSelectedMachine, type KernelEventRecord, type KernelId, type Kernel
 
 import { isAppVisibleForMachine, machineServicesStoragePrefix, readRememberedMachineServices } from "./data/use-machine-services.js"
 import { FakeKernel, memoryStorage, mount } from "./shell-test-support.js"
+import { appears } from "./appears-test-support.js"
 
 const connected = { state: "ready", protocol: 1041 } as const
 const settle = (ms = 40) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
@@ -160,12 +161,11 @@ test("Row 1480: Contacts is universal; Phone & Messages show only for selected m
   assert.equal(desktopIds(shell.doc).includes("messages"), false, "20A7 selected: Messages is hidden on Desktop")
 
   await shell.click("[data-dock-item='apps']")
-  await settle(30)
+  const search = await appears(() => shell.doc.querySelector<HTMLInputElement>("[aria-label='Search apps']"), "the Apps window is open")
   assert.equal(launcherIds(shell.doc).includes("contacts"), true, "20A7 selected: Contacts shown in Apps grid")
   assert.equal(launcherIds(shell.doc).includes("phone"), false, "20A7 selected: Phone hidden in Apps grid")
   assert.equal(launcherIds(shell.doc).includes("messages"), false, "20A7 selected: Messages hidden in Apps grid")
 
-  const search = shell.doc.querySelector<HTMLInputElement>("[aria-label='Search apps']")!
   const setSearch = async (val: string) => {
     await act(async () => {
       Object.getOwnPropertyDescriptor(shell.doc.defaultView!.HTMLInputElement.prototype, "value")!.set!.call(search, val)
@@ -183,12 +183,10 @@ test("Row 1480: Contacts is universal; Phone & Messages show only for selected m
 
   // 2. Incoming call on mobian while 20A7 is selected STILL shows incoming call card/banner and answers cleanly.
   await act(async () => { await phoneCtl.pushIncomingCall("call-test-1480", "555-0199") })
-  await settle(80)
-  const answerBtn = [...shell.doc.querySelectorAll<HTMLButtonElement>("button")].find(
+  const answerBtn = await appears(() => [...shell.doc.querySelectorAll<HTMLButtonElement>("button")].find(
     btn => btn.textContent?.trim() === "Answer" || /Answer/i.test(btn.getAttribute("aria-label") ?? ""),
-  )
-  assert.ok(answerBtn, "incoming call card/banner still appears while 20A7 is selected and Phone tile is hidden")
-  await act(async () => { answerBtn!.click() })
+  ), "incoming call card/banner still appears while 20A7 is selected and Phone tile is hidden")
+  await act(async () => { answerBtn.click() })
   await settle(40)
   const answeredInteraction = phone.requests.find(
     req => "RespondToInteraction" in req && (req.RespondToInteraction as { interaction_id?: string; choice_id?: string }).interaction_id === "call-ring-call-test-1480",

@@ -11,6 +11,7 @@ import { createDataStore, phoneStatusResource, type CallSnapshot, type FeedWatch
 import { remoteCallAudioMinimumProtocolVersion } from "@chariox/terminal-domain/phone"
 import { DataProvider } from "../../data/data-context.js"
 import { FakeKernel, id, mount } from "../../shell-test-support.js"
+import { appears } from "../../appears-test-support.js"
 import {
   IncomingCallSurface,
   incomingCallEntries,
@@ -88,8 +89,10 @@ test("row 1038 on the ringing phone itself an incoming_call renders full-screen 
   await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
   await settle()
 
-  const screen = shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c1']")
-  assert.ok(screen, "ringing phone renders full-screen incoming call dialog over whatever is open")
+  const screen = await appears(
+    () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c1']"),
+    "ringing phone renders full-screen incoming call dialog over whatever is open",
+  )
   assert.equal(screen.getAttribute("role"), "dialog")
   assert.ok(shell.doc.querySelector("[data-incoming-call-banner]") === null, "no secondary banner on the ringing phone itself")
   assert.equal(screen.querySelector("[data-incoming-call-kicker]")?.textContent, "Incoming call", "no machine name when ringing on this phone")
@@ -626,17 +629,15 @@ test("Answer and hang up leave the interrupted Room mounted on the ringing phone
   const { kernel, doc } = shell
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1038 }))
   await shell.openRoom()
-  const chat = doc.querySelector(".window-frame.focused .agent-pane")
-  assert.ok(chat)
+  const chat = await appears(() => doc.querySelector(".window-frame.focused .agent-pane"), "the Room is open")
   await act(async () => {
     kernel.kernelAccessInteractions = [incomingCallInteraction("live")]
     await kernel.pushResources()
   })
-  await settle()
+  await appears(() => doc.querySelector("[data-incoming-call-fullscreen] [data-choice-id=answer]"), "the call rings over the Room")
   await shell.click("[data-incoming-call-fullscreen] [data-choice-id=answer]")
   await act(async () => publishCalls(kernel, [phoneCall("live", "active")]))
-  await settle()
-  assert.ok(doc.querySelector("dialog[open] [data-phone-incall=live] [data-action=phone-hangup]"))
+  await appears(() => doc.querySelector("dialog[open] [data-phone-incall=live] [data-action=phone-hangup]"), "the answered call can be hung up")
   await act(async () => publishCalls(kernel, []))
   assert.ok(doc.querySelector("dialog[open]") === null)
   assert.ok(chat.isConnected && chat.closest(".window-frame.focused"))
