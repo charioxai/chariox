@@ -84,6 +84,7 @@ export interface FilesSyncPanelProps {
   readonly revealFile: (path: string) => void
   readonly keepConflict: (conflictPath: string, originalName: string) => Promise<void>
   readonly trashConflict: (conflictPath: string) => Promise<void>
+  readonly close?: () => void
 }
 
 export const FilesSyncPanel = memo(function FilesSyncPanel({
@@ -98,6 +99,7 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
   revealFile,
   keepConflict,
   trashConflict,
+  close,
 }: FilesSyncPanelProps) {
   const defaultMachine = peerMachines[0] ?? ""
   const defaultRemotePath = folder ? `~/${nameOf(folder)}` : "~/Synced"
@@ -184,8 +186,14 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
         </label>
         <div className="files-sync-actions">
           <button type="submit" className="button-inverted button-compact" data-files-sync-create disabled={busy || !remotePath.trim()}>Sync folder</button>
+          {close ? <button type="button" className="button-ghost button-compact" data-files-sync-create-cancel disabled={busy} onClick={close}>Cancel</button> : null}
         </div>
-      </> : <p className="files-sync-note">Pair another machine to sync this folder.</p>}
+      </> : <>
+        <p className="files-sync-note">Pair another machine to sync this folder.</p>
+        {close ? <div className="files-sync-actions">
+          <button type="button" className="button-ghost button-compact" data-files-sync-close onClick={close}>Close</button>
+        </div> : null}
+      </>}
     </form> : null}
 
     {otherSyncs.length > 0 ? <div className="files-sync-section files-sync-list" data-files-sync-list>

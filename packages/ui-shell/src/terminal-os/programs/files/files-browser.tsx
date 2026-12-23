@@ -508,6 +508,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
         trashConflict={async conflictPath => {
           await actions.trash([conflictPath], gone => dispatch({ type: "forget", kernel: kernel.id, paths: gone }))
         }}
+        close={() => setSyncAnchor(null)}
       />
     </FilesPanel> : null}
     {transfersAnchor && rows.length > 0 ? <FilesPanel anchor={transfersAnchor} revision={rows.length} close={() => setTransfersAnchor(null)} data-files-transfers-panel=""><FilesTransferList rows={rows} cancel={row => { if (row.kernelId) void registry.forKernel(row.kernelId).cancelTransfer(row.id).catch(error => reportUiError("files.cancel", error)); else abortDeviceTransfer(row.id) }} /></FilesPanel> : null}

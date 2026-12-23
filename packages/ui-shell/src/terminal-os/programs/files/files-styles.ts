@@ -186,6 +186,6 @@ export const phoneFilesStyles = `
   .terminal-os .files-toolbar { padding-inline: var(--density-pad-inline) 0; scroll-padding-inline-end: calc(var(--density-gap) * 2); }
   .terminal-os .files-toolbar::after { content: ""; flex: 0 0 calc(var(--density-gap) * 2); }
   .terminal-os .files-toolbar :is(button, .button-secondary, .workflow-settings-button, .button-inverted, .files-sync-pill), .terminal-os .files-path button { min-width: var(--touch-target); min-height: var(--touch-target); height: auto; }
-  .terminal-os .files-panel[data-files-sheet="content"] { position: fixed; top: auto !important; left: 0 !important; right: 0; bottom: 0; width: 100% !important; max-width: none; height: auto; max-height: 75dvh !important; margin: 0; padding-bottom: var(--density-gap); border-bottom: 0; border-radius: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) 0 0; }
+  .terminal-os .shell .files-panel[data-files-sheet="content"], .terminal-os .shell .files-panel[data-files-sheet="content"][data-phone-sheet] { position: fixed; inset: auto 0 0 !important; width: 100% !important; max-width: none; height: auto; max-height: 75dvh !important; margin: 0; padding-top: 0; padding-bottom: max(var(--density-gap), env(safe-area-inset-bottom)); border-bottom: 0; border-radius: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) 0 0; }
 }
 `

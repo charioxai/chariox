@@ -8,7 +8,6 @@ import type { FileConflict } from "@chariox/terminal-domain"
 import { PhoneSheet } from "../../phone-sheet.js"
 import { useCompact } from "../../use-compact.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
-import { usePhoneScreenBack } from "../../use-phone-screen-back.js"
 import { ActionControl } from "../../action-control.js"
 import { useChoiceMenu } from "../../use-choice-menu.js"
 
@@ -53,8 +52,7 @@ export const FilesPanel = memo(function FilesPanel({ anchor, close, revision, sh
   const panel = useRef<HTMLDivElement>(null)
   const phone = useCompact()
   useChoiceMenu(anchor, panel, close, revision, "auto", false, true)
-  usePhoneScreenBack(phone && sheet === "content" ? close : undefined)
-  return createPortal(<div ref={panel} className="provider-menu files-panel" data-files-sheet={sheet === "content" ? "content" : undefined} {...attributes}>{sheet === "full" ? <PhoneSheet back={close} opener={anchor} deferFocus={phone} /> : null}{children}</div>, hostOf(anchor))
+  return createPortal(<div ref={panel} className="provider-menu files-panel" data-files-sheet={sheet === "content" ? "content" : undefined} {...attributes}><PhoneSheet back={close} opener={anchor} deferFocus={phone} />{children}</div>, hostOf(anchor))
 })
 
 /** What a drop from another machine would do, at the pointer; it takes no clicks. */
