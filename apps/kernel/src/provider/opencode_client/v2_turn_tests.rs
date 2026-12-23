@@ -334,3 +334,25 @@ fn a_failure_without_words_gets_the_kernels_own() {
     };
     assert_eq!(message, "OpenCode could not finish this request.");
 }
+
+#[test]
+fn a_failure_before_a_reply_is_not_put_on_the_reply_of_the_turn_before() {
+    let mut translation = EventTranslation::default();
+    for ended in ["succeeded", "interrupted", "failed"] {
+        follow(
+            &mut translation,
+            &format!(
+                r#"
+{{"type":"session.step.started","created":1,"data":{{"sessionID":"s","assistantMessageID":"a1","model":{{"id":"big-pickle","providerID":"opencode"}}}}}}
+{{"type":"session.execution.{ended}","created":2,"data":{{"sessionID":"s","error":{{"type":"unknown","message":"First"}}}}}}"#
+            ),
+        );
+        let events = translation.translate(
+            r#"{"type":"session.execution.failed","created":3,"data":{"sessionID":"s","error":{"type":"unknown","message":"Second"}}}"#,
+        );
+        let OpenCodeEvent::SessionError { message, .. } = &events[0] else {
+            panic!("{ended}: the failure is one of the conversation: {events:?}");
+        };
+        assert_eq!(message, "Second", "{ended}");
+    }
+}

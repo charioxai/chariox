@@ -252,6 +252,7 @@ impl EventTranslation {
             }
             "session.execution.started" => status(session, json!({"type": "busy"})),
             "session.execution.succeeded" | "session.execution.interrupted" => {
+                self.replies.remove(session);
                 status(session, json!({"type": "idle"}))
             }
             "session.execution.failed" => {
@@ -274,6 +275,7 @@ impl EventTranslation {
                         ),
                     }],
                 };
+                self.replies.remove(session);
                 events.extend(status(session, json!({"type": "idle"})));
                 events
             }
