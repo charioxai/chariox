@@ -752,6 +752,13 @@ impl KernelRuntimeState {
             )
             .await;
         drop(admission_hold);
+        if submission.is_err() {
+            self.owned.forget_refused_visitor_request(
+                &dispatch.session_id,
+                &dispatch.agent_id,
+                &prompt_id,
+            );
+        }
         let mut submission = match submission {
             Err(DaemonError::LocalTransport {
                 operation: "agent trigger claim",

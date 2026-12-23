@@ -34,6 +34,16 @@ struct VisitorTask {
     joined: bool,
 }
 
+/// The provider's own id of an item that came from its transcript, not from the running agent.
+fn imported_item(event: &crate::history::HistoryEvent) -> Option<String> {
+    event
+        .is_external_provider_observed()
+        .then(|| event.merge_key())
+        .flatten()
+        .and_then(crate::history::parse_external_provider_observed_id)
+        .map(|id| id.provider_turn_id)
+}
+
 impl KernelRuntimeOwnedState {
     fn http_trigger(
         &self,
@@ -61,6 +71,34 @@ impl KernelRuntimeOwnedState {
                 .durable_state_store
                 .trigger_visitor(session_id, trigger_id, value),
             None => Ok(None),
+        }
+    }
+
+    /// A message the page says was not accepted is no request of the visitor. One the agent did
+    /// get stays, whatever failed after that.
+    pub(super) fn forget_refused_visitor_request(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) {
+        let forgotten = self
+            .session_store
+            .get_session(session_id)
+            .and_then(|session| {
+                let (active, queued) = self.prompt_state_owner.state_parts(&session, agent_id);
+                if active
+                    .iter()
+                    .chain(&queued)
+                    .any(|prompt| prompt.id() == prompt_id)
+                {
+                    return Ok(());
+                }
+                self.durable_state_store
+                    .forget_unsent_visitor_request(session_id, prompt_id)
+            });
+        if let Err(error) = forgotten {
+            tracing::warn!(%error, session_id, prompt_id, "a refused visitor request stays listed");
         }
     }
 
@@ -96,15 +134,16 @@ impl KernelRuntimeOwnedState {
             let events = self
                 .operational_history_store
                 .prompt_turn_events(session_id, agent_id, turn)?;
-            // An imported copy of an answer the kernel already streamed is not a second answer.
-            let streamed = events
+            // An import can repeat an earlier answer of this agent, which may be somebody else's,
+            // inside this turn. It is a copy wherever the kernel first received it.
+            let imported = events
                 .iter()
-                .filter(|event| {
-                    event.kind == HistoryEventKind::ProviderOutput
-                        && !event.is_external_provider_observed()
-                })
-                .filter_map(|event| event.merge_key().map(str::to_string))
-                .collect::<std::collections::HashSet<_>>();
+                .filter(|event| event.kind == HistoryEventKind::ProviderOutput)
+                .filter_map(imported_item)
+                .collect::<Vec<_>>();
+            let streamed = self
+                .operational_history_store
+                .streamed_output_keys(session_id, agent_id, &imported)?;
             let mut last_key: Option<Option<String>> = None;
             for event in events {
                 if let Some(steered) = event.steering_prompt_id() {
@@ -126,11 +165,8 @@ impl KernelRuntimeOwnedState {
                     last_key = None;
                     continue;
                 }
-                let imported_copy = event.is_external_provider_observed()
-                    && event
-                        .merge_key()
-                        .and_then(crate::history::parse_external_provider_observed_id)
-                        .is_some_and(|id| streamed.contains(&id.provider_turn_id));
+                let imported_copy =
+                    imported_item(&event).is_some_and(|item| streamed.contains(&item));
                 let Some(entry) = event.to_session_history_entry().filter(|_| !imported_copy)
                 else {
                     continue;
