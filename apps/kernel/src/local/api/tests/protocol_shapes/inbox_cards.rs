@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1049 (row 1247): the Inbox as the Notification Center lists it, for an agent or the CLI
 //! acting for the person.
 use crate::local::*;

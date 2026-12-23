@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1473: what the person kept on an App's first-use card for one of their agents, listed and ended
 //! from Settings > Apps.
 use crate::local::*;

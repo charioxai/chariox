@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::local::LOCAL_DAEMON_PROTOCOL_VERSION;
 use crate::runtime::process_health::KernelProcessHealthSnapshot;
 use serde_json::Value;

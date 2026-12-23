@@ -10,7 +10,10 @@ const { build } = await import(process.env.ESBUILD_MODULE ?? 'esbuild')
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? 'playwright-core')
 const src = relative => fileURLToPath(new URL(relative, import.meta.url))
 const bundle = await build({
-  entryPoints: [src('../src/kernel/browser-mirror2-region-surface.ts')],
+  stdin: {
+    contents: "export * from './browser-mirror2-region-surface.ts'; export * from './browser-mirror2-region-slots.ts'",
+    resolveDir: src('../src/kernel'), loader: 'ts',
+  },
   alias: { '@chariox/kernel-transport': src('../../kernel-transport/src') },
   bundle: true, format: 'iife', globalName: 'RegionSurface', write: false,
 })
@@ -22,6 +25,8 @@ const CASES = {
   window: { after: '<div style="position:fixed;inset:0;background:rgba(0,0,0,.6)"></div>', mix: [0, 0.6] },
   // The frame shows only the upper part of the video, and its layer is no higher than the frame.
   cropped: { over: layer('background:rgba(0,0,0,.5)'), mix: [0, 0.5], frame: 'height:120px;overflow:hidden' },
+  // Placed by a shift, as a cover that slid in.
+  shifted: { over: '<div style="position:absolute;left:0;top:-180px;width:320px;height:180px;transform:translateY(180px);background:rgba(0,0,0,.5)"></div>', mix: [0, 0.5] },
   faded: { over: layer('background:#000;opacity:.5'), mix: [0, 0.5] },
 }
 
@@ -67,10 +72,49 @@ test('Row 1449: a live region cut from the screen shows a layer of the page once
     near((await run(CASES.dark.over, '', seen, true, { frames: 3 })).at, seen, 'last pictures')
     near((await run('', '', seen, true, { frames: 3, lateLayer: CASES.dark.over })).at, seen, 'layer after them')
   })
+  await t.test('below the first screen of a page whose body hides its overflow', async () => {
+    const page = await browser.newPage({ viewport: { width: 500, height: 400 }, deviceScaleFactor: 1 })
+    await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><style>html,body{height:100%;margin:0}body{overflow-x:hidden}</style><div style="height:1500px"></div><div style="position:relative;width:320px;height:180px"><video style="position:absolute;inset:0;width:320px;height:180px"></video>${CASES.dark.over}</div><div style="height:900px"></div>` }))
+    await page.goto('https://viewer.invalid/')
+    await page.addScriptTag({ content: bundle.outputFiles[0].text })
+    const filter = await page.evaluate(async () => {
+      window.scrollTo(0, 1400)
+      const video = document.querySelector('video'), source = document.createElement('canvas'); source.width = 320; source.height = 180; source.getContext('2d').fillRect(0, 0, 320, 180)
+      const surface = await RegionSurface.openMirror2RegionSurface(video, [320, 180], document, () => () => {}, undefined, false)
+      const writer = surface.sinkFactory?.().getWriter(), writeFrame = writer && (image => { void writer.write(image) })
+      for (let i = 0; i < 12; i += 1) { surface.present(source, { x: 0, y: 0, width: 320, height: 180, scale: 1, layered: true }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) }); await new Promise(done => setTimeout(done, 40)) }
+      const filter = video.style.filter; surface.close(); return filter
+    })
+    assert.match(filter, /^brightness\(2\)/); await page.close()
+  })
+  await t.test('the filter does not make the video a patch: a change of the page keeps the same slot, a filter of the page does not', async () => {
+    const page = await browser.newPage({ viewport: { width: 500, height: 400 }, deviceScaleFactor: 1 })
+    await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><style>body{margin:0}.grey video{filter:grayscale(1)}</style><div id="main" style="position:relative;width:320px;height:180px"><video style="position:absolute;inset:0;width:320px;height:180px"></video>${CASES.dark.over}</div>` }))
+    await page.goto('https://viewer.invalid/')
+    await page.addScriptTag({ content: bundle.outputFiles[0].text })
+    const got = await page.evaluate(async () => {
+      const video = document.querySelector('video'), main = document.getElementById('main'), nodes = new Map([['n1', main], ['n2', video]])
+      let latest = []
+      const slots = new RegionSurface.Mirror2RegionSlots('sub', { owner: document, record: () => ({ id: 'n2', kind: 'tile', tag: 'video', size: [320, 180] }), node: id => nodes.get(id), id: node => node === video ? 'n2' : 'n1', bind: () => () => {} }, next => { latest = next })
+      slots.add('n2')
+      let sequence = 0
+      const change = async (ops, reset = false) => { slots.apply({ wire: 2, document_id: 'd', sequence: ++sequence, reset, css_width: 500, css_height: 400, device_scale_factor: 1, scroll: [0, 0], focused: null, resources: [], tiles: [], ops }); await new Promise(done => setTimeout(done, 100)); return latest[0] }
+      const first = await change([], true), surface = await first.open()
+      const source = document.createElement('canvas'); source.width = 320; source.height = 180; source.getContext('2d').fillRect(0, 0, 320, 180)
+      const writer = surface.sinkFactory?.().getWriter(), writeFrame = writer && (image => { void writer.write(image) })
+      for (let i = 0; i < 12; i += 1) { surface.present(source, { x: 0, y: 0, width: 320, height: 180, scale: 1, layered: true }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) }); await new Promise(done => setTimeout(done, 40)) }
+      const on = video.style.filter, same = await change([{ op: 'attr', id: 'n1', name: 'class', value: 'x' }]) === first, still = video.style.filter === on
+      main.className = 'grey'
+      const other = await change([{ op: 'attr', id: 'n1', name: 'class', value: 'grey' }]) !== first
+      surface.close()
+      return { on: on !== '', same, still, other, left: video.style.filter }
+    })
+    assert.deepEqual(got, { on: true, same: true, still: true, other: true, left: '' }); await page.close()
+  })
   await t.test('own pixels of the video, and layers that are not even, stay as they were', async () => {
     const own = await run(CASES.dark.over, '', [136, 153, 170], false)
     assert.equal(own.filter, ''); near(own.at, [68, 77, 85], 'own pixels')
-    for (const style of ['background:linear-gradient(#000,transparent)', 'background:rgba(0,0,0,.5);inset:0 50% 0 0', 'background:rgba(200,0,0,.5)', ''])
+    for (const style of ['background:linear-gradient(#000,transparent)', 'background:rgba(0,0,0,.5);inset:0 50% 0 0', 'background:rgba(200,0,0,.5)', 'background:rgba(0,0,0,.5);z-index:-1;pointer-events:none', ''])
       assert.equal((await run(layer(style), '', [68, 77, 85], true)).filter, '', style || 'no layer')
   })
 })

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import {displayGeometry as geometry,pageLimit} from './kernel-browser-geometry.mjs';
 // MP-08/MP-11: exact Vault fill masks through the shared trusted collector.
 // Unavailable/racing geometry refuses capture for retry. No generic masks.

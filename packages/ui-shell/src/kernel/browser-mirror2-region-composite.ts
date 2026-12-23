@@ -5,14 +5,43 @@
 // same style stack, so the viewer decides from its own copy and shows the video as a patch at the on-screen rect
 // instead of inside the element, where the same transform and opacity would apply a second time.
 const DEPTH = 64
-const translation = (transform: string): boolean => {
+export const translation = (transform: string): boolean => {
   if (transform === 'none') return true
   const m = new DOMMatrixReadOnly(transform)
   return m.is2D && m.a === 1 && m.b === 0 && m.c === 0 && m.d === 1
 }
 const hasMask = (value: string | undefined): boolean => Boolean(value && !/^(?:none(?:\s*,\s*none)*)$/i.test(value.trim()))
-const compositing = (style: CSSStyleDeclaration): boolean =>
-  style.filter !== 'none' || !translation(style.transform) || style.rotate !== 'none' || style.scale !== 'none' || Number(style.opacity) < 1 || style.mixBlendMode !== 'normal' || hasMask(style.maskImage) || hasMask((style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage)
+const compositing = (style: CSSStyleDeclaration, filter: string): boolean =>
+  filter !== 'none' || !translation(style.transform) || style.rotate !== 'none' || style.scale !== 'none' || Number(style.opacity) < 1 || style.mixBlendMode !== 'normal' || hasMask(style.maskImage) || hasMask((style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage)
+
+// The filter a live surface puts on a `<video>` in the page to take the page's layers out of its picture
+// (browser-mirror2-region-layers.ts), who put it there, and the author's own inline one.
+type LayersFilter = { css: string; owner: object; author: { value: string; priority: string } }
+const layersFilters = new WeakMap<Element, LayersFilter>()
+const writeFilter = (style: CSSStyleDeclaration, value: string, priority: string) => { if (value) style.setProperty('filter', value, priority); else style.removeProperty('filter') }
+export function putLayersFilter(video: HTMLVideoElement, owner: object, css: string): void {
+  const old = layersFilters.get(video), style = video.style
+  const author = old?.author ?? { value: style.getPropertyValue('filter'), priority: style.getPropertyPriority('filter') }
+  layersFilters.set(video, { css, owner, author })
+  if (css !== old?.css || style.getPropertyValue('filter') === '') writeFilter(style, css, 'important')
+}
+/** With `owner`, only a filter that owner put there: a surface that opened since keeps its own. */
+export function dropLayersFilter(video: HTMLVideoElement, owner?: object): void {
+  const old = layersFilters.get(video)
+  if (!old || owner && old.owner !== owner) return
+  layersFilters.delete(video)
+  writeFilter(video.style, old.author.value, old.author.priority)
+}
+/** The filter the page gives the element: the one a surface added is no compositing of the page. */
+const pageFilter = (element: Element, style: CSSStyleDeclaration): string => {
+  const own = layersFilters.get(element)
+  if (!own) return style.filter
+  const inline = (element as HTMLElement).style
+  writeFilter(inline, own.author.value, own.author.priority)
+  const filter = style.filter
+  writeFilter(inline, own.css, 'important')
+  return filter
+}
 
 // A mirrored <video> renders its stream into its content box, while the kernel captures its border box.
 // Border, padding, or object-fit:none/scale-down would shrink or apply twice on the <video>, so promote it to a root patch.
@@ -66,6 +95,15 @@ const createsFixedContainingBlock = (style: CSSStyleDeclaration): boolean =>
   || /\b(?:paint|layout|strict|content)\b/.test(style.contain ?? '')
   || style.contentVisibility === 'auto' || style.contentVisibility === 'hidden'
   || /(?:^|[\s,])(?:transform|translate|rotate|scale|filter|perspective|backdrop-filter|contain)(?=$|[\s,])/.test(style.willChange ?? '')
+
+// CSS Overflow 3: while <html> shows its overflow, the window takes over the overflow of <body>, which then cuts nothing off itself.
+const windowTakesOverflow = (body: Element, style: CSSStyleDeclaration): boolean => {
+  const html = body.ownerDocument.documentElement
+  if (body !== body.ownerDocument.body || body.parentElement !== html) return false
+  const outer = body.ownerDocument.defaultView!.getComputedStyle(html), shows = (value: string): boolean => !value || value === 'visible'
+  const contained = (one: CSSStyleDeclaration): boolean => Boolean(one.contain && one.contain !== 'none') || Boolean(one.containerType && one.containerType !== 'normal')
+  return shows(outer.overflowX) && shows(outer.overflowY) && !contained(outer) && !contained(style)
+}
 
 /**
  * Visible clip rectangle (in root mirror viewport coordinates) imposed on `element` by enclosing
@@ -170,7 +208,7 @@ export function ancestorClipRect(element: Element, owner: Document): RegionClipB
     const oxVal = aStyle.overflowX || aStyle.overflow
     const oyVal = aStyle.overflowY || aStyle.overflow
     const clipX = OVERFLOW_CLIPS(oxVal), clipY = OVERFLOW_CLIPS(oyVal)
-    if (clipX || clipY) {
+    if ((clipX || clipY) && !windowTakesOverflow(at, aStyle)) {
       const aOrigin = origins.get(aDoc!) ?? { x: 0, y: 0 }
       const r = at.getBoundingClientRect()
       const aEl = at as HTMLElement
@@ -199,7 +237,7 @@ export function compositedSize(element: HTMLElement, layout: readonly [number, n
     const view: Window | null = at.ownerDocument.defaultView
     if (view) {
       const style = view.getComputedStyle(at)
-      if ((at === element || style.display !== 'contents') && (compositing(style) || (at === element && element.localName === 'video' && videoBoxInset(style)))) composited = true
+      if ((at === element || style.display !== 'contents') && (compositing(style, pageFilter(at, style)) || (at === element && element.localName === 'video' && videoBoxInset(style)))) composited = true
     }
     const root = at.getRootNode?.() as (Node & { host?: Element }) | undefined
     const frame: Element | null | undefined = view?.frameElement

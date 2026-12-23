@@ -4,7 +4,7 @@
 // under a title, the one behind a cookie window), and the mirrored page draws that layer again above the video. The layer's
 // share is taken out of the live picture by a filter on the video element, so that the picture is right once.
 // The same layers count as for the kernel's stills (layersOver in kernel-browser-mirror2-observer.mjs).
-import { ancestorClipRect } from './browser-mirror2-region-composite.js'
+import { ancestorClipRect, translation } from './browser-mirror2-region-composite.js'
 
 type Layer = { value: number; alpha: number }
 
@@ -33,7 +33,7 @@ function layersOver(video: Element): Layer[] {
     let alpha = Number((plain ?? wide)?.[4] ?? 1)
     for (let up: Element | null = at; up && !up.contains(video); up = up.parentElement) {
       const outer = styleOf(up)
-      if (outer.filter !== 'none' || outer.mixBlendMode !== 'normal' || outer.clipPath !== 'none' || outer.maskImage && outer.maskImage !== 'none' || outer.transform !== 'none') return null
+      if (outer.filter !== 'none' || outer.mixBlendMode !== 'normal' || outer.clipPath !== 'none' || outer.maskImage && outer.maskImage !== 'none' || !translation(outer.transform)) return null
       alpha *= Number(outer.opacity)
     }
     return alpha > 0.004 && alpha < 0.9 ? { value: (parts[0]! + parts[1]! + parts[2]!) / 3, alpha } : null
@@ -41,8 +41,10 @@ function layersOver(video: Element): Layer[] {
   // Layers that take no pointer are not in a hit test: a positioned box that comes after the video and is not below it.
   const found: Element[] = []
   let at: Element | null = video
-  for (let depth = 0; at && depth < 8; depth += 1, at = at.parentElement) {
-    const base = level(styleOf(at))
+  for (let depth = 0, base = 0; at && depth < 8; depth += 1, at = at.parentElement) {
+    // The video stands at its own level until a box above it orders its content by itself.
+    const own = styleOf(at)
+    if (at === video || own.position !== 'static' && own.zIndex !== 'auto' || own.position === 'fixed' || own.position === 'sticky' || Number(own.opacity) < 1 || own.transform !== 'none' || own.isolation === 'isolate') base = level(own)
     for (let next = at.nextElementSibling, n = 0; next && n < 32; n += 1, next = next.nextElementSibling) {
       const style = styleOf(next)
       if (style.position !== 'static' && style.pointerEvents === 'none' && level(style) >= base) found.push(next)

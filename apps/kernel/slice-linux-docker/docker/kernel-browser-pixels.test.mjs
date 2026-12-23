@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MD-5: inspect decoded pixels, not a success string from the capture helper.
 import test from "node:test";
 import assert from "node:assert/strict";

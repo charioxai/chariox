@@ -39,7 +39,7 @@
   "docker/browser-renderer-recovery.mjs": "9204c7dc3c4a0789b8ec901e5a8b42804f044419bf1e34a5f700ec456f5e7b02",
   "docker/kernel-browser-geometry.mjs": "d435966de49050b2726eb4bf2194a95290e0c048fe19081a2015db450f8c72ce",
   "docker/kernel-browser-native-worker.mjs": "52ee24700678d496e7d56fdc3127d6fe59f36fee68331f2f74e8899f1e863d2e",
-  "docker/kernel-browser-pixels.mjs": "6a7a07f6d82dd3f1371981712c8f4ee981dd83e07428462f4de5c1cfe77f1b9b",
+  "docker/kernel-browser-pixels.mjs": "13cb3d96ec40ceef25f874d504504ebc71a88937e33b516a80fd207e8eb6c646",
   "docker/room-desktop-environment.py": "1d2d6c5f032e1b6097d43121f8170f56fde14b7411b968552a323796527d90fc",
   "docker/slice-keyboard.py": "2a13598c392bdcee1901f34f26f289f01b8db88bfecfc2b5b97be6d632f39ffb",
   "docker/native-x11.py": "e6877b3272e575a2091c0fdca1686b2add7961cbda7c56c35e9e5b150c29f389",

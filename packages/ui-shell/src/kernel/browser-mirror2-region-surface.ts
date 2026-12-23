@@ -4,7 +4,7 @@ import type { Mirror2RegionGeometry, Mirror2RegionSurface } from './browser-mirr
 import {regionVideoWriter} from './browser-mirror2-region-video.js'
 import {browserDisplayTiming} from '@chariox/kernel-transport/browser-room-display-timing'
 import { withoutLayersFilter } from './browser-mirror2-region-layers.js'
-import { ancestorClipRect, rootRect, type RegionClipBounds } from './browser-mirror2-region-composite.js'
+import { ancestorClipRect, dropLayersFilter, putLayersFilter, rootRect, type RegionClipBounds } from './browser-mirror2-region-composite.js'
 import { keepTileInkLayout, paddingOrigin, registerTileInkPositionGuard, tileInkSlot } from './browser-mirror2-tile-ink.js'
 
 // A composited patch that just closed keeps its last frame for a moment: a retire and reopen (a fade, a scroll, a
@@ -287,10 +287,9 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     else restoreImageRendering(video)
   }
   // Inside the page the mirrored layers above the video are drawn over it again: a picture that already holds them loses their share.
-  const previousFilter = originalVideo?.style?.getPropertyValue ? { value: originalVideo.style.getPropertyValue('filter'), priority: originalVideo.style.getPropertyPriority('filter') } : undefined
-  let layersAt = -Infinity, layersFilter: string | null = null, layersTimer: ReturnType<typeof setTimeout> | undefined
+  let layersAt = -Infinity, layersTimer: ReturnType<typeof setTimeout> | undefined
   const takeLayersOut = (layered: boolean | undefined) => {
-    if (closed || overlay || !originalVideo || !previousFilter) return
+    if (closed || overlay || !originalVideo?.style?.getPropertyValue) return
     clearTimeout(layersTimer); layersTimer = undefined
     // Once more after the last picture: a layer can come or go in the page a moment after it, and one picture alone can come before the video shows it.
     if (layered) layersTimer = setTimeout(() => { layersAt = -Infinity; applyLayers(true) }, 250)
@@ -300,13 +299,8 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (closed || video.readyState < 2) return
     layersAt = performance.now()
     const next = layered ? withoutLayersFilter(originalVideo!) : null
-    if (next) { if (next !== layersFilter || originalVideo!.style.getPropertyValue('filter') === '') originalVideo!.style.setProperty('filter', next, 'important') }
-    else if (layersFilter) putFilterBack()
-    layersFilter = next
-  }
-  const putFilterBack = () => {
-    if (previousFilter?.value) originalVideo!.style.setProperty('filter', previousFilter.value, previousFilter.priority)
-    else originalVideo!.style.removeProperty('filter')
+    if (next) putLayersFilter(originalVideo!, driver, next)
+    else dropLayersFilter(originalVideo!)
   }
   if (overlay) {
     // The patch is a child of the mirror's root document at the element's on-screen rect, never of the transformed element.
@@ -569,7 +563,8 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (originalVideo) {
       Object.assign(originalVideo, previous)
       if (crispRendering) { crispRendering = false; restoreImageRendering(originalVideo) }
-      if (layersFilter) { layersFilter = null; putFilterBack() }
+      // The picture that stays in a retiring mirror keeps its filter too.
+      if (!preserveFrame) dropLayersFilter(originalVideo, driver)
     }
     if (video !== element) video.remove()
     lastVideoFrame = undefined; lastSnapshot = undefined

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // R1 (proposal R): region video for a browser without its own display (headless: always on macOS, test rigs on Linux). A region
 // lease is a crop of the Tab's one shared screencast (Chrome's own frames, the source the whole-tab fallback uses), so a Tab's
 // regions and its whole-tab video decode each frame once. The stream, encoder and viewer are the ones a native region uses.

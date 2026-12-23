@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: DOM mirror v2 observer (local protocol 489). Installed only
 // in the controller's isolated world. One full snapshot per document, then
 // MutationObserver deltas (rrweb's model): the page's own stylesheets and
@@ -3014,8 +3016,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       };
       // Layers that take no pointer are not in a hit test: a positioned box that comes after the video and is not below it.
       const found = [];
-      for (let at = node, depth = 0; at?.nodeType === 1 && depth < 8; depth++, at = at.parentElement) {
-        const base = level(styleAt(at));
+      for (let at = node, depth = 0, base = 0; at?.nodeType === 1 && depth < 8; depth++, at = at.parentElement) {
+        // The video stands at its own level until a box above it orders its content by itself.
+        const own = styleAt(at);
+        if (at === node || own.position !== 'static' && own.zIndex !== 'auto' || own.position === 'fixed' || own.position === 'sticky' || Number(own.opacity) < 1 || own.transform !== 'none' || own.isolation === 'isolate') base = level(own);
         for (let next = at.nextElementSibling, n = 0; next && n < 32; n++, next = next.nextElementSibling) {
           const style = styleAt(next);
           if (style.position !== 'static' && style.pointerEvents === 'none' && level(style) >= base) found.push(next);

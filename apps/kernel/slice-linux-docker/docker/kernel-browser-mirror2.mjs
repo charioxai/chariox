@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: DOM mirror v2 service (local protocol 489). One snapshot
 // per document, then pushed deltas: each `mirror_next` credit with `wait_ms`
 // is answered when the page changes (credit-gated long poll, at most a few in
