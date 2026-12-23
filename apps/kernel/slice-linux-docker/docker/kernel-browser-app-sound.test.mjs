@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1764: what the sound of an App reports, without a browser. The real one is in the .browser-test file.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -277,4 +279,17 @@ test("what arrives late, after something newer, changes nothing", async () => {
   assert.deepEqual(chrome.calls, ["start", "pause", "volume"]);
   assert.equal((await sound.stop({ run: 14 })).state, "stopped");
   await assert.rejects(sound.pause({ run: "15" }), { code: "invalid_request" });
+});
+
+test("a song whose file is gone ends the one before it and lets go of its file", async () => {
+  const chrome = browser(), { open, openFile } = files();
+  const sound = player(chrome, { openFile: async at => { if (at === "/songs/gone.mp3") throw new Error("no such file"); return openFile(at); } });
+  await sound.play({ source: song, run: 1 });
+  const { signal } = sound.status();
+  await assert.rejects(sound.play({ source: { ...song, path: "/songs/gone.mp3" }, run: 2 }), { code: "sound_file_missing" });
+  assert.equal(sound.status().state, "stopped");
+  assert.ok(sound.status().signal > signal, "who watches the old song hears it at once");
+  assert.equal(chrome.calls.at(-1), "stop");
+  assert.equal(open.size, 0);
+  assert.equal((await sound.play({ source: song, run: 3 })).state, "playing");
 });

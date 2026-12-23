@@ -117,6 +117,15 @@ pub(crate) fn chariox_publisher_keys() -> Vec<TrustedPublisher> {
         .unwrap_or_default()
 }
 
+/// Whether one of those keys signed it: the name alone says nothing.
+pub(crate) fn signed_by_chariox(signer: &TrustedPublisher) -> bool {
+    chariox_publisher_keys().iter().any(|key| {
+        key.public_key == signer.public_key
+            && key.publisher_id == signer.publisher_id
+            && key.key_id == signer.key_id
+    })
+}
+
 fn publisher_pins_in(dir: &Path) -> Vec<TrustedPublisher> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();

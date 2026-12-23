@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1764: what an App plays for a person. One list per person: the App hands over its songs or stations once, and
 //! the machine goes from one to the next, also when the App's window and its worker are gone. This file holds the list
 //! and its rules; `state/app_sound_runtime.rs` moves the browser host that makes the sound.
@@ -183,7 +185,8 @@ impl HostSound {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Next {
     Watch,
-    Start,
+    /// The next song, under a count of its own: what was meant for the one before does not reach it.
+    Start(u64),
     Retry(Duration),
     Finished,
     /// The person or another App did something else meanwhile; a newer task has it.
@@ -209,6 +212,8 @@ struct Session {
     position_ms: u64,
     at: Instant,
     duration_ms: Option<u64>,
+    /// Where the person moved this song to last.
+    sought: Option<u64>,
     /// Counts what was asked; a task of an older count ends.
     run: u64,
     /// This item has sounded: what stops now is worth another try.
@@ -244,6 +249,7 @@ impl Session {
         self.position_ms = 0;
         self.at = Instant::now();
         self.duration_ms = None;
+        self.sought = None;
         self.sounded = false;
         self.steady = None;
         self.retries = 0;
@@ -289,6 +295,7 @@ const RESTART_AFTER_MS: u64 = 3_000;
 pub(crate) struct AppSounds {
     inner: Arc<Mutex<Inner>>,
     changes: Arc<watch::Sender<u64>>,
+    turns: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for AppSounds {
@@ -296,6 +303,7 @@ impl Default for AppSounds {
         Self {
             inner: Arc::default(),
             changes: Arc::new(watch::Sender::new(1)),
+            turns: Arc::default(),
         }
     }
 }
@@ -341,6 +349,7 @@ impl AppSounds {
                 position_ms: 0,
                 at: Instant::now(),
                 duration_ms: None,
+                sought: None,
                 run,
                 sounded: false,
                 steady: None,
@@ -401,13 +410,13 @@ impl AppSounds {
             if session.state.runs() {
                 return None;
             }
+            if session.state == SoundState::Ended {
+                session.at_item(0);
+            }
             if in_call {
                 session.held = true;
                 session.set(SoundState::Paused, Some("in_call".into()));
                 return None;
-            }
-            if session.state == SoundState::Ended {
-                session.at_item(0);
             }
             session.skipped = 0;
             session.retries = 0;
@@ -457,6 +466,18 @@ impl AppSounds {
         })
     }
 
+    /// How loud `run` is by now; `None` once something else was asked.
+    pub(crate) fn volume_of(&self, user: &str, run: u64) -> Option<f64> {
+        let inner = self.lock();
+        let session = inner.sessions.get(user).filter(|s| s.run == run)?;
+        Some(session.volume)
+    }
+
+    /// Commands to the host that share a run go one after the other: its lane does not order them.
+    pub(crate) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turns.lock().await
+    }
+
     /// The volume of a run, when it was changed while its sound was still on the way to the host.
     pub(crate) fn volume_since(&self, user: &str, run: u64, sent: f64) -> Option<f64> {
         self.lock()
@@ -481,8 +502,30 @@ impl AppSounds {
                 .duration_ms
                 .map_or(position_ms, |end| position_ms.min(end));
             session.at = Instant::now();
+            session.sought = Some(position_ms);
+            if session.state == SoundState::Ended {
+                session.state = SoundState::Paused; // back from the end: Play goes on there
+            }
             let moves = matches!(session.state, SoundState::Playing | SoundState::Waiting);
             Ok(moves.then_some(session.run))
+        })
+    }
+
+    /// Whether this is still where the person wants the song of `run`.
+    pub(crate) fn seeks(&self, user: &str, run: u64, position_ms: u64) -> bool {
+        self.lock()
+            .sessions
+            .get(user)
+            .is_some_and(|s| s.run == run && s.sought == Some(position_ms))
+    }
+
+    /// Whether the list of this App has a song from this folder.
+    pub(crate) fn plays_from(&self, user: &str, installation: &str, folder: &str) -> bool {
+        self.lock().sessions.get(user).is_some_and(|session| {
+            session.installation == installation
+                && session.items.iter().any(|item| {
+                    matches!(&item.source, SoundSource::Song { grant_id, .. } if grant_id == folder)
+                })
         })
     }
 
@@ -557,18 +600,19 @@ impl AppSounds {
         next
     }
 
-    /// Whether the sound of `run` is still on its way.
-    pub(crate) fn starts(&self, user: &str, run: u64) -> bool {
+    /// Whether the sound of this App is still on its way.
+    pub(crate) fn starts(&self, user: &str, installation: &str) -> bool {
         self.lock()
             .sessions
             .get(user)
-            .is_some_and(|s| s.run == run && s.state == SoundState::Starting)
+            .is_some_and(|s| s.installation == installation && s.state == SoundState::Starting)
     }
 
     /// What a sound that began in the host too late has to hear: nothing when a newer one runs.
     pub(crate) fn quiet(&self, user: &str) -> Option<(&'static str, u64)> {
         match self.lock().sessions.get(user) {
             Some(session) if session.state.runs() => None,
+            Some(session) if session.state == SoundState::Failed => Some(("stop", session.run)),
             Some(session) => Some(("pause", session.run)),
             None => Some(("stop", next_run())),
         }
@@ -636,7 +680,7 @@ fn follow(session: &mut Session, told: HostSound) -> Next {
             }
             if session.index + 1 < session.items.len() {
                 session.at_item(session.index + 1);
-                return Next::Start;
+                return Next::Start(session.begins());
             }
             session.set(SoundState::Ended, None);
             Next::Finished
@@ -656,7 +700,7 @@ fn follow(session: &mut Session, told: HostSound) -> Next {
             }
             // One song that cannot play does not end the music.
             session.at_item(session.index + 1);
-            Next::Start
+            Next::Start(session.begins())
         }
     }
 }

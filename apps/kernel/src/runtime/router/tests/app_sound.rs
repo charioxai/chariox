@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1764 through the kernel's own path: the list of an App, the browser host's answers and a real call.
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -127,6 +129,23 @@ impl Player {
             .collect()
     }
 
+    /// What the browser host was told since its last Play, in its order.
+    fn after_play(&self) -> Vec<String> {
+        let mut told: Vec<String> = Vec::new();
+        for line in std::fs::read_to_string(self.path().join("requests.log"))
+            .unwrap()
+            .lines()
+        {
+            let request: Value = serde_json::from_str(line).unwrap();
+            match request["params"]["action"].as_str() {
+                Some("play") => told.clear(),
+                Some("wait") | None => {}
+                Some(action) => told.push(action.into()),
+            }
+        }
+        told
+    }
+
     fn song_ends(&self) {
         let signal: u64 = std::fs::read_to_string(self.path().join("signal"))
             .unwrap()
@@ -172,6 +191,98 @@ fn a_list_goes_on_by_itself_and_leaves_out_a_missing_song() {
         player.ask(json!({ "action": "pause" })),
         Err("NOTHING_PLAYS".into())
     );
+}
+
+#[test]
+fn a_song_that_cannot_play_ends_the_one_before_it_at_once() {
+    let player = Player::new();
+    player
+        .ask(json!({ "action": "play", "list": { "items": [player.song("one")] } }))
+        .unwrap();
+    let status = player
+        .ask(json!({ "action": "play", "list": { "items": [player.song("two")] } }))
+        .unwrap();
+    assert_eq!(
+        (status["state"].as_str(), status["reason"].as_str()),
+        (Some("failed"), Some("file_missing"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(player.path().join("state")).unwrap(),
+        "stopped",
+        "the old song is silent when the App hears of the failure"
+    );
+    assert_eq!(player.plays(), ["one"]);
+}
+
+#[test]
+fn taking_the_folder_back_ends_its_songs_and_no_others() {
+    let player = Player::new();
+    let revoke = |grant: &str| {
+        let (state, owner) = (player.harness.runtime_state(), player.owner.clone());
+        let request = crate::local::RevokeAppFolderGrantRequest {
+            installation_id: APP.into(),
+            grant_id: grant.into(),
+        };
+        player.harness.block_on_test_task(async move {
+            state
+                .revoke_app_folder_grant(owner, APP.into(), request)
+                .await
+                .map(|_| ())
+        })
+    };
+    let other = player.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let state = player.harness.runtime_state();
+    let other = state
+        .app_control()
+        .folder_grants()
+        .grant_folder(
+            &player.owner,
+            APP,
+            None,
+            &other.to_string_lossy(),
+            crate::local::AppFolderAccessMode::ReadOnly,
+            2,
+        )
+        .unwrap()
+        .grant_id;
+    player
+        .ask(json!({ "action": "play", "list": { "items": [player.song("one"), player.song("three")] } }))
+        .unwrap();
+    revoke(&other).unwrap();
+    let status = player.ask(json!({ "action": "status" })).unwrap();
+    assert_eq!(status["state"], "playing", "another folder is not its own");
+    // A paused song would keep its file open.
+    player.ask(json!({ "action": "pause" })).unwrap();
+    revoke(&player.grant).unwrap();
+    let status = player.ask(json!({ "action": "status" })).unwrap();
+    assert_eq!(status["state"], "stopped");
+    assert!(player.after_play().contains(&"stop".to_owned()));
+    let status = player
+        .ask(json!({ "action": "play", "list": { "items": [player.song("one")] } }))
+        .unwrap();
+    assert_eq!(status["reason"], "file_missing");
+    assert_eq!(player.plays(), ["one"]);
+}
+
+#[test]
+fn what_the_person_paused_before_a_call_stays_paused_after_it() {
+    let player = Player::new();
+    player.calls(ModemSignal::Modems);
+    player
+        .ask(json!({ "action": "play", "list": { "items": [player.song("one")] } }))
+        .unwrap();
+    player.ask(json!({ "action": "pause" })).unwrap();
+    let state = player.harness.runtime_state();
+    let (modem, _) = state.calls().test_parts();
+    let call = modem.simulate_incoming_call("0", "+491705550101").unwrap();
+    player.calls(ModemSignal::Calls);
+    player.until("the call", |status| status["inCall"] == true);
+    modem.remote_hangup("0", &call.id).unwrap();
+    player.calls(ModemSignal::Calls);
+    let status = player.until("the end of the call", |status| status["inCall"] == false);
+    assert_eq!(status["state"], "paused");
+    assert_eq!(player.plays(), ["one"]);
 }
 
 #[test]

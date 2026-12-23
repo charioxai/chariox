@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1764: moves the browser host that sounds for an App. One task follows a sound while it runs and ends with it;
 //! a paused or finished sound costs nothing.
 use super::*;
@@ -28,9 +30,20 @@ impl KernelRuntimeState {
         installation: &str,
         since: u64,
         wait: Duration,
-    ) -> Value {
+    ) -> Result<Value, RemoteError> {
+        self.has_sound()?;
         self.app_sounds().wait_change(since, wait).await;
-        self.app_sounds().status(owner, installation)
+        Ok(self.app_sounds().status(owner, installation))
+    }
+
+    fn has_sound(&self) -> Result<(), RemoteError> {
+        if self.slice_kernel_id().is_some() {
+            return Err(error(
+                "UNAVAILABLE",
+                "This machine has no sound of its own.",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn app_sound(
@@ -40,12 +53,7 @@ impl KernelRuntimeState {
         command: SoundCommand,
     ) -> Result<Value, RemoteError> {
         command.check()?;
-        if self.slice_kernel_id().is_some() {
-            return Err(error(
-                "UNAVAILABLE",
-                "This machine has no sound of its own.",
-            ));
-        }
+        self.has_sound()?;
         let sounds = self.app_sounds().clone();
         let nothing = || error("NOTHING_PLAYS", "Nothing was played yet.");
         let mut started = None;
@@ -72,7 +80,8 @@ impl KernelRuntimeState {
                     .seek(owner, installation, position_ms)
                     .ok_or_else(nothing)?
                     .map_err(|why| error("INVALID_ARGUMENT", why))?;
-                if let Some(run) = moves {
+                let _turn = sounds.turn().await;
+                if let Some(run) = moves.filter(|run| sounds.seeks(owner, *run, position_ms)) {
                     self.tell_sound_host(
                         owner,
                         run,
@@ -86,7 +95,7 @@ impl KernelRuntimeState {
                     .volume(owner, installation, volume)
                     .ok_or_else(nothing)?;
                 if let Some(run) = told {
-                    self.set_sound_volume(owner, run, volume).await;
+                    self.set_sound_volume(owner, run).await;
                 }
             }
             SoundCommand::Stop {} => self.stop_app_sound(owner, installation).await,
@@ -94,7 +103,7 @@ impl KernelRuntimeState {
         }
         if let Some(run) = started {
             self.follow_app_sound(owner.to_owned(), run);
-            self.sound_settles(owner, run).await;
+            self.sound_settles(owner, installation).await;
         }
         Ok(sounds.status(owner, installation))
     }
@@ -104,6 +113,13 @@ impl KernelRuntimeState {
         if let Some(run) = self.app_sounds().stop(owner, installation) {
             self.tell_sound_host(owner, run, json!({ "action": "stop" }))
                 .await;
+        }
+    }
+
+    /// The person took this folder back: what plays from it ends, also a song that is paused.
+    pub(super) async fn stop_sound_of_folder(&self, owner: &str, installation: &str, folder: &str) {
+        if self.app_sounds().plays_from(owner, installation, folder) {
+            self.stop_app_sound(owner, installation).await;
         }
     }
 
@@ -125,7 +141,7 @@ impl KernelRuntimeState {
         }
     }
 
-    fn follow_app_sound(&self, owner: String, run: u64) {
+    fn follow_app_sound(&self, owner: String, mut run: u64) {
         let runtime = self.clone();
         tokio::spawn(async move {
             let sounds = runtime.app_sounds().clone();
@@ -133,14 +149,17 @@ impl KernelRuntimeState {
                 let sent = begin.volume;
                 let mut told = runtime.start_sound(&owner, run, begin).await;
                 // Turned down while the song was on its way.
-                if let Some(volume) = sounds.volume_since(&owner, run, sent) {
-                    runtime.set_sound_volume(&owner, run, volume).await;
+                if sounds.volume_since(&owner, run, sent).is_some() {
+                    runtime.set_sound_volume(&owner, run).await;
                 }
                 loop {
                     let signal = told.signal;
                     match sounds.told(&owner, run, told) {
                         Next::Watch => told = runtime.watch_sound(&owner, signal).await,
-                        Next::Start => break,
+                        Next::Start(next) => {
+                            run = next;
+                            break;
+                        }
                         Next::Retry(wait) => {
                             tokio::time::sleep(wait).await;
                             break;
@@ -161,12 +180,12 @@ impl KernelRuntimeState {
         });
     }
 
-    async fn sound_settles(&self, owner: &str, run: u64) {
+    async fn sound_settles(&self, owner: &str, installation: &str) {
         let sounds = self.app_sounds();
         let _ = tokio::time::timeout(START_WAIT, async {
             loop {
                 let revision = sounds.revision();
-                if !sounds.starts(owner, run) {
+                if !sounds.starts(owner, installation) {
                     return;
                 }
                 sounds.wait_change(revision, START_WAIT).await;
@@ -178,7 +197,12 @@ impl KernelRuntimeState {
     async fn start_sound(&self, owner: &str, run: u64, begin: Begin) -> HostSound {
         let source = match self.sound_source(owner, &begin).await {
             Ok(source) => source,
-            Err(reason) => return HostSound::failed(reason),
+            Err(reason) => {
+                // The new sound never reaches the host: what played before ends here.
+                let stop = json!({ "action": "stop", "run": run });
+                let _ = self.sound_host(owner, stop).await;
+                return HostSound::failed(reason);
+            }
         };
         let play = json!({ "action": "play", "run": run, "source": source, "position_ms": begin.position_ms, "volume": begin.volume });
         if let Some(told) = self.sound_host(owner, play.clone()).await {
@@ -274,7 +298,11 @@ impl KernelRuntimeState {
         }
     }
 
-    async fn set_sound_volume(&self, owner: &str, run: u64, volume: f64) {
+    async fn set_sound_volume(&self, owner: &str, run: u64) {
+        let _turn = self.app_sounds().turn().await;
+        let Some(volume) = self.app_sounds().volume_of(owner, run) else {
+            return;
+        };
         self.tell_sound_host(owner, run, json!({ "action": "volume", "volume": volume }))
             .await;
     }

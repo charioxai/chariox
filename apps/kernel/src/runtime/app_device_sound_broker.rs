@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1764: `device.sound`, how the built-in Music App plays a song or a station on this machine. Gated by
 //! `capabilities.deviceSound` and the Chariox built-in publisher, as the Camera's channel is. The App sees what it
 //! plays itself, never what another App plays.
@@ -84,7 +86,7 @@ impl AppDeviceSoundBroker {
         let (owner, app) = (self.owner.as_str(), self.installation.as_str());
         if let Some(since) = params.wait_change_since {
             let wait = Duration::from_millis(params.timeout_ms.unwrap_or(MAX_WAIT_MS));
-            return Ok(host
+            return host
                 .state
                 .wait_app_sound(
                     owner,
@@ -92,7 +94,7 @@ impl AppDeviceSoundBroker {
                     since,
                     wait.min(Duration::from_millis(MAX_WAIT_MS)),
                 )
-                .await);
+                .await;
         }
         let command = params
             .command

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1764: the sound of an App. The person's machine plays one song file or one live station in the browser's own
 // keepalive window, which is always there and never shown: no Tab, no further page or process, and an App's window
 // may close. The element holds the sound; this class holds what it plays and tells the kernel when that changes.
@@ -121,7 +123,9 @@ export class AppSoundPlayer {
     checkSource(source); checkVolume(volume); checkPosition(position_ms);
     const attempt = await this.#turn(async () => {
       await this.ready(signal);
-      const file = source.kind === "file" ? await this.#open(source) : null;
+      let file = null;
+      try { if (source.kind === "file") file = await this.#open(source); }
+      catch (error) { await this.#silence(); throw error; } // the song before it does not play on under the new one's name
       const old = this.sound;
       this.sound = { id: randomUUID(), source, file, page: null, volume, position_ms, duration_ms: null, reason: null, state: "starting", since: null };
       this.signal.notify();
@@ -187,11 +191,14 @@ export class AppSoundPlayer {
 
   async stop({ run } = {}) {
     return this.#turn(async () => {
-      const sound = this.sound;
-      this.sound = null;
-      if (sound) { await this.#close(sound); this.signal.notify(); }
+      await this.#silence();
       return this.status();
     }, { run });
+  }
+  async #silence() {
+    const sound = this.sound;
+    this.sound = null;
+    if (sound) { await this.#close(sound); this.signal.notify(); }
   }
 
   /** The browser is going away, or its keepalive window is another one now. */

@@ -185,7 +185,7 @@ fn build(
         ),
         device_sound: super::app_device_sound_broker::AppDeviceSoundBroker::new(
             package.manifest().capabilities.device_sound
-                && package.signer().publisher_id == "com.chariox",
+                && super::builtin_apps::signed_by_chariox(package.signer()),
             owner.clone(),
             catalog.installation_id().to_owned(),
             routing_host.clone(),

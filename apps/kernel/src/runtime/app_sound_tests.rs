@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 const ME: &str = "me";
@@ -58,6 +60,14 @@ fn at(sounds: &AppSounds) -> (String, String) {
     )
 }
 
+/// The host's word that brings the next song, under its own count.
+fn next_song(sounds: &AppSounds, run: u64, told: HostSound) -> u64 {
+    match sounds.told(ME, run, told) {
+        Next::Start(next) if next > run => next,
+        other => panic!("the next song: {other:?}"),
+    }
+}
+
 #[test]
 fn songs_follow_each_other_and_one_that_cannot_play_is_left_out() {
     let sounds = AppSounds::default();
@@ -65,15 +75,9 @@ fn songs_follow_each_other_and_one_that_cannot_play_is_left_out() {
         .play(ME, APP, list(vec![song("a"), song("b"), song("c")]))
         .unwrap();
     playing(&sounds, run);
-    assert_eq!(
-        sounds.told(ME, run, host(SoundState::Ended, 0)),
-        Next::Start
-    );
+    let run = next_song(&sounds, run, host(SoundState::Ended, 0));
     assert_eq!(at(&sounds), ("starting".into(), "b".into()));
-    assert_eq!(
-        sounds.told(ME, run, HostSound::failed("cannot_play")),
-        Next::Start
-    );
+    let run = next_song(&sounds, run, HostSound::failed("cannot_play"));
     playing(&sounds, run);
     assert_eq!(at(&sounds), ("playing".into(), "c".into()));
     assert_eq!(
@@ -82,19 +86,66 @@ fn songs_follow_each_other_and_one_that_cannot_play_is_left_out() {
     );
     assert_eq!(at(&sounds), ("ended".into(), "c".into()));
     // Play after the end begins the list again.
-    let run = sounds.resume(ME, APP).unwrap().unwrap();
+    let mut run = sounds.resume(ME, APP).unwrap().unwrap();
     assert_eq!(sounds.begin(ME, run).unwrap().item.id, "a");
     for _ in 0..2 {
-        assert_eq!(
-            sounds.told(ME, run, HostSound::failed("file_missing")),
-            Next::Start
-        );
+        run = next_song(&sounds, run, HostSound::failed("file_missing"));
     }
     assert_eq!(
         sounds.told(ME, run, HostSound::failed("file_missing")),
         Next::Finished
     );
     assert_eq!(sounds.status(ME, APP)["reason"], "file_missing");
+    assert_eq!(
+        sounds.quiet(ME),
+        Some(("stop", run)),
+        "nothing to hold for later"
+    );
+}
+
+#[test]
+fn a_song_moved_after_its_end_goes_on_there_and_play_in_a_call_begins_the_list_again() {
+    let sounds = AppSounds::default();
+    let run = sounds
+        .play(ME, APP, list(vec![song("a"), song("b")]))
+        .unwrap();
+    playing(&sounds, run);
+    let run = next_song(&sounds, run, host(SoundState::Ended, 0));
+    playing(&sounds, run);
+    sounds.told(ME, run, host(SoundState::Ended, 0));
+    assert_eq!(sounds.seek(ME, APP, 4_000), Some(Ok(None)));
+    assert_eq!(at(&sounds), ("paused".into(), "b".into()));
+    let run = sounds.resume(ME, APP).unwrap().unwrap();
+    let begin = sounds.begin(ME, run).unwrap();
+    assert_eq!((begin.item.id.as_str(), begin.position_ms), ("b", 4_000));
+
+    playing(&sounds, run);
+    sounds.told(ME, run, host(SoundState::Ended, 0));
+    sounds.call(true);
+    assert_eq!(sounds.resume(ME, APP), Some(None));
+    assert_eq!(at(&sounds), ("paused".into(), "a".into()));
+    assert_eq!(sounds.call(false).start.len(), 1);
+    assert_eq!(at(&sounds), ("starting".into(), "a".into()));
+}
+
+#[test]
+fn what_was_meant_for_one_song_does_not_reach_the_next() {
+    let sounds = AppSounds::default();
+    let run = sounds
+        .play(ME, APP, list(vec![song("a"), song("b")]))
+        .unwrap();
+    playing(&sounds, run);
+    assert_eq!(sounds.seek(ME, APP, 3_000), Some(Ok(Some(run))));
+    assert!(sounds.seeks(ME, run, 3_000));
+    sounds.seek(ME, APP, 5_000);
+    assert!(!sounds.seeks(ME, run, 3_000), "a later move counts");
+    sounds.volume(ME, APP, 0.2);
+    assert_eq!(sounds.volume_of(ME, run), Some(0.2));
+    let next = next_song(&sounds, run, host(SoundState::Ended, 0));
+    assert!(!sounds.seeks(ME, run, 5_000));
+    assert!(!sounds.seeks(ME, next, 5_000));
+    assert_eq!(sounds.volume_of(ME, run), None);
+    assert_eq!(sounds.volume_of(ME, next), Some(0.2));
 }
 
 #[test]

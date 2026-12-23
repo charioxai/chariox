@@ -52,19 +52,21 @@ impl KernelRuntimeState {
         owner: &str,
         installation: &str,
     ) -> Result<(), AppRequestErrorCode> {
-        self.stop_app_sound(owner, installation).await;
         let folder_grants = self.app_control().folder_grants().clone();
         let fg_owner = owner.to_owned();
         let fg_inst = installation.to_owned();
-        let declined_operation_ids = tokio::task::spawn_blocking(move || {
+        let declined = tokio::task::spawn_blocking(move || {
             folder_grants.revoke_for_installation(
                 &fg_owner,
                 &fg_inst,
                 crate::session::unix_epoch_ms(),
             )
         })
-        .await
-        .map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
+        .await;
+        // Only now: a Play that comes in between finds no folder any more.
+        self.stop_app_sound(owner, installation).await;
+        let declined_operation_ids =
+            declined.map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
         self.close_folder_request_prompts(&declined_operation_ids)
             .await;
         Ok(())
@@ -576,7 +578,7 @@ impl KernelRuntimeState {
         })
     }
 
-    pub(super) async fn revoke_app_folder_grant(
+    pub(in crate::runtime) async fn revoke_app_folder_grant(
         &self,
         owner: String,
         installation: String,
@@ -586,12 +588,16 @@ impl KernelRuntimeState {
         let permit = self.app_control().try_admit()?;
         let inst = installation.clone();
         let grant_id = request.grant_id.clone();
+        let person = owner.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            folder_grants.revoke_grant(&owner, &inst, &grant_id)
+            folder_grants.revoke_grant(&person, &inst, &grant_id)
         })
         .await
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
+        // Only now: a Play that comes in between finds no folder any more.
+        self.stop_sound_of_folder(&owner, &installation, &request.grant_id)
+            .await;
 
         Ok(LocalDaemonResponse::AppFolderGrantRevoked {
             installation_id: installation,
