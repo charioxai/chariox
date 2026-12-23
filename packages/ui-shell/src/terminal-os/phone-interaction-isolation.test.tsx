@@ -10347,7 +10347,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   const atRest = parts(), field = controls.querySelector<HTMLInputElement>(".phone-browser-url-edit input")!
   assert.equal(controls.querySelector<HTMLElement>(".phone-browser-url-edit")!.dataset.editing, undefined)
   controls.querySelector<HTMLButtonElement>(".phone-browser-url-blob")!.click()
-  assert.equal(field.ownerDocument.activeElement, field, "a press on the address puts the keyboard into the field")
+  assert.ok(field.ownerDocument.activeElement === field, "a press on the address puts the keyboard into the field")
 
   await act(async () => root.render(
     <div className="shell">
@@ -10359,7 +10359,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   ))
   assert.equal(controls.dataset.phoneBrowserUrl, "true")
   assert.deepEqual(parts(), atRest, "the row under the field stays as it is")
-  assert.equal(controls.querySelector(".phone-browser-url-edit input"), field, "the field is not made anew")
+  assert.ok(controls.querySelector(".phone-browser-url-edit input") === field, "the field is not made anew")
   assert.equal(controls.querySelector<HTMLElement>(".phone-browser-url-edit")!.dataset.editing, "true")
   assert.doesNotMatch(phoneBrowserStyles, /phone-browser-editing/)
 

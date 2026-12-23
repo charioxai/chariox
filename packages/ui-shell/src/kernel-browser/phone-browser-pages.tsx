@@ -63,7 +63,7 @@ export const phoneBrowserStyles = `
   .terminal-os .phone-controls[data-phone-browser-url="true"] > .phone-window-title { display: none; }
   /* The field that is written in lies over the whole row; nothing under it moves. */
   .terminal-os .phone-browser-url-edit {
-    position: absolute; inset: 0; z-index: 1; display: flex; align-items: center; gap: calc(var(--px) * 4); height: var(--touch-target);
+    position: absolute; inset: 0; display: flex; align-items: center; gap: calc(var(--px) * 4); height: var(--touch-target);
     padding: 0 0 0 calc(var(--px) * 14); box-sizing: border-box; overflow: hidden; border: var(--rule); border-radius: var(--button-curve, calc(var(--px) * 22)); corner-shape: var(--cut, round); color: var(--ink);
   }
   .terminal-os[data-look] .shell .phone-controls > .phone-browser-url-edit.phone-browser-url-edit,
@@ -568,27 +568,20 @@ export function PhoneBrowserPages({
           }
         }}
       />
-      {editing ? (url ? (
+      {editing ? (
         <button
           type="button"
           className="phone-browser-url-action"
-          aria-label="Clear address"
+          aria-label={url ? "Clear address" : "Cancel address editing"}
           onPointerDown={event => event.preventDefault()}
-          onClick={() => { onUrlChange(""); addressRef.current?.focus() }}
+          onClick={() => {
+            if (url) { onUrlChange(""); addressRef.current?.focus() }
+            else { onUrlBlur(); addressRef.current?.blur() }
+          }}
         >
           <IconX size={16} aria-hidden="true" />
         </button>
-      ) : (
-        <button
-          type="button"
-          className="phone-browser-url-action"
-          aria-label="Cancel address editing"
-          onPointerDown={event => event.preventDefault()}
-          onClick={() => { onUrlBlur(); addressRef.current?.blur() }}
-        >
-          <IconX size={16} aria-hidden="true" />
-        </button>
-      )) : null}
+      ) : null}
       {loading && editing ? loadingMark(false) : null}
     </form>
   )
