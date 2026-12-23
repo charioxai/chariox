@@ -37,22 +37,14 @@ pub(crate) enum Because {
 
 impl AppFacts {
     pub(crate) fn of(catalog: &chariox_app_runtime::app_catalog::AppCatalog) -> Self {
-        let without_field = catalog
+        let functions = catalog
             .tools()
-            .filter_map(|tool| Some((tool, group_of(catalog.agent_actions(), &tool.local_name)?)))
-            .flat_map(|(tool, group)| {
-                group
-                    .per
-                    .iter()
-                    .filter(move |field| !has_field(&tool.input_schema, field))
-                    .map(move |field| (tool.local_name.clone(), field.clone()))
-            })
-            .collect();
+            .map(|tool| (tool.local_name.as_str(), &tool.input_schema));
         Self {
             app_name: catalog.app_name().to_owned(),
             groups: catalog.agent_actions().to_vec(),
             declared: catalog.ui_actions().to_vec(),
-            without_field,
+            without_field: without_field(catalog.agent_actions(), functions),
         }
     }
 
@@ -123,6 +115,25 @@ impl AppFacts {
         }
         strictest
     }
+}
+
+/// The `per` fields that `functions` (name and input schema) of these groups do not take.
+pub(crate) fn without_field<'a>(
+    groups: &[AgentActionGroup],
+    functions: impl Iterator<Item = (&'a str, &'a Value)>,
+) -> BTreeSet<(String, String)> {
+    let mut missing = BTreeSet::new();
+    for (name, schema) in functions {
+        for field in group_of(groups, name)
+            .into_iter()
+            .flat_map(|group| &group.per)
+        {
+            if !has_field(schema, field) {
+                missing.insert((name.to_owned(), field.clone()));
+            }
+        }
+    }
+    missing
 }
 
 fn has_field(schema: &Value, field: &str) -> bool {

@@ -2,6 +2,7 @@
 //! the backend, through the real kernel state, grants, the person's switches,
 //! confirmation cards, and secret scrubbing.
 use super::*;
+use crate::runtime::app_agent_decision::without_field;
 use crate::{
     agent::CreateAgentRequest, extension::ExtensionGrant, provider::LaunchProviderRequest,
     runtime::router::CommandRouter, session::CreateSessionRequest, DaemonApp, DaemonConfig,
@@ -408,11 +409,15 @@ fn groups(declared: &[UiActionDeclaration]) -> Vec<AgentActionGroup> {
 
 /// As the kernel reads them from the installed release, whose fixtures carry no display name.
 fn facts(declared: Vec<UiActionDeclaration>) -> AppFacts {
+    let groups = groups(&declared);
+    let functions = declared
+        .iter()
+        .map(|action| (action.name.as_str(), &action.input_schema));
     AppFacts {
         app_name: "com.example.state".into(),
-        groups: groups(&declared),
+        without_field: without_field(&groups, functions),
+        groups,
         declared,
-        without_field: Default::default(),
     }
 }
 
