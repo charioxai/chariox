@@ -4,7 +4,6 @@ import { useEffect, useRef } from "react"
 import type { DataStore, KernelId, Navigator } from "@chariox/terminal-domain"
 
 import { loadWindows } from "./program-windows-chunk.js"
-import { pathChain } from "./files/files-paths.js"
 import { loadWorkflowWorkbench } from "../use-room-desk-views.js"
 
 const again = 10_000
@@ -12,7 +11,7 @@ const tile = "[data-dock-item], [data-desktop-builtin], [data-launcher-builtin]"
 const workflowView = "[data-room-panel='workflows'], [data-room-workflow]"
 
 /** What a window shows first, read from the machine. The data layer keeps the answer, so the window finds it there. */
-async function readFirst(feature: "vault" | "files", navigator: Navigator, data: DataStore, kernel: KernelId, phone: boolean): Promise<void> {
+async function readFirst(feature: "vault" | "files", navigator: Navigator, data: DataStore, kernel: KernelId): Promise<void> {
   const windows = await loadWindows()
   if (feature === "vault") {
     const registry = windows.accountRegistryFor(navigator), vault = registry.vaultForKernel(kernel)
@@ -22,15 +21,16 @@ async function readFirst(feature: "vault" | "files", navigator: Navigator, data:
     return
   }
   const files = windows.filesRegistryFor(navigator, data).forKernel(kernel)
-  const home = await files.home()
-  // A phone shows one folder, a desktop a column for each one above it too.
-  await Promise.all((phone ? [home] : pathChain(home)).map(folder => files.list(folder)))
+  await files.list(await files.home())
 }
 
 /**
  * The Vault and Files ask their machine for their first content once they are open, and stand empty until it answers. So each machine is asked once
  * while the browser is idle: a quick tap leaves no time for an answer. The pointer or the finger on the tile asks again for what is new since then, at
  * most once in ten seconds. A failed read is said by the window itself, when it asks again.
+ *
+ * Files is read ahead on the phone only, where it shows one folder. A desktop shows a column for every folder above it too: with their rows there at
+ * once the window itself was drawn later than without them.
  *
  * A Room's Workflow view is by far the largest piece of code. Fetched on the press, it narrowed the Room and moved everything beside it a while after
  * the press; the pointer near its button fetches it first.
@@ -40,10 +40,11 @@ export function usePreparedWindowData(navigator: Navigator, data: DataStore, ker
   useEffect(() => {
     if (!kernel) return
     const ask = (feature: "vault" | "files") => {
+      if (feature === "files" && !phone) return
       const key = `${kernel} ${feature}`, now = Date.now()
       if (now - (asked.current.get(key) ?? -again) < again) return
       asked.current.set(key, now)
-      read(feature, navigator, data, kernel, phone).catch(() => asked.current.delete(key))
+      read(feature, navigator, data, kernel).catch(() => asked.current.delete(key))
     }
     const prepare = (event: Event) => {
       if ((event.target as Element | null)?.closest?.(workflowView)) loadWorkflowWorkbench().catch(() => {})

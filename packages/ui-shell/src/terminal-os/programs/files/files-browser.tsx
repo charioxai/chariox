@@ -20,7 +20,6 @@ import { useKeyedAction } from "../../data/use-action.js"
 import { LoadingMark } from "../../loading-mark.js"
 import { inventoryTableStyles } from "../../table-styles.js"
 import { FilesColumns } from "./files-columns.js"
-import { useRowsAfterWindow } from "./use-rows-after-window.js"
 import type { DetectFormat } from "./files-format.js"
 import { abortDeviceTransfer, type DeviceTransfer } from "./files-device-transfers.js"
 import type { EntryContext, PickEvent } from "./files-entry.js"
@@ -84,7 +83,6 @@ const emptyFolderSyncs: readonly FolderSync[] = []
 export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picker, names, peerMachines = [], resolvePeer, state, dispatch, device, start, request, detect = detectFormat, split, ownWindow = false }: FilesBrowserProps) {
   useHeadStyle("files-browser", filesHeadStyles)
   const phone = useCompact()
-  const rowsDrawn = useRowsAfterWindow()
   const [locations, setLocations] = useState(false)
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null)
   const files = useMemo(() => registry.forKernel(kernel.id), [registry, kernel.id])
@@ -149,15 +147,13 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
   const paths = folder === null ? [] : [...new Set([...columns, ...tree, folder])]
   const reads = useFolders(files, paths)
   const current = (folder === null ? undefined : reads.get(folder)) ?? pendingFolder
-  // Only the columns wait for the first picture of the window.
-  const rowsShown = columns.length === 0 || rowsDrawn
-  // The cached rows can belong to any of the columns or the expanded folders in the tree. The window kept from before a reload stays over this one until they are drawn.
-  const drawn = folder !== null ? rowsShown && paths.every(path => !folderLoading(reads.get(path)!)) : startRefusal !== null
+  // The cached rows can belong to any of the columns or the expanded folders in the tree.
+  const drawn = folder !== null ? paths.every(path => !folderLoading(reads.get(path)!)) : startRefusal !== null
   useEffect(() => {
-    if (!request?.view || request.nonce !== state.request || !current.listing || !rowsShown) return
+    if (!request?.view || request.nonce !== state.request || !current.listing) return
     const entries = root.current?.querySelectorAll<HTMLElement>("[data-files-entry][aria-selected=true]")
     Array.from(entries ?? []).find(entry => entry.dataset.filesEntry === request.path)?.scrollIntoView?.({ block: "nearest" })
-  }, [request, state.request, current.listing, rowsShown])
+  }, [request, state.request, current.listing])
   const entriesByPath = useMemo(() => {
     const entries = current.listing?.entries
     if (!entries?.length) return null
@@ -434,7 +430,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
         <div className="files-viewer-pane">{viewer}</div>
       </div>
     </div>
-    : state.mode === "columns" ? <FilesColumns chain={columns} reads={reads} active={machine.active} context={context} viewer={viewer} drawn={rowsDrawn} />
+    : state.mode === "columns" ? <FilesColumns chain={columns} reads={reads} active={machine.active} context={context} viewer={viewer} />
     : <div ref={splitHost} className="files-split" style={viewer ? { "--files-list-share": `${listShare * 100}%` } as CSSProperties : undefined}>
       <div className="files-split-list">{state.mode === "list" ? <FilesList current={current} context={context} /> : <FilesIcons current={current} context={context} />}</div>
       {viewer ? <><FilesSplitter host={splitHost} ratio={listShare} change={setDragged} commit={ratio => { split?.set(ratio); setDragged(null) }} /><div className="files-viewer-pane">{viewer}</div></> : null}
