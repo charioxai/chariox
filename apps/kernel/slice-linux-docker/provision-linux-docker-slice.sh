@@ -1943,6 +1943,7 @@ remove_owned_workspace_volume() {
 
 destroy_container() {
   stop_container
+  remove_restore_leftovers
   local all_names volume_inspection volume_status=0
   all_names="$(docker ps -a --format '{{.Names}}')" || fail "failed to inspect containers before removal"
   if grep -Fxq "$SLICE_NAME" <<< "$all_names"; then
@@ -2005,7 +2006,7 @@ open_home_exchange() {
   local -a archive_mount=()
   if [[ -n "$SLICE_SAVED_HOME_ARCHIVE_DIR" ]]; then archive_mount=(-v "$SLICE_SAVED_HOME_ARCHIVE_DIR:/restore:ro"); fi
   SLICE_HOME_EXCHANGE_HELPER="${SLICE_NAME}-home-restore-$$"
-  run_with_timeout 30 docker rm -f "$SLICE_HOME_EXCHANGE_HELPER" >/dev/null 2>&1 || true
+  remove_restore_helpers || return 1
   run_with_timeout 60 docker create ${DRILL_LABELS[@]+"${DRILL_LABELS[@]}"} --name "$SLICE_HOME_EXCHANGE_HELPER" --user root \
     --memory 512m --cpus 1 --pids-limit 64 --network none \
     --label "io.chariox.home-restore-helper=$SLICE_HOME_EXCHANGE_HELPER" \
@@ -2023,6 +2024,40 @@ fill_next_home() {
     # The private archive flows through Docker stdin; no copy of it stays in the helper's layer.
     run_with_file_stdin_timeout 120 "$SLICE_SAVED_HOME_ARCHIVE" "${fill[@]}" -
   fi
+}
+
+# Helpers of restores that were killed keep the home in use, and one may still be writing into it.
+remove_restore_helpers() {
+  local names name
+  names="$(run_with_timeout 30 docker ps -a --format '{{.Names}}')" || return 1
+  while IFS= read -r name; do
+    [[ "$name" == "$SLICE_NAME-home-restore-"* && "${name#"$SLICE_NAME-home-restore-"}" =~ ^[0-9]+$ ]] || continue
+    run_with_timeout 60 docker rm -f "$name" >/dev/null < /dev/null || return 1
+  done <<< "$names"
+}
+
+# For a removal of the machine: nothing of a restore that was cut short may keep the home volume in use.
+remove_restore_leftovers() {
+  local aside
+  remove_restore_helpers && aside="$(container_listed "$SLICE_SET_ASIDE_CONTAINER")" \
+    || fail "failed to inspect what an earlier restore of $SLICE_NAME left"
+  if [[ "$aside" == yes ]]; then
+    run_with_timeout 60 docker rm -f "$SLICE_SET_ASIDE_CONTAINER" >/dev/null \
+      || fail "failed to remove the container an earlier restore of $SLICE_NAME set aside"
+  fi
+}
+
+# A start must not build a new container on a home that is still between two states.
+settle_cut_restore() {
+  local aside
+  aside="$(container_listed "$SLICE_SET_ASIDE_CONTAINER")" || fail "failed to inspect containers before the start"
+  [[ "$aside" == yes ]] || return 0
+  log "an earlier restore of $SLICE_NAME was cut short; settling its container and home first"
+  if ! { open_home_exchange && put_back_previous_slice; }; then
+    run_with_timeout 30 docker rm -f "$SLICE_HOME_EXCHANGE_HELPER" >/dev/null 2>&1 || true
+    fail "an earlier restore of $SLICE_NAME was cut short and its previous state could not be put back"
+  fi
+  run_with_timeout 30 docker rm -f "$SLICE_HOME_EXCHANGE_HELPER" >/dev/null 2>&1 || true
 }
 
 # Prints yes or no; fails when Docker does not tell, so that "no answer" is never taken for "not there".
@@ -2177,6 +2212,7 @@ main() {
     provision)
       require_docker
       build_image
+      settle_cut_restore
       ensure_container
       start_slice_services
       log "provision completed; use status or logs actions for diagnostics"

@@ -21,7 +21,7 @@ case "$1 $2" in
   "volume inspect") [[ -d "$FAKE/volume/$last" ]] || { echo "Error: No such volume: $last" >&2; exit 1; }
     label=$(sed -n 's/.*index .Labels "\([^"]*\)".*/\1/p' <<< "$*"); [[ -z "$label" ]] || sed -n "s/^$label=//p" "$FAKE/labels"; exit 0 ;;
   "volume create") mkdir -p "$FAKE/volume/$last"; printf '%s\n' "$@" > "$FAKE/labels"; exit 0 ;;
-  "volume rm") rm -rf "$FAKE/volume/$last"; exit 0 ;;
+  "volume rm") for c in "$FAKE"/container/*; do [[ ! -e "$c" ]] || { echo "volume is in use" >&2; exit 1; }; done; rm -rf "$FAKE/volume/$last"; exit 0 ;;
 esac
 case "$1" in
   create) name=; previous=; for a in "$@"; do [[ "$previous" == --name ]] && name=$a; previous=$a; done
@@ -67,19 +67,19 @@ async function machine(t, { quota = false } = {}) {
   const script = join(root, "invoke.sh")
   const later = ["build_image", "reconcile_stopped_browser_lifetimes", "configure_stable_machine_identity", "configure_chromium_browser_policy",
     "configure_slice_state_directory", "refresh_slice_support_files", "refresh_saved_state_runtime", "verify_container_nofile_limit",
-    "ensure_protected_runtime_barrier", ...(quota ? ["apply_home_disk_quota", "apply_layer_disk_quota"] : [])]
+    "ensure_protected_runtime_barrier", "start_slice_services", ...(quota ? ["apply_home_disk_quota", "apply_layer_disk_quota"] : [])]
   await writeFile(script, source.replace(/^SCRIPT_DIR=.*$/m, `SCRIPT_DIR='${directory}'`)
-    .replace('main "$@"', `${later.map(name => `${name}() { :; }`).join("\n")}\nrequire_saved_state_compatibility() { [[ "$FAIL_AT" != compatibility ]] || production_compatibility; }\nmain restore-state`)
+    .replace('main "$@"', `${later.map(name => `${name}() { :; }`).join("\n")}\nrequire_saved_state_compatibility() { [[ "$FAIL_AT" != compatibility ]] || production_compatibility; }\nmain "\${ACTION:-restore-state}"`)
     .replace("require_saved_state_compatibility() {", "production_compatibility() {"))
-  const restore = (failAt = "") => new Promise((resolve, reject) => {
+  const act = (action, failAt = "") => new Promise((resolve, reject) => {
     execFile("bash", [script], { encoding: "utf8", timeout: 120_000, env: {
-      PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: root, FAKE: root, FAIL_AT: failAt,
+      PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: root, FAKE: root, FAIL_AT: failAt, ACTION: action,
       CHARIOX_SLICE_BUILD_CONTEXT_DIGEST: `sha256:${"b".repeat(64)}`, CHARIOX_SLICE_ID: "a", CHARIOX_SLICE_NAME: "slice-a",
       CHARIOX_SLICE_HOME_VOLUME: "slice-a-home", CHARIOX_SLICE_SAVED_HOME_ARCHIVE: archive, CHARIOX_SLICE_WORKSPACE: "/workspace",
       ...(quota ? { CHARIOX_SLICE_DISK_LAYER_MB: "10", CHARIOX_SLICE_DISK_HOME_MB: "10" } : {}),
     } }, (error, stdout, stderr) => error?.killed ? reject(error) : resolve({ status: error ? error.code : 0, stdout, stderr }))
   })
-  return { root, home, archive, restore,
+  return { root, home, archive, act, restore: failAt => act("restore-state", failAt),
     containers: async () => Object.fromEntries(await Promise.all((await readdir(join(root, "container"))).map(async name =>
       [name, (await readFile(join(root, "container", name), "utf8")).trim()]))),
     asBefore: async () => {
@@ -153,6 +153,37 @@ describe("restore over an existing home", { concurrency: 4 }, () => {
     assert.equal((await second.restore()).status, 0)
     await second.restored()
     assert.deepEqual(await second.containers(), { "slice-a": "false new" })
+  })
+
+  // A killed restore leaves its helper, and between two renames also the container under its other name.
+  async function cutShort(t) {
+    const m = await machine(t)
+    const docker = join(m.root, "bin/docker"), good = await readFile(docker, "utf8")
+    await writeFile(docker, good.replace("case \"$1 $2\" in", "[[ \"$*\" != *daemon/config.json* ]] || exit 1\ncase \"$1 $2\" in"))
+    assert.notEqual((await m.restore("never-back")).status, 0)
+    await writeFile(docker, good)
+    await writeFile(join(m.root, "container/slice-a-home-restore-7"), "true helper\n")
+    assert.equal((await m.containers())["slice-a-before-restore"], "false old")
+    return m
+  }
+
+  test("a machine whose restore was cut short can still be deleted", async t => {
+    const m = await cutShort(t)
+    await writeFile(join(m.root, "container/slice-a-b-home-restore-8"), "true helper of another machine\n")
+    await m.act("destroy")
+    assert.deepEqual(await m.containers(), { "slice-a-b-home-restore-8": "true helper of another machine" })
+    await rm(join(m.root, "container/slice-a-b-home-restore-8"))
+    const run = await m.act("destroy")
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(existsSync(m.home), false)
+  })
+
+  test("a start after a restore was cut short begins with the old container and home", async t => {
+    const m = await cutShort(t)
+    const run = await m.act("provision")
+    assert.equal(run.status, 0, run.stderr)
+    await m.asBefore()
+    assert.deepEqual(await m.containers(), { "slice-a": "true old" })
   })
 
   test("a home with a hard size limit has no room for two; the message then says what was removed", async t => {
