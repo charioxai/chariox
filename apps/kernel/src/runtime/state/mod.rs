@@ -559,9 +559,12 @@ struct KernelRuntimeOwnedState {
         crate::runtime::workspace_identity_monitor::WorkspaceIdentityMonitor,
     pending_agent_context_handoffs: PendingAgentContextHandoffStore,
     pending_settings_notices: agent_settings_change::PendingSettingsNotices,
-    /// How fast the stopped agents of each account go on, by provider family and profile id.
-    usage_limit_paces:
-        Arc<std::sync::Mutex<std::collections::HashMap<(String, String), usage_limit_pace::ResumePace>>>,
+    /// How fast the stopped agents of each account go on, by owner, provider family and profile id.
+    usage_limit_paces: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<(String, String, String), usage_limit_pace::ResumePace>,
+        >,
+    >,
     /// Which accounts were blocked at the last look, to see one come back.
     usage_reset_watch: Arc<std::sync::Mutex<usage_reset_runtime::UsageResetWatch>>,
     /// The agents whose claimed resume this kernel is still sending.

@@ -690,6 +690,105 @@ async fn a_new_limit_slows_the_agents_of_its_own_account_only() {
 }
 
 #[tokio::test]
+async fn continue_on_paces_the_target_account_not_the_exhausted_account() {
+    use super::super::usage_limit_pace::{FIRST_ALONE_MS, NEXT_AFTER_MS};
+    let team = team(config(UsageLimitResume::Automatic), 3).await;
+    for lane in 0..3 {
+        team.hit_the_limit(lane).await;
+    }
+    let reset = team.stop(1).unwrap().resumes_at_ms.unwrap();
+
+    // Move lane 0 to another account while its stop still names the old exhausted account, then resume it.
+    team.rt()
+        .owned
+        .agent_store
+        .set_agent_runtime_profile_with_account_profile(
+            &team.lanes[0].agent_id,
+            "dev-stub",
+            Some("claude-haiku-5-5".to_string()),
+            None,
+            Some("other-account".to_string()),
+            crate::provider::ProviderResumeState::default(),
+        )
+        .unwrap();
+    let agent0 = team
+        .rt()
+        .owned
+        .agent_store
+        .get_agent(&team.lanes[0].agent_id)
+        .unwrap();
+    assert_eq!(agent0.provider_account_profile(), "other-account");
+    team.rt()
+        .resume_stopped_agent_now(&agent0, reset - 60_000)
+        .await
+        .unwrap();
+    let_senders_run().await;
+
+    // When the exhausted account's reset arrives 60s later, its remaining agents still start with one alone for 20s.
+    tick(team.rt(), reset).await;
+    let first = (1..3)
+        .find(|&lane| team.has_turn(lane))
+        .expect("one agent of the exhausted account tries alone");
+    let second = (1..3).find(|&lane| lane != first).unwrap();
+    assert!(!team.has_turn(second), "only one tries at reset");
+    tick(team.rt(), reset + NEXT_AFTER_MS).await;
+    assert!(
+        !team.has_turn(second),
+        "ContinueOn to another account must not fast-track the exhausted account"
+    );
+    tick(team.rt(), reset + FIRST_ALONE_MS).await;
+    assert!(team.has_turn(second));
+}
+
+#[tokio::test]
+async fn non_stopped_workflow_step_limit_resets_its_account_pace_and_owners_stay_isolated() {
+    use super::super::usage_limit_pace::{FIRST_ALONE_MS, NEXT_AFTER_MS};
+    let team = team_of(config(UsageLimitResume::Automatic), 4, true).await;
+    // Lanes 1, 2, 3 hit the limit and get armed stops; lane 0 is a workflow step.
+    for lane in 1..4 {
+        team.hit_the_limit(lane).await;
+    }
+    let reset = team.stop(1).unwrap().resumes_at_ms.unwrap();
+
+    // First agent runs alone for 20s and unlocks 5s pacing; second agent goes on at reset + 20s.
+    tick(team.rt(), reset).await;
+    tick(team.rt(), reset + FIRST_ALONE_MS).await;
+    let remaining: Vec<usize> = (1..4).filter(|&lane| !team.has_turn(lane)).collect();
+    assert_eq!(remaining.len(), 1);
+    let last = remaining[0];
+
+    // Workflow step lane 0 hits a usage limit: it records no stop, yet still resets the account pace.
+    team.hit_the_limit(0).await;
+    assert!(team.stop(0).is_none());
+
+    tick(team.rt(), reset + FIRST_ALONE_MS + NEXT_AFTER_MS).await;
+    assert!(
+        !team.has_turn(last),
+        "a non-stopped workflow step usage limit must reset fast pacing"
+    );
+    tick(team.rt(), reset + 2 * FIRST_ALONE_MS).await;
+    assert!(team.has_turn(last));
+
+    // Distinct owners sharing the same profile name keep independent paces.
+    let now = reset + 3 * FIRST_ALONE_MS;
+    team.rt()
+        .owned
+        .resume_pace_for("owner-a", "claude", "default", |pace| pace.claimed(now));
+    assert!(!team
+        .rt()
+        .owned
+        .resume_pace_for("owner-a", "claude", "default", |pace| {
+            pace.lets_next_go(now + NEXT_AFTER_MS)
+        }));
+    assert!(team
+        .rt()
+        .owned
+        .resume_pace_for("owner-b", "claude", "default", |pace| {
+            pace.lets_next_go(now + NEXT_AFTER_MS)
+        }));
+}
+
+#[tokio::test]
 async fn a_restart_before_the_reset_loses_nothing() {
     let team = team(config(UsageLimitResume::Automatic), 2).await;
     for lane in 0..2 {
@@ -1878,7 +1977,7 @@ async fn a_stop_claimed_once_is_not_claimed_again_by_a_second_claim_that_selecte
         .await
         .unwrap();
     assert_eq!(
-        first,
+        first.map(|(stop, _)| stop),
         Some(selected.clone()),
         "the first claim takes the stop it selected"
     );

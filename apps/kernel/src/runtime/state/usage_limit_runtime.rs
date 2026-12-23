@@ -110,33 +110,55 @@ impl KernelRuntimeOwnedState {
         }
     }
 
+    pub(super) fn usage_limit_profile_for(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        profile: &str,
+    ) -> Option<crate::account_profile::ProviderAccountProfile> {
+        let owner = crate::account_profile::provider_account_authority_owner_user_id(
+            &self.config_projection.snapshot(),
+            owner_user_id,
+        );
+        self.provider_account_profiles
+            .get(&owner, provider, profile)
+            .ok()
+    }
+
     pub(super) fn usage_limit_profile(
         &self,
         agent: &crate::agent::AgentInstance,
         profile: &str,
     ) -> Option<crate::account_profile::ProviderAccountProfile> {
-        let owner = crate::account_profile::provider_account_authority_owner_user_id(
-            &self.config_projection.snapshot(),
-            agent.owner_user_id(),
-        );
-        self.provider_account_profiles
-            .get(&owner, agent.provider(), profile)
-            .ok()
+        self.usage_limit_profile_for(agent.owner_user_id(), agent.provider(), profile)
     }
 
-    /// Reads or moves the pace of the account an agent's stop names. An account the registry does
-    /// not know keeps a pace under the name the stop has for it.
-    pub(super) fn resume_pace<T>(
+    /// Reads or moves the pace of an owner's account `(provider, account_profile)`. An account the
+    /// registry does not know keeps a pace under the name given for it.
+    pub(super) fn resume_pace_for<T>(
         &self,
-        agent: &crate::agent::AgentInstance,
+        owner_user_id: &str,
+        provider: &str,
         account_profile: &str,
         with: impl FnOnce(&mut ResumePace) -> T,
     ) -> T {
+        let owner = crate::account_profile::provider_account_authority_owner_user_id(
+            &self.config_projection.snapshot(),
+            owner_user_id,
+        );
         let account = self
-            .usage_limit_profile(agent, account_profile)
+            .provider_account_profiles
+            .get(&owner, provider, account_profile)
+            .ok()
             .map_or_else(
-                || (agent.provider().to_string(), account_profile.to_string()),
-                |profile| (profile.provider, profile.profile_id),
+                || {
+                    (
+                        owner.clone(),
+                        provider.to_string(),
+                        account_profile.to_string(),
+                    )
+                },
+                |profile| (owner.clone(), profile.provider, profile.profile_id),
             );
         with(
             self.usage_limit_paces
@@ -145,6 +167,47 @@ impl KernelRuntimeOwnedState {
                 .entry(account)
                 .or_default(),
         )
+    }
+
+    /// Reads or moves the pace of the account an agent's stop names.
+    pub(super) fn resume_pace<T>(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        account_profile: &str,
+        with: impl FnOnce(&mut ResumePace) -> T,
+    ) -> T {
+        self.resume_pace_for(
+            agent.owner_user_id(),
+            agent.provider(),
+            account_profile,
+            with,
+        )
+    }
+
+    /// The account a resumed turn actually runs on: when the person chose ContinueOn to move the
+    /// agent to another account (including `"default"` resolving to another profile), pace that
+    /// target account rather than the old exhausted stop's account.
+    pub(super) fn resumed_account(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        stop: &UsageLimitStop,
+    ) -> (String, String) {
+        if agent.provider() != stop.provider {
+            return (
+                agent.provider().to_string(),
+                agent.provider_account_profile().to_string(),
+            );
+        }
+        let selected = agent.provider_account_profile();
+        if selected == "default" {
+            if let Some(profile) =
+                self.usage_limit_profile_for(agent.owner_user_id(), agent.provider(), "default")
+            {
+                return (profile.provider, profile.profile_id);
+            }
+            return (stop.provider.clone(), stop.account_profile.clone());
+        }
+        (agent.provider().to_string(), selected.to_string())
     }
 
     pub(super) fn usage_limit_capacity_is_back(
@@ -297,6 +360,16 @@ impl KernelRuntimeState {
     ) -> Result<(), DaemonError> {
         let owned = &self.owned;
         let agent = owned.agent_store.get_agent(agent_id)?;
+        if failure.kind == crate::provider::TurnOutcomeKind::UsageLimit
+            && agent.remote_execution().is_none()
+        {
+            owned.resume_pace_for(
+                agent.owner_user_id(),
+                run.provider(),
+                run.account_profile(),
+                ResumePace::limited_again,
+            );
+        }
         let Some(hit) =
             self.usage_limit_hit(&agent, prompt, failure, crate::session::unix_epoch_ms())
         else {
@@ -317,7 +390,6 @@ impl KernelRuntimeState {
             },
         )
         .await?;
-        owned.resume_pace(&agent, run.account_profile(), ResumePace::limited_again);
         Ok(())
     }
 
@@ -441,8 +513,8 @@ impl KernelRuntimeState {
                     } else {
                         ResumeReason::Due(&due)
                     };
-                    if let Some(taken) = self.claim_resume(&agent, now, reason).await? {
-                        sends.push(self.spawn_resume(agent, taken, now));
+                    if let Some((taken, pace_gen)) = self.claim_resume(&agent, now, reason).await? {
+                        sends.push(self.spawn_resume(agent, taken, now, pace_gen));
                     }
                 }
                 UsageLimitStopState::Resuming {
@@ -458,7 +530,12 @@ impl KernelRuntimeState {
                             .last_prompt_sent_at_ms()
                             .is_some_and(|started_ms| started_ms >= since_ms);
                     if admitted {
-                        self.mark_resume_sent(&agent, since_ms).await;
+                        let admitted_ms = agent
+                            .last_prompt_sent_at_ms()
+                            .unwrap_or(since_ms)
+                            .max(since_ms);
+                        self.mark_resume_sent(&agent, since_ms, admitted_ms, None)
+                            .await;
                     } else {
                         self.apply_stop_event(
                             agent.id(),
@@ -567,8 +644,8 @@ impl KernelRuntimeState {
                         let taken = self
                             .claim_resume(&agent, now, ResumeReason::Urgent(&due))
                             .await?;
-                        if let Some(taken) = taken {
-                            let _ = self.spawn_resume(agent.clone(), taken, now).await;
+                        if let Some((taken, pace_gen)) = taken {
+                            let _ = self.spawn_resume(agent.clone(), taken, now, pace_gen).await;
                         }
                     }
                 }
@@ -676,7 +753,7 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         now: u64,
         reason: ResumeReason<'_>,
-    ) -> Result<Option<UsageLimitStop>, DaemonError> {
+    ) -> Result<Option<(UsageLimitStop, u64)>, DaemonError> {
         let claimed = self
             .owned
             .usage_limit_sends
@@ -698,7 +775,7 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         now: u64,
         reason: ResumeReason<'_>,
-    ) -> Result<Option<UsageLimitStop>, DaemonError> {
+    ) -> Result<Option<(UsageLimitStop, u64)>, DaemonError> {
         // A person's own prompt is running: usage is back for it, or it ends the stop itself.
         if self.agent_has_turn(agent) {
             return Ok(None);
@@ -714,13 +791,14 @@ impl KernelRuntimeState {
         if self.drop_stop_of_cancelled_task(agent, &current).await? {
             return Ok(None);
         }
+        let (provider, account_profile) = self.owned.resumed_account(agent, &current);
         if matches!(reason, ResumeReason::Due(_)) {
-            if !self
-                .owned
-                .resume_pace(agent, &current.account_profile, |pace| {
-                    pace.lets_next_go(now)
-                })
-            {
+            if !self.owned.resume_pace_for(
+                agent.owner_user_id(),
+                &provider,
+                &account_profile,
+                |pace| pace.lets_next_go(now),
+            ) {
                 return Ok(None);
             }
         }
@@ -733,14 +811,18 @@ impl KernelRuntimeState {
         else {
             return Ok(None);
         };
-        self.owned
-            .resume_pace(agent, &current.account_profile, |pace| pace.claimed(now));
+        let pace_gen = self.owned.resume_pace_for(
+            agent.owner_user_id(),
+            &provider,
+            &account_profile,
+            |pace| pace.claimed(now),
+        );
         crate::logging::info_with_fields(
             "daemon.usage_limit",
             "resuming a stopped agent",
             serde_json::json!({"agent_id": agent.id(), "now_ms": now}),
         );
-        Ok(applied.before)
+        Ok(applied.before.map(|stop| (stop, pace_gen)))
     }
 
     pub(super) fn end_resume_send(&self, agent: &crate::agent::AgentInstance) {
@@ -758,9 +840,10 @@ impl KernelRuntimeState {
         agent: crate::agent::AgentInstance,
         stop: UsageLimitStop,
         since_ms: u64,
+        pace_gen: u64,
     ) -> tokio::task::JoinHandle<()> {
         let state = self.clone();
-        tokio::spawn(async move { state.finish_resume(&agent, &stop, since_ms).await })
+        tokio::spawn(async move { state.finish_resume(&agent, &stop, since_ms, pace_gen).await })
     }
 
     /// Sends the continuation. When it cannot be sent the stop the claim took is back for the next
@@ -770,11 +853,14 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         stop: &UsageLimitStop,
         since_ms: u64,
+        pace_gen: u64,
     ) {
         let sent = self.send_resume(agent, stop).await;
         match sent {
             Ok(()) => {
-                self.mark_resume_sent(agent, since_ms).await;
+                let admitted_ms = crate::session::unix_epoch_ms().max(since_ms);
+                self.mark_resume_sent(agent, since_ms, admitted_ms, Some(pace_gen))
+                    .await;
                 self.owned
                     .usage_limit_resume_failures
                     .lock()
@@ -782,18 +868,27 @@ impl KernelRuntimeState {
                     .remove(agent.id());
             }
             Err(error) => {
-                if matches!(
+                let is_exhausted = matches!(
                     error,
                     DaemonError::ProviderProfileRefused {
                         reason: crate::error::ProviderProfileRefusal::UsageExhausted,
                         ..
                     }
-                ) && matches!(stop.state, UsageLimitStopState::Armed { .. })
-                {
+                );
+                let (provider, account_profile) = self.owned.resumed_account(agent, stop);
+                if is_exhausted {
+                    self.owned.resume_pace_for(
+                        agent.owner_user_id(),
+                        &provider,
+                        &account_profile,
+                        ResumePace::limited_again,
+                    );
+                }
+                if is_exhausted && matches!(stop.state, UsageLimitStopState::Armed { .. }) {
                     let now = crate::session::unix_epoch_ms().max(since_ms);
                     let reset_at_ms = self
                         .owned
-                        .usage_limit_profile(agent, &stop.account_profile)
+                        .usage_limit_profile_for(agent.owner_user_id(), &provider, &account_profile)
                         .and_then(|profile| {
                             profile
                                 .blocked_until(agent.model().unwrap_or("default"), now)
@@ -851,14 +946,25 @@ impl KernelRuntimeState {
     }
 
     /// Records that the resume claimed at `since_ms` was admitted, so a restart finds it sent.
-    async fn mark_resume_sent(&self, agent: &crate::agent::AgentInstance, since_ms: u64) {
+    async fn mark_resume_sent(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        since_ms: u64,
+        admitted_ms: u64,
+        pace_gen: Option<u64>,
+    ) {
         match self
             .apply_stop_event(agent.id(), &StopEvent::Sent { since_ms })
             .await
         {
             Ok(Some(AppliedStop { before: Some(stop) })) => {
-                self.owned
-                    .resume_pace(agent, &stop.account_profile, |pace| pace.went_on(since_ms))
+                let (provider, account_profile) = self.owned.resumed_account(agent, &stop);
+                self.owned.resume_pace_for(
+                    agent.owner_user_id(),
+                    &provider,
+                    &account_profile,
+                    |pace| pace.went_on(admitted_ms, pace_gen),
+                );
             }
             // The turn met a new limit, or ended, before this was written.
             Ok(_) => {}
@@ -1074,8 +1180,10 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         now: u64,
     ) -> Result<(), DaemonError> {
-        if let Some(taken) = self.claim_resume(agent, now, ResumeReason::Decided).await? {
-            self.spawn_resume(agent.clone(), taken, now);
+        if let Some((taken, pace_gen)) =
+            self.claim_resume(agent, now, ResumeReason::Decided).await?
+        {
+            self.spawn_resume(agent.clone(), taken, now, pace_gen);
         }
         Ok(())
     }
