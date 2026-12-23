@@ -729,6 +729,22 @@ async fn get_session_without_cookie(port: u16) -> String {
     .await
 }
 
+async fn get_session_with_cookie(port: u16, cookie: &str) -> String {
+    raw_http(
+        port,
+        &format!(
+            "GET {LOCAL_UI_SESSION_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await
+}
+
+fn bootstrap_field(answer: &str, name: &str) -> String {
+    let bootstrap: serde_json::Value =
+        serde_json::from_str(parse_http_body(answer)).expect("bootstrap json");
+    bootstrap[name].as_str().expect(name).to_owned()
+}
+
 async fn arm_launch(port: u16, extra_headers: &str) -> String {
     raw_http(
         port,
@@ -800,10 +816,6 @@ fn armed_launch_signs_in_a_same_user_page_once_with_no_secret_in_the_url() {
             .expect("daemon key")
             .to_owned();
 
-        // Single use: a second cookie-less page gets nothing.
-        let again = get_session_without_cookie(port).await;
-        assert_eq!(parse_http_status(&again), 401, "{again}");
-
         // The claimed session reloads and connects like a redeemed ticket.
         let reload = raw_http(
             port,
@@ -813,6 +825,10 @@ fn armed_launch_signs_in_a_same_user_page_once_with_no_secret_in_the_url() {
         )
         .await;
         assert_eq!(parse_http_status(&reload), 200, "{reload}");
+
+        // Single use: the page has its session, so a second cookie-less page gets nothing.
+        let again = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&again), 401, "{again}");
         let browser = Browser::new();
         let (_socket, verdict) =
             connect_mode_a_ws(port, &cookie, &ws_nonce, &browser, &daemon_pub).await;
@@ -875,8 +891,62 @@ fn cli_launch_url_carries_no_ticket_and_signs_in_once() {
 
         let claimed = get_session_without_cookie(port).await;
         assert_eq!(parse_http_status(&claimed), 200, "{claimed}");
+        let used = get_session_with_cookie(port, &parse_cookie(&claimed)).await;
+        assert_eq!(parse_http_status(&used), 200, "{used}");
         let again = get_session_without_cookie(port).await;
         assert_eq!(parse_http_status(&again), 401, "{again}");
+    });
+}
+
+// Row 1626: the network can cut off the answer to the page's first sign-in. The page reloads and
+// asks again without a cookie; before, the launch was gone and the screen stayed on an error.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_whose_first_sign_in_answer_was_lost_signs_in_when_it_asks_again() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        kernel.clear_cloud_pairing();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+        let owner = format!("{LOCAL_UI_OWNER_HEADER}: {}\r\n", handle.owner_secret());
+        let armed = arm_launch(port, &owner).await;
+        assert_eq!(parse_http_status(&armed), 200, "{armed}");
+
+        // The kernel answers, the page never sees it.
+        let lost = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&lost), 200, "{lost}");
+        let lost_cookie = parse_cookie(&lost);
+        let lost_nonce = bootstrap_field(&lost, "ws_nonce");
+
+        let second = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&second), 200, "{second}");
+        let cookie = parse_cookie(&second);
+        assert_ne!(cookie, lost_cookie);
+
+        // One launch, one live session: the lost one opens nothing any more, with its nonce or without.
+        let browser = Browser::new();
+        let daemon_pub = bootstrap_field(&second, "daemon_public_key");
+        let (_socket, stolen) =
+            connect_mode_a_ws(port, &cookie, &lost_nonce, &browser, &daemon_pub).await;
+        assert_ne!(stolen["kind"], "local_connected", "{stolen}");
+        let after_use = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&after_use), 401, "{after_use}");
+        let revoked = get_session_with_cookie(port, &lost_cookie).await;
+        assert_eq!(parse_http_status(&revoked), 401, "{revoked}");
+
+        let nonce = bootstrap_field(&second, "ws_nonce");
+        let (_socket, verdict) =
+            connect_mode_a_ws(port, &cookie, &nonce, &browser, &daemon_pub).await;
+        assert_eq!(verdict["kind"], "local_connected", "{verdict}");
     });
 }
 
@@ -912,12 +982,50 @@ fn launch_claim_expires_and_ignores_sockets_of_other_users() {
     let now_ms = 1_000_000;
     // A peer socket that is not in this machine's TCP tables (no owner) never claims, nor spends.
     let unknown_peer = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
-    *state.launch.lock().unwrap() = Some(now_ms + TICKET_TTL_MS);
-    assert!(!claim_launch(&state, unknown_peer, now_ms));
+    *state.launch.lock().unwrap() = Some(armed_until(now_ms + TICKET_TTL_MS));
+    assert!(claim_launch(&state, unknown_peer, now_ms).is_none());
     assert!(state.launch.lock().unwrap().is_some());
     // Expired: cleared, nothing claimed.
-    assert!(!claim_launch(&state, unknown_peer, now_ms + TICKET_TTL_MS));
+    assert!(claim_launch(&state, unknown_peer, now_ms + TICKET_TTL_MS).is_none());
     assert!(state.launch.lock().unwrap().is_none());
+}
+
+fn armed_until(expires_at_ms: u64) -> ArmedLaunch {
+    ArmedLaunch {
+        expires_at_ms,
+        unconfirmed_session: None,
+    }
+}
+
+#[test]
+fn a_launch_stays_open_until_its_session_is_used_and_never_longer_than_its_time() {
+    let state = LocalUiState::new(PathBuf::from("/nonexistent"), 9, "epoch".to_owned());
+    let now_ms = 1_000_000;
+    let end_ms = now_ms + TICKET_TTL_MS;
+    let sessions = || state.sessions.lock().unwrap().len();
+    *state.launch.lock().unwrap() = Some(armed_until(end_ms));
+
+    // Each claim takes the place of the unused session before it, and does not buy more time.
+    let first = claim_launch_as(&state, now_ms, || true).expect("first claim");
+    let second = claim_launch_as(&state, end_ms - 1, || true).expect("second claim");
+    assert_eq!(sessions(), 1);
+    assert!(!state.accept_session(&first));
+    // Another OS user neither gets a session nor ends the one that is waiting for its page.
+    assert!(claim_launch_as(&state, end_ms - 1, || false).is_none());
+    assert_eq!(sessions(), 1);
+    assert!(claim_launch_as(&state, end_ms, || true).is_none());
+    // The time ended the launch, not the session it had already opened.
+    assert!(state.accept_session(&second));
+
+    // The session's first request uses the launch up; the session itself stays.
+    *state.launch.lock().unwrap() = Some(armed_until(end_ms));
+    let used = claim_launch_as(&state, now_ms, || true).expect("claim");
+    // Another live session says nothing about this launch.
+    assert!(state.accept_session(&second));
+    assert!(state.launch.lock().unwrap().is_some());
+    assert!(state.accept_session(&used));
+    assert!(claim_launch_as(&state, now_ms, || true).is_none());
+    assert!(state.accept_session(&used));
 }
 
 /// The page opens the account's other machines over the account's relay, and only that relay,
