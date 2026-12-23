@@ -165,11 +165,22 @@ export function validateSvgIcon(svgBytes: Buffer): string {
   return `data:image/svg+xml;base64,${svgBytes.toString("base64")}`;
 }
 
+/** What an App says about its agent actions; app-package checks the shape when the App is built. */
+interface AgentActionGroup {
+  name: string;
+  does: "read" | "change";
+  labels?: string[];
+  actions: string[];
+}
+
 interface ParsedManifest {
   appId: string;
   displayName?: string;
   version: string;
   icon?: string;
+  tools?: string;
+  uiActions?: string;
+  agentActions?: AgentActionGroup[];
   publisher?: { id: string; name?: string; keyId: string };
   requiredFeatures?: string[];
   runtime?: { engine?: string };
@@ -274,6 +285,50 @@ export function summarizeManifestAccess(manifest: ParsedManifest): string[] {
   return lines;
 }
 
+/** Chariox shows an App to an agent with these; they are no actions (VIEW_TOOLS in app-package). */
+const VIEW_TOOLS = new Set(["view_account", "view_actions", "view_changes", "view_state"]);
+
+const LABEL_WORDS: Record<string, string> = {
+  private: "shows private things",
+  reaches_people: "someone else receives or sees it",
+  spends: "costs money",
+  permanent: "cannot be undone",
+  security: "changes accounts, access or secrets",
+};
+
+function reachesInternet(caps: NonNullable<ParsedManifest["capabilities"]>): boolean {
+  return Boolean(caps.network?.length || caps.tcp || caps.connections?.length || caps.workspace?.credential);
+}
+
+function hasAgentActions(manifest: ParsedManifest, files: Map<string, Buffer>): boolean {
+  if (manifest.uiActions) return true;
+  if (!manifest.tools) return false;
+  const { tools = [] } = JSON.parse(files.get(manifest.tools)?.toString("utf8") ?? "{}") as { tools?: Array<{ name: string }> };
+  return tools.some(tool => !VIEW_TOOLS.has(tool.name));
+}
+
+/**
+ * An App that can send something out must say what each action does, and a person confirms it before signing:
+ * no program can see whether "Change" leaves out that someone else receives it.
+ */
+export function reviewQuestions(manifest: ParsedManifest, files: Map<string, Buffer>): string[] {
+  if (!reachesInternet(manifest.capabilities ?? {}) || !hasAgentActions(manifest, files)) return [];
+  const groups = manifest.agentActions ?? [];
+  if (groups.length === 0) {
+    throw new Error(
+      `${manifest.appId} ${manifest.version} can reach the internet but does not say what its actions do. ` +
+        'Add "agentActions" to app.json: put each action into a group with a name, "does": "read" or "change", and its labels, ' +
+        'for example "reaches_people" when someone else receives it. Then build the package again.',
+    );
+  }
+  return groups.map(group => {
+    const labels = (group.labels ?? []).map(label => LABEL_WORDS[label] ?? label);
+    const says = [group.does === "read" ? "only reads" : "changes something", ...labels].join("; ");
+    const names = group.actions.map(action => `\`${action}\``).join(", ");
+    return `"${group.name}" (${names}) says: ${says}. Is this all it does?`;
+  });
+}
+
 export interface BuildCatalogOptions {
   packagesDir: string;
   outDir: string;
@@ -359,6 +414,7 @@ export function buildStoreCatalog(options: BuildCatalogOptions): BuildCatalogRes
   mkdirSync(iconsOut, { recursive: true });
 
   const entries: StoreCatalogEntry[] = [];
+  const questionLines: string[] = [];
   const checksumLines: string[] = [];
 
   for (const archivePath of archiveFiles) {
@@ -394,6 +450,11 @@ export function buildStoreCatalog(options: BuildCatalogOptions): BuildCatalogRes
     }
     if (!manifest.publisher?.id || !manifest.publisher?.keyId) {
       throw new Error(`archive ${archivePath} is missing publisher metadata`);
+    }
+
+    const questions = reviewQuestions(manifest, tarEntries);
+    if (questions.length > 0) {
+      questionLines.push("", `### \`${manifest.appId}\` v${manifest.version}`, ...questions.map(question => `- [ ] ${question}`));
     }
 
     const pkgRelPath = `v1/packages/${manifest.appId}/${manifest.version}/${archiveDigestHex}.chariox-app`;
@@ -490,6 +551,9 @@ export function buildStoreCatalog(options: BuildCatalogOptions): BuildCatalogRes
         "## Apps",
         ...appLines,
         "",
+        ...(questionLines.length > 0
+          ? ["## Questions before signing", "These Apps can reach the internet. Answer each question with yes, or send the App back.", ...questionLines, ""]
+          : []),
         "## Mac Signing Steps",
         "1. Verify `shasum -a 256 -c SHA256SUMS`.",
         "2. Sign `v1/catalog.json` with the Chariox production Ed25519 signing key on the Mac and write the base64 signature to `v1/catalog.sig`.",

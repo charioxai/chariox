@@ -187,6 +187,10 @@ deliberate contract change (`CHARIOX_UPDATE_VECTORS=1`) and review the diff.
   to ask, and nothing about devices. `view_actions`, `view_state`, `view_changes`,
   `view_account` and the functions named as `confirmationView` are Chariox's own and stand in
   no group.
+  The Store takes an App that can reach the internet (`network`, `tcp`, `connections` or a
+  `workspace` credential) only when it has groups, and the request for the signature asks the
+  reviewer about each of them: "Send invoices" says that it changes something and that someone
+  else receives it; is this all it does?
 - `check_registration(declared, registered)` (A2: at registration and before each
   invocation) refuses an undeclared action or one whose effect, approval reason,
   input/output schema or description differs. `check_agreement(declared,
