@@ -88,6 +88,7 @@ const ANONYMOUS_COOKIE_NAMES = new Set([
   "search_samesite",
   "__secure-enid",
   "__secure-bucket",
+  "__secure-strp",
   "1p_jar",
   "dv",
   "ogpc",

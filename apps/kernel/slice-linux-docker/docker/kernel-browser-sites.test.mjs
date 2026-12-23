@@ -199,6 +199,7 @@ test("Row 1613: unauthenticated start-page consent and anti-abuse cookies do not
     { name: "SEARCH_SAMESITE", value: "v1", domain: ".google.com", path: "/", expires: now + 3600 },
     { name: "AEC", value: "v2", domain: ".google.com", path: "/", expires: now + 3600, httpOnly: true, secure: true },
     { name: "__Secure-ENID", value: "v3", domain: ".google.com", path: "/", expires: now + 3600, httpOnly: true, secure: true },
+    { name: "__Secure-STRP", value: "v3b", domain: ".google.com", path: "/", expires: now + 3600, httpOnly: true, secure: true },
     { name: "NID", value: "v4", domain: ".google.com", path: "/", expires: now + 3600, httpOnly: true, secure: true },
     { name: "SOCS", value: "v5", domain: ".google.com", path: "/", expires: now + 3600, secure: true },
     { name: "CONSENT", value: "v6", domain: ".google.com", path: "/", expires: now + 3600, secure: true },
