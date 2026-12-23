@@ -74,6 +74,7 @@ impl PrivateBus {
             system_bus: super::BusAddress::At(self.address.clone()),
             session_bus: super::BusAddress::At(self.address.clone()),
             backlight_dir: dir.join("no-backlight"),
+            drm_dir: dir.join("no-display-output"),
             input_class_dir: dir.join("no-input-class"),
             input_dir: dir.join("no-input"),
             power_supply_dir: dir.join("no-power-supply"),

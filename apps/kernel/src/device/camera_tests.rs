@@ -1575,6 +1575,7 @@ async fn viewfinder_idle_watchdog_clears_in_use_and_notifies_panel_without_stop_
         system_bus: super::BusAddress::At("unix:path=/nonexistent".into()),
         session_bus: super::BusAddress::At("unix:path=/nonexistent".into()),
         backlight_dir: temp.path().join("backlight"),
+        drm_dir: temp.path().join("no-display-output"),
         input_class_dir: temp.path().join("no-input-class"),
         input_dir: temp.path().join("no-input"),
         power_supply_dir: temp.path().join("no-power-supply"),

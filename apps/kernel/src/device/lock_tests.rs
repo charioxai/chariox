@@ -540,6 +540,7 @@ mod linux_dbus {
             let harness = LockRouterHarness::on(DeviceEnvironment {
                 system_bus: BusAddress::At(bus.address.clone()),
                 backlight_dir: root.join("backlight"),
+                drm_dir: root.join("drm"),
                 input_class_dir: root.join("input-class"),
                 input_dir: root.join("input"),
                 runtime_dir: Some(root.join("runtime")),
@@ -647,6 +648,17 @@ mod linux_dbus {
             }
         }
 
+        async fn assert_stays_open(&self, what: &str) {
+            for by in ["power button", "sleep"] {
+                for _ in 0..15 {
+                    self.trigger(by).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    assert!(!self.is_locked(), "{what} was locked by {by}");
+                }
+            }
+            self.own_request().await.unwrap();
+        }
+
         /// Triggers until the machine locks: the kernel may still be starting to listen.
         async fn assert_locks(&self, what: &str, by: &str) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -675,6 +687,12 @@ mod linux_dbus {
         std::fs::write(panel.join("bl_power"), "0\n").unwrap();
     }
 
+    fn give_display_output(root: &std::path::Path) {
+        let connector = root.join("drm/card0-HDMI-A-1");
+        std::fs::create_dir_all(&connector).unwrap();
+        std::fs::write(connector.join("status"), "connected\n").unwrap();
+    }
+
     fn give_kiosk(root: &std::path::Path) {
         std::fs::write(
             root.join("runtime/chariox-kiosk-screen.json"),
@@ -696,15 +714,12 @@ mod linux_dbus {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn row_1702_a_machine_without_a_screen_is_not_locked_by_its_power_button_or_sleep() {
-        let server = Machine::start("tty", |_| {}).await;
-        for by in ["power button", "sleep"] {
-            for _ in 0..15 {
-                server.trigger(by).await;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                assert!(!server.is_locked(), "a server was locked by {by}");
-            }
-        }
-        server.own_request().await.unwrap();
+        // A desktop that no monitor can show, as on some rented machines.
+        let rented = Machine::start("x11", |_| {}).await;
+        rented.assert_stays_open("a rented desktop").await;
+        drop(rented);
+        let server = Machine::start("tty", give_display_output).await;
+        server.assert_stays_open("a server").await;
 
         // The same machine once a person logs in to a desktop on it.
         *server.session_type.lock().unwrap() = "wayland";

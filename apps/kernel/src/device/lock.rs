@@ -927,6 +927,16 @@ pub(super) mod linux {
         Some(false)
     }
 
+    /// Whether a monitor can be attached to this machine at all. A rented machine may run a desktop without one, on
+    /// which nobody could open the lock.
+    fn has_display_output(drm_dir: &Path) -> bool {
+        std::fs::read_dir(drm_dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().join("status").exists())
+        })
+    }
+
     /// Whether this machine has a screen besides a kiosk session's: `None` when that cannot be told.
     async fn has_own_screen(
         system: Option<&Connection>,
@@ -936,6 +946,9 @@ pub(super) mod linux {
             || display::Panel::find(&environment.backlight_dir).is_some()
         {
             return Some(true);
+        }
+        if !has_display_output(&environment.drm_dir) {
+            return Some(false);
         }
         has_desktop_login(system?).await
     }

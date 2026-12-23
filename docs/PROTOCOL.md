@@ -6135,7 +6135,7 @@ the device's own screen — matched both by local transport (`same_computer`) an
 phone UI cannot bypass the lock — returning `device_locked`, while leaving remote owner clients
 unaffected. `device-lock-1040.json` pins the shape (Rust hash test `device_1040_lock_snapshot`).
 The power button and the way to sleep lock only a machine with a screen: a panel, a device pack's screen, a kiosk
-session, or a desktop login on a seat. On any other machine a saved lock without a PIN is released when the kernel
+session, or a desktop login on a seat of a machine with a display output. On any other machine a saved lock without a PIN is released when the kernel
 starts, because nobody could open it there; one with a PIN stays until `unlock`.
 
 The same row has the kernel show its owner's Inbox on the machine's own shell, with no protocol

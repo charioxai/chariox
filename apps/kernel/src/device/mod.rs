@@ -107,6 +107,8 @@ pub struct DeviceEnvironment {
     pub session_bus: BusAddress,
     /// `/sys/class/backlight` on Linux.
     pub backlight_dir: PathBuf,
+    /// `/sys/class/drm` on Linux: the graphics cards' display outputs.
+    pub drm_dir: PathBuf,
     /// `/sys/class/input` on Linux: which input devices have a power key.
     pub input_class_dir: PathBuf,
     /// `/dev/input` on Linux.
@@ -191,6 +193,7 @@ impl DeviceEnvironment {
             system_bus: BusAddress::Default,
             session_bus: BusAddress::Default,
             backlight_dir: PathBuf::from("/sys/class/backlight"),
+            drm_dir: PathBuf::from("/sys/class/drm"),
             input_class_dir: PathBuf::from("/sys/class/input"),
             input_dir: PathBuf::from("/dev/input"),
             power_supply_dir: PathBuf::from("/sys/class/power_supply"),
@@ -221,6 +224,7 @@ impl DeviceEnvironment {
             system_bus: absent("no-system-bus"),
             session_bus: absent("no-session-bus"),
             backlight_dir: dir.join("no-backlight"),
+            drm_dir: dir.join("no-display-output"),
             input_class_dir: dir.join("no-input-class"),
             input_dir: dir.join("no-input"),
             power_supply_dir: dir.join("no-power-supply"),
