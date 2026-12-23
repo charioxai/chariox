@@ -90,7 +90,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
   // Prompt bar says so too); nothing takes its place. Opened without a choice, it shows the default and records that choice.
   const selectedAssistant = useMemo(() => {
     if (selectedKey) return assistants.find(row => assistantKey(row) === selectedKey) ?? null
-    return defaultAssistantOf(visibleAssistants) ?? visibleAssistants[0] ?? defaultAssistantOf(assistants) ?? assistants[0] ?? null
+    return defaultAssistantOf(visibleAssistants) ?? defaultAssistantOf(assistants) ?? null
   }, [assistants, visibleAssistants, selectedKey])
   // Removed: listed here before and gone now. A new assistant not listed yet, or a key from before a reload, is not.
   const listedKeys = useRef(new Set<string>())

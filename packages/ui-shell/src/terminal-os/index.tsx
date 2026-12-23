@@ -986,9 +986,10 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
       if (phoneAssistant && navTab && featureId(navTab) === "browser") return focus(phoneAssistant.key)
       return null
     }
-    // The focused window's tab (as the navigation signature reads it). A window opened without a choice shows the default;
-    // it records that choice (assistants-window.tsx) at once.
-    return navTab && featureId(navTab) === "assistants" ? focus(selectedAssistantKey(navTab) ?? (assistantRows.length ? assistantKey(defaultAssistantOf(assistantRows) ?? assistantRows[0]!) : null)) : null
+    // The focused window's tab (as the navigation signature reads it). A window opened without a choice shows the person's own default;
+    // it records that choice (assistants-window.tsx) at once, and never steals another person's assistant when none is marked default.
+    const defaultRow = defaultAssistantOf(assistantRows)
+    return navTab && featureId(navTab) === "assistants" ? focus(selectedAssistantKey(navTab) ?? (defaultRow ? assistantKey(defaultRow) : null)) : null
   }, [navTab, assistantRows, floating, phoneAssistant])
   const [pendingLockCard, setPendingLockCard] = useState<{
     readonly kernelId: KernelId
