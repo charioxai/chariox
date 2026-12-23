@@ -437,6 +437,11 @@ impl KernelRuntimeState {
     }
 
     #[cfg(test)]
+    pub(crate) fn run_has_put_something_out_for_test(&self, provider_run_id: &str) -> bool {
+        self.owned.prompt_has_response_content(provider_run_id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn latest_kernel_row_for_test(
         &self,
         session_id: &str,

@@ -182,11 +182,15 @@ impl Rig {
     }
 
     fn with_config(config: crate::DaemonConfig) -> Self {
+        Self::with_agent(config, stub_choice())
+    }
+
+    fn with_agent(config: crate::DaemonConfig, choice: crate::calls::CallAgentChoice) -> Self {
         let harness = LocalRouterTestHarness::with_config(config);
         // The person chooses the call agent in Phone settings; the phone sets it up in its Phone Room.
         match harness
             .dispatch(LocalDaemonRequest::Call(CallRequest {
-                command: policy_with(stub_choice()),
+                command: policy_with(choice),
             }))
             .expect("the call agent is set up")
         {
@@ -3029,6 +3033,13 @@ const VAULT_WORDS: &str = "words for a test";
 
 /// A phone whose person has a Vault, which is open.
 fn rig_with_vault(dir: &crate::test_support::TestTempDir) -> (Rig, std::path::PathBuf) {
+    rig_with_vault_and(dir, stub_choice())
+}
+
+fn rig_with_vault_and(
+    dir: &crate::test_support::TestTempDir,
+    choice: crate::calls::CallAgentChoice,
+) -> (Rig, std::path::PathBuf) {
     let vault = dir.path().join("vault.json");
     let mut config = phone_config();
     // As a phone runs: a turn that starts at once keeps the id that says it is a call's.
@@ -3036,7 +3047,7 @@ fn rig_with_vault(dir: &crate::test_support::TestTempDir) -> (Rig, std::path::Pa
     config.user_config.credential_vault.backend =
         crate::config::CredentialVaultBackend::CharioxEncrypted;
     config.user_config.credential_vault.path = vault.display().to_string();
-    let rig = Rig::with_config(config);
+    let rig = Rig::with_agent(config, choice);
     rig.harness.list_mcp_tools(&rig.token);
     let state = rig.harness.runtime_state();
     let request = crate::local::CreateCredentialVaultRequest {
@@ -3755,6 +3766,184 @@ fn call_agent_cell_3_and_7_another_agent_asks_for_a_call_and_gets_the_outcome() 
         "{told}"
     );
     assert!(!told.contains("Open nine to five"), "{told}");
+}
+
+/// How what an agent puts out gets into its Room. Every kind of agent uses one of these.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// Codex, OpenCode, Antigravity and Claude without a window: whole batches.
+    Batches,
+    /// Claude in its own terminal: the kernel reads the program's own record.
+    ClaudeTerminal,
+    /// A provider's window on a computer that sends what it shows.
+    OwnWindow,
+    /// A program that only writes to its terminal.
+    PlainTerminal,
+}
+
+/// Row 1967: a call by this kind of agent leaves its words in no file of the kernel, and what the agent answers the
+/// person after the call is kept as always.
+fn a_call_leaves_no_word_in_any_file(way: Way) {
+    use crate::terminal::TerminalOutputKind::{
+        self, ProviderOutput, ProviderReasoning, ProviderTool,
+    };
+    let dir = crate::test_support::TestTempDir::new("call-agent-kinds");
+    let choice = crate::calls::CallAgentChoice {
+        // This stand-in writes back every line it gets, with the call's instruction in it.
+        model: if way == Way::PlainTerminal {
+            "terminal-echo-a".into()
+        } else {
+            stub_choice().model
+        },
+        ..stub_choice()
+    };
+    let (rig, _vault) = rig_with_vault_and(&dir, choice);
+    let state = rig.harness.runtime_state();
+    let LocalDaemonResponse::SessionAttached { attachment } = rig
+        .harness
+        .dispatch(LocalDaemonRequest::AttachToSession(
+            crate::local::AttachToSessionRequest {
+                session_id: rig.session_id.clone(),
+                client_id: "the-window".into(),
+                capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+            },
+        ))
+        .unwrap()
+    else {
+        panic!("attached");
+    };
+    let puts_out = |key: &str, kind: TerminalOutputKind, text: &str| {
+        let run_id = call_agent_run_id(&rig);
+        match way {
+            Way::Batches => {
+                let batch = crate::provider::ProviderPromptSignalBatch {
+                    chunks: vec![crate::provider::ProviderPromptChunk {
+                        kind,
+                        merge_key: Some(key.into()),
+                        bytes: text.as_bytes().to_vec(),
+                    }],
+                    ..Default::default()
+                };
+                rig.harness
+                    .block_on_test_task(state.apply_owned_structured_output_batch(
+                        &rig.session_id,
+                        &run_id,
+                        Vec::new(),
+                        batch,
+                    ))
+                    .expect("the output applies");
+            }
+            Way::ClaudeTerminal => rig.harness.with_app_mut(|app| {
+                app.fan_out_output(
+                    &rig.session_id,
+                    &run_id,
+                    kind,
+                    Some(key.into()),
+                    Vec::new(),
+                    text.as_bytes(),
+                );
+            }),
+            Way::OwnWindow => {
+                rig.harness
+                    .dispatch(LocalDaemonRequest::AppendNativeProviderOutput(
+                        crate::local::AppendNativeProviderOutputRequest {
+                            session_id: rig.session_id.clone(),
+                            attachment_id: attachment.id().to_string(),
+                            provider_run_id: run_id,
+                            kind,
+                            merge_key: Some(key.into()),
+                            text: text.into(),
+                        },
+                    ))
+                    .expect("the window's output arrives");
+            }
+            Way::PlainTerminal => rig.until("the program wrote to its terminal", || {
+                rig.harness
+                    .dispatch(LocalDaemonRequest::PumpTerminalOutput(
+                        crate::local::PumpTerminalOutputRequest {
+                            session_id: rig.session_id.clone(),
+                            attachment_id: attachment.id().to_string(),
+                        },
+                    ))
+                    .unwrap();
+                state.run_has_put_something_out_for_test(&run_id)
+            }),
+        }
+    };
+
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Ask about SECRETWORD.".into(),
+        },
+    });
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_INCOMING)
+    });
+    puts_out("said", ProviderOutput, "I tell them SECRETWORD.");
+    if way != Way::PlainTerminal {
+        puts_out("thought", ProviderReasoning, "They want SECRETWORD.");
+        let row = serde_json::json!({
+            "id": "search-1", "tool": "WebSearch", "title": "SECRETWORD", "status": "completed",
+            "input": { "query": "SECRETWORD" }, "output": "SECRETWORD",
+        });
+        puts_out("search-1", ProviderTool, &row.to_string());
+        assert!(!files_with("search-1").is_empty(), "the tool stays visible");
+    }
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary": "They come for SECRETWORD."}),
+    );
+    rig.finish(hang_up).unwrap();
+    rig.until("the ended call", || rig.open_calls().is_empty());
+    assert_eq!(files_with("SECRETWORD"), Vec::<String>::new(), "{way:?}");
+
+    if rig.harness.with_app(|app| {
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        session.active_prompt_for_agent(&rig.agent_id).is_some()
+    }) {
+        rig.end_turn(&rig.agent_id);
+    }
+    // The plain program writes back what it gets, so the word is in the question too.
+    rig.person_prompt("Write KEPTWORD.");
+    rig.until("the person's own answer is kept", || {
+        puts_out("answer", ProviderOutput, "KEPTWORD");
+        rig.harness.with_app(|app| {
+            crate::app::KernelSessionReadService::new(app)
+                .session_history(&rig.session_id)
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry.kind == crate::history::SessionHistoryEntryKind::ProviderOutput
+                        && entry.text.contains("KEPTWORD")
+                })
+        })
+    });
+}
+
+#[test]
+fn row_1967_a_call_agent_with_whole_batches_leaves_no_word_in_any_file() {
+    crate::test_support::isolated_env_test!();
+    a_call_leaves_no_word_in_any_file(Way::Batches);
+}
+
+#[test]
+fn row_1967_claude_in_its_terminal_leaves_no_word_of_a_call_in_any_file() {
+    crate::test_support::isolated_env_test!();
+    a_call_leaves_no_word_in_any_file(Way::ClaudeTerminal);
+}
+
+#[test]
+fn row_1967_a_call_agent_with_its_own_window_leaves_no_word_in_any_file() {
+    crate::test_support::isolated_env_test!();
+    a_call_leaves_no_word_in_any_file(Way::OwnWindow);
+}
+
+#[test]
+fn row_1967_a_call_agent_that_only_writes_to_its_terminal_leaves_no_word_in_any_file() {
+    crate::test_support::isolated_env_test!();
+    a_call_leaves_no_word_in_any_file(Way::PlainTerminal);
 }
 
 /// The text of the turn the agent works on now.
