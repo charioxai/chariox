@@ -165,9 +165,9 @@ impl DeviceServices {
         steps: Vec<crate::person_contacts::BookStep>,
         _agreed: impl FnMut(crate::durable_state::person_contacts::ContactChange) -> Result<(), DaemonError>
             + Send,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<usize, DaemonError> {
         if steps.is_empty() {
-            Ok(())
+            Ok(0)
         } else {
             Err(no_address_book())
         }
