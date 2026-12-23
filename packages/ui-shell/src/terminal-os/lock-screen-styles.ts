@@ -274,6 +274,10 @@ export const lockScreenStyles = `
   cursor: default;
   transform: none;
 }
+/* As far below the notifications as they are from each other: less the cover's gap and the list's own padding. */
+.terminal-os .device-lock-notifications + .device-lock-cover-bottom .device-lock-sound {
+  margin-top: calc(var(--density-gap) * -1.375 - var(--px) * 12);
+}
 .terminal-os .device-lock-sound-button {
   flex: none;
 }

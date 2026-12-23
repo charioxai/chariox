@@ -110,8 +110,9 @@ test("row 1764: what plays is named and paused without a PIN, above the ways to 
   const box = await bar.boundingBox(), button = await press.boundingBox()
   assert.ok(box.x >= 0 && box.x + box.width <= 412 && button.x + button.width <= box.x + box.width, JSON.stringify({ box, button }))
   assert.ok(button.width >= 44 && button.height >= 44, JSON.stringify(button))
-  const [cards, talk] = [await page.locator("[data-lock-notifications]").boundingBox(), await page.locator('[data-action="lock-screen-talk"]').boundingBox()]
-  assert.ok(cards.y + cards.height <= box.y && box.y + box.height <= talk.y, "between the cards and Talk")
+  const [cards, talk] = [await page.locator("[data-lock-notif-stack]").boundingBox(), await page.locator('[data-action="lock-screen-talk"]').boundingBox()]
+  assert.equal(Math.round(box.y - cards.y - cards.height), 9, "as far from the notifications as they are from each other")
+  assert.ok(box.y + box.height <= talk.y, "and above Talk")
   await press.tap()
   assert.deepEqual(await page.evaluate(() => globalThis.lock.sent), [["phone", { Device: { command: { op: "lock", action: "pause_sound" } } }]])
   assert.equal(await lock.stage(), "cover", "no PIN asked")
