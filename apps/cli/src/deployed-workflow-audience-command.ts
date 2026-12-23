@@ -507,7 +507,7 @@ function parseGrantKind(value: string): DeploymentAudienceGrantKind {
 function audienceOutput(result: DeploymentAudienceResult): DeploymentAudienceCommandOutput {
   return {
     notice: formatDeploymentAudience(result),
-    footer: `deployment audience ${audience.mode}`,
+    footer: `deployment audience ${result.audience.mode}`,
   }
 }
 
