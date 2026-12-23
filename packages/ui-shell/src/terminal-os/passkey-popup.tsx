@@ -276,6 +276,7 @@ const PasskeyPopupActive = memo(function PasskeyPopupActive({
             </div>
             <p className="passkey-popup-meta">{install.detail}</p>
             <ul className="passkey-popup-meta" data-app-install-access>{install.access.map(line => <li key={line}>{line}</li>)}</ul>
+            {install.data ? <p className="passkey-popup-meta" data-app-install-data>{install.data}</p> : null}
             {voiceCapabilities.length > 0 ? (
               <div data-app-install-voice>
                 {voiceLoading ? (

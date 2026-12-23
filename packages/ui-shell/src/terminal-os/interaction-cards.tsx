@@ -289,6 +289,7 @@ const InteractionDetail = memo(function InteractionDetail({ browser, interaction
             <h3 className="app-install-heading" data-app-install-heading>{appInstallNotice.heading}</h3>
             {appInstallDetail.detail ? <p className="passkey-popup-meta">{appInstallDetail.detail}</p> : null}
             <ul className="passkey-popup-meta" data-app-install-access>{appInstallDetail.access.map(line => <li key={line}>{line}</li>)}</ul>
+            {appInstallDetail.data ? <p className="passkey-popup-meta" data-app-install-data>{appInstallDetail.data}</p> : null}
           </> : interaction.appConfirmation ? <AppConfirmationDetail confirmation={interaction.appConfirmation} asker={asker} title={(() => { const base = appConfirmationTitle(interaction, asker); return askedByName && !base.includes(askedByName) ? `${askedByName} · ${base}` : base })()} {...(onInspectFullInput ? { onInspectFullInput } : {})} /> : interaction.payment ? <PaymentDetail payment={interaction.payment} asker={asker} room={room} /> : sudo ? <>
             <p className="sudo-card-title" data-sudo-title>{sudo.title}</p>
             {sudoLabels.length > 0 ? <div className="sudo-card-labels" data-sudo-labels>{sudoLabels.map(value => <small key={value} className="sudo-card-label">{value}</small>)}</div> : null}

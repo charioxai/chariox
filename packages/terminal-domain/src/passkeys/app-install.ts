@@ -14,8 +14,15 @@ export interface AppInstallSummary {
   readonly detail: string
   /** What the App can reach, one plain line each. */
   readonly access: readonly string[]
+  /** What happens to the data an earlier installation left; null for a first install. */
+  readonly data: string | null
 }
 
+const dataLine: Readonly<Record<AppInstallOperation, string | null>> = {
+  install: null,
+  update: "Its data is kept.",
+  reinstall: "Its data is kept. Its earlier automations, inbox routes and connection grants are not restored.",
+}
 const verb: Readonly<Record<AppInstallOperation, string>> = { install: "Install", update: "Update", reinstall: "Reinstall" }
 const assetVerb: Readonly<Record<string, string>> = { select: "Choose", read: "Read", create: "Create", update: "Change", activate: "Turn on" }
 
@@ -245,6 +252,7 @@ export function appInstallSummary(install: AppInstallPrompt): AppInstallSummary 
     heading: `${verb[install.operation]} ${app}`,
     detail,
     access: access.length > 0 ? access : ["No access beyond its own data"],
+    data: dataLine[install.operation],
   }
 }
 

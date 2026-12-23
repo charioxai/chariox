@@ -84,6 +84,9 @@ test("row 1390: network permissions use plain words without raw HTTP verbs for k
 test("an update and a reinstall say so, and an App with no capabilities says it needs none", () => {
   assert.equal(appInstallSummary(appInstallFromWire({ ...wire, operation: "update" })!).heading, "Update dev.acme.notes")
   assert.equal(appInstallSummary(appInstallFromWire({ ...wire, operation: "reinstall" })!).heading, "Reinstall dev.acme.notes")
+  assert.equal(appInstallSummary(appInstallFromWire(wire)!).data, null)
+  assert.equal(appInstallSummary(appInstallFromWire({ ...wire, operation: "update" })!).data, "Its data is kept.")
+  assert.match(appInstallSummary(appInstallFromWire({ ...wire, operation: "reinstall" })!).data!, /automations, inbox routes and connection grants are not restored/)
   assert.deepEqual(appInstallSummary(appInstallFromWire({ ...wire, review: { ...review, capabilities: {} } })!).access, ["No access beyond its own data"])
 })
 
