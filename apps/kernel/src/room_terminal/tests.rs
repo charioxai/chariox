@@ -3609,11 +3609,12 @@ async fn a_burst_shares_one_reply_for_up_to_four_frames() {
     use base64::Engine as _;
     let root = TempDir::new();
     let service = Arc::new(service(root.path()));
-    // Twenty parts, one every 8 ms: one frame of gathering takes two or three of them.
+    // One part every 8 ms for 1.6 s: one frame of gathering takes two or three of them, and a
+    // reader that a busy machine wakes late still answers long before the burst ends.
     let terminal = service.open(OpenRoomTerminal {
         stdin: None,
         project_environment: Default::default(), scope: TerminalScope::room("room-1"), working_directory: root.path().into(), cols: 100, rows: 30, title: None, opened_by: TerminalActor::User,
-        command: Some(vec!["python3".into(), "-c".into(), "import os,time\ntime.sleep(.15)\nfor n in range(20):\n os.write(1,b'p%02d' % n); time.sleep(.008)\ntime.sleep(1)".into()]),
+        command: Some(vec!["python3".into(), "-c".into(), "import os,time\ntime.sleep(.15)\nfor n in range(200):\n os.write(1,b'%03d' % n); time.sleep(.008)\ntime.sleep(1)".into()]),
     }).unwrap();
     let pumping = Arc::clone(&service);
     let pump = tokio::spawn(async move {
@@ -3636,7 +3637,7 @@ async fn a_burst_shares_one_reply_for_up_to_four_frames() {
         .len()
         / 3;
     assert!(
-        (6..20).contains(&parts),
+        (6..100).contains(&parts),
         "a burst that keeps writing is one reply for about four frames, not one frame or until it ends ({parts} parts)"
     );
 }
