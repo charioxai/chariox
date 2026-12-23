@@ -161,6 +161,35 @@ fn reads_opencode_observed_sqlite_turns() {
     assert!(turns[4].text.contains("kimi-k2.6"));
 }
 
+/// Row 1644: after a restart a turn whose record ends with the final answer is not asked again.
+#[test]
+fn only_a_finished_opencode_record_has_a_final_answer() {
+    for (finish, expected) in [
+        ("stop", Some("Use the session, message, and part tables.")),
+        // Between two steps, and cut off.
+        ("tool-calls", None),
+        ("length", None),
+    ] {
+        let temp = temp_dir(&format!("opencode-final-answer-{finish}"));
+        let db_path = temp.path().join("opencode.db");
+        seed_opencode_sqlite(&db_path);
+        Connection::open(&db_path)
+            .expect("sqlite fixture should reopen")
+            .execute(
+                "update message set data = json_set(data, '$.finish', ?1) where id = 'msg_assistant'",
+                [finish],
+            )
+            .unwrap();
+        let turns = read_opencode_observed_turns(temp.path(), "ses_sqlite_1");
+        assert_eq!(
+            crate::provider::ExternalProviderObservationPolicy::for_provider("opencode")
+                .final_answer_since(&turns, 0),
+            expected,
+            "{finish}: {turns:?}"
+        );
+    }
+}
+
 #[test]
 fn opencode_sqlite_observation_cache_is_scoped_to_the_attached_session() {
     let temp = temp_dir(&format!(
