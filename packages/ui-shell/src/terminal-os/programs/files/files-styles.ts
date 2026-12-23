@@ -177,6 +177,12 @@ export const phoneFilesStyles = `
   .terminal-os .phone-file-row { display: flex; border-bottom: var(--rule); content-visibility: auto; contain-intrinsic-size: auto var(--touch-target); contain: layout style; }
   .terminal-os .phone-file-row button { display: flex; align-items: center; gap: var(--density-gap); min-height: var(--touch-target); min-width: var(--touch-target); padding: var(--density-radius); background: transparent; color: var(--ink); border: 0; }
   .terminal-os .phone-file-row button:first-child { flex: 1; min-width: 0; text-align: start; overflow-wrap: anywhere; }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row { position: relative; border-bottom: 0; contain-intrinsic-size: auto calc(var(--touch-target) * 2.5); }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row button:first-child { flex-direction: column; justify-content: flex-start; padding-block-start: calc(var(--density-gap) * 1.5); text-align: center; }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row button:last-child { position: absolute; inset-block-start: 0; inset-inline-end: 0; }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row .files-glyph { flex-basis: calc(var(--px) * 40); width: calc(var(--px) * 40); height: calc(var(--px) * 40); }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row .files-glyph + span { display: -webkit-box; width: 100%; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row small { display: none; }
   .terminal-os .shell > .phone-bar-host[data-has-window-menu="true"] ~ .desktop .files-window[data-cached-window=files] .files-toolbar [data-phone-service-menu] { display: none; }
   .terminal-os .phone-files-navigation .files-switch button { min-height: var(--touch-target); }
   .terminal-os .phone-files-navigation .files-switch { margin-block: var(--density-gap); }
