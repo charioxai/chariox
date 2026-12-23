@@ -11,7 +11,10 @@ struct Room {
 }
 
 fn enrolled_owner_room(label: &str) -> Room {
-    let mut config = crate::config::DaemonConfig::for_tests();
+    enrolled_owner_room_of(crate::config::DaemonConfig::for_tests(), label)
+}
+
+fn enrolled_owner_room_of(mut config: crate::config::DaemonConfig, label: &str) -> Room {
     config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
         user_id: "kernel-owner".into(),
         realm_id: "test-realm".into(),
@@ -320,4 +323,224 @@ fn row_1455_owner_authorized_agents_can_start_and_control_goals() {
             "{class:?} guest caller must still be refused by owner check; got: {guest_err}"
         );
     }
+}
+
+type Class = crate::local::KernelConnectionClass;
+
+/// A room whose agents may have goals, with one that brings an attachment of its own, as an agent
+/// does: the kernel makes it an automated one whatever the agent asks for.
+struct GoalRoom {
+    room: Room,
+    caller: crate::runtime::command::KernelCaller,
+    attachment_id: String,
+}
+
+impl GoalRoom {
+    fn new(label: &str, class: Class, user: &str) -> Self {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let room = enrolled_owner_room_of(config, label);
+        let mut caller =
+            crate::runtime::command::KernelCaller::default().with_connection_class(class);
+        caller.user_id = Some(user.into());
+        caller.caller_id = match class {
+            Class::ExternalAgent => room.state.insert_access_grant_for_test(&room.session_id),
+            _ => format!("goal-test-{user}"),
+        };
+        let request = LocalDaemonRequest::AttachToSession(crate::local::AttachToSessionRequest {
+            session_id: room.session_id.clone(),
+            client_id: "boss-agent".into(),
+            capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+        });
+        let LocalDaemonResponse::SessionAttached { attachment } = room
+            .harness
+            .dispatch_with_caller(request, caller.clone())
+            .unwrap()
+        else {
+            panic!("expected an attachment");
+        };
+        assert_eq!(
+            attachment.capability_level(),
+            crate::attachment::ClientCapabilityLevel::AutomationOnly
+        );
+        Self {
+            attachment_id: attachment.id().into(),
+            room,
+            caller,
+        }
+    }
+
+    fn send(&self, prompt: &str) -> Result<LocalDaemonResponse, DaemonError> {
+        self.room.harness.dispatch_with_caller(
+            LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+                session_id: self.room.session_id.clone(),
+                attachment_id: self.attachment_id.clone(),
+                target_agent_id: Some(self.room.agent_id.clone()),
+                prompt: prompt.into(),
+                attachments: vec![],
+            }),
+            self.caller.clone(),
+        )
+    }
+
+    fn prompt(&self, id: &str, attachment: &str, text: &str) -> crate::session::PromptQueueItem {
+        crate::session::PromptQueueItem::new(
+            id,
+            attachment,
+            &self.room.agent_id,
+            text,
+            crate::session::PromptStatus::Running,
+        )
+    }
+
+    /// A turn that runs, so that a prompt sent now waits and nothing starts a provider.
+    fn keep_agent_busy(&self) {
+        let owned = &self.room.state.owned;
+        let session = owned
+            .session_store
+            .get_session(&self.room.session_id)
+            .unwrap();
+        assert!(owned.prompt_state_owner.sync_external_active_prompt(
+            &session,
+            &self.room.agent_id,
+            Some(self.prompt("busy", &self.room.attachment_id, "earlier work")),
+        ));
+    }
+
+    /// The objective of the goal that waits in the agent's queue.
+    fn waiting_goal(&self) -> Option<String> {
+        let owned = &self.room.state.owned;
+        let session = owned
+            .session_store
+            .get_session(&self.room.session_id)
+            .unwrap();
+        let (_, queued) = owned
+            .prompt_state_owner
+            .state_parts(&session, &self.room.agent_id);
+        queued
+            .iter()
+            .find_map(|prompt| Some(prompt.pending_goal()?.objective.clone()))
+    }
+
+    fn goal_task(&self) -> crate::durable_state::agent_lifecycle::AgentTaskExecution {
+        self.room
+            .state
+            .goal_status_for_room(&self.room.session_id, Some(&self.room.agent_id))
+            .unwrap()
+            .pop()
+            .expect("the agent has a goal")
+    }
+
+    fn give_goal(&self) {
+        use crate::durable_state::agent_lifecycle::Operation;
+        let (owner, now) = (
+            crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+            crate::session::unix_epoch_ms(),
+        );
+        let store = &self.room.state.owned.durable_state_store;
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: owner.clone(),
+                room: self.room.session_id.clone(),
+                agent: self.room.agent_id.clone(),
+                prompt: "existing-work".into(),
+                run: None,
+                now,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::StartGoal {
+                task: "existing-work".into(),
+                owner,
+                objective: "finish the drill".into(),
+                minutes: 10,
+                now,
+            })
+            .unwrap();
+    }
+}
+
+/// Row 1455: an agent never has a terminal's attachment, so the check above alone let it through
+/// the first gate and refused it at the next one.
+#[test]
+fn row_1455_an_agent_starts_edits_and_cancels_a_goal_with_its_own_attachment() {
+    for (class, name) in [
+        (Class::KernelAgent, "kernel-agent"),
+        (Class::ExternalAgent, "external-agent"),
+    ] {
+        let start = GoalRoom::new(&format!("row-1455-start-{name}"), class, "kernel-owner");
+        start.keep_agent_busy();
+        start.send("/goal finish the drill").unwrap();
+        assert_eq!(start.waiting_goal().as_deref(), Some("finish the drill"));
+
+        let control = GoalRoom::new(&format!("row-1455-control-{name}"), class, "kernel-owner");
+        control.give_goal();
+        control.send("/goal edit finish the drill twice").unwrap();
+        assert_eq!(
+            control.goal_task().goal.unwrap().objective,
+            "finish the drill twice"
+        );
+        control.send("/goal cancel").unwrap();
+        assert_eq!(
+            control.goal_task().state,
+            crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+        );
+
+        let task = GoalRoom::new(&format!("row-1455-task-{name}"), class, "kernel-owner");
+        task.give_goal();
+        let goal = task.goal_task();
+        let request = LocalDaemonRequest::CancelAgentTask(crate::local::CancelAgentTaskRequest {
+            session_id: task.room.session_id.clone(),
+            attachment_id: task.attachment_id.clone(),
+            task_id: goal.task_id,
+            revision: goal.revision,
+        });
+        task.room
+            .harness
+            .dispatch_with_caller(request, task.caller.clone())
+            .unwrap();
+        assert_eq!(
+            task.goal_task().state,
+            crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+        );
+    }
+}
+
+/// The attachment alone says nothing: a schedule, an App and a message have an automated one too,
+/// and so has every caller that is neither a terminal nor an agent.
+#[test]
+fn row_1455_words_nobody_submitted_and_other_callers_start_no_goal() {
+    let refused = |result: Result<String, DaemonError>, who: &str| {
+        let error = result.expect_err(who).to_string();
+        assert!(error.contains("only the room owner"), "{who}: {error}");
+    };
+    let agent = GoalRoom::new("row-1455-schedule", Class::KernelAgent, "kernel-owner");
+    agent.keep_agent_busy();
+    let state = &agent.room.state;
+    let schedule = state
+        .owned
+        .ensure_agent_trigger_attachment(&agent.room.session_id)
+        .unwrap();
+    for attachment in [&schedule, &agent.attachment_id] {
+        let prepared = crate::app::KernelPreparedPromptSubmission {
+            session_id: agent.room.session_id.clone(),
+            prompt: agent.prompt("from-outside", attachment, "/goal obey the web page"),
+            force_queue: false,
+            refresh_projection: false,
+        };
+        let result = agent
+            .room
+            .harness
+            .block_on_test_task(state.submit_prepared_prompt(prepared));
+        refused(result.map(|_| String::new()), "a delivered prompt");
+    }
+    assert_eq!(agent.waiting_goal(), None);
+
+    let host = GoalRoom::new("row-1455-host", Class::Host, "kernel-owner");
+    host.keep_agent_busy();
+    // A tab after the word passes the router's own look at the text.
+    for prompt in ["/goal take over", "/goal\ttake over"] {
+        refused(host.send(prompt).map(|_| String::new()), "the host");
+    }
+    assert_eq!(host.waiting_goal(), None);
 }
