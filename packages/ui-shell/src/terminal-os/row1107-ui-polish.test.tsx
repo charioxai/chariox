@@ -72,6 +72,8 @@ test("Row 1107 Gap 3b: Machines renewing status sits in the tab bar so MachineTr
     protocols: new Map(),
     names: {},
     renamedFrom: {},
+    transitionedFrom: {},
+    kernelTransitionedFrom: new Map(),
     kernelNames: new Map(),
     inventoried: new Set(),
     carried: {},
