@@ -109,6 +109,64 @@ test("a menu's second list is placed on the screen, not inside the menu", { time
   }
 })
 
+// Row 1669: on the phone an approval stands above notices, but a sheet that opens after it (the SIM card's PIN) has to stay reachable.
+test("a phone sheet opened after an approval lies above it and takes the taps", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const { build } = await import("esbuild")
+  const built = await build({
+    stdin: {
+      contents: `
+        import React, { useState } from "react"
+        import { createRoot } from "react-dom/client"
+        import { Overlay } from "@chariox/ui-shell/terminal-os/overlay"
+        const h = React.createElement
+        function Harness() {
+          const [later, setLater] = useState(false), [pressed, setPressed] = useState("")
+          window.openLater = () => setLater(true)
+          return h(React.Fragment, null,
+            h("output", { id: "pressed" }, pressed),
+            h(Overlay, { label: "Approval", className: "app-popup passkey-popup short-sheet", layer: "app-popup-layer passkey-popup-layer", onClose() {} },
+              h("button", { id: "allow", type: "button", onClick: () => setPressed("allow") }, "Allow")),
+            later ? h(Overlay, { label: "SIM unlock", className: "short-sheet", onClose: () => setLater(false) },
+              h("button", { id: "unlock", type: "button", onClick: () => { setPressed("unlock"); setLater(false) } }, "Unlock")) : null)
+        }
+        createRoot(document.getElementById("app")).render(h(Harness))
+      `,
+      resolveDir: join(import.meta.dirname, "../../packages/ui-shell"),
+      loader: "js",
+    },
+    bundle: true, write: false, format: "esm",
+  })
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })
+  await page.route("**/*", route => {
+    const { pathname } = new URL(route.request().url())
+    if (pathname === "/sheet.js") return route.fulfill({ contentType: "application/javascript", body: built.outputFiles[0].text })
+    return pathname === "/check" ? route.fulfill({ contentType: "text/html", body: `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width"><style>${terminalOsStyles}</style></head>
+      <body style="margin:0"><div class="terminal-os" data-look="opal-light"><div class="shell variant-a" tabindex="-1" style="width:100vw;height:100vh"><div id="app"></div></div></div><script type="module" src="/sheet.js"></script></body></html>` }) : route.abort()
+  })
+  await page.goto("http://127.0.0.1:4175/check")
+  const layerOf = id => page.locator(id).evaluate(node => Number(getComputedStyle(node.closest(".shell-overlay")).zIndex))
+  const onTop = id => page.waitForFunction(id => {
+    const button = document.querySelector(id), at = button?.getBoundingClientRect()
+    return at && button.contains(document.elementFromPoint(at.x + at.width / 2, at.y + at.height / 2))
+  }, id, { timeout: 5000 })
+  await onTop("#allow")
+  const banner = await page.evaluate(() => { const node = document.createElement("i"); node.style.cssText = "position:fixed;z-index:calc(var(--z-toast) * 8)"; document.querySelector(".shell").append(node); const z = Number(getComputedStyle(node).zIndex); node.remove(); return z })
+  assert.ok(await layerOf("#allow") > banner, "the approval alone stands above a notice")
+  await page.evaluate(() => window.openLater())
+  await onTop("#unlock")
+  // The covered approval is inert, so taps would pass through it even if it were drawn over the sheet: the order itself has to be right.
+  const sheet = await layerOf("#unlock"), approval = await layerOf("#allow")
+  assert.ok(sheet > approval, `the later sheet (${sheet}) is drawn above the approval (${approval})`)
+  await page.locator("#unlock").tap()
+  assert.equal(await page.locator("#pressed").textContent(), "unlock")
+  await onTop("#allow")
+  assert.ok(await layerOf("#allow") > banner, "once the other sheet is gone the approval is above notices again")
+})
+
 // Row 1645: Terminal reads the really computed pixel font size at phone and desktop widths, with larger user text sizes, and when text size changes live.
 test("the terminal screen uses the really computed pixel text size without overlapping lines", { timeout: 60_000 }, async t => {
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
