@@ -1,5 +1,7 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use tokio::sync::Notify;
 
 use chariox_relay::protocol::RelayKernelPresence;
 
@@ -17,6 +19,8 @@ pub(crate) struct RemoteRelayInventoryProjectionStore {
     /// Row 682: what the kernel's presence source compares with what it last told: the lists
     /// this projection publishes, and what the kernel reports about itself.
     presence_feed: crate::runtime::kernel_presence::KernelPresenceFeed,
+    change_sequence: Arc<AtomicU64>,
+    notify: Arc<Notify>,
 }
 
 /// A live pass's place among passes: its number in start order, and the removal generation it
@@ -81,6 +85,25 @@ struct RemoteRelayInventoryProjectionState {
 }
 
 impl RemoteRelayInventoryProjectionStore {
+    pub(crate) fn change_sequence(&self) -> u64 {
+        self.change_sequence.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn wait_for_change_after(&self, sequence: u64) {
+        loop {
+            let notified = self.notify.notified();
+            if self.change_sequence() != sequence {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn notify_inventory_changed(&self) {
+        self.change_sequence.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
     pub(crate) fn snapshot(&self) -> (Vec<RemoteMachineRecord>, Vec<RelayKernelPresence>) {
         let state = self
             .state
@@ -375,6 +398,8 @@ impl RemoteRelayInventoryProjectionStore {
                     .link_up_after_pass
                     .is_some_and(|before| pass.number > before),
             }]);
+        drop(state);
+        self.notify_inventory_changed();
         LivePassVerdict::Publish
     }
 
@@ -418,6 +443,8 @@ impl RemoteRelayInventoryProjectionStore {
             }
         };
         crate::local::provider_requests::sort_remote_machines(&mut state.remote_machines);
+        drop(state);
+        self.notify_inventory_changed();
         approved
     }
 
@@ -434,6 +461,8 @@ impl RemoteRelayInventoryProjectionStore {
                 machine_id: machine_id.into(),
             },
         ]);
+        drop(state);
+        self.notify_inventory_changed();
     }
 
     /// Restores a forgotten offline machine entry so `ListRemoteMachines` shows it again at once.
@@ -460,6 +489,8 @@ impl RemoteRelayInventoryProjectionStore {
                 machine.machine_id.clone(),
             )
         });
+        drop(state);
+        self.notify_inventory_changed();
     }
 
     /// Holds the projection so a test can stop a writer just before its write.

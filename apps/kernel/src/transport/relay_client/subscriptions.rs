@@ -1273,8 +1273,11 @@ async fn run_relay_room_list_subscription_loop(
     } else {
         None
     };
+    let mut previous_config_change_sequence = resumed.then(|| router.config_change_sequence());
     let mut previous_remote_machines =
         resumed.then(|| router.relay_remote_machines_snapshot(&subscriber.caller));
+    let mut previous_remote_machines_change_sequence =
+        resumed.then(|| router.remote_machines_change_sequence());
     let mut previous_provider_catalog = resumed
         .then(|| router.transport_provider_catalog_snapshot())
         .flatten();
@@ -1336,6 +1339,8 @@ async fn run_relay_room_list_subscription_loop(
         }
         let room_list_change_sequence = router.room_list_change_sequence();
         let session_projection_change_sequence = router.session_projection_change_sequence();
+        let config_change_sequence = router.config_change_sequence();
+        let remote_machines_change_sequence = router.remote_machines_change_sequence();
         let room_list_refresh_due = !resumed
             && interval_due(
                 tick,
@@ -1375,7 +1380,8 @@ async fn run_relay_room_list_subscription_loop(
                 }
             }
         }
-        if Instant::now() >= next_heartbeat_at {
+        let heartbeat_due = Instant::now() >= next_heartbeat_at;
+        if heartbeat_due {
             if event_runtime.claim_heartbeat(
                 &client_public_key,
                 HeartbeatLane::Inventory,
@@ -1396,6 +1402,14 @@ async fn run_relay_room_list_subscription_loop(
             {
                 break;
             }
+            next_heartbeat_at = advance_relay_subscription_deadline(
+                next_heartbeat_at,
+                subscriber.heartbeat_interval,
+            );
+        }
+        let config_changed = previous_config_change_sequence != Some(config_change_sequence);
+        if config_changed || heartbeat_due {
+            previous_config_change_sequence = Some(config_change_sequence);
             let status = router.transport_relay_status_snapshot().await;
             if previous_relay_status.as_ref() != Some(&status) {
                 previous_relay_status = Some(status.clone());
@@ -1414,16 +1428,17 @@ async fn run_relay_room_list_subscription_loop(
                     break;
                 }
             }
-            next_heartbeat_at = advance_relay_subscription_deadline(
-                next_heartbeat_at,
-                subscriber.heartbeat_interval,
-            );
         }
-        if interval_due(
-            tick,
-            &mut last_remote_machine_discovery,
-            RELAY_REMOTE_MACHINE_DISCOVERY_INTERVAL_TICKS,
-        ) {
+        let remote_machines_changed =
+            previous_remote_machines_change_sequence != Some(remote_machines_change_sequence);
+        if remote_machines_changed
+            || interval_due(
+                tick,
+                &mut last_remote_machine_discovery,
+                RELAY_REMOTE_MACHINE_DISCOVERY_INTERVAL_TICKS,
+            )
+        {
+            previous_remote_machines_change_sequence = Some(remote_machines_change_sequence);
             let inventory = router.relay_remote_machines_snapshot(&subscriber.caller);
             if previous_remote_machines.as_ref() != Some(&inventory) {
                 previous_remote_machines = Some(inventory.clone());
@@ -1503,8 +1518,10 @@ async fn run_relay_room_list_subscription_loop(
                             session_projection_change_sequence,
                         ),
                     ) => true,
-                    // Popups are sent at once, without the inventory coalescing.
+                    // Popups and machine-name / inventory updates are pushed at once.
                     _ = router.wait_for_client_catalog_change_after(client_catalog_sequence) => false,
+                    _ = router.wait_for_config_change_after(config_change_sequence) => false,
+                    _ = router.wait_for_remote_machines_change_after(remote_machines_change_sequence) => false,
                     _ = passkey_prompts.changed(&router) => false,
                     _ = component_updates.changed() => false,
                     _ = wait_until_device_screen_locked(&router, &subscriber.caller, subscriber.same_computer) => false,

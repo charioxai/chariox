@@ -19,6 +19,24 @@ impl CommandRouter {
         self.config_projection.snapshot()
     }
 
+    pub(crate) fn config_change_sequence(&self) -> u64 {
+        self.config_projection.change_sequence()
+    }
+
+    pub(crate) async fn wait_for_config_change_after(&self, sequence: u64) {
+        self.config_projection.wait_for_change_after(sequence).await
+    }
+
+    pub(crate) fn remote_machines_change_sequence(&self) -> u64 {
+        self.remote_relay_inventory_projection.change_sequence()
+    }
+
+    pub(crate) async fn wait_for_remote_machines_change_after(&self, sequence: u64) {
+        self.remote_relay_inventory_projection
+            .wait_for_change_after(sequence)
+            .await
+    }
+
     /// See `DaemonConfigProjectionStore::observe_updates`.
     pub(crate) fn observe_relay_config_updates(
         &self,

@@ -1340,9 +1340,10 @@ async fn run_daemon_relay_connector_inner(
                 }
                 let mut cloud_presence_schedule =
                     CloudPresencePublishSchedule::new(Instant::now(), &daemon_id);
-                // A rename of the computer reaches Cloud and the relay at the next heartbeat tick,
-                // not at the next 30 s presence refresh.
+                // Row 1625: a rename of the computer wakes the connector immediately so the new
+                // machine name reaches the relay and Cloud without waiting for the next heartbeat.
                 let mut published_machine_name = router.machine_name();
+                let mut config_change_sequence = router.config_change_sequence();
                 let refresh_remote_inventory = owns_remote_inventory(&router, &static_relay);
                 if refresh_remote_inventory {
                     router.remote_relay_inventory_link_up();
@@ -1578,6 +1579,53 @@ async fn run_daemon_relay_connector_inner(
                                     }),
                                 );
                                 let _ = reconnect_gate.request_reconnect(&outgoing_tx, reason);
+                            }
+                        }
+                        _ = router.wait_for_config_change_after(config_change_sequence) => {
+                            config_change_sequence = router.config_change_sequence();
+                            let current_machine_name = router.machine_name();
+                            if current_machine_name != published_machine_name
+                                && registration_refresh.is_empty()
+                            {
+                                let accounts = router.provider_account_generation();
+                                let router = Arc::clone(&router);
+                                registration_refresh.spawn_blocking(move || {
+                                    (router.relay_registration(), accounts, current_machine_name)
+                                });
+                            }
+                        }
+                        Some(refreshed) = registration_refresh.join_next(), if !registration_refresh.is_empty() => {
+                            match refreshed {
+                                Ok((registration, generation, name)) => {
+                                    published_accounts = generation;
+                                    published_machine_name = name;
+                                    if registration_changed(&registration_template, &registration) {
+                                        registration_template = registration;
+                                        if let Some(presence) = presence {
+                                            presence.update_registration(&registration_template);
+                                            presence.publish(true, "relay registration changed");
+                                        }
+                                        let mut pushed = registration_template.clone();
+                                        pushed.auth_token = active_relay_token.clone();
+                                        if send_outgoing_envelope(
+                                            &outgoing_tx,
+                                            RelayEnvelope::DaemonHeartbeat {
+                                                daemon_id: daemon_id.clone(),
+                                                registration: Some(pushed),
+                                            },
+                                        )
+                                        .is_err()
+                                        {
+                                            abort_leased_projection_pump_task(&mut leased_projection_pump_task);
+                                            abort_inventory_refresh_task(&mut inventory_refresh_task);
+                                            break Some("relay heartbeat channel closed".to_string());
+                                        }
+                                    }
+                                }
+                                Err(error) => crate::logging::warn_with_fields(
+                                    "daemon.relay_client", "relay registration refresh failed; retrying",
+                                    serde_json::json!({ "error": error.to_string() }),
+                                ),
                             }
                         }
                         _ = heartbeat_interval.tick() => {
