@@ -52,12 +52,12 @@ export function queuedJobWaitLabel(state: Waiting): string {
   return `waiting for ${state.reason === "disk" ? "disk space" : "memory"}, ${place}`
 }
 
-const rentalPriceFormatters = new Map<string, Intl.NumberFormat>()
-const MAX_RENTAL_PRICE_FORMATTERS = 32
+const amountFormatters = new Map<string, Intl.NumberFormat>()
+const MAX_AMOUNT_FORMATTERS = 32
 
-function rentalCurrencyFormatter(currency: string, fractionDigits: number): Intl.NumberFormat {
+function currencyFormatter(currency: string, fractionDigits: number): Intl.NumberFormat {
   const key = `${currency}:${fractionDigits}`
-  let formatter = rentalPriceFormatters.get(key)
+  let formatter = amountFormatters.get(key)
   if (!formatter) {
     formatter = new Intl.NumberFormat("en-US", {
       style: "currency",
@@ -65,22 +65,22 @@ function rentalCurrencyFormatter(currency: string, fractionDigits: number): Intl
       minimumFractionDigits: fractionDigits,
       maximumFractionDigits: fractionDigits,
     })
-    if (rentalPriceFormatters.size >= MAX_RENTAL_PRICE_FORMATTERS) {
-      const oldest = rentalPriceFormatters.keys().next().value
-      if (oldest !== undefined) rentalPriceFormatters.delete(oldest)
+    if (amountFormatters.size >= MAX_AMOUNT_FORMATTERS) {
+      const oldest = amountFormatters.keys().next().value
+      if (oldest !== undefined) amountFormatters.delete(oldest)
     }
-    rentalPriceFormatters.set(key, formatter)
+    amountFormatters.set(key, formatter)
   }
   return formatter
 }
 
 /**
- * Formats a rental price in micros without ever rounding below the real amount:
+ * Formats an amount of money in micros without rounding below the real value:
  * zero and amounts >= 1.00 always use two decimal places (rounded up to cents);
- * positive amounts < 1.00 keep as many decimal places as the real price needs,
- * at least two decimals, never rounded below the real price.
+ * positive amounts < 1.00 keep as many decimal places as the real value needs,
+ * at least two decimals, never rounded below the real value.
  */
-export function formatRentalMicros(amountMicros: number, currency: string): string {
+export function formatAmountMicros(amountMicros: number, currency: string): string {
   const micros = Number.isFinite(amountMicros) && amountMicros > 0 ? Math.ceil(amountMicros) : 0
   let value: number
   let fractionDigits: number
@@ -97,27 +97,27 @@ export function formatRentalMicros(amountMicros: number, currency: string): stri
     value = micros / 1_000_000
   }
   try {
-    return rentalCurrencyFormatter(currency, fractionDigits).format(value)
+    return currencyFormatter(currency, fractionDigits).format(value)
   } catch {
     const code = typeof currency === "string" && currency.trim() ? currency.trim() : "USD"
     return `${value.toFixed(fractionDigits)} ${code}`
   }
 }
 
-/** Formats a rental price in currency units without ever rounding below the real amount. */
-export function formatRentalPrice(amount: number, currency: string): string {
+/** Formats an amount of money without rounding below the real value. */
+export function formatAmount(amount: number, currency: string): string {
   const safe = Number.isFinite(amount) && amount > 0 ? amount : 0
   const scaled = safe * 1_000_000
   const nearest = Math.round(scaled)
   const micros = Math.abs(scaled - nearest) <= 1e-6 ? nearest : Math.ceil(scaled)
-  return formatRentalMicros(micros, currency)
+  return formatAmountMicros(micros, currency)
 }
 
 export function queuedJobRate(estimate: NonNullable<SessionProcess["estimate"]>): { rate: string; rateDetail: string } {
   const micros = Number.isFinite(estimate.amount_micros) && estimate.amount_micros >= 0 ? estimate.amount_micros : 0
   const rate = estimate.kind === "estimate" && micros < 10_000
-    ? `< ${formatRentalMicros(10_000, estimate.currency)}`
-    : formatRentalMicros(micros, estimate.currency)
+    ? `< ${formatAmountMicros(10_000, estimate.currency)}`
+    : formatAmountMicros(micros, estimate.currency)
   const memoryGb = Number.isFinite(estimate.memory_mib) && estimate.memory_mib > 0 ? Math.max(1, Math.ceil(estimate.memory_mib / 1024)) : 1
   const memory = `${memoryGb} GB`
   const minutes = typeof estimate.minutes === "number" && Number.isFinite(estimate.minutes) && estimate.minutes >= 0
