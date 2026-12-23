@@ -495,12 +495,13 @@ class ScreenController:
     def _waits_for_page(self):
         """Whether what lies under the cover may still be the unlocked screen."""
         if not self.locked:
-            return self._lock_pending and not self.in_call
+            return self._lock_pending and not self.ringing_in
         if not self.page_reports:
-            return not self._lock_paint_confirmed and not self.in_call
+            return not self._lock_paint_confirmed and not self.ringing_in
         if self.page_call:
             return False
-        return self.in_call or not self._lock_paint_confirmed
+        # Only a ringing call needs its own screen. A running one may be on the lock screen or behind it.
+        return self.ringing_in or not self._lock_paint_confirmed
 
     def _hold_for_page(self, now):
         """Keeps the cover up until the page reports; a page that stays silent leaves a neutral picture, not black."""
@@ -721,7 +722,15 @@ class ScreenController:
             elif not self.in_call and not self.screen_off and not self.cover_visible:
                 self._arm_idle(now)
             elif self.in_call and not self.screen_off and not self.cover_visible:
-                self._uncovered_for_call = not self._lock_paint_confirmed
+                if self.call_active and self._waits_for_page():
+                    # Locked during a call with something else than the call on the glass: stay lit, but hide it.
+                    self.cover_visible = True
+                    self.cover_committed = False
+                    self._show_cover()
+                    self._cover_release_deadline = now + self.lock_cover_min_age_secs
+                    self._schedule_cover_release(self.lock_cover_min_age_secs)
+                else:
+                    self._uncovered_for_call = not self._lock_paint_confirmed
             if self.page_reports and self.cover_visible and not self.screen_off:
                 if self._waits_for_page():
                     self._hold_for_page(now)
