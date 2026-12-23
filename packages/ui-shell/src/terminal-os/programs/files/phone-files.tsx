@@ -11,10 +11,12 @@ import { useServiceHistory } from "../use-service-history.js"
 import type { EntryContext } from "./files-entry.js"
 import { EntryGlyph } from "./files-entry.js"
 import { FolderEmpty } from "./folder-empty.js"
+import { useDrawnEntries } from "./use-drawn-entries.js"
 import { folderLoading, type FolderRead } from "./use-folders.js"
 
 type Place = { folder: string; active: string | null }
 type ListingEntry = NonNullable<FolderRead["listing"]>["entries"][number]
+const noEntries: readonly ListingEntry[] = []
 
 const PhoneFileRow = memo(function PhoneFileRow({ entry, selected, dimmed, open, menu }: {
   readonly entry: ListingEntry
@@ -39,6 +41,8 @@ export const PhoneFiles = memo(function PhoneFiles({ folder, active, read, conte
   const appliedPlace = useRef<{ folder: string; active: string | null } | null>(null)
   const focusOnReturn = useRef<string | null>(null)
   const list = useRef<HTMLDivElement>(null)
+  // Coming back to a place further down needs every row; a folder opened from its top shows its first screen at once.
+  const drawn = useDrawnEntries(read.listing?.entries ?? noEntries, entry => (positions.current.get(folder) ?? 0) > 0 || entry.path === focusOnReturn.current)
   // Only fast-tap entry open buttons; row menu buttons read pointer clientX/clientY to position their menu.
   useFastTouchTap(list, !active, "button[data-files-entry]", ".phone-files-list")
   const { back, forward } = useServiceHistory({ folder, active }, (a, b) => a.folder === b.folder && a.active === b.active, place => {
@@ -68,7 +72,7 @@ export const PhoneFiles = memo(function PhoneFiles({ folder, active, read, conte
     <ActionControl action="files.navigate"><button hidden type="button" data-phone-service-back disabled={!back} onClick={back}>Back</button></ActionControl>
     <ActionControl action="files.navigate"><button hidden type="button" data-phone-service-forward disabled={!forward} onClick={forward}>Forward</button></ActionControl>
     <div hidden={!!active} className="phone-files-list" ref={list} onScroll={e => { if (!active) positions.current.set(folder, e.currentTarget.scrollTop) }}>
-      {read.listing?.entries.map(entry => <PhoneFileRow key={entry.path} entry={entry} selected={context.selected.has(entry.path)} dimmed={context.cut.has(entry.path)} open={context.open} menu={context.menu} />)}
+      {drawn.map(entry => <PhoneFileRow key={entry.path} entry={entry} selected={context.selected.has(entry.path)} dimmed={context.cut.has(entry.path)} open={context.open} menu={context.menu} />)}
       {folderLoading(read) && <LoadingMark />}
       <FolderEmpty read={read} />
       {!read.listing && read.refusal && <p role="alert">{read.refusal}</p>}
