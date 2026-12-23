@@ -1539,3 +1539,44 @@ fn row_1845_the_persons_player_closes_between_two_replies() {
     }
     bridge.stop_bridge("7").unwrap();
 }
+
+#[test]
+fn row_1803_the_end_tones_play_at_the_ear_or_on_the_speaker_and_leave_the_card_as_it_was() {
+    let tones = super::end_tones::pcm();
+    for speaker in [false, true] {
+        let phone = Phone::new("q6-end-tones", &card_with_person_output("on"), "b true\n");
+        let before = phone.mixer();
+        let bridge = agent_bridge(&phone);
+        bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+        bridge.set_audio_route("7", false, speaker).unwrap();
+        assert!(bridge.plays_end_tones());
+        bridge.play_end_tones("7");
+        // Out before it returns: what follows takes the sound card away.
+        assert_eq!(heard(&phone, "hw:0,2"), tones);
+        let (on, off) = if speaker {
+            (PERSON_SPEAKER, PERSON_EARPIECE)
+        } else {
+            (PERSON_EARPIECE, PERSON_SPEAKER)
+        };
+        let now = phone.mixer();
+        assert_eq!((now[on].as_str(), now[off].as_str()), ("on", "off"));
+        bridge.stop_bridge("7").unwrap();
+        assert_eq!(phone.mixer(), before);
+    }
+
+    // An output that is busy holds nothing up, and a call that is gone plays nothing.
+    let phone = Phone::new(
+        "q6-end-tones-busy",
+        &card_with_person_output("off"),
+        "b true\n",
+    );
+    std::fs::write(phone.dir.path().join("busy-hw:0,2"), "").unwrap();
+    let bridge = agent_bridge(&phone);
+    bridge.play_end_tones("7");
+    assert!(phone.log("aplay.log").is_empty());
+    bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+    let started = std::time::Instant::now();
+    bridge.play_end_tones("7");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    bridge.stop_bridge("7").unwrap();
+}

@@ -837,6 +837,34 @@ impl CallAudioBridge for DspCallBridge {
         Some(sink)
     }
 
+    fn plays_end_tones(&self) -> bool {
+        self.profile.person_output.is_some()
+    }
+
+    fn play_end_tones(&self, call_id: &str) {
+        let started = std::time::Instant::now();
+        let Some(person) = self.open_person_output(&BridgeHandle {
+            call_id: call_id.to_string(),
+            playback_target: self.profile.playback_pcm.clone(),
+            capture_source: self.profile.capture_pcm.clone(),
+            sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+            channels: 1,
+            call_audio_mode: CallAudioModeState::Call,
+            audio_use: CallAudioUse::Person,
+        }) else {
+            return;
+        };
+        let _ = person.write_16khz_pcm(&super::end_tones::pcm());
+        let _ = person.finish_turn_playback();
+        // The player answers this once the tones are out.
+        let _ = person.reset_finished_playback();
+        crate::logging::info_with_fields(
+            "calls.audio",
+            "end tones played",
+            serde_json::json!({ "modem_call_id": call_id, "ms": started.elapsed().as_millis() as u64 }),
+        );
+    }
+
     fn set_audio_route(
         &self,
         call_id: &str,

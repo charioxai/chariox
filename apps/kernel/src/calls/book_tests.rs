@@ -101,6 +101,58 @@ async fn a_ringing_call_is_answered_by_the_person_with_a_live_microphone_and_end
     assert!(phone.service.active_calls().is_empty());
 }
 
+/// Two tones when the other side ends a call the person was on; none for their own hang-up, a missed call, or a call that
+/// plays on another device. The end is reported before they play, and the call's audio stops after them (row 1803).
+#[tokio::test]
+async fn row_1803_the_person_hears_two_tones_only_when_the_other_side_ends_the_call() {
+    let phone = Phone::new("calls-1803-tones").await;
+    phone.bridge.offer_end_tones();
+    phone
+        .bridge
+        .delay_stops(std::time::Duration::from_millis(300));
+    let answer = || async {
+        let (ringing, modem_call) = phone.ring("+491701234567").await;
+        phone
+            .service
+            .answer(&ringing.call_id, person("phone"))
+            .await
+            .unwrap();
+        phone.service.audio_settled().await;
+        (ringing.call_id, modem_call)
+    };
+
+    let (_, theirs) = answer().await;
+    phone.modem.remote_hangup("0", &theirs).unwrap();
+    let ended = phone.service.reconcile(12 * 60).await.unwrap();
+    assert!(matches!(ended[0].state, CallState::Ended { .. }));
+    assert!(phone.bridge.is_bridged(&theirs), "the end shows at once");
+    phone.service.audio_settled().await;
+    assert_eq!(phone.bridge.end_tones(), [theirs.clone()]);
+    assert!(!phone.bridge.is_bridged(&theirs), "call audio stopped");
+
+    let (own, _) = answer().await;
+    phone.service.hangup(&own, person("phone")).await.unwrap();
+    let (_, missed) = phone.ring("+491701234567").await;
+    phone.modem.remote_hangup("0", &missed).unwrap();
+    phone.service.reconcile(12 * 60).await.unwrap();
+    let (elsewhere, modem_call) = answer().await;
+    phone
+        .service
+        .lock()
+        .calls
+        .get_mut(&elsewhere)
+        .unwrap()
+        .snapshot
+        .audio_owner = Some(crate::local::CallAudioOwner::Remote {
+        stream_id: "laptop".into(),
+    });
+    phone.modem.remote_hangup("0", &modem_call).unwrap();
+    phone.service.reconcile(12 * 60).await.unwrap();
+    phone.service.audio_settled().await;
+    assert_eq!(phone.bridge.end_tones(), [theirs]);
+    assert!(phone.bridge.active_call_ids().is_empty());
+}
+
 #[tokio::test]
 async fn declined_missed_and_blocked_calls_end_with_their_reason() {
     let phone = Phone::new("calls-book-decline").await;

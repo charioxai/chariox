@@ -123,6 +123,15 @@ pub trait CallAudioBridge: Send + Sync {
         let _ = handle;
         None
     }
+    /// Whether [`Self::play_end_tones`] can be heard on this device.
+    fn plays_end_tones(&self) -> bool {
+        false
+    }
+    /// Two short soft tones where the person hears the call, after the other side ended it and before
+    /// [`Self::stop_bridge`]. Returns once they are out, within about a second when the output hangs (row 1803).
+    fn play_end_tones(&self, call_id: &str) {
+        let _ = call_id;
+    }
     /// Opens the kernel's own streams of a bridged call: what the caller says, and a sink into what the caller
     /// hears. The kernel's call voice (an agent on the call) and remote call audio use them. By default they are
     /// the ALSA PCMs the handle names, played and recorded with `aplay`/`arecord`.
@@ -147,6 +156,8 @@ struct LoopbackState {
     stopped_calls: Vec<String>,
     #[cfg(test)]
     handoffs: Vec<CallAudioUse>,
+    /// The calls that got the end tones, once a test offers them.
+    end_tones: Option<Vec<String>>,
     rx_pcm: BTreeMap<String, Vec<u8>>,
     tx_pcm: BTreeMap<String, Vec<u8>>,
     routes: BTreeMap<String, (bool, bool)>,
@@ -215,6 +226,17 @@ impl LoopbackCallBridge {
     #[cfg(test)]
     pub(super) fn handoffs(&self) -> Vec<CallAudioUse> {
         self.lock().handoffs.clone()
+    }
+
+    /// From now on this phone plays the end tones.
+    #[cfg(test)]
+    pub(super) fn offer_end_tones(&self) {
+        self.lock().end_tones = Some(Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(super) fn end_tones(&self) -> Vec<String> {
+        self.lock().end_tones.clone().unwrap_or_default()
     }
 
     pub fn stopped_history(&self) -> Vec<String> {
@@ -314,6 +336,21 @@ impl CallAudioBridge for LoopbackCallBridge {
         state.tx_pcm.remove(call_id);
         state.routes.remove(call_id);
         Ok(())
+    }
+
+    fn plays_end_tones(&self) -> bool {
+        self.lock().end_tones.is_some()
+    }
+
+    fn play_end_tones(&self, call_id: &str) {
+        let mut state = self.lock();
+        // Only a call that still has its audio can be heard.
+        if state.active.contains_key(call_id) {
+            state
+                .end_tones
+                .get_or_insert_default()
+                .push(call_id.to_string());
+        }
     }
 
     fn audio_route(&self, call_id: &str) -> Option<crate::local::CallAudioRoute> {
