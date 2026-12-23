@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // What a link of an email really leads to, and when Mail asks before it opens (docs/MAIL.md §6). One press opens a
 // link. Mail asks first only when the link's text names another address, or when the address is no ordinary site name.
-import { LOOK_ALIKES } from './look-alikes.mjs';
+import { LATIN_LOOK_ALIKES, LOOK_ALIKES } from './look-alikes.mjs';
 
 /**
  * A web or mail address from an email as something the person can open, or null for every other scheme.
+ * `host` and `shown` are the site and the address for a person to read: an honest name in its own letters.
  * `ask` says why Mail asks first: `text` (the text names another address), `name` (a user name in front of the site),
  * `address` (an IP number, or a name without a dot), `letters` (letters that look like others), or '' (it opens).
  */
@@ -21,7 +22,7 @@ export function readLink(rawHref, text = '') {
     if (!compose) return null;
     const named = text.match(/[^\s<>@]+@[^\s<>@]+\.[a-z]{2,}/i)?.[0].toLowerCase();
     const host = compose.to[0];
-    return { href: parsed.href, host, text: text || host, ask: named && !compose.to.some((to) => to.toLowerCase() === named) ? 'text' : '', compose };
+    return { href: parsed.href, shown: parsed.href, host, text: text || host, ask: named && !compose.to.some((to) => to.toLowerCase() === named) ? 'text' : '', compose };
   }
   if (!/^https?:\/\//i.test(rawHref)) return null;
   // Chariox opens no address with a user name in it: such a name only hides the site. Mail opens the site without it.
@@ -29,7 +30,9 @@ export function readLink(rawHref, text = '') {
   parsed.username = '';
   parsed.password = '';
   const host = parsed.hostname;
-  return { href: parsed.href, host, text: text || host, ask: named ? 'name' : textNamesAnother(text, host) ? 'text' : oddSite(host) };
+  const odd = oddSite(host);
+  const readable = odd ? host : readableSite(host);
+  return { href: parsed.href, shown: parsed.href.replace(host, () => readable), host: readable, text: text || readable, ask: named ? 'name' : textNamesAnother(text, host) ? 'text' : odd };
 }
 
 /** Only what the person sees in the new message is taken from the link: no blind copies, no files. */
@@ -105,6 +108,12 @@ function oddSite(host) {
   if (host.startsWith('[') || parts.length < 2 || /^\d+$/.test(parts.at(-1))) return 'address';
   const readable = parts.map(readPart);
   return readable.some((part) => part === null || looksLikeAnother(part, readable.at(-1))) ? 'letters' : '';
+}
+
+/** An honest name in its own letters; as the browser writes it (`xn--`) when a letter could pass for another Latin one. */
+function readableSite(host) {
+  const readable = host.split('.').map(readPart).join('.');
+  return [...readable].some((letter) => LATIN_LOOK_ALIKES.has(letter)) ? host : readable;
 }
 
 // Unicode's rule for names (UTS #39, "highly restrictive"): one part of a name keeps to one alphabet of those in common use

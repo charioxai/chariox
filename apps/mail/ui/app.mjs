@@ -574,12 +574,12 @@ const reader = createReaderView({
         address: `This is not a usual site name. The link leads to ${link.host}:`,
         letters: `This site's name has letters that look like other letters. The link leads to ${link.host}:`,
       }[link.ask];
-      if (why && !(await ask({ title: 'Open this link?', text: `${why}\n${link.href}`, confirmLabel: 'Open link' }))) return;
+      if (why && !(await ask({ title: 'Open this link?', text: `${why}\n${link.shown}`, confirmLabel: 'Open link' }))) return;
       await openLink(link);
     },
     // A long press: the person wants to see where a link leads. Mail shows it and opens it only on their word.
     async onShowLinkAddress(link) {
-      if (await ask({ title: 'Link address', text: link.href, confirmLabel: 'Open link' })) await openLink(link);
+      if (await ask({ title: 'Link address', text: link.shown, confirmLabel: 'Open link' })) await openLink(link);
     },
     async onLoadMoreHtml(messageId, nextHtmlOffset) {
       setStatus('Loading full HTML…');

@@ -31,7 +31,7 @@ test('Mail asks when the address is an IP number, has no dot, or hides behind a 
   for (const href of ['http://192.0.2.7/', 'http://3221225991/', 'http://0xc0000207/', 'http://0300.0.2.7/', 'http://[2001:db8::1]/', 'http://[::ffff:192.0.2.7]/', 'http://localhost:8080/', 'http://intranet/']) {
     assert.equal(ask('Your order', href), 'address', href);
   }
-  assert.deepEqual(readLink('https://shop.com:secret@evil.net/x', 'shop.com'), { href: 'https://evil.net/x', host: 'evil.net', text: 'shop.com', ask: 'name' }, 'it opens without the name');
+  assert.deepEqual(readLink('https://shop.com:secret@evil.net/x', 'shop.com'), { href: 'https://evil.net/x', shown: 'https://evil.net/x', host: 'evil.net', text: 'shop.com', ask: 'name' }, 'it opens without the name');
   assert.equal(ask('Your order', 'https://shop.com@evil.net/'), 'name');
 });
 
@@ -41,6 +41,18 @@ test('honest names in every alphabet open, look-alikes are asked about', () => {
   const disguised = ['\u0440\u0430ypal.com', 'payp\u0430l.com', 'www.payp\u0430l.com', '\u0430\u0440\u0440\u04cf\u0435.com', '\u03c1\u03b1y.com', '\u043e\u03bf.com', 'g\u043e\u043egle.com.evil.net', '\u4e05witter.com', '\u0441\u043e\u0440.com'];
   for (const name of honest) for (const spelled of [name, domainToASCII(name)]) assert.equal(ask('Your order', `https://${spelled}/`), '', `${name} as ${spelled}`);
   for (const name of disguised) for (const spelled of [name, domainToASCII(name)]) assert.equal(ask('Your order', `https://${spelled}/`), 'letters', `${name} as ${spelled}`);
+});
+
+test('an honest name is shown in its own letters, a name that may deceive as the browser writes it', () => {
+  for (const name of ['b\u00fccher.de', 'www.m\u00fcller.de', 'stra\u00dfe.de', 'sm\u00f8rrebr\u00f8d.dk', '\u0142\u00f3d\u017a.pl', '\u03b5\u03bb\u03bb\u03ac\u03b4\u03b1.gr', '\u65e5\u672c\u8a9e.jp', '\u0440\u043e\u0441\u0441\u0438\u044f.\u0440\u0444']) {
+    const link = readLink(`https://${domainToASCII(name)}:8443/xn--path?to=${domainToASCII(name)}`);
+    assert.deepEqual([link.host, link.text, link.shown], [name, name, `https://${name}:8443/xn--path?to=${domainToASCII(name)}`]);
+    assert.equal(link.href, `https://${domainToASCII(name)}:8443/xn--path?to=${domainToASCII(name)}`, 'what opens stays the exact address');
+  }
+  for (const name of ['p\u0251ypal.com', 'k\u0131ng.com', '\u0440\u0430ypal.com', '\u0430\u0440\u0440\u04cf\u0435.com']) {
+    const link = readLink(`https://${name}/`);
+    assert.deepEqual([link.host, link.shown], [domainToASCII(name), `https://${domainToASCII(name)}/`]);
+  }
 });
 
 test('every name reads as the browser writes it', () => {

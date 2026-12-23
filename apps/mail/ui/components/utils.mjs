@@ -429,7 +429,7 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
       if (!link) return `<a${before}`;
       const number = linkNumber(hrefs);
       hrefs.set(number, href);
-      return `<a data-chx-link="${number}" title="${escapeHtml(link.href)}" role="link" tabindex="0"${before}`;
+      return `<a data-chx-link="${number}" title="${escapeHtml(link.shown)}" role="link" tabindex="0"${before}`;
     });
 
   // Every remote image is blocked in the frame; the ones the kernel loaded come back as data: URLs.

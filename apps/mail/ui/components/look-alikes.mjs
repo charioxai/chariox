@@ -29,3 +29,10 @@ export const LOOK_ALIKES = new Set(
   '\u{169fe}\u{16a19}\u{16ad6}\u{16ae9}\u{16d63}\u{16e82}\u{16e8a}\u{16f08}\u{16f0a}\u{16f16}\u{16f28}\u{16f35}\u{16f3a}\u{16f3b}' +
   '\u{16f40}\u{16f42}\u{16f43}\u{1e140}\u{1e141}\u{1e145}\u{1e2f0}\u{1e2f2}\u{1e8c7}\u{1e8cb}',
 );
+/** Letters of the Latin alphabet that look like another one of it. */
+export const LATIN_LOOK_ALIKES = new Set(
+  '\u{fe}\u{131}\u{18d}\u{192}\u{1bd}\u{1bf}\u{1c0}\u{223}\u{237}\u{251}\u{261}\u{263}\u{269}\u{26a}' +
+  '\u{26f}\u{284}\u{28b}\u{28f}\u{1d04}\u{1d0f}\u{1d11}\u{1d1c}\u{1d20}\u{1d21}\u{1d22}\u{1d83}\u{1d8c}\u{1e9d}' +
+  '\u{1eff}\u{2c6c}\u{a731}\u{a76f}\u{a781}\u{a799}\u{a79f}\u{a7fa}\u{a7fe}\u{ab32}\u{ab35}\u{ab3d}\u{ab47}\u{ab48}' +
+  '\u{ab4e}\u{ab52}\u{ab5a}\u{ab64}',
+);

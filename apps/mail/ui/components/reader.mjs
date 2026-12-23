@@ -381,7 +381,7 @@ export function createReaderView({
           btn.style.minHeight = '24px';
           btn.style.fontSize = '12px';
           btn.textContent = link.ask ? `⚠ ${link.text} (${link.host})` : `${link.text} (${link.host})`;
-          btn.title = link.href;
+          btn.title = link.shown;
           btn.addEventListener('click', () => callbacks.onOpenExternalLink?.(link));
           linksBar.append(btn);
         };
@@ -427,7 +427,7 @@ export function createReaderView({
         link.setAttribute('role', 'link');
         link.tabIndex = 0;
         link.textContent = part.text;
-        link.title = part.link.href;
+        link.title = part.link.shown;
         const openLink = () => callbacks.onOpenExternalLink?.(part.link);
         link.addEventListener('click', openLink);
         link.addEventListener('keydown', (event) => {
