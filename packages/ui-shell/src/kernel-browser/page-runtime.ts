@@ -271,21 +271,53 @@ export function startBrowserPage(options: {
     if(captureOff){captureOff.refocus();return}
     captureOff=frame.ownerDocument&&options.container.ownerDocument?captureRecoveryTyping(frame,options.container,(action,pin)=>typing.hold(action,seenDocument(renderer),pin)):undefined
   }
+  let handoverPending=false
+  let handoverToken=0
+  const handoverQueue:KernelBrowserInput[]=[]
+  const clearHandoverQueue=(reportLost=false)=>{
+    handoverToken++
+    handoverPending=false
+    const dropped=handoverQueue.splice(0)
+    if(reportLost&&dropped.some(value=>value.kind==="text"||value.kind==="key"))typingLost("The page changed while switching to video, so what you typed was dropped. Type it again.")
+  }
+  const dispatchVideoInput=(value:KernelBrowserInput)=>{
+    if(!active||options.inputAllowed?.()===false)return
+    if((value.kind==="text"||value.kind==="key")&&(heldTyping.length||!videoShowsDocument())){
+      if(heldTyping.length>=HELD_TYPING_LIMIT){typingLost("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
+      heldTyping.push({value,page:shownPage.document_id})
+      heldTimer??=setTimeout(()=>{dropHeldTyping();typingLost("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
+      flushHeldTyping()
+      return
+    }
+    if(!display&&!transition?.showing){if(active)options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
+    sendDisplayInput(value)
+  }
   // Row 1666: the kernel switched this page to video while the person was typing in its copy. The copy is inert from here on and
   // comes back in half a minute at the earliest: the keyboard goes to the video, behind what was typed during the switch. A key
   // whose answer is still open keeps its place in front of the others for a moment; whatever cannot go to the video is reported.
   const keyboardToVideo=async()=>{
+    const token=++handoverToken
     const frame=heldMirror?.renderer.frame
     const mine=()=>{const at=options.canvas.ownerDocument?.activeElement as HTMLElement|null|undefined;return Boolean(frame&&at&&(at===frame||at.dataset?.browserRecoveryTyping!==undefined))}
     if(typing.open){
+      handoverPending=true
       if(heldMirror&&frame&&mine())captureKeys(heldMirror.renderer)
-      for(const until=performance.now()+OPEN_TYPING_MS;typing.open&&performance.now()<until;)await new Promise(resolve=>setTimeout(resolve,20))
-      if(!active||!videoPainted)return
+      try{
+        for(const until=performance.now()+OPEN_TYPING_MS;typing.open&&performance.now()<until&&active&&token===handoverToken;)await new Promise(resolve=>setTimeout(resolve,20))
+      }finally{
+        if(token===handoverToken)handoverPending=false
+      }
+      if(!active||!videoPainted||token!==handoverToken){
+        if(token===handoverToken)clearHandoverQueue(active)
+        return
+      }
     }
     const waiting=typing.toVideo(videoReportsDocuments()?videoDocument():null),move=mine()&&options.inputAllowed?.()!==false
     captureOff?.();captureOff=undefined
     if(move)options.canvas.focus({preventScroll:true})
-    for(const action of waiting)sendDisplayInput(action)
+    const queued=handoverQueue.splice(0)
+    for(const action of waiting)dispatchVideoInput(action)
+    for(const value of queued)dispatchVideoInput(value)
   }
   function restoreChromeFocus(includeBand=false) {
     if(!active||!watched.value||options.inputAllowed?.()===false)return
@@ -302,6 +334,7 @@ export function startBrowserPage(options: {
   }
   const releaseHeld=(preserveTyping=false)=>{
     if(!preserveTyping){
+      clearHandoverQueue()
       const restore=captureOff?.(mirror2?.renderer.frame)
       captureOff=undefined
       if(restore)mirror2?.renderer.setInteractive?.(true,true)
@@ -945,16 +978,16 @@ export function startBrowserPage(options: {
     },
     input(value: KernelBrowserInput) {
       if(!active||options.inputAllowed?.()===false)return
-      if(active&&(value.kind==="text"||value.kind==="key")&&(heldTyping.length||!videoShowsDocument())){
-        if(heldTyping.length>=HELD_TYPING_LIMIT){typingLost("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
-        heldTyping.push({value,page:shownPage.document_id})
-        heldTimer??=setTimeout(()=>{dropHeldTyping();typingLost("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
-        flushHeldTyping()
+      if(handoverPending){
+        if(handoverQueue.length>=HELD_TYPING_LIMIT){
+          if(value.kind==="text"||value.kind==="key")typingLost("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.")
+          return
+        }
+        handoverQueue.push(value)
         return
       }
-      if(!display&&!transition?.showing){if(active)options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
-      sendDisplayInput(value)
+      dispatchVideoInput(value)
     },
-    async close() {active=false;closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
+    async close() {active=false;clearHandoverQueue();closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
   }
 }
