@@ -9,13 +9,14 @@ import test from "node:test";
 import { constants, inflateRawSync } from "node:zlib";
 import { KernelBrowserHost } from "./kernel-browser-host.mjs";
 
-const page = `<!doctype html><html style="--text: italic 700 31px/1.5 serif; --edge: 3px solid rgb(1, 2, 3)"><style id="s"></style>
-<p class="title">a</p><p class="title loud">b</p><p class="title">c</p><p class="note">d</p><script>
-const rules = ['.title{font:var(--text);line-height:2}', '.title.loud{font-size:50px}', '.note::before{content:"x";border-left:var(--edge);border-left-style:dotted}',
-  '@media (min-width: 1px){.note{padding:var(--gap, 7px 9px);padding-top:0}}', '@media (max-width: 1px){.title{font:var(--text);line-height:9}}', '.late{font:var(--text);line-height:3}'];
-for (const rule of rules) document.getElementById('s').sheet.insertRule(rule, document.getElementById('s').sheet.cssRules.length);
-setTimeout(() => { document.body.insertAdjacentHTML('beforeend', '<p class="late">e</p>'); }, 1500);
-setTimeout(() => { document.documentElement.style.setProperty('--text', 'italic 700 33px/1.5 serif'); }, 3000);
+const page = `<!doctype html><html style="--text: italic 700 31px/1.5 serif; --edge: 3px solid rgb(1, 2, 3)"><style id="s"></style><style id="print" media="print"></style>
+<p class="title">a</p><p class="title loud">b</p><p class="title">c</p><p class="note">d</p><p class="narrow twice printed">f</p><div class="outer">g<p class="inner">h</p></div><script>
+const add = (id, rules) => { for (const rule of rules) document.getElementById(id).sheet.insertRule(rule, document.getElementById(id).sheet.cssRules.length); };
+add('s', ['.title{font:var(--text);line-height:2}', '.title.loud{font-size:50px}', '.note::before{content:"x";border-left:var(--edge);border-left-style:dotted}',
+  '@media (min-width: 1px){.note{padding:var(--gap, 7px 9px);padding-top:0}}', '@media (max-width: 1px){.narrow{font:var(--text);line-height:9}}', '.late{font:var(--text);line-height:3}',
+  '@supports (display: block){@media (max-width: 1px){.twice{font:var(--text);line-height:4}} .twice{font:var(--text);line-height:4}}',
+  '.outer{font:var(--text);line-height:5; .inner{padding:var(--gap, 7px 9px);padding-top:1px} margin:var(--gap, 3px 4px);margin-top:2px}']);
+add('print', ['.printed{font:var(--text);line-height:6}']);
 </script>`;
 
 test("rules added by script keep what Chrome does not tell of them", async t => {
@@ -25,10 +26,15 @@ test("rules added by script keep what Chrome does not tell of them", async t => 
   const host = new KernelBrowserHost(root, { appStorageRoot: apps });
   t.after(async () => { await host.stop(); site.closeAllConnections(); site.close(); await rm(root, { recursive: true, force: true }); await rm(apps, { recursive: true, force: true }); });
   const opened = await host.request({ op: "open", url: `http://127.0.0.1:${site.address().port}/` });
+  const evaluate = async expression => {
+    const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(opened.tab_id).target_id);
+    const reply = await connection.send("Runtime.evaluate", { expression }, sessionId);
+    assert(!reply.exceptionDetails, reply.exceptionDetails?.exception?.description);
+  };
   const { subscription_id } = await host.request({ op: "mirror_subscribe", tab_id: opened.tab_id, generation: opened.generation, device_scale_factor: 1, wire: 2 });
   let sequence = 0, stream = Buffer.alloc(0);
-  const texts = []; // the sheet's text each time it changed
-  const collect = value => { if (!value || typeof value !== "object") return; for (const entry of Object.values(value)) if (typeof entry === "string") { if (entry.includes(".title") && entry.includes("line-height")) texts.push(entry); } else collect(entry); };
+  const texts = [], printed = []; // each sheet's text each time it changed
+  const collect = value => { if (!value || typeof value !== "object") return; for (const entry of Object.values(value)) if (typeof entry === "string") { if (entry.includes(".title") && entry.includes("line-height")) texts.push(entry); if (entry.includes(".printed") && entry.includes("line-height")) printed.push(entry); } else collect(entry); };
   const rule = (text, selector) => new RegExp(`${selector.replace(/[.]/g, "\\.")}\\s*\\{([^}]*)\\}`).exec(text)?.[1] ?? "";
   const until = async (what, done) => {
     for (const end = Date.now() + 10_000; Date.now() < end;) {
@@ -51,6 +57,23 @@ test("rules added by script keep what Chrome does not tell of them", async t => 
   assert.match(rule(texts.at(-1), ".note::before"), /border-left-color:\s*rgb\(1, ?2, ?3\)/);
   assert.match(rule(texts.at(-1), ".note::before"), /border-left-style:\s*dotted/);
   assert.match(texts.at(-1), /padding-left:\s*9px/);
+  // A block that does not apply now keeps its declarations as Chrome tells them, also beside one with the same text that does.
+  assert.doesNotMatch(rule(texts.at(-1), ".narrow"), /31px/);
+  assert.deepEqual([...texts.at(-1).matchAll(/\.twice\s*\{([^}]*)\}/g)].map(([, own]) => own.includes("font-size: 31px")), [false, true]);
+  assert.doesNotMatch(printed.at(-1), /31px/);
+  // Nested rules, and the declarations before and after them.
+  const outer = texts.at(-1).slice(texts.at(-1).indexOf(".outer"));
+  assert.match(outer, /^\.outer\s*\{[^{}]*font-size:\s*31px/);
+  assert.match(outer, /\.inner\s*\{[^{}]*padding-left:\s*9px/);
+  assert.match(outer, /margin-left:\s*4px/);
+  await evaluate(`document.body.insertAdjacentHTML('beforeend', '<p class="late">e</p>')`);
   await until("an element that comes later", text => /font-size:\s*31px/.test(rule(text, ".late")));
-  await until("another value of the variable", text => /font-size:\s*33px/.test(rule(text, ".title")) && /font-size:\s*33px/.test(rule(text, ".late")));
+  const shows = size => text => [".title", ".late"].every(selector => new RegExp(`font-size:\\s*${size}px`).test(rule(text, selector)));
+  await evaluate(`document.documentElement.style.setProperty('--text', 'italic 700 33px/1.5 serif')`);
+  await until("another value of the variable", shows(33));
+  await evaluate(`{ const theme = new CSSStyleSheet(); theme.replaceSync(':root{--text:italic 700 35px/1.5 serif !important}'); document.adoptedStyleSheets = [theme]; }`);
+  await until("the variable from an adopted sheet", shows(35));
+  await evaluate(`document.adoptedStyleSheets = []; document.head.insertAdjacentHTML('beforeend', '<style id="theme">p{}</style>')`);
+  await evaluate(`document.getElementById('theme').textContent = ':root{--text:italic 700 37px/1.5 serif !important}'`);
+  await until("the variable from an edited sheet", shows(37));
 });
