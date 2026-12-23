@@ -662,13 +662,17 @@ impl KernelRuntimeState {
         let (result, unused) = self
             .with_app_side_effect(|app| {
                 let (agent, unused) = match placed {
-                    Ok(placed) => {
-                        let agent = self
-                            .authorize_current_external_command()
-                            .and_then(|()| app.commit_remote_agent_spawn(&placed));
-                        let unused = agent.is_err().then_some(placed);
-                        (agent, unused)
-                    }
+                    Ok(placed) => match self
+                        .authorize_current_external_command()
+                        .and_then(|()| app.commit_remote_agent_spawn(&placed))
+                    {
+                        Ok(agent) => (Ok(agent), None),
+                        Err(refusal) => {
+                            let refused = crate::app::KernelSessionService::new(app)
+                                .refuse_placed_spawn(obligation.as_deref(), refusal);
+                            return (refused, Some(placed));
+                        }
+                    },
                     Err(error) => (Err(error), None),
                 };
                 let result = crate::app::KernelSessionService::new(app).finish_remote_spawn(

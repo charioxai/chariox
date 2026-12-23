@@ -30,6 +30,10 @@ impl Home {
         self.router.dispatch(command, request).await
     }
 
+    async fn agents_on_the_worker(&self) -> usize {
+        RemoteLeaseRuntime::new(&mut *self.worker.lock().await).leased_agent_count()
+    }
+
     /// Runs `work` while the worker is busy and cannot answer, and asks for the home's app lock
     /// all the while, as the home does to answer the worker.
     async fn while_the_worker_is_busy<T: Send + 'static>(
@@ -95,12 +99,13 @@ async fn home_stays_usable_async() {
     let mut home_config = DaemonConfig::for_tests();
     home_config.relay_url = config.relay_url.clone();
     home_config.relay_token = config.relay_token.clone();
+    home_config.room_agent_tools = true;
     let mut app = DaemonApp::bootstrap(home_config).unwrap();
     let folder = crate::test_support::TestWorktree::new("lease-lock-room");
-    let room = crate::app::KernelSessionService::new(&mut app)
+    let (room, lead) = crate::app::KernelSessionService::new(&mut app)
         .create_session(folder.session_request())
-        .unwrap()
-        .0;
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, room.id(), lead.id());
     let app = Arc::new(Mutex::new(app));
     let home = Arc::new(Home {
         router: crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
@@ -142,6 +147,51 @@ async fn home_stays_usable_async() {
         .await
         .expect("the lease is renewed");
     assert_ne!(lease(&renewed), lease(&agent));
+
+    // Both twins pass the plan; the home refuses the second only once the worker has set it up.
+    // No Room agent is left to settle that delegate, so its parent must not go on owing it.
+    let twin = || {
+        let mut request = CreateAgentRequest::new(room.id(), "managed-dev-stub")
+            .with_alias("twin")
+            .with_parent_agent_id(lead.id());
+        request.kernel_ref = Some(config.daemon_id.clone());
+        request.worktree_id = Some(folder.path().display().to_string());
+        request
+    };
+    let (first, second) = (twin(), twin());
+    let before = home.agents_on_the_worker().await;
+    let state = home.router.runtime_state();
+    let twins = home
+        .while_the_worker_is_busy("starting two agents of one name", async move {
+            tokio::join!(state.spawn_agent(first), state.spawn_agent(second))
+        })
+        .await;
+    let ((Ok(kept), Err(refused)) | (Err(refused), Ok(kept))) = twins else {
+        panic!("one twin starts and one is refused: {twins:?}");
+    };
+    assert!(
+        matches!(refused, DaemonError::AgentAliasConflict { .. }),
+        "the parent reads why: {refused}"
+    );
+    let owed: Vec<_> = {
+        let app = home.app.lock().await;
+        let tasks = app
+            .durable_state_store()
+            .agent_tasks(Some(room.id()), Some(lead.id()))
+            .unwrap();
+        tasks
+            .into_iter()
+            .flat_map(|task| task.obligations)
+            .filter(|obligation| obligation.requires_resolution())
+            .map(|obligation| obligation.resource_id)
+            .collect()
+    };
+    assert_eq!(owed, [Some(kept.id().to_string())]);
+    assert_eq!(
+        home.agents_on_the_worker().await,
+        before + 1,
+        "the refused twin is released on the worker"
+    );
 
     let delete: LocalDaemonRequest = serde_json::from_value(serde_json::json!({"DestroyAgent": {
         "session_id": room.id(), "agent_id": agent.id(),

@@ -402,6 +402,20 @@ impl<'a> KernelSessionService<'a> {
         Ok(agent)
     }
 
+    /// The worker set the agent up, but this kernel did not take it: the Room has no agent and
+    /// the caller releases the worker's copy, so nothing is left that could settle the obligation.
+    pub(crate) fn refuse_placed_spawn(
+        &self,
+        obligation: Option<&str>,
+        refusal: DaemonError,
+    ) -> Result<AgentInstance, DaemonError> {
+        crate::runtime::room_dispatch_registration::reject_if_failed(
+            &self.app.durable_state_store(),
+            obligation,
+            Err(refusal),
+        )
+    }
+
     fn record_spawned_agent(
         &self,
         obligation: Option<&str>,
