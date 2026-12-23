@@ -3218,7 +3218,9 @@ Rules:
   came into it. The person is the owner of the phone's kernel: a message that a guest of the Room wrote or
   changed is not theirs, and a turn that a guest began or wrote in has no words, also when the owner wrote in
   it. A message of an agent that a guest owns, or sent from a turn a guest wrote in, counts as the guest's from the
-  moment the turn gets or reads it;
+  moment the turn gets or reads it, and so does a message from another machine, which does not say who asked for
+  it. An agent started in a turn a guest wrote in stays the guest's for its whole life (`works_for_a_guest` on the
+  agent, only when true);
   what the turn was given before stays given. Otherwise
   `read` answers `call_text_not_asked` and `history` leaves the words out. While the phone is locked an agent's
   `read` and `history` answer `call_text_locked`. An agent outside Chariox gets no words at all: `read` answers

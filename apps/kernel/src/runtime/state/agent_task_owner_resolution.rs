@@ -190,6 +190,7 @@ impl KernelRuntimeState {
                     execution_mode_override: source.execution_mode_override(),
                     permission_level_override: source.permission_level_override(),
                     worktree_id: source.worktree_id().map(str::to_string),
+                    works_for_a_guest: source.works_for_a_guest(),
                     ..crate::agent::CreateAgentRequest::new(&task.room_id, source.provider())
                         .with_owner_user_id(source.owner_user_id())
                         .with_spawn_key(&spawn_key)

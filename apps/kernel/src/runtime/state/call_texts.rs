@@ -91,23 +91,31 @@ impl KernelRuntimeState {
     }
 
     /// Decision 221: a turn that a guest of the Room, or an agent of theirs, began or wrote in gets no words of a
-    /// call, also when the person wrote in it: what the agent answers there is for the guest too.
+    /// call, also when the person wrote in it: what the agent answers there is for the guest too. The same holds for
+    /// every turn of an agent that was started for a guest.
     pub(crate) fn a_guest_wrote_in_the_turn(
         &self,
         session: &crate::session::RuntimeSession,
         agent_id: &str,
     ) -> bool {
-        self.owned
-            .prompt_state_owner
-            .active_prompt_for_agent(session, agent_id)
-            .is_some_and(|prompt| {
-                prompt.a_guest_wrote()
-                    || self
-                        .owned
-                        .prompt_source_attribution(&prompt)
-                        .1
-                        .is_some_and(|user| !self.acts_for_kernel_owner(&user))
-            })
+        let works_for_one = self
+            .owned
+            .agent_store
+            .get_agent(agent_id)
+            .is_ok_and(|agent| agent.works_for_a_guest());
+        works_for_one
+            || self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(session, agent_id)
+                .is_some_and(|prompt| {
+                    prompt.a_guest_wrote()
+                        || self
+                            .owned
+                            .prompt_source_attribution(&prompt)
+                            .1
+                            .is_some_and(|user| !self.acts_for_kernel_owner(&user))
+                })
     }
 
     /// Whether what this agent sends now counts as a guest's own words: a guest owns it, or wrote in the turn it works
@@ -121,16 +129,34 @@ impl KernelRuntimeState {
             || self.a_guest_wrote_in_the_turn(session, sender.id())
     }
 
+    /// Whether the agent that this one is started by works for a guest now: the new agent then does for its whole life.
+    pub(super) fn is_started_for_a_guest(
+        &self,
+        request: &crate::agent::CreateAgentRequest,
+    ) -> bool {
+        let Some(parent) = request
+            .parent_agent_id
+            .as_ref()
+            .and_then(|parent| self.owned.agent_store.get_agent(parent.agent_id()).ok())
+        else {
+            return false;
+        };
+        self.owned
+            .session_store
+            .get_session(parent.session_id())
+            .is_ok_and(|session| self.sends_for_a_guest(&session, &parent))
+    }
+
     /// Whether this inbox event is a message that an agent sent for a guest: the sending turn may have ended since, so
-    /// the event itself says so. A sender on another kernel is always an agent of the owner. One that is gone counts
-    /// as a guest's.
+    /// the event itself says so. One on another kernel counts as a guest's too: who asked it is not known here. So does
+    /// one that is gone.
     pub(super) fn is_from_a_guests_agent(
         &self,
         event: &crate::durable_state::agent_lifecycle::InboxEvent,
     ) -> bool {
         event.kind == "message"
-            && event.payload["sender_kernel_id"].is_null()
             && (event.payload["for_a_guest"] == true
+                || !event.payload["sender_kernel_id"].is_null()
                 || !self
                     .owned
                     .agent_store
