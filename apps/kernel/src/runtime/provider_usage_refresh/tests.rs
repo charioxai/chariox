@@ -92,6 +92,7 @@ struct Fixture {
     read_delay_ms: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     prompting: Arc<AtomicBool>,
+    waiting: Arc<AtomicBool>,
     _root: crate::test_support::TestWorktree,
 }
 
@@ -123,6 +124,7 @@ impl Fixture {
         let read_delay_ms = Arc::new(AtomicU64::new(0));
         let running = Arc::new(AtomicBool::new(false));
         let prompting = Arc::new(AtomicBool::new(false));
+        let waiting = Arc::new(AtomicBool::new(false));
         let reader = ScriptedReader {
             answers: Mutex::new(answers.into()),
             clock: Arc::clone(&clock),
@@ -133,6 +135,8 @@ impl Fixture {
         let prompting_flag = Arc::clone(&prompting);
         let account = (provider.to_string(), profile.profile_id.clone());
         let running_key = account.clone();
+        let waiting_flag = Arc::clone(&waiting);
+        let waiting_key = account.clone();
         let mut refresher = ProviderUsageRefresher::new(
             registry.clone(),
             Box::new(reader),
@@ -146,6 +150,13 @@ impl Fixture {
             Box::new(move || {
                 if prompting_flag.load(Ordering::SeqCst) {
                     HashSet::from([account.clone()])
+                } else {
+                    HashSet::new()
+                }
+            }),
+            Box::new(move || {
+                if waiting_flag.load(Ordering::SeqCst) {
+                    HashSet::from([waiting_key.clone()])
                 } else {
                     HashSet::new()
                 }
@@ -168,6 +179,7 @@ impl Fixture {
             read_delay_ms,
             running,
             prompting,
+            waiting,
             _root: root,
         }
     }
@@ -235,6 +247,95 @@ fn an_exhausted_account_is_read_again_within_the_normal_interval() {
     assert!(f.refresher.due_accounts(f.at(2.0)).is_empty());
     assert!(f.refresher.due_accounts(f.at(12.0)).is_empty());
     assert_eq!(f.refresher.due_accounts(f.at(14.02)), vec![f.key.clone()]);
+}
+
+#[test]
+fn a_used_up_account_that_stopped_agents_wait_for_is_read_every_minute() {
+    crate::test_support::isolated_env_test!();
+    let f = Fixture::new(vec![Ok(5.0)]);
+    let waiting = Arc::new(AtomicBool::new(true));
+    let refresher = kernel_refresher(&f, Arc::clone(&waiting));
+    f.refresher.refresh_account(&f.key, f.at(0.0));
+    assert!(
+        refresher.due_accounts(f.at(1.0)).is_empty(),
+        "an account with room is read at the normal pace, whoever waits for it"
+    );
+    crate::test_support::exhaust_provider_account(
+        &f.registry,
+        "local",
+        "codex",
+        &f.key.profile_id,
+        f.t0 + 6 * 24 * 60 * MINUTE_MS,
+    )
+    .unwrap();
+    assert!(refresher.due_accounts(f.at(0.5)).is_empty());
+    assert_eq!(refresher.due_accounts(f.at(1.1)), vec![f.key.clone()]);
+
+    waiting.store(false, Ordering::SeqCst);
+    assert!(
+        refresher.due_accounts(f.at(1.1)).is_empty(),
+        "nobody waits for it any more"
+    );
+}
+
+/// The refresher the kernel runs, with the account waited for while `waiting`.
+fn kernel_refresher(f: &Fixture, waiting: Arc<AtomicBool>) -> Arc<ProviderUsageRefresher> {
+    let key = f.key.clone();
+    ProviderUsageRefresher::for_kernel(
+        f.registry.clone(),
+        crate::runtime::projection::ProviderRunProjectionStore::default(),
+        crate::runtime::projection::SessionStateProjectionStore::default(),
+        crate::runtime::projection::DaemonConfigProjectionStore::new(
+            crate::config::DaemonConfig::for_tests(),
+        ),
+        Box::new(move || {
+            if waiting.load(Ordering::SeqCst) {
+                AccountSet::from([(key.provider.clone(), key.profile_id.clone())])
+            } else {
+                AccountSet::new()
+            }
+        }),
+    )
+}
+
+/// The mark of one model's refusal says nothing of the model a Claude read uses: that read would
+/// be paid every minute.
+#[test]
+fn a_refused_model_on_an_account_with_room_is_not_read_every_minute() {
+    crate::test_support::isolated_env_test!();
+    let f = Fixture::for_provider("claude", vec![Ok(5.0)]);
+    f.waiting.store(true, Ordering::SeqCst);
+    f.prompting.store(true, Ordering::SeqCst);
+    f.refresher.refresh_account(&f.key, f.at(0.0));
+    f.registry
+        .mark_usage_refused(
+            "local",
+            "claude",
+            &f.key.profile_id,
+            "claude-opus-5-6",
+            Some(f.t0 + 6 * 24 * 60 * MINUTE_MS),
+        )
+        .unwrap();
+    assert!(f.refresher.due_accounts(f.at(2.0)).is_empty());
+    assert_eq!(f.refresher.due_accounts(f.at(5.5)), vec![f.key.clone()]);
+}
+
+#[test]
+fn failed_reads_of_an_account_that_stopped_agents_wait_for_back_off_five_minutes_at_most() {
+    crate::test_support::isolated_env_test!();
+    let failure = || Err(ProviderUsageReadError::new("offline"));
+    let f = Fixture::new((0..6).map(|_| failure()).collect());
+    f.waiting.store(true, Ordering::SeqCst);
+    let mut minute = 0.0;
+    for _ in 0..6 {
+        assert_eq!(
+            f.refresher.refresh_account(&f.key, f.at(minute)),
+            UsageRefreshOutcome::Failed
+        );
+        // Five minutes and the added tenth.
+        minute += 5.6;
+        assert_eq!(f.refresher.due_accounts(f.at(minute)), vec![f.key.clone()]);
+    }
 }
 
 #[test]
@@ -464,7 +565,7 @@ fn a_wait_the_provider_names_is_honored_and_the_wait_is_capped_at_one_hour_witho
     assert!(f.refresher.due_accounts(f.at(59.0)).is_empty());
     assert_eq!(f.refresher.due_accounts(f.at(66.0)), vec![f.key.clone()]);
     // Without a named wait the doubling stops at an hour (plus up to 10% spread).
-    assert!((60..=66).contains(&(failure_wait(40, None).as_secs() / 60)));
+    assert!((60..=66).contains(&(failure_wait(40, None, FAILURE_BACKOFF_CAP).as_secs() / 60)));
 }
 
 #[test]
@@ -497,6 +598,7 @@ fn only_one_read_runs_per_account_at_a_time() {
             release: Mutex::new(release_rx),
             reads: Arc::clone(&reads),
         }),
+        Box::new(HashSet::new),
         Box::new(HashSet::new),
         Box::new(HashSet::new),
     );
@@ -747,23 +849,7 @@ fn usage_limit_waiting_accounts_are_refreshed_without_a_running_provider() {
     crate::test_support::isolated_env_test!();
     let f = Fixture::for_provider("claude", vec![]);
     let waiting = Arc::new(AtomicBool::new(true));
-    let flag = waiting.clone();
-    let key = f.key.clone();
-    let refresher = ProviderUsageRefresher::for_kernel(
-        f.registry.clone(),
-        crate::runtime::projection::ProviderRunProjectionStore::default(),
-        crate::runtime::projection::SessionStateProjectionStore::default(),
-        crate::runtime::projection::DaemonConfigProjectionStore::new(
-            crate::config::DaemonConfig::for_tests(),
-        ),
-        Box::new(move || {
-            if flag.load(Ordering::SeqCst) {
-                AccountSet::from([(key.provider.clone(), key.profile_id.clone())])
-            } else {
-                AccountSet::new()
-            }
-        }),
-    );
+    let refresher = kernel_refresher(&f, Arc::clone(&waiting));
     assert_eq!(refresher.due_accounts(f.at(5.0)), vec![f.key.clone()]);
     waiting.store(false, Ordering::SeqCst);
     assert!(
@@ -807,6 +893,7 @@ fn opencode_accounts_schedule_free_usage_refresh_and_accept_zen_only_observation
         Box::new(ZenOnlyReader {
             observed_at_ms: f.t0 + 60_000,
         }),
+        Box::new(AccountSet::new),
         Box::new(AccountSet::new),
         Box::new(AccountSet::new),
     );

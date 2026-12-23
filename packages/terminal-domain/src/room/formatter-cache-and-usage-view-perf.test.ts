@@ -55,7 +55,7 @@ test("usageLimitWording avoids Date.prototype.toLocaleString per call", () => {
   }
   try {
     let wording = ""
-    for (let i = 0; i < 20; i += 1) wording = usageLimitWording(limit)
+    for (let i = 0; i < 20; i += 1) wording = usageLimitWording(limit, 0)
     assert.equal(wording, "Paused, resets Nov 24 16:00 UTC")
     assert.equal(localeCalls, 0, `expected 0 Date.prototype.toLocaleString calls, got ${localeCalls}`)
   } finally {

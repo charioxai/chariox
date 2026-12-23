@@ -7,6 +7,9 @@
 //! or queued) for an agent on the account, at most every 5 minutes. An attached
 //! run that finished its prompt is idle: the account keeps its last observation
 //! from turn output.
+//! An account whose newest reading is used up while stopped agents wait for it is
+//! read every minute, so an early renewal is noticed soon. A used-up Claude account
+//! refuses that turn, so only the reading that finds usage back costs one.
 //! Reads run outside turns, are single-flight per account and back off after a
 //! failure, preserving the last observation.
 use std::collections::{HashMap, HashSet};
@@ -18,12 +21,16 @@ use tokio::sync::{watch, Notify};
 
 use crate::account_profile::{
     ProviderAccountAuthState, ProviderAccountProfile, ProviderAccountProfileOrigin,
-    ProviderAccountProfileRegistry, ProviderAccountUsageAvailability, ProviderAccountUsageSnapshot,
+    ProviderAccountProfileRegistry, ProviderAccountUsageAvailability,
+    ProviderAccountUsageMeterKind, ProviderAccountUsageMeterState, ProviderAccountUsageSnapshot,
+    PROVIDER_REFUSAL_SOURCE,
 };
 use crate::provider::{AccountUsageRead, ProviderUsageReadError};
 
 pub(crate) const USAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 pub(crate) const RUNNING_USAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// A used-up account that stopped agents wait for.
+pub(crate) const WAITED_FOR_USAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const ON_DEMAND_USAGE_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 const SCHEDULER_TICK: Duration = Duration::from_secs(15);
 /// Clients wait about five seconds for an answer; a slower read finishes in
@@ -91,6 +98,8 @@ pub(crate) struct ProviderUsageRefresher {
     /// Accounts with a turn in progress or queued prompts. Only these may pay
     /// for a read that costs a model turn.
     prompting_accounts: Box<dyn Fn() -> AccountSet + Send + Sync>,
+    /// Accounts that agents stopped by a usage limit wait for.
+    waiting_accounts: Box<dyn Fn() -> AccountSet + Send + Sync>,
     now_ms: Box<dyn Fn() -> u64 + Send + Sync>,
     schedules: Mutex<HashMap<UsageAccountKey, AccountSchedule>>,
     finished: Notify,
@@ -102,12 +111,14 @@ impl ProviderUsageRefresher {
         reader: Box<dyn ProviderUsageReader>,
         running_accounts: Box<dyn Fn() -> AccountSet + Send + Sync>,
         prompting_accounts: Box<dyn Fn() -> AccountSet + Send + Sync>,
+        waiting_accounts: Box<dyn Fn() -> AccountSet + Send + Sync>,
     ) -> Arc<Self> {
         Arc::new(Self {
             registry,
             reader,
             running_accounts,
             prompting_accounts,
+            waiting_accounts,
             now_ms: Box::new(crate::session::unix_epoch_ms),
             schedules: Mutex::new(HashMap::new()),
             finished: Notify::new(),
@@ -160,6 +171,7 @@ impl ProviderUsageRefresher {
         // contended source cannot delay account requests waiting on this lock.
         let running_accounts = (self.running_accounts)();
         let prompting_accounts = (self.prompting_accounts)();
+        let waiting_accounts = (self.waiting_accounts)();
         let enrolled = self.enrolled(None, None, &prompting_accounts);
         let mut schedules = self.lock();
         enrolled
@@ -168,7 +180,11 @@ impl ProviderUsageRefresher {
                 let key = key_of(&profile);
                 let schedule = schedules.entry(key.clone()).or_default();
                 let account = (key.provider.clone(), key.profile_id.clone());
-                let interval = if running_accounts.contains(&account)
+                let interval = if waiting_accounts.contains(&account)
+                    && newest_reading_is_used_up(&profile.usage, now_ms)
+                {
+                    WAITED_FOR_USAGE_REFRESH_INTERVAL
+                } else if running_accounts.contains(&account)
                     || prompting_accounts.contains(&account)
                 {
                     RUNNING_USAGE_REFRESH_INTERVAL
@@ -233,6 +249,14 @@ impl ProviderUsageRefresher {
             .read(key)
             .and_then(|usage| self.record(key, usage));
         let finished_at_ms = (self.now_ms)();
+        // Stopped agents wait for this reading: a few failures must not hold them for an hour.
+        let backoff_cap = if (self.waiting_accounts)()
+            .contains(&(key.provider.clone(), key.profile_id.clone()))
+        {
+            RUNNING_USAGE_REFRESH_INTERVAL
+        } else {
+            FAILURE_BACKOFF_CAP
+        };
         let outcome = {
             let mut schedules = self.lock();
             let schedule = schedules.entry(key.clone()).or_default();
@@ -246,7 +270,7 @@ impl ProviderUsageRefresher {
                 }
                 Err(error) => {
                     schedule.failures = schedule.failures.saturating_add(1);
-                    let wait = failure_wait(schedule.failures, error.retry_after);
+                    let wait = failure_wait(schedule.failures, error.retry_after, backoff_cap);
                     schedule.no_read_before_ms =
                         finished_at_ms.saturating_add(wait.as_millis() as u64);
                     let failures = schedule.failures;
@@ -406,11 +430,29 @@ fn reading_age_ms(usage: &ProviderAccountUsageSnapshot, now_ms: u64) -> Option<u
         .map(|observed_at_ms| now_ms.saturating_sub(observed_at_ms))
 }
 
-/// Doubling wait after each failure, never shorter than the provider asked.
-fn failure_wait(failures: u32, retry_after: Option<Duration>) -> Duration {
+/// The newest reading says the allowance is used up. The mark a refused turn leaves is no reading:
+/// it names one model, and a Claude read uses another that may still have room and would be paid.
+fn newest_reading_is_used_up(usage: &ProviderAccountUsageSnapshot, now_ms: u64) -> bool {
+    let read = || {
+        usage
+            .meters
+            .iter()
+            .filter(|meter| meter.source != PROVIDER_REFUSAL_SOURCE)
+    };
+    let newest = read().map(|meter| meter.observed_at_ms).max();
+    read().any(|meter| {
+        Some(meter.observed_at_ms) == newest
+            && meter.kind == ProviderAccountUsageMeterKind::RollingLimit
+            && meter.state == ProviderAccountUsageMeterState::Exhausted
+            && meter.resets_at_ms.is_none_or(|at| at > now_ms)
+    })
+}
+
+/// Doubling wait up to `cap` after each failure, never shorter than the provider asked.
+fn failure_wait(failures: u32, retry_after: Option<Duration>, cap: Duration) -> Duration {
     let doubled = FAILURE_BACKOFF_BASE
         .saturating_mul(1u32 << failures.saturating_sub(1).min(16))
-        .min(FAILURE_BACKOFF_CAP);
+        .min(cap);
     let wait = doubled.max(retry_after.unwrap_or_default());
     wait + wait.mul_f64(rand::thread_rng().gen_range(0.0..0.1))
 }

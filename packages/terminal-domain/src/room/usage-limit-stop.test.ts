@@ -28,7 +28,9 @@ const limit = (decision: RoomUsageLimit["decision"], resumesAtMs: number | null 
 test("the row says paused and when usage resets, in UTC with the date when it is not today", () => {
   assert.equal(usageLimitWording(limit({ state: "asking" })), "Paused, Work hit its usage limit, resets Nov 15 14:05 UTC")
   assert.equal(usageLimitWording(limit({ state: "asking" }, null)), "Paused, Work hit its usage limit")
-  assert.equal(usageLimitWording(limit({ state: "armed", atMs: Date.UTC(2026, 10, 16, 0, 7) })), "Paused, resets Nov 16 00:07 UTC")
+  const at = Date.UTC(2026, 10, 16, 0, 7)
+  assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }), at - 1), "Paused, resets Nov 16 00:07 UTC")
+  assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }), at), "Paused, usage is back: goes on in a moment", "an account renewed early shows no old date")
   assert.equal(usageLimitWording(limit({ state: "declined" })), "Paused, left paused: resume with `agent resume`")
 })
 

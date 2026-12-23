@@ -1543,3 +1543,103 @@ async fn usage_limit_stop_is_readable_and_messages_wait_for_recovery() {
         );
     }
 }
+
+/// The account has usage again, but another agent went on a moment ago and the queue holds this
+/// one back: an urgent message starts it at once, whether it comes now, already waits, or comes
+/// while the scheduler holds the resume. The sender is never told it was not delivered.
+#[tokio::test]
+async fn an_urgent_message_starts_a_stopped_agent_at_once_when_usage_is_back() {
+    for (waits_already, scheduler_holds_it) in [(false, false), (true, false), (false, true)] {
+        let team = team_with("usage-back-urgent", None, true).await;
+        let runtime = &team.runtime;
+        runtime
+            .fail_owned_provider_prompt(
+                &team.room,
+                &team.child_run,
+                "Claude StopFailure [rate_limit]: You've hit your weekly limit · resets 4pm (UTC)",
+                true,
+            )
+            .await
+            .unwrap();
+        let parent_run = runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(&team.room, &team.parent)
+            .unwrap();
+        let room = runtime.owned.session_store.get_session(&team.room).unwrap();
+        let parent_prompt = runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&room, &team.parent)
+            .unwrap();
+        let send = || {
+            runtime.dispatch_authenticated_runtime_tool_call(
+                parent_run.runtime_mcp_auth_token().unwrap(),
+                crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
+                serde_json::json!({"agent":"@child","origin_prompt_id":parent_prompt.id(),
+                "message":"Look at this first", "urgent":true}),
+            )
+        };
+        let has_turn = || {
+            let room = runtime.owned.session_store.get_session(&team.room).unwrap();
+            runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&room, &team.child)
+                .is_some()
+        };
+        if waits_already {
+            let sent = send().await.unwrap();
+            assert_eq!(sent.payload["held"], true, "{:?}", sent.payload);
+            assert!(!has_turn());
+        }
+
+        let now = crate::session::unix_epoch_ms();
+        runtime
+            .owned
+            .agent_store
+            .change_usage_limit_stop(&team.child, |held| {
+                let mut stop = held.cloned()?;
+                stop.state = crate::agent::UsageLimitStopState::Armed { at_ms: now };
+                Some(Some(stop))
+            })
+            .unwrap();
+        *runtime.owned.usage_limit_resumes.lock().unwrap() = now;
+        if waits_already {
+            for send in runtime.tick_usage_limit_stops(now).await.unwrap() {
+                send.await.unwrap();
+            }
+        } else {
+            let sends = &runtime.owned.usage_limit_sends;
+            if scheduler_holds_it {
+                sends.lock().unwrap().insert(team.child.clone());
+            }
+            let child = runtime.owned.agent_store.get_agent(&team.child).unwrap();
+            let scheduler = async {
+                if scheduler_holds_it {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    runtime.end_resume_send(&child);
+                }
+            };
+            let (sent, ()) = tokio::join!(send(), scheduler);
+            let sent = sent.unwrap();
+            assert!(sent.ok, "{:?}", sent.payload);
+            assert_ne!(sent.payload["status"], "undelivered", "{:?}", sent.payload);
+            assert_ne!(sent.payload["held"], true, "{:?}", sent.payload);
+        }
+        assert!(
+            has_turn(),
+            "waits_already={waits_already} scheduler_holds_it={scheduler_holds_it}"
+        );
+        assert!(matches!(
+            runtime
+                .owned
+                .agent_store
+                .get_agent(&team.child)
+                .unwrap()
+                .usage_limit_stop()
+                .map(|stop| stop.state.clone()),
+            Some(crate::agent::UsageLimitStopState::Resuming { sent: true, .. })
+        ));
+    }
+}

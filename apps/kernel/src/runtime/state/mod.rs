@@ -565,6 +565,8 @@ struct KernelRuntimeOwnedState {
     usage_reset_watch: Arc<std::sync::Mutex<usage_reset_runtime::UsageResetWatch>>,
     /// The agents whose claimed resume this kernel is still sending.
     usage_limit_sends: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Told each time one of those sends ends.
+    usage_limit_send_ended: Arc<tokio::sync::Notify>,
     /// The agents whose last resume failed, so the pane says why once.
     usage_limit_resume_failures: Arc<std::sync::Mutex<BTreeSet<String>>>,
     pending_mcp_continuations: PendingMcpContinuationStore,
@@ -1469,11 +1471,9 @@ impl KernelRuntimeState {
                         config_projection.clone(),
                         Box::new({
                             let agents = agent_store.clone();
-                            move || agents.list_agents().into_iter().filter(|agent| !agent.archived())
-                                .filter_map(|agent| agent.usage_limit_stop().filter(|stop| matches!(stop.state,
-                                    crate::agent::UsageLimitStopState::Armed { .. } | crate::agent::UsageLimitStopState::Asking))
-                                    .map(|stop| (stop.provider.clone(), stop.account_profile.clone())))
-                                .collect()
+                            let profiles = provider_account_profiles.clone();
+                            let config = config_projection.clone();
+                            move || usage_limit_runtime::waited_for_accounts(&agents, &profiles, &config)
                         }),
                     ),
                 app_control,
@@ -1668,6 +1668,7 @@ impl KernelRuntimeState {
                 usage_limit_resumes: Default::default(),
                 usage_reset_watch: Default::default(),
                 usage_limit_sends: Default::default(),
+                usage_limit_send_ended: Default::default(),
                 usage_limit_resume_failures: Default::default(),
                 pending_mcp_continuations: PendingMcpContinuationStore::shared(),
                 background_holds: Default::default(),

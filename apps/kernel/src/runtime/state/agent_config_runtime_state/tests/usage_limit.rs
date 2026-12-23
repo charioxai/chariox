@@ -2475,21 +2475,122 @@ async fn usage_limit_early_recovery_claims_the_armed_stop_after_a_new_meter_read
         .owned
         .usage_limit_capacity_is_back(&agent, &stop, observed));
     assert!(observed < reset);
-    assert!(team
-        .rt()
-        .claim_resume(&agent, observed, ResumeReason::Recovered(&stop))
-        .await
-        .unwrap()
-        .is_some());
+    let sends = team.rt().tick_usage_limit_stops(observed).await.unwrap();
+    assert_eq!(sends.len(), 1, "the reading starts the continuation");
     assert!(
         team.rt()
-            .claim_resume(&agent, observed, ResumeReason::Recovered(&stop))
+            .tick_usage_limit_stops(observed)
             .await
             .unwrap()
-            .is_none(),
+            .is_empty(),
         "one observation claims only one continuation"
     );
-    team.rt().end_resume_send(&agent);
+}
+
+/// The account is renewed days before its reset: no stopped agent keeps the old date while it
+/// waits its turn behind the others.
+#[tokio::test]
+async fn an_early_renewal_takes_the_old_date_from_every_stopped_agent_at_once() {
+    use crate::account_profile::ProviderAccountUsageMeterState::{Exhausted, Healthy};
+    let team = team_claude(config(UsageLimitResume::Automatic), 3).await;
+    let registry = &team.rt().owned.provider_account_profiles;
+    let profile = registry.create_managed(OWNER, "claude", "Limited").unwrap();
+    registry
+        .set_default(OWNER, "claude", &profile.profile_id)
+        .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        OWNER,
+        "claude",
+        &profile.profile_id,
+    )
+    .unwrap();
+    let now = crate::session::unix_epoch_ms();
+    let reset = now + 4 * 24 * 3_600_000;
+    let read = |state, resets_at_ms, observed_at_ms| {
+        registry
+            .update_usage(
+                OWNER,
+                "claude",
+                &profile.profile_id,
+                weekly_reading(&profile.profile_id, state, resets_at_ms, observed_at_ms),
+            )
+            .unwrap();
+    };
+    read(Exhausted, reset, now);
+    for lane in 0..3 {
+        team.hit_the_limit(lane).await;
+        assert_eq!(
+            team.stop(lane).unwrap().state,
+            UsageLimitStopState::Armed { at_ms: reset }
+        );
+    }
+    let waited = |team: &Team| {
+        super::super::usage_limit_runtime::waited_for_accounts(
+            &team.rt().owned.agent_store,
+            registry,
+            &team.rt().owned.config_projection,
+        )
+    };
+    // The stop names its account as `default`; the meter is read by the account's own id.
+    assert_eq!(
+        waited(&team),
+        std::collections::HashSet::from([("claude".to_string(), profile.profile_id.clone())])
+    );
+
+    let renewed = crate::session::unix_epoch_ms() + 1;
+    read(Healthy, renewed + 7 * 24 * 3_600_000, renewed);
+    let sends = team.rt().tick_usage_limit_stops(renewed).await.unwrap();
+    assert_eq!(sends.len(), 1, "the others wait their turn");
+    let waiting = (0..3)
+        .filter_map(|lane| team.stop(lane))
+        .filter(|stop| matches!(stop.state, UsageLimitStopState::Armed { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(waiting.len(), 2);
+    for stop in waiting {
+        assert_eq!(
+            stop.state,
+            UsageLimitStopState::Armed { at_ms: renewed },
+            "a waiting agent no longer shows the old date"
+        );
+    }
+}
+
+fn weekly_reading(
+    profile_id: &str,
+    state: crate::account_profile::ProviderAccountUsageMeterState,
+    resets_at_ms: u64,
+    observed_at_ms: u64,
+) -> crate::account_profile::ProviderAccountUsageSnapshot {
+    use crate::account_profile::{
+        ProviderAccountUsageAvailability, ProviderAccountUsageMeter, ProviderAccountUsageMeterKind,
+        ProviderAccountUsageMeterScope, ProviderAccountUsageSnapshot,
+    };
+    ProviderAccountUsageSnapshot {
+        profile_id: profile_id.to_string(),
+        provider: "claude".into(),
+        availability: ProviderAccountUsageAvailability::Partial,
+        meters: vec![ProviderAccountUsageMeter {
+            meter_id: "weekly".into(),
+            label: "Weekly".into(),
+            service_id: None,
+            kind: ProviderAccountUsageMeterKind::RollingLimit,
+            scope: ProviderAccountUsageMeterScope::Account,
+            used_percent: None,
+            used: None,
+            remaining: None,
+            total: None,
+            unit: None,
+            window_duration_minutes: Some(10080),
+            resets_at_ms: Some(resets_at_ms),
+            state,
+            source: "refresh".into(),
+            observed_at_ms,
+        }],
+        observed_at_ms: Some(observed_at_ms),
+        source: "refresh".into(),
+        management_url: None,
+    }
 }
 
 #[tokio::test]

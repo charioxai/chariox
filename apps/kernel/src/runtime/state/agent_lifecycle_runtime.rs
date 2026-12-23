@@ -1343,7 +1343,7 @@ impl KernelRuntimeState {
                 if urgent { "urgent" } else { "next turn" }
             ),
         );
-        if waiting_for_usage {
+        if waiting_for_usage && !(event.urgent && self.resume_for_urgent_message(target).await?) {
             self.publish_task_change(target_room);
             let name = target.alias().unwrap_or(target.agent_ref());
             let (status, note) = if event.urgent {

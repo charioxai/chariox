@@ -15,6 +15,9 @@ use crate::local::UsageLimitStopAction as UsageLimitAction;
 
 /// Between two resumes the kernel sends, so a team on one account does not reach the provider at once.
 pub(crate) const RESUME_STAGGER_MS: u64 = 20_000;
+/// How long an urgent message waits for a resume that is already being sent, such as one that
+/// starts its provider, before its sender gets the answer that it is still pending.
+const RESUME_SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) fn clock(at_ms: u64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at_ms as i64)
@@ -33,7 +36,8 @@ pub(super) fn clock(at_ms: u64) -> String {
 pub(super) enum ResumeReason<'a> {
     /// The scheduler found this exact stop armed and due.
     Due(&'a UsageLimitStop),
-    Recovered(&'a UsageLimitStop),
+    /// The same, with an urgent message waiting for the agent: it does not wait its turn.
+    Urgent(&'a UsageLimitStop),
     /// A person chose to go on: whatever the stop says now, unless a resume already took it.
     Decided,
 }
@@ -41,8 +45,7 @@ pub(super) enum ResumeReason<'a> {
 impl<'a> ResumeReason<'a> {
     fn claim(&self, now: u64) -> StopEvent<'a> {
         match self {
-            Self::Due(selected) => StopEvent::ClaimDue { selected, now },
-            Self::Recovered(selected) => StopEvent::ClaimRecovered { selected, now },
+            Self::Due(selected) | Self::Urgent(selected) => StopEvent::ClaimDue { selected, now },
             Self::Decided => StopEvent::ClaimDecided { now },
         }
     }
@@ -53,6 +56,35 @@ fn refused(message: impl Into<String>) -> DaemonError {
         operation: "usage limit",
         message: message.into(),
     }
+}
+
+/// The accounts that agents stopped by a usage limit wait for, by provider family and profile id.
+/// A stop can name them by another name of the provider or by the `default` alias.
+pub(super) fn waited_for_accounts(
+    agents: &crate::agent::AgentServiceStore,
+    profiles: &crate::account_profile::ProviderAccountProfileRegistry,
+    config: &crate::runtime::projection::DaemonConfigProjectionStore,
+) -> std::collections::HashSet<(String, String)> {
+    let mut accounts = std::collections::HashSet::new();
+    for agent in agents.list_agents() {
+        let Some(stop) = agent.usage_limit_stop().filter(|stop| {
+            !agent.archived()
+                && matches!(
+                    stop.state,
+                    UsageLimitStopState::Armed { .. } | UsageLimitStopState::Asking
+                )
+        }) else {
+            continue;
+        };
+        let owner = crate::account_profile::provider_account_authority_owner_user_id(
+            &config.snapshot(),
+            agent.owner_user_id(),
+        );
+        if let Ok(profile) = profiles.get(&owner, &stop.provider, &stop.account_profile) {
+            accounts.insert((profile.provider, profile.profile_id));
+        }
+    }
+    accounts
 }
 
 impl KernelRuntimeOwnedState {
@@ -69,6 +101,9 @@ impl KernelRuntimeOwnedState {
             .usage_limit_stop()
             .filter(|stop| stop.prompt_id == task.prompt_id)?;
         match stop.state {
+            UsageLimitStopState::Armed { at_ms } if at_ms <= crate::session::unix_epoch_ms() => {
+                Some("Usage is back, resumes in a moment".to_string())
+            }
             UsageLimitStopState::Armed { at_ms } => {
                 Some(format!("Waiting for usage, resumes at {}", clock(at_ms)))
             }
@@ -373,14 +408,14 @@ impl KernelRuntimeState {
                 continue;
             }
             match stop.state {
-                UsageLimitStopState::Armed { at_ms }
-                    if at_ms <= now
-                        || self.owned.usage_limit_capacity_is_back(&agent, &stop, now) =>
-                {
-                    let reason = if at_ms <= now {
-                        ResumeReason::Due(&stop)
+                UsageLimitStopState::Armed { .. } => {
+                    let Some(due) = self.due_usage_limit_stop(&agent, &stop, now).await? else {
+                        continue;
+                    };
+                    let reason = if self.urgent_message_starts(&agent)? {
+                        ResumeReason::Urgent(&due)
                     } else {
-                        ResumeReason::Recovered(&stop)
+                        ResumeReason::Due(&due)
                     };
                     if let Some(taken) = self.claim_resume(&agent, now, reason).await? {
                         sends.push(self.spawn_resume(agent, taken, now));
@@ -429,6 +464,114 @@ impl KernelRuntimeState {
             }
         }
         Ok(sends)
+    }
+
+    /// The armed stop once usage is back: at its time, or before it when a newer reading of the
+    /// account shows room. Then its time becomes now, so every stopped agent of the account shows
+    /// the truth while it waits its turn, not the reset the provider named before.
+    async fn due_usage_limit_stop(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        stop: &UsageLimitStop,
+        now: u64,
+    ) -> Result<Option<UsageLimitStop>, DaemonError> {
+        let UsageLimitStopState::Armed { at_ms } = stop.state else {
+            return Ok(None);
+        };
+        if at_ms <= now {
+            return Ok(Some(stop.clone()));
+        }
+        if !self.owned.usage_limit_capacity_is_back(agent, stop, now) {
+            return Ok(None);
+        }
+        let event = StopEvent::Reset {
+            selected: stop,
+            now,
+        };
+        Ok(self
+            .apply_stop_event(agent.id(), &event)
+            .await?
+            .map(|_| UsageLimitStop {
+                state: UsageLimitStopState::Armed { at_ms: now },
+                ..stop.clone()
+            }))
+    }
+
+    /// An urgent message waits for the agent, and its last resume was not refused: one that was
+    /// (a locked Vault) is tried again at the normal pace.
+    pub(super) fn urgent_message_starts(
+        &self,
+        agent: &crate::agent::AgentInstance,
+    ) -> Result<bool, DaemonError> {
+        if self.last_resume_failed(agent) {
+            return Ok(false);
+        }
+        Ok(self
+            .owned
+            .durable_state_store
+            .agent_idle_urgent_candidates(agent.session_id(), agent.id())?
+            .iter()
+            .any(|event| event.kind == "message"))
+    }
+
+    fn last_resume_failed(&self, agent: &crate::agent::AgentInstance) -> bool {
+        self.owned
+            .usage_limit_resume_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(agent.id())
+    }
+
+    /// An urgent message reached an agent a usage limit stopped. When usage is back the agent goes
+    /// on at once, and the message can join its turn. Returns whether the agent has a turn now.
+    /// The resume submits a prompt, which delivers messages: the boxed type ends that cycle.
+    pub(super) fn resume_for_urgent_message<'a>(
+        &'a self,
+        agent: &'a crate::agent::AgentInstance,
+    ) -> futures_util::future::BoxFuture<'a, Result<bool, DaemonError>> {
+        Box::pin(async move {
+            // The scheduler can take the resume at the same moment: then its send decides, and one
+            // it gave up is tried once more here.
+            for _ in 0..2 {
+                let agent = self.owned.agent_store.get_agent(agent.id())?;
+                let now = crate::session::unix_epoch_ms();
+                if let Some(stop) = agent.usage_limit_wait() {
+                    if self.last_resume_failed(&agent) {
+                        return Ok(false);
+                    }
+                    if let Some(due) = self.due_usage_limit_stop(&agent, stop, now).await? {
+                        let taken = self
+                            .claim_resume(&agent, now, ResumeReason::Urgent(&due))
+                            .await?;
+                        if let Some(taken) = taken {
+                            let _ = self.spawn_resume(agent.clone(), taken, now).await;
+                        }
+                    }
+                }
+                let ended = self.resume_send_ended(&agent).await;
+                let has_turn = self.agent_has_turn(&agent);
+                if has_turn || !ended {
+                    return Ok(has_turn);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    /// Waits until no resume of the agent is being sent. False when one still is after
+    /// `RESUME_SEND_WAIT`.
+    async fn resume_send_ended(&self, agent: &crate::agent::AgentInstance) -> bool {
+        let ended = async {
+            loop {
+                let mut next = std::pin::pin!(self.owned.usage_limit_send_ended.notified());
+                next.as_mut().enable();
+                if !self.resume_is_being_sent(agent) {
+                    return;
+                }
+                next.await;
+            }
+        };
+        tokio::time::timeout(RESUME_SEND_WAIT, ended).await.is_ok()
     }
 
     /// The owner or an agent cancelled the task the stop belongs to (or its workflow ended it): the
@@ -536,7 +679,7 @@ impl KernelRuntimeState {
         if self.drop_stop_of_cancelled_task(agent, &current).await? {
             return Ok(None);
         }
-        if matches!(reason, ResumeReason::Due(_) | ResumeReason::Recovered(_)) {
+        if matches!(reason, ResumeReason::Due(_)) {
             let last = *self
                 .owned
                 .usage_limit_resumes
@@ -574,6 +717,7 @@ impl KernelRuntimeState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(agent.id());
+        self.owned.usage_limit_send_ended.notify_waiters();
     }
 
     /// Sends the continuation of the stop a claim at `since_ms` took.

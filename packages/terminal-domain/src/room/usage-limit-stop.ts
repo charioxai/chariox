@@ -39,7 +39,8 @@ const clock = (ms: number) => `${new Date(ms).toISOString().slice(11, 16)} UTC`
 /** The reset with its date, so it reads the same on every client and day: "Nov 24 16:00 UTC". */
 const dateClock = (ms: number) => `${formatUtcMonthDay(ms)} ${clock(ms)}`
 
-export function usageLimitWording(limit: RoomUsageLimit): string {
+export function usageLimitWording(limit: RoomUsageLimit, nowMs = Date.now()): string {
+  if (limit.decision.state === "armed" && limit.decision.atMs <= nowMs) return "Paused, usage is back: goes on in a moment"
   if (limit.decision.state === "armed") return `Paused, resets ${dateClock(limit.decision.atMs)}`
   if (limit.decision.state === "declined") return "Paused, left paused: resume with `agent resume`"
   return `Paused, ${limit.accountLabel} hit its usage limit${limit.resumesAtMs === null ? "" : `, resets ${dateClock(limit.resumesAtMs)}`}`

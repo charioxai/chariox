@@ -25,8 +25,9 @@
 //! | `Settle`       | exactly the stop the scheduler selected, Resuming,   | none (the resumed turn ended without the     |
 //! |                | sent, and past `RESUME_SETTLE_MS`                    | limit: the agent is back)                    |
 //! | `Reset`        | exactly the first unanswered stop, known reset due   | none (without resuming the stopped turn)     |
+//! | `Reset`        | exactly the stop selected, Armed for later, and the  | Armed now                                    |
+//! |                | account can run again                                |                                              |
 //! | `Drop`         | any stop of the stopped turn that was cancelled      | none                                         |
-//! | `ClaimRecovered`| exactly the selected Armed stop, new meter has room| Resuming, not sent                           |
 //! | `Continued`    | Asking, Armed or Declined, a new turn delivered       | none (the agent went on, whatever route)      |
 //!
 //! Every other pairing is refused. No row moves a Resuming stop to Declined, and the scheduler
@@ -94,11 +95,6 @@ pub(super) enum StopEvent<'a> {
     Decline { shown: &'a UsageLimitStop },
     /// The scheduler claims the armed stop it selected.
     ClaimDue {
-        selected: &'a UsageLimitStop,
-        now: u64,
-    },
-    /// A newer meter observation confirms capacity before the armed time.
-    ClaimRecovered {
         selected: &'a UsageLimitStop,
         now: u64,
     },
@@ -249,12 +245,6 @@ pub(super) fn transition(
         (StopEvent::ClaimDue { selected, now }, Armed { at_ms })
             if held == *selected && at_ms <= now =>
         {
-            with(Resuming {
-                since_ms: *now,
-                sent: false,
-            })
-        }
-        (StopEvent::ClaimRecovered { selected, now }, Armed { .. }) if held == *selected => {
             with(Resuming {
                 since_ms: *now,
                 sent: false,

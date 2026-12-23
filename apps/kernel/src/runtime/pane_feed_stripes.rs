@@ -40,12 +40,23 @@ pub(crate) fn stripes(
     stripes.extend(metaagent_tasks(session, agent_id));
     stripes.extend(workflows(session, agent));
     if let Some(limit) = agent.usage_limit_stop() {
+        // Once the kernel found usage back, the reset the provider named before is no news.
+        let back = matches!(
+            limit.state,
+            crate::agent::UsageLimitStopState::Armed { at_ms }
+                if at_ms <= crate::session::unix_epoch_ms()
+        );
+        let text = if back {
+            format!("Usage is back on {}", limit.account_label)
+        } else {
+            format!("Usage limit reached on {}", limit.account_label)
+        };
         stripes.push(PaneStripe {
-            at_ms: limit.resumes_at_ms,
+            at_ms: limit.resumes_at_ms.filter(|_| !back),
             ..stripe(
                 format!("usage-limit:{}", limit.prompt_id),
                 "Usage limit",
-                &format!("Usage limit reached on {}", limit.account_label),
+                &text,
                 None,
             )
         });

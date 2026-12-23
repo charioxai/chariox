@@ -435,6 +435,13 @@ impl KernelRuntimeState {
             // Usage recovery owns the next turn. Preserve notes until it claims the stop or an
             // accepted prompt clears it, rather than trying the exhausted account for every note.
             if active.is_none() && event.kind == "message" && target.usage_limit_wait().is_some() {
+                // With usage back an urgent message does not wait for that turn: it starts it.
+                if inline_attempt < max_inline_steer_retries
+                    && self.urgent_message_starts(&target)?
+                    && self.resume_for_urgent_message(&target).await?
+                {
+                    continue;
+                }
                 return Ok(InboxDeliveryOutcome::Settled);
             }
             // An explicitly stopped agent stays stopped: messages, urgent ones too,
