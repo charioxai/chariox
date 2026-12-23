@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import io
 import base64
@@ -7,6 +8,7 @@ from pathlib import Path
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -249,23 +251,54 @@ class ReconciliationTests(unittest.TestCase):
             self.assertEqual((member.uid, member.gid, member.mode), (1001, 1001, 0o600))
             self.assertEqual(json.load(proof.extractfile(member))["entries"], [entry])
 
-    def test_a_missing_path_is_told_apart_from_a_client_that_went_away(self):
-        # As Docker 29.7: a connection closed for writing before its answer is a cancelled request.
-        stand_in = """#!%s
-import os, select, sys
-request = b""
-while b"\\r\\n\\r\\n" not in request:
-    request += os.read(0, 65536)
-gone = select.select([0], [], [], 0.5)[0] and not os.read(0, 1)
-os.write(1, b"HTTP/1.1 499 status code 499\\r\\n\\r\\n" if gone else b"HTTP/1.1 404 Not Found\\r\\n\\r\\n")
-""" % sys.executable
+    @contextlib.contextmanager
+    def docker_that(self, answers):
+        """A program called docker that reads one request and then runs `answers`."""
         with tempfile.TemporaryDirectory() as folder:
             docker = os.path.join(folder, "docker")
             with open(docker, "w") as program:
-                program.write(stand_in)
+                program.write(f"""#!{sys.executable}
+import os, select, sys, time
+open({folder + "/pid"!r}, "w").write(str(os.getpid()))
+request = b""
+while b"\\r\\n\\r\\n" not in request:
+    request += os.read(0, 65536)
+""" + answers)
             os.chmod(docker, 0o700)
             with mock.patch.dict(os.environ, {"PATH": folder + os.pathsep + os.environ.get("PATH", "")}):
-                self.assertIsNone(module.archive_stat(module.command, IDENTITY, module.UPLOAD_ROOT, directory=True))
+                yield lambda: int(Path(folder, "pid").read_text())
+
+    def test_a_missing_path_is_told_apart_from_a_client_that_went_away(self):
+        # As Docker 29.7: a connection closed for writing before its answer is a cancelled request.
+        with self.docker_that("""
+gone = select.select([0], [], [], 0.5)[0] and not os.read(0, 1)
+os.write(1, b"HTTP/1.1 499 status code 499\\r\\n\\r\\n" if gone else b"HTTP/1.1 404 Not Found\\r\\n\\r\\n")
+"""):
+            self.assertIsNone(module.archive_stat(module.command, IDENTITY, module.UPLOAD_ROOT, directory=True))
+
+    def test_a_large_existing_path_ends_with_its_answer(self):
+        stat = base64.b64encode(json.dumps({"name": "ledger.json", "mode": 0o600, "size": 5 << 30, "linkTarget": ""}).encode())
+        with self.docker_that(f"""
+os.write(1, b"HTTP/1.1 200 OK\\r\\nX-Docker-Container-Path-Stat: " + {stat!r} + b"\\r\\n\\r\\n")
+"""):
+            found = module.archive_stat(module.command, IDENTITY, module.UPLOAD_ROOT + "/ledger.json", directory=False)
+        self.assertEqual(found["size"], 5 << 30)
+
+    def test_a_docker_without_an_answer_ends_the_question_and_its_program(self):
+        for silence in ("time.sleep(600)", 'os.write(1, b"HTTP/1.1 200 OK\\r\\n"); time.sleep(600)'):
+            with self.docker_that(silence) as pid, mock.patch.object(module, "ANSWER_SECONDS", 1):
+                started = time.monotonic()
+                with self.assertRaisesRegex(RuntimeError, "did not answer within 1 seconds.*Start the slice again"):
+                    module.archive_stat(module.command, IDENTITY, module.UPLOAD_ROOT, directory=True)
+                self.assertLess(time.monotonic() - started, 5)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid(), 0)
+        # The first question without an answer ends the whole helper, inside the 40 seconds its caller gives it.
+        self.assertLess(module.ANSWER_SECONDS, 40)
+
+    def test_an_unexpected_answer_says_what_to_do_next(self):
+        with self.assertRaisesRegex(RuntimeError, "Docker answered 499 .*Nothing was changed. Start the slice again; if this repeats, restart Docker."):
+            module.archive_stat(lambda *args, data: b"HTTP/1.1 499 status code 499\r\n\r\n", IDENTITY, module.ROOT, directory=True)
 
     def test_legacy_root_stat_rejects_public_or_symlink_directory(self):
         for mode in (0x80000000 | 0o755, 0x08000000 | 0o700, 0o700):
