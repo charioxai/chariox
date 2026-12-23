@@ -139,6 +139,13 @@ relay replaced under a refused kernel registers it within a minute. The first
 refusal of a grant is answered at once with a new one from Cloud; if the relay
 refuses that too, the same schedule applies.
 
+A Cloud older than the kernel issues relay tokens without the relay's address
+(`aud`), which the kernel does not use. `registration_refused` then says that the
+web is older than this device and that updating it is enough, the owner gets one
+notice on the device, and the kernel keeps asking Cloud, at least once a minute.
+Both go when Cloud issues a token with an address. Machines on the device's own page
+shows the refusal.
+
 ### MP-08 / MP-09 / MP-10 / MP-11 artifact read pages (local993 / peer432)
 
 `chariox.read_artifact` accepts optional `offset_bytes` (default 0) and

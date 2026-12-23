@@ -62,6 +62,9 @@ pub(crate) enum DeviceCondition {
     SimPinRequired,
     /// The device pack tried to repair lost incoming calls and gave up.
     IncomingCallsFailed,
+    /// The web issues relay tokens in a form from before this kernel's version, so the device has
+    /// no remote connection until the web is updated.
+    WebOlder,
 }
 
 /// What the watcher of a machine's device services reports.

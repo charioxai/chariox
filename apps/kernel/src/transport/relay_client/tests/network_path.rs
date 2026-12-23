@@ -1,7 +1,7 @@
 //! Row 1086 (P1): the kernel's relay connection follows the machine's active network. Driven
 //! through the connector's real entry points with a network path the test feeds.
 use super::super::{
-    run_daemon_relay_connector_with_network,
+    run_daemon_relay_connector_with_network, run_daemon_relay_connector_with_router,
     run_daemon_relay_connector_with_static_relay_and_network, NetworkPath,
 };
 use super::support::*;
@@ -637,6 +637,108 @@ async fn a_relay_that_refuses_every_new_grant_is_retried_after_a_pause() {
         wait <= first_step,
         "starts from the short wait, not {wait:?}"
     );
+
+    let _ = stop_tx.send(true);
+    let _ = timeout(Duration::from_secs(5), connector).await;
+    relay.abort();
+}
+
+/// The titles and bodies of the owner's notices about this device.
+fn device_notices(router: &CommandRouter) -> Vec<(String, String)> {
+    let runtime = router.runtime_state();
+    let owner = runtime.provider_account_authority_owner_user_id(&runtime.kernel_owner_user_id());
+    runtime
+        .durable_state_store()
+        .person_inbox_all_notices(&owner, crate::session::unix_epoch_ms())
+        .unwrap()
+        .into_iter()
+        .filter(crate::durable_state::StoredNotice::is_device)
+        .map(|notice| (notice.title, notice.body.unwrap_or_default()))
+        .collect()
+}
+
+// Row 1700. A web older than the kernel issues relay tokens without the relay's address. The kernel cannot
+// connect with them and keeps asking; the person reads why and what to do on the device, and the
+// words go by themselves once the updated web issues a token the kernel can use.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_older_than_the_kernel_is_told_to_the_person_until_it_is_updated() {
+    let _relay_test_guard = relay_client_test_guard().await;
+    let _home = RelayTestHome::new();
+    let accepts = Arc::new(AtomicBool::new(true));
+    let (relay_url, registrations, relay) =
+        deciding_relay(accepts, Arc::new(tokio::sync::Notify::new())).await;
+    let mut config = enrolled_config("", &relay_url);
+    config.relay_url = Some(relay_url.clone());
+    config.relay_token = Some("token-that-ran-out".to_string());
+    let updated = Arc::new(AtomicBool::new(false));
+    let (audience, web_updated) = (relay_url.clone(), Arc::clone(&updated));
+    let kernel_key =
+        crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
+    let (api_url, token_requests, _) = answering_cloud("200 OK", move |issued| {
+        let part = |value: serde_json::Value| URL_SAFE_NO_PAD.encode(value.to_string());
+        let mut claims = serde_json::json!({
+            "realm_id": "realm-1", "exp": 32_472_144_000_u64, "jti": issued,
+            "public_key_thumbprint": kernel_key,
+        });
+        if web_updated.load(Ordering::SeqCst) {
+            claims["aud"] = audience.clone().into();
+        }
+        let token = format!(
+            "{}.{}.{}",
+            part(serde_json::json!({"alg": "EdDSA", "typ": "JWT", "kid": "key-of-cloud"})),
+            part(claims),
+            URL_SAFE_NO_PAD.encode([0; 64]),
+        );
+        serde_json::json!({"token": token, "expiresAt": "2999-01-01T00:00:00.000Z"}).to_string()
+    });
+    config.cloud_relay.as_mut().unwrap().api_url = api_url;
+    let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap())),
+        INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    ));
+    let state = Arc::new(RwLock::new(RelayClientState::default()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let connector = tokio::spawn(run_daemon_relay_connector_with_router(
+        Arc::clone(&router),
+        Arc::clone(&state),
+        stop_rx,
+    ));
+
+    assert!(
+        until_count_exceeds(&token_requests, 2, Duration::from_secs(15)).await,
+        "the kernel keeps asking the web"
+    );
+    assert_eq!(registrations.load(Ordering::SeqCst), 0);
+    let (refusal, _) = refusal_and_wait(&state, &relay_url).await;
+    assert_eq!(refusal.reason, "The web is older than this device");
+    assert_eq!(
+        refusal.next_step,
+        "Update the web; it then connects by itself"
+    );
+    assert_eq!(
+        device_notices(&router),
+        [(
+            "This device has no remote connection".to_string(),
+            "The web is older than this device. Update the web; it then connects by itself."
+                .to_string(),
+        )],
+        "one notice, however often the kernel asked"
+    );
+
+    updated.store(true, Ordering::SeqCst);
+    timeout(Duration::from_secs(20), async {
+        while !state.read().await.connected() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the updated web connects the kernel without anybody's help");
+    assert!(device_notices(&router).is_empty(), "the notice went");
+    assert!(state
+        .read()
+        .await
+        .registration_refusal(Some(&relay_url))
+        .is_none());
 
     let _ = stop_tx.send(true);
     let _ = timeout(Duration::from_secs(5), connector).await;

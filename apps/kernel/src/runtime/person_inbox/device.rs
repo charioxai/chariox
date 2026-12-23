@@ -1,7 +1,8 @@
 //! Conditions of the kernel's own machine that only the person can end (a battery that runs low,
-//! a SIM that waits for its PIN, calls that stopped ringing) are Inbox notices for as long as they last: raised when the
-//! condition begins, removed when it ends. Their words are the registered copy of the notice
-//! card, as for the machine events of the connected service.
+//! a SIM that waits for its PIN, calls that stopped ringing, a web too old to connect it) are
+//! Inbox notices for as long as they last: raised when the condition begins, removed when it
+//! ends. Their words are the registered copy of the notice card, as for the machine events of
+//! the connected service.
 use super::*;
 use crate::device::DeviceCondition;
 use crate::durable_state::DEVICE_NOTICE_PREFIX;
@@ -12,6 +13,7 @@ fn key(condition: DeviceCondition) -> &'static str {
         DeviceCondition::BatteryLow => "battery_low",
         DeviceCondition::SimPinRequired => "sim_pin_required",
         DeviceCondition::IncomingCallsFailed => "incoming_calls_failed",
+        DeviceCondition::WebOlder => "web_older",
     }
 }
 

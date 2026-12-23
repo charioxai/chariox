@@ -169,6 +169,10 @@ impl RelayClientState {
         self.registration_refused = Some((relay_url.into(), refusal));
     }
 
+    pub(super) fn clear_registration_refusal(&mut self) {
+        self.registration_refused = None;
+    }
+
     pub(crate) fn connection_changes(&self) -> watch::Receiver<bool> {
         self.connection_changes.subscribe()
     }

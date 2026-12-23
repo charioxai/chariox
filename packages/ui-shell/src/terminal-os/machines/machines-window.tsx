@@ -3,7 +3,7 @@
 // Pure OSS Machines window: one tree from each connected machine down to its kernels, Rooms, agents, terminals and processes,
 // plus offline and recently removed machines. Cloud-only tabs and actions (Images, managed machine launch, offload) are contributed
 // through `extensions.machines.renderWindow`.
-import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { useScreenBlanked } from "../screen-lock-context.js"
 import { kernelRemovalActivity, offlineMachines, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
@@ -24,6 +24,8 @@ import { machineTree, TreeOrder, type MachineNode } from "./process-tree.js"
 import { RemovedKernels } from "./removed-kernels.js"
 import { useProcessSamples } from "./use-process-samples.js"
 import { ActionControl } from "../action-control.js"
+import { useRelayRefusal } from "../data/use-relay-refusal.js"
+import { LocalDeviceKernelContext } from "../use-dictation.js"
 
 type Confirmation =
   | { readonly kind: "own"; readonly row: OfflineRow }
@@ -84,6 +86,7 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
   const rows = rowOrder.current.arrange(machineRows(nodes))
   const screenBlanked = useScreenBlanked()
   const machinesLive = active && !screenBlanked
+  const relayRefusal = useRelayRefusal(navigator, useContext(LocalDeviceKernelContext), machinesLive)
   const machines = useSyncExternalStore(machinesLive ? navigator.machines.subscribe : noopSubscribe, navigator.machines.get)
   const kernels = feed.kernels
   const machineNames = new Map<string, string>()
@@ -107,6 +110,7 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
         </div>
         {machines.phase === "known" && machines.renewing && <p className="machines-status machines-renewing" role="status" data-machines-renewing>Updating the machine list…</p>}
       </div>
+      {relayRefusal && <p className="machines-no-remote" role="status" data-machines-no-remote><strong>This device has no remote connection.</strong> {relayRefusal}</p>}
       <div className="inventory-table-scroll" role="tabpanel">
         <MachineTree
           focus={focus?.sequence === appliedFocus ? null : focus}

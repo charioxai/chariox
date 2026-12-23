@@ -12,6 +12,7 @@ mod managed_slice_activation;
 mod network_path;
 mod registration;
 mod socket_thread;
+mod web_older;
 mod writer;
 #[cfg(test)]
 use managed_slice_activation::{
@@ -868,6 +869,7 @@ async fn run_daemon_relay_connector_inner(
     let mut refused: Option<RefusedCredentials> = None;
     let mut refused_failures = 0_u32;
     let mut refresh_error: Option<String> = None;
+    let mut web_older = web_older::WebOlderWatch::default();
     let mut fetch_lease_key = true;
     let mut drop_backoff = DropBackoff::default();
     let mut registration_backoff = registration::RefusalBackoff::default();
@@ -921,6 +923,7 @@ async fn run_daemon_relay_connector_inner(
                 {
                     CloudRelayRefreshResult::Refreshed => {
                         refresh_error = None;
+                        web_older.ended(&router, &state).await;
                         crate::logging::info_with_fields(
                             "daemon.startup",
                             "cloud relay profile hydrated",
@@ -951,6 +954,8 @@ async fn run_daemon_relay_connector_inner(
                         );
                     }
                 }
+            } else {
+                web_older.ended(&router, &state).await;
             }
             let config = router.relay_config_snapshot();
             if let Some(problem) =
@@ -977,6 +982,13 @@ async fn run_daemon_relay_connector_inner(
                         "failures": token_refresh_failures,
                     }),
                 );
+                // Recorded before the offline report, which carries it to the web.
+                if refresh_error
+                    .as_deref()
+                    .is_some_and(web_older::says_web_is_older)
+                {
+                    web_older.stands(&router, &state, &relay_url, delay).await;
+                }
                 if token_refresh_failures == 0 {
                     disconnect_relay(&state, problem.reason(), presence).await;
                 }
