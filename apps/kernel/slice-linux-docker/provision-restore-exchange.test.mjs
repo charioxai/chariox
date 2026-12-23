@@ -30,7 +30,8 @@ case "$1" in
   stop) sed -i 's/^true/false/' "$FAKE/container/$last" ;;
   rename) hit rename && exit 1; [[ -e "$FAKE/container/$2" && ! -e "$FAKE/container/$3" ]] || exit 1; mv "$FAKE/container/$2" "$FAKE/container/$3" ;;
   rm) rm -f "$FAKE/container/$last" ;;
-  ps) for c in "$FAKE"/container/*; do [[ -e "$c" ]] || continue; [[ "$2" == -a ]] || grep -q ^true "$c" || continue; basename "$c"; done ;;
+  ps) helpers=; [[ "$*" != *label=io.chariox.home-restore-helper* ]] || helpers=1
+    for c in "$FAKE"/container/*; do [[ -e "$c" ]] || continue; [[ "$2" == -a ]] || grep -q ^true "$c" || continue; [[ -z "$helpers" ]] || grep -q "helper" "$c" || continue; basename "$c"; done ;;
   exec) while [[ "$1" != /bin/sh ]]; do shift; [[ $# -gt 0 ]] || exit 0; done
     program=$3; shift 3
     if hit fill && [[ "$program" == *tar* && "$*" == *" -" ]]; then head -c 40 >/dev/null; mkdir -p "$FAKE/volume/slice-a-home/.chariox-restore-next"; exit 2; fi
@@ -142,9 +143,9 @@ describe("restore over an existing home", { concurrency: 4 }, () => {
     const failed = await second.restore("never-back")
     assert.notEqual(failed.status, 0)
     assert.match(failed.stderr, /could not be put back/)
-    assert.match(failed.stderr, /slice-a-before-restore/)
+    assert.match(failed.stderr, /chariox-before-restore-of-slice-a/)
     assert.equal(await readFile(join(second.home, ".chariox-restore-previous/letter"), "utf8"), "as it was before")
-    assert.equal((await second.containers())["slice-a-before-restore"], "false old")
+    assert.equal((await second.containers())["chariox-before-restore-of-slice-a"], "false old")
 
     await writeFile(docker, good)
     assert.notEqual((await second.restore("fill")).status, 0)
@@ -163,9 +164,24 @@ describe("restore over an existing home", { concurrency: 4 }, () => {
     assert.notEqual((await m.restore("never-back")).status, 0)
     await writeFile(docker, good)
     await writeFile(join(m.root, "container/slice-a-home-restore-7"), "true helper\n")
-    assert.equal((await m.containers())["slice-a-before-restore"], "false old")
+    assert.equal((await m.containers())["chariox-before-restore-of-slice-a"], "false old")
     return m
   }
+
+  test("machines with names like the ones a restore uses are left alone", async t => {
+    const others = { "slice-a-before-restore": "true another machine", "slice-a-home-restore-7": "true a third machine" }
+    const m = await machine(t)
+    for (const [name, state] of Object.entries(others)) await writeFile(join(m.root, "container", name), `${state}\n`)
+    for (const [action, failAt] of [["provision"], ["restore-state", "create"], ["restore-state"]]) {
+      const run = await m.act(action, failAt)
+      assert.equal(run.status === 0, !failAt, run.stderr)
+      const { "slice-a": own, ...rest } = await m.containers()
+      assert.ok(own)
+      assert.deepEqual(rest, others)
+    }
+    await m.act("destroy") // the made-up volume counts as in use while there is any container
+    assert.deepEqual(await m.containers(), others)
+  })
 
   test("a machine whose restore was cut short can still be deleted", async t => {
     const m = await cutShort(t)

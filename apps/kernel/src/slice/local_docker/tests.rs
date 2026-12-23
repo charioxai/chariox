@@ -2218,18 +2218,18 @@ if [ "$1" = "ps" ]; then
   if [ -f "$DOCKER_CONTAINER" ]; then
     if [ "${2:-}" = "-a" ] || [ -f "$DOCKER_RUNNING" ]; then printf 'saved-slice\n'; fi
   fi
-  if [ "${2:-}" = "-a" ] && [ -f "$DOCKER_CONTAINER.aside" ]; then printf 'saved-slice-before-restore\n'; fi
+  if [ "${2:-}" = "-a" ] && [ -f "$DOCKER_CONTAINER.aside" ]; then printf 'chariox-before-restore-of-saved-slice\n'; fi
   exit 0
 fi
 if [ "$1" = "stop" ] && [ "$2" = "saved-slice" ]; then
   rm -f "$DOCKER_RUNNING"
   exit 0
 fi
-if [ "$1 $2 $3" = "rename saved-slice saved-slice-before-restore" ]; then
+if [ "$1 $2 $3" = "rename saved-slice chariox-before-restore-of-saved-slice" ]; then
   mv "$DOCKER_CONTAINER" "$DOCKER_CONTAINER.aside"
   exit $?
 fi
-if [ "$1 $2 ${3:-}" = "rm -f saved-slice-before-restore" ]; then
+if [ "$1 $2 ${3:-}" = "rm -f chariox-before-restore-of-saved-slice" ]; then
   rm -f "$DOCKER_CONTAINER.aside"
   exit 0
 fi
@@ -2367,8 +2367,8 @@ exit 0
             .unwrap_or_else(|| panic!("missing home step `{step}`: {calls:?}"))
     };
     let stop_previous = position("stop saved-slice");
-    let set_aside = position("rename saved-slice saved-slice-before-restore");
-    let remove_previous = position("rm -f saved-slice-before-restore");
+    let set_aside = position("rename saved-slice chariox-before-restore-of-saved-slice");
+    let remove_previous = position("rm -f chariox-before-restore-of-saved-slice");
     let create_container = position("create --init --name saved-slice ");
     for label in [
         "io.chariox.selkies-version",

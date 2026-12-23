@@ -1965,7 +1965,8 @@ destroy_container() {
 # container and home stay as they are. Then the container is set aside under another name and the two homes change places
 # by renames, which need no room and copy nothing. Until the new container is ready every step can be undone; a restore
 # that was cut short (power, kill) is put back at the start of the next one.
-SLICE_SET_ASIDE_CONTAINER="${SLICE_NAME}-before-restore"
+# The kernel calls every machine's container chariox-slice-NAME, so no machine can have the name of the one set aside.
+SLICE_SET_ASIDE_CONTAINER="chariox-before-restore-of-${SLICE_NAME}"
 # Runs as root in the helper: STEP HOME ARCHIVE. The names say what lies where:
 #   next       the new home while it is filled, or after it was moved out again
 #   saving     a part of the old home; its other part is still in its place
@@ -2029,7 +2030,8 @@ fill_next_home() {
 # Helpers of restores that were killed keep the home in use, and one may still be writing into it.
 remove_restore_helpers() {
   local names name
-  names="$(run_with_timeout 30 docker ps -a --format '{{.Names}}')" || return 1
+  # By label: a machine may be called like a helper.
+  names="$(docker ps -a --filter label=io.chariox.home-restore-helper --format '{{.Names}}')" || return 1
   while IFS= read -r name; do
     [[ "$name" == "$SLICE_NAME-home-restore-"* && "${name#"$SLICE_NAME-home-restore-"}" =~ ^[0-9]+$ ]] || continue
     run_with_timeout 60 docker rm -f "$name" >/dev/null < /dev/null || return 1
@@ -2063,7 +2065,7 @@ settle_cut_restore() {
 # Prints yes or no; fails when Docker does not tell, so that "no answer" is never taken for "not there".
 container_listed() {
   local names
-  names="$(run_with_timeout 30 docker ps -a --format '{{.Names}}')" || return 1
+  names="$(docker ps -a --format '{{.Names}}')" || return 1
   if grep -Fxq "$1" <<< "$names"; then echo yes; else echo no; fi
 }
 
