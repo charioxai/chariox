@@ -3,6 +3,7 @@ use super::super::provider_turn_admission::provider_memory_wait_reason;
 use super::super::KernelRuntimeState;
 use crate::error::DaemonError;
 use crate::execution_lease::LeasedAgent;
+use crate::provider::ProviderRunState;
 use crate::transport::relay_peer::{
     LeasedPromptReceipt, LeasedPromptReceiptPhase, LeasedPromptRejection,
     RelayAgentExecutionProfile, RemoteGitTurnContext,
@@ -60,12 +61,35 @@ fn a_stopped_leased_prompt_is_not_taken_by_the_next_program() {
                 .await
                 .expect_err("no turn runs");
             assert!(stopped.is_no_active_prompt(), "{stopped}");
+            // The refused start left the record of its run, which has ended.
+            let runs = || {
+                let mut runs = worker
+                    .owned
+                    .provider_store
+                    .list_runs()
+                    .iter()
+                    .map(|run| (run.id().to_string(), run.state()))
+                    .collect::<Vec<_>>();
+                runs.sort_by(|left, right| left.0.cmp(&right.0));
+                runs
+            };
+            let before = runs();
+            assert!(
+                before
+                    .iter()
+                    .all(|(_, state)| *state == ProviderRunState::Ended),
+                "{before:?}"
+            );
 
             crate::process_spawn::reopen();
-            offer(&worker, &leased)
+            let refused = offer(&worker, &leased)
                 .await
                 .expect_err("a stopped message does not run");
-            assert!(worker.owned.provider_store.list_runs().is_empty());
+            assert!(
+                refused.to_string().contains("fences this home prompt"),
+                "{refused}"
+            );
+            assert_eq!(runs(), before, "a stopped message starts no provider");
             assert_eq!(
                 receipt(&worker, &leased).await.phase,
                 LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::NotReceived)
