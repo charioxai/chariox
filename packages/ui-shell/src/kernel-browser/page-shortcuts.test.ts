@@ -83,6 +83,32 @@ test("mirrorPageShortcut maps Cmd on macOS to Linux Ctrl chords and leaves Ctrl+
   }
 })
 
+test("a Latin layout's own key is never replaced by the US key in the same place", () => {
+  const pc = "Linux x86_64"
+  for (const [name, ev] of [
+    ["German Ctrl+-", key("-", { code: "Slash", ctrlKey: true })],
+    ["German Ctrl++", key("+", { code: "BracketRight", ctrlKey: true })],
+    ["German Ctrl+ü", key("ü", { code: "BracketLeft", ctrlKey: true })],
+    ["German Ctrl+^", key("Dead", { code: "Backquote", ctrlKey: true })],
+    ["Dvorak Ctrl+V", key("v", { code: "Period", ctrlKey: true })],
+    ["Dvorak Ctrl+W", key("w", { code: "Comma", ctrlKey: true })],
+    ["Dvorak Ctrl+Shift+V", key("V", { code: "Period", ctrlKey: true, shiftKey: true })],
+    ["Dvorak Ctrl+Shift+W", key("W", { code: "Comma", ctrlKey: true, shiftKey: true })],
+  ] as const) assert.equal(mirrorPageShortcut(ev, pc), null, name)
+  assert.deepEqual(mirrorPageShortcut(key("z", { code: "KeyY", ctrlKey: true }), pc), { kind: "key", key: "z", modifiers: 2 }, "German Ctrl+Z")
+  assert.deepEqual(mirrorPageShortcut(key(".", { code: "KeyE", ctrlKey: true }), pc), { kind: "key", key: ".", modifiers: 2 }, "Dvorak Ctrl+.")
+  assert.deepEqual(mirrorPageShortcut(key("/", { code: "Digit7", ctrlKey: true, shiftKey: true }), pc), { kind: "key", key: "7", modifiers: 10 }, "German Ctrl+Shift+7")
+  assert.deepEqual(mirrorPageShortcut(key("х", { code: "BracketLeft", ctrlKey: true }), pc), { kind: "key", key: "[", modifiers: 2 }, "Russian key in the place of [")
+})
+
+test("on macOS the Control chords for undo, redo, link and send still reach the page", () => {
+  const mac = "MacIntel"
+  for (const [k, shiftKey, expected] of [["z", false, "Ctrl+Z"], ["Z", true, "Ctrl+Shift+Z"], ["y", false, "Ctrl+Shift+Z"], ["k", false, "Ctrl+K"], ["Enter", false, "Ctrl+Enter"]] as const) {
+    assert.equal(mirrorChordKey(mirrorPageShortcut(key(k, { ctrlKey: true, shiftKey }), mac)!), expected)
+  }
+  for (const k of ["b", "e", "a", "d"]) assert.equal(mirrorPageShortcut(key(k, { ctrlKey: true }), mac), null, `Ctrl+${k} moves the caret on a Mac`)
+})
+
 test("mirrorPageShortcut leaves Chariox shortcuts, browser-reserved keys, and native clipboard/selection alone", () => {
   const pc = "Linux x86_64"
   for (const ev of [
